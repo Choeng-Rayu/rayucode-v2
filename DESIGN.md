@@ -94,9 +94,9 @@ description: Calm, high-performance mission-control desktop workspace for RayuCo
    * **No file attachment chips** inside the composer.
    * **New Session (`Home`)** shows the compact project + checkout top tray (`rayucode-v2 ▾`, `Local Checkout ▾` — NO `Browser` or `Office/MD` tray buttons). **Active Chat** hides the top tray so only the single compact double-bordered composer box renders.
    * **2-Stage Model & Reasoning Effort Popover:**
-     * Stage 1 (`Effort Card`, opaque `#1D1D1A` / `#FFFFFF`): left `#i-zap` fast toggle, centered accent effort level + clickable `<Model Name> ›`, right `#i-refresh` reset, bottom interactive **5-stop pill slider** (`Auto`, `Low`, `Medium`, `High`, `Max` — matching `vscode/shared/inferenceSettings.ts`) with smooth drag, accent fill, stop dots, and `34px` white circular thumb.
+     * Stage 1 (`Effort Card`, opaque `#1D1D1A` / `#FFFFFF`): left `#i-zap` fast toggle, centered accent effort level + clickable `<Model Name> ›`, right `#i-refresh` reset, bottom interactive **5-stop pill slider** (`Auto`, `Low`, `Medium`, `High`, `Max`) with smooth drag, accent fill, stop dots, and `34px` white circular thumb.
      * Stage 2 (`Select model` list): `Default / Recommended set of models` + real models supported by `rayucode-v2` (`crates/rayucode-provider-core/src/models.rs` + live daemon discovery), active rounded pill + right checkmark.
-   * **Local Permissions Popover (`Shift+Tab` cycle):** Exact 5 modes from `vscode/shared/permissionModes.ts`: `Ask` (`Default`), `Auto-edit`, `Plan`, `Full Manage`, `Orchestrator`.
+   * **Local Permissions Popover (`Shift+Tab` cycle):** Exact 5 modes (`Ask` (`Default`), `Auto-edit`, `Plan`, `Full Manage`, `Orchestrator`).
 
 3. **Codex-Style AI Response & Execution Trace (`prototype/pages/agent-workspace.html`):**
    * **Zero AI slop:** No bulky `Thinking` boxes, no boxed `Tool calls` cards with rainbow pills, no Fox avatar + Done badge header rows inside active chat turns.

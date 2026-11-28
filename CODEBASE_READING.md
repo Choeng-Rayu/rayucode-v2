@@ -21,8 +21,9 @@ It is one engine with four surfaces:
 | VS Code | React webview | TypeScript | `@rayu-dev/rayucode-sdk` + `@rayu-dev/rayucode-ui` |
 | Web | Next.js | TypeScript | same TS SDK + UI packages |
 
-The TypeScript side lives in this same repo (`sdk/typescript`, `packages/ui`,
-`vscode/`) and is ~48k lines against ~974k lines of Rust.
+The shared TypeScript engine packages live in this repo (`sdk/typescript`,
+`packages/session-core`, `packages/ui`); the React Desktop and VS Code clients
+live in `Choeng-Rayu/rayucode-app`.
 
 ## 2. Number check
 
@@ -232,7 +233,7 @@ The uncommitted work in this tree is one coherent feature plus its fallout:
   optional `billable_tokens` / `tokens_per_credit`, omitted from the wire when
   absent, tested in `crates/rayucode-protocol/src/protocol_tests/rayu_credits.rs`),
   a browser-safe TypeScript SDK entrypoint at `sdk/typescript/src/browser.ts`
-  with zero Node builtins, and an untracked `vscode/` extension tree.
+  with zero Node builtins (consumed by Desktop and VS Code in `Choeng-Rayu/rayucode-app`).
 
 ## 10. Compile-time layout, and why it looks this way
 
