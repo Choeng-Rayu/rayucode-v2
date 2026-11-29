@@ -3469,16 +3469,88 @@ impl BridgeState {
             // body is the markdown the TUI renders. The API refuses to make
             // clients re-derive a progress bar from prose, so the two shapes
             // that matter (a progress tick and a task finishing) are parsed
-            // into one typed event and everything else is dropped.
+            // into one typed event. Swarm-scoped inter-agent messages and
+            // worker completion reports are forwarded as `swarm_message`.
             "notification" => {
                 let message = event["message"].as_str().unwrap_or("");
-                match parse_background_notification(message) {
-                    Some(mut progress) => {
-                        progress.session_id = session(self);
-                        vec![ServerFrame::event(progress.into_event())]
-                    }
-                    None => vec![],
+                if let Some(mut progress) = parse_background_notification(message) {
+                    progress.session_id = session(self);
+                    return vec![ServerFrame::event(progress.into_event())];
                 }
+                let notif_type = &event["notification_type"];
+                let notif_kind = notif_type["kind"].as_str().unwrap_or("");
+                let scope = notif_type["scope"].as_str().unwrap_or("");
+                if notif_kind == "message"
+                    && matches!(
+                        scope,
+                        "dm" | "cross_swarm_dm" | "broadcast" | "channel" | "swarm"
+                    )
+                {
+                    let from_session = event["from_session"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    let from_name = event["from_name"].as_str().map(str::to_string);
+                    let channel = notif_type["channel"].as_str().map(str::to_string);
+                    let tldr = notif_type["tldr"].as_str().map(str::to_string);
+                    let attached_session = session(self);
+                    let is_direct = matches!(scope, "dm" | "cross_swarm_dm" | "swarm");
+                    let derived_kind = if scope == "swarm"
+                        && (message.to_ascii_lowercase().contains("completed")
+                            || message.to_ascii_lowercase().contains("finished")
+                            || message.to_ascii_lowercase().contains("output"))
+                    {
+                        "completion".to_string()
+                    } else if scope == "dm" && message.starts_with("Cross-swarm DM") {
+                        "cross_swarm_dm".to_string()
+                    } else {
+                        scope.to_string()
+                    };
+                    let timestamp_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    return vec![ServerFrame::event(ApiEvent::SwarmMessage {
+                        session_id: attached_session.clone(),
+                        swarm_id: event["swarm_id"].as_str().map(str::to_string),
+                        seq: event["seq"].as_u64(),
+                        kind: derived_kind,
+                        from_session,
+                        from_name,
+                        to_session: if is_direct && !attached_session.is_empty() {
+                            Some(attached_session)
+                        } else {
+                            None
+                        },
+                        to_name: None,
+                        channel,
+                        tldr,
+                        message: message.to_string(),
+                        timestamp_ms,
+                    })];
+                }
+                vec![]
+            }
+            "swarm_status" => {
+                let members = event["members"].as_array().cloned().unwrap_or_default();
+                let subagents = event["subagents"].as_array().cloned().unwrap_or_default();
+                let swarm_id = event["swarm_id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        members.iter().find_map(|member| {
+                            member["runtime"]["swarm_id"]
+                                .as_str()
+                                .or_else(|| member["swarm_id"].as_str())
+                                .map(str::to_string)
+                        })
+                    });
+                vec![ServerFrame::event(ApiEvent::SwarmStatus {
+                    session_id: session(self),
+                    swarm_id,
+                    members,
+                    subagents,
+                })]
             }
             "ack" => {
                 let id = event["id"].as_u64().unwrap_or(0);

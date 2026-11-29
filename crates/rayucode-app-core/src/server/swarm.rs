@@ -2037,6 +2037,33 @@ pub(super) async fn update_member_status_with_report_tldr(
                         },
                     ));
                 }
+                let recipient_name = {
+                    let members = swarm_members.read().await;
+                    members
+                        .get(&recipient_session_id)
+                        .and_then(|member| member.friendly_name.clone())
+                };
+                if let (Some(history), Some(counter), Some(tx)) =
+                    (event_history, event_counter, swarm_event_tx)
+                {
+                    record_swarm_event(
+                        history,
+                        counter,
+                        tx,
+                        session_id.to_string(),
+                        agent_name.clone(),
+                        Some(id.clone()),
+                        SwarmEventType::Notification {
+                            notification_type: "completion".to_string(),
+                            message: truncate_detail(&msg, 400),
+                            to_session: Some(recipient_session_id.clone()),
+                            to_name: recipient_name,
+                            channel: None,
+                            tldr: report_tldr.clone(),
+                        },
+                    )
+                    .await;
+                }
                 let _ = fanout_session_event(
                     swarm_members,
                     &recipient_session_id,

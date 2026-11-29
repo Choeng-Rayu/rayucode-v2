@@ -5072,6 +5072,28 @@ pub(super) async fn build_live_swarm_snapshot(
             .collect()
     };
 
+    // Collect active and 60s-retained in-process subagents (`subagent`, `task`,
+    // `/review`, `/judge`) scoped to the caller session and active swarm members.
+    let subagent_parents: HashSet<String> = {
+        let mut parents = HashSet::new();
+        if !client_session_id.is_empty() {
+            parents.insert(client_session_id.to_string());
+        }
+        for member in &members_payload {
+            if let Some(sid) = member.get("session_id").and_then(serde_json::Value::as_str)
+                && !sid.is_empty()
+            {
+                parents.insert(sid.to_string());
+            }
+        }
+        parents
+    };
+    let subagents_payload = if subagent_parents.is_empty() {
+        super::subagent_registry::list_all()
+    } else {
+        super::subagent_registry::list_for_parents(&subagent_parents)
+    };
+
     serde_json::json!({
         "view": view,
         "enabled": swarm_enabled,
@@ -5080,6 +5102,7 @@ pub(super) async fn build_live_swarm_snapshot(
         "swarm_id": current_swarm_id,
         "role": current_role,
         "members": members_payload,
+        "subagents": subagents_payload,
         "swarms": merged_swarms,
         "board": board_events,
         "plans": plans_list,

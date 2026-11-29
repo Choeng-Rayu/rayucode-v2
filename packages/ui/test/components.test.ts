@@ -10,6 +10,9 @@ import {
   ModelSelector,
   PermissionCard,
   SettingsPanel,
+  SwarmAgentInspector,
+  SwarmInlineActivityCard,
+  SwarmLiveDock,
   TaskChecklistCard,
   TodoListCard,
   TurnCreditsFooter,
@@ -287,4 +290,152 @@ test("TaskChecklistCard renders empty state, ordered tasks, activeForm, blockers
   assert.match(wrappedHtml, /Legacy snapshot item/);
   assert.match(wrappedHtml, /In-flight item/);
   assert.match(wrappedHtml, /data-testid="task-checklist-progress"[^>]*>1\/2</);
+});
+
+test("SwarmInlineActivityCard, SwarmLiveDock, and SwarmAgentInspector honor auto-expand/collapse and view-only + Stop/Resume rules", () => {
+  const activeModel = {
+    swarmId: "swm_live",
+    label: "Retry & Shards",
+    rootSessionId: "ses_coord",
+    planVersion: 2,
+    hasActiveWork: true,
+    updatedAtMs: 1700000000000,
+    agents: [
+      {
+        id: "ses_coord",
+        sessionId: "ses_coord",
+        name: "Main Agent",
+        kind: "coordinator" as const,
+        role: "coordinator",
+        status: "running" as const,
+        taskLabel: "Orchestrating 2 agents",
+        todoItems: [],
+        todoCompleted: 0,
+        todoTotal: 0,
+        filesTouched: [],
+      },
+      {
+        id: "ses_w1",
+        sessionId: "ses_w1",
+        name: "worker-1",
+        kind: "worker" as const,
+        role: "worker",
+        status: "running" as const,
+        model: "claude-sonnet-4-5",
+        elapsedSecs: 42,
+        liveStatus: {
+          phase: "running_tool",
+          toolName: "bash",
+          toolIntent: "cargo test retry_budget",
+        },
+        todoItems: [
+          { id: "t1", content: "Reproduce retry failure", status: "completed" as const },
+          { id: "t2", content: "Fix dedup key", status: "in_progress" as const },
+        ],
+        todoCompleted: 1,
+        todoTotal: 2,
+        filesTouched: ["src/retry/stream.rs"],
+      },
+      {
+        id: "sub_1",
+        sessionId: "sub_1",
+        name: "Codebase audit",
+        kind: "subagent" as const,
+        role: "explore",
+        status: "completed" as const,
+        elapsedSecs: 14,
+        todoItems: [],
+        todoCompleted: 1,
+        todoTotal: 1,
+        filesTouched: [],
+        completionReport: "Verified additive schema compatibility.",
+      },
+    ],
+    messages: [
+      {
+        id: "m1",
+        kind: "spawn" as const,
+        fromId: "ses_coord",
+        fromName: "Main Agent",
+        toId: "ses_w1",
+        toName: "worker-1",
+        tldr: "Fix retry dedup",
+        body: "Fix retry dedup in src/retry/stream.rs",
+      },
+      {
+        id: "m2",
+        kind: "report" as const,
+        fromId: "sub_1",
+        fromName: "Codebase audit",
+        toId: "ses_coord",
+        toName: "Main Agent",
+        tldr: "Verified additive schema",
+        body: "Verified additive schema compatibility.",
+        status: "completed" as const,
+      },
+    ],
+    planItems: [],
+  };
+
+  // Active model auto-expands inline card on Flow view
+  const activeInlineHtml = renderToStaticMarkup(
+    createElement(SwarmInlineActivityCard, {
+      sessionId: "ses_coord",
+      model: activeModel,
+      isTurnLive: true,
+    }),
+  );
+  assert.match(activeInlineHtml, /data-testid="swarm-inline-activity-card"/);
+  assert.match(activeInlineHtml, /data-expanded="true"/);
+  assert.match(activeInlineHtml, /worker-1/);
+  assert.match(activeInlineHtml, /Codebase audit/);
+  assert.match(activeInlineHtml, /bash · cargo test retry_budget/);
+
+  // Completed model auto-collapses to calm 1-row summary
+  const doneModel = {
+    ...activeModel,
+    hasActiveWork: false,
+    agents: activeModel.agents.map((a) => ({ ...a, status: "completed" as const })),
+  };
+  const doneInlineHtml = renderToStaticMarkup(
+    createElement(SwarmInlineActivityCard, {
+      sessionId: "ses_coord",
+      model: doneModel,
+      isTurnLive: false,
+    }),
+  );
+  assert.match(doneInlineHtml, /data-expanded="false"/);
+  assert.match(doneInlineHtml, /Completed/);
+
+  // Live dock renders compact live status while active and supports dismiss once done
+  const liveDockHtml = renderToStaticMarkup(
+    createElement(SwarmLiveDock, {
+      sessionId: "ses_coord",
+      model: activeModel,
+    }),
+  );
+  assert.match(liveDockHtml, /data-testid="swarm-live-dock"/);
+  assert.match(liveDockHtml, /data-active="true"/);
+  assert.doesNotMatch(liveDockHtml, /data-testid="swarm-live-dock-dismiss"/);
+
+  const doneDockHtml = renderToStaticMarkup(
+    createElement(SwarmLiveDock, {
+      sessionId: "ses_coord",
+      model: doneModel,
+    }),
+  );
+  assert.match(doneDockHtml, /data-testid="swarm-live-dock-dismiss"/);
+
+  // Inspector renders Stop button for running worker and NEVER renders a DM steering input
+  const inspectorHtml = renderToStaticMarkup(
+    createElement(SwarmAgentInspector, {
+      agent: activeModel.agents[1],
+      canControlLifecycle: true,
+      onStopAgent: () => {},
+      onResumeAgent: () => {},
+    }),
+  );
+  assert.match(inspectorHtml, /data-testid="swarm-stop-agent-ses_w1"/);
+  assert.doesNotMatch(inspectorHtml, /Send DM|steering/i);
+  assert.doesNotMatch(inspectorHtml, /<input/i);
 });

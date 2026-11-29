@@ -466,6 +466,41 @@ fn record_bus_only_subagent_at(
     notify_changed();
 }
 
+/// Return active and retained-terminal subagents across all sessions, pruning
+/// entries past the 60s retention window.
+pub(crate) fn list_all() -> Vec<SubagentActivityItem> {
+    list_all_at(Instant::now())
+}
+
+fn list_all_at(now: Instant) -> Vec<SubagentActivityItem> {
+    let mut map = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let _ = prune_locked(&mut map, now);
+
+    let mut items: Vec<SubagentActivityItem> = map
+        .values()
+        .map(|entry| {
+            let mut item = entry.item.clone();
+            if let Some(live) = item.live_status.as_mut() {
+                let end = entry.finished_at.unwrap_or(now);
+                live.elapsed_ms = end
+                    .saturating_duration_since(entry.started_at)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
+            }
+            item
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        let a_active = a.status == "running";
+        let b_active = b.status == "running";
+        b_active
+            .cmp(&a_active)
+            .then_with(|| b.started_at_ms.cmp(&a.started_at_ms))
+            .then_with(|| a.subagent_id.cmp(&b.subagent_id))
+    });
+    items
+}
+
 /// Return active and retained-terminal subagents whose parent belongs to
 /// `parent_session_ids`, pruning entries past the 60s retention window.
 pub(crate) fn list_for_parents(parent_session_ids: &HashSet<String>) -> Vec<SubagentActivityItem> {

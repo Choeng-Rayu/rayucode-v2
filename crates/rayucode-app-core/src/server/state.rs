@@ -343,6 +343,14 @@ pub enum SwarmEventType {
     Notification {
         notification_type: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tldr: Option<String>,
     },
     /// A swarm plan was updated
     PlanUpdate { swarm_id: String, item_count: usize },

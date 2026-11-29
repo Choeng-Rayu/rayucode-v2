@@ -821,6 +821,28 @@ export type ApiEvent =
       summary: string;
       done?: boolean;
     }
+  | {
+      ev: "swarm_status";
+      session_id: string;
+      swarm_id?: string;
+      members?: unknown[];
+      subagents?: unknown[];
+    }
+  | {
+      ev: "swarm_message";
+      session_id: string;
+      swarm_id?: string;
+      seq?: number;
+      kind: string;
+      from_session: string;
+      from_name?: string;
+      to_session?: string;
+      to_name?: string;
+      channel?: string;
+      tldr?: string;
+      message: string;
+      timestamp_ms: number;
+    }
   | { ev: "message_accepted"; session_id: string }
   | {
       ev: "permission_request";
@@ -1000,6 +1022,8 @@ export const KNOWN_EVENT_KINDS = [
   "todo_state",
   "compacted",
   "session_renamed",
+  "swarm_status",
+  "swarm_message",
 ] as const;
 
 /** Every request tag the SDK can send. */

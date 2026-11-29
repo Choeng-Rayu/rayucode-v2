@@ -162,6 +162,10 @@ pub(super) async fn handle_comm_subscribe_channel(
             SwarmEventType::Notification {
                 notification_type: "channel_subscribe".to_string(),
                 message: channel.clone(),
+                to_session: None,
+                to_name: None,
+                channel: Some(channel.clone()),
+                tldr: None,
             },
         )
         .await;
@@ -247,6 +251,10 @@ pub(super) async fn handle_comm_unsubscribe_channel(
             SwarmEventType::Notification {
                 notification_type: "channel_unsubscribe".to_string(),
                 message: channel.clone(),
+                to_session: None,
+                to_name: None,
+                channel: Some(channel.clone()),
+                tldr: None,
             },
         )
         .await;

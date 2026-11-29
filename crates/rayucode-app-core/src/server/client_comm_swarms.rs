@@ -71,6 +71,10 @@ pub(super) async fn handle_comm_set_swarm_label(
                         Some(label) => format!("Swarm labeled '{label}'"),
                         None => "Swarm label cleared".to_string(),
                     },
+                    to_session: None,
+                    to_name: None,
+                    channel: None,
+                    tldr: None,
                 },
             )
             .await;

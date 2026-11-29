@@ -1011,6 +1011,10 @@ pub(super) async fn handle_comm_assign_role(
         SwarmEventType::Notification {
             notification_type: "role_assignment".to_string(),
             message: format!("{} -> {}", target_session, role),
+            to_session: Some(target_session),
+            to_name: None,
+            channel: None,
+            tldr: None,
         },
     )
     .await;

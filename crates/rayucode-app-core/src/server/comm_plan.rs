@@ -702,6 +702,10 @@ pub(super) async fn handle_comm_reject_plan(
         SwarmEventType::Notification {
             notification_type: "plan_rejected".to_string(),
             message: proposer_session.clone(),
+            to_session: Some(proposer_session.clone()),
+            to_name: None,
+            channel: None,
+            tldr: None,
         },
     )
     .await;

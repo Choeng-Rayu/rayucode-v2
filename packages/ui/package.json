@@ -15,6 +15,10 @@
       "types": "./dist/components/TaskChecklistCard.d.ts",
       "default": "./dist/components/TaskChecklistCard.js"
     },
+    "./swarm": {
+      "types": "./dist/components/swarm/index.d.ts",
+      "default": "./dist/components/swarm/index.js"
+    },
     "./tailwind-preset": {
       "types": "./dist/styles/tailwind.preset.d.ts",
       "default": "./dist/styles/tailwind.preset.js"

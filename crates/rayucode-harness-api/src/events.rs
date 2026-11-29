@@ -363,6 +363,43 @@ pub enum ApiEvent {
         done: bool,
     },
 
+    /// Live swarm member and in-process subagent status push for the attached
+    /// session. Emitted whenever swarm membership or worker telemetry updates
+    /// so UIs can render real-time progress without polling.
+    SwarmStatus {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        members: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        subagents: Vec<serde_json::Value>,
+    },
+
+    /// Live inter-agent swarm message, broadcast, channel post, or automatic
+    /// worker completion report delivered to the attached session.
+    SwarmMessage {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        kind: String,
+        from_session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tldr: Option<String>,
+        message: String,
+        timestamp_ms: u64,
+    },
+
     /// The agent accepted a user message: it is in the session's queue and
     /// will be processed. Sent once per `SendMessage` that the daemon acks.
     ///

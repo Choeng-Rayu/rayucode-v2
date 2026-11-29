@@ -454,6 +454,7 @@ where
                     "background_tasks",
                     "swarm_control",
                     "swarm_mutations_v1",
+                    "swarm_live_events",
                     "overnight_v1",
                     "schedules_cron_v1",
                     "mcp_control",

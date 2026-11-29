@@ -455,6 +455,19 @@ pub(super) async fn handle_comm_message(
         } else {
             scope.to_string()
         };
+        let single_target_session = if scope == "dm" {
+            target_sessions.first().cloned()
+        } else {
+            None
+        };
+        let single_target_name = if let Some(ref target_id) = single_target_session {
+            let members = swarm_members.read().await;
+            members
+                .get(target_id)
+                .and_then(|member| member.friendly_name.clone())
+        } else {
+            None
+        };
         record_swarm_event(
             event_history,
             event_counter,
@@ -464,7 +477,11 @@ pub(super) async fn handle_comm_message(
             Some(swarm_id.clone()),
             SwarmEventType::Notification {
                 notification_type: scope_value.clone(),
-                message: truncate_detail(&message, 220),
+                message: truncate_detail(&message, 400),
+                to_session: single_target_session.clone(),
+                to_name: single_target_name.clone(),
+                channel: channel.clone(),
+                tldr: tldr.clone(),
             },
         )
         .await;
@@ -478,7 +495,11 @@ pub(super) async fn handle_comm_message(
                 Some(target_swarm.clone()),
                 SwarmEventType::Notification {
                     notification_type: "cross_swarm_dm".to_string(),
-                    message: truncate_detail(&message, 220),
+                    message: truncate_detail(&message, 400),
+                    to_session: single_target_session,
+                    to_name: single_target_name,
+                    channel: channel.clone(),
+                    tldr: tldr.clone(),
                 },
             )
             .await;

@@ -5271,3 +5271,92 @@ fn fork_session_forwards_exact_boundary_fields_when_supported() {
     assert_eq!(legacy["up_to_message_index"], 2);
     assert_eq!(legacy["up_to_message_id"], "m3");
 }
+
+#[test]
+fn swarm_status_and_swarm_notifications_translate_without_breaking_background_progress() {
+    let mut state = state_with_session();
+
+    // 1. Live swarm_status translates to ApiEvent::SwarmStatus with swarm_id, members, and subagents
+    let status_frames = state.legacy_event_to_api(&json!({
+        "type": "swarm_status",
+        "members": [
+            {
+                "session_id": "worker-1",
+                "friendly_name": "worker-1",
+                "status": "running",
+                "runtime": { "swarm_id": "swm_live" }
+            }
+        ],
+        "subagents": [
+            {
+                "subagent_id": "sub_1",
+                "parent_session_id": "s1",
+                "kind": "subagent",
+                "label": "Audit API",
+                "status": "running"
+            }
+        ]
+    }));
+    assert_eq!(status_frames.len(), 1);
+    match &status_frames[0].event {
+        ApiEvent::SwarmStatus {
+            session_id,
+            swarm_id,
+            members,
+            subagents,
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(swarm_id.as_deref(), Some("swm_live"));
+            assert_eq!(members.len(), 1);
+            assert_eq!(subagents.len(), 1);
+        }
+        other => panic!("expected SwarmStatus, got {other:?}"),
+    }
+
+    // 2. Swarm DM notification translates to ApiEvent::SwarmMessage
+    let dm_frames = state.legacy_event_to_api(&json!({
+        "type": "notification",
+        "from_session": "worker-1",
+        "from_name": "worker-1",
+        "notification_type": {
+            "kind": "message",
+            "scope": "dm",
+            "tldr": "Tests pass"
+        },
+        "message": "DM from worker-1: All 6 retry tests pass."
+    }));
+    assert_eq!(dm_frames.len(), 1);
+    match &dm_frames[0].event {
+        ApiEvent::SwarmMessage {
+            session_id,
+            kind,
+            from_session,
+            from_name,
+            to_session,
+            tldr,
+            message,
+            ..
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(kind, "dm");
+            assert_eq!(from_session, "worker-1");
+            assert_eq!(from_name.as_deref(), Some("worker-1"));
+            assert_eq!(to_session.as_deref(), Some("s1"));
+            assert_eq!(tldr.as_deref(), Some("Tests pass"));
+            assert!(message.contains("All 6 retry tests pass."));
+        }
+        other => panic!("expected SwarmMessage, got {other:?}"),
+    }
+
+    // 3. Background activity notification is NOT misrouted into SwarmMessage
+    let bg_frames = state.legacy_event_to_api(&json!({
+        "type": "notification",
+        "from_session": "s1",
+        "notification_type": {
+            "kind": "message",
+            "scope": "background_activity"
+        },
+        "message": "Background build idle"
+    }));
+    assert!(bg_frames.is_empty());
+}
