@@ -137,8 +137,10 @@ impl App {
             super::helpers::invalidate_git_info_cache();
         }
 
-        // The todo tool rewrites the per-session todo list.
-        if (name == "todo" || name == "todowrite" || name == "todo_write")
+        // The todo tool rewrites the per-session todo list (directly or inside `batch`).
+        let ran_todo_tool = matches!(name.as_str(), "todo" | "todowrite" | "todo_write")
+            || (name == "batch" && batch_input_contains_todo_call(&tool_call.input));
+        if ran_todo_tool
             && let Some(session_id) = self.active_client_session_id().map(str::to_string)
         {
             super::helpers::invalidate_todos_cache(&session_id);
@@ -225,9 +227,50 @@ impl App {
     }
 }
 
+fn is_todo_tool_alias(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "todo" | "todowrite" | "todo_write"
+    )
+}
+
+fn batch_input_contains_todo_call(input: &serde_json::Value) -> bool {
+    let parsed_owned;
+    let root = match input {
+        serde_json::Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                return false;
+            };
+            parsed_owned = parsed;
+            &parsed_owned
+        }
+        other => other,
+    };
+    let calls = match root {
+        serde_json::Value::Array(arr) => arr.as_slice(),
+        serde_json::Value::Object(map) => match map.get("tool_calls").and_then(|v| v.as_array()) {
+            Some(arr) => arr.as_slice(),
+            None => return false,
+        },
+        _ => return false,
+    };
+    calls.iter().any(|call| {
+        call.as_object().is_some_and(|obj| {
+            ["tool", "name", "tool_name"].iter().any(|key| {
+                obj.get(*key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(is_todo_tool_alias)
+            })
+        })
+    })
+}
+
 fn todo_gate_notice(name: &str, output: &str, is_error: bool) -> Option<&'static str> {
-    let name = name.to_ascii_lowercase();
-    if !matches!(name.as_str(), "todo" | "todowrite" | "todo_write") {
+    if !is_todo_tool_alias(name) {
         return None;
     }
 
@@ -357,5 +400,21 @@ mod tests {
         assert!(!ownership.chars().any(|ch| ch.is_ascii_digit()));
         assert!(!feedback.chars().any(|ch| ch.is_ascii_digit()));
         assert!(todo_gate_notice("bash", ownership, true).is_none());
+    }
+
+    #[test]
+    fn batch_input_detects_nested_todo_calls() {
+        assert!(batch_input_contains_todo_call(&serde_json::json!({
+            "tool_calls": [
+                {"tool": "read", "parameters": {"file_path": "a.rs"}},
+                {"tool": "todo", "parameters": {"update": [{"name": "A", "status": "completed"}]}}
+            ]
+        })));
+        assert!(batch_input_contains_todo_call(&serde_json::json!(
+            "[{\"name\":\"todowrite\",\"parameters\":{}}]"
+        )));
+        assert!(!batch_input_contains_todo_call(&serde_json::json!({
+            "tool_calls": [{"tool": "read", "parameters": {"file_path": "a.rs"}}]
+        })));
     }
 }

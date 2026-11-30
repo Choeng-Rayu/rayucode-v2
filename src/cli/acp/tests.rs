@@ -798,6 +798,14 @@ fn event_mapper_emits_thoughts_plans_bash_progress_diffs_and_locations() {
 
     assert_eq!(tool_title("mcp__github__create_issue"), "MCP: github/create_issue");
     assert_eq!(tool_kind("todo_write"), "think");
+    assert_eq!(tool_kind("todowrite"), "think");
+    assert!(is_todo_tool_done("todo", "[]"));
+    assert!(is_todo_tool_done("todowrite", "[]"));
+    assert!(is_todo_tool_done(
+        "batch",
+        "--- [1] read ---\nok\n--- [2] todo ---\n[]"
+    ));
+    assert!(!is_todo_tool_done("batch", "--- [1] read ---\nok"));
 }
 
 #[test]

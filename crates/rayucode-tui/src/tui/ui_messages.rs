@@ -996,8 +996,12 @@ fn parse_todo_tool_output(content: &str) -> Option<ParsedTodoToolOutput> {
     // structured payload parser so a valid todo result still renders as a card.
     let content = strip_todo_tool_output_headers(content);
     let mut todo_stream =
-        serde_json::Deserializer::from_str(content).into_iter::<Vec<crate::todo::TodoItem>>();
-    let todos = todo_stream.next()?.ok()?;
+        serde_json::Deserializer::from_str(content).into_iter::<Vec<serde_json::Value>>();
+    let raw_todos = todo_stream.next()?.ok()?;
+    let todos: Vec<crate::todo::TodoItem> = raw_todos
+        .into_iter()
+        .map(super::todo_changes::parse_display_todo_item)
+        .collect::<Option<Vec<_>>>()?;
     let mut remainder = content.get(todo_stream.byte_offset()..)?.trim_start();
     let plan = if let Some(plan_json) = remainder.strip_prefix("Plan:") {
         let mut plan_stream = serde_json::Deserializer::from_str(plan_json.trim_start())

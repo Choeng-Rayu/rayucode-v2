@@ -1188,18 +1188,7 @@ pub(super) fn get_tool_summary_with_budget(
                 action.to_string()
             }
         }
-        "todo" => {
-            if let Some(count) = tool
-                .input
-                .get("todos")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-            {
-                format!("{} items", count)
-            } else {
-                "todos".to_string()
-            }
-        }
+        "todo" => summarize_todo_tool_input(&tool.input),
         "skill" | "skill_manage" => {
             let action = tool
                 .input
@@ -1806,5 +1795,116 @@ pub(super) fn summarize_batch_running_tools_compact(running: &[ToolCall]) -> Opt
         Some(label)
     } else {
         Some(format!("{} +{}", label, running_sorted.len() - 1))
+    }
+}
+
+fn count_json_items(value: &serde_json::Value) -> Option<usize> {
+    match value {
+        serde_json::Value::Array(arr) => Some(arr.len()),
+        serde_json::Value::Object(_) => Some(1),
+        serde_json::Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "null" {
+                return None;
+            }
+            match serde_json::from_str::<serde_json::Value>(trimmed).ok()? {
+                serde_json::Value::Array(arr) => Some(arr.len()),
+                serde_json::Value::Object(_) => Some(1),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn summarize_todo_tool_input(input: &serde_json::Value) -> String {
+    if let Some(phases_val) = input.get("phases").filter(|v| !v.is_null()) {
+        let parsed = match phases_val {
+            serde_json::Value::Array(arr) => Some(arr.clone()),
+            serde_json::Value::String(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed == "null" {
+                    None
+                } else {
+                    serde_json::from_str::<serde_json::Value>(trimmed)
+                        .ok()
+                        .and_then(|v| v.as_array().cloned())
+                }
+            }
+            _ => None,
+        };
+        if let Some(phases) = parsed {
+            let mut count = 0usize;
+            for phase in &phases {
+                if let Some(lanes) = phase.get("lanes").and_then(|v| v.as_array()) {
+                    for lane in lanes {
+                        count += lane
+                            .get("items")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                    }
+                } else if let Some(items) = phase.get("items").and_then(|v| v.as_array()) {
+                    count += items.len();
+                }
+            }
+            return format!("{count} items");
+        }
+    }
+    if let Some(count) = input
+        .get("todos")
+        .filter(|v| !v.is_null())
+        .and_then(count_json_items)
+    {
+        return format!("{count} items");
+    }
+    let mut parts = Vec::new();
+    for (key, label) in [
+        ("update", "updated"),
+        ("add", "added"),
+        ("remove", "removed"),
+    ] {
+        if let Some(count) = input
+            .get(key)
+            .filter(|v| !v.is_null())
+            .and_then(count_json_items)
+            && count > 0
+        {
+            parts.push(format!("{count} {label}"));
+        }
+    }
+    if !parts.is_empty() {
+        parts.join(", ")
+    } else {
+        "todos".to_string()
+    }
+}
+
+#[cfg(test)]
+mod todo_summary_tests {
+    use super::summarize_todo_tool_input;
+
+    #[test]
+    fn summarizes_phases_shorthand_legacy_and_patches() {
+        assert_eq!(
+            summarize_todo_tool_input(&serde_json::json!({
+                "phases": [{"phase": 1, "lanes": [{"lane": "main", "items": [{"name": "A"}, {"name": "B"}]}]}]
+            })),
+            "2 items"
+        );
+        assert_eq!(
+            summarize_todo_tool_input(&serde_json::json!({
+                "phases": [{"lane": "setup", "items": [{"name": "A"}]}]
+            })),
+            "1 items"
+        );
+        assert_eq!(
+            summarize_todo_tool_input(&serde_json::json!({
+                "update": [{"name": "A", "status": "completed"}],
+                "add": [{"name": "B"}]
+            })),
+            "1 updated, 1 added"
+        );
+        assert_eq!(summarize_todo_tool_input(&serde_json::json!({})), "todos");
     }
 }

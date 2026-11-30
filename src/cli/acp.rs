@@ -2285,8 +2285,12 @@ impl AcpRuntime {
                 other => {
                     let is_todo_done = matches!(
                         &other,
-                        ServerEvent::ToolDone { name, error: None, .. }
-                            if matches!(name.as_str(), "todo" | "todo_write")
+                        ServerEvent::ToolDone {
+                            name,
+                            output,
+                            error: None,
+                            ..
+                        } if is_todo_tool_done(name, output)
                     );
                     for update in mapper.map_event(other) {
                         self.write_notification(
@@ -3498,7 +3502,7 @@ fn tool_title(name: &str) -> String {
         "edit" | "multiedit" | "patch" | "apply_patch" | "replace" => "Editing files".to_string(),
         "agentgrep" | "grep" | "glob" | "ls" => "Searching workspace".to_string(),
         "webfetch" | "websearch" => "Fetching web content".to_string(),
-        "todo" | "todo_write" => "Updating plan".to_string(),
+        "todo" | "todo_write" | "todowrite" => "Updating plan".to_string(),
         other => other.replace('_', " "),
     }
 }
@@ -3512,9 +3516,37 @@ pub(crate) fn tool_kind(name: &str) -> &'static str {
         "bash" | "bg" | "selfdev" => "execute",
         "agentgrep" | "grep" | "glob" | "ls" | "session_search" | "conversation_search" => "search",
         "webfetch" | "websearch" | "codesearch" => "fetch",
-        "todo" | "todo_write" => "think",
+        "todo" | "todo_write" | "todowrite" => "think",
         _ => "other",
     }
+}
+
+pub(crate) fn is_todo_tool_done(name: &str, output: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "todo" | "todo_write" | "todowrite") {
+        return true;
+    }
+    if lower == "batch" {
+        return output.lines().any(|line| {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix("--- [")
+                .and_then(|s| s.strip_suffix(" ---"))
+            else {
+                return false;
+            };
+            let Some((digits, tool_name)) = rest.split_once("] ") else {
+                return false;
+            };
+            !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
+                && matches!(
+                    tool_name.trim().to_ascii_lowercase().as_str(),
+                    "todo" | "todo_write" | "todowrite"
+                )
+        });
+    }
+    false
 }
 
 pub(crate) async fn run_acp_command(

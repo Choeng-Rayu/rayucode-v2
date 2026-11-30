@@ -2355,6 +2355,37 @@ fn parse_todo_tool_output_accepts_timestamp_only_header() {
 }
 
 #[test]
+fn parse_todo_tool_output_accepts_public_name_description_output() {
+    let content = serde_json::json!([
+        {
+            "name": "Implement fix",
+            "description": "Update shared engine",
+            "status": "in_progress",
+            "priority": "high",
+            "stage": 1,
+            "group": "engine",
+            "lane_dependencies": ["Inspect"]
+        }
+    ])
+    .to_string();
+
+    let parsed = parse_todo_tool_output(&content).expect("public todo output should parse");
+    assert_eq!(parsed.todos.len(), 1);
+    assert_eq!(parsed.todos[0].content, "Implement fix");
+    assert_eq!(parsed.todos[0].id, "Implement fix");
+    assert_eq!(
+        parsed.todos[0].details.as_deref(),
+        Some("Update shared engine")
+    );
+    assert_eq!(parsed.todos[0].stage, Some(1));
+    assert_eq!(parsed.todos[0].group.as_deref(), Some("engine"));
+    assert_eq!(
+        parsed.todos[0].lane_after,
+        Some(vec!["Inspect".to_string()])
+    );
+}
+
+#[test]
 fn unbiased_visual_prompt_retry_renders_complete_feedback_change() {
     const PROMPT: &str = "can you make a pelican riding a bike animation in html and vanillia js ";
     const INITIAL_FEEDBACK: &str = "Open the page in a browser, inspect runtime errors, and verify animation state changes over time.";
