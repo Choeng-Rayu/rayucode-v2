@@ -20,8 +20,20 @@ impl Agent {
     pub(crate) const MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS: u32 = 5;
     const SEQUENTIAL_TOOL_ROUNDS_BEFORE_BATCH_NUDGE: u32 = 3;
     const BATCH_NUDGE: &str = "<system-reminder>Several tool calls have been made one at a time. If the next independent operations can run concurrently, use the batch tool instead of making more sequential calls. Keep sequential calls when one result is required to decide the next operation.</system-reminder>";
-    const TOOL_CALLS_BEFORE_TODO_NUDGE: usize = 20;
-    const TODO_NUDGE: &str = "<system-reminder>Many tool calls have been made but this session has no todos. Use the todo tool to plan and track this task.</system-reminder>";
+    pub(super) const TOOL_CALLS_BEFORE_TODO_NUDGE: usize = 20;
+    pub(super) const TODO_NUDGE: &str = "<system-reminder>Many tool calls have been made but this session has no todos. Use the todo tool to plan and track this task, e.g. {\"phases\":[{\"phase\":1,\"lanes\":[{\"lane\":\"main\",\"items\":[{\"name\":\"...\",\"status\":\"pending\",\"priority\":\"high\",\"confidence\":\"plausible\"}]}]}]}.</system-reminder>";
+
+    pub(super) fn should_inject_todo_nudge(
+        todo_nudge_sent: bool,
+        turn_tool_calls: usize,
+        todo_tool_available: bool,
+        todos_empty: bool,
+    ) -> bool {
+        !todo_nudge_sent
+            && turn_tool_calls > Self::TOOL_CALLS_BEFORE_TODO_NUDGE
+            && todo_tool_available
+            && todos_empty
+    }
     fn update_sequential_tool_rounds(current: u32, tool_count: usize, used_batch: bool) -> u32 {
         if tool_count == 1 && !used_batch {
             current.saturating_add(1)
@@ -154,13 +166,14 @@ impl Agent {
                 batch_nudge_pending = false;
                 sequential_single_tool_rounds = 0;
             }
-            if !todo_nudge_sent
-                && turn_tool_calls > Self::TOOL_CALLS_BEFORE_TODO_NUDGE
-                && tools.iter().any(|tool| tool.name == "todo")
-                && crate::todo::load_todos(&self.session.id)
+            if Self::should_inject_todo_nudge(
+                todo_nudge_sent,
+                turn_tool_calls,
+                tools.iter().any(|tool| tool.name == "todo"),
+                crate::todo::load_todos(&self.session.id)
                     .map(|t| t.is_empty())
-                    .unwrap_or(false)
-            {
+                    .unwrap_or(false),
+            ) {
                 messages_with_memory.push(Message::user(Self::TODO_NUDGE));
                 todo_nudge_sent = true;
             }

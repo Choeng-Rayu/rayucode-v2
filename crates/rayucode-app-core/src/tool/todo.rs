@@ -393,7 +393,8 @@ fn apply_todo_patch(mut input: Value, stored: impl FnOnce() -> Value) -> Result<
                     .filter(|value| !value.is_null())
                     .ok_or_else(|| {
                         anyhow::anyhow!(
-                            "added todo needs {public}, or an after todo with membership"
+                            "added todo needs {public}, or an after todo with membership \
+                             (pass `phase: 1` and `lane: \"main\"`, or `after: \"<existing name>\"` to inherit both)"
                         )
                     })?;
                 fields.insert(canonical.to_string(), value.clone());
@@ -498,7 +499,7 @@ fn validate_membership(fields: &serde_json::Map<String, Value>) -> Result<()> {
                     .as_u64()
                     .is_some_and(|phase| phase > 0 && phase <= u32::MAX as u64)
                 {
-                    bail!("phase must be a positive integer");
+                    bail!("phase must be a positive integer (>= 1)");
                 }
             } else if !value.as_str().is_some_and(|lane| !lane.trim().is_empty()) {
                 bail!("lane must be a nonempty string");
@@ -522,27 +523,57 @@ fn flatten_phases(input: &mut Value) -> Result<()> {
     {
         bail!("send phases or legacy todos or incremental edits, not both");
     }
-    let phases = phases
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("phases must be an array"))?;
+    let phases = match phases {
+        Value::Array(phases) => phases,
+        Value::String(raw) => {
+            let detail = match serde_json::from_str::<Value>(raw.trim()) {
+                Ok(_) => "JSON string did not decode to an array".to_string(),
+                Err(err) => format!("invalid/truncated JSON string: {err}"),
+            };
+            bail!(
+                "phases must be an array ({detail}); expected e.g. \
+                 [{{\"phase\":1,\"lanes\":[{{\"lane\":\"main\",\"items\":[...]}}]}}]"
+            );
+        }
+        _ => {
+            bail!(
+                "phases must be an array of {{\"phase\":1,\"lanes\":[{{\"lane\":\"main\",\"items\":[...]}}]}} objects"
+            );
+        }
+    };
     let mut phase_ids = std::collections::HashSet::new();
     let mut item_ids = std::collections::HashSet::new();
     let mut todos = Vec::new();
     for phase in phases {
         let phase = phase
             .as_object()
-            .ok_or_else(|| anyhow::anyhow!("phase must be an object"))?;
-        if phase
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "phase must be an object like {{\"phase\":1,\"lanes\":[{{\"lane\":\"main\",\"items\":[...]}}]}}"
+                )
+            })?;
+        let mut unexpected_phase_keys: Vec<&str> = phase
             .keys()
-            .any(|key| !["phase", "lanes"].contains(&key.as_str()))
-        {
-            bail!("unexpected phase field");
+            .map(String::as_str)
+            .filter(|key| !["phase", "lanes"].contains(key))
+            .collect();
+        if !unexpected_phase_keys.is_empty() {
+            unexpected_phase_keys.sort_unstable();
+            bail!(
+                "unexpected phase field(s): {}; each phase object only allows \"phase\" (positive integer) \
+                 and \"lanes\" ([{{\"lane\":\"main\",\"items\":[...]}}])",
+                unexpected_phase_keys.join(", ")
+            );
         }
         let number = phase
             .get("phase")
             .and_then(Value::as_u64)
             .filter(|n| *n > 0 && *n <= u32::MAX as u64)
-            .ok_or_else(|| anyhow::anyhow!("phase must be a positive integer"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "phase must be a positive integer (>= 1), e.g. {{\"phase\":1,\"lanes\":[...]}}"
+                )
+            })?;
         if !phase_ids.insert(number) {
             bail!("duplicate phase {number}");
         }
@@ -550,17 +581,31 @@ fn flatten_phases(input: &mut Value) -> Result<()> {
             .get("lanes")
             .and_then(Value::as_array)
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("phase needs nonempty lanes"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "phase needs nonempty lanes array, e.g. {{\"phase\":{number},\"lanes\":[{{\"lane\":\"main\",\"items\":[...]}}]}}"
+                )
+            })?;
         let mut lane_ids = std::collections::HashSet::new();
         for lane in lanes {
             let lane = lane
                 .as_object()
-                .ok_or_else(|| anyhow::anyhow!("lane must be an object"))?;
-            if lane
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "lane must be an object like {{\"lane\":\"main\",\"items\":[...]}}"
+                    )
+                })?;
+            let mut unexpected_lane_keys: Vec<&str> = lane
                 .keys()
-                .any(|key| !["lane", "items", "after", "owner"].contains(&key.as_str()))
-            {
-                bail!("unexpected lane field");
+                .map(String::as_str)
+                .filter(|key| !["lane", "items", "after", "owner"].contains(key))
+                .collect();
+            if !unexpected_lane_keys.is_empty() {
+                unexpected_lane_keys.sort_unstable();
+                bail!(
+                    "unexpected lane field(s): {}; each lane object only allows \"lane\", \"items\", \"dependencies\", and \"owner\"",
+                    unexpected_lane_keys.join(", ")
+                );
             }
             let name = lane
                 .get("lane")
@@ -1268,8 +1313,9 @@ impl Tool for TodoTool {
         // deliberately handwritten. Never generate it from gate constants or
         // interpolate private thresholds, because that would teach the model
         // how to target the evaluator instead of reporting an honest assessment.
-        "Use the todo tool very frequently. Read/update todos and goal assessments. \
-         Initialize with phases, then patch by unique task name. \
+        "Use the todo tool very frequently. Read ({}), initialize with phases, or patch by unique task name. \
+         Init: {\"phases\":[{\"phase\":1,\"lanes\":[{\"lane\":\"main\",\"items\":[{\"name\":\"...\",\"status\":\"pending\",\"priority\":\"high\",\"confidence\":\"plausible\"}]}]}]}. \
+         Patch: {\"update\":[{\"name\":\"...\",\"status\":\"in_progress\"}]} or {\"add\":[{\"name\":\"...\",\"phase\":1,\"lane\":\"main\",\"status\":\"pending\",\"priority\":\"high\",\"confidence\":\"plausible\"}]} (or \"after\":\"<name>\" instead of phase/lane). \
          Keep status current. Phases are sequential, lanes parallel, items ordered. \
          Block only for an indispensable action by someone else with no safe workaround: \
          name who must do what and why you cannot proceed. Uncertainty, task size, and \
@@ -1493,7 +1539,7 @@ impl Tool for TodoTool {
         item["additionalProperties"] = json!(false);
         schema["properties"]["phases"] = json!({
             "type": "array",
-            "description": "Replace entire plan; [] clears. Prefer patches after initialization.",
+            "description": "Replace entire plan; [] clears. Each phase needs phase (1+) and lanes:[{lane,items:[...]}]. Prefer patches after init.",
             "items": {"type": "object", "required": ["phase", "lanes"], "additionalProperties": false,
                 "properties": {"phase": {"type": "integer", "minimum": 1}, "lanes": {
                     "type": "array", "minItems": 1, "items": {"type": "object", "required": ["lane", "items"], "additionalProperties": false,
@@ -1509,7 +1555,7 @@ impl Tool for TodoTool {
                 }}}
         });
         schema["properties"]["add"]["description"] =
-            json!("Specify phase/lane or inherit from after.");
+            json!("Include phase & lane (e.g. phase:1, lane:\"main\"), or after:\"<existing name>\" to inherit both.");
         schema
     }
 

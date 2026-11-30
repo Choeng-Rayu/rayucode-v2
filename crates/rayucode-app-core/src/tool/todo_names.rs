@@ -11,20 +11,151 @@ const NULL_CLEARS: &[&str] = &[
     "waiting_on",
 ];
 
+fn parse_positive_phase_string(value: &mut Value) {
+    if let Value::String(raw) = value {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.chars().all(|c| c.is_ascii_digit())
+            && let Ok(parsed) = trimmed.parse::<u64>()
+            && parsed > 0
+            && parsed <= u32::MAX as u64
+        {
+            *value = json!(parsed);
+        }
+    }
+}
+
+/// Normalize unambiguous model shorthands inside `phases` before name lookup
+/// and structural validation run:
+/// - stringified JSON phase/lane objects
+/// - stringified positive integers like `"phase": "1"`
+/// - `{"lanes": [...]}` missing `"phase"` (assigned the next sequential phase)
+/// - single-lane shorthand `{"lane": "...", "items": [...]}` (with or without
+///   `"phase"`), wrapped into `{"phase": N, "lanes": [{...}]}`
+fn normalize_phase_shorthands(phases: &mut Vec<Value>) {
+    const SHORTHAND_KEYS: &[&str] = &["phase", "lane", "items", "dependencies", "after", "owner"];
+    let mut normalized: Vec<(Value, bool)> = Vec::with_capacity(phases.len());
+    let mut next_phase = 1u64;
+
+    for mut entry in std::mem::take(phases) {
+        if let Value::String(raw) = &entry
+            && let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(raw.trim())
+        {
+            entry = parsed;
+        }
+        let Some(fields) = entry.as_object_mut() else {
+            normalized.push((entry, false));
+            continue;
+        };
+        if let Some(phase) = fields.get_mut("phase") {
+            parse_positive_phase_string(phase);
+        }
+
+        if fields.contains_key("lanes") {
+            if let Some(lanes) = fields.get_mut("lanes").and_then(Value::as_array_mut) {
+                for lane in lanes {
+                    if let Value::String(raw) = lane
+                        && let Ok(parsed @ Value::Object(_)) =
+                            serde_json::from_str::<Value>(raw.trim())
+                    {
+                        *lane = parsed;
+                    }
+                }
+            }
+            if !fields.contains_key("phase")
+                && fields.len() == 1
+                && fields
+                    .get("lanes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|lanes| !lanes.is_empty())
+            {
+                fields.insert("phase".into(), json!(next_phase));
+                next_phase = next_phase.saturating_add(1);
+            } else if let Some(n) = fields
+                .get("phase")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+            {
+                next_phase = next_phase.max(n.saturating_add(1));
+            }
+            normalized.push((entry, false));
+            continue;
+        }
+
+        if fields.contains_key("lane")
+            && fields.contains_key("items")
+            && fields
+                .keys()
+                .all(|key| SHORTHAND_KEYS.contains(&key.as_str()))
+        {
+            let mut lane_fields = std::mem::take(fields);
+            let explicit_phase = lane_fields.remove("phase");
+            let has_explicit_phase = explicit_phase.is_some();
+            let phase_value = match explicit_phase {
+                Some(value) => {
+                    if let Some(n) = value
+                        .as_u64()
+                        .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+                    {
+                        next_phase = next_phase.max(n.saturating_add(1));
+                    }
+                    value
+                }
+                None => {
+                    let assigned = next_phase;
+                    next_phase = next_phase.saturating_add(1);
+                    json!(assigned)
+                }
+            };
+            let lane_obj = Value::Object(lane_fields);
+            if has_explicit_phase
+                && let Some(n) = phase_value
+                    .as_u64()
+                    .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+                && let Some((prev_entry, true)) = normalized.last_mut()
+                && prev_entry.get("phase").and_then(Value::as_u64) == Some(n)
+                && let Some(lanes) = prev_entry.get_mut("lanes").and_then(Value::as_array_mut)
+            {
+                lanes.push(lane_obj);
+                continue;
+            }
+            let mut phase_obj = serde_json::Map::new();
+            phase_obj.insert("phase".into(), phase_value);
+            phase_obj.insert("lanes".into(), Value::Array(vec![lane_obj]));
+            normalized.push((Value::Object(phase_obj), has_explicit_phase));
+            continue;
+        }
+
+        if let Some(n) = fields
+            .get("phase")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0 && *n <= u32::MAX as u64)
+        {
+            next_phase = next_phase.max(n.saturating_add(1));
+        }
+        normalized.push((entry, false));
+    }
+
+    *phases = normalized.into_iter().map(|(value, _)| value).collect();
+}
+
 pub(super) fn normalize_containers(input: &mut Value) {
     *input = normalize_todo_input(std::mem::take(input));
     // A stringified `phases` (including the literal "null") is the same
     // provider quirk `normalize_todo_input` already absorbs for `todos`.
-    if let Some(phases) = input.get_mut("phases")
-        && let Value::String(raw) = phases
-    {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            *phases = Value::Null;
-        } else if let Ok(parsed @ (Value::Array(_) | Value::Null)) =
-            serde_json::from_str::<Value>(trimmed)
-        {
-            *phases = parsed;
+    if let Some(phases) = input.get_mut("phases") {
+        if let Value::String(raw) = phases {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                *phases = Value::Null;
+            } else if let Ok(parsed @ (Value::Array(_) | Value::Null)) =
+                serde_json::from_str::<Value>(trimmed)
+            {
+                *phases = parsed;
+            }
+        }
+        if let Some(entries) = phases.as_array_mut() {
+            normalize_phase_shorthands(entries);
         }
     }
     for key in ["update", "add", "remove"] {
@@ -56,6 +187,11 @@ pub(super) fn normalize_containers(input: &mut Value) {
                     fields.retain(|key, value| {
                         !value.is_null() || NULL_CLEARS.contains(&key.as_str())
                     });
+                    for phase_key in ["phase", "stage", "wave"] {
+                        if let Some(phase) = fields.get_mut(phase_key) {
+                            parse_positive_phase_string(phase);
+                        }
+                    }
                 }
             }
         }
@@ -74,11 +210,36 @@ fn task_name(todo: &Value) -> Option<&str> {
     todo.get("content").and_then(Value::as_str)
 }
 
+fn format_existing_names_hint(todos: &[Value]) -> String {
+    const MAX_SHOWN: usize = 8;
+    let names: Vec<&str> = todos.iter().filter_map(task_name).collect();
+    if names.is_empty() {
+        return " (todo list is empty; initialize with phases first)".to_string();
+    }
+    let shown: Vec<String> = names
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|name| format!("{name:?}"))
+        .collect();
+    let extra = if names.len() > MAX_SHOWN {
+        format!(", ... (+{} more)", names.len() - MAX_SHOWN)
+    } else {
+        String::new()
+    };
+    format!(
+        "; existing names: [{}{extra}] (use exact name or call todo({{}}) to inspect)",
+        shown.join(", ")
+    )
+}
+
 fn resolve_name(todos: &[Value], name: &str) -> Result<String> {
     let mut matches = todos.iter().filter(|todo| task_name(todo) == Some(name));
-    let todo = matches
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("unknown todo name {name:?}"))?;
+    let todo = matches.next().ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown todo name {name:?}{}",
+            format_existing_names_hint(todos)
+        )
+    })?;
     if matches.next().is_some() {
         bail!("ambiguous todo name {name:?}; task names must be unique within the plan");
     }
@@ -308,7 +469,9 @@ fn validate_unique_names(todos: &[Value]) -> Result<()> {
             .filter(|name| !name.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("todo name must be nonempty"))?;
         if !names.insert(name) {
-            bail!("duplicate todo name {name:?}; names must be unique within the plan")
+            bail!(
+                "duplicate todo name {name:?}; names must be unique within the plan (use `update` to modify an existing task instead of `add`)"
+            )
         }
     }
     Ok(())

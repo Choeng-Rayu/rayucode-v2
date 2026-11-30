@@ -235,10 +235,11 @@ pub(crate) fn assignment_brief(
 
 fn lane_brief(lane: &[TodoItem]) -> String {
     let mut brief = String::from(
-        "Your todo list is this lane, in order. It stays in sync with the coordinator: \
-         update it with the todo tool as you work (mark items in progress and done, add \
-         details, split or add steps). Keep to this lane; message the coordinator for \
-         anything outside it.\n",
+        "Your todo list is this lane, in order, and these tasks are already seeded in your todo tool. \
+         It stays in sync with the coordinator: patch existing tasks with `todo` `update` using each exact \
+         task name shown before `:` (do not re-`add` them; call `todo({})` if unsure of exact names, and use \
+         `add` only for new subtasks with `after: \"<existing name>\"`). Mark items `in_progress` and \
+         `completed` as you work. Keep to this lane; message the coordinator for anything outside it.\n",
     );
     for todo in lane {
         brief.push_str(&format!("- [{}] {}", todo.status, todo.content));
@@ -852,6 +853,8 @@ mod tests {
         let lane = crate::todo::stages::lane_todos_for_worker(&todos, "lane:1:parser");
         let brief = lane_brief(&lane);
         assert!(brief.starts_with("Your todo list is this lane"), "{brief}");
+        assert!(brief.contains("already seeded"), "{brief}");
+        assert!(brief.contains("do not re-`add` them"), "{brief}");
         assert!(brief.contains("- [pending] task p1\n"), "{brief}");
         assert!(
             brief.ends_with("- [pending] task p2: touch src/lexer.rs"),

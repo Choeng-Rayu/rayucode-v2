@@ -59,6 +59,8 @@ impl Agent {
         let mut empty_post_tool_continuations = 0u32;
         let mut fable_guardrail_reconsiderations = 0u32;
         let mut consecutive_malformed_tool_rounds = 0u32;
+        let mut turn_tool_calls = 0usize;
+        let mut todo_nudge_sent = false;
         let mut turn_rayu_credits = rayucode_message_types::RayuCreditsAccumulator::new();
         let mut pending_unpersisted_rayu_credits =
             rayucode_message_types::RayuCreditsAccumulator::new();
@@ -190,6 +192,19 @@ impl Agent {
                     cache_signature_messages.push(memory_msg.clone());
                 }
                 messages_with_memory.push(memory_msg);
+            }
+            if Self::should_inject_todo_nudge(
+                todo_nudge_sent,
+                turn_tool_calls,
+                tools.iter().any(|tool| tool.name == "todo"),
+                crate::todo::load_todos(&self.session.id)
+                    .map(|t| t.is_empty())
+                    .unwrap_or(false),
+            ) {
+                let todo_nudge_msg = Message::user(Self::TODO_NUDGE);
+                ephemeral_signature_messages.push(todo_nudge_msg.clone());
+                messages_with_memory.push(todo_nudge_msg);
+                todo_nudge_sent = true;
             }
             logging::info(&format!(
                 "API call starting: {} messages, {} tools",
@@ -1553,6 +1568,7 @@ impl Agent {
 
             // Execute tools and add results
             let tool_count = tool_calls.len();
+            turn_tool_calls += tool_count;
             let mut malformed_calls: Vec<MalformedToolCallInfo> = Vec::new();
             let mut executed_valid_call = false;
             let mut tool_results_dirty = false;

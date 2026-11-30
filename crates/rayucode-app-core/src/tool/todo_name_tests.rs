@@ -378,3 +378,146 @@ fn null_filled_strict_schema_edits_behave_like_omitted_fields() {
     assert_eq!(added[2]["stage"], before[1]["stage"]);
     assert_eq!(added[2]["group"], before[1]["group"]);
 }
+
+#[test]
+fn phase_shorthands_normalize_missing_lanes_wrapper_and_phase_numbers() {
+    // 1) Missing `lanes` wrapper and omitted `phase` -> sequential phases 1, 2
+    let no_lanes = parsed(create(json!({
+        "phases": [
+            {"lane": "setup", "items": [named("Init")]},
+            {"lane": "verify", "items": [named("Test")]}
+        ]
+    })));
+    assert_eq!(no_lanes.len(), 2);
+    assert_eq!(no_lanes[0].stage, Some(1));
+    assert_eq!(no_lanes[0].group.as_deref(), Some("setup"));
+    assert_eq!(no_lanes[0].content, "Init");
+    assert_eq!(no_lanes[1].stage, Some(2));
+    assert_eq!(no_lanes[1].group.as_deref(), Some("verify"));
+    assert_eq!(no_lanes[1].content, "Test");
+
+    // 2) Adjacent shorthand entries with the same explicit `phase` merge lanes
+    let same_phase = parsed(create(json!({
+        "phases": [
+            {"phase": 1, "lane": "backend", "items": [named("API")]},
+            {"phase": 1, "lane": "frontend", "items": [named("UI")]}
+        ]
+    })));
+    assert_eq!(same_phase.len(), 2);
+    assert_eq!(same_phase[0].stage, Some(1));
+    assert_eq!(same_phase[0].group.as_deref(), Some("backend"));
+    assert_eq!(same_phase[1].stage, Some(1));
+    assert_eq!(same_phase[1].group.as_deref(), Some("frontend"));
+
+    // 3) Omitted `phase` when `lanes` is present -> defaults to sequential phase 1
+    let missing_phase = parsed(create(json!({
+        "phases": [{"lanes": [{"lane": "main", "items": [named("Only")]}]}]
+    })));
+    assert_eq!(missing_phase.len(), 1);
+    assert_eq!(missing_phase[0].stage, Some(1));
+    assert_eq!(missing_phase[0].group.as_deref(), Some("main"));
+
+    // 4) Stringified positive integer `phase` on both `phases` and `add`
+    let initial = create(json!({
+        "phases": [{"phase": "2", "lanes": [{"lane": "main", "items": [named("First")]}]}]
+    }));
+    let added = parsed(patch(
+        json!({"add": [{"name": "Second", "phase": "2", "lane": "main", "status": "pending", "priority": "high"}]}),
+        &initial,
+    ));
+    assert_eq!(added.len(), 2);
+    assert_eq!(added[0].stage, Some(2));
+    assert_eq!(added[1].stage, Some(2));
+}
+
+#[test]
+fn shorthand_still_rejects_invalid_phase_duplicate_lanes_and_unknown_keys() {
+    let bad_phase = apply_todo_patch(
+        json!({"phases": [{"phase": 0, "lane": "x", "items": [named("A")]}]}),
+        || json!([]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(bad_phase.contains("phase must be a positive integer"), "{bad_phase}");
+
+    let dup_lane = apply_todo_patch(
+        json!({
+            "phases": [
+                {"phase": 1, "lane": "x", "items": [named("A")]},
+                {"phase": 1, "lane": "x", "items": [named("B")]}
+            ]
+        }),
+        || json!([]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(dup_lane.contains("duplicate lane"), "{dup_lane}");
+
+    let unknown_key = apply_todo_patch(
+        json!({"phases": [{"lane": "x", "items": [named("A")], "bogus": true}]}),
+        || json!([]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(unknown_key.contains("unexpected phase field"), "{unknown_key}");
+    assert!(unknown_key.contains("bogus"), "{unknown_key}");
+}
+
+#[test]
+fn todo_errors_include_actionable_recovery_hints() {
+    let truncated = apply_todo_patch(
+        json!({"phases": "[{\"phase\":1,\"lanes\":[{\"lane\":\"main\""}),
+        || json!([]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(truncated.contains("phases must be an array"), "{truncated}");
+    assert!(truncated.contains("invalid/truncated JSON string"), "{truncated}");
+
+    let bad_lane_key = apply_todo_patch(
+        json!({"phases": [{"phase": 1, "lanes": [{"lane": "x", "items": [named("A")], "extra": 1}]}]}),
+        || json!([]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(bad_lane_key.contains("unexpected lane field"), "{bad_lane_key}");
+    assert!(bad_lane_key.contains("extra"), "{bad_lane_key}");
+    assert!(bad_lane_key.contains("dependencies"), "{bad_lane_key}");
+
+    let stored = create(hierarchy(vec![named("Implement"), named("Test")]));
+    let missing_membership = apply_todo_patch(
+        json!({"add": [{"name": "Ship", "status": "pending", "priority": "high"}]}),
+        || stored["todos"].clone(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(missing_membership.contains("added todo needs phase"), "{missing_membership}");
+    assert!(missing_membership.contains("after:"), "{missing_membership}");
+
+    let unknown_nonempty = apply_todo_patch(
+        json!({"update": [{"name": "Typo", "status": "completed"}]}),
+        || stored["todos"].clone(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(unknown_nonempty.contains("unknown todo name \"Typo\""), "{unknown_nonempty}");
+    assert!(unknown_nonempty.contains("\"Implement\""), "{unknown_nonempty}");
+    assert!(unknown_nonempty.contains("\"Test\""), "{unknown_nonempty}");
+
+    let unknown_empty = apply_todo_patch(
+        json!({"update": [{"name": "Typo", "status": "completed"}]}),
+        || json!([]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(unknown_empty.contains("todo list is empty"), "{unknown_empty}");
+
+    let duplicate = apply_todo_patch(
+        json!({"add": [{"name": "Implement", "phase": 1, "lane": "work", "status": "pending", "priority": "high"}]}),
+        || stored["todos"].clone(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(duplicate.contains("duplicate todo name"), "{duplicate}");
+    assert!(duplicate.contains("use `update`"), "{duplicate}");
+}

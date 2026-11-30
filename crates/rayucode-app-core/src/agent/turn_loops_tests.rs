@@ -97,3 +97,40 @@ fn pending_nudge_is_injected_only_when_batch_is_available() {
     assert!(Agent::BATCH_NUDGE.contains("use the batch tool"));
     assert!(Agent::BATCH_NUDGE.contains("result is required"));
 }
+
+#[test]
+fn todo_nudge_fires_once_after_threshold_when_todos_empty() {
+    let over_threshold = Agent::TOOL_CALLS_BEFORE_TODO_NUDGE + 1;
+    assert!(Agent::should_inject_todo_nudge(
+        false,
+        over_threshold,
+        true,
+        true
+    ));
+    assert!(!Agent::should_inject_todo_nudge(
+        true,
+        over_threshold,
+        true,
+        true
+    ));
+    assert!(!Agent::should_inject_todo_nudge(
+        false,
+        Agent::TOOL_CALLS_BEFORE_TODO_NUDGE,
+        true,
+        true
+    ));
+    assert!(!Agent::should_inject_todo_nudge(
+        false,
+        over_threshold,
+        false,
+        true
+    ));
+    assert!(!Agent::should_inject_todo_nudge(
+        false,
+        over_threshold,
+        true,
+        false
+    ));
+    assert!(Agent::TODO_NUDGE.contains("\"phases\""));
+    assert!(Agent::TODO_NUDGE.contains("\"lanes\""));
+}

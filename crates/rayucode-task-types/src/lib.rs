@@ -212,6 +212,8 @@ macro_rules! semantic_state {
         }
 
         impl $name {
+            pub const LABELS: &'static [&'static str] = &[$( $label ),+];
+
             pub fn as_str(&self) -> &'static str {
                 match self {
                     $( Self::$variant => $label, )+
@@ -269,8 +271,13 @@ macro_rules! semantic_state {
                             }
                         }
                         Err(D::Error::custom(format!(
-                            concat!("invalid ", stringify!($name), " state: {}"),
-                            raw
+                            concat!(
+                                "invalid ",
+                                stringify!($name),
+                                " state: {} (expected one of: {})"
+                            ),
+                            raw,
+                            Self::LABELS.join(", ")
                         )))
                     }
                     serde_json::Value::Number(num) => {
@@ -1008,6 +1015,18 @@ mod semantic_state_tests {
         assert_eq!(json["difficulty"], "involved");
         assert_eq!(json["autonomy"], "proactive");
         assert!(json.get("end_to_end_ownership").is_none());
+    }
+
+    #[test]
+    fn invalid_semantic_state_error_lists_valid_values() {
+        let err = serde_json::from_str::<ConfidenceState>(r#""high""#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid ConfidenceState state: high"), "{err}");
+        assert!(
+            err.contains("speculative, plausible, validated, verified"),
+            "{err}"
+        );
     }
 
     #[test]
