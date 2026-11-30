@@ -153,6 +153,23 @@ done <<<"$RAYU_HOOK_TOUCHED_PATHS"
 exit 0
 ```
 
+### Repo contract hook
+
+`scripts/hooks/engine-contract-check.sh` in this repository is a
+`post_tool_feedback` hook that reminds the agent of the multi-product engine
+contract (CLI/TUI, Desktop, VS Code, plus rayu-backend and rayu-gateway-rust)
+when it edits protocol, shared package, CLI flag, service, or release files.
+Hooks are global, so the script locates its own repo and ignores everything
+outside it. It prints the full checklist once per session per area and a
+one-line reminder after that.
+
+```toml
+[hooks]
+post_tool_feedback = ["~/rayu/rayucode-v2/scripts/hooks/engine-contract-check.sh"]
+```
+
+See `docs/ECOSYSTEM.md` for the contract itself.
+
 ## Gate hook: `pre_tool`
 
 `pre_tool` runs **synchronously before every tool call** and can block it:
