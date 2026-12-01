@@ -94,6 +94,19 @@ impl Agent {
             if crate::tool::permission_gate::take_tools_invalidated(&self.session.id) {
                 self.invalidate_sdk_tools();
             }
+            // Plan and Orchestrator hide edit/command tools. Tell the model
+            // once per change, as a transcript reminder so the cached system
+            // prompt is untouched.
+            if let Some(notice) = crate::tool::permission_gate::take_mode_notice(&self.session.id) {
+                self.add_message_with_display_role(
+                    Role::User,
+                    vec![ContentBlock::Text {
+                        text: format!("<system-reminder>\n{notice}\n</system-reminder>"),
+                        cache_control: None,
+                    }],
+                    Some(crate::session::StoredDisplayRole::System),
+                );
+            }
             // Start provider transport setup before deriving and potentially
             // compacting the request history. This is the first point where the
             // stable request settings are available.
@@ -1459,10 +1472,9 @@ impl Agent {
                     }
                     NoToolCallOutcome::ContinueWithoutEvent => continue,
                     NoToolCallOutcome::ContinueWithSoftInterrupt { injected, point } => {
-                        if injected
-                            .iter()
-                            .any(|item| item.source == rayucode_agent_runtime::SoftInterruptSource::User)
-                        {
+                        if injected.iter().any(|item| {
+                            item.source == rayucode_agent_runtime::SoftInterruptSource::User
+                        }) {
                             turn_rayu_credits.reset();
                             pending_unpersisted_rayu_credits.reset();
                             self.last_turn_rayu_credits = None;
@@ -1533,10 +1545,9 @@ impl Agent {
                     // === INJECTION POINT D: After provider-handled tools, before next API call ===
                     let injected = self.inject_soft_interrupts();
                     if !injected.is_empty() {
-                        if injected
-                            .iter()
-                            .any(|item| item.source == rayucode_agent_runtime::SoftInterruptSource::User)
-                        {
+                        if injected.iter().any(|item| {
+                            item.source == rayucode_agent_runtime::SoftInterruptSource::User
+                        }) {
                             turn_rayu_credits.reset();
                             pending_unpersisted_rayu_credits.reset();
                             self.last_turn_rayu_credits = None;
@@ -1574,10 +1585,9 @@ impl Agent {
                     let tools_remaining = tool_count - tool_index;
                     let injected = self.inject_soft_interrupts();
                     if !injected.is_empty() {
-                        if injected
-                            .iter()
-                            .any(|item| item.source == rayucode_agent_runtime::SoftInterruptSource::User)
-                        {
+                        if injected.iter().any(|item| {
+                            item.source == rayucode_agent_runtime::SoftInterruptSource::User
+                        }) {
                             turn_rayu_credits.reset();
                             pending_unpersisted_rayu_credits.reset();
                             self.last_turn_rayu_credits = None;
@@ -1798,7 +1808,9 @@ impl Agent {
                 let foreground_budget = tool_handoff::foreground_budget();
                 let mut automatic_background = false;
                 let mut background_handle = None;
-                let tool_result = if telegram_turn || crate::tool::ask_user_question::is_question(&tc.name) {
+                let tool_result = if telegram_turn
+                    || crate::tool::ask_user_question::is_question(&tc.name)
+                {
                     // A human reply belongs to the foreground turn.
                     // Neither a timer nor Alt+B may detach it.
                     tokio::select! {
