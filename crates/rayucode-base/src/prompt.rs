@@ -998,13 +998,29 @@ fn load_instruction_files_from_dirs(
 
     if contents.is_empty() {
         (None, info)
+    } else if contents.len() == 1 {
+        (Some(contents.remove(0)), info)
     } else {
+        // Several files loaded: state how they combine so conflicts resolve
+        // predictably. Load order is unchanged (project before global, and
+        // within a scope AGENTS.md, RAYU.md, .rayu/RAYU.md, RAYU.local.md).
+        contents.insert(0, INSTRUCTION_PRECEDENCE_NOTE.to_string());
         (Some(contents.join("\n\n")), info)
     }
 }
 
-/// Load instruction files (`AGENTS.md`, `RAYU.md`, `RAYU.local.md`, `.rayu/RAYU.md`,
-/// and global `~/AGENTS.md`, `~/.rayu/RAYU.md`) from a specific working directory.
+/// Precedence rule prepended when more than one instruction file loads.
+const INSTRUCTION_PRECEDENCE_NOTE: &str = "# Instruction Precedence\n\n\
+Several instruction files follow. When they conflict: the user's direct requests \
+win, then project files over global files. Within the project, later and more \
+specific files refine earlier ones (AGENTS.md, then RAYU.md, then .rayu/RAYU.md, \
+then RAYU.local.md). Global files (~/AGENTS.md, ~/.rayu/RAYU.md) apply only \
+where the project files are silent.";
+
+/// Load instruction files from a working directory, in this order: project
+/// `AGENTS.md`, `RAYU.md`, `.rayu/RAYU.md`, `RAYU.local.md`, then global
+/// `~/AGENTS.md` and `~/.rayu/RAYU.md`. Files resolving to the same path load
+/// once. With several files, an "Instruction Precedence" header is prepended.
 pub fn load_agents_md_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, ContextInfo) {
     let project_dir = working_dir.unwrap_or(Path::new("."));
     let global_agents_md = crate::storage::user_home_path("AGENTS.md").ok();

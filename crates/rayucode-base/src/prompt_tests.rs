@@ -926,3 +926,32 @@ fn test_load_instruction_files_includes_rayu_md_variants() {
         crate::env::remove_var("RAYU_HOME");
     }
 }
+
+#[test]
+fn instruction_precedence_note_only_when_several_files_load() {
+    let project_dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(project_dir.path().join("AGENTS.md"), "agents rules").unwrap();
+
+    // One file: byte-identical to the pre-existing output (cache-stable).
+    let (content, _) = load_instruction_files_from_dirs(project_dir.path(), None, None);
+    let content = content.expect("single instruction file");
+    assert_eq!(content, "# Project Instructions (AGENTS.md)\n\nagents rules");
+
+    // Several files: the precedence header comes first, order unchanged.
+    std::fs::write(project_dir.path().join("RAYU.md"), "rayu rules").unwrap();
+    let (content, _) = load_instruction_files_from_dirs(project_dir.path(), None, None);
+    let content = content.expect("combined instruction files");
+    assert!(content.starts_with("# Instruction Precedence"));
+    let agents = content.find("# Project Instructions (AGENTS.md)").unwrap();
+    let rayu = content.find("# Project Instructions (RAYU.md)").unwrap();
+    assert!(agents < rayu, "load order must be AGENTS.md then RAYU.md");
+}
+
+#[test]
+fn default_system_prompt_names_only_real_editing_tools() {
+    // `replace` was never a registered tool; the prompt must not suggest it.
+    assert!(!DEFAULT_SYSTEM_PROMPT.contains("`replace`"));
+    for tool in ["`edit`", "`apply_patch`", "`write`", "`skill_manage`"] {
+        assert!(DEFAULT_SYSTEM_PROMPT.contains(tool), "missing {tool}");
+    }
+}
