@@ -330,6 +330,49 @@ async fn apply_patch_still_deletes_ordinary_files() {
 }
 
 #[tokio::test]
+async fn apply_patch_multi_file_codex_patch_is_atomic_on_later_hunk_failure() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let first = temp.path().join("first.rs");
+    let second = temp.path().join("second.rs");
+    std::fs::write(&first, "fn first() { 1 }\n").unwrap();
+    std::fs::write(&second, "fn second() { 2 }\n").unwrap();
+
+    let patch = "*** Begin Patch\n\
+*** Update File: first.rs\n\
+@@\n\
+-fn first() { 1 }\n\
++fn first() { 99 }\n\
+*** Update File: second.rs\n\
+@@\n\
+-fn does_not_exist() { 0 }\n\
++fn replaced() { 0 }\n\
+*** End Patch";
+
+    let output = ApplyPatchTool
+        .execute(
+            serde_json::json!({ "patch_text": patch }),
+            ToolContext {
+                session_id: "patch-atomic".to_string(),
+                message_id: "m".to_string(),
+                tool_call_id: "c".to_string(),
+                working_dir: Some(temp.path().to_path_buf()),
+                stdin_request_tx: None,
+                graceful_shutdown_signal: None,
+                execution_mode: crate::tool::ToolExecutionMode::Direct,
+            },
+        )
+        .await
+        .expect("preflight failure reports cleanly");
+
+    assert!(output.output.contains("No files changed"));
+    assert_eq!(
+        std::fs::read_to_string(&first).unwrap(),
+        "fn first() { 1 }\n",
+        "first file must remain untouched when a later hunk fails preflight"
+    );
+}
+
+#[tokio::test]
 async fn apply_patch_same_file_move_updates_in_place_without_deleting() {
     let temp = tempfile::tempdir().expect("temp dir");
     let target = temp.path().join("same.rs");

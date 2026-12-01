@@ -124,7 +124,7 @@ pub(crate) struct Args {
     #[arg(long, global = true)]
     pub(crate) provider_profile: Option<String>,
 
-    /// Tool profile to expose to the model: full, minimal/lite, or none.
+    /// Tool profile to expose to the model: full, coding, acp, minimal/lite, or none.
     #[arg(long, global = true)]
     pub(crate) tool_profile: Option<String>,
 

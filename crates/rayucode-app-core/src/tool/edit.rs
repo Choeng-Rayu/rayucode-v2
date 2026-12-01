@@ -157,7 +157,7 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Atomically edit a file using a nonempty array of exact replacements."
+        "Atomically edit an existing file using exact string replacements in `edits` (applied in order; all-or-nothing). Preserve exact indentation and whitespace from the file content after `read`'s line-number tab prefix, and never include line numbers. Each `old_string` must match uniquely unless `replace_all: true` is set (provide more surrounding context if ambiguous). Prefer `edit` over `write` or shell `sed`/`perl` for modifying existing files."
     }
 
     fn parameters_schema(&self) -> Value {

@@ -915,7 +915,7 @@ pub struct ToolConfig {
     pub browser_handoff: bool,
     /// Foreground time before automatic tool handoff, in milliseconds. Zero disables it.
     pub auto_background_timeout_ms: u64,
-    /// Tool profile: "full" (default), "acp", "minimal"/"lite", or "none".
+    /// Tool profile: "full" (default), "coding", "acp", "minimal"/"lite", or "none".
     pub profile: String,
     /// Explicit allow-list. When set, only these tools are exposed.
     /// Use "*" or "all" to expose all tools without an allow-list.
@@ -1010,6 +1010,36 @@ impl ToolConfig {
         } else if self.disable_base_tools || matches!(profile.as_str(), "none" | "off" | "disabled")
         {
             Some(HashSet::new())
+        } else if matches!(profile.as_str(), "coding") {
+            Some(
+                [
+                    "bash",
+                    "read",
+                    "write",
+                    "edit",
+                    "apply_patch",
+                    "agentgrep",
+                    "ls",
+                    "glob",
+                    "grep",
+                    "todo",
+                    "batch",
+                    "bg",
+                    "codemode",
+                    "webfetch",
+                    "websearch",
+                    "skill_manage",
+                    "memory",
+                    "conversation_search",
+                    "session_search",
+                    "mcp",
+                    "swarm",
+                    "ask_user_question",
+                ]
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect(),
+            )
         } else if matches!(profile.as_str(), "acp") {
             Some(
                 [

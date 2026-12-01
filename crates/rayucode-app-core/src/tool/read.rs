@@ -122,7 +122,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file. Supports text files, image files, and PDFs."
+        "Read a file directly (text, images, or PDFs). Text output uses 1-based `line\\tcontent` prefixes (never include line numbers in `edit`). Defaults to 5000 lines; use `start_line` and `limit` for targeted slices of large files. Prefer `read` over `bash` `cat`/`head`/`tail`, and do not re-read a file immediately after `edit` or `write`."
     }
 
     fn parameters_schema(&self) -> Value {

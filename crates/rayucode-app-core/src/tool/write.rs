@@ -33,7 +33,7 @@ impl Tool for WriteTool {
     }
 
     fn description(&self) -> &str {
-        "Write a file."
+        "Create a new file or completely overwrite an existing file (auto-creates parent directories). Prefer `edit` or `apply_patch` for partial changes to existing files, read an existing file before overwriting it, and avoid creating unsolicited documentation or README files."
     }
 
     fn parameters_schema(&self) -> Value {

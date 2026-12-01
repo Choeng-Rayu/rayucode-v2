@@ -450,7 +450,8 @@ browser_handoff = false
 # This does not kill tools or change their own execution timeouts.
 auto_background_timeout_ms = 3000
 # Controls which built-in tools are sent to the model.
-# Profiles: "full" (default), "acp", "minimal"/"lite", or "none".
+# Profiles: "full" (default), "coding", "acp", "minimal"/"lite", or "none".
+# coding focuses on engineering tools and omits personal/desktop apps (gmail, calendar, panel, open, browser, schedule, maintainer_feedback, rayu_docs).
 # acp keeps core coding tools plus batch for generic ACP clients.
 # minimal keeps core coding tools only: bash, read, write, edit, multiedit,
 # apply_patch, patch, agentgrep, glob, grep, and ls.

@@ -331,6 +331,26 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             json,
             ndjson,
         }) => {
+            // Headless `rayu run` defaults to the focused `coding` tool profile
+            // unless the caller or config explicitly chose another profile/list.
+            // This avoids loading ~2.5k tokens of desktop/personal tools
+            // (gmail, calendar, panel, open, browser, schedule, etc.) in CLI
+            // and benchmark containers while preserving `--tool-profile full`.
+            if args.tool_profile.is_none()
+                && args.tools.is_none()
+                && !args.disable_base_tools
+                && std::env::var_os("RAYU_TOOL_PROFILE").is_none()
+                && std::env::var_os("RAYU_TOOLS").is_none()
+            {
+                let cfg_tools = &crate::config::config().tools;
+                let profile_is_default =
+                    cfg_tools.profile.trim().is_empty() || cfg_tools.profile.eq_ignore_ascii_case("full");
+                if profile_is_default && cfg_tools.enabled.is_empty() && !cfg_tools.disable_base_tools
+                {
+                    crate::env::set_var("RAYU_TOOL_PROFILE", "coding");
+                    crate::config::invalidate_config_cache();
+                }
+            }
             register_on_demand_server_spawner_for_run(
                 args.provider,
                 args.model.clone(),

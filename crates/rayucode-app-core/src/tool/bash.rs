@@ -28,10 +28,8 @@ const MAX_OUTPUT_LEN: usize = 30000;
 const DEFAULT_TIMEOUT_MS: u64 = 120000;
 const PROGRESS_MARKER_PREFIX: &str = "RAYU_PROGRESS ";
 const CHECKPOINT_MARKER_PREFIX: &str = "RAYU_CHECKPOINT ";
-const BASH_TOOL_DESCRIPTION: &str =
-    "Run bash. Prefer agentgrep/rg. Include hidden/ignored with --hidden --no-ignore.";
-const WINDOWS_SHELL_TOOL_DESCRIPTION: &str =
-    "Run a Windows cmd.exe command (compatibility name `bash`). Use cmd.exe syntax, not Bash.";
+const BASH_TOOL_DESCRIPTION: &str = "Run a non-interactive bash command (no TTY/stdin; default timeout 120s, max 600s). Prefer dedicated tools over shell commands: `read` (not cat/head/tail), `agentgrep` (not grep/find), `edit`/`apply_patch`/`write` (not sed/perl/awk). Quote paths with spaces, put temp files in `$RAYU_SCRATCH_DIR`, and use `run_in_background: true` with `bg action=\"wait\"` instead of `sleep` loops. Never use `--no-verify` or destructive git/rm shortcuts without authorization.";
+const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run a non-interactive Windows cmd.exe command (compatibility name `bash`; default timeout 120s, max 600s). Use cmd.exe syntax, not Bash. Prefer dedicated tools (`read`, `agentgrep`, `edit`, `apply_patch`, `write`) over shell file manipulation, and use `run_in_background: true` with `bg action=\"wait\"` instead of sleep loops.";
 
 #[cfg(unix)]
 fn shell_single_quote(value: &str) -> String {
@@ -807,10 +805,30 @@ fn build_detached_shell_wrapper(command: &str) -> StdCommand {
     cmd
 }
 
+fn truncate_tail_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut start = value.len() - max_bytes;
+    while start < value.len() && !value.is_char_boundary(start) {
+        start += 1;
+    }
+    &value[start..]
+}
+
 fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
     if output.len() > MAX_OUTPUT_LEN {
-        output = truncate_str(&output, MAX_OUTPUT_LEN).to_string();
-        output.push_str("\n... (output truncated)");
+        // Preserve head + tail so test summaries and final diagnostics at the
+        // end of stdout/stderr survive truncation instead of getting cut off.
+        const HEAD_BYTES: usize = 12_000;
+        const TAIL_BYTES: usize = MAX_OUTPUT_LEN - HEAD_BYTES;
+        let head = truncate_str(&output, HEAD_BYTES);
+        let tail = truncate_tail_utf8(&output, TAIL_BYTES);
+        let omitted = output.len().saturating_sub(head.len() + tail.len());
+        output = format!(
+            "{}\n\n... (output truncated: {} bytes omitted from middle) ...\n\n{}",
+            head, omitted, tail
+        );
     }
 
     if let Some(code) = exit_code.filter(|code| *code != 0) {
