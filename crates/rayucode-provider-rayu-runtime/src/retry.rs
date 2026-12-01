@@ -57,6 +57,9 @@ const TRANSIENT_REASONS: &[&str] = &[
     "priority_capacity",
     "limiter_unavailable",
     "body_capacity",
+    "audio_capacity",
+    // The gateway's global in-flight valve (`error.type: gateway_capacity`).
+    "gateway_capacity",
 ];
 
 /// Whether a parsed gateway 429/503 is a short capacity wait worth retrying.

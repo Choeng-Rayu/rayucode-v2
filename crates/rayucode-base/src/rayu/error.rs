@@ -472,6 +472,7 @@ pub fn is_self_contained_rayu_guidance(error: &str) -> bool {
         || lower.contains("your rayu account is ")
         || lower.contains("rayu authentication is temporarily unavailable")
         || lower.contains("the rayu gateway is temporarily at capacity")
+        || lower.contains("high demand right now (http 503)")
         || lower.contains("the rayu gateway is busy")
         || lower.contains("too many requests to the rayu gateway")
         || lower.contains("rayu gateway error (http 500)")
@@ -784,10 +785,12 @@ fn classify_and_format_http(
                     | "body_capacity"
                     | "limiter_unavailable"
                     | "audio_capacity"
-            ) {
+                    | "gateway_capacity"
+            ) || err_type == "gateway_capacity"
+            {
                 return (
                     RayuErrorKind::TransientCapacity,
-                    "The Rayu gateway is temporarily at capacity (HTTP 503). Please retry shortly."
+                    "High demand right now (HTTP 503). Your request was not charged; retrying shortly."
                         .to_string(),
                 );
             }
@@ -1594,6 +1597,36 @@ mod tests {
         assert_eq!(err.kind, RayuErrorKind::ApiKeyCreditLimit);
         assert!(err.message.contains("50 credits"));
         assert!(err.message.contains("/dashboard/api-keys"));
+    }
+
+    #[test]
+    fn gateway_capacity_is_never_reported_as_a_provider_outage() {
+        let _env = super::super::test_support::RayuTestEnv::new();
+        for body in [
+            "{\"error\":{\"type\":\"gateway_capacity\",\"message\":\"High demand\",\"reason\":\"gateway_capacity\",\"rayu_source\":\"gateway\"},\"reason\":\"gateway_capacity\"}",
+            "{\"error\":{\"type\":\"gateway_capacity\",\"message\":\"High demand\"}}",
+            "{\"error\":{\"type\":\"gateway_capacity\"},\"reason\":\"ingress_capacity\"}",
+        ] {
+            let err = RayuGatewayError::from_http_response(
+                503,
+                body,
+                None,
+                Some(2),
+                ctx(RayuAuthKind::AccountJwt),
+            );
+            assert_eq!(err.kind, RayuErrorKind::TransientCapacity, "{body}");
+            assert!(err.message.contains("High demand right now"), "{}", err.message);
+            assert!(!err.message.contains("high volume"), "{}", err.message);
+        }
+        // A provider outage keeps the provider wording.
+        let err = RayuGatewayError::from_http_response(
+            503,
+            "{\"error\":{\"type\":\"provider_unavailable\",\"message\":\"x\",\"rayu_source\":\"provider\"}}",
+            None,
+            None,
+            ctx(RayuAuthKind::AccountJwt),
+        );
+        assert_eq!(err.kind, RayuErrorKind::ProviderUnavailable);
     }
 
     #[test]
