@@ -23,7 +23,10 @@ impl AuthStatus {
             crate::provider_catalog::LoginProviderTarget::Rayu => {
                 if self.state_for_provider(provider) == AuthState::Available {
                     if crate::rayu::has_usable_session() {
-                        "Rayu account session (`~/.rayu/rayu-auth.json`)".to_string()
+                        format!(
+                            "Rayu account session (`{}`)",
+                            crate::rayu::session_path_display()
+                        )
                     } else {
                         format!("API key (`{}`)", crate::rayu::RAYU_API_KEY_ENV)
                     }

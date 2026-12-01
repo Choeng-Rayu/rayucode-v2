@@ -3,6 +3,19 @@ use serde::{Deserialize, Serialize};
 pub const CAPABILITIES_CAPABILITY: &str = "capabilities_v1";
 pub const CONFIG_CAPABILITY: &str = "config_v1";
 pub const FRAME_FIDELITY_CAPABILITY: &str = "frame_fidelity_v1";
+/// The bridge honors `--product`/`RAYU_PRODUCT`: its daemon uses that
+/// product's own Rayu sign-in and runtime sockets while sharing `~/.rayu`
+/// (sessions, skills, MCP, configuration) with every other product, and it
+/// refuses to resume a session that is live in another product's daemon.
+/// Advertised together with [`product_capability`] naming the product.
+pub const PRODUCT_ISOLATION_CAPABILITY: &str = "product_isolation";
+/// Prefix of the capability naming the product a bridge serves.
+pub const PRODUCT_CAPABILITY_PREFIX: &str = "product:";
+
+/// Capability string naming `product` (`cli`, `vscode` or `desktop`).
+pub fn product_capability(product: &str) -> String {
+    format!("{PRODUCT_CAPABILITY_PREFIX}{product}")
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

@@ -19,6 +19,12 @@ pub async fn run() -> Result<()> {
     // Parse once, before startup side effects. Invalid arguments and --help
     // must not harden credential files or create configuration/telemetry state.
     let args = Args::parse();
+    // `--product` must take effect before anything resolves a socket or the
+    // sign-in file, and it must reach the daemon this process spawns, so it
+    // is applied as the inherited RAYU_PRODUCT env var.
+    if let Some(product) = args.requested_product() {
+        crate::env::set_var(crate::product::RAYU_PRODUCT_ENV, product);
+    }
     if args.licenses {
         use std::io::Write;
 

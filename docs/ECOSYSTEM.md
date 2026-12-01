@@ -24,6 +24,41 @@ That pin usually lags `main`, so at any moment users run mixed versions:
 
 Every engine change must keep all of these combinations working.
 
+## Product isolation (protocol 1.17)
+
+Each product signs in to its Rayu account on its own and runs its own daemon.
+Everything else in `~/.rayu` stays one shared copy.
+
+| Separate per product | Shared by all products |
+| --- | --- |
+| Rayu account sign-in file | Sessions (labeled by the product that has them open) |
+| Daemon process, daemon socket, `api-bridge` socket | Skills, MCP servers, `config.toml`, memory |
+| Backend sign-in row (`client_auth_sessions`), revoked on its own | Provider credentials (Claude, OpenAI, ...) and the Rayu API key |
+
+- The product comes from `--product <cli|vscode|desktop>` on `rayu serve` and
+  `rayu api-bridge`, or `RAYU_PRODUCT`. Default is `cli`. Aliases `rayucode`,
+  `vs-code`, `studio` and `tui` are accepted.
+- Sign-in files: CLI keeps `~/.rayu/rayu-auth.json`. VS Code uses
+  `~/.rayu/auth/vscode.json` and Desktop `~/.rayu/auth/desktop.json`
+  (directory 0700, files 0600). Signing out of VS Code or Desktop leaves the
+  shared API key in place. Signing out of the CLI clears it, as before.
+- Runtime dir: `$XDG_RUNTIME_DIR/rayu-vscode` and `.../rayu-desktop` hold the
+  non-CLI sockets. The CLI keeps the old path. An explicit `RAYU_RUNTIME_DIR`
+  is used verbatim. The companion socket stays machine-wide.
+- Login: the browser opens `{web}/cli-login?port=&state=&client=<product>`
+  (no `client` for the CLI). The code is redeemed at `/cli/token`,
+  `/vscode/token` or `/desktop/token`, and the refresh call sends
+  `x-rayu-client`. Wire values stay `cli`, `rayucode` (VS Code) and `studio`
+  (Desktop) so billing rows do not change.
+- A session that is live in one product is refused in another, with
+  "Session '…' is open in RayuCode <owner>". Owner records live in
+  `~/.rayu/active_products/<session_id>` and ignore dead PIDs.
+- The bridge advertises `product_isolation` and `product:<id>` in
+  `Capabilities`. Clients read the product with `productFromCapabilities()`.
+  An older daemon advertises neither, so a client must not assume isolation.
+- Users see and revoke each sign-in at `{web}/dashboard/apps`
+  (`GET`/`DELETE {api}/me/sessions`).
+
 ## Contract surfaces
 
 | Surface | Location | Who breaks if it changes |
@@ -80,8 +115,8 @@ Endpoints the engine calls:
 
 | Endpoint | Service | Caller |
 | --- | --- | --- |
-| `GET {web}/cli-login?port=&state=` (browser) | rayu-web | `rayu/login.rs` |
-| `POST {api}/cli/token` | rayu-backend | `rayu/login.rs` |
+| `GET {web}/cli-login?port=&state=[&client=]` (browser) | rayu-web | `rayu/login.rs` |
+| `POST {api}/cli/token`, `/vscode/token`, `/desktop/token` | rayu-backend | `rayu/login.rs` |
 | `POST {api}/cli/refresh` | rayu-backend | `rayu/refresh.rs` |
 | `GET {api}/me` | rayu-backend | `rayu/api.rs` |
 | `GET {api}/me/entitlements` (JWT model catalog) | rayu-backend | `rayu/api.rs`, `provider-rayu-runtime/src/catalog.rs` |
@@ -96,8 +131,8 @@ Rules for service code:
   `RAYU_API_KEY`) are sent only to validated base URLs: https to any host,
   plain http only to loopback, and no embedded userinfo. An invalid override
   falls back to the production default. Keep this guarantee.
-- Every request sends `x-rayu-client` from `RAYU_CLIENT_PRODUCT` (`cli`,
-  `rayucode`, `studio`, `api`). The backend and gateway use it for attribution,
+- Every request sends `x-rayu-client` from `RAYU_CLIENT_PRODUCT`, falling
+  back to the product from `RAYU_PRODUCT` (`cli`, `rayucode`, `studio`, `api`). The backend and gateway use it for attribution,
   so set it correctly when a new product entry point launches the engine.
 - The model catalog comes from the services. Follow "Provider model discovery"
   in `AGENTS.md`: cache, force-refresh, keep the last good catalog, and keep

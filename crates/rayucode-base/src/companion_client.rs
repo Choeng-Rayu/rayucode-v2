@@ -184,7 +184,13 @@ pub fn socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("RAYU_COMPANION_SOCKET") {
         return PathBuf::from(path);
     }
-    crate::storage::runtime_dir().join("rayucode-companion.sock")
+    match std::env::var_os("RAYU_RUNTIME_DIR") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        // One companion app serves every product, so it stays outside the
+        // per-product runtime subdirectory.
+        None => crate::storage::base_runtime_dir(),
+    }
+    .join("rayucode-companion.sock")
 }
 
 /// Why a request did not complete.

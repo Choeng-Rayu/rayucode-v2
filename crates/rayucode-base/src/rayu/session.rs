@@ -1,16 +1,27 @@
 //! The Rayu account session, shared byte-for-byte with rayu-cli.
 //!
-//! Persisted to `config_dir()/rayu-auth.json` with 0600 permissions and never
-//! logged. The on-disk shape is the TS CLI's `RayuSessionStore`: camelCase
-//! keys, `expiresAt` as epoch milliseconds, numeric `user.id`, pretty-printed
-//! with two-space indentation and no trailing newline. Both CLIs read and
-//! write the same file, so a login in one is a login in the other.
+//! Persisted with 0600 permissions and never logged. The on-disk shape is the
+//! TS CLI's `RayuSessionStore`: camelCase keys, `expiresAt` as epoch
+//! milliseconds, numeric `user.id`, pretty-printed with two-space indentation
+//! and no trailing newline.
+//!
+//! The file is per product (see `rayucode_core::product`):
+//! - CLI/TUI: `config_dir()/rayu-auth.json`, the historical path, still shared
+//!   with the legacy rayu-cli so a login in one is a login in the other;
+//! - VS Code: `config_dir()/auth/vscode.json`;
+//! - Desktop: `config_dir()/auth/desktop.json`.
+//!
+//! This is the ONLY per-product state. Sessions, skills, MCP, configuration,
+//! provider credentials and the `RAYU_API_KEY` stay shared in `~/.rayu`.
 
 use std::path::PathBuf;
+
+use rayucode_core::product::Product;
 
 use super::urls::config_dir;
 
 const SESSION_FILE: &str = "rayu-auth.json";
+const PRODUCT_AUTH_DIR: &str = "auth";
 /// Refresh this many milliseconds before the access token actually expires.
 pub(super) const REFRESH_SKEW_MS: i64 = 60 * 1000;
 
@@ -37,8 +48,29 @@ pub struct RayuSession {
     pub user: RayuSessionUser,
 }
 
-pub(super) fn session_path() -> PathBuf {
-    config_dir().join(SESSION_FILE)
+/// Sign-in file of the running product.
+pub fn session_path() -> PathBuf {
+    session_path_for(Product::current())
+}
+
+/// Sign-in file of `product`.
+pub fn session_path_for(product: Product) -> PathBuf {
+    match product {
+        Product::Cli => config_dir().join(SESSION_FILE),
+        other => config_dir()
+            .join(PRODUCT_AUTH_DIR)
+            .join(format!("{}.json", other.as_str())),
+    }
+}
+
+/// Home-relative display form of the running product's sign-in file, e.g.
+/// `~/.rayu/auth/desktop.json`. For status text only.
+pub fn session_path_display() -> String {
+    let path = session_path();
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(PathBuf::from)) {
+        Some(relative) => format!("~/{}", relative.display()),
+        None => path.display().to_string(),
+    }
 }
 
 pub(super) fn now_ms() -> i64 {
@@ -56,9 +88,14 @@ pub fn read_session() -> Option<RayuSession> {
 }
 
 pub fn write_session(session: &RayuSession) -> anyhow::Result<()> {
-    let dir = config_dir();
-    std::fs::create_dir_all(&dir)?;
     let path = session_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        if dir.file_name().is_some_and(|name| name == PRODUCT_AUTH_DIR) {
+            let _ = rayucode_core::fs::set_directory_permissions_owner_only(dir);
+        }
+    }
     // Match rayu-cli's JSON.stringify(store, null, 2): two-space indent, no
     // trailing newline, nulls kept so both writers produce identical bytes.
     let text = serde_json::to_string_pretty(session)?;
@@ -107,13 +144,19 @@ pub fn has_usable_session() -> bool {
     !session.refresh_token.is_empty()
 }
 
-/// Sign out: remove the session, the API-key verdict record, and every cached
+/// Sign out of the running product: remove its session and every cached
 /// artifact that belongs to the signed-in account, so nothing leaks into the
 /// next account's view. Best-effort per artifact; the session removal is the
 /// one hard guarantee.
+///
+/// Only the CLI also clears the saved `RAYU_API_KEY` (its historical
+/// behavior). The key is shared by every product, so a VS Code or Desktop
+/// sign-out must leave it, and the other products' sign-ins, untouched.
 pub fn logout() -> anyhow::Result<()> {
     clear_session();
-    if let Err(err) = super::apikey::clear_saved_api_key() {
+    if Product::current() == Product::Cli
+        && let Err(err) = super::apikey::clear_saved_api_key()
+    {
         crate::logging::warn(&format!(
             "Could not clear saved Rayu API key during logout: {err}"
         ));
@@ -305,5 +348,59 @@ mod tests {
             Some(value) => crate::env::set_var("RAYU_HOME", value),
             None => crate::env::remove_var("RAYU_HOME"),
         }
+    }
+
+    #[test]
+    fn each_product_has_its_own_sign_in_file() {
+        let env = sandbox();
+        let dir = env.path();
+        assert_eq!(session_path_for(Product::Cli), dir.join("rayu-auth.json"));
+        assert_eq!(
+            session_path_for(Product::Vscode),
+            dir.join("auth").join("vscode.json")
+        );
+        assert_eq!(
+            session_path_for(Product::Desktop),
+            dir.join("auth").join("desktop.json")
+        );
+
+        // CLI sign-in.
+        write_session(&session()).unwrap();
+        // Desktop sign-in as a different account.
+        crate::env::set_var(rayucode_core::product::RAYU_PRODUCT_ENV, "desktop");
+        assert!(
+            read_session().is_none(),
+            "desktop must not see the CLI login"
+        );
+        let mut desktop = session();
+        desktop.user.id = 99;
+        desktop.access_token = "desktop-access".into();
+        write_session(&desktop).unwrap();
+        assert_eq!(read_session().unwrap().user.id, 99);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = session_path_for(Product::Desktop);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let dir_mode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        // Desktop sign-out leaves the CLI login and the shared API key alone.
+        let env_path = crate::rayu::save_api_key("rayu_sk_live_shared_key").unwrap();
+        logout().unwrap();
+        assert!(read_session().is_none());
+        assert!(
+            std::fs::read_to_string(&env_path)
+                .unwrap()
+                .contains("rayu_sk_live_shared_key")
+        );
+        crate::env::remove_var(rayucode_core::product::RAYU_PRODUCT_ENV);
+        assert_eq!(read_session().unwrap().user.id, 42);
     }
 }

@@ -125,6 +125,10 @@ async fn do_refresh(session: RayuSession) -> Option<String> {
     }
     let response = super::http_client()
         .post(format!("{}/cli/refresh", api_base()))
+        // Product attribution rides a header, never the body: the backend's
+        // strict DTO rejects unknown body fields with 400, and a 400 here is
+        // treated as a definitive refusal that clears the session.
+        .header("x-rayu-client", super::client_product())
         .json(&serde_json::json!({ "refreshToken": session.refresh_token }))
         .send()
         .await;

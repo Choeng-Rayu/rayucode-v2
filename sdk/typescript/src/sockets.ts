@@ -9,9 +9,51 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
-export function runtimeDir(): string {
+/**
+ * A RayuCode product. Each signs in to its own Rayu account session and runs
+ * its own daemon, while all of them share `~/.rayu` (sessions, skills, MCP,
+ * configuration). Mirrors `rayucode_core::product::Product`.
+ */
+export type RayuProduct = "cli" | "vscode" | "desktop";
+
+/** Canonical product for a raw id or legacy alias (`rayucode`, `studio`). */
+export function parseProduct(raw: string | undefined | null): RayuProduct | undefined {
+  switch ((raw ?? "").trim().toLowerCase()) {
+    case "cli":
+    case "tui":
+      return "cli";
+    case "vscode":
+    case "rayucode":
+    case "vs-code":
+      return "vscode";
+    case "desktop":
+    case "studio":
+      return "desktop";
+    default:
+      return undefined;
+  }
+}
+
+/** Runtime subdirectory holding a product's sockets; none for the CLI. */
+export function productRuntimeSubdir(product: RayuProduct | undefined): string | undefined {
+  if (product === "vscode") return "rayu-vscode";
+  if (product === "desktop") return "rayu-desktop";
+  return undefined;
+}
+
+/**
+ * Runtime directory holding the daemon and API sockets for `product`
+ * (default: `RAYU_PRODUCT`, else the CLI). `RAYU_RUNTIME_DIR` wins verbatim.
+ */
+export function runtimeDir(product?: RayuProduct): string {
   const explicit = process.env.RAYU_RUNTIME_DIR;
   if (explicit) return explicit;
+  const base = baseRuntimeDir();
+  const subdir = productRuntimeSubdir(product ?? parseProduct(process.env.RAYU_PRODUCT));
+  return subdir ? path.join(base, subdir) : base;
+}
+
+function baseRuntimeDir(): string {
   const xdg = process.env.XDG_RUNTIME_DIR;
   if (xdg) return xdg;
   if (process.platform === "darwin" && process.env.TMPDIR) {
@@ -58,12 +100,15 @@ export function transportEndpoint(socketPath: string): string {
   return `\\\\.\\pipe\\${stem}-${hash}`;
 }
 
-/** Path of the versioned harness API socket. `RAYU_API_SOCKET` overrides. */
-export function apiSocketPath(): string {
-  return process.env.RAYU_API_SOCKET ?? path.join(runtimeDir(), "rayu-api.sock");
+/**
+ * Path of the versioned harness API socket for `product` (default:
+ * `RAYU_PRODUCT`, else the CLI). `RAYU_API_SOCKET` overrides.
+ */
+export function apiSocketPath(product?: RayuProduct): string {
+  return process.env.RAYU_API_SOCKET ?? path.join(runtimeDir(product), "rayu-api.sock");
 }
 
 /** Path of the internal daemon socket. `RAYU_SOCKET` overrides. */
-export function legacySocketPath(): string {
-  return process.env.RAYU_SOCKET ?? path.join(runtimeDir(), "rayu.sock");
+export function legacySocketPath(product?: RayuProduct): string {
+  return process.env.RAYU_SOCKET ?? path.join(runtimeDir(product), "rayu.sock");
 }

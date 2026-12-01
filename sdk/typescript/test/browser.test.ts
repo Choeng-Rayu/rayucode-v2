@@ -88,7 +88,7 @@ test("browser entrypoint graph has zero Node builtins or external dependencies",
 
 test("browser entrypoint exports protocol v1.16 metadata and rayu credits helpers", () => {
   assert.equal(API_VERSION_MAJOR, 1);
-  assert.equal(API_VERSION_MINOR, 16);
+  assert.ok(API_VERSION_MINOR >= 16);
   assert.equal(CAPABILITIES_CAPABILITY, "capabilities_v1");
   assert.equal(CONFIG_CAPABILITY, "config_v1");
   assert.equal(FRAME_FIDELITY_CAPABILITY, "frame_fidelity_v1");

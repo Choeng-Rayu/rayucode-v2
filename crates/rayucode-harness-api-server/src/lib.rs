@@ -411,7 +411,9 @@ where
         .any(|cap| cap == "global_runtime_commands");
     let exact_session_fork_supported = daemon_caps.iter().any(|cap| cap == "exact_session_fork");
     let session_tools_supported = daemon_caps.iter().any(|cap| cap == "session_tools");
-    let user_questions_supported = daemon_caps.iter().any(|cap| cap == rayucode_harness_api::QUESTION_CAPABILITY);
+    let user_questions_supported = daemon_caps
+        .iter()
+        .any(|cap| cap == rayucode_harness_api::QUESTION_CAPABILITY);
     let soft_interrupt_ids_supported = daemon_caps.iter().any(|cap| cap == "soft_interrupt_ids");
     let telegram_remote_supported = daemon_caps.iter().any(|cap| cap == "telegram_remote");
     let hello_ok = ServerFrame::reply(
@@ -442,9 +444,13 @@ where
                 rayucode_harness_api::CAPABILITIES_CAPABILITY,
                 rayucode_harness_api::CONFIG_CAPABILITY,
                 rayucode_harness_api::FRAME_FIDELITY_CAPABILITY,
+                rayucode_harness_api::PRODUCT_ISOLATION_CAPABILITY,
             ]
             .into_iter()
             .map(str::to_string)
+            .chain(std::iter::once(rayucode_harness_api::product_capability(
+                rayucode_base::product::Product::current().as_str(),
+            )))
             .chain(user_connections_supported.then(|| "session_connections".to_string()))
             .chain(global_runtime_commands_supported.then(|| "global_runtime_commands".to_string()))
             .chain(exact_session_fork_supported.then(|| "exact_session_fork".to_string()))
@@ -468,7 +474,10 @@ where
             )
             .chain(telegram_remote_supported.then(|| "telegram_remote".to_string()))
             .chain(session_tools_supported.then(|| "session_tools".to_string()))
-            .chain(user_questions_supported.then(|| rayucode_harness_api::QUESTION_CAPABILITY.to_string()))
+            .chain(
+                user_questions_supported
+                    .then(|| rayucode_harness_api::QUESTION_CAPABILITY.to_string()),
+            )
             .chain(
                 ["soft_interrupt_ids", "background_tool_result"]
                     .into_iter()
@@ -489,7 +498,8 @@ where
     );
     state.session_tools_supported = session_tools_supported;
     state.supports_user_response = hello["supports_user_response"].as_bool().unwrap_or(false);
-    state.supports_user_questions = user_questions_supported && hello["supports_user_questions"] == true;
+    state.supports_user_questions =
+        user_questions_supported && hello["supports_user_questions"] == true;
     state.supports_permissions = hello["supports_permissions"].as_bool().unwrap_or(false);
     state.client_name = Some(client_name.to_string()).filter(|n| !n.is_empty());
     state.runtime_commands_supported = runtime_commands_supported;

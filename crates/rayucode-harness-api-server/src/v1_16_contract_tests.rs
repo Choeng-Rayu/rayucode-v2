@@ -84,8 +84,15 @@ async fn hello_advertises_v1_16_capabilities_and_get_capabilities_is_curated() {
     assert!(caps.contains(&CAPABILITIES_CAPABILITY));
     assert!(caps.contains(&CONFIG_CAPABILITY));
     assert!(caps.contains(&FRAME_FIDELITY_CAPABILITY));
-
-    // Request GetCapabilities
+    // v1.17: every bridge names the product it serves.
+    assert!(caps.contains(&rayucode_harness_api::PRODUCT_ISOLATION_CAPABILITY));
+    assert_eq!(
+        caps.iter()
+            .filter(|cap| cap.starts_with(rayucode_harness_api::PRODUCT_CAPABILITY_PREFIX))
+            .count(),
+        1,
+        "exactly one product:<id> capability: {caps:?}"
+    );
     write_json_line(
         &mut client_w,
         &json!({"v": 1, "id": 2, "req": "get_capabilities"}),
@@ -106,8 +113,13 @@ async fn hello_advertises_v1_16_capabilities_and_get_capabilities_is_curated() {
     };
 
     let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
-    for expected in ["compact", "effort", "model", "review", "context", "cache", "clear"] {
-        assert!(names.contains(&expected), "missing curated command `{expected}`");
+    for expected in [
+        "compact", "effort", "model", "review", "context", "cache", "clear",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing curated command `{expected}`"
+        );
     }
     for excluded in [
         "cls",
@@ -125,7 +137,11 @@ async fn hello_advertises_v1_16_capabilities_and_get_capabilities_is_curated() {
             "TUI-only command `{excluded}` must not be exposed"
         );
     }
-    assert!(permission_modes.iter().any(|m| m.id == "default" && m.is_default));
+    assert!(
+        permission_modes
+            .iter()
+            .any(|m| m.id == "default" && m.is_default)
+    );
     assert!(permission_modes.iter().any(|m| m.id == "accept_edits"));
     assert!(permission_modes.iter().any(|m| m.id == "plan"));
     assert!(features.iter().any(|f| f.key == "features.memory"));
@@ -190,7 +206,10 @@ async fn config_get_patch_and_peer_broadcast_over_bridge() {
     let (_d1, _) = listener.accept().await.unwrap();
     let mut line = String::new();
     r1.read_line(&mut line).await.unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ev"], "hello_ok");
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["ev"],
+        "hello_ok"
+    );
 
     write_json_line(
         &mut c2_w,
@@ -201,7 +220,10 @@ async fn config_get_patch_and_peer_broadcast_over_bridge() {
     let (_d2, _) = listener.accept().await.unwrap();
     line.clear();
     r2.read_line(&mut line).await.unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ev"], "hello_ok");
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["ev"],
+        "hello_ok"
+    );
 
     // Client 1 calls get_config
     write_json_line(
@@ -264,10 +286,13 @@ async fn config_get_patch_and_peer_broadcast_over_bridge() {
 
     // Peer client 2 receives ConfigChanged unsolicited broadcast
     let mut peer_line = String::new();
-    tokio::time::timeout(std::time::Duration::from_secs(2), r2.read_line(&mut peer_line))
-        .await
-        .expect("peer should receive config_changed broadcast")
-        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        r2.read_line(&mut peer_line),
+    )
+    .await
+    .expect("peer should receive config_changed broadcast")
+    .unwrap();
     let peer_frame: ServerFrame = serde_json::from_str(&peer_line).unwrap();
     assert_eq!(peer_frame.reply_to, None);
     let ApiEvent::ConfigChanged {
@@ -302,7 +327,9 @@ fn translate_attaches_seq_turn_id_duration_stop_reason_provenance_routes_and_err
     let mut state = translate::BridgeState::default();
 
     // Attach to a session
-    let actions = state.api_request_to_legacy(&json!({"id": 1, "req": "attach_session", "session_id": "sess_v116"}));
+    let actions = state.api_request_to_legacy(
+        &json!({"id": 1, "req": "attach_session", "session_id": "sess_v116"}),
+    );
     let state_id = actions
         .iter()
         .find_map(|a| match a {
@@ -324,7 +351,11 @@ fn translate_attaches_seq_turn_id_duration_stop_reason_provenance_routes_and_err
         "session_id": "sess_v116",
         "is_processing": false
     }));
-    assert!(attached.iter().any(|f| matches!(f.event, ApiEvent::Attached { .. })));
+    assert!(
+        attached
+            .iter()
+            .any(|f| matches!(f.event, ApiEvent::Attached { .. }))
+    );
 
     // Model route enrichment: supported_efforts (minus swarm*), default_effort, context_window
     let catalog_frames = state.legacy_event_to_api(&json!({
@@ -361,7 +392,12 @@ fn translate_attaches_seq_turn_id_duration_stop_reason_provenance_routes_and_err
     assert_eq!(runtime_info.len(), 2);
     let claude = &runtime_info[0];
     assert!(claude.supported_efforts.contains(&"xhigh".to_string()));
-    assert!(!claude.supported_efforts.iter().any(|e| e.starts_with("swarm")));
+    assert!(
+        !claude
+            .supported_efforts
+            .iter()
+            .any(|e| e.starts_with("swarm"))
+    );
     assert!(claude.default_effort.is_some());
     assert!(claude.context_window.is_some());
 
@@ -427,7 +463,8 @@ fn translate_attaches_seq_turn_id_duration_stop_reason_provenance_routes_and_err
     ));
 
     // History provenance mapping
-    let hist_req = state.api_request_to_legacy(&json!({"id": 10, "req": "get_history", "session_id": "sess_v116"}));
+    let hist_req = state
+        .api_request_to_legacy(&json!({"id": 10, "req": "get_history", "session_id": "sess_v116"}));
     let hist_legacy_id = match &hist_req[0] {
         translate::Outbound::Legacy(v) => v["id"].as_u64().unwrap(),
         other => panic!("expected Legacy, got {other:?}"),
@@ -456,7 +493,9 @@ fn translate_attaches_seq_turn_id_duration_stop_reason_provenance_routes_and_err
     assert_eq!(messages[3].visibility, Some(MessageVisibility::Visible));
 
     // Busy and Unsupported error code classification
-    let model_req = state.api_request_to_legacy(&json!({"id": 20, "req": "set_model", "session_id": "sess_v116", "model": "gpt-5.4"}));
+    let model_req = state.api_request_to_legacy(
+        &json!({"id": 20, "req": "set_model", "session_id": "sess_v116", "model": "gpt-5.4"}),
+    );
     let model_legacy_id = match &model_req[0] {
         translate::Outbound::Legacy(v) => v["id"].as_u64().unwrap(),
         other => panic!("expected Legacy, got {other:?}"),

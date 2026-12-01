@@ -25,7 +25,7 @@ import {
 import { startMockHarness } from "./mock-harness.ts";
 
 test("v1.16 getCapabilities, getConfig, patchConfig, and config_changed round-trip", async () => {
-  assert.equal(API_VERSION_MINOR, 16);
+  assert.ok(API_VERSION_MINOR >= 16);
 
   const receivedRequests: Array<Record<string, unknown>> = [];
   let configValues: Record<string, unknown> = {

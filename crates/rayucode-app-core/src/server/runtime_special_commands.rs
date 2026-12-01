@@ -339,7 +339,7 @@ fn logout(args: &[String]) -> Result<(Value, String)> {
     };
     match provider.target {
         LoginProviderTarget::Rayu => {
-            let had_session = crate::rayu::config_dir().join("rayu-auth.json").exists();
+            let had_session = crate::rayu::session_path().exists();
             let had_saved_api_key = has_saved_rayu_api_key();
             match crate::rayu::logout() {
                 Ok(()) => {

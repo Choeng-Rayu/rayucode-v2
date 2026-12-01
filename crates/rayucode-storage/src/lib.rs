@@ -80,11 +80,12 @@ static SECRET_HARDEN_STATE: LazyLock<Mutex<SecretHardenState>> =
 
 mod active_pids;
 pub use active_pids::{
-    SessionCounts, SessionPresence, StreamingGuard, active_pids_dir, active_session_ids,
-    find_active_session_id_by_pid, internal_pids_dir, mark_streaming, prune_active_pids_owned_by,
-    register_active_pid, session_counts, session_is_internal, session_presence,
-    set_session_internal, streaming_pids_dir, streaming_session_ids, unmark_streaming,
-    unregister_active_pid, user_session_counts, user_session_presence,
+    SessionCounts, SessionPresence, StreamingGuard, active_pids_dir, active_products_dir,
+    active_session_ids, find_active_session_id_by_pid, internal_pids_dir, mark_streaming,
+    prune_active_pids_owned_by, register_active_pid, session_counts, session_is_internal,
+    session_owned_by_other_product, session_presence, set_session_internal, streaming_pids_dir,
+    streaming_session_ids, unmark_streaming, unregister_active_pid, user_session_counts,
+    user_session_presence,
 };
 
 mod session_lease;
@@ -106,11 +107,32 @@ pub(crate) fn test_rayu_home_lock() -> std::sync::MutexGuard<'static, ()> {
 /// - macOS: `$TMPDIR` (per-user, e.g. `/var/folders/xx/.../T/`)
 /// - Fallback: `std::env::temp_dir()`
 ///
-/// Can be overridden with `$RAYU_RUNTIME_DIR`.
+/// Can be overridden with `$RAYU_RUNTIME_DIR`, which is used verbatim.
+///
+/// Without an override the directory is scoped to the running product
+/// ([`rayucode_core::product::Product::current`]): the CLI keeps the
+/// platform directory itself, while VS Code and Desktop get a private
+/// subdirectory (`rayu-vscode/`, `rayu-desktop/`). That gives each product
+/// its own daemon and sockets while all of them share `~/.rayu`.
 pub fn runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
+    let base = base_runtime_dir();
+    match rayucode_core::product::Product::current().runtime_subdir() {
+        None => base,
+        Some(subdir) => {
+            let dir = base.join(subdir);
+            ensure_private_runtime_dir(&dir);
+            dir
+        }
+    }
+}
+
+/// The platform runtime directory before product scoping. Use this only for
+/// machine-wide sockets that every product must find in one place (for
+/// example the companion app), never for the daemon or API sockets.
+pub fn base_runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }

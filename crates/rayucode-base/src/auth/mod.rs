@@ -1319,7 +1319,7 @@ fn rayu_session_source() -> Option<(AuthCredentialSource, String)> {
     crate::rayu::has_usable_session().then(|| {
         (
             AuthCredentialSource::RayuSessionFile,
-            "~/.rayu/rayu-auth.json".to_string(),
+            crate::rayu::session_path_display(),
         )
     })
 }

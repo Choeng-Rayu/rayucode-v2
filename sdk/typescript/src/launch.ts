@@ -19,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { HarnessError } from "./errors.js";
 import { bundledRayuBinary, platformBinaryPackage } from "./binary.js";
-import { transportEndpoint } from "./sockets.js";
+import { transportEndpoint, type RayuProduct } from "./sockets.js";
 
 /**
  * Files inherited from the user's rayu home when logins are inherited.
@@ -215,6 +215,16 @@ export interface LaunchOptions {
    * Defaults to 30000; lower it if a caller would rather leak than wait.
    */
   cleanupTimeoutMs?: number;
+  /**
+   * Product this instance serves: `cli` (default), `vscode` or `desktop`.
+   *
+   * The product selects its own Rayu account sign-in (VS Code and Desktop
+   * never share the CLI's `rayu-auth.json`) and the attribution sent to Rayu
+   * services. Sessions, skills, MCP and configuration stay shared. Passed to
+   * the binary as `RAYU_PRODUCT`; engines without the `product_isolation`
+   * capability ignore it.
+   */
+  product?: RayuProduct;
 }
 
 /** A running private rayu instance. */
@@ -258,6 +268,22 @@ export function userAppConfigDir(): string {
  * nothing" from "inherited something".
  */
 export function inheritCredentials(fromHome: string, toHome: string): string[] {
+  return inheritCredentialsForProduct(fromHome, toHome, "cli");
+}
+
+/**
+ * Like {@link inheritCredentials}, for a given product. Only the CLI shares
+ * the user's Rayu account sign-in (`rayu-auth.json`); VS Code and Desktop
+ * keep their own sign-in under `auth/<product>.json` and the instance links
+ * that one instead, so signing in or out of one product never touches
+ * another. Every other credential (provider OAuth, API-key env files) is
+ * shared as before.
+ */
+export function inheritCredentialsForProduct(
+  fromHome: string,
+  toHome: string,
+  product: RayuProduct,
+): string[] {
   fs.mkdirSync(toHome, { recursive: true, mode: 0o700 });
   const toStats = fs.lstatSync(toHome);
   if (toStats.isSymbolicLink() || !toStats.isDirectory()) {
@@ -278,6 +304,7 @@ export function inheritCredentials(fromHome: string, toHome: string): string[] {
 
   const inherited: string[] = [];
   for (const name of CREDENTIAL_FILES) {
+    if (name === "rayu-auth.json" && product !== "cli") continue;
     const source = path.join(fromHome, name);
     if (!fs.existsSync(source)) continue;
     const destination = path.join(toHome, name);
@@ -291,6 +318,20 @@ export function inheritCredentials(fromHome: string, toHome: string): string[] {
       fs.chmodSync(destination, 0o600);
     }
     inherited.push(name);
+  }
+
+  if (product !== "cli") {
+    // The product's own Rayu sign-in, shared (linked) for the same reason the
+    // CLI's is: refresh tokens rotate, so copies would log each other out.
+    // `launchInstance` additionally points `RAYU_AUTH_CONFIG_DIR` at the
+    // user's home for non-CLI products, so a first sign-in made inside the
+    // instance lands in the user's `auth/<product>.json` rather than in the
+    // private home. The link covers callers that override that variable.
+    const relative = `auth/${product}.json`;
+    const source = path.join(fromHome, relative);
+    if (fs.existsSync(source) && linkCredentialFile(source, toHome, relative)) {
+      inherited.push(relative);
+    }
   }
 
   // rayu's provider env files live in its platform config directory, which
@@ -567,8 +608,9 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
     }
   }
 
+  const product: RayuProduct = options.product ?? "cli";
   if (options.inheritLogins ?? true) {
-    inheritCredentials(userRayuHome(), rayuHome);
+    inheritCredentialsForProduct(userRayuHome(), rayuHome, product);
   }
 
   const spawnedEnv: Record<string, string | undefined> = {
@@ -577,6 +619,11 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
     RAYU_RUNTIME_DIR: runtimeDir,
     RAYU_API_SOCKET: socketPath,
     RAYU_SOCKET: path.join(runtimeDir, "rayu.sock"),
+    RAYU_PRODUCT: product,
+    // A non-CLI product's Rayu sign-in lives in the user's home, not the
+    // private instance home, so it survives the instance and is the same file
+    // the product's own UI reads and writes.
+    ...(product === "cli" ? {} : { RAYU_AUTH_CONFIG_DIR: userRayuHome() }),
     // An empty private home always looks out of date, so the release updater
     // would replace and restart the runtime mid-session: the client's turn fails
     // and the restarted server is orphaned. The variable is inherited by every

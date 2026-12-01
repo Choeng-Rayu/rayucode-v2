@@ -910,7 +910,7 @@ fn permission_mode_and_permission_frames_wire_shapes_and_aliases() {
         perm_hello
     );
 
-    assert_eq!(API_VERSION_MINOR, 16);
+    assert!(API_VERSION_MINOR >= 16);
 
     let event = ServerFrame::event(ApiEvent::PermissionRequest {
         session_id: "s1".into(),
@@ -922,10 +922,7 @@ fn permission_mode_and_permission_frames_wire_shapes_and_aliases() {
     let wire = serde_json::to_value(&event).unwrap();
     assert_eq!(wire["ev"], "permission_request");
     assert!(wire.get("risk_tier").is_none());
-    assert_eq!(
-        serde_json::from_value::<ServerFrame>(wire).unwrap(),
-        event
-    );
+    assert_eq!(serde_json::from_value::<ServerFrame>(wire).unwrap(), event);
 
     let event_with_risk = ServerFrame::event(ApiEvent::PermissionRequest {
         session_id: "s1".into(),
@@ -1195,7 +1192,7 @@ fn external_sessions_wire_shapes_and_legacy_defaults() {
 #[test]
 fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
     assert_eq!(API_VERSION_MAJOR, 1);
-    assert_eq!(API_VERSION_MINOR, 16);
+    assert!(API_VERSION_MINOR >= 16);
     assert_eq!(CAPABILITIES_CAPABILITY, "capabilities_v1");
     assert_eq!(CONFIG_CAPABILITY, "config_v1");
     assert_eq!(FRAME_FIDELITY_CAPABILITY, "frame_fidelity_v1");
@@ -1261,7 +1258,12 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
 
     let mut patch = serde_json::Map::new();
     patch.insert("display.emoji".into(), serde_json::json!(false));
-    let patch_cfg = ClientFrame::new(3, ApiRequest::PatchConfig { patch: patch.clone() });
+    let patch_cfg = ClientFrame::new(
+        3,
+        ApiRequest::PatchConfig {
+            patch: patch.clone(),
+        },
+    );
     let raw_patch = serde_json::to_string(&patch_cfg).unwrap();
     assert!(raw_patch.contains(r#""req":"patch_config""#));
     assert_eq!(
@@ -1412,4 +1414,13 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
             .unwrap()
             .contains(r#""code":"unsupported""#)
     );
+}
+
+#[test]
+fn v1_17_product_isolation_capabilities_are_stable() {
+    assert_eq!(API_VERSION_MAJOR, 1);
+    assert_eq!(API_VERSION_MINOR, 17);
+    assert_eq!(crate::PRODUCT_ISOLATION_CAPABILITY, "product_isolation");
+    assert_eq!(crate::product_capability("desktop"), "product:desktop");
+    assert!(crate::product_capability("vscode").starts_with(crate::PRODUCT_CAPABILITY_PREFIX));
 }

@@ -16,7 +16,7 @@ session lives in a **shared** file outside `~/.rayu`:
 
 | Concept        | Auth kind | Where the credential lives                                            |
 |----------------|-----------|-----------------------------------------------------------------------|
-| Rayu account   | Session   | `~/.rayu/rayu-auth.json` (`accessToken`/`refreshToken`/`expiresAt`/`user`), shared byte-for-byte with the Rayu TypeScript CLI |
+| Rayu account   | Session   | Per product. CLI: `~/.rayu/rayu-auth.json` (`accessToken`/`refreshToken`/`expiresAt`/`user`), shared byte-for-byte with the Rayu TypeScript CLI. VS Code: `~/.rayu/auth/vscode.json`. Desktop: `~/.rayu/auth/desktop.json`. Same format. The product comes from `RAYU_PRODUCT` / `--product`; see "Product isolation" in `ECOSYSTEM.md` |
 | Rayu API key   | API key   | `RAYU_API_KEY` env (`rayu_sk_live_…` prefix)                          |
 
 Key facts:

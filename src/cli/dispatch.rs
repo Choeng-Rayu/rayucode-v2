@@ -181,6 +181,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             owner_pid,
             temp_idle_timeout_secs,
             server_name,
+            ..
         }) => {
             let serve_start = Instant::now();
             crate::env::set_var("RAYU_NON_INTERACTIVE", "1");
@@ -217,7 +218,9 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         Some(Command::Connect) => {
             tui_launch::run_client().await?;
         }
-        Some(Command::ApiBridge { api_socket, stdio }) => {
+        Some(Command::ApiBridge {
+            api_socket, stdio, ..
+        }) => {
             // IDE and headless clients launch api-bridge with RAYU_DEFERRED_AUTH_BOOTSTRAP=1
             // so users on fresh machines can reach onboarding/login in the UI first.
             if std::env::var_os("RAYU_DEFERRED_AUTH_BOOTSTRAP").is_none() {

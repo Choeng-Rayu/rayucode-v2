@@ -62,6 +62,7 @@ pub fn register_active_pid(session_id: &str, pid: u32) {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join(session_id), pid.to_string());
     }
+    register_active_product(session_id, pid);
 }
 
 /// Remove the active-PID record for `session_id`, if present.
@@ -69,9 +70,49 @@ pub fn unregister_active_pid(session_id: &str) {
     if let Some(dir) = active_pids_dir() {
         let _ = std::fs::remove_file(dir.join(session_id));
     }
+    if let Some(dir) = active_products_dir() {
+        let _ = std::fs::remove_file(dir.join(session_id));
+    }
     // A closed session is never streaming, and its internal flag is moot.
     unmark_streaming(session_id);
     set_session_internal(session_id, false);
+}
+
+/// Directory holding, per live session, which product's process owns it
+/// (`~/.rayu/active_products/<session_id>` containing `<product> <pid>`).
+///
+/// CLI, VS Code and Desktop each run their own daemon over the same shared
+/// `~/.rayu/sessions`. A transcript is one linear log, so only one daemon may
+/// run turns for a session at a time; this marker lets a second product see
+/// the session is live elsewhere instead of loading a second, diverging copy.
+/// It is a sidecar so the long-standing `active_pids` format stays exactly as
+/// older readers expect.
+pub fn active_products_dir() -> Option<PathBuf> {
+    rayu_dir().ok().map(|d| d.join("active_products"))
+}
+
+fn register_active_product(session_id: &str, pid: u32) {
+    let Some(dir) = active_products_dir() else {
+        return;
+    };
+    let product = rayucode_core::product::Product::current();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(session_id), format!("{} {pid}", product.as_str()));
+}
+
+/// The product whose live process owns `session_id`, when that is a product
+/// other than the running one. `None` when the session is not live, is owned
+/// by this product, or its owner has exited (stale markers are ignored).
+pub fn session_owned_by_other_product(session_id: &str) -> Option<rayucode_core::product::Product> {
+    let path = active_products_dir()?.join(session_id);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut parts = raw.split_whitespace();
+    let product = rayucode_core::product::Product::parse(parts.next()?)?;
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    if product == rayucode_core::product::Product::current() || !process_is_running(pid) {
+        return None;
+    }
+    Some(product)
 }
 
 /// Remove every active-PID marker owned by `pid`, returning
@@ -545,6 +586,38 @@ mod tests {
             .expect("restore write access");
         assert_eq!(prune_active_pids_owned_by(me), (1, 0));
 
+        rayucode_core::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn live_session_of_another_product_is_reported_and_stale_ones_are_not() {
+        use rayucode_core::product::{Product, RAYU_PRODUCT_ENV};
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        rayucode_core::env::set_var("RAYU_HOME", temp.path());
+
+        // The CLI daemon (this process) owns the session.
+        rayucode_core::env::remove_var(RAYU_PRODUCT_ENV);
+        register_active_pid("session_shared", std::process::id());
+        assert_eq!(session_owned_by_other_product("session_shared"), None);
+
+        // Desktop sees it as live in the CLI.
+        rayucode_core::env::set_var(RAYU_PRODUCT_ENV, "desktop");
+        assert_eq!(
+            session_owned_by_other_product("session_shared"),
+            Some(Product::Cli)
+        );
+
+        // A dead owner never blocks.
+        let dir = active_products_dir().unwrap();
+        std::fs::write(dir.join("session_stale"), "cli 999999").unwrap();
+        assert_eq!(session_owned_by_other_product("session_stale"), None);
+
+        // Closing the session clears the marker.
+        unregister_active_pid("session_shared");
+        assert_eq!(session_owned_by_other_product("session_shared"), None);
+
+        rayucode_core::env::remove_var(RAYU_PRODUCT_ENV);
         rayucode_core::env::remove_var("RAYU_HOME");
     }
 }

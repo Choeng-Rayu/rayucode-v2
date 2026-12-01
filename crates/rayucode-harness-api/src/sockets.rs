@@ -13,10 +13,34 @@
 use std::path::PathBuf;
 
 /// Runtime directory holding the daemon and API sockets.
+///
+/// `RAYU_RUNTIME_DIR` is used verbatim. Otherwise the platform directory is
+/// scoped to the running product exactly like `rayucode-storage::runtime_dir`:
+/// CLI at the top level, VS Code in `rayu-vscode/`, Desktop in
+/// `rayu-desktop/` (selected by `RAYU_PRODUCT`, legacy aliases accepted).
 pub fn runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
+    let base = base_runtime_dir();
+    match product_runtime_subdir(std::env::var("RAYU_PRODUCT").ok().as_deref()) {
+        Some(subdir) => base.join(subdir),
+        None => base,
+    }
+}
+
+/// Per-product runtime subdirectory for a raw `RAYU_PRODUCT` value. Kept in
+/// lockstep with `rayucode_core::product::Product::runtime_subdir`; this crate
+/// stays dependency-light, so the mapping is repeated here and pinned by a test.
+pub fn product_runtime_subdir(product: Option<&str>) -> Option<&'static str> {
+    match product?.trim().to_ascii_lowercase().as_str() {
+        "vscode" | "rayucode" | "vs-code" => Some("rayu-vscode"),
+        "desktop" | "studio" => Some("rayu-desktop"),
+        _ => None,
+    }
+}
+
+fn base_runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
@@ -94,6 +118,23 @@ mod tests {
         let api = runtime_dir().join("rayu-api.sock");
         let legacy = runtime_dir().join("rayu.sock");
         assert_eq!(api.parent(), legacy.parent());
+    }
+
+    #[test]
+    fn product_subdirs_match_canonical_ids_and_aliases() {
+        assert_eq!(product_runtime_subdir(None), None);
+        assert_eq!(product_runtime_subdir(Some("cli")), None);
+        assert_eq!(product_runtime_subdir(Some("bogus")), None);
+        assert_eq!(product_runtime_subdir(Some("vscode")), Some("rayu-vscode"));
+        assert_eq!(
+            product_runtime_subdir(Some("rayucode")),
+            Some("rayu-vscode")
+        );
+        assert_eq!(
+            product_runtime_subdir(Some(" Desktop ")),
+            Some("rayu-desktop")
+        );
+        assert_eq!(product_runtime_subdir(Some("studio")), Some("rayu-desktop"));
     }
 
     #[test]

@@ -8,11 +8,27 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 16;
+export const API_VERSION_MINOR = 17;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
 export const FRAME_FIDELITY_CAPABILITY = "frame_fidelity_v1";
+/**
+ * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
+ * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
+ * configuration), and a refusal to resume a session that is live in another
+ * product. Advertised with a `product:<id>` capability naming the product.
+ */
+export const PRODUCT_ISOLATION_CAPABILITY = "product_isolation";
+export const PRODUCT_CAPABILITY_PREFIX = "product:";
+
+/** The product named by a bridge's capabilities, if it advertises one. */
+export function productFromCapabilities(
+  capabilities: readonly string[] | undefined,
+): string | undefined {
+  const cap = capabilities?.find((c) => c.startsWith(PRODUCT_CAPABILITY_PREFIX));
+  return cap?.slice(PRODUCT_CAPABILITY_PREFIX.length) || undefined;
+}
 
 export type CommandCategory =
   | "session"

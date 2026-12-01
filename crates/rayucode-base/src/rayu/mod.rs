@@ -20,19 +20,34 @@ pub const RAYU_CACHE_NAMESPACE: &str = "rayu";
 
 /// Resolve the `X-Rayu-Client` product header sent to the Rayu gateway.
 ///
-/// Mirrors `rayu-gateway-rust`'s `auth::request_attribution` (`cli`, `rayucode`,
-/// `studio`, `api`) and legacy `rayu-cli`'s `resolveRayuClientProduct`: defaults
-/// to `"cli"` for terminal usage and honors `RAYU_CLIENT_PRODUCT` when spawned
-/// by VS Code (`rayucode`) or Desktop (`studio`).
+/// Mirrors `rayu-gateway-rust`'s `auth::request_attribution` and legacy
+/// `rayu-cli`'s `resolveRayuClientProduct`. Resolution:
+/// 1. `RAYU_CLIENT_PRODUCT` (attribution override; ACP sets it per client),
+///    `api` passes through, any product id or alias maps to its product;
+/// 2. otherwise the process product (`RAYU_PRODUCT`, set by `--product`);
+/// 3. otherwise `cli`.
+///
+/// The wire values stay the ones every deployed gateway understands
+/// (`cli`, `rayucode` for VS Code, `studio` for Desktop). Newer gateways also
+/// accept the canonical `vscode`/`desktop` ids as aliases, so the wire value
+/// can switch once no supported gateway predates them.
 pub fn client_product() -> &'static str {
-    let Ok(raw) = std::env::var(RAYU_CLIENT_PRODUCT_ENV) else {
-        return "cli";
+    use rayucode_core::product::Product;
+    let product = match std::env::var(RAYU_CLIENT_PRODUCT_ENV) {
+        Ok(raw) if raw.trim().eq_ignore_ascii_case("api") => return "api",
+        Ok(raw) => Product::parse(&raw).unwrap_or(Product::Cli),
+        Err(_) => Product::current(),
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "rayucode" => "rayucode",
-        "studio" => "studio",
-        "api" => "api",
-        _ => "cli",
+    product_wire_id(product)
+}
+
+/// Gateway wire id for a product. See [`client_product`].
+pub fn product_wire_id(product: rayucode_core::product::Product) -> &'static str {
+    use rayucode_core::product::Product;
+    match product {
+        Product::Cli => "cli",
+        Product::Vscode => "rayucode",
+        Product::Desktop => "studio",
     }
 }
 
@@ -73,7 +88,7 @@ pub(crate) use refresh::telegram_access_token;
 pub use refresh::{access_token, refresh_access_token};
 pub use session::{
     RayuSession, RayuSessionUser, clear_session, has_usable_session, logout, read_session,
-    write_session,
+    session_path, session_path_display, session_path_for, write_session,
 };
 pub use urls::{
     account_url, api_base, api_keys_url, config_dir, gateway_base, pricing_url, web_base,
@@ -226,6 +241,7 @@ pub(super) mod test_support {
         "RAYU_API_KEY",
         "RAYU_FALLBACK_MODEL",
         "RAYU_CLIENT_PRODUCT",
+        "RAYU_PRODUCT",
         "USE_RAYU_OAUTH",
     ];
 

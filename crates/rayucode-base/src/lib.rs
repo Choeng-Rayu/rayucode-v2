@@ -115,4 +115,5 @@ pub mod util;
 pub mod voice_intent;
 #[cfg(not(feature = "embeddings"))]
 pub use embedding_stub as embedding;
+pub use rayucode_core::product;
 pub use rayucode_core::{terminal_eprint, terminal_eprintln, terminal_print, terminal_println};

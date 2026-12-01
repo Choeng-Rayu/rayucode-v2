@@ -186,6 +186,14 @@ pub(crate) enum Command {
         /// `mount-cloud-fabian`. Unsafe characters are normalized before use.
         #[arg(long)]
         server_name: Option<String>,
+
+        /// Product this daemon serves: cli (default), vscode or desktop.
+        ///
+        /// Selects that product's Rayu sign-in file and its private runtime
+        /// directory for sockets. Sessions, skills, MCP and configuration in
+        /// ~/.rayu stay shared by every product. Same as RAYU_PRODUCT.
+        #[arg(long, value_parser = parse_product_arg)]
+        product: Option<String>,
     },
 
     /// Run as an Agent Client Protocol (ACP) adapter backed by the Rayu daemon
@@ -659,7 +667,31 @@ pub(crate) enum Command {
         /// Starts the shared daemon if needed; does not create an API socket.
         #[arg(long, conflicts_with = "api_socket")]
         stdio: bool,
+
+        /// Product this bridge and its daemon serve: cli (default), vscode or
+        /// desktop. See `rayu serve --product`. Same as RAYU_PRODUCT.
+        #[arg(long, value_parser = parse_product_arg)]
+        product: Option<String>,
     },
+}
+
+/// Accept a canonical product id or legacy alias; store the canonical id.
+fn parse_product_arg(raw: &str) -> Result<String, String> {
+    crate::product::Product::parse(raw)
+        .map(|product| product.as_str().to_string())
+        .ok_or_else(|| format!("unknown product `{raw}` (expected cli, vscode or desktop)"))
+}
+
+impl Args {
+    /// Product requested on the command line by `serve`/`api-bridge`.
+    pub(crate) fn requested_product(&self) -> Option<&str> {
+        match &self.command {
+            Some(Command::Serve { product, .. }) | Some(Command::ApiBridge { product, .. }) => {
+                product.as_deref()
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]

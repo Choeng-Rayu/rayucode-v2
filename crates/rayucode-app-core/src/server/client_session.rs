@@ -1672,6 +1672,32 @@ pub(super) async fn handle_resume_session_with_switch_hook(
         return Ok(Arc::clone(live_target_agent));
     }
 
+    // Another product's daemon (CLI, VS Code or Desktop) is running this
+    // session from the shared ~/.rayu store. Loading it here would create a
+    // second in-memory copy whose saves overwrite each other's transcript, so
+    // refuse and say where the session is live. It becomes resumable here as
+    // soon as that product closes it or exits.
+    if let Some(owner) = crate::storage::session_owned_by_other_product(&session_id) {
+        drop(resume_guard);
+        let _ = client_event_tx.send(ServerEvent::Error {
+            id,
+            message: format!(
+                "Session '{session_id}' is open in RayuCode {owner}. Close it there to continue it here."
+            ),
+            retry_after_secs: None,
+        });
+        crate::logging::event_warn(
+            "SESSION_LIFECYCLE",
+            vec![
+                ("phase", "resume_rejected_other_product".to_string()),
+                ("request_id", id.to_string()),
+                ("target_session_id", session_id.clone()),
+                ("owner_product", owner.as_str().to_string()),
+            ],
+        );
+        return Ok(Arc::clone(agent));
+    }
+
     let conflicting_live_client = {
         let connections = client_connections.read().await;
         connections
