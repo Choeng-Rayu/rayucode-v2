@@ -1770,37 +1770,43 @@ impl Agent {
                     crate::tool::permission_gate::current_connection(&self.session.id);
                 let perm_session_id_for_spawn = self.session.id.clone();
                 let perm_call_id_for_spawn = tc.id.clone();
+                let terminal_env_for_spawn = crate::hooks::current_client_terminal_env();
                 let run_tool = async move {
-                    crate::tool::permission_gate::scope_with_authorized_call(
-                        &perm_session_id_for_spawn,
-                        perm_conn_for_spawn,
-                        &perm_call_id_for_spawn,
-                        async move {
-                            let on_start = || {
-                                if trace {
-                                    eprintln!(
-                                        "[trace] tool_exec_start name={tool_name_for_spawn} id={call_id}"
-                                    );
-                                }
-                                logging::info(&format!("Tool starting: {tool_name_for_spawn}"));
-                                if telegram_turn {
-                                    let _ = tool_progress_tx.send(ServerEvent::ToolExec {
-                                        id: call_id,
-                                        name: tool_name_for_spawn.clone(),
-                                    });
-                                }
-                            };
-                            crate::tool::bash_progress::with_bash_progress(
-                                tool_progress_tx.clone(),
-                                registry_clone.execute_with_start(
-                                    &tool_name_for_spawn,
-                                    tool_input_for_spawn,
-                                    ctx,
-                                    on_start,
-                                ),
-                            )
-                            .await
-                        },
+                    crate::hooks::with_optional_client_terminal_env(
+                        terminal_env_for_spawn,
+                        crate::tool::permission_gate::scope_with_authorized_call(
+                            &perm_session_id_for_spawn,
+                            perm_conn_for_spawn,
+                            &perm_call_id_for_spawn,
+                            async move {
+                                let on_start = || {
+                                    if trace {
+                                        eprintln!(
+                                            "[trace] tool_exec_start name={tool_name_for_spawn} id={call_id}"
+                                        );
+                                    }
+                                    logging::info(&format!(
+                                        "Tool starting: {tool_name_for_spawn}"
+                                    ));
+                                    if telegram_turn {
+                                        let _ = tool_progress_tx.send(ServerEvent::ToolExec {
+                                            id: call_id,
+                                            name: tool_name_for_spawn.clone(),
+                                        });
+                                    }
+                                };
+                                crate::tool::bash_progress::with_bash_progress(
+                                    tool_progress_tx.clone(),
+                                    registry_clone.execute_with_start(
+                                        &tool_name_for_spawn,
+                                        tool_input_for_spawn,
+                                        ctx,
+                                        on_start,
+                                    ),
+                                )
+                                .await
+                            },
+                        ),
                     )
                     .await
                 };

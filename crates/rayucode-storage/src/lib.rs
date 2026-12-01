@@ -511,9 +511,11 @@ pub fn upsert_env_file_value(path: &Path, env_key: &str, value: Option<&str>) ->
     let mut replaced = false;
     for line in existing.lines() {
         if line.starts_with(&prefix) {
-            replaced = true;
-            if let Some(value) = value {
-                lines.push(format!("{}={}", env_key, value));
+            if !replaced {
+                replaced = true;
+                if let Some(value) = value {
+                    lines.push(format!("{}={}", env_key, value));
+                }
             }
         } else {
             lines.push(line.to_string());
@@ -580,10 +582,26 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
     let tmp_path = path.with_extension(format!("tmp.{}.{}", pid, nonce));
 
     let result = (|| -> Result<()> {
-        let file = std::fs::File::create(&tmp_path)?;
-        if secret {
-            rayucode_core::fs::set_permissions_owner_only(&tmp_path)?;
-        }
+        let file = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                if secret {
+                    opts.mode(0o600);
+                }
+                opts.open(&tmp_path)?
+            }
+            #[cfg(not(unix))]
+            {
+                let file = std::fs::File::create(&tmp_path)?;
+                if secret {
+                    rayucode_core::fs::set_permissions_owner_only(&tmp_path)?;
+                }
+                file
+            }
+        };
         let mut writer = std::io::BufWriter::new(file);
         writer.write_all(bytes)?;
         let file = writer
@@ -814,5 +832,25 @@ mod env_file_tests {
             std::fs::read_to_string(&path).expect("unchanged env"),
             "SAFE_KEY=safe-value\n"
         );
+    }
+
+    #[test]
+    fn env_upsert_deduplicates_existing_key_lines_and_hardens_secret_file() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("dup.env");
+        std::fs::write(&path, "A=1\nRAYU_API_KEY=old1\nB=2\nRAYU_API_KEY=old2\n").unwrap();
+
+        upsert_env_file_value(&path, "RAYU_API_KEY", Some("new_val")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "A=1\nRAYU_API_KEY=new_val\nB=2\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret env file should be 0600");
+        }
     }
 }

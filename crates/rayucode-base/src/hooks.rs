@@ -217,6 +217,13 @@ impl HookEvent {
     }
 }
 
+/// Capture the active task-local client terminal environment so spawned child
+/// tasks (such as `spawn_session` tool runners) can propagate it across
+/// `tokio::spawn` boundaries.
+pub fn current_client_terminal_env() -> Option<Vec<(String, String)>> {
+    CLIENT_TERMINAL_ENV.try_with(|env| env.clone()).ok()
+}
+
 /// Run `future` with the terminal identity of the client that initiated it.
 ///
 /// Shared-server request handlers use this to keep lifecycle hooks scoped to
@@ -226,6 +233,20 @@ where
     F: std::future::Future,
 {
     CLIENT_TERMINAL_ENV.scope(env, future).await
+}
+
+/// Propagate an optional captured client terminal environment into `future`.
+pub async fn with_optional_client_terminal_env<F>(
+    env: Option<Vec<(String, String)>>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    match env {
+        Some(env) => CLIENT_TERMINAL_ENV.scope(env, future).await,
+        None => future.await,
+    }
 }
 
 /// The configured commands for `event`, in declaration order.

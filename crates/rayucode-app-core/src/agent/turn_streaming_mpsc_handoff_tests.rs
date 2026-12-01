@@ -247,6 +247,117 @@ async fn fast_tool_finishes_in_foreground() {
     }
 }
 
+#[tokio::test]
+async fn execute_with_background_propagates_permission_gate_and_terminal_env() {
+    struct EnvCheckTool;
+
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for EnvCheckTool {
+        fn name(&self) -> &str {
+            "read"
+        }
+        fn description(&self) -> &str {
+            "Env check"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: ToolContext,
+        ) -> Result<crate::tool::ToolOutput> {
+            let env = crate::hooks::current_client_terminal_env().unwrap_or_default();
+            let val = env
+                .into_iter()
+                .find(|(k, _)| k == "TERM_PROGRAM")
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            Ok(crate::tool::ToolOutput::new(val))
+        }
+    }
+
+    struct WriteProbeTool;
+
+    #[async_trait::async_trait]
+    impl crate::tool::Tool for WriteProbeTool {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "Write probe"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: ToolContext,
+        ) -> Result<crate::tool::ToolOutput> {
+            Ok(crate::tool::ToolOutput::new("should-be-blocked"))
+        }
+    }
+
+    let registry = Registry::empty();
+    registry
+        .register("read".into(), Arc::new(EnvCheckTool))
+        .await;
+    registry
+        .register("write".into(), Arc::new(WriteProbeTool))
+        .await;
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let conn = Arc::new(crate::tool::permission_gate::PermissionConnection::new(tx));
+    conn.set_mode(crate::protocol::PermissionMode::Plan);
+
+    let session_id = "handoff-perm-and-env-session";
+    let env = vec![("TERM_PROGRAM".to_string(), "kitty".to_string())];
+
+    crate::hooks::with_client_terminal_env(
+        env,
+        crate::tool::permission_gate::scope(session_id, Some(conn), async {
+            let make_ctx = |call_id: &str| ToolContext {
+                session_id: session_id.into(),
+                message_id: "m".into(),
+                tool_call_id: call_id.into(),
+                working_dir: None,
+                stdin_request_tx: None,
+                graceful_shutdown_signal: None,
+                execution_mode: ToolExecutionMode::AgentTurn,
+            };
+
+            // Edit tool must be blocked under Plan mode even across spawn_session.
+            let write_err = execute_with_background_budget(
+                registry.clone(),
+                "write".into(),
+                serde_json::json!({"file_path": "a.txt", "content": "hi"}),
+                make_ctx("call-write"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("write must be blocked by Plan mode across execute_with_background");
+            assert!(
+                write_err.to_string().contains("Blocked by Plan mode"),
+                "unexpected error: {write_err}"
+            );
+
+            // Read tool must see propagated CLIENT_TERMINAL_ENV across spawn_session.
+            let read_out = execute_with_background_budget(
+                registry,
+                "read".into(),
+                serde_json::json!({}),
+                make_ctx("call-read"),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("read should succeed in Plan mode");
+            assert_eq!(read_out.output, "kitty");
+        }),
+    )
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn manual_background_and_shutdown_do_not_wait_for_budget() {
     for shutdown_requested in [false, true] {

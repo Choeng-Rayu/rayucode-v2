@@ -33,6 +33,30 @@ pub(in crate::agent) async fn execute_with_background(
     execute_with_background_budget(registry, name, input, ctx, foreground_budget()).await
 }
 
+struct AbortHandleOnDrop {
+    handle: Option<tokio::task::AbortHandle>,
+}
+
+impl AbortHandleOnDrop {
+    fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.handle = None;
+    }
+}
+
+impl Drop for AbortHandleOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 async fn execute_with_background_budget(
     registry: Registry,
     name: String,
@@ -55,16 +79,38 @@ async fn execute_with_background_budget(
     let auto_background = auto_background_allowed(&name, &input);
     let session_id = ctx.session_id.clone();
     let working_dir = ctx.working_dir.clone();
+    let shutdown = ctx.graceful_shutdown_signal.clone();
+    let has_shutdown = shutdown.is_some();
     let tool_name = name.clone();
     let display_name = handoff_display_name(&input);
+    // Capture task-locals BEFORE `spawn_session` (`tokio::spawn` drops task-locals)
+    // so SDK NativeToolCall and non-streaming turns enforce session PermissionMode
+    // and pass client terminal metadata to lifecycle hooks.
+    let perm_conn = crate::tool::permission_gate::current_connection(&session_id);
+    let perm_session_id = session_id.clone();
+    let terminal_env = crate::hooks::current_client_terminal_env();
     let mut work = crate::runtime_activity::spawn_session(&session_id, async move {
-        registry.execute(&tool_name, input, ctx).await
+        crate::hooks::with_optional_client_terminal_env(
+            terminal_env,
+            crate::tool::permission_gate::scope(&perm_session_id, perm_conn, async move {
+                registry.execute(&tool_name, input, ctx).await
+            }),
+        )
+        .await
     })
     .ok_or_else(|| anyhow::anyhow!("Session transfer in progress; tool not accepted"))?;
+    let mut abort_guard = AbortHandleOnDrop::new(work.abort_handle());
     tokio::select! {
         biased;
-        result = &mut work => result.map_err(|e| anyhow::anyhow!("Tool task panicked: {}", e))?,
+        _ = async { if let Some(signal) = shutdown { signal.notified().await } }, if has_shutdown => {
+            Err(anyhow::anyhow!("Tool call interrupted"))
+        }
+        result = &mut work => {
+            abort_guard.disarm();
+            result.map_err(|e| anyhow::anyhow!("Tool task panicked: {}", e))?
+        }
         _ = tokio::time::sleep(budget), if auto_background && !budget.is_zero() => {
+            abort_guard.disarm();
             let info = crate::background::global()
                 .adopt_with_options(&name, display_name, &session_id, true, false, work)
                 .await;

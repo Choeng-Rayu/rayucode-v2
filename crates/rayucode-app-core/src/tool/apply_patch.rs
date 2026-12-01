@@ -53,6 +53,25 @@ enum PatchHunk {
     },
 }
 
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    false
+}
+
 /// A unified diff has `---`/`+++` file headers and no Codex patch envelope.
 fn is_unified_diff(text: &str) -> bool {
     if text.lines().any(|line| line.trim() == "*** Begin Patch") {
@@ -258,6 +277,64 @@ impl Tool for ApplyPatchTool {
                             let diff = generate_diff_summary(&old_contents, &new_contents);
                             if let Some(dest) = move_to {
                                 let dest_resolved = ctx.resolve_path(Path::new(dest));
+                                if same_file_path(&resolved, &dest_resolved) {
+                                    // Moving a file onto itself (e.g. `./foo` vs `foo` or symlink)
+                                    // must update in-place; unlinking `resolved` after writing
+                                    // `dest_resolved` would destroy the file we just wrote.
+                                    tokio::fs::write(&resolved, &new_contents).await?;
+                                    super::edit_stats::record(
+                                        &ctx,
+                                        &old_contents,
+                                        &new_contents,
+                                        false,
+                                    )
+                                    .await;
+                                    super::file_changes::record_modified(
+                                        &ctx,
+                                        &resolved,
+                                        old_contents.as_bytes(),
+                                        before_mode,
+                                        new_contents.as_bytes(),
+                                    )
+                                    .await;
+                                    publish_file_touch(
+                                        &ctx,
+                                        &resolved,
+                                        path,
+                                        "modified",
+                                        &diff,
+                                        params.intent.as_deref(),
+                                    );
+                                    touched_paths.push(path.clone());
+                                    if diff.is_empty() {
+                                        results.push(format!(
+                                            "✓ {}: modified ({} hunks)",
+                                            path,
+                                            chunks.len()
+                                        ));
+                                    } else {
+                                        results.push(format!(
+                                            "✓ {}: modified ({} hunks)\n{}",
+                                            path,
+                                            chunks.len(),
+                                            diff
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                let risk_ctx = rayucode_command_risk::RiskContext::from_env(
+                                    ctx.working_dir.clone(),
+                                );
+                                if rayucode_command_risk::is_catastrophic_target(
+                                    &resolved, &risk_ctx,
+                                ) {
+                                    results.push(format!(
+                                        "✗ {}: refused, this path is protected and must never \
+                                         be moved or removed by an agent",
+                                        path
+                                    ));
+                                    continue;
+                                }
                                 if let Some(parent) = dest_resolved.parent() {
                                     tokio::fs::create_dir_all(parent).await?;
                                 }
