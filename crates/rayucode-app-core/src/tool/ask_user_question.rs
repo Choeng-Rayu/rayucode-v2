@@ -40,7 +40,13 @@ fn client(session_id: &str) -> Option<Arc<QuestionConnection>> {
 }
 
 pub(crate) fn available(session_id: &str) -> bool {
-    client(session_id).is_some_and(|connection| !connection.state.lock().unwrap().closed)
+    client(session_id).is_some_and(|connection| {
+        !connection
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    })
 }
 
 #[derive(Default)]
@@ -72,7 +78,7 @@ impl QuestionConnection {
     }
 
     pub(crate) fn close(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         if let Some(pending) = state.pending.take() {
             self.notify_closed(pending, QuestionCloseReason::Cancelled);
@@ -102,7 +108,7 @@ impl QuestionConnection {
         request_id: &str,
         response: QuestionResponse,
     ) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let pending = state
             .pending
             .as_mut()
@@ -121,7 +127,7 @@ impl QuestionConnection {
         let request_id = crate::id::new_id("question");
         let (sender, receiver) = oneshot::channel();
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(
                 !state.closed && !self.events.is_closed(),
                 "Question client disconnected"
@@ -196,7 +202,11 @@ struct QuestionGuard<'a> {
 
 impl Drop for QuestionGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.connection.state.lock().unwrap();
+        let mut state = self
+            .connection
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if state
             .pending
             .as_ref()

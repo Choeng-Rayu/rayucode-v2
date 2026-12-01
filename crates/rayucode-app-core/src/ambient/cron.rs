@@ -201,18 +201,29 @@ fn parse_field(
         let (start, end) = if range_part == "*" {
             (min, if wrap_seven_to_zero { 6 } else { max })
         } else if let Some((a, b)) = range_part.split_once('-') {
-            let a = parse_bound(a, min, max, wrap_seven_to_zero)?;
-            let b = parse_bound(b, min, max, wrap_seven_to_zero)?;
+            let mut a = parse_bound(a, min, max)?;
+            let b = parse_bound(b, min, max)?;
+            // In day-of-week fields, 7 is an alias for Sunday (0). Normalize a
+            // leading 7 only when the range continues past Sunday (e.g. `7-2`),
+            // so `0-7`, `1-7`, `5-7`, and `7-7` keep their full upper bound.
+            if wrap_seven_to_zero && a == 7 && b < 7 {
+                a = 0;
+            }
             if a > b {
                 bail!("Invalid cron range `{range_part}` in `{field}`");
             }
             (a, b)
         } else {
-            let val = parse_bound(range_part, min, max, wrap_seven_to_zero)?;
-            if part.contains('/') {
-                (val, if wrap_seven_to_zero { 6 } else { max })
+            let val = parse_bound(range_part, min, max)?;
+            let start = if wrap_seven_to_zero && val == 7 {
+                0
             } else {
-                (val, val)
+                val
+            };
+            if part.contains('/') {
+                (start, if wrap_seven_to_zero { 6 } else { max })
+            } else {
+                (start, start)
             }
         };
         let mut cur = start;
@@ -225,7 +236,10 @@ fn parse_field(
             if idx < out.len() {
                 out[idx] = true;
             }
-            cur += step;
+            let Some(next) = cur.checked_add(step) else {
+                break;
+            };
+            cur = next;
         }
     }
     if !out.iter().any(|&v| v) {
@@ -234,16 +248,13 @@ fn parse_field(
     Ok(())
 }
 
-fn parse_bound(raw: &str, min: usize, max: usize, wrap_seven_to_zero: bool) -> Result<usize> {
+fn parse_bound(raw: &str, min: usize, max: usize) -> Result<usize> {
     let val: usize = raw
         .trim()
         .parse()
         .map_err(|_| anyhow::anyhow!("Invalid cron number `{raw}`"))?;
     if val < min || val > max {
         bail!("Cron value `{val}` out of range ({min}..={max})");
-    }
-    if wrap_seven_to_zero && val == 7 {
-        return Ok(0);
     }
     Ok(val)
 }
@@ -324,5 +335,37 @@ mod tests {
         assert_eq!(describe_cron("30 7 * * *"), "Daily at 07:30 UTC");
         assert_eq!(describe_cron("*/15 * * * *"), "Every 15 min");
         assert_eq!(describe_cron("@hourly"), "Every hour (UTC)");
+    }
+
+    #[test]
+    fn day_of_week_seven_ranges_and_huge_steps_work_without_panicking() {
+        let all_from_zero = CronSchedule::parse("0 9 * * 0-7").unwrap();
+        assert_eq!(all_from_zero.dow, [true; 7]);
+
+        let all_from_one = CronSchedule::parse("0 9 * * 1-7").unwrap();
+        assert_eq!(all_from_one.dow, [true; 7]);
+
+        let weekend_plus_fri = CronSchedule::parse("0 9 * * 5-7").unwrap();
+        assert_eq!(
+            weekend_plus_fri.dow,
+            [true, false, false, false, false, true, true]
+        );
+
+        let sunday_only = CronSchedule::parse("0 9 * * 7").unwrap();
+        assert_eq!(
+            sunday_only.dow,
+            [true, false, false, false, false, false, false]
+        );
+
+        let sun_to_tue = CronSchedule::parse("0 9 * * 7-2").unwrap();
+        assert_eq!(
+            sun_to_tue.dow,
+            [true, true, true, false, false, false, false]
+        );
+
+        // Huge step must not overflow `cur += step`.
+        let huge_step = CronSchedule::parse(&format!("*/{} * * * *", usize::MAX)).unwrap();
+        assert!(huge_step.minutes[0]);
+        assert!(!huge_step.minutes[1]);
     }
 }
