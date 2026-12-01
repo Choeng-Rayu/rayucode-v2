@@ -199,6 +199,7 @@ fn agents_md_distinct_project_and_global_files_are_both_loaded() {
 
 #[test]
 fn captured_agents_md_keeps_split_prompt_stable_after_file_write() {
+    let _guard = crate::storage::lock_test_env();
     let project_dir = tempfile::TempDir::new().unwrap();
     let agents_md = project_dir.path().join("AGENTS.md");
     std::fs::write(&agents_md, "original session instructions").unwrap();
@@ -954,4 +955,112 @@ fn default_system_prompt_names_only_real_editing_tools() {
     for tool in ["`edit`", "`apply_patch`", "`write`", "`skill_manage`"] {
         assert!(DEFAULT_SYSTEM_PROMPT.contains(tool), "missing {tool}");
     }
+}
+
+#[test]
+fn default_system_prompt_covers_harness_verification_and_git_discipline() {
+    assert!(DEFAULT_SYSTEM_PROMPT.contains("<system-reminder>"));
+    assert!(DEFAULT_SYSTEM_PROMPT.contains("Verification and Finishing Work"));
+    assert!(DEFAULT_SYSTEM_PROMPT.contains("Report outcomes faithfully"));
+    assert!(DEFAULT_SYSTEM_PROMPT.contains("Only create git commits when requested"));
+    assert!(
+        !DEFAULT_SYSTEM_PROMPT.contains('\u{2014}'),
+        "default system prompt should obey its own no-em-dash style rule"
+    );
+    assert!(
+        !DEFAULT_SYSTEM_PROMPT.contains("Mermaid"),
+        "Mermaid guidance belongs exclusively in MERMAID_PROMPT"
+    );
+}
+
+#[test]
+fn prompt_guidance_snapshot_freezes_overlay_and_base_prompt_across_edits() {
+    let _guard = crate::storage::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let rayu_dir = dir.path().join(".rayu");
+    std::fs::create_dir_all(&rayu_dir).unwrap();
+    std::fs::write(rayu_dir.join("system-prompt.md"), "initial base prompt").unwrap();
+    std::fs::write(rayu_dir.join("prompt-overlay.md"), "initial overlay").unwrap();
+    std::fs::write(rayu_dir.join("preferred-tools.md"), "initial preferred tools").unwrap();
+
+    let agents_md = load_agents_md_files_from_dirs(dir.path(), None);
+    let snapshot = load_prompt_guidance_snapshot(Some(dir.path()));
+
+    let (before, _) = build_system_prompt_split_with_snapshots(
+        None,
+        &[],
+        false,
+        None,
+        Some(dir.path()),
+        agents_md.clone(),
+        &snapshot,
+    );
+
+    std::fs::write(rayu_dir.join("system-prompt.md"), "mutated base prompt").unwrap();
+    std::fs::write(rayu_dir.join("prompt-overlay.md"), "mutated overlay").unwrap();
+    std::fs::write(rayu_dir.join("preferred-tools.md"), "mutated preferred tools").unwrap();
+
+    let (after, _) = build_system_prompt_split_with_snapshots(
+        None,
+        &[],
+        false,
+        None,
+        Some(dir.path()),
+        agents_md,
+        &snapshot,
+    );
+
+    assert_eq!(before.static_part, after.static_part);
+    assert!(after.static_part.contains("initial base prompt"));
+    assert!(after.static_part.contains("initial overlay"));
+    assert!(after.static_part.contains("initial preferred tools"));
+    assert!(!after.static_part.contains("mutated"));
+}
+
+#[test]
+fn session_context_reports_git_repo_and_recent_commits() {
+    let non_git_dir = tempfile::tempdir().unwrap();
+    let non_git = build_session_context(Some(non_git_dir.path()));
+    assert!(non_git.contains("Is git repository: false"));
+
+    let git_dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(git_dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(git_dir.path().join("README.md"), "hello\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-m", "initial commit"]);
+
+    let in_git = build_session_context(Some(git_dir.path()));
+    assert!(in_git.contains("Is git repository: true"));
+    assert!(in_git.contains("Branch: main"));
+    assert!(in_git.contains("Recent commits:"));
+    assert!(in_git.contains("initial commit"));
+}
+
+#[test]
+fn load_instruction_files_includes_claude_md_in_precedence_order() {
+    let project_dir = tempfile::tempdir().unwrap();
+    std::fs::write(project_dir.path().join("AGENTS.md"), "agents rule").unwrap();
+    std::fs::write(project_dir.path().join("CLAUDE.md"), "claude rule").unwrap();
+    std::fs::write(project_dir.path().join("RAYU.md"), "rayu rule").unwrap();
+
+    let (content, info) = load_instruction_files_from_dirs(project_dir.path(), None, None);
+    let content = content.expect("instruction files");
+    assert!(info.has_project_agents_md);
+    assert!(content.contains("# Project Instructions (CLAUDE.md)"));
+    let agents = content.find("agents rule").unwrap();
+    let claude = content.find("claude rule").unwrap();
+    let rayu = content.find("rayu rule").unwrap();
+    assert!(agents < claude && claude < rayu);
 }

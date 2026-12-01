@@ -340,6 +340,10 @@ pub struct Agent {
     /// AGENTS.md is session bootstrap input. Keep the captured text stable so
     /// tool writes do not mutate the provider's cacheable prefix mid-session.
     agents_md_snapshot: (Option<String>, crate::prompt::ContextInfo),
+    /// Snapshot of `.rayu/system-prompt.md`, `.rayu/prompt-overlay.md`, and
+    /// `.rayu/preferred-tools.md` captured alongside `agents_md_snapshot` so
+    /// mid-session edits never invalidate the provider KV cache prefix.
+    prompt_guidance_snapshot: crate::prompt::PromptGuidanceSnapshot,
     /// The "Available Skills" system-prompt section is session bootstrap input
     /// too. Installing a skill mid-session must not rewrite the cached system
     /// prefix (that forces a KV cache miss on everything after it), so the
@@ -409,6 +413,7 @@ impl Agent {
             .as_deref()
             .map(std::path::Path::new);
         self.agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
+        self.prompt_guidance_snapshot = crate::prompt::load_prompt_guidance_snapshot(working_dir);
         self.refresh_prompt_skills_snapshot();
     }
 
@@ -460,6 +465,7 @@ impl Agent {
         let working_dir = session.working_dir.as_deref().map(std::path::Path::new);
         let t = Instant::now();
         let agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
+        let prompt_guidance_snapshot = crate::prompt::load_prompt_guidance_snapshot(working_dir);
         let agents_md_ms = t.elapsed().as_millis();
         let initial_provider_model = provider.model();
         let is_desktop = working_dir
@@ -507,6 +513,7 @@ impl Agent {
             announced_mcp_tools: HashSet::new(),
             announced_mcp_scan_index: 0,
             agents_md_snapshot,
+            prompt_guidance_snapshot,
             prompt_skills_snapshot: Vec::new(),
             announced_skills: HashSet::new(),
             announced_skills_scan_index: 0,

@@ -255,13 +255,14 @@ impl Agent {
             .as_ref()
             .map(std::path::PathBuf::from);
 
-        crate::prompt::build_system_prompt_split_with_agents_md(
+        crate::prompt::build_system_prompt_split_with_snapshots(
             skill_prompt.as_deref(),
             available_skills,
             self.session.is_canary,
             memory_prompt,
             working_dir.as_deref(),
             self.agents_md_snapshot.clone(),
+            &self.prompt_guidance_snapshot,
         )
     }
 
