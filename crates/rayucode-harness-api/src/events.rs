@@ -635,7 +635,9 @@ pub struct SessionInfo {
     pub archived_at_ms: Option<u64>,
     /// Origin coding agent for this session (`"rayu"`, `"claude_code"`,
     /// `"claude_desktop"`, `"codex"`, `"codex_desktop"`, `"cursor"`,
-    /// `"opencode"`, `"pi"`). Absent on older servers.
+    /// `"opencode"`, `"pi"`, `"antigravity"`). Absent on older servers.
+    /// `"antigravity"` (v1.17, capability `external_sessions_antigravity`) is
+    /// only returned when the client names it in `sources`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Native session identifier inside an external coding agent's store.

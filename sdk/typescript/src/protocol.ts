@@ -8,7 +8,7 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 16;
+export const API_VERSION_MINOR = 17;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
@@ -246,7 +246,7 @@ export interface SessionInfo {
   last_active_at_ms?: number;
   archived?: boolean;
   archived_at_ms?: number;
-  /** Origin coding agent (e.g. "rayu", "claude_code", "claude_desktop", "codex", "codex_desktop", "cursor", "opencode", "pi"). */
+  /** Origin coding agent (e.g. "rayu", "claude_code", "claude_desktop", "codex", "codex_desktop", "cursor", "opencode", "pi", "antigravity"). Antigravity is returned only when requested in `sources` (capability `external_sessions_antigravity`). */
   source?:
     | "rayu"
     | "claude_code"
@@ -256,6 +256,7 @@ export interface SessionInfo {
     | "cursor"
     | "opencode"
     | "pi"
+    | "antigravity"
     | string;
   /** Session identifier in the source external coding agent. */
   external_session_id?: string;

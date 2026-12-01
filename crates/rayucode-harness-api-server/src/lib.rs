@@ -439,6 +439,7 @@ where
                 "permissions",
                 "permission_modes",
                 "external_sessions",
+                "external_sessions_antigravity",
                 rayucode_harness_api::CAPABILITIES_CAPABILITY,
                 rayucode_harness_api::CONFIG_CAPABILITY,
                 rayucode_harness_api::FRAME_FIDELITY_CAPABILITY,
@@ -617,6 +618,11 @@ where
                         let sources: Option<Vec<String>> = request
                             .get("sources")
                             .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        let sources = Some(
+                            rayucode_base::import::discovery::api_default_source_filter(
+                                sources.as_deref(),
+                            ),
+                        );
                         let scanned = tokio::task::spawn_blocking(move || {
                             rayucode_base::import::discovery::list_external_sessions(
                                 scan_limit,

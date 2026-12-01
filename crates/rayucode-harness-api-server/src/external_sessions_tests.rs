@@ -128,6 +128,18 @@ async fn external_sessions_rpc_discovery_dedup_projects_and_conflict_import() {
         .to_string(),
     );
 
+    // 3b. Seed an Antigravity conversation. Antigravity is opt-in for API
+    // clients, so it must stay out of default listings.
+    write_file(
+        &root.join(
+            "external/.gemini/antigravity-cli/brain/agy-conv-1/.system_generated/logs/transcript_full.jsonl",
+        ),
+        concat!(
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-11-25T12:00:00Z\",\"content\":\"<USER_REQUEST>\\nPort the parser\\n</USER_REQUEST>\"}\n",
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-25T12:00:05Z\",\"content\":\"Ported\"}\n"
+        ),
+    );
+
     // 4. Spin up live bridge over duplex stream + fake daemon socket.
     let daemon_sock = root.join("daemon.sock");
     let listener = UnixListener::bind(&daemon_sock).unwrap();
@@ -152,6 +164,12 @@ async fn external_sessions_rpc_discovery_dedup_projects_and_conflict_import() {
             .as_array()
             .is_some_and(|caps| caps.iter().any(|cap| cap == "external_sessions")),
         "hello_ok must advertise external_sessions capability"
+    );
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == "external_sessions_antigravity")),
+        "hello_ok must advertise external_sessions_antigravity capability"
     );
 
     // ListSessions with include_external=false returns only native sessions.
@@ -191,6 +209,39 @@ async fn external_sessions_rpc_discovery_dedup_projects_and_conflict_import() {
             && s["external_project_name"] == "Web Portal"
             && s["title"] == "Sidebar Polish"
     }));
+    assert!(
+        !sessions.iter().any(|s| s["source"] == "antigravity"),
+        "antigravity is opt-in and must not appear without an explicit source"
+    );
+
+    // Naming antigravity in `sources` opts in.
+    write_json_line(
+        &mut client_write,
+        &json!({"v":1,"id":31,"req":"list_sessions","include_external":true,"sources":["all","antigravity"]}),
+    )
+    .await
+    .unwrap();
+    let list_agy: Value =
+        serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    let agy_sessions = list_agy["sessions"].as_array().unwrap();
+    assert_eq!(agy_sessions.len(), 4);
+    assert!(agy_sessions.iter().any(|s| {
+        s["source"] == "antigravity"
+            && s["external_session_id"] == "agy-conv-1"
+            && s["title"] == "Port the parser"
+    }));
+
+    write_json_line(
+        &mut client_write,
+        &json!({"v":1,"id":32,"req":"list_external_projects","source":"agy"}),
+    )
+    .await
+    .unwrap();
+    let agy_projects: Value =
+        serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    let agy_projects = agy_projects["projects"].as_array().unwrap();
+    assert_eq!(agy_projects.len(), 1);
+    assert_eq!(agy_projects[0]["source"], "antigravity");
 
     // ListExternalProjects filters cleanly by source group alias "codex".
     write_json_line(

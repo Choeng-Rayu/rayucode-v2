@@ -2076,7 +2076,7 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
 async fn session_search(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, String)> {
     use crate::tool::Tool;
     if args.is_empty() {
-        bail!("Usage: session_search <query> [--scope <rayu|claude|codex|cursor|pi|opencode|all>] [--limit <n>]");
+        bail!("Usage: session_search <query> [--scope <rayu|claude|codex|cursor|pi|opencode|antigravity|all>] [--limit <n>]");
     }
     let mut scope: Option<String> = None;
     let mut limit: Option<i64> = None;

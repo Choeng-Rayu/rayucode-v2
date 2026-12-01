@@ -942,6 +942,11 @@ impl BridgeState {
                 let sources: Option<Vec<String>> = request
                     .get("sources")
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
+                // Opt-in sources (Antigravity) only appear when named, so older
+                // clients never receive a source they cannot label or open.
+                let sources = Some(rayucode_base::import::discovery::api_default_source_filter(
+                    sources.as_deref(),
+                ));
                 // A fresh API connection has not received a daemon `state`
                 // snapshot. Start with every persisted record, then merge the
                 // live snapshot so unattached dashboards and global event
@@ -4621,10 +4626,14 @@ pub fn list_external_projects_reply(api_id: u64, request: &Value) -> ServerFrame
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // Opt-in sources (Antigravity) are only listed when the client names them.
+    let requested = source.map(|s| vec![s.to_string()]);
+    let sources =
+        rayucode_base::import::discovery::api_default_source_filter(requested.as_deref());
 
-    let projects = rayucode_base::import::discovery::list_external_projects(
+    let projects = rayucode_base::import::discovery::list_external_projects_for_sources(
         rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT,
-        source,
+        Some(&sources),
     )
     .into_iter()
     .map(|project| {
