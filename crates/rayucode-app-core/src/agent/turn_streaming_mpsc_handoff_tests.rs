@@ -373,3 +373,19 @@ async fn manual_background_and_shutdown_do_not_wait_for_budget() {
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }
+
+#[test]
+fn auto_background_exempts_explicit_bash_timeout() {
+    assert!(auto_background_allowed(
+        "bash",
+        &serde_json::json!({"command": "cargo test"})
+    ));
+    assert!(!auto_background_allowed(
+        "bash",
+        &serde_json::json!({"command": "cargo test", "timeout": 120000})
+    ));
+    assert!(auto_background_allowed(
+        "bash",
+        &serde_json::json!({"command": "cargo test", "timeout": null})
+    ));
+}

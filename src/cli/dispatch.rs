@@ -348,8 +348,18 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 if profile_is_default && cfg_tools.enabled.is_empty() && !cfg_tools.disable_base_tools
                 {
                     crate::env::set_var("RAYU_TOOL_PROFILE", "coding");
+                    IMPLICIT_RUN_TOOL_PROFILE.store(true, std::sync::atomic::Ordering::Release);
                     crate::config::invalidate_config_cache();
                 }
+            }
+            // Disable automatic foreground-to-background handoff in headless
+            // `rayu run` unless explicitly configured via env, so builds/tests
+            // run synchronously up to `bash`'s timeout instead of splitting
+            // turns unnecessarily.
+            if std::env::var_os("RAYU_AUTO_BACKGROUND_TIMEOUT_MS").is_none() {
+                crate::env::set_var("RAYU_AUTO_BACKGROUND_TIMEOUT_MS", "0");
+                IMPLICIT_RUN_AUTO_BACKGROUND.store(true, std::sync::atomic::Ordering::Release);
+                crate::config::invalidate_config_cache();
             }
             register_on_demand_server_spawner_for_run(
                 args.provider,
@@ -1439,6 +1449,35 @@ fn register_on_demand_server_spawner_for_run(
     }));
 }
 
+/// True when `Command::Run` synthesized `RAYU_TOOL_PROFILE=coding` for its
+/// in-process agent rather than receiving an explicit user `--tool-profile` or
+/// env override. Stripped when spawning the long-lived shared daemon so a
+/// one-shot `rayu run` cannot downgrade subsequent TUI/Desktop sessions.
+static IMPLICIT_RUN_TOOL_PROFILE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static IMPLICIT_RUN_AUTO_BACKGROUND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn apply_spawn_server_env(
+    cmd: &mut ProcessCommand,
+    lifetime: ServerLifetime,
+    client_requested_selfdev: bool,
+    implicit_run_tool_profile: bool,
+) {
+    cmd.env_remove(selfdev::CLIENT_SELFDEV_ENV);
+    if lifetime == ServerLifetime::Shared && implicit_run_tool_profile {
+        cmd.env_remove("RAYU_TOOL_PROFILE");
+    }
+    if client_requested_selfdev {
+        cmd.env("RAYU_DEBUG_CONTROL", "1");
+    }
+    // The interactive TUI owns first-run onboarding/login. Let the spawned
+    // server boot with a deferred (credential-less) provider when nothing is
+    // configured yet, instead of bailing; the TUI activates a provider via the
+    // in-TUI `/login` flow. See init_provider_with_options.
+    cmd.env("RAYU_DEFERRED_AUTH_BOOTSTRAP", "1");
+}
+
 /// The `serve` subcommand argv for a spawned server of the given lifetime.
 ///
 /// Split out so the contract with `Command::Serve` is testable without
@@ -1505,16 +1544,18 @@ async fn spawn_server_with_lifetime(
         .or_else(|| std::env::current_exe().ok())
         .ok_or_else(|| anyhow::anyhow!("Could not determine executable path for server spawn"))?;
     let mut cmd = ProcessCommand::new(&exe);
-    cmd.env_remove(selfdev::CLIENT_SELFDEV_ENV);
-    if client_requested_selfdev {
-        cmd.env("RAYU_DEBUG_CONTROL", "1");
+    apply_spawn_server_env(
+        &mut cmd,
+        lifetime,
+        client_requested_selfdev,
+        IMPLICIT_RUN_TOOL_PROFILE.load(std::sync::atomic::Ordering::Acquire),
+    );
+    if lifetime == ServerLifetime::Shared
+        && IMPLICIT_RUN_AUTO_BACKGROUND.load(std::sync::atomic::Ordering::Acquire)
+    {
+        cmd.env_remove("RAYU_AUTO_BACKGROUND_TIMEOUT_MS");
     }
     cmd.arg("--provider").arg(provider_choice.as_arg_value());
-    // The interactive TUI owns first-run onboarding/login. Let the spawned
-    // server boot with a deferred (credential-less) provider when nothing is
-    // configured yet, instead of bailing; the TUI activates a provider via the
-    // in-TUI `/login` flow. See init_provider_with_options.
-    cmd.env("RAYU_DEFERRED_AUTH_BOOTSTRAP", "1");
     if let Some(provider_profile) = provider_profile {
         cmd.arg("--provider-profile").arg(provider_profile);
     }

@@ -10,9 +10,12 @@ pub(super) fn automatic_handoff_reason(budget: Duration) -> String {
 
 pub(super) fn auto_background_allowed(name: &str, input: &serde_json::Value) -> bool {
     // Human decisions belong to the live turn that owns the response channel.
+    // Explicit `bash` timeouts also signal caller intent to await the command
+    // synchronously in the foreground (e.g. build/test runs).
     name != "ask_user"
         && !crate::tool::ask_user_question::is_question(name)
         && !(name == "bg" && input.get("action").and_then(|value| value.as_str()) == Some("wait"))
+        && !(name == "bash" && input.get("timeout").is_some_and(|v| !v.is_null()))
 }
 
 /// Name a handed-off task after the call's `intent`, so wait rows read

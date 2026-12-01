@@ -587,6 +587,11 @@ impl Config {
         {
             self.hooks.context_timeout_ms = parsed;
         }
+        if let Ok(v) = std::env::var("RAYU_AUTO_BACKGROUND_TIMEOUT_MS")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            self.tools.auto_background_timeout_ms = parsed;
+        }
         if let Ok(v) = std::env::var("RAYU_SKILLS_AUTO_ACTIVATE")
             && let Some(mode) = crate::config::SkillAutoActivateMode::parse(&v)
         {

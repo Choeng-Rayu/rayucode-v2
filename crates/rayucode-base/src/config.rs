@@ -945,7 +945,7 @@ impl Default for ToolConfig {
     fn default() -> Self {
         Self {
             browser_handoff: false,
-            auto_background_timeout_ms: 3_000,
+            auto_background_timeout_ms: 30_000,
             profile: String::new(),
             enabled: Vec::new(),
             disabled: Vec::new(),
