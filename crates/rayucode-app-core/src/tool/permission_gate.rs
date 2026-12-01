@@ -66,7 +66,10 @@ fn classify_exact(name: &str) -> Option<ToolPermissionClass> {
         | "websearch"
         | "user_response"
         | "side_panel"
-        | "panel" => Some(ToolPermissionClass::ReadOnly),
+        | "panel"
+        | "skill_manage"
+        | "mcp_search"
+        | "integration_tools" => Some(ToolPermissionClass::ReadOnly),
 
         // File & document edit tools
         "edit"
@@ -84,7 +87,15 @@ fn classify_exact(name: &str) -> Option<ToolPermissionClass> {
         | "task"
         | "ask_user_question"
         | "ask_user"
-        | "propose_plan" => Some(ToolPermissionClass::Coordinate),
+        | "propose_plan"
+        // Wrappers whose every subcall is authorized individually by
+        // `Registry::execute`, so gating the wrapper itself would double-prompt
+        // in Ask mode and hide read-only batches in Plan/Orchestrator.
+        | "batch"
+        | "codemode"
+        // Manages the agent's own background tasks; spawning them still
+        // requires the gated `bash` tool.
+        | "bg" => Some(ToolPermissionClass::Coordinate),
 
         // Explicit command / external side-effect tools
         "bash"
@@ -573,7 +584,25 @@ mod tests {
             );
         }
 
-        for name in ["subagent", "swarm", "task", "plan", "plan_status", "ask_user_question"] {
+        for name in ["skill_manage", "mcp_search", "integration_tools"] {
+            assert_eq!(
+                classify_tool(name),
+                ToolPermissionClass::ReadOnly,
+                "expected ReadOnly for {name}"
+            );
+        }
+
+        for name in [
+            "subagent",
+            "swarm",
+            "task",
+            "plan",
+            "plan_status",
+            "ask_user_question",
+            "batch",
+            "codemode",
+            "bg",
+        ] {
             assert_eq!(
                 classify_tool(name),
                 ToolPermissionClass::Coordinate,
@@ -589,6 +618,9 @@ mod tests {
             "browser_click",
             "browser_type",
             "mcp__github__create_issue",
+            "mcp_call",
+            "mcp",
+            "schedule",
         ] {
             assert_eq!(
                 classify_tool(name),

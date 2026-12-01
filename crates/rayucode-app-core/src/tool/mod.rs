@@ -2461,6 +2461,101 @@ mod permission_mode_registry_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn batch_is_visible_in_plan_and_ask_prompts_only_for_its_subcall() {
+        let registry = Registry::empty();
+        registry
+            .register("read".into(), Arc::new(read::ReadTool::new()))
+            .await;
+        registry
+            .register("bash".into(), Arc::new(bash::BashTool::new()))
+            .await;
+        let weak = registry.downgrade();
+        registry
+            .register("batch".into(), Arc::new(batch::BatchTool::new(weak)))
+            .await;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn = Arc::new(permission_gate::PermissionConnection::new(tx));
+
+        // Plan: batch stays available for read-only fan-out, while a bash
+        // subcall inside it is still blocked.
+        conn.set_mode(PermissionMode::Plan);
+        let ctx = |id: &str| ToolContext {
+            session_id: "s-batch".into(),
+            message_id: "m1".into(),
+            tool_call_id: id.into(),
+            working_dir: None,
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: ToolExecutionMode::AgentTurn,
+        };
+        permission_gate::scope("s-batch", Some(conn.clone()), async {
+            let defs = registry.definitions_for_session("s-batch").await;
+            assert!(defs.iter().any(|d| d.name == "batch"));
+            let out = registry
+                .execute(
+                    "batch",
+                    json!({
+                        "intent": "plan batch",
+                        "tool_calls": [{
+                            "tool": "bash",
+                            "intent": "blocked",
+                            "parameters": {"command": "echo hi", "intent": "blocked"}
+                        }]
+                    }),
+                    ctx("plan-batch"),
+                )
+                .await
+                .unwrap();
+            assert!(
+                out.output.contains("Blocked by Plan mode"),
+                "expected Plan block inside batch, got: {}",
+                out.output
+            );
+        })
+        .await;
+        assert!(rx.try_recv().is_err(), "Plan mode must never prompt");
+
+        // Ask: an un-pre-authorized batch call must not prompt for the
+        // wrapper itself, only for its bash subcall.
+        conn.set_mode(PermissionMode::Default);
+        let reg_clone = registry.clone();
+        let conn_clone = conn.clone();
+        let worker = tokio::spawn(async move {
+            permission_gate::scope("s-batch", Some(conn_clone), async move {
+                reg_clone
+                    .execute(
+                        "batch",
+                        json!({
+                            "intent": "ask batch",
+                            "tool_calls": [{
+                                "tool": "bash",
+                                "intent": "sub",
+                                "parameters": {"command": "echo hi", "intent": "sub"}
+                            }]
+                        }),
+                        ctx("ask-batch"),
+                    )
+                    .await
+            })
+            .await
+        });
+        let Some(ServerEvent::PermissionRequest {
+            request_id,
+            tool_name,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected one PermissionRequest");
+        };
+        assert_eq!(tool_name, "bash", "the wrapper must not be prompted");
+        conn.respond("s-batch", &request_id, PermissionDecision::Deny)
+            .unwrap();
+        worker.await.unwrap().unwrap();
+        assert!(rx.try_recv().is_err(), "exactly one prompt expected");
+    }
 }
 
 #[cfg(test)]
