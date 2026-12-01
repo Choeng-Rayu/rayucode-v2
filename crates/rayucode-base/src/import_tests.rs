@@ -1188,3 +1188,163 @@ fn test_rayu_cli_project_sessions_discovered_lazily_and_resumed_read_only() {
         mtime
     );
 }
+
+fn write_antigravity_fixture(store: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let path = rayucode_import_core::antigravity_transcript_path(store, id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-11-23T09:14:30Z\",\"content\":\"<USER_REQUEST>\\nAG_USER_MARKER fix login\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nlocal time\\n</ADDITIONAL_METADATA>\"}\n",
+            // Output written before its planner step, as Antigravity does.
+            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-23T09:14:40Z\",\"content\":\"AG_TOOL_OUTPUT src/\"}\n",
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-23T09:14:35Z\",\"model\":\"gemini-x\",\"thinking\":\"AG_HIDDEN_THINKING\",\"content\":\"AG_ASSISTANT_MARKER looking\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"ls\\\"\"}},{\"name\":\"read_file\",\"args\":{\"Path\":\"/a\"}}]}\n",
+            "{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-11-23T09:14:41Z\",\"content\":\"AG_SYSTEM_REMINDER\"}\n",
+            "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-23T09:15:00Z\",\"content\":\"AG_FINAL done\"}\n",
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn imported_text(session: &Session) -> String {
+    session
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn test_import_antigravity_session_creates_rayu_snapshot_and_resumes() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().unwrap();
+    let _home = EnvVarGuard::set_path("RAYU_HOME", temp.path());
+
+    let store = temp.path().join("external/.gemini/antigravity-cli");
+    let session_id = "11111111-2222-3333-4444-aaaaaaaaaaaa";
+    let path = write_antigravity_fixture(&store, session_id);
+
+    let imported = import_antigravity_session(session_id).unwrap();
+    assert_eq!(imported.id, imported_antigravity_session_id(session_id));
+    assert_eq!(imported.provider_key.as_deref(), Some("antigravity"));
+    assert_eq!(imported.provider_session_id.as_deref(), Some(session_id));
+    // Model ids from Antigravity are not Rayu routes; resume keeps the active model.
+    assert_eq!(imported.model, None);
+    assert_eq!(imported.title.as_deref(), Some("AG_USER_MARKER fix login"));
+
+    let text = imported_text(&imported);
+    assert!(text.contains("AG_USER_MARKER fix login"), "{text:?}");
+    assert!(!text.contains("ADDITIONAL_METADATA"), "{text:?}");
+    assert!(text.contains("AG_ASSISTANT_MARKER looking"), "{text:?}");
+    assert!(text.contains("[Imported tool call: run_command]"), "{text:?}");
+    assert!(text.contains("{\"CommandLine\":\"ls\"}"), "{text:?}");
+    assert!(text.contains("[Imported tool result: ag_1_0]\nAG_TOOL_OUTPUT src/"), "{text:?}");
+    assert!(
+        text.contains(&format!(
+            "[Imported tool error: ag_1_1]\n{}",
+            rayucode_import_core::antigravity::ANTIGRAVITY_INTERRUPTED_TOOL_OUTPUT
+        )),
+        "{text:?}"
+    );
+    assert!(text.contains("AG_FINAL done"), "{text:?}");
+    assert!(!text.contains("AG_HIDDEN_THINKING"), "{text:?}");
+    assert!(!text.contains("AG_SYSTEM_REMINDER"), "{text:?}");
+    // Result appears after its call even though the line came first in the file.
+    let call_at = text.find("[Imported tool call: run_command]").unwrap();
+    let result_at = text.find("AG_TOOL_OUTPUT").unwrap();
+    assert!(call_at < result_at);
+
+    let resumed = crate::import::resolve_resume_target_to_rayu(
+        &rayucode_session_types::ResumeTarget::AntigravitySession {
+            session_id: session_id.to_string(),
+            session_path: path.to_string_lossy().to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        resumed,
+        rayucode_session_types::ResumeTarget::RayuSession {
+            session_id: imported_antigravity_session_id(session_id),
+        }
+    );
+    assert_eq!(
+        import_external_resume_id(session_id).unwrap().as_deref(),
+        Some(imported_antigravity_session_id(session_id).as_str())
+    );
+    assert_eq!(
+        discovery::infer_imported_session_source(&imported_antigravity_session_id(session_id)),
+        Some(("antigravity", session_id.to_string()))
+    );
+}
+
+#[test]
+fn test_import_external_sessions_accepts_antigravity_and_discovery_lists_it() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().unwrap();
+    let _home = EnvVarGuard::set_path("RAYU_HOME", temp.path());
+
+    let store = temp.path().join("external/.gemini/antigravity-cli");
+    let session_id = "22222222-2222-3333-4444-aaaaaaaaaaaa";
+    write_antigravity_fixture(&store, session_id);
+
+    let listed =
+        discovery::list_external_sessions(50, Some(&["antigravity".to_string()]));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].source, "antigravity");
+    assert_eq!(listed[0].external_session_id, session_id);
+
+    // No path: the importer must resolve it through discovery.
+    let outcome = discovery::import_external_sessions(
+        &[discovery::ImportExternalItem {
+            source: "antigravity".to_string(),
+            external_session_id: session_id.to_string(),
+            external_path: None,
+        }],
+        false,
+        false,
+    );
+    assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+    assert_eq!(outcome.sessions.len(), 1);
+    assert_eq!(
+        outcome.sessions[0].session.id,
+        imported_antigravity_session_id(session_id)
+    );
+}
+
+#[test]
+fn test_api_default_source_filter_keeps_antigravity_opt_in() {
+    use discovery::api_default_source_filter;
+    let has = |filter: &[String], s: &str| filter.iter().any(|t| t == s);
+
+    let default = api_default_source_filter(None);
+    assert!(has(&default, "rayu"));
+    assert!(has(&default, "cursor"));
+    assert!(!has(&default, "antigravity"));
+
+    let all = api_default_source_filter(Some(&["all".to_string()]));
+    assert!(!has(&all, "antigravity"));
+
+    let all_plus = api_default_source_filter(Some(&["all".to_string(), "antigravity".to_string()]));
+    assert!(has(&all_plus, "antigravity"));
+    assert!(has(&all_plus, "codex"));
+
+    let explicit = api_default_source_filter(Some(&["antigravity".to_string()]));
+    assert_eq!(explicit, vec!["antigravity".to_string()]);
+
+    // Every source a pre-Antigravity client could see is still matched.
+    for source in discovery::ALL_EXTERNAL_SOURCES
+        .iter()
+        .filter(|s| !discovery::OPT_IN_EXTERNAL_SOURCES.contains(s))
+    {
+        assert!(
+            discovery::source_matches_filter(source, Some(&default)),
+            "{source} dropped from default"
+        );
+    }
+}

@@ -12,10 +12,11 @@ pub(crate) enum SourceFilterGroup {
     Cursor,
     OpenCode,
     Pi,
+    Antigravity,
 }
 
 impl SourceFilterGroup {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::All,
         Self::Rayu,
         Self::Claude,
@@ -23,6 +24,7 @@ impl SourceFilterGroup {
         Self::Cursor,
         Self::OpenCode,
         Self::Pi,
+        Self::Antigravity,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -34,6 +36,7 @@ impl SourceFilterGroup {
             Self::Cursor => "Cursor",
             Self::OpenCode => "OpenCode",
             Self::Pi => "Pi",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -46,6 +49,7 @@ impl SourceFilterGroup {
             Self::Cursor => "▸",
             Self::OpenCode => "O",
             Self::Pi => "π",
+            Self::Antigravity => "△",
         }
     }
 
@@ -58,6 +62,7 @@ impl SourceFilterGroup {
             Self::Cursor => matches!(source, SessionSource::Cursor),
             Self::OpenCode => matches!(source, SessionSource::OpenCode),
             Self::Pi => matches!(source, SessionSource::Pi),
+            Self::Antigravity => matches!(source, SessionSource::Antigravity),
         }
     }
 
@@ -95,17 +100,9 @@ fn truncate_display_cells(text: &str, max_cells: usize) -> String {
 }
 
 impl SessionPicker {
-    pub(crate) fn source_filter_counts(&self) -> [(SourceFilterGroup, usize); 7] {
+    pub(crate) fn source_filter_counts(&self) -> [(SourceFilterGroup, usize); 8] {
         let all_refs = self.all_session_refs();
-        let mut counts = [
-            (SourceFilterGroup::All, 0usize),
-            (SourceFilterGroup::Rayu, 0usize),
-            (SourceFilterGroup::Claude, 0usize),
-            (SourceFilterGroup::Codex, 0usize),
-            (SourceFilterGroup::Cursor, 0usize),
-            (SourceFilterGroup::OpenCode, 0usize),
-            (SourceFilterGroup::Pi, 0usize),
-        ];
+        let mut counts = SourceFilterGroup::ALL.map(|group| (group, 0usize));
 
         for session_ref in all_refs {
             let Some(session) = self.session_by_ref(session_ref) else {

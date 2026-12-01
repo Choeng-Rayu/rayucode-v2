@@ -3014,6 +3014,12 @@ impl App {
                         rayucode_core::util::truncate_str(session_id, 8)
                     )
                 }
+                ResumeTarget::AntigravitySession { session_id, .. } => {
+                    format!(
+                        "Antigravity {}",
+                        rayucode_core::util::truncate_str(session_id, 8)
+                    )
+                }
             };
             let resolved_target = match crate::import::resolve_resume_target_to_rayu(target) {
                 Ok(target) => target,
@@ -3132,6 +3138,12 @@ impl App {
             ResumeTarget::CursorSession { session_id, .. } => {
                 format!(
                     "Cursor {}",
+                    rayucode_core::util::truncate_str(session_id, 8)
+                )
+            }
+            ResumeTarget::AntigravitySession { session_id, .. } => {
+                format!(
+                    "Antigravity {}",
                     rayucode_core::util::truncate_str(session_id, 8)
                 )
             }

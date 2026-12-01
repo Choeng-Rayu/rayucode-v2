@@ -487,7 +487,8 @@ fn transcript_paths_for_session(session: &SessionInfo) -> Vec<PathBuf> {
         | ResumeTarget::CodexSession { session_path, .. }
         | ResumeTarget::PiSession { session_path }
         | ResumeTarget::OpenCodeSession { session_path, .. }
-        | ResumeTarget::CursorSession { session_path, .. } => {
+        | ResumeTarget::CursorSession { session_path, .. }
+        | ResumeTarget::AntigravitySession { session_path, .. } => {
             vec![PathBuf::from(session_path)]
         }
     }
@@ -678,6 +679,10 @@ fn classify_session_source(
 ) -> SessionSource {
     if id.starts_with("imported_cc_") {
         return SessionSource::ClaudeCode;
+    }
+    // By id only: provider_key "antigravity" is also Rayu's own provider.
+    if id.starts_with("imported_antigravity_") {
+        return SessionSource::Antigravity;
     }
 
     let provider_key = provider_key.unwrap_or_default().to_ascii_lowercase();
@@ -1779,6 +1784,7 @@ fn parse_rayu_session_info(
         || stem.starts_with("imported_pi_")
         || stem.starts_with("imported_opencode_")
         || stem.starts_with("imported_cursor_")
+        || stem.starts_with("imported_antigravity_")
     {
         return None;
     }
@@ -2064,9 +2070,10 @@ fn load_external_sessions(enabled: bool, scan_limit: usize) -> Vec<SessionInfo> 
         let pi = scope.spawn(|| load_external_pi_sessions(scan_limit));
         let opencode = scope.spawn(|| load_external_opencode_sessions(scan_limit));
         let cursor = scope.spawn(|| load_external_cursor_sessions(scan_limit));
+        let antigravity = scope.spawn(|| load_external_antigravity_sessions(scan_limit));
 
         let mut external = Vec::new();
-        for handle in [claude, codex, pi, opencode, cursor] {
+        for handle in [claude, codex, pi, opencode, cursor, antigravity] {
             match handle.join() {
                 Ok(sessions) => external.extend(sessions),
                 Err(_) => crate::logging::warn("External session loader panicked"),
@@ -2904,6 +2911,104 @@ fn load_cursor_session_stub(path: &Path) -> Result<Option<SessionInfo>> {
         external_path: Some(path.to_string_lossy().to_string()),
         todo_statuses: Vec::new(),
     }))
+}
+
+/// Antigravity sessions come from the shared engine discovery (the same list
+/// Desktop and VS Code receive), so there is no second scanner here.
+fn load_external_antigravity_sessions(scan_limit: usize) -> Vec<SessionInfo> {
+    crate::import::discovery::list_external_sessions(
+        scan_limit,
+        Some(&["antigravity".to_string()]),
+    )
+    .iter()
+    .map(antigravity_session_stub)
+    .collect()
+}
+
+fn antigravity_session_stub(
+    summary: &crate::import::discovery::ExternalSessionSummary,
+) -> SessionInfo {
+    let session_id = summary.external_session_id.clone();
+    let id = format!("antigravity:{session_id}");
+    let last_message_time = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        summary.updated_at_ms,
+    )
+    .unwrap_or_else(chrono::Utc::now);
+    let created_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(summary.created_at_ms)
+        .unwrap_or(last_message_time);
+    let short_name = summary
+        .working_dir
+        .as_deref()
+        .and_then(|dir| Path::new(dir).file_name())
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "antigravity {}",
+                rayucode_core::util::truncate_str(&session_id, 8)
+            )
+        });
+    let search_index = build_search_index(
+        &id,
+        &short_name,
+        &summary.title,
+        summary.working_dir.as_deref(),
+        None,
+        &[],
+    );
+    SessionInfo {
+        id,
+        parent_id: None,
+        short_name,
+        icon: "△".to_string(),
+        title: summary.title.clone(),
+        message_count: 0,
+        user_message_count: 0,
+        assistant_message_count: 0,
+        created_at,
+        last_message_time,
+        last_active_at: Some(last_message_time),
+        working_dir: summary.working_dir.clone(),
+        model: None,
+        provider_key: Some("antigravity".to_string()),
+        is_canary: false,
+        is_debug: false,
+        saved: false,
+        save_label: None,
+        status: SessionStatus::Closed,
+        needs_catchup: false,
+        estimated_tokens: 0,
+        first_user_prompt: None,
+        messages_preview: Vec::new(),
+        search_index,
+        server_name: None,
+        server_icon: None,
+        source: SessionSource::Antigravity,
+        resume_target: ResumeTarget::AntigravitySession {
+            session_id,
+            session_path: summary.external_path.clone(),
+        },
+        external_path: Some(summary.external_path.clone()),
+        todo_statuses: Vec::new(),
+    }
+}
+
+/// Preview from the shared Antigravity parser (step-ordered, wrappers removed).
+pub(super) fn load_antigravity_external_preview(path: &Path) -> Option<ExternalPreview> {
+    let record = crate::import::load_antigravity_external_session(path, false, None)
+        .ok()
+        .flatten()?;
+    let mut out = ExternalPreview::new();
+    for message in record.messages {
+        let role = message.role.as_str();
+        classify_json_into(
+            &mut out.search,
+            &serde_json::Value::String(message.text.clone()),
+            message_role_source(role),
+        );
+        push_preview_message(&mut out.messages, role, message.text);
+    }
+    out.non_empty()
 }
 
 pub fn load_servers() -> Vec<ServerInfo> {

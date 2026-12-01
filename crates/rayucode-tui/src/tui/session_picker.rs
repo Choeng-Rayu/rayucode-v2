@@ -1147,6 +1147,11 @@ impl SessionPicker {
             ResumeTarget::CursorSession { .. } => external_path
                 .as_deref()
                 .and_then(|path| loading::load_cursor_external_preview(std::path::Path::new(path))),
+            ResumeTarget::AntigravitySession { session_path, .. } => {
+                loading::load_antigravity_external_preview(std::path::Path::new(
+                    external_path.as_deref().unwrap_or(&session_path),
+                ))
+            }
         }
     }
 

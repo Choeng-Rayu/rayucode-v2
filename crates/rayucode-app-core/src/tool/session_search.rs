@@ -316,7 +316,7 @@ impl Tool for SessionSearchTool {
                 },
                 "provider": {
                     "type": "string",
-                    "description": "Restrict by provider/source substring, e.g. openai, claude, codex, pi, opencode, cursor."
+                    "description": "Restrict by provider/source substring, e.g. openai, claude, codex, pi, opencode, cursor, antigravity."
                 },
                 "model": {
                     "type": "string",
@@ -344,7 +344,7 @@ impl Tool for SessionSearchTool {
                 },
                 "source": {
                     "type": "string",
-                    "enum": ["all", "rayu", "rayu-cli", "claude", "codex", "pi", "opencode", "cursor"],
+                    "enum": ["all", "rayu", "rayu-cli", "claude", "codex", "pi", "opencode", "cursor", "antigravity"],
                     "description": "Restrict session source. Defaults to all available sources."
                 },
                 "include_external": {
@@ -553,9 +553,10 @@ fn normalize_source_filter(raw: Option<&str>) -> std::result::Result<Option<Stri
         "rayu" => Ok(Some("rayu".to_string())),
         "rayu-cli" | "rayu_cli" => Ok(Some("rayu-cli".to_string())),
         "claude" | "claude-code" => Ok(Some("claude".to_string())),
-        "codex" | "pi" | "opencode" | "cursor" => Ok(Some(normalized)),
+        "codex" | "pi" | "opencode" | "cursor" | "antigravity" => Ok(Some(normalized)),
+        "agy" => Ok(Some("antigravity".to_string())),
         _ => Err(format!(
-            "source must be one of all, rayu, rayu-cli, claude, codex, pi, opencode, or cursor; received {source}."
+            "source must be one of all, rayu, rayu-cli, claude, codex, pi, opencode, cursor, or antigravity; received {source}."
         )),
     }
 }
@@ -1008,6 +1009,7 @@ fn search_external_sessions(query: &QueryProfile, options: &SearchOptions) -> Se
         );
     }
     collect_opencode_external_sessions(&mut records, &mut report, options);
+    collect_antigravity_external_sessions(&mut records, &mut report, options);
 
     if records.len() > options.max_scan_sessions.saturating_mul(6) {
         records.truncate(options.max_scan_sessions.saturating_mul(6));
@@ -1344,6 +1346,31 @@ fn collect_opencode_external_sessions(
             Err(_) => report.parse_errors += 1,
         }
     }
+}
+
+fn collect_antigravity_external_sessions(
+    records: &mut Vec<ExternalSessionRecord>,
+    report: &mut SearchReport,
+    options: &SearchOptions,
+) {
+    if !source_matches_filter("antigravity", options) {
+        return;
+    }
+    let stores: Vec<PathBuf> = crate::import::discovery::default_antigravity_dirs()
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+        .collect();
+    if stores.is_empty() {
+        return;
+    }
+    report.external_sources.push("antigravity");
+    let (loaded, parse_errors) = crate::import::discovery::load_antigravity_external_records(
+        &stores,
+        options.max_scan_sessions,
+        options.include_tools,
+    );
+    report.parse_errors += parse_errors;
+    records.extend(loaded);
 }
 
 fn append_external_session_results(

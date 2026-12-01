@@ -407,6 +407,10 @@ impl SessionPicker {
         )
     }
 
+    pub(super) fn session_is_antigravity(session: &SessionInfo) -> bool {
+        rayucode_tui_session_picker::session_is_antigravity(session.source, &session.id)
+    }
+
     fn session_matches_filter_mode(
         &self,
         session: &SessionInfo,
@@ -424,6 +428,7 @@ impl SessionPicker {
             SessionFilterMode::Pi => Self::session_is_pi(session),
             SessionFilterMode::OpenCode => Self::session_is_open_code(session),
             SessionFilterMode::Cursor => Self::session_is_cursor(session),
+            SessionFilterMode::Antigravity => Self::session_is_antigravity(session),
             SessionFilterMode::ExternalClis => {
                 Self::session_is_codex(session)
                     || Self::session_is_claude_code(session)

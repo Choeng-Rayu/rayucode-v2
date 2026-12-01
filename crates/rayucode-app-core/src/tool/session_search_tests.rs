@@ -735,6 +735,42 @@ fn external_cursor_sessions_are_searchable_without_rayu_session_dir() {
 }
 
 #[test]
+fn external_antigravity_sessions_are_searchable_by_source() {
+    with_temp_home(|home| {
+        let session_id = "cbafb0b1-0000-4000-8000-000000000001";
+        let logs = home.join(format!(
+            "external/.gemini/antigravity-cli/brain/{session_id}/.system_generated/logs"
+        ));
+        std::fs::create_dir_all(&logs).expect("create antigravity logs dir");
+        let lines = [
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                   "created_at": "2026-11-23T09:14:30Z",
+                   "content": "<USER_REQUEST>\nfind the agy-needle\n</USER_REQUEST>"}),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                   "created_at": "2026-11-23T09:14:31Z", "content": "antigravity answer"}),
+        ];
+        let body = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).expect("serialize antigravity line"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(logs.join("transcript_full.jsonl"), body)
+            .expect("write antigravity transcript");
+        std::fs::remove_dir_all(home.join("sessions")).expect("remove rayu sessions dir");
+
+        let mut options = SearchOptions::for_test("current-session");
+        options.source_filter = normalize_source_filter(Some("agy")).expect("agy alias");
+        let report = run_report(home, "agy-needle", &options);
+
+        assert_eq!(report.external_sources, vec!["antigravity"]);
+        assert_eq!(report.results.len(), 1);
+        let result = &report.results[0];
+        assert_eq!(result.source, "antigravity");
+        assert_eq!(result.session_id, format!("antigravity:{session_id}"));
+    });
+}
+
+#[test]
 fn limit_validation_reports_friendly_errors() {
     assert_eq!(
         validate_bounded_usize(Some(3), DEFAULT_LIMIT, 1, MAX_LIMIT, "limit").unwrap(),
