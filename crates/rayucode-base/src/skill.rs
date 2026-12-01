@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use tokio::sync::RwLock;
 
+pub mod auto_activate;
 mod invocation;
 pub use invocation::SkillInvocation;
 
@@ -19,6 +20,9 @@ pub struct Skill {
     pub allowed_tools: Option<Vec<String>>,
     pub content: String,
     pub path: PathBuf,
+    /// Optional auto-activation metadata from frontmatter. Absent fields keep
+    /// today's behavior (skill is eligible, no extra trigger words).
+    pub activation: SkillActivation,
     /// Normalized search text, built on first use. Normalizing every skill
     /// body eagerly dominated `load_global` (the TUI loads it before its first
     /// frame), yet only memory-entry conversion ever reads it.
@@ -31,6 +35,34 @@ struct SkillFrontmatter {
     description: String,
     #[serde(rename = "allowed-tools")]
     allowed_tools: Option<AllowedTools>,
+    /// Claude Code compatible: the skill is user-invoked only (`/name`).
+    #[serde(rename = "disable-model-invocation", default)]
+    disable_model_invocation: bool,
+    /// RayuCode extension: explicit opt in/out of engine auto-activation.
+    #[serde(rename = "auto-activate", default)]
+    auto_activate: Option<bool>,
+    /// RayuCode extension: extra trigger words/phrases for auto-activation.
+    #[serde(default)]
+    triggers: Option<AllowedTools>,
+}
+
+/// Frontmatter-driven auto-activation metadata for a skill.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillActivation {
+    /// `disable-model-invocation: true`: only an explicit `/name` activates it.
+    pub disable_model_invocation: bool,
+    /// `auto-activate`: `Some(false)` opts out, `Some(true)` opts in, `None`
+    /// follows the engine default.
+    pub auto_activate: Option<bool>,
+    /// Extra trigger words or phrases (lowercased, trimmed).
+    pub triggers: Vec<String>,
+}
+
+impl SkillActivation {
+    /// Whether the engine may activate this skill without an explicit `/name`.
+    pub fn allows_auto_activation(&self) -> bool {
+        !self.disable_model_invocation && self.auto_activate != Some(false)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -424,6 +456,45 @@ impl SkillRegistry {
         }
     }
 
+    /// Directories that may hold skill or plugin packs shipping a
+    /// `hooks/hooks.json` (used for read-only hook detection): the global
+    /// and project skill dirs, each installed skill's pack root (so plugin
+    /// installs like `<plugin>/<version>/skills/<name>` are covered), and
+    /// the plugin stores.
+    pub fn hook_detection_roots(&self, working_dir: Option<&Path>) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut push = |path: PathBuf| {
+            if path.is_dir() && !roots.contains(&path) {
+                roots.push(path);
+            }
+        };
+        if let Ok(dir) = crate::storage::rayu_dir() {
+            push(dir.join("skills"));
+        }
+        if let Ok(dir) = crate::storage::user_home_path(".agents/skills") {
+            push(dir);
+        }
+        for scope in [".rayu", ".agents", ".claude"] {
+            push(Self::project_local_path(working_dir, scope, "skills"));
+        }
+        for skill in self.skills.values() {
+            // `<pack>/skills/<name>/SKILL.md`: the pack root holds `hooks/`.
+            if let Some(skills_dir) = skill.path.parent().and_then(Path::parent) {
+                push(skills_dir.to_path_buf());
+                if let Some(pack) = skills_dir.parent() {
+                    push(pack.to_path_buf());
+                }
+            }
+        }
+        for plugins in [Self::claude_plugins_root(), Self::rayu_plugins_root()]
+            .into_iter()
+            .flatten()
+        {
+            push(plugins);
+        }
+        roots
+    }
+
     /// Load skills provided by Claude Code plugins under `plugins_root`.
     /// Returns the number of skills loaded. Errors are skipped so a broken
     /// plugin never prevents rayu's own skills from loading.
@@ -589,15 +660,29 @@ impl SkillRegistry {
             name,
             description,
             allowed_tools,
+            disable_model_invocation,
+            auto_activate,
+            triggers,
         } = frontmatter;
 
         let allowed_tools = Self::convert_allowed_tools(allowed_tools);
+        let triggers = Self::convert_allowed_tools(triggers)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|trigger| trigger.trim().to_lowercase())
+            .filter(|trigger| !trigger.is_empty())
+            .collect();
         Ok(Skill {
             name,
             description,
             allowed_tools,
             content: body,
             path: path.to_path_buf(),
+            activation: SkillActivation {
+                disable_model_invocation,
+                auto_activate,
+                triggers,
+            },
             search_text: std::sync::OnceLock::new(),
         })
     }
@@ -673,6 +758,11 @@ impl SkillRegistry {
             allowed_tools: Self::convert_allowed_tools(fm.allowed_tools),
             content: body,
             path: path.to_path_buf(),
+            // Legacy commands are user-invoked slash commands by nature.
+            activation: SkillActivation {
+                disable_model_invocation: true,
+                ..SkillActivation::default()
+            },
             search_text: std::sync::OnceLock::new(),
         })
     }

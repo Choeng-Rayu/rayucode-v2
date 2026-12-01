@@ -833,6 +833,43 @@ swarm_stall_after_secs = 600
 # the tool result the model sees, so linters can report findings inline.
 # post_tool_feedback = "~/bin/rayu-vale"
 # post_tool_feedback_timeout_ms = 10000
+#
+# Context hooks: synchronous, and what they print is shown to the model as a
+# system reminder (stdout, or JSON with `additionalContext`, capped at 8 KB).
+# Failures and timeouts add nothing.
+#
+# Runs once when a session first takes a turn, and again after compaction.
+# Extra field: RAYU_HOOK_SOURCE ("create"/"resume"/"compact"). Use it for a
+# skills bootstrap, e.g. superpowers:
+# session_start_context = "cat ~/.rayu/skills/using-superpowers/SKILL.md"
+#
+# Runs at the start of each user turn with the user message on stdin.
+# turn_start_context = ""
+#
+# Max milliseconds to wait for each context hook (default: 2000).
+# context_timeout_ms = 2000
+#
+# `rayu doctor` lists hooks that installed skill or plugin packs ship
+# (Claude Code hooks/hooks.json) with the line to enable each. rayu never runs
+# them until you add them here.
+
+[skills]
+# Skill names to hide from prompts and tool routing (case-insensitive).
+# disabled = []
+# Engine skill auto-activation from your message (no /name needed):
+#   "suggest" (default): tell the model which installed skill fits
+#   "on": activate the matched skill (its body is shown to the model)
+#   "off": never match
+# Skills with `disable-model-invocation: true` or `auto-activate: false` in
+# their frontmatter are never matched; `triggers: [..]` adds match words.
+# Env override: RAYU_SKILLS_AUTO_ACTIVATE.
+# auto_activate = "suggest"
+# Also match in swarm worker / child sessions (default: false).
+# auto_activate_workers = false
+# Match strictness: minimum score, and how far the winner must beat the
+# runner-up (ambiguous messages match nothing).
+# auto_activate_min_score = 3.0
+# auto_activate_margin = 1.5
 
 [ambient]
 # Ambient mode: background agent that maintains your codebase

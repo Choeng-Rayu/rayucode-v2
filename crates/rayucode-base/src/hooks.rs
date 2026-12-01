@@ -21,6 +21,12 @@
 //!   successful tool call. Anything the hook prints to stdout is appended to
 //!   the tool result the model sees (e.g. linter findings for an edited file).
 //!   Timeouts and spawn failures add nothing.
+//! - **Context** (`session_start_context`, `turn_start_context`): rayu waits
+//!   (with a timeout) when a session becomes active or a user turn starts.
+//!   Stdout, or JSON `additionalContext`, is injected as a system reminder in
+//!   the transcript (never the system prompt, so the prompt cache survives).
+//!   This is how a skills bootstrap such as superpowers' SessionStart hook
+//!   runs on rayu. Timeouts and failures add nothing.
 //!
 //! Hook processes get `RAYU_HOOKS_DISABLED=1` in their environment so a
 //! hook that itself invokes rayu does not recursively trigger hooks.
@@ -236,6 +242,8 @@ pub fn hook_commands(event: &str) -> Vec<String> {
         "pre_tool" => hooks.pre_tool.as_ref(),
         "post_tool" => hooks.post_tool.as_ref(),
         "post_tool_feedback" => hooks.post_tool_feedback.as_ref(),
+        "session_start_context" => hooks.session_start_context.as_ref(),
+        "turn_start_context" => hooks.turn_start_context.as_ref(),
         _ => None,
     };
     raw.into_iter()
@@ -675,11 +683,41 @@ async fn run_post_tool_feedback_command(
     tool_input_json: &str,
     timeout: std::time::Duration,
 ) -> Option<String> {
+    let stdout = run_capturing_command(
+        "post_tool_feedback",
+        command_line,
+        event,
+        tool_input_json,
+        timeout,
+    )
+    .await?;
+    let text = stdout.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = truncate_bytes(text, FEEDBACK_LIMIT).to_string();
+    if out.len() < text.len() {
+        out.push_str("\n[feedback truncated]");
+    }
+    Some(out)
+}
+
+/// Run one synchronous hook command with `stdin_payload` on stdin and return
+/// its raw stdout. Exit code is ignored (linters and context printers often
+/// exit non-zero). Invalid commands, spawn failures, I/O errors, and timeouts
+/// return `None` after a warning; the child is killed on timeout.
+async fn run_capturing_command(
+    hook_name: &str,
+    command_line: &str,
+    event: &HookEvent,
+    stdin_payload: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
     let std_cmd = match build_hook_process(command_line, event) {
         Ok(cmd) => cmd,
         Err(error) => {
             crate::logging::warn(&format!(
-                "Hook 'post_tool_feedback' command '{command_line}' is invalid: {error}"
+                "Hook '{hook_name}' command '{command_line}' is invalid: {error}"
             ));
             return None;
         }
@@ -693,7 +731,7 @@ async fn run_post_tool_feedback_command(
         Ok(child) => child,
         Err(error) => {
             crate::logging::warn(&format!(
-                "Hook 'post_tool_feedback' command '{command_line}' failed to start: {error}"
+                "Hook '{hook_name}' command '{command_line}' failed to start: {error}"
             ));
             return None;
         }
@@ -705,7 +743,7 @@ async fn run_post_tool_feedback_command(
             use tokio::io::AsyncWriteExt;
             // A hook that exits without reading stdin closes the pipe; that
             // is fine, its stdout still counts.
-            let _ = stdin.write_all(tool_input_json.as_bytes()).await;
+            let _ = stdin.write_all(stdin_payload.as_bytes()).await;
         }
         child.wait_with_output().await
     })
@@ -714,28 +752,196 @@ async fn run_post_tool_feedback_command(
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
             crate::logging::warn(&format!(
-                "Hook 'post_tool_feedback' command '{command_line}' failed: {error}"
+                "Hook '{hook_name}' command '{command_line}' failed: {error}"
             ));
             return None;
         }
         Err(_elapsed) => {
             crate::logging::warn(&format!(
-                "Hook 'post_tool_feedback' command '{command_line}' timed out after {}ms",
+                "Hook '{hook_name}' command '{command_line}' timed out after {}ms",
                 timeout.as_millis()
             ));
             return None;
         }
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let text = stdout.trim();
-    if text.is_empty() {
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Maximum bytes of context one context hook may inject.
+const CONTEXT_HOOK_LIMIT: usize = 8 * 1024;
+
+/// Extract the context a context hook printed. A JSON object contributes its
+/// `hookSpecificOutput.additionalContext`, top-level `additionalContext`, or
+/// `systemMessage` (Claude Code / Codex SessionStart shapes). Any other
+/// non-empty stdout is used verbatim, so a plain `cat SKILL.md` works.
+fn parse_context_stdout(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let mut text = truncate_bytes(text, FEEDBACK_LIMIT).to_string();
-    if text.len() < stdout.trim().len() {
-        text.push_str("\n[feedback truncated]");
+    let text = if trimmed.starts_with('{') {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => {
+                let specific = value.get("hookSpecificOutput").unwrap_or(&Value::Null);
+                let parts: Vec<&str> = [
+                    json_str(specific, "additionalContext"),
+                    json_str(&value, "additionalContext"),
+                    json_str(&value, "additional_context"),
+                    json_str(&value, "systemMessage"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if parts.is_empty() {
+                    return None;
+                }
+                parts.join("\n\n")
+            }
+            // Not JSON after all (e.g. a code block starting with `{`).
+            Err(_) => trimmed.to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    };
+    let mut out = truncate_bytes(&text, CONTEXT_HOOK_LIMIT).to_string();
+    if out.len() < text.len() {
+        out.push_str("\n[context truncated]");
     }
-    Some(text)
+    Some(out)
+}
+
+/// Run the context hooks for `event.event` (`session_start_context` or
+/// `turn_start_context`) in declaration order and return the combined text to
+/// inject, or `None` when nothing is configured or every hook produced
+/// nothing. Failures and timeouts fail open (contribute nothing).
+pub async fn run_context_hooks(event: &HookEvent, stdin_payload: &str) -> Option<String> {
+    let command_lines = hook_commands(event.event);
+    if command_lines.is_empty() {
+        return None;
+    }
+    let timeout = std::time::Duration::from_millis(
+        crate::config::config().hooks.context_timeout_ms.max(1),
+    );
+    let mut sections = Vec::new();
+    for command_line in command_lines {
+        if let Some(stdout) =
+            run_capturing_command(event.event, &command_line, event, stdin_payload, timeout).await
+            && let Some(text) = parse_context_stdout(&stdout)
+        {
+            sections.push(text);
+        }
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+/// A hook a skill or plugin package ships (Claude Code `hooks/hooks.json`)
+/// that rayu can run once the user opts in through config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedPluginHook {
+    /// Plugin or skill-pack root (the directory holding `hooks/`).
+    pub root: PathBuf,
+    /// Claude Code event name (`SessionStart`, `UserPromptSubmit`, ...).
+    pub event: String,
+    /// The command as written, `${CLAUDE_PLUGIN_ROOT}` expanded.
+    pub command: String,
+    /// The rayu `[hooks]` key that runs it, when there is a direct mapping.
+    pub rayu_key: Option<&'static str>,
+    /// Whether that key already lists this command.
+    pub enabled: bool,
+}
+
+/// Map a Claude Code hook event to the rayu hook that matches its contract.
+fn rayu_hook_for_claude_event(event: &str) -> Option<&'static str> {
+    match event {
+        // Both inject context the model sees at the start of work.
+        "SessionStart" => Some("session_start_context"),
+        "UserPromptSubmit" => Some("turn_start_context"),
+        "PreToolUse" => Some("pre_tool"),
+        "PostToolUse" => Some("post_tool_feedback"),
+        "Stop" => Some("turn_end"),
+        "SessionEnd" => Some("session_end"),
+        _ => None,
+    }
+}
+
+/// Parse one Claude Code `hooks.json` into detected hooks. Pure: the caller
+/// provides the file text and the plugin root. Malformed files yield nothing.
+pub fn parse_plugin_hooks_json(root: &std::path::Path, text: &str) -> Vec<DetectedPluginHook> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let Some(events) = value.get("hooks").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let root_str = root.to_string_lossy();
+    let mut found = Vec::new();
+    for (event, groups) in events {
+        for group in groups.as_array().into_iter().flatten() {
+            for hook in group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if hook.get("type").and_then(Value::as_str) != Some("command") {
+                    continue;
+                }
+                let Some(command) = json_str(hook, "command") else {
+                    continue;
+                };
+                let command = command
+                    .replace("${CLAUDE_PLUGIN_ROOT}", &root_str)
+                    .replace("$CLAUDE_PLUGIN_ROOT", &root_str);
+                let rayu_key = rayu_hook_for_claude_event(event);
+                let enabled = rayu_key
+                    .is_some_and(|key| hook_commands(key).contains(&command));
+                found.push(DetectedPluginHook {
+                    root: root.to_path_buf(),
+                    event: event.clone(),
+                    command,
+                    rayu_key,
+                    enabled,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Discover plugin hooks under the given roots without running anything.
+///
+/// Looks for `hooks/hooks.json` directly under each root and one level down
+/// (a skills dir holding several packs, or a plugins dir). Detection only
+/// reports: rayu never executes downloaded hook scripts on its own; the user
+/// enables one by adding the printed command to `[hooks]`.
+pub fn detect_plugin_hooks(roots: &[PathBuf]) -> Vec<DetectedPluginHook> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        candidates.push(root.clone());
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && !path.is_symlink() {
+                    candidates.push(path);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for candidate in candidates {
+        let file = candidate.join("hooks").join("hooks.json");
+        let Ok(canonical) = std::fs::canonicalize(&file) else {
+            continue;
+        };
+        if !seen.insert(canonical) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            found.extend(parse_plugin_hooks_json(&candidate, &text));
+        }
+    }
+    found
 }
 
 #[cfg(test)]

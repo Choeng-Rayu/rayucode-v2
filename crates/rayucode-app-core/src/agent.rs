@@ -15,6 +15,7 @@ mod prompting;
 mod provider;
 mod response_recovery;
 mod runtime_recovery;
+mod skill_autoload;
 mod status;
 mod streaming;
 #[cfg(test)]
@@ -349,6 +350,12 @@ pub struct Agent {
     announced_skills: HashSet<String>,
     /// Transcript index already scanned for late-skill announcements.
     announced_skills_scan_index: usize,
+    /// Skills the engine already auto-activated or suggested in this session.
+    auto_activated_skills: HashSet<String>,
+    /// Compaction generation at which `session_start_context` last ran.
+    session_context_injected_at: Option<usize>,
+    /// Transcript index already scanned for auto-load markers.
+    skill_autoload_scan_index: usize,
     /// Whether memory features are enabled for this session
     memory_enabled: bool,
     /// One-step undo snapshot captured before the most recent rewind.
@@ -503,6 +510,9 @@ impl Agent {
             prompt_skills_snapshot: Vec::new(),
             announced_skills: HashSet::new(),
             announced_skills_scan_index: 0,
+            auto_activated_skills: HashSet::new(),
+            session_context_injected_at: None,
+            skill_autoload_scan_index: 0,
             memory_enabled: crate::config::config().features.memory,
             rewind_undo_snapshot: None,
             stdin_request_tx: None,
@@ -815,6 +825,9 @@ impl Agent {
 
     fn reset_runtime_state_for_session_change(&mut self) {
         self.active_skill = None;
+        self.auto_activated_skills.clear();
+        self.session_context_injected_at = None;
+        self.skill_autoload_scan_index = 0;
         self.last_upstream_provider = None;
         self.last_connection_type = None;
         self.last_status_detail = None;
