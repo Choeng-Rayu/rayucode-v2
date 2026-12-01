@@ -942,11 +942,13 @@ impl BridgeState {
                 let sources: Option<Vec<String>> = request
                     .get("sources")
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
-                // Opt-in sources (Antigravity) only appear when named, so older
-                // clients never receive a source they cannot label or open.
-                let sources = Some(rayucode_base::import::discovery::api_default_source_filter(
+                // Opt-in sources (Antigravity) are only *discovered* when named,
+                // so older clients never receive an external row they cannot
+                // label or open. Already-imported sessions are ordinary Rayu
+                // sessions and keep using the client's own filter.
+                let discovery_sources = rayucode_base::import::discovery::api_default_source_filter(
                     sources.as_deref(),
-                ));
+                );
                 // A fresh API connection has not received a daemon `state`
                 // snapshot. Start with every persisted record, then merge the
                 // live snapshot so unattached dashboards and global event
@@ -1108,7 +1110,7 @@ impl BridgeState {
                     let external = self.prefetched_external_sessions.take().unwrap_or_else(|| {
                         rayucode_base::import::discovery::list_external_sessions(
                             scan_limit,
-                            sources.as_deref(),
+                            Some(&discovery_sources),
                         )
                     });
                     sessions = merge_session_infos_with_external(

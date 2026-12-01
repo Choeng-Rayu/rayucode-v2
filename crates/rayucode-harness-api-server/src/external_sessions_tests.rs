@@ -366,6 +366,42 @@ async fn external_sessions_rpc_discovery_dedup_projects_and_conflict_import() {
         "imported_codex_codex-desk-42"
     );
 
+    // An Antigravity session the user already imported is an ordinary Rayu
+    // session: plain native listings (no `sources`) must keep returning it.
+    write_json_line(
+        &mut client_write,
+        &json!({
+            "v": 1,
+            "id": 9,
+            "req": "import_external_sessions",
+            "items": [{ "source": "antigravity", "external_session_id": "agy-conv-1" }]
+        }),
+    )
+    .await
+    .unwrap();
+    let agy_import: Value =
+        serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        agy_import["sessions"][0]["session_id"],
+        "imported_antigravity_agy-conv-1"
+    );
+    write_json_line(
+        &mut client_write,
+        &json!({"v":1,"id":10,"req":"list_sessions"}),
+    )
+    .await
+    .unwrap();
+    let native_after_agy: Value =
+        serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(
+        native_after_agy["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["session_id"] == "imported_antigravity_agy-conv-1"),
+        "imported antigravity session must stay visible to native listings"
+    );
+
     drop(client_write);
     drop(replies);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), bridge_task).await;

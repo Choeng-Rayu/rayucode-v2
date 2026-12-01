@@ -322,9 +322,14 @@ fn tool_output(step: &RawStep) -> (String, bool) {
 pub fn parse_antigravity_transcript(path: &Path) -> std::io::Result<AntigravityTranscript> {
     let file = File::open(path)?;
     let mut steps: Vec<RawStep> = Vec::new();
-    for line in BufReader::new(file).lines() {
+    // Split on raw bytes so one non-UTF-8 or half-written line (Antigravity
+    // may still be appending) is skipped instead of failing the whole file.
+    for line in BufReader::new(file).split(b'\n') {
         let line = line?;
-        let trimmed = line.trim();
+        let Ok(text) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -799,5 +804,25 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn invalid_utf8_or_truncated_line_does_not_fail_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_transcript(
+            dir.path(),
+            "c5",
+            &[
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-23T09:14:30Z","content":"<USER_REQUEST>\nkeep me\n</USER_REQUEST>"}"#,
+            ],
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"\xff\xfe not utf8\n{\"step_index\":1,\"source\":\"MO")
+            .unwrap();
+        let transcript = parse_antigravity_transcript(&path).unwrap();
+        assert_eq!(transcript.first_user_text(), Some("keep me"));
     }
 }

@@ -1318,6 +1318,38 @@ fn test_import_external_sessions_accepts_antigravity_and_discovery_lists_it() {
 }
 
 #[test]
+fn test_antigravity_import_rejects_mismatched_or_traversal_ids() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().unwrap();
+    let _home = EnvVarGuard::set_path("RAYU_HOME", temp.path());
+
+    let store = temp.path().join("external/.gemini/antigravity-cli");
+    let session_id = "33333333-2222-3333-4444-aaaaaaaaaaaa";
+    let path = write_antigravity_fixture(&store, session_id);
+
+    // A caller-supplied id cannot redirect the snapshot file name.
+    assert!(import_antigravity_session_from_path(&path, Some("../../escape")).is_err());
+    assert!(import_antigravity_session_from_path(&path, Some("other-id")).is_err());
+    assert!(!temp.path().join("escape.json").exists());
+
+    let outcome = discovery::import_external_sessions(
+        &[discovery::ImportExternalItem {
+            source: "antigravity".to_string(),
+            external_session_id: "../../escape".to_string(),
+            external_path: Some(path.to_string_lossy().to_string()),
+        }],
+        false,
+        false,
+    );
+    assert!(outcome.sessions.is_empty());
+    assert!(!temp.path().join("escape.json").exists());
+
+    // The matching id still imports.
+    let imported = import_antigravity_session_from_path(&path, Some(session_id)).unwrap();
+    assert_eq!(imported.id, imported_antigravity_session_id(session_id));
+}
+
+#[test]
 fn test_api_default_source_filter_keeps_antigravity_opt_in() {
     use discovery::api_default_source_filter;
     let has = |filter: &[String], s: &str| filter.iter().any(|t| t == s);

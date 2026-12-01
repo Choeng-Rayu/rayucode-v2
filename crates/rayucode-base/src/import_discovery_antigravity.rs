@@ -39,6 +39,12 @@ pub(crate) struct AntigravityIndexRow {
     pub step_count: i64,
 }
 
+/// Conversation ids become path components (`brain/<id>/...`), so reject
+/// anything that could leave the store.
+fn is_safe_conversation_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', '\0'])
+}
+
 /// Parse Antigravity's `datetime` text (`2026-11-30 12:08:01.286026517+00:00`).
 /// The Go zero time (`0001-01-01 ...`) means "unset".
 fn parse_index_time(raw: &str) -> Option<DateTime<Utc>> {
@@ -116,7 +122,7 @@ pub(crate) fn read_antigravity_index(store_dir: &Path) -> Option<Vec<Antigravity
     let mut out = Vec::new();
     for row in rows {
         match row {
-            Ok(row) if !row.conversation_id.is_empty() => out.push(row),
+            Ok(row) if is_safe_conversation_id(&row.conversation_id) => out.push(row),
             Ok(_) => {}
             // A row that fails to decode means the schema changed under us;
             // the brain/ scan is safer than a partial index.
@@ -132,11 +138,11 @@ fn transcript_has_user_input(path: &Path) -> bool {
         return false;
     };
     BufReader::new(file)
-        .lines()
+        .split(b'\n')
         .take(FALLBACK_PEEK_LINES)
         .map_while(Result::ok)
         .any(|line| {
-            serde_json::from_str::<serde_json::Value>(line.trim())
+            serde_json::from_slice::<serde_json::Value>(line.trim_ascii())
                 .ok()
                 .is_some_and(|value| {
                     value.get("type").and_then(|v| v.as_str()) == Some("USER_INPUT")
@@ -235,7 +241,7 @@ pub(crate) fn find_antigravity_transcript(
     conversation_id: &str,
 ) -> Option<PathBuf> {
     let id = conversation_id.trim();
-    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+    if !is_safe_conversation_id(id) {
         return None;
     }
     store_dirs

@@ -1617,17 +1617,31 @@ pub(crate) fn import_antigravity_session_from_path_with_options(
 ) -> Result<Session> {
     use rayucode_import_core::AntigravityEvent;
 
-    let session_id = session_id_hint
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .or_else(|| rayucode_import_core::antigravity_session_id_from_path(session_path))
+    // The conversation id comes from the transcript's own folder so a caller
+    // cannot pick the Rayu snapshot file name. A hint must agree with it.
+    let path_id = rayucode_import_core::antigravity_session_id_from_path(session_path);
+    let session_id = path_id
+        .or_else(|| {
+            session_id_hint
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+        .filter(|id| id != "." && id != ".." && !id.contains(['/', '\\', '\0']))
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "Not an Antigravity transcript path: {}",
                 session_path.display()
             )
         })?;
+    if let Some(hint) = session_id_hint.map(str::trim).filter(|id| !id.is_empty())
+        && hint != session_id
+    {
+        anyhow::bail!(
+            "Antigravity session id {hint} does not match transcript {}",
+            session_path.display()
+        );
+    }
     let transcript = rayucode_import_core::parse_antigravity_transcript(session_path)
         .with_context(|| format!("read Antigravity transcript {}", session_path.display()))?;
     if !transcript.has_conversation() {
