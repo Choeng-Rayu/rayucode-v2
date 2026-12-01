@@ -30,6 +30,10 @@ pub fn todos_exist(session_id: &str) -> Result<bool> {
 }
 
 /// Save a session's todos and mirror the change across any swarm lane links.
+///
+/// Does not announce the change. Callers that are not the todo tool (which
+/// publishes once its plan and goals are also saved) should use
+/// [`save_todos_and_publish`] so live views and attached clients see it.
 pub fn save_todos(session_id: &str, todos: &[TodoItem]) -> Result<()> {
     let todos = rayucode_todo_policy::store::canonicalize_worker_todos(
         &storage::rayu_dir()?,
@@ -448,6 +452,7 @@ pub fn link_worker_lane(coordinator: &str, worker: &str, lane: &str) -> Result<V
         save_lane_links(session, &links)?;
     }
     write_todos(worker, &seeded)?;
+    publish_todos(worker, seeded.clone());
     Ok(seeded)
 }
 
@@ -504,6 +509,16 @@ fn sync_lanes_after_save(session_id: &str, todos: &[TodoItem]) {
             ));
         }
     }
+}
+
+/// [`save_todos`], then announce the saved list exactly like a todo-tool save,
+/// so the swarm strip, pinned todos and every attached client (TUI, Desktop,
+/// VS Code) render it without waiting for a poll.
+pub fn save_todos_and_publish(session_id: &str, todos: &[TodoItem]) -> Result<()> {
+    save_todos(session_id, todos)?;
+    let saved = load_todos(session_id)?;
+    publish_todos(session_id, saved);
+    Ok(())
 }
 
 /// Let live views (swarm strip, pinned todos, plan resync) see a mirrored
@@ -579,6 +594,46 @@ mod lane_sync_tests {
             "added: task c; removed: task a; changed: task b"
         );
         assert_eq!(lane_change_summary(&before, &before), "reordered");
+    }
+
+    #[test]
+    fn save_and_publish_and_lane_seed_announce_the_saved_lists() {
+        let _guard = crate::storage::lock_test_env();
+        let previous_home = std::env::var_os("RAYU_HOME");
+        let dir = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", dir.path());
+        let mut rx = crate::bus::Bus::global().subscribe();
+        let mut published = |session: &str| -> Option<Vec<TodoItem>> {
+            loop {
+                match rx.try_recv() {
+                    Ok(crate::bus::BusEvent::TodoUpdated(event)) if event.session_id == session => {
+                        return Some(event.todos);
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                }
+            }
+        };
+
+        let boss = "session_publish_boss";
+        let worker = "session_publish_worker";
+        let todos = vec![laned("p1", 1, "parser"), laned("u1", 1, "ui")];
+        save_todos_and_publish(boss, &todos).unwrap();
+        assert_eq!(published(boss), Some(load_todos(boss).unwrap()));
+
+        // A plain save stays silent; the todo tool publishes after it.
+        save_todos(boss, &todos).unwrap();
+        assert_eq!(published(boss), None);
+
+        // Seeding a worker's lane announces the worker's new list.
+        let seeded = link_worker_lane(boss, worker, "lane:1:parser").unwrap();
+        assert!(!seeded.is_empty());
+        assert_eq!(published(worker), Some(seeded));
+
+        match previous_home {
+            Some(value) => crate::env::set_var("RAYU_HOME", value),
+            None => crate::env::remove_var("RAYU_HOME"),
+        }
     }
 
     #[test]

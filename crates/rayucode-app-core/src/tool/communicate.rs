@@ -1394,7 +1394,7 @@ impl Tool for CommunicateTool {
                         },
                     );
                     if updated != todos {
-                        crate::todo::save_todos(&ctx.session_id, &updated)?;
+                        crate::todo::save_todos_and_publish(&ctx.session_id, &updated)?;
                     }
                     let seeded_count =
                         crate::todo::stages::lane_todos_for_worker(&updated, &lane_id).len();

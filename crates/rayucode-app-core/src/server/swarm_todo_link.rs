@@ -268,7 +268,7 @@ pub(crate) fn seed_spawn_lane(
     let lane = crate::todo::stages::lane_todos_for_worker(&todos, task_id);
     anyhow::ensure!(!lane.is_empty(), "Todo lane {task_id} has no open tasks");
     apply_assignment(&mut todos, task_id, "", worker_session);
-    crate::todo::save_todos(coordinator_session, &todos)?;
+    crate::todo::save_todos_and_publish(coordinator_session, &todos)?;
     let seeded = crate::todo::link_worker_lane(coordinator_session, worker_session, task_id)?;
     anyhow::ensure!(!seeded.is_empty(), "Todo lane {task_id} has no open tasks");
     Ok(lane_brief(&seeded))
@@ -297,7 +297,7 @@ fn update_todos(session_id: &str, update: impl FnOnce(&mut Vec<TodoItem>) -> boo
     if todos.is_empty() || !update(&mut todos) {
         return;
     }
-    if let Err(error) = crate::todo::save_todos(session_id, &todos) {
+    if let Err(error) = crate::todo::save_todos_and_publish(session_id, &todos) {
         crate::logging::warn(&format!(
             "swarm todo link: failed to save todos for {session_id}: {error}"
         ));

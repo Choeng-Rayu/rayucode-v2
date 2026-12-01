@@ -1323,6 +1323,25 @@ pub(super) async fn handle_client(
                             });
                         }
                     }
+                    // Todos change outside this connection's own todo tool
+                    // calls too: a swarm worker's lane mirrors back into its
+                    // coordinator, a coordinator reseeds a worker, plan sync
+                    // updates assignments. Push the attached session's list so
+                    // every client renders the stored state, not only clients
+                    // that poll `GetTodos`.
+                    Ok(BusEvent::TodoUpdated(update)) => {
+                        if update.session_id == client_session_id {
+                            let payload = serde_json::json!({
+                                "todos": update.todos,
+                                "plan": crate::todo::load_plan(&client_session_id).unwrap_or_default(),
+                                "goals": crate::todo::load_goals(&client_session_id).unwrap_or_default(),
+                            });
+                            let _ = client_event_tx.send(ServerEvent::Todos {
+                                session_id: client_session_id.clone(),
+                                payload: payload.to_string(),
+                            });
+                        }
+                    }
                     Ok(BusEvent::CompactionFinished) => {
                         let agent = Arc::downgrade(&agent);
                         let tx = client_event_tx.clone();

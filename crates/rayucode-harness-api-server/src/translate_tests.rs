@@ -4164,6 +4164,68 @@ fn todo_state_is_served_from_the_session_home_and_acked() {
     }
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A todo save the client did not trigger (swarm lane mirror, plan sync)
+/// reaches the daemon connection as `todos`. Bridge clients must see it as
+/// the same full `todo_state` snapshot `get_todo_state` serves, so Desktop and
+/// VS Code stay as current as the TUI without polling.
+#[test]
+fn daemon_todos_push_is_forwarded_as_todo_state_from_the_engine_home() {
+    let _lock = crate::translate::rayu_home_test_lock();
+    let home = std::env::temp_dir().join(format!("bridge-todo-push-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("todos")).unwrap();
+    std::fs::write(
+        home.join("todos/s1.json"),
+        r#"[{"content":"lane work","status":"in_progress","priority":"high","id":"w1","group":"parser","assigned_to":"session_worker"}]"#,
+    )
+    .unwrap();
+    let previous_home = std::env::var_os("RAYU_HOME");
+    let previous_config = std::env::var_os("RAYU_CONFIG_DIR");
+    // Only RAYU_CONFIG_DIR points at the store: the engine honors it, so the
+    // bridge must too.
+    unsafe {
+        std::env::remove_var("RAYU_HOME");
+        std::env::set_var("RAYU_CONFIG_DIR", &home);
+    }
+
+    let mut state = state_with_session();
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "todos", "session_id": "s1", "payload": "{\"todos\":[]}",
+    }));
+    let [ServerFrame {
+        event: ApiEvent::TodoState {
+            session_id,
+            state: snapshot,
+        },
+        ..
+    }] = &frames[..]
+    else {
+        panic!("expected one todo_state frame, got {frames:?}");
+    };
+    assert_eq!(session_id, "s1");
+    assert_eq!(snapshot.todos.len(), 1);
+    assert_eq!(snapshot.todos[0].assigned_to.as_deref(), Some("session_worker"));
+    assert_eq!(snapshot.todos[0].group.as_deref(), Some("parser"));
+
+    // An unsafe session id never becomes a path.
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "todos", "session_id": "../escape", "payload": "{}",
+    }));
+    assert!(frames.is_empty(), "{frames:?}");
+
+    unsafe {
+        match previous_home {
+            Some(value) => std::env::set_var("RAYU_HOME", value),
+            None => std::env::remove_var("RAYU_HOME"),
+        }
+        match previous_config {
+            Some(value) => std::env::set_var("RAYU_CONFIG_DIR", value),
+            None => std::env::remove_var("RAYU_CONFIG_DIR"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
 #[test]
 fn context_cap_requests_reply_broadcast_and_validate() {
     let mut state = state_with_session();

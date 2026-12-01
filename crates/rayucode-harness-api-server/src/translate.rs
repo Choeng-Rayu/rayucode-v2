@@ -2795,6 +2795,24 @@ impl BridgeState {
                     _ => vec![],
                 }
             }
+            // The daemon sends `todos` on attach and whenever the attached
+            // session's list is saved, including saves made outside this
+            // client's turn (swarm lane mirroring, plan sync). Forward it as
+            // the same `todo_state` snapshot `get_todo_state` returns, so
+            // bridge clients stay as current as the TUI.
+            "todos" => {
+                let session_id = event["session_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .or(self.session_id.as_deref());
+                match session_id.map(|id| (id, Self::todo_home(id))) {
+                    Some((session_id, Ok(home))) => vec![ServerFrame::event(ApiEvent::TodoState {
+                        session_id: session_id.to_string(),
+                        state: rayucode_todo_policy::store::load_snapshot(&home, session_id),
+                    })],
+                    _ => vec![],
+                }
+            }
             "file_changes_state" => {
                 let take_pending_file_changes = |state: &mut Self| {
                     event["id"]
@@ -4059,11 +4077,10 @@ impl BridgeState {
     }
 
     fn rayu_home() -> Option<std::path::PathBuf> {
-        std::env::var_os("RAYU_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".rayu"))
-            })
+        // Same resolution as the engine (`RAYU_HOME`, then `RAYU_CONFIG_DIR`,
+        // then `~/.rayu`), or the bridge reads todos and indexes from a
+        // different directory than the daemon writes them to.
+        rayucode_base::storage::rayu_dir().ok()
     }
 
     fn recent_session_index_path() -> Option<std::path::PathBuf> {
