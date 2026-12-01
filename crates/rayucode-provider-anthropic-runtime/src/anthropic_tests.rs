@@ -922,6 +922,7 @@ fn test_cache_breakpoint_finds_text_in_mixed_content() {
                     name: "bash".to_string(),
                     input: serde_json::json!({"command": "ls"}),
                     cache_control: None,
+                    thought_signature: None,
                 },
             ],
         },
