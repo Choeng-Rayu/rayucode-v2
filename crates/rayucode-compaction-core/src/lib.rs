@@ -82,15 +82,49 @@ pub const EMBEDDING_HISTORY_WINDOW: usize = 10;
 /// Per-manager semantic embedding cache capacity.
 pub const SEMANTIC_EMBED_CACHE_CAPACITY: usize = 256;
 
-pub const SUMMARY_PROMPT: &str = r#"Summarize our conversation so you can continue this work later.
+pub const COMPACTION_SYSTEM_PROMPT: &str = "You are a technical conversation compactor for a coding agent. CRITICAL: Respond with plain text ONLY. Do NOT call any tools. Preserve exact file paths, symbol names, edits made, command/test errors, user constraints, and active work so engineering can continue losslessly in the next context window.";
 
-Write in natural language with these sections:
-- **Context:** What we're working on and why (1-2 sentences)
-- **What we did:** Key actions taken, files changed, problems solved
-- **Current state:** What works, what's broken, what's next
-- **User preferences:** Specific requirements or decisions they made
+pub const SUMMARY_PROMPT: &str = r#"CRITICAL: Respond with PLAIN TEXT ONLY. Do NOT call any tools — you already have the entire conversation above.
 
-Be concise but preserve important details. You can search the full conversation later if you need exact error messages or code snippets."#;
+Create a thorough, lossless technical handoff summary so coding work can continue in the next context window without losing essential details.
+
+First, briefly organize your chronology inside `<analysis>...</analysis>` tags (this scratchpad will be stripped before the summary is injected). Then provide your final handoff inside `<summary>...</summary>` tags with these sections:
+
+1. **Primary Request & Intent:** The user's explicit goals, requirements, and scope.
+2. **Key Technical Concepts & Architecture:** Important systems, invariants, conventions, and design decisions established.
+3. **Files & Code Sections:** Exact paths of files examined, modified, or created, key function/type signatures, and what changed in each.
+4. **Errors, Root Causes & Fixes:** Exact failing commands, compiler/test errors encountered, what fixed them, and any approaches already ruled out.
+5. **User Messages & Constraints:** Non-tool user requests, explicit preferences, corrections, and safety/scope constraints preserved verbatim. Never attribute assistant-generated text as user approval.
+6. **Completed & Pending Work:** What is verified done (with evidence) vs. what remains pending.
+7. **Current Active State:** Precisely what was being worked on immediately before compaction, including exact file paths and error state.
+8. **Immediate Next Step:** The concrete next action directly continuing the active user request.
+
+Keep the `<summary>` focused, concrete, and high-signal. You can search the full conversation later via `conversation_search` if you need raw historical text.
+REMINDER: Plain text only (`<analysis>` then `<summary>`). Do NOT call any tools."#;
+
+/// Extract the `<summary>...</summary>` body (or strip `<analysis>...</analysis>`)
+/// so internal scratchpad reasoning does not consume post-compaction context.
+pub fn strip_compaction_analysis(summary: &str) -> String {
+    let trimmed = summary.trim();
+    if let (Some(start), Some(end)) = (trimmed.find("<summary>"), trimmed.rfind("</summary>"))
+        && start + "<summary>".len() <= end
+    {
+        return trimmed[start + "<summary>".len()..end].trim().to_string();
+    }
+    if let (Some(start), Some(end)) = (trimmed.find("<analysis>"), trimmed.find("</analysis>"))
+        && start < end
+    {
+        let mut out = String::new();
+        out.push_str(trimmed[..start].trim());
+        let after = trimmed[end + "</analysis>".len()..].trim();
+        if !out.is_empty() && !after.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(after);
+        return out.trim().to_string();
+    }
+    trimmed.to_string()
+}
 
 /// A completed summary covering turns up to a certain point
 #[derive(Debug, Clone)]
@@ -148,15 +182,93 @@ pub fn build_compaction_prompt(
     existing_summary: Option<&Summary>,
     max_prompt_chars: usize,
 ) -> String {
-    let mut conversation_text = build_compaction_conversation_text(messages, existing_summary);
-    let overhead = SUMMARY_PROMPT.len() + 50;
-    if conversation_text.len() + overhead > max_prompt_chars && max_prompt_chars > overhead {
-        let budget = max_prompt_chars - overhead;
-        conversation_text = truncate_str_boundary(&conversation_text, budget).to_string();
-        conversation_text
-            .push_str("\n\n... [earlier conversation truncated to fit context window]\n");
-    }
+    let overhead = SUMMARY_PROMPT.len() + 128;
+    let budget = max_prompt_chars.saturating_sub(overhead);
+    let conversation_text =
+        build_compaction_conversation_text_bounded(messages, existing_summary, budget);
     format!("{}\n\n---\n\n{}", conversation_text, SUMMARY_PROMPT)
+}
+
+fn build_compaction_conversation_text_bounded(
+    messages: &[Message],
+    existing_summary: Option<&Summary>,
+    budget: usize,
+) -> String {
+    let full = build_compaction_conversation_text(messages, existing_summary);
+    if budget == 0 || full.len() <= budget {
+        return full;
+    }
+
+    const TRUNCATION_NOTICE: &str =
+        "... [earlier conversation truncated to fit context window] ...\n\n";
+
+    let mut out = String::new();
+    if let Some(summary) = existing_summary {
+        // Reserve at most 25% of the compaction input budget for any previous
+        // summary so recent messages always retain the majority of the budget.
+        let prev_budget = (budget / 4).max(512).min(budget);
+        let prev_header = "## Previous Summary\n\n";
+        let prev_footer = "\n\n## New Conversation\n\n";
+        let prev_text_budget = prev_budget.saturating_sub(prev_header.len() + prev_footer.len());
+        out.push_str(prev_header);
+        out.push_str(truncate_str_boundary(&summary.text, prev_text_budget));
+        out.push_str(prev_footer);
+    }
+
+    let new_body = build_compaction_conversation_text(messages, None);
+    let remaining = budget
+        .saturating_sub(out.len())
+        .saturating_sub(TRUNCATION_NOTICE.len());
+    if new_body.len() <= remaining + TRUNCATION_NOTICE.len() {
+        out.push_str(&new_body);
+        return out;
+    }
+
+    // Keep the MOST RECENT suffix of the conversation slice (dropping oldest
+    // turns first) and align to a message boundary when possible.
+    let mut tail = truncate_tail_str_boundary(&new_body, remaining);
+    if let Some(boundary) = find_first_message_boundary(tail)
+        && boundary < tail.len() / 2
+    {
+        tail = &tail[boundary..];
+    }
+    out.push_str(TRUNCATION_NOTICE);
+    out.push_str(tail);
+    out
+}
+
+fn find_first_message_boundary(text: &str) -> Option<usize> {
+    let user_pos = text.find("\n**User:**\n").map(|p| p + 1);
+    let asst_pos = text.find("\n**Assistant:**\n").map(|p| p + 1);
+    match (user_pos, asst_pos) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+pub fn truncate_tail_str_boundary(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut start = value.len() - max_bytes;
+    while start < value.len() && !value.is_char_boundary(start) {
+        start += 1;
+    }
+    &value[start..]
+}
+
+fn format_compaction_tool_excerpt(content: &str, is_error: bool) -> String {
+    let max_bytes = if is_error { 1_500 } else { 1_000 };
+    if content.len() <= max_bytes {
+        return content.to_string();
+    }
+    let head_bytes = max_bytes * 2 / 5;
+    let tail_bytes = max_bytes - head_bytes;
+    let head = truncate_str_boundary(content, head_bytes);
+    let tail = truncate_tail_str_boundary(content, tail_bytes);
+    format!("{} ... (truncated) ... {}", head, tail)
 }
 
 pub fn build_compaction_conversation_text(
@@ -213,13 +325,16 @@ pub fn build_compaction_conversation_text(
                 ContentBlock::ToolUse { name, input, .. } => {
                     conversation_text.push_str(&format!("[Tool: {} - {}]\n", name, input));
                 }
-                ContentBlock::ToolResult { content, .. } => {
-                    let truncated = if content.len() > 500 {
-                        format!("{}... (truncated)", truncate_str_boundary(content, 500))
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => {
+                    let excerpt =
+                        format_compaction_tool_excerpt(content, is_error == &Some(true));
+                    if is_error == &Some(true) {
+                        conversation_text.push_str(&format!("[Tool Error: {}]\n", excerpt));
                     } else {
-                        content.clone()
-                    };
-                    conversation_text.push_str(&format!("[Result: {}]\n", truncated));
+                        conversation_text.push_str(&format!("[Result: {}]\n", excerpt));
+                    }
                 }
                 ContentBlock::Reasoning { .. }
                 | ContentBlock::ReasoningTrace { .. }
@@ -571,8 +686,16 @@ fn collect_emergency_summary_hints(
 ) {
     for block in &msg.content {
         match block {
-            ContentBlock::ToolUse { name, .. } => {
+            ContentBlock::ToolUse { name, input, .. } => {
                 tool_names.insert(name.clone());
+                for key in ["file_path", "path", "file"] {
+                    if let Some(val) = input.get(key).and_then(|v| v.as_str()) {
+                        let cleaned = clean_file_reference(val);
+                        if !cleaned.is_empty() && cleaned.len() < 160 {
+                            file_mentions.push(cleaned.to_string());
+                        }
+                    }
+                }
             }
             ContentBlock::Text { text, .. } => {
                 extract_file_mentions(text, file_mentions);
@@ -596,14 +719,31 @@ pub fn extract_file_mentions(text: &str, file_mentions: &mut Vec<String>) {
 pub fn looks_like_file_reference(word: &str) -> bool {
     (word.contains('/') || word.contains('.'))
         && word.len() > 3
-        && word.len() < 120
+        && word.len() < 160
         && !word.starts_with("http")
         && (word.contains(".rs")
             || word.contains(".ts")
+            || word.contains(".tsx")
+            || word.contains(".js")
+            || word.contains(".jsx")
             || word.contains(".py")
+            || word.contains(".go")
+            || word.contains(".java")
+            || word.contains(".cpp")
+            || word.contains(".c")
+            || word.contains(".h")
+            || word.contains(".rb")
+            || word.contains(".sh")
+            || word.contains(".sql")
+            || word.contains(".md")
+            || word.contains(".yml")
+            || word.contains(".yaml")
             || word.contains(".toml")
             || word.contains(".json")
             || word.starts_with("src/")
+            || word.starts_with("crates/")
+            || word.starts_with("packages/")
+            || word.starts_with("tests/")
             || word.starts_with("./"))
 }
 
@@ -611,6 +751,39 @@ pub fn clean_file_reference(word: &str) -> &str {
     word.trim_matches(|c: char| {
         !c.is_alphanumeric() && c != '/' && c != '.' && c != '_' && c != '-'
     })
+}
+
+pub fn emergency_truncate_large_payloads_in_contents(
+    contents: &mut [&mut Vec<ContentBlock>],
+    max_tool_chars: usize,
+    max_image_chars: usize,
+) -> usize {
+    let mut truncated = 0;
+
+    for blocks in contents.iter_mut() {
+        for block in blocks.iter_mut() {
+            match block {
+                ContentBlock::ToolResult { content, .. } if content.len() > max_tool_chars => {
+                    *content = emergency_truncated_tool_result(content, max_tool_chars);
+                    truncated += 1;
+                }
+                ContentBlock::Image { media_type, data } if data.len() > max_image_chars => {
+                    *block = ContentBlock::Text {
+                        text: format!(
+                            "[Emergency compaction: removed {} image ({} bytes base64)]",
+                            media_type,
+                            data.len()
+                        ),
+                        cache_control: None,
+                    };
+                    truncated += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    truncated
 }
 
 pub fn emergency_truncate_tool_results(messages: &mut [Message], max_chars: usize) -> usize {

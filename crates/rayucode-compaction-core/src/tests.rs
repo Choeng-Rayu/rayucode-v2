@@ -127,6 +127,95 @@ fn truncates_on_utf8_boundary() {
 }
 
 #[test]
+fn build_compaction_prompt_drops_oldest_and_keeps_most_recent_messages() {
+    let summary = Summary {
+        text: "earlier architecture summary".to_string(),
+        openai_encrypted_content: None,
+        covers_up_to_turn: 2,
+        original_turn_count: 2,
+    };
+    let messages = vec![
+        Message::user(&format!("OLDEST_MESSAGE_MARKER {}", "x".repeat(4_000))),
+        Message::assistant_text(&format!("MIDDLE_MESSAGE_MARKER {}", "y".repeat(4_000))),
+        Message::user("LATEST_CRITICAL_BUG_FIX_MARKER"),
+        Message::assistant_text("LATEST_VERIFICATION_STEP_MARKER"),
+    ];
+    let budget = SUMMARY_PROMPT.len() + 2_200;
+    let prompt = build_compaction_prompt(&messages, Some(&summary), budget);
+    assert!(prompt.contains("earlier architecture summary"), "{prompt}");
+    assert!(prompt.contains("earlier conversation truncated"), "{prompt}");
+    assert!(
+        prompt.contains("LATEST_CRITICAL_BUG_FIX_MARKER"),
+        "most recent user message must survive compaction truncation"
+    );
+    assert!(
+        prompt.contains("LATEST_VERIFICATION_STEP_MARKER"),
+        "most recent assistant message must survive compaction truncation"
+    );
+    assert!(
+        !prompt.contains("OLDEST_MESSAGE_MARKER"),
+        "oldest message should be dropped first when over budget"
+    );
+}
+
+#[test]
+fn strip_compaction_analysis_extracts_summary_and_strips_scratchpad() {
+    let raw = "<analysis>\ninternal reasoning steps\n</analysis>\n\n<summary>\n1. Primary Request: fix parser\n</summary>";
+    assert_eq!(
+        strip_compaction_analysis(raw),
+        "1. Primary Request: fix parser"
+    );
+    let analysis_only = "<analysis>scratch</analysis>\nPlain summary body";
+    assert_eq!(
+        strip_compaction_analysis(analysis_only),
+        "Plain summary body"
+    );
+    assert_eq!(strip_compaction_analysis("  plain text  "), "plain text");
+}
+
+#[test]
+fn compaction_tool_result_preserves_tail_error_output() {
+    let error_body = format!(
+        "BUILD_START\n{}\nerror[E0308]: mismatched types in src/parser.rs:42",
+        "compiling crate...\n".repeat(200)
+    );
+    let msg = Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "call_err".to_string(),
+            content: error_body,
+            is_error: Some(true),
+        }],
+        timestamp: None,
+        tool_duration_ms: None,
+    };
+    let text = build_compaction_conversation_text(&[msg], None);
+    assert!(text.contains("[Tool Error:"), "{text}");
+    assert!(text.contains("BUILD_START"), "{text}");
+    assert!(
+        text.contains("error[E0308]: mismatched types in src/parser.rs:42"),
+        "tail compiler error must survive compaction excerpt"
+    );
+}
+
+#[test]
+fn emergency_summary_extracts_file_paths_from_tool_use_inputs() {
+    let msg = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "c1".to_string(),
+            name: "edit".to_string(),
+            input: serde_json::json!({ "file_path": "crates/engine/parser.go" }),
+            thought_signature: None,
+        }],
+        timestamp: None,
+        tool_duration_ms: None,
+    };
+    let text = build_emergency_summary_text(None, 1, 200_000, 100_000, &[msg]);
+    assert!(text.contains("crates/engine/parser.go"), "{text}");
+}
+
+#[test]
 fn mean_embedding_is_normalized() {
     let a = vec![1.0, 0.0];
     let b = vec![0.0, 1.0];

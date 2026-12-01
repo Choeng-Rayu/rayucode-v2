@@ -27,18 +27,19 @@ use std::time::Instant;
 use tokio::task::JoinHandle;
 
 pub use rayucode_compaction_core::{
-    CHARS_PER_TOKEN, COMPACTION_THRESHOLD, CRITICAL_THRESHOLD, CompactionAction, CompactionEvent,
-    CompactionStats, DEFAULT_TOKEN_BUDGET, EMBED_MAX_CHARS_PER_MSG, EMBEDDING_HISTORY_WINDOW,
-    EMERGENCY_IMAGE_MAX_CHARS, EMERGENCY_TOOL_RESULT_MAX_CHARS, MANUAL_COMPACT_MIN_THRESHOLD,
-    MIN_TURNS_TO_KEEP, PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP,
-    SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT, SYSTEM_OVERHEAD_TOKENS, Summary,
-    TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_emergency_summary_text,
-    compacted_summary_text_block, content_char_count, effective_context_tokens_from_usage,
-    emergency_strip_large_images, emergency_truncate_large_payloads, estimate_compaction_tokens,
-    is_image_rejection_error, is_request_payload_too_large_error, mean_embedding,
-    message_char_count, reusable_cache_tokens_from_usage, safe_compaction_cutoff,
-    semantic_cache_key, semantic_goal_text, semantic_message_text, strip_large_images_in_contents,
-    summary_payload_char_count,
+    CHARS_PER_TOKEN, COMPACTION_SYSTEM_PROMPT, COMPACTION_THRESHOLD, CRITICAL_THRESHOLD,
+    CompactionAction, CompactionEvent, CompactionStats, DEFAULT_TOKEN_BUDGET,
+    EMBED_MAX_CHARS_PER_MSG, EMBEDDING_HISTORY_WINDOW, EMERGENCY_IMAGE_MAX_CHARS,
+    EMERGENCY_TOOL_RESULT_MAX_CHARS, MANUAL_COMPACT_MIN_THRESHOLD, MIN_TURNS_TO_KEEP,
+    PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP, SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT,
+    SYSTEM_OVERHEAD_TOKENS, Summary, TOKEN_HISTORY_WINDOW, build_compaction_prompt,
+    build_emergency_summary_text, compacted_summary_text_block, content_char_count,
+    effective_context_tokens_from_usage, emergency_strip_large_images,
+    emergency_truncate_large_payloads, emergency_truncate_large_payloads_in_contents,
+    estimate_compaction_tokens, is_image_rejection_error, is_request_payload_too_large_error,
+    mean_embedding, message_char_count, reusable_cache_tokens_from_usage, safe_compaction_cutoff,
+    semantic_cache_key, semantic_goal_text, semantic_message_text, strip_compaction_analysis,
+    strip_large_images_in_contents, summary_payload_char_count,
 };
 
 const HARD_THRESHOLD_PENDING_WAIT_MS: u64 = 15_000;
@@ -1076,6 +1077,41 @@ impl CompactionManager {
         }
     }
 
+    /// Async variant of [`Self::ensure_context_fits`] that yields to the Tokio
+    /// runtime (`tokio::time::sleep`) while waiting for an in-flight background
+    /// compaction at `CRITICAL_THRESHOLD`, avoiding blocking worker threads.
+    pub async fn ensure_context_fits_async(
+        &mut self,
+        all_messages: &[Message],
+        provider: Arc<dyn Provider>,
+    ) -> CompactionAction {
+        self.refresh_context_cap();
+        let usage = self.context_usage_with(all_messages);
+        if usage >= CRITICAL_THRESHOLD && self.pending_task.is_some() {
+            crate::logging::warn(&format!(
+                "[compaction] Context at {:.1}% with background compaction in flight — awaiting up to {}ms before hard compact",
+                usage * 100.0,
+                HARD_THRESHOLD_PENDING_WAIT_MS,
+            ));
+            let start = Instant::now();
+            let timeout = std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_WAIT_MS);
+            let poll = std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_POLL_MS);
+            while start.elapsed() < timeout {
+                if self
+                    .pending_task
+                    .as_ref()
+                    .map(|task| task.is_finished())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(poll).await;
+            }
+            self.check_and_apply_compaction_with(all_messages);
+        }
+        self.ensure_context_fits(all_messages, provider)
+    }
+
     fn wait_for_pending_compaction_at_hard_threshold(
         &mut self,
         all_messages: &[Message],
@@ -1792,12 +1828,9 @@ async fn generate_compaction_artifact(
     let max_prompt_chars = provider.context_window().saturating_sub(4000) * CHARS_PER_TOKEN;
     let prompt = build_compaction_prompt(&messages, existing_summary.as_ref(), max_prompt_chars);
 
-    // Generate summary using simple completion
+    // Generate summary using simple completion with strict plain-text-only system prompt
     let (summary, usage) = provider
-        .complete_simple_with_usage(
-            &prompt,
-            "You are a helpful assistant that summarizes conversations.",
-        )
+        .complete_simple_with_usage(&prompt, COMPACTION_SYSTEM_PROMPT)
         .await
         .inspect_err(|error| {
             crate::telemetry::record_simple_completion_failure_usage(
@@ -1827,7 +1860,8 @@ async fn generate_compaction_artifact(
 /// as empty output or a provider refusal (issue #2089). Returning an error makes
 /// compaction keep the original messages instead of dropping them.
 fn validate_compaction_summary(summary: String) -> Result<String> {
-    let trimmed = summary.trim();
+    let cleaned = strip_compaction_analysis(&summary);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         anyhow::bail!("compaction summary rejected: provider returned empty text");
     }
@@ -1838,7 +1872,7 @@ fn validate_compaction_summary(summary: String) -> Result<String> {
             preview
         );
     }
-    Ok(summary)
+    Ok(trimmed.to_string())
 }
 
 fn looks_like_refusal(text: &str) -> bool {
