@@ -863,7 +863,7 @@ pub(super) async fn run_rayu_login_cli(options: &super::login::LoginOptions) -> 
                 "status": "authenticated",
                 "provider": "rayu",
                 "account_label": Option::<String>::None,
-                "credentials_path": crate::rayu::config_dir().join("rayu-auth.json").display().to_string(),
+                "credentials_path": crate::rayu::session_path().display().to_string(),
                 "email": user.email,
             })
         );

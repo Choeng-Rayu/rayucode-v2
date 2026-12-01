@@ -92,6 +92,9 @@ pub fn active_products_dir() -> Option<PathBuf> {
 }
 
 fn register_active_product(session_id: &str, pid: u32) {
+    if !is_plain_file_name(session_id) {
+        return;
+    }
     let Some(dir) = active_products_dir() else {
         return;
     };
@@ -100,10 +103,21 @@ fn register_active_product(session_id: &str, pid: u32) {
     let _ = std::fs::write(dir.join(session_id), format!("{} {pid}", product.as_str()));
 }
 
+/// A session id usable as one file name inside `active_products/`.
+fn is_plain_file_name(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id != "."
+        && session_id != ".."
+        && !session_id.contains(['/', '\\', '\0'])
+}
+
 /// The product whose live process owns `session_id`, when that is a product
 /// other than the running one. `None` when the session is not live, is owned
 /// by this product, or its owner has exited (stale markers are ignored).
 pub fn session_owned_by_other_product(session_id: &str) -> Option<rayucode_core::product::Product> {
+    if !is_plain_file_name(session_id) {
+        return None;
+    }
     let path = active_products_dir()?.join(session_id);
     let raw = std::fs::read_to_string(path).ok()?;
     let mut parts = raw.split_whitespace();
