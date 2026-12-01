@@ -181,7 +181,8 @@ impl ScheduledQueue {
             for mut item in std::mem::take(items) {
                 let is_due = item.enabled
                     && item.scheduled_for <= now
-                    && (!direct_only || item.target.is_direct_delivery());
+                    && (!direct_only || item.target.is_direct_delivery())
+                    && !target_live_in_other_product(&item.target);
                 if is_due {
                     let dispatched = item.clone();
                     if let Some(ref rec) = item.recurrence {
@@ -244,6 +245,20 @@ impl ScheduledQueue {
 
     pub fn items(&self) -> &[ScheduledItem] {
         &self.items
+    }
+}
+
+/// CLI, VS Code and Desktop each run a daemon over this one shared queue.
+/// A reminder for a session that is live in another product's daemon is left
+/// for that daemon: delivering it here would fall back to a headless resume
+/// and write the same transcript from two processes.
+fn target_live_in_other_product(target: &super::ScheduleTarget) -> bool {
+    match target {
+        super::ScheduleTarget::Session { session_id }
+        | super::ScheduleTarget::TodoReview { session_id, .. } => {
+            storage::session_owned_by_other_product(session_id).is_some()
+        }
+        _ => false,
     }
 }
 

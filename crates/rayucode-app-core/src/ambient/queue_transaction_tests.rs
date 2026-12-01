@@ -142,3 +142,32 @@ fn scheduled_queue_failed_transaction_preserves_disk_and_memory() {
     assert_eq!(queue.len(), 1);
     assert!(queue.take_ready_direct_items().is_empty());
 }
+
+#[test]
+fn reminder_for_session_live_in_other_product_is_left_for_its_daemon() {
+    use rayucode_core::product::RAYU_PRODUCT_ENV;
+    let _guard = crate::storage::lock_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let _home = HomeGuard(std::env::var_os("RAYU_HOME"));
+    crate::env::set_var("RAYU_HOME", dir.path());
+
+    // The CLI daemon (this process) has session "owned" open.
+    crate::env::remove_var(RAYU_PRODUCT_ENV);
+    crate::storage::register_active_pid("owned", std::process::id());
+    let mut mgr = AmbientManager::new().unwrap();
+    mgr.schedule(request("owned", true)).unwrap();
+    mgr.schedule(request("free", true)).unwrap();
+
+    // Desktop's daemon claims only the reminder it may deliver.
+    crate::env::set_var(RAYU_PRODUCT_ENV, "desktop");
+    let claimed = AmbientManager::new().unwrap().take_ready_direct_items();
+    let ids: Vec<_> = claimed.iter().map(|item| item.context.as_str()).collect();
+    assert_eq!(ids, vec!["free"]);
+
+    // The owning CLI daemon then picks up its own reminder.
+    crate::env::remove_var(RAYU_PRODUCT_ENV);
+    let claimed = AmbientManager::new().unwrap().take_ready_direct_items();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].context, "owned");
+    crate::storage::unregister_active_pid("owned");
+}
