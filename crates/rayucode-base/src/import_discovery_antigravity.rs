@@ -550,4 +550,36 @@ mod tests {
         assert_eq!(meta.title.as_deref(), Some("Indexed"));
         assert_eq!(meta.working_dir.as_deref(), Some("/w"));
     }
+
+    /// Real-store smoke check. Read-only: discovers and converts every
+    /// top-level conversation in `$HOME/.gemini/antigravity-cli` without
+    /// saving anything. Run with
+    /// `cargo test -p rayucode-base --lib real_antigravity_store -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads the developer's real Antigravity store"]
+    fn real_antigravity_store_discovers_and_converts() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let store = PathBuf::from(home).join(".gemini/antigravity-cli");
+        if !store.is_dir() {
+            return;
+        }
+        let sessions = discover_antigravity_sessions(std::slice::from_ref(&store), 10_000);
+        let mut messages = 0usize;
+        for summary in &sessions {
+            let session = crate::import::import_antigravity_session_from_path(
+                Path::new(&summary.external_path),
+                Some(&summary.external_session_id),
+            )
+            .unwrap_or_else(|err| panic!("{}: {err}", summary.external_session_id));
+            assert_eq!(session.id, summary.imported_session_id);
+            messages += session.messages.len();
+        }
+        eprintln!(
+            "antigravity real store: {} sessions, {messages} messages",
+            sessions.len()
+        );
+        assert!(!sessions.is_empty());
+    }
 }
