@@ -70,16 +70,24 @@ pub fn socket_path_is_custom() -> bool {
     !is_shared_socket(&socket_path())
 }
 
-/// Debug socket path for testing/introspection
-/// Derived from main socket path
-pub fn debug_socket_path() -> PathBuf {
-    let main_path = socket_path();
+/// Derive the debug socket path for a given main socket path.
+pub fn debug_socket_path_for(main_path: &std::path::Path) -> PathBuf {
     let filename = main_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("rayu.sock");
-    let debug_filename = filename.replace(".sock", "-debug.sock");
+    let debug_filename = if let Some(base) = filename.strip_suffix(".sock") {
+        format!("{base}-debug.sock")
+    } else {
+        format!("{filename}-debug.sock")
+    };
     main_path.with_file_name(debug_filename)
+}
+
+/// Debug socket path for testing/introspection
+/// Derived from main socket path
+pub fn debug_socket_path() -> PathBuf {
+    debug_socket_path_for(&socket_path())
 }
 
 pub(super) fn sibling_socket_path(path: &std::path::Path) -> Option<PathBuf> {
@@ -93,7 +101,7 @@ pub(super) fn sibling_socket_path(path: &std::path::Path) -> Option<PathBuf> {
         return Some(path.with_file_name(format!("{}-debug.sock", base)));
     }
 
-    None
+    Some(path.with_file_name(format!("{filename}-debug.sock")))
 }
 
 /// Remove a socket file and its sibling (main/debug) if present.
@@ -279,7 +287,19 @@ pub(super) struct DaemonLockGuard {
 #[cfg(unix)]
 impl Drop for DaemonLockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        use std::os::unix::fs::MetadataExt;
+
+        let same_inode = self
+            ._file
+            .metadata()
+            .ok()
+            .zip(std::fs::metadata(&self.path).ok())
+            .is_some_and(|(held, on_disk)| {
+                held.dev() == on_disk.dev() && held.ino() == on_disk.ino()
+            });
+        if same_inode {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -287,26 +307,46 @@ impl Drop for DaemonLockGuard {
 pub(super) fn try_acquire_daemon_lock(path: &std::path::Path) -> Result<Option<DaemonLockGuard>> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
 
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
-    let fd = file.as_raw_fd();
-    let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    if ret == 0 {
-        Ok(Some(DaemonLockGuard {
-            _file: file,
-            path: path.to_path_buf(),
-        }))
-    } else {
-        Ok(None)
+    // Because `DaemonLockGuard::drop` unlinks the lock path on release, another
+    // process can unlink and recreate `path` between our `open()` and `flock()`.
+    // Verify the locked fd still matches the inode linked at `path`, retrying if
+    // the file was unlinked or replaced out from under us.
+    for _ in 0..16 {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        let fd = file.as_raw_fd();
+        let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if ret != 0 {
+            return Ok(None);
+        }
+
+        let locked_meta = file.metadata()?;
+        match std::fs::metadata(path) {
+            Ok(path_meta)
+                if path_meta.dev() == locked_meta.dev()
+                    && path_meta.ino() == locked_meta.ino() =>
+            {
+                return Ok(Some(DaemonLockGuard {
+                    _file: file,
+                    path: path.to_path_buf(),
+                }));
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
     }
+
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -346,24 +386,35 @@ pub fn set_socket_path(path: &str) {
 /// built without ready-fd support, or crash before bind).
 #[cfg(unix)]
 pub async fn spawn_server_notify(cmd: &mut std::process::Command) -> Result<std::process::Child> {
-    use std::os::unix::io::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
 
     // Create a pipe: fds[0] = read end, fds[1] = write end.
-    // Use pipe2 with O_CLOEXEC on the read end (parent keeps it).
-    // The write end needs CLOEXEC cleared so it survives exec in the child.
+    // Wrap both descriptors in `OwnedFd` immediately so any error path (e.g.
+    // `cmd.spawn()?` failing) closes them instead of leaking file descriptors.
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         anyhow::bail!("pipe() failed: {}", std::io::Error::last_os_error());
     }
-    let read_fd = fds[0];
-    let write_fd = fds[1];
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let read_raw = read_fd.as_raw_fd();
+    let write_raw = write_fd.as_raw_fd();
 
-    // Set CLOEXEC on the read end (parent only)
+    // Mark both ends CLOEXEC in the parent (so concurrent spawns on other
+    // threads do not inherit the pipe), and mark the read end O_NONBLOCK so we
+    // can await readiness via tokio's non-blocking Unix pipe reactor rather
+    // than spawning a blocking-pool read that would leak on timeout.
     unsafe {
-        let flags = libc::fcntl(read_fd, libc::F_GETFD);
-        if flags >= 0 {
-            libc::fcntl(read_fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        for fd in [read_raw, write_raw] {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        let status_flags = libc::fcntl(read_raw, libc::F_GETFL);
+        if status_flags >= 0 {
+            libc::fcntl(read_raw, libc::F_SETFL, status_flags | libc::O_NONBLOCK);
         }
     }
 
@@ -371,28 +422,27 @@ pub async fn spawn_server_notify(cmd: &mut std::process::Command) -> Result<std:
     unsafe {
         cmd.pre_exec(move || {
             // Clear CLOEXEC on the write end so it survives exec
-            let flags = libc::fcntl(write_fd, libc::F_GETFD);
+            let flags = libc::fcntl(write_raw, libc::F_GETFD);
             if flags >= 0 {
-                libc::fcntl(write_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                libc::fcntl(write_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
             }
             libc::setsid();
             Ok(())
         });
     }
-    cmd.env("RAYU_READY_FD", write_fd.to_string());
+    cmd.env("RAYU_READY_FD", write_raw.to_string());
 
     let mut child = cmd.spawn()?;
 
     // Close our copy of the write end so we get EOF if the child dies.
-    unsafe { libc::close(write_fd) };
+    drop(write_fd);
 
     // Wait for the ready signal (or timeout / child death).
-    let read_file = unsafe { std::fs::File::from_raw_fd(read_fd) };
-    let mut async_file = tokio::fs::File::from_std(read_file);
+    let mut ready_pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(read_fd)?;
     let mut buf = [0u8; 1];
     match tokio::time::timeout(
         Duration::from_secs(10),
-        tokio::io::AsyncReadExt::read(&mut async_file, &mut buf),
+        tokio::io::AsyncReadExt::read(&mut ready_pipe, &mut buf),
     )
     .await
     {
@@ -400,13 +450,27 @@ pub async fn spawn_server_notify(cmd: &mut std::process::Command) -> Result<std:
             crate::logging::info("Server signalled ready via pipe");
         }
         Ok(Ok(_)) => {
-            if let Some(status) = child.try_wait()? {
-                handle_server_start_exit(&mut child, status).await?;
+            // The kernel closes fds before making the child's exit status
+            // reapable via waitpid(WNOHANG); poll briefly so an immediate
+            // startup crash is reported instead of falling through to a 5s poll.
+            let mut exited = child.try_wait()?;
+            if exited.is_none() {
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    exited = child.try_wait()?;
+                    if exited.is_some() {
+                        break;
+                    }
+                }
             }
-            crate::logging::info(
-                "Server closed ready pipe without signalling; falling back to poll",
-            );
-            wait_for_server_ready(&socket_path(), Duration::from_secs(5)).await?;
+            if let Some(status) = exited {
+                handle_server_start_exit(&mut child, status).await?;
+            } else {
+                crate::logging::info(
+                    "Server closed ready pipe without signalling; falling back to poll",
+                );
+                wait_for_server_ready(&socket_path(), Duration::from_secs(5)).await?;
+            }
         }
         Ok(Err(e)) => {
             crate::logging::info(&format!(
@@ -555,7 +619,9 @@ pub(super) fn signal_ready_fd() {
 
         if let Ok(fd_str) = std::env::var("RAYU_READY_FD") {
             crate::env::remove_var("RAYU_READY_FD");
-            if let Ok(fd) = fd_str.parse::<i32>() {
+            if let Ok(fd) = fd_str.parse::<i32>()
+                && fd > 2
+            {
                 let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
                 let _ = std::io::Write::write_all(&mut file, b"R");
                 // file is dropped here which closes the fd

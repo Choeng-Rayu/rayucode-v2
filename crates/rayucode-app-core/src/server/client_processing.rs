@@ -570,7 +570,30 @@ pub(super) async fn start_processing_message(
         drop(turn_lease);
     });
     *state.task = crate::runtime_activity::spawn_session(client_session_id, task);
-    state.task.is_some().then_some(fallback_handle)
+    if state.task.is_none() {
+        *state.client_is_processing = false;
+        *state.message_id = None;
+        *state.session_id = None;
+        update_member_status(
+            client_session_id,
+            "ready",
+            None,
+            swarm.members,
+            swarm.swarms_by_id,
+            Some(swarm.event_history),
+            Some(swarm.event_counter),
+            Some(swarm.event_tx),
+        )
+        .await;
+        let _ = client_event_tx.send(ServerEvent::Error {
+            id,
+            message: "Server is shutting down or temporarily unable to start a new turn"
+                .to_string(),
+            retry_after_secs: None,
+        });
+        return None;
+    }
+    Some(fallback_handle)
 }
 
 pub(super) async fn cancel_processing_message(

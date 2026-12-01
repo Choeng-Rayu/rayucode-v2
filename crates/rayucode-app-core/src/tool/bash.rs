@@ -706,6 +706,42 @@ impl Drop for ProcessGroupKillGuard {
     }
 }
 
+struct AbortOnDropGuard {
+    abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+impl AbortOnDropGuard {
+    fn new(abort_handle: tokio::task::AbortHandle) -> Self {
+        Self {
+            abort_handle: Some(abort_handle),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.abort_handle = None;
+    }
+}
+
+impl Drop for AbortOnDropGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.abort_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn decode_lossy_line(buf: &mut Vec<u8>) -> String {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    let line = String::from_utf8_lossy(buf).into_owned();
+    buf.clear();
+    line
+}
+
 fn build_shell_command(cmd_str: &str) -> TokioCommand {
     #[cfg(windows)]
     {
@@ -975,6 +1011,7 @@ impl BashTool {
         command
             .env("RAYU_SESSION_ID", &ctx.session_id)
             .kill_on_drop(true)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -1015,6 +1052,9 @@ impl BashTool {
         // the still-running task off to the background manager instead of killing it.
         let mut work_handle: tokio::task::JoinHandle<Result<ToolOutput>> =
             tokio::spawn(async move {
+                #[cfg(unix)]
+                let mut process_group_guard = ProcessGroupKillGuard::new(child_pid);
+
                 let stdout_task = tokio::spawn(collect_output_reporting_progress(
                     stdout_handle,
                     stdout_progress,
@@ -1030,6 +1070,8 @@ impl BashTool {
                 drop(stdin_handle);
 
                 let status = child.wait().await?;
+                #[cfg(unix)]
+                process_group_guard.disarm();
 
                 let stdout = stdout_task.await.unwrap_or_default();
                 let stderr = stderr_task.await.unwrap_or_default();
@@ -1047,13 +1089,20 @@ impl BashTool {
                 let output = format_command_output(output, status.code());
                 Ok(ToolOutput::new(output).with_title(title_for_work))
             });
+        // If `execute_foreground` is cancelled/dropped before handing off to
+        // background adoption, abort `work_handle` so its `ProcessGroupKillGuard`
+        // terminates the entire process group instead of detaching an orphan.
+        let mut work_abort_guard = AbortOnDropGuard::new(work_handle.abort_handle());
 
         match tokio::time::timeout(timeout_duration, &mut work_handle).await {
-            Ok(join_result) => match join_result {
-                Ok(Ok(output)) => Ok(output),
-                Ok(Err(e)) => Err(anyhow::anyhow!("Command failed: {}", e)),
-                Err(join_err) => Err(anyhow::anyhow!("Command task panicked: {}", join_err)),
-            },
+            Ok(join_result) => {
+                work_abort_guard.disarm();
+                match join_result {
+                    Ok(Ok(output)) => Ok(output),
+                    Ok(Err(e)) => Err(anyhow::anyhow!("Command failed: {}", e)),
+                    Err(join_err) => Err(anyhow::anyhow!("Command task panicked: {}", join_err)),
+                }
+            }
             Err(_) if params.kill_on_timeout => {
                 // Hard kill requested: terminate the entire process group so
                 // child processes (e.g. `sleep` inside `bash -c`) cannot
@@ -1070,6 +1119,7 @@ impl BashTool {
                     work_handle.abort();
                     let _ = work_handle.await;
                 }
+                work_abort_guard.disarm();
                 let msg = timeout_message(timeout_ms);
                 Ok(
                     ToolOutput::new(format_command_output(msg, Some(124)))
@@ -1087,6 +1137,7 @@ impl BashTool {
                 // as a background-task card, and the agent is told where to find it.
                 let display_name =
                     summarize_background_command(params.intent.as_deref(), &params.command);
+                work_abort_guard.disarm();
                 let info = crate::background::global()
                     .adopt_with_options(
                         "bash",
@@ -1177,13 +1228,19 @@ impl BashTool {
 
         let mut child = crate::platform::spawn_detached(&mut cmd)?;
         let pid = child.id();
+        // Ensure a dropped/aborted tool future kills the detached process group
+        // unless ownership was explicitly handed off to the background manager
+        // or the child has already exited.
+        let mut process_group_guard = ProcessGroupKillGuard::new(Some(pid));
         let shutdown_signal = ctx.graceful_shutdown_signal.clone();
         let preview = super::bash_progress::BashPreview::new(&ctx.tool_call_id);
 
         loop {
             if let Some(status) = child.try_wait()? {
-                let output = tokio::fs::read_to_string(&info.output_file)
+                process_group_guard.disarm();
+                let output = tokio::fs::read(&info.output_file)
                     .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .unwrap_or_default();
                 let _ = tokio::fs::remove_file(&info.output_file).await;
                 let _ = tokio::fs::remove_file(&info.status_file).await;
@@ -1201,8 +1258,10 @@ impl BashTool {
                 if params.kill_on_timeout {
                     kill_process_group_pid(pid);
                     let _ = child.wait();
-                    let mut output = tokio::fs::read_to_string(&info.output_file)
+                    process_group_guard.disarm();
+                    let mut output = tokio::fs::read(&info.output_file)
                         .await
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                         .unwrap_or_default();
                     let _ = tokio::fs::remove_file(&info.output_file).await;
                     let _ = tokio::fs::remove_file(&info.status_file).await;
@@ -1238,6 +1297,7 @@ impl BashTool {
                         params.wake,
                     )
                     .await;
+                process_group_guard.disarm();
                 if let Some(dir) = ctx.working_dir.as_ref() {
                     let _ = manager
                         .set_working_dir(&info.task_id, dir.display().to_string())
@@ -1284,57 +1344,74 @@ impl BashTool {
                     })));
             }
 
-            if shutdown_signal
-                .as_ref()
-                .map(|signal| signal.is_set())
-                .unwrap_or(false)
-            {
-                manager
-                    .register_detached_task(
-                        &info,
-                        "bash",
-                        Some(display_name.clone()),
-                        &ctx.session_id,
-                        pid,
-                        &started_at,
-                        params.notify,
-                        params.wake,
-                    )
-                    .await;
-                if let Some(dir) = ctx.working_dir.as_ref() {
-                    let _ = manager
-                        .set_working_dir(&info.task_id, dir.display().to_string())
-                        .await;
+            if let Some(signal) = shutdown_signal.as_ref() {
+                if signal.is_user_cancel() {
+                    kill_process_group_pid(pid);
+                    let _ = child.wait();
+                    process_group_guard.disarm();
+                    let _ = tokio::fs::remove_file(&info.output_file).await;
+                    let _ = tokio::fs::remove_file(&info.status_file).await;
+                    anyhow::bail!("Command interrupted by user");
                 }
-                spawn_detached_progress_follower(info.task_id.clone(), info.output_file.clone());
-                let output = format!(
-                    "Command continued in background due to reload.\n\nTask ID: {}\nOutput file: {}\nStatus file: {}\n\n{BACKGROUND_WAIT_GUIDANCE}",
-                    info.task_id,
-                    info.output_file.display(),
-                    info.status_file.display(),
-                );
-                return Ok(ToolOutput::new(output)
-                    .with_title(
-                        params
-                            .intent
-                            .clone()
-                            .unwrap_or_else(|| params.command.clone()),
-                    )
-                    .with_metadata(json!({
-                        "background": true,
-                        "task_id": info.task_id,
-                        "output_file": info.output_file.to_string_lossy(),
-                        "status_file": info.status_file.to_string_lossy(),
-                        "reload_persisted": true,
-                        "pid": pid,
-                    })));
+                if signal.is_reload() {
+                    manager
+                        .register_detached_task(
+                            &info,
+                            "bash",
+                            Some(display_name.clone()),
+                            &ctx.session_id,
+                            pid,
+                            &started_at,
+                            params.notify,
+                            params.wake,
+                        )
+                        .await;
+                    process_group_guard.disarm();
+                    if let Some(dir) = ctx.working_dir.as_ref() {
+                        let _ = manager
+                            .set_working_dir(&info.task_id, dir.display().to_string())
+                            .await;
+                    }
+                    spawn_detached_progress_follower(
+                        info.task_id.clone(),
+                        info.output_file.clone(),
+                    );
+                    let output = format!(
+                        "Command continued in background due to reload.\n\nTask ID: {}\nOutput file: {}\nStatus file: {}\n\n{BACKGROUND_WAIT_GUIDANCE}",
+                        info.task_id,
+                        info.output_file.display(),
+                        info.status_file.display(),
+                    );
+                    return Ok(ToolOutput::new(output)
+                        .with_title(
+                            params
+                                .intent
+                                .clone()
+                                .unwrap_or_else(|| params.command.clone()),
+                        )
+                        .with_metadata(json!({
+                            "background": true,
+                            "task_id": info.task_id,
+                            "output_file": info.output_file.to_string_lossy(),
+                            "status_file": info.status_file.to_string_lossy(),
+                            "reload_persisted": true,
+                            "pid": pid,
+                        })));
+                }
             }
 
             if let Some(preview) = &preview {
                 // This advisory read never changes the command's final output.
                 let _ = preview.sample_file(&info.output_file).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(signal) = shutdown_signal.as_ref() {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    _ = signal.notified() => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 
@@ -1389,53 +1466,87 @@ impl BashTool {
 
                     // Read stdout and stderr truly concurrently using select!
                     // Sequential reads can deadlock if the unread pipe fills up.
+                    // Use `read_until(b'\n', ...)` with persistent byte buffers
+                    // instead of `BufReader::lines()` so invalid UTF-8 bytes
+                    // never stop draining the pipe (which would truncate output
+                    // or deadlock a noisy child) and `select!` remains cancel-safe.
                     let stdout = child.stdout.take();
                     let stderr = child.stderr.take();
 
-                    let mut stdout_lines = stdout.map(|s| BufReader::new(s).lines());
-                    let mut stderr_lines = stderr.map(|s| BufReader::new(s).lines());
-                    let mut stdout_done = stdout_lines.is_none();
-                    let mut stderr_done = stderr_lines.is_none();
+                    let mut stdout_reader = stdout.map(BufReader::new);
+                    let mut stderr_reader = stderr.map(BufReader::new);
+                    let mut stdout_buf = Vec::new();
+                    let mut stderr_buf = Vec::new();
+                    let mut stdout_done = stdout_reader.is_none();
+                    let mut stderr_done = stderr_reader.is_none();
                     let timeout_sleep = timeout_duration.map(tokio::time::sleep);
                     tokio::pin!(timeout_sleep);
                     let mut timed_out = false;
 
-	                    while !stdout_done || !stderr_done {
-	                        tokio::select! {
-	                            _ = async {
-	                                match timeout_sleep.as_mut().as_pin_mut() {
-	                                    Some(sleep) => sleep.await,
-	                                    None => std::future::pending().await,
-	                                }
-	                            }, if timeout_duration.is_some() => {
-	                                timed_out = true;
-	                                kill_tokio_child(&mut child);
-	                                break;
-	                            }
-                            line = async {
-                                match stdout_lines.as_mut() {
-                                    Some(r) => r.next_line().await,
+                    while !stdout_done || !stderr_done {
+                        tokio::select! {
+                            _ = async {
+                                match timeout_sleep.as_mut().as_pin_mut() {
+                                    Some(sleep) => sleep.await,
+                                    None => std::future::pending().await,
+                                }
+                            }, if timeout_duration.is_some() => {
+                                timed_out = true;
+                                kill_tokio_child(&mut child);
+                                break;
+                            }
+                            res = async {
+                                match stdout_reader.as_mut() {
+                                    Some(r) => r.read_until(b'\n', &mut stdout_buf).await,
                                     None => std::future::pending().await,
                                 }
                             }, if !stdout_done => {
-                                match line {
-                                    Ok(Some(line)) => {
+                                match res {
+                                    Ok(0) => {
+                                        if !stdout_buf.is_empty() {
+                                            let line = decode_lossy_line(&mut stdout_buf);
+                                            handle_background_output_line(&output_path, &mut file, &line, false).await;
+                                        }
+                                        stdout_done = true;
+                                    }
+                                    Ok(_) => {
+                                        let line = decode_lossy_line(&mut stdout_buf);
                                         handle_background_output_line(&output_path, &mut file, &line, false).await;
                                     }
-                                    _ => { stdout_done = true; }
+                                    Err(_) => {
+                                        if !stdout_buf.is_empty() {
+                                            let line = decode_lossy_line(&mut stdout_buf);
+                                            handle_background_output_line(&output_path, &mut file, &line, false).await;
+                                        }
+                                        stdout_done = true;
+                                    }
                                 }
                             }
-                            line = async {
-                                match stderr_lines.as_mut() {
-                                    Some(r) => r.next_line().await,
+                            res = async {
+                                match stderr_reader.as_mut() {
+                                    Some(r) => r.read_until(b'\n', &mut stderr_buf).await,
                                     None => std::future::pending().await,
                                 }
                             }, if !stderr_done => {
-                                match line {
-                                    Ok(Some(line)) => {
+                                match res {
+                                    Ok(0) => {
+                                        if !stderr_buf.is_empty() {
+                                            let line = decode_lossy_line(&mut stderr_buf);
+                                            handle_background_output_line(&output_path, &mut file, &line, true).await;
+                                        }
+                                        stderr_done = true;
+                                    }
+                                    Ok(_) => {
+                                        let line = decode_lossy_line(&mut stderr_buf);
                                         handle_background_output_line(&output_path, &mut file, &line, true).await;
                                     }
-                                    _ => { stderr_done = true; }
+                                    Err(_) => {
+                                        if !stderr_buf.is_empty() {
+                                            let line = decode_lossy_line(&mut stderr_buf);
+                                            handle_background_output_line(&output_path, &mut file, &line, true).await;
+                                        }
+                                        stderr_done = true;
+                                    }
                                 }
                             }
                         }

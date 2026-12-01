@@ -190,9 +190,21 @@ pub(crate) struct InstanceLock {
 #[cfg(unix)]
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        // Best effort: the flock is released by the fd close regardless, and a
-        // leftover empty lock file is harmless (the next bridge re-locks it).
-        let _ = std::fs::remove_file(&self.path);
+        use std::os::unix::fs::MetadataExt;
+
+        // Best effort: unlink only if the path still points to our locked inode
+        // so we never remove a replacement lock held by another bridge.
+        let same_inode = self
+            ._file
+            .metadata()
+            .ok()
+            .zip(std::fs::metadata(&self.path).ok())
+            .is_some_and(|(held, on_disk)| {
+                held.dev() == on_disk.dev() && held.ino() == on_disk.ino()
+            });
+        if same_inode {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -202,19 +214,38 @@ impl Drop for InstanceLock {
 #[cfg(unix)]
 pub(crate) fn single_instance_lock(api_socket: &std::path::Path) -> Result<Option<InstanceLock>> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
 
     let path = api_socket.with_extension("lock");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .with_context(|| format!("open bridge lock {}", path.display()))?;
-    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    Ok(taken.then_some(InstanceLock { _file: file, path }))
+    for _ in 0..16 {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open bridge lock {}", path.display()))?;
+        let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if !taken {
+            return Ok(None);
+        }
+
+        let locked_meta = file.metadata()?;
+        match std::fs::metadata(&path) {
+            Ok(path_meta)
+                if path_meta.dev() == locked_meta.dev()
+                    && path_meta.ino() == locked_meta.ino() =>
+            {
+                return Ok(Some(InstanceLock { _file: file, path }));
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(None)
 }
 
 pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<()> {

@@ -1121,7 +1121,19 @@ struct SpawnLockGuard {
 #[cfg(unix)]
 impl Drop for SpawnLockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        use std::os::unix::fs::MetadataExt;
+
+        let same_inode = self
+            ._file
+            .metadata()
+            .ok()
+            .zip(std::fs::metadata(&self.path).ok())
+            .is_some_and(|(held, on_disk)| {
+                held.dev() == on_disk.dev() && held.ino() == on_disk.ino()
+            });
+        if same_inode {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1129,6 +1141,7 @@ impl Drop for SpawnLockGuard {
 fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuard>> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
 
     // The client acquires this lock before the daemon creates its socket directory.
     if let Some(parent) = path
@@ -1142,21 +1155,39 @@ fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuar
             )
         })?;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
-    let fd = file.as_raw_fd();
-    let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    if ret == 0 {
-        Ok(Some(SpawnLockGuard {
-            _file: file,
-            path: path.to_path_buf(),
-        }))
-    } else {
-        Ok(None)
+
+    // Verify the locked fd still refers to the inode linked at `path`, because
+    // releasing a SpawnLockGuard unlinks the path.
+    for _ in 0..16 {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        let fd = file.as_raw_fd();
+        let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if ret != 0 {
+            return Ok(None);
+        }
+
+        let locked_meta = file.metadata()?;
+        match std::fs::metadata(path) {
+            Ok(path_meta)
+                if path_meta.dev() == locked_meta.dev()
+                    && path_meta.ino() == locked_meta.ino() =>
+            {
+                return Ok(Some(SpawnLockGuard {
+                    _file: file,
+                    path: path.to_path_buf(),
+                }));
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
     }
+
+    Ok(None)
 }
 
 #[cfg(unix)]
