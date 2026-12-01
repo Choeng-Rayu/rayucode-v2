@@ -4271,18 +4271,22 @@ fn rayu_credits_translation_falls_back_to_credits_when_turn_credits_absent_or_in
     ] {
         let frames = state.legacy_event_to_api(&event);
         assert_eq!(frames.len(), 1, "expected one frame for {event}");
-        assert!(matches!(
-            &frames[0].event,
-            ApiEvent::RayuCredits {
-                session_id,
-                credits,
-                turn_credits,
-                billable_tokens: None,
-                tokens_per_credit: None,
-            } if session_id == "s1"
-                && (*credits - 1.25).abs() < 1e-9
-                && (*turn_credits - 1.25).abs() < 1e-9
-        ), "unexpected frame for {event}: {:?}", frames[0].event);
+        assert!(
+            matches!(
+                &frames[0].event,
+                ApiEvent::RayuCredits {
+                    session_id,
+                    credits,
+                    turn_credits,
+                    billable_tokens: None,
+                    tokens_per_credit: None,
+                } if session_id == "s1"
+                    && (*credits - 1.25).abs() < 1e-9
+                    && (*turn_credits - 1.25).abs() < 1e-9
+            ),
+            "unexpected frame for {event}: {:?}",
+            frames[0].event
+        );
     }
 }
 
@@ -4351,13 +4355,37 @@ fn response_stats_rayu_credits_roundtrips_and_old_payloads_still_parse() {
 fn set_permission_mode_translates_and_acks() {
     let mut state = state_with_session();
     for (wire_mode, expected_legacy, expected_enum) in [
-        ("default", "default", rayucode_harness_api::PermissionMode::Default),
-        ("acceptEdits", "accept_edits", rayucode_harness_api::PermissionMode::AcceptEdits),
-        ("accept_edits", "accept_edits", rayucode_harness_api::PermissionMode::AcceptEdits),
+        (
+            "default",
+            "default",
+            rayucode_harness_api::PermissionMode::Default,
+        ),
+        (
+            "acceptEdits",
+            "accept_edits",
+            rayucode_harness_api::PermissionMode::AcceptEdits,
+        ),
+        (
+            "accept_edits",
+            "accept_edits",
+            rayucode_harness_api::PermissionMode::AcceptEdits,
+        ),
         ("plan", "plan", rayucode_harness_api::PermissionMode::Plan),
-        ("fullManage", "full_manage", rayucode_harness_api::PermissionMode::FullManage),
-        ("full_manage", "full_manage", rayucode_harness_api::PermissionMode::FullManage),
-        ("orchestrator", "orchestrator", rayucode_harness_api::PermissionMode::Orchestrator),
+        (
+            "fullManage",
+            "full_manage",
+            rayucode_harness_api::PermissionMode::FullManage,
+        ),
+        (
+            "full_manage",
+            "full_manage",
+            rayucode_harness_api::PermissionMode::FullManage,
+        ),
+        (
+            "orchestrator",
+            "orchestrator",
+            rayucode_harness_api::PermissionMode::Orchestrator,
+        ),
     ] {
         let out = state.api_request_to_legacy(&json!({
             "id": 77,
@@ -4383,6 +4411,47 @@ fn set_permission_mode_translates_and_acks() {
             }
         );
     }
+}
+
+#[test]
+fn daemon_mode_broadcast_dedupes_against_ack_but_reports_peer_changes() {
+    let mut state = state_with_session();
+    let out = state.api_request_to_legacy(&json!({
+        "id": 5, "req": "set_permission_mode", "session_id": "s1", "mode": "plan",
+    }));
+    let [Outbound::Legacy(legacy)] = out.as_slice() else {
+        panic!("expected legacy request, got {out:?}");
+    };
+    assert_eq!(
+        state
+            .legacy_event_to_api(&json!({"type": "ack", "id": legacy["id"]}))
+            .len(),
+        2
+    );
+    // The daemon echoes the same change to this connection: no duplicate.
+    let echo = state.legacy_event_to_api(
+        &json!({"type": "permission_mode_changed", "session_id": "s1", "mode": "plan"}),
+    );
+    assert!(echo.is_empty(), "duplicate mode frame: {echo:?}");
+    // A change made by another client on the same session is reported.
+    let peer = state.legacy_event_to_api(
+        &json!({"type": "permission_mode_changed", "session_id": "s1", "mode": "full_manage"}),
+    );
+    assert_eq!(
+        peer.into_iter().map(|f| f.event).collect::<Vec<_>>(),
+        vec![ApiEvent::PermissionModeChanged {
+            session_id: "s1".into(),
+            mode: rayucode_harness_api::PermissionMode::FullManage,
+        }]
+    );
+    // Broadcasts for other sessions are not this connection's.
+    assert!(
+        state
+            .legacy_event_to_api(
+                &json!({"type": "permission_mode_changed", "session_id": "s2", "mode": "plan"})
+            )
+            .is_empty()
+    );
 }
 
 #[test]
@@ -4549,12 +4618,18 @@ fn permission_request_and_response_roundtrip() {
     // v1.14 runtime commands roundtrip through the bridge.
     state.runtime_commands_supported = true;
     for (cmd_str, expected_cmd) in [
-        ("background", rayucode_harness_api::RuntimeCommand::Background),
+        (
+            "background",
+            rayucode_harness_api::RuntimeCommand::Background,
+        ),
         ("mcp", rayucode_harness_api::RuntimeCommand::Mcp),
         ("telegram", rayucode_harness_api::RuntimeCommand::Telegram),
         ("features", rayucode_harness_api::RuntimeCommand::Features),
         ("doctor", rayucode_harness_api::RuntimeCommand::Doctor),
-        ("session_search", rayucode_harness_api::RuntimeCommand::SessionSearch),
+        (
+            "session_search",
+            rayucode_harness_api::RuntimeCommand::SessionSearch,
+        ),
         ("schedules", rayucode_harness_api::RuntimeCommand::Schedules),
         ("ambient", rayucode_harness_api::RuntimeCommand::Ambient),
     ] {
@@ -5082,7 +5157,9 @@ fn clear_rotates_bridge_session_id_and_preserves_subsequent_requests_and_permiss
         "id": clear_legacy_id,
     }));
     assert!(
-        done_frames.iter().any(|f| f.reply_to == Some(60) && matches!(f.event, ApiEvent::Ok)),
+        done_frames
+            .iter()
+            .any(|f| f.reply_to == Some(60) && matches!(f.event, ApiEvent::Ok)),
         "expected Ok reply to clear, got {done_frames:?}"
     );
 
@@ -5145,7 +5222,9 @@ fn scoped_fork_error_and_unmatched_split_response_do_not_hang_caller() {
         "message": "fork failed",
     }));
     assert!(
-        err_frames.iter().any(|f| f.reply_to == Some(70) && matches!(f.event, ApiEvent::Error { .. })),
+        err_frames
+            .iter()
+            .any(|f| f.reply_to == Some(70) && matches!(f.event, ApiEvent::Error { .. })),
         "expected correlated error reply for fork_session, got {err_frames:?}"
     );
 }
@@ -5182,7 +5261,9 @@ fn control_error_reply_for_simple_kind_does_not_clear_active_turn() {
         "message": "cap busy",
     }));
     assert!(
-        cap_err.iter().any(|f| f.reply_to == Some(81) && matches!(f.event, ApiEvent::Error { .. })),
+        cap_err
+            .iter()
+            .any(|f| f.reply_to == Some(81) && matches!(f.event, ApiEvent::Error { .. })),
         "expected correlated Error reply for set_context_cap, got {cap_err:?}"
     );
 
@@ -5193,7 +5274,9 @@ fn control_error_reply_for_simple_kind_does_not_clear_active_turn() {
         "text": " still alive",
     }));
     assert!(
-        more_delta.iter().any(|f| matches!(&f.event, ApiEvent::TextDelta { text, .. } if text == " still alive")),
+        more_delta.iter().any(
+            |f| matches!(&f.event, ApiEvent::TextDelta { text, .. } if text == " still alive")
+        ),
         "active turn text_delta must continue after simple control error: {more_delta:?}"
     );
 }
@@ -5206,7 +5289,10 @@ fn global_runtime_commands_are_sessionless_and_capability_gated() {
     assert!(matches!(
         &output[..],
         [Outbound::Reply(ServerFrame {
-            event: ApiEvent::Error { code: ErrorCode::UnknownRequest, .. },
+            event: ApiEvent::Error {
+                code: ErrorCode::UnknownRequest,
+                ..
+            },
             ..
         })]
     ));
@@ -5233,11 +5319,16 @@ fn global_runtime_commands_are_sessionless_and_capability_gated() {
     ));
 
     // Session-only command must be rejected on global_runtime_command
-    let bad = state.api_request_to_legacy(&json!({"id": 902, "req": "global_runtime_command", "command": "context"}));
+    let bad = state.api_request_to_legacy(
+        &json!({"id": 902, "req": "global_runtime_command", "command": "context"}),
+    );
     assert!(matches!(
         &bad[..],
         [Outbound::Reply(ServerFrame {
-            event: ApiEvent::Error { code: ErrorCode::InvalidRequest, .. },
+            event: ApiEvent::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            },
             ..
         })]
     ));
@@ -5257,7 +5348,10 @@ fn fork_session_forwards_exact_boundary_fields_when_supported() {
     assert!(matches!(
         &gated[..],
         [Outbound::Reply(ServerFrame {
-            event: ApiEvent::Error { code: ErrorCode::UnknownRequest, .. },
+            event: ApiEvent::Error {
+                code: ErrorCode::UnknownRequest,
+                ..
+            },
             ..
         })]
     ));

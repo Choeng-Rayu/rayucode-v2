@@ -1,9 +1,7 @@
 //! Curated v1.16 engine capability discovery, model-route enrichment, config RPC
 //! event mapping, and structured daemon error classification.
 
-use rayucode_base::config::rpc_config::{
-    ConfigSnapshot, RpcConfigApplyMode, RpcConfigFieldKind,
-};
+use rayucode_base::config::rpc_config::{ConfigSnapshot, RpcConfigApplyMode, RpcConfigFieldKind};
 use rayucode_harness_api::{
     ApiEvent, CommandCategory, CommandDescriptor, CommandDispatch, ConfigApplyMode,
     ConfigEnumOption, ConfigFieldKind, ConfigFieldSchema, ErrorCode, FeatureFlagDescriptor,
@@ -329,7 +327,8 @@ fn curated_commands() -> Vec<CommandDescriptor> {
         },
         CommandDescriptor {
             name: "schedules".into(),
-            description: "List, create, toggle, trigger, or cancel one-shot and recurring tasks".into(),
+            description: "List, create, toggle, trigger, or cancel one-shot and recurring tasks"
+                .into(),
             category: CommandCategory::Runtime,
             arg_hint: Some("[list|create|toggle|run|update|cancel]".into()),
             requires_session: false,
@@ -351,7 +350,9 @@ fn curated_commands() -> Vec<CommandDescriptor> {
             name: "telegram".into(),
             description: "Pair, inspect, and control Telegram remote bridge and approvals".into(),
             category: CommandCategory::Runtime,
-            arg_hint: Some("[status|approvals|decide|link_hosted|link_botfather|disconnect|ping]".into()),
+            arg_hint: Some(
+                "[status|approvals|decide|link_hosted|link_botfather|disconnect|ping]".into(),
+            ),
             requires_session: false,
             dispatch: CommandDispatch::RuntimeCommand {
                 command: "telegram".into(),
@@ -376,28 +377,28 @@ fn curated_permission_modes() -> Vec<PermissionModeDescriptor> {
         .map(|mode| {
             let (label, description, is_default) = match mode {
                 PermissionMode::Default => (
-                    "Default",
-                    "Ask before running shell commands or editing files outside safe bounds.",
+                    "Ask",
+                    "Ask before every file edit and every command. Reading and searching never ask.",
                     true,
                 ),
                 PermissionMode::AcceptEdits => (
-                    "Accept Edits",
-                    "Automatically approve file edits while still prompting for risky commands.",
+                    "Auto-edit",
+                    "Apply file edits without asking. Still ask before every command.",
                     false,
                 ),
                 PermissionMode::Plan => (
                     "Plan",
-                    "Read-only exploration and planning mode without mutating workspace files.",
+                    "Read-only. Investigate and propose a plan. No file edits or commands, and swarm workers are read-only too.",
                     false,
                 ),
                 PermissionMode::FullManage => (
                     "Full Manage",
-                    "Allow workspace edits and commands automatically without interactive prompts.",
+                    "Run file edits and commands without asking.",
                     false,
                 ),
                 PermissionMode::Orchestrator => (
                     "Orchestrator",
-                    "Coordinate multi-agent tasks and subagent delegation with elevated privileges.",
+                    "The main agent only reads and coordinates. Swarm workers it spawns make the changes with full access.",
                     false,
                 ),
             };
@@ -464,17 +465,16 @@ fn live_feature_flags() -> Vec<FeatureFlagDescriptor> {
 /// Populate `supported_efforts` (minus TUI-only `swarm*` sentinels), `default_effort`,
 /// and `context_window` on a `ModelRouteInfo` using the shared Rust provider metadata.
 pub fn enrich_model_route(route: &mut ModelRouteInfo) {
-    let provider_hint = if route.provider.trim().is_empty()
-        || route.provider.trim().eq_ignore_ascii_case("auto")
-    {
-        if route.api_method.trim().is_empty() {
-            route.provider.as_str()
+    let provider_hint =
+        if route.provider.trim().is_empty() || route.provider.trim().eq_ignore_ascii_case("auto") {
+            if route.api_method.trim().is_empty() {
+                route.provider.as_str()
+            } else {
+                route.api_method.as_str()
+            }
         } else {
-            route.api_method.as_str()
-        }
-    } else {
-        route.provider.as_str()
-    };
+            route.provider.as_str()
+        };
 
     let efforts: Vec<String> = rayucode_provider_core::inferred_reasoning_efforts(
         Some(provider_hint),
@@ -736,7 +736,11 @@ mod tests {
         );
         assert_eq!(openrouter_auto.default_effort.as_deref(), Some("medium"));
 
-        let mut deepseek = route("DeepSeek", "deepseek-reasoner", "openai-compatible:deepseek");
+        let mut deepseek = route(
+            "DeepSeek",
+            "deepseek-reasoner",
+            "openai-compatible:deepseek",
+        );
         enrich_model_route(&mut deepseek);
         assert_eq!(
             deepseek.supported_efforts,
