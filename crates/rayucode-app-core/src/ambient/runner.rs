@@ -28,6 +28,20 @@ use tokio::sync::{Notify, RwLock};
 
 const MAX_IDLE_POLL_SECS: u64 = 30;
 
+/// The permission mode a scheduled task asked to run under, if it named a
+/// valid one. Accepts wire ids and the UI labels older Desktop builds stored.
+fn scheduled_item_mode(item: &ScheduledItem) -> Option<crate::protocol::PermissionMode> {
+    let raw = item.permission_mode.as_deref()?;
+    let parsed = crate::tool::permission_modes::parse_lenient(raw);
+    if parsed.is_none() {
+        logging::warn(&format!(
+            "Ambient runner: scheduled task {} has unknown permission_mode {raw:?}; using the session mode",
+            item.id
+        ));
+    }
+    parsed
+}
+
 /// Re-read enabled on each loop iteration, without overriding an explicit stop.
 /// Config edits take effect on the next wake, not on the config cache's cadence.
 fn ambient_allowed(status: &AmbientStatus) -> bool {
@@ -426,12 +440,15 @@ impl AmbientRunnerHandle {
         }
 
         let reminder = ambient::format_scheduled_session_message(item);
-        let _ = agent
-            .run_once_capture_with_display_role(
+        let _ = crate::tool::permission_gate::scope_detached_with_mode(
+            session_id,
+            scheduled_item_mode(item),
+            agent.run_once_capture_with_display_role(
                 &reminder,
                 Some(crate::session::StoredDisplayRole::System),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         agent.mark_closed();
         Ok(())
     }
@@ -507,14 +524,23 @@ impl AmbientRunnerHandle {
         if item.working_dir.is_some() {
             agent.set_working_dir_for_pending_context(item.working_dir.clone());
         }
+        // The schedule's mode wins; otherwise the child runs under the mode
+        // its parent session was using.
+        if let Some(mode) = scheduled_item_mode(item)
+            .or_else(|| crate::tool::permission_modes::mode(parent_session_id))
+        {
+            crate::tool::permission_modes::seed_child(parent_session_id, &child_session_id, mode);
+        }
 
         let reminder = ambient::format_scheduled_session_message(item);
-        let _ = agent
-            .run_once_capture_with_display_role(
+        let _ = crate::tool::permission_gate::scope_detached(
+            &child_session_id,
+            agent.run_once_capture_with_display_role(
                 &reminder,
                 Some(crate::session::StoredDisplayRole::System),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         agent.mark_closed();
         Ok(child_session_id)
     }
