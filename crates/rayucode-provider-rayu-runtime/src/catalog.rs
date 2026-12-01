@@ -63,6 +63,20 @@ pub struct RayuCatalogModel {
     pub supports_image: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_policy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_prompts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_url: Option<String>,
     pub usable: bool,
 }
 
@@ -158,6 +172,33 @@ fn model_from_entry(
         supports_reasoning: entry.supports_reasoning,
         supports_image: entry.supports_image,
         supports_tools: entry.supports_tools,
+        access_mode: entry
+            .access_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        access_status: entry
+            .access_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        requires_policy: entry.requires_policy,
+        record_prompts: entry.record_prompts,
+        policy_version: entry.policy_version.filter(|v| *v > 0),
+        policy_title: entry
+            .policy_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        request_url: entry
+            .request_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         usable,
     }
 }
@@ -234,6 +275,13 @@ pub(crate) fn parse_gateway_models(
             supports_reasoning: optional_bool(item.get("supportsReasoning")),
             supports_image: optional_bool(item.get("supportsImage")),
             supports_tools: optional_bool(item.get("supportsTools")),
+            access_mode: optional_trimmed(item.get("accessMode")),
+            access_status: optional_trimmed(item.get("accessStatus")),
+            requires_policy: optional_bool(item.get("requiresPolicy")),
+            record_prompts: optional_bool(item.get("recordPrompts")),
+            policy_version: optional_positive_u32(item.get("policyVersion")),
+            policy_title: optional_trimmed(item.get("policyTitle")),
+            request_url: optional_trimmed(item.get("requestUrl")),
             usable: true,
         });
     }
@@ -753,6 +801,13 @@ mod tests {
             supports_image: None,
             supports_tools: None,
             credit_multiplier: None,
+            access_mode: None,
+            access_status: None,
+            requires_policy: None,
+            record_prompts: None,
+            policy_version: None,
+            policy_title: None,
+            request_url: None,
         }
     }
 
@@ -847,6 +902,13 @@ mod tests {
             supports_reasoning: None,
             supports_image: None,
             supports_tools: None,
+            access_mode: None,
+            access_status: None,
+            requires_policy: None,
+            record_prompts: None,
+            policy_version: None,
+            policy_title: None,
+            request_url: None,
             usable,
         };
         let preview = row("rayu-preview", false);
@@ -932,6 +994,13 @@ mod tests {
                 supports_reasoning: None,
                 supports_image: None,
                 supports_tools: None,
+                access_mode: None,
+                access_status: None,
+                requires_policy: None,
+                record_prompts: None,
+                policy_version: None,
+                policy_title: None,
+                request_url: None,
                 usable: true,
             })
             .collect();

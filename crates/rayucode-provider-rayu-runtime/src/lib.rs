@@ -602,9 +602,25 @@ fn format_rayu_route_detail(model: &catalog::RayuCatalogModel) -> String {
     if model.supports_tools == Some(false) {
         parts.push("no tools".to_string());
     }
+    if model.record_prompts == Some(true) {
+        parts.push("prompts recorded".to_string());
+    }
     let mut detail = parts.join(" · ");
     if !model.usable {
-        detail.push_str(" (visible, not included in your plan)");
+        match model.access_status.as_deref() {
+            Some("request_required") | Some("request_rejected") => {
+                detail.push_str(" (request admin access & accept policy)");
+            }
+            Some("request_pending") => {
+                detail.push_str(" (access request pending admin review)");
+            }
+            Some("policy_acceptance_required") => {
+                detail.push_str(" (accept usage policy to enable)");
+            }
+            _ => {
+                detail.push_str(" (visible, not included in your plan)");
+            }
+        }
     }
     detail
 }

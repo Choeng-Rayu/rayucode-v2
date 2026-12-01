@@ -66,6 +66,8 @@ pub enum RayuErrorKind {
     AccountInactive,
     /// 403 — API key allowlist excludes the model (`model not allowed for this API key: …`).
     ApiKeyModelNotAllowed,
+    /// 403 — restricted model requires admin access request or web policy acceptance.
+    ModelAccessRestricted,
     /// 403 — model not included in the account/team plan (`model not available on your plan: …`).
     PlanModelNotAvailable,
     /// 402 — team-funded team has no active credit plan (`team_plan_required`).
@@ -108,6 +110,8 @@ pub struct ParsedRayuError {
     pub status: Option<u16>,
     pub error_type: Option<String>,
     pub message: Option<String>,
+    pub code: Option<String>,
+    pub request_url: Option<String>,
     pub rayu_code: Option<String>,
     pub rayu_custom: bool,
     pub reason: Option<String>,
@@ -177,6 +181,13 @@ impl ParsedRayuError {
                 }
                 if parsed.rayu_code.is_none() {
                     parsed.rayu_code = non_empty_str(cand.get("rayu_code"));
+                }
+                if parsed.code.is_none() {
+                    parsed.code = non_empty_str(cand.get("code"));
+                }
+                if parsed.request_url.is_none() {
+                    parsed.request_url = non_empty_str(cand.get("request_url"))
+                        .or_else(|| non_empty_str(cand.get("requestUrl")));
                 }
                 if parsed.error_type.is_none() {
                     // Ignore Anthropic's outer `"type": "error"` envelope discriminator
@@ -390,6 +401,14 @@ pub fn is_rayu_account_wide_failure(error: &str) -> bool {
         || lower.contains("api key does not have access to")
         || lower.contains("not available on your plan")
         || lower.contains("not available on your current rayu plan")
+        || lower.contains("model_access_request_required")
+        || lower.contains("model_access_request_pending")
+        || lower.contains("model_policy_acceptance_required")
+        || lower.contains("/dashboard/models/request/")
+        || lower.contains("admin approval or usage policy acceptance is required")
+        || lower.contains("must request access from an administrator")
+        || lower.contains("access request for model")
+        || lower.contains("accept the active usage policy")
         || lower.contains("billing configuration is unavailable")
         || lower.contains("not your credit balance")
         || lower.contains("model_no_image_support")
@@ -459,6 +478,7 @@ pub fn is_self_contained_rayu_guidance(error: &str) -> bool {
     let api_keys = api_keys_url().to_ascii_lowercase();
     lower.contains("/login rayu")
         || lower.contains("/dashboard/api-keys")
+        || lower.contains("/dashboard/models/request/")
         || lower.contains(&plans)
         || lower.contains(&dashboard)
         || lower.contains(&api_keys)
@@ -714,6 +734,41 @@ fn classify_and_format_http(
                         api_keys_url()
                     ),
                 );
+            }
+            // Checked BEFORE plan gating: restricted model approval / policy acceptance
+            // 403s carry an actionable web request/policy URL that must be preserved verbatim.
+            let err_code = parsed
+                .rayu_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| parsed.code.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .unwrap_or("");
+            if matches!(
+                err_code,
+                "model_access_request_required"
+                    | "model_access_request_pending"
+                    | "model_policy_acceptance_required"
+            ) || lower_msg.contains("/dashboard/models/request/")
+            {
+                let msg = sanitize_inline(raw_msg, 360);
+                let url = parsed
+                    .request_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let formatted = match (msg.is_empty(), url) {
+                    (false, Some(u)) if !msg.contains(u) => format!("{msg} ({u})"),
+                    (false, _) => msg,
+                    (true, Some(u)) => format!(
+                        "Admin approval or usage policy acceptance is required for this model (HTTP 403): {u}"
+                    ),
+                    (true, None) => {
+                        "Admin approval or usage policy acceptance is required for this model (HTTP 403)."
+                            .to_string()
+                    }
+                };
+                return (RayuErrorKind::ModelAccessRestricted, formatted);
             }
             if lower_msg.contains("model not available on your plan")
                 || lower_msg.contains("paid feature")
@@ -1731,5 +1786,28 @@ mod tests {
         assert!(is_self_contained_rayu_guidance(
             "Request body too large (HTTP 413: request body too large). Run /compact or remove large attachments and retry."
         ));
+
+        // Restricted model / policy acceptance 403s recognize `rayu_code`, preserve the
+        // web request URL verbatim, and are NEVER misclassified as account-wide failures.
+        let policy_err = RayuGatewayError::from_http_response(
+            403,
+            r#"{"error":{"type":"permission_error","rayu_code":"model_policy_acceptance_required","message":"You have access to model 'uncensored-pro', but you must review and accept the active usage policy (v2) before using it: https://rayucode.com/dashboard/models/request/uncensored-pro","request_url":"https://rayucode.com/dashboard/models/request/uncensored-pro"}}"#,
+            None,
+            None,
+            ctx(RayuAuthKind::AccountJwt),
+        );
+        assert_eq!(policy_err.kind, RayuErrorKind::ModelAccessRestricted);
+        assert!(policy_err.message.contains("/dashboard/models/request/uncensored-pro"));
+        assert!(!is_rayu_account_wide_failure(&policy_err.message));
+
+        let fallback_policy_err = RayuGatewayError::from_http_response(
+            403,
+            r#"{"error":{"type":"permission_error","rayu_code":"model_access_request_required","request_url":"https://rayucode.com/dashboard/models/request/uncensored-pro"}}"#,
+            None,
+            None,
+            ctx(RayuAuthKind::AccountJwt),
+        );
+        assert_eq!(fallback_policy_err.kind, RayuErrorKind::ModelAccessRestricted);
+        assert!(!is_rayu_account_wide_failure(&fallback_policy_err.message));
     }
 }

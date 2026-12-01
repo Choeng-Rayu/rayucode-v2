@@ -146,6 +146,20 @@ pub struct RayuModelEntry {
     pub supports_image: Option<bool>,
     pub supports_tools: Option<bool>,
     pub credit_multiplier: Option<f64>,
+    #[serde(default)]
+    pub access_mode: Option<String>,
+    #[serde(default)]
+    pub access_status: Option<String>,
+    #[serde(default)]
+    pub requires_policy: Option<bool>,
+    #[serde(default)]
+    pub record_prompts: Option<bool>,
+    #[serde(default)]
+    pub policy_version: Option<u32>,
+    #[serde(default)]
+    pub policy_title: Option<String>,
+    #[serde(default)]
+    pub request_url: Option<String>,
 }
 
 /// What the signed-in user's plan allows (`GET {api}/me/entitlements`).
