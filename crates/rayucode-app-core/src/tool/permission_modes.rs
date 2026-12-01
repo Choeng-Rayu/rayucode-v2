@@ -1,0 +1,433 @@
+//! Session-scoped permission modes.
+//!
+//! A mode a client picks belongs to the session, not to the socket that
+//! picked it. Every client attached to a session, the session's swarm
+//! workers, and the session after a daemon reload all see the same mode. A
+//! session absent from this registry falls back to its connection's default
+//! (Ask for interactive clients, Full Manage for legacy ones).
+//!
+//! Workers record their coordinating session so approvals they need can be
+//! routed to a client attached to that session.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+use serde::{Deserialize, Serialize};
+
+use super::permission_gate::PermissionConnection;
+use crate::protocol::PermissionMode;
+
+/// Bound on how far approval routing walks up a worker -> coordinator chain.
+const MAX_PARENT_DEPTH: usize = 8;
+/// Most recently changed sessions kept on disk; older entries fall back to
+/// their connection default.
+const MAX_PERSISTED: usize = 2000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Entry {
+    mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
+    /// Unix seconds of the last change, for pruning.
+    #[serde(default)]
+    updated: u64,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn prune(entries: &mut HashMap<String, Entry>) {
+    if entries.len() <= MAX_PERSISTED {
+        return;
+    }
+    let mut ages: Vec<u64> = entries.values().map(|entry| entry.updated).collect();
+    ages.sort_unstable_by(|a, b| b.cmp(a));
+    let cutoff = ages[MAX_PERSISTED - 1];
+    entries.retain(|_, entry| entry.updated >= cutoff);
+}
+
+#[derive(Default)]
+struct State {
+    loaded: bool,
+    entries: HashMap<String, Entry>,
+    /// Sessions whose mode changed since their running turn last rebuilt its
+    /// tool list. Lets a change from any attached client reach the turn.
+    invalidated: HashSet<String>,
+    /// Interactive connections that can answer prompts for a session.
+    prompters: HashMap<String, Weak<PermissionConnection>>,
+    /// Effective mode observed in a live turn for sessions without an
+    /// explicit entry (for example the connection default), so a worker
+    /// spawned from that turn inherits what its coordinator actually runs.
+    observed: HashMap<String, PermissionMode>,
+    /// Last restrictive mode the model was told about, per session.
+    announced: HashMap<String, PermissionMode>,
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+
+fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.loaded {
+        state.loaded = true;
+        state.entries = load();
+    }
+    f(&mut state)
+}
+
+#[cfg(not(test))]
+fn store_path() -> std::path::PathBuf {
+    crate::storage::durable_state_dir().join("permission_modes.json")
+}
+
+#[cfg(not(test))]
+fn load() -> HashMap<String, Entry> {
+    let path = store_path();
+    if !path.exists() {
+        return HashMap::new();
+    }
+    match crate::storage::read_json(&path) {
+        Ok(entries) => entries,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "permission modes: ignoring unreadable {}: {error}",
+                path.display()
+            ));
+            HashMap::new()
+        }
+    }
+}
+
+#[cfg(test)]
+fn load() -> HashMap<String, Entry> {
+    HashMap::new()
+}
+
+#[cfg(not(test))]
+fn persist(entries: &HashMap<String, Entry>) {
+    let path = store_path();
+    if let Some(dir) = path.parent()
+        && let Err(error) = crate::storage::ensure_dir(dir)
+    {
+        crate::logging::warn(&format!(
+            "permission modes: cannot create store dir: {error}"
+        ));
+        return;
+    }
+    if let Err(error) = crate::storage::write_json(&path, entries) {
+        crate::logging::warn(&format!("permission modes: failed to persist: {error}"));
+    }
+}
+
+#[cfg(test)]
+fn persist(_entries: &HashMap<String, Entry>) {}
+
+/// Explicit mode recorded for `session_id`, if any.
+pub(crate) fn mode(session_id: &str) -> Option<PermissionMode> {
+    with_state(|state| state.entries.get(session_id).map(|entry| entry.mode))
+}
+
+/// Parse a stored or user-supplied mode: wire ids (`accept_edits`), camelCase
+/// client ids (`acceptEdits`) and UI labels (`Auto-edit`, `Full Manage`).
+/// Desktop has stored labels in automation `permission_mode` fields.
+pub(crate) fn parse_lenient(value: &str) -> Option<PermissionMode> {
+    let key: String = value
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect();
+    match key.as_str() {
+        "default" | "ask" | "askbeforechanges" => Some(PermissionMode::Default),
+        "acceptedits" | "autoedit" | "code" => Some(PermissionMode::AcceptEdits),
+        "plan" | "planfirst" | "architect" | "readonly" => Some(PermissionMode::Plan),
+        "fullmanage" | "fullaccess" | "bypasspermissions" | "auto" | "yolo" => {
+            Some(PermissionMode::FullManage)
+        }
+        "orchestrator" => Some(PermissionMode::Orchestrator),
+        _ => None,
+    }
+}
+
+/// Record `mode` for a child session the daemon spawned for `parent`, linked
+/// so approvals route to a client attached to the parent.
+pub(crate) fn seed_child(parent: &str, child: &str, mode: PermissionMode) {
+    if parent == child || child.is_empty() {
+        return;
+    }
+    with_state(|state| {
+        state.entries.insert(
+            child.to_string(),
+            Entry {
+                mode,
+                parent: (!parent.is_empty()).then(|| parent.to_string()),
+                updated: now_secs(),
+            },
+        );
+        state.invalidated.insert(child.to_string());
+        prune(&mut state.entries);
+        persist(&state.entries);
+    });
+}
+
+/// Record `mode` as the session's mode, keeping any worker parent link.
+pub(crate) fn set_mode(session_id: &str, mode: PermissionMode) {
+    if session_id.is_empty() {
+        return;
+    }
+    with_state(|state| {
+        let entry = state
+            .entries
+            .entry(session_id.to_string())
+            .or_insert(Entry {
+                mode,
+                parent: None,
+                updated: 0,
+            });
+        entry.mode = mode;
+        entry.updated = now_secs();
+        state.invalidated.insert(session_id.to_string());
+        prune(&mut state.entries);
+        persist(&state.entries);
+    });
+}
+
+/// Consume the "mode changed" flag for a running turn of `session_id`.
+pub(crate) fn take_invalidated(session_id: &str) -> bool {
+    with_state(|state| state.invalidated.remove(session_id))
+}
+
+/// Remember the mode a live turn of `session_id` is enforcing.
+pub(crate) fn observe_effective_mode(session_id: &str, mode: PermissionMode) {
+    with_state(|state| {
+        state.observed.insert(session_id.to_string(), mode);
+    });
+}
+
+/// Whether the model must be told the session now runs under `mode`.
+/// Plan and Orchestrator hide tools, so the model needs to know why and
+/// what to do instead. Returns `true` once per change into or out of a
+/// restrictive mode.
+pub(crate) fn needs_mode_notice(session_id: &str, mode: PermissionMode) -> bool {
+    let restrictive =
+        |mode: PermissionMode| matches!(mode, PermissionMode::Plan | PermissionMode::Orchestrator);
+    with_state(|state| {
+        let previous = state.announced.get(session_id).copied();
+        let changed = match previous {
+            Some(previous) => previous != mode && (restrictive(previous) || restrictive(mode)),
+            None => restrictive(mode),
+        };
+        state.announced.insert(session_id.to_string(), mode);
+        changed
+    })
+}
+
+/// Mode a worker runs under when spawned by a coordinator in `parent`.
+/// Orchestrator restricts only the coordinator itself: its workers are the
+/// ones meant to make the changes, so they get Full Manage.
+fn worker_mode(parent: PermissionMode) -> PermissionMode {
+    match parent {
+        PermissionMode::Orchestrator => PermissionMode::FullManage,
+        other => other,
+    }
+}
+
+/// Give a newly spawned worker its coordinator's mode and link it to the
+/// coordinator for approval routing. Returns the inherited mode.
+pub(crate) fn inherit_for_worker(parent: &str, child: &str) -> Option<PermissionMode> {
+    if parent == child {
+        return None;
+    }
+    with_state(|state| {
+        let parent_mode = state
+            .entries
+            .get(parent)
+            .map(|entry| entry.mode)
+            .or_else(|| state.observed.get(parent).copied())?;
+        let mode = worker_mode(parent_mode);
+        state.entries.insert(
+            child.to_string(),
+            Entry {
+                mode,
+                parent: Some(parent.to_string()),
+                updated: now_secs(),
+            },
+        );
+        state.invalidated.insert(child.to_string());
+        prune(&mut state.entries);
+        persist(&state.entries);
+        Some(mode)
+    })
+}
+
+/// Whether `session_id` is a swarm worker linked to a coordinating session.
+pub(crate) fn is_worker(session_id: &str) -> bool {
+    with_state(|state| {
+        state
+            .entries
+            .get(session_id)
+            .is_some_and(|entry| entry.parent.is_some())
+    })
+}
+
+/// Make `connection` the approver for prompts raised on `session_id`.
+pub(crate) fn register_prompter(session_id: &str, connection: &Arc<PermissionConnection>) {
+    if session_id.is_empty() || !connection.is_interactive() {
+        return;
+    }
+    with_state(|state| {
+        state.prompters.retain(|_, weak| weak.strong_count() > 0);
+        state
+            .prompters
+            .insert(session_id.to_string(), Arc::downgrade(connection));
+    });
+}
+
+/// Find a live interactive client that can approve a prompt raised by a turn
+/// of `session_id` that has no interactive client of its own: first another
+/// client attached to the same session, then a client attached to a
+/// coordinator up the worker chain.
+pub(crate) fn approver_for(session_id: &str) -> Option<(String, Arc<PermissionConnection>)> {
+    with_state(|state| {
+        let mut current = session_id.to_string();
+        for _ in 0..=MAX_PARENT_DEPTH {
+            if let Some(connection) = state.prompters.get(&current).and_then(Weak::upgrade)
+                && connection.can_prompt()
+            {
+                return Some((current, connection));
+            }
+            current = state.entries.get(&current)?.parent.clone()?;
+        }
+        None
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn unique(prefix: &str) -> String {
+        crate::id::new_id(prefix)
+    }
+
+    #[test]
+    fn set_mode_is_visible_and_flags_invalidation_once() {
+        let session = unique("pm-set");
+        assert_eq!(mode(&session), None);
+        set_mode(&session, PermissionMode::Plan);
+        assert_eq!(mode(&session), Some(PermissionMode::Plan));
+        assert!(take_invalidated(&session));
+        assert!(!take_invalidated(&session));
+    }
+
+    #[test]
+    fn worker_inherits_explicit_then_observed_parent_mode() {
+        let parent = unique("pm-parent");
+        let child = unique("pm-child");
+        assert_eq!(inherit_for_worker(&parent, &child), None);
+        assert!(!is_worker(&child));
+
+        observe_effective_mode(&parent, PermissionMode::FullManage);
+        assert_eq!(
+            inherit_for_worker(&parent, &child),
+            Some(PermissionMode::FullManage)
+        );
+
+        set_mode(&parent, PermissionMode::Plan);
+        let second = unique("pm-child2");
+        assert_eq!(
+            inherit_for_worker(&parent, &second),
+            Some(PermissionMode::Plan)
+        );
+        assert!(is_worker(&second));
+        assert_eq!(mode(&second), Some(PermissionMode::Plan));
+
+        set_mode(&parent, PermissionMode::Orchestrator);
+        let third = unique("pm-child3");
+        assert_eq!(
+            inherit_for_worker(&parent, &third),
+            Some(PermissionMode::FullManage),
+            "orchestrator workers are the ones that edit"
+        );
+    }
+
+    #[test]
+    fn approver_walks_up_nested_workers_to_interactive_client() {
+        let root = unique("pm-root");
+        let mid = unique("pm-mid");
+        let leaf = unique("pm-leaf");
+        set_mode(&root, PermissionMode::Default);
+        inherit_for_worker(&root, &mid);
+        inherit_for_worker(&mid, &leaf);
+        assert!(approver_for(&leaf).is_none());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let connection = Arc::new(PermissionConnection::new(tx));
+        register_prompter(&root, &connection);
+        let (approver_session, _) = approver_for(&leaf).expect("root approves");
+        assert_eq!(approver_session, root);
+        let (same_session, _) = approver_for(&root).expect("peer on same session");
+        assert_eq!(same_session, root);
+
+        connection.close();
+        assert!(
+            approver_for(&leaf).is_none(),
+            "closed clients cannot approve"
+        );
+    }
+
+    #[test]
+    fn mode_notice_fires_once_per_restrictive_transition() {
+        let session = unique("pm-notice");
+        assert!(!needs_mode_notice(&session, PermissionMode::Default));
+        assert!(needs_mode_notice(&session, PermissionMode::Plan));
+        assert!(!needs_mode_notice(&session, PermissionMode::Plan));
+        assert!(needs_mode_notice(&session, PermissionMode::Orchestrator));
+        assert!(needs_mode_notice(&session, PermissionMode::FullManage));
+        assert!(!needs_mode_notice(&session, PermissionMode::AcceptEdits));
+    }
+
+    #[test]
+    fn parse_lenient_accepts_wire_ids_client_ids_and_labels() {
+        for (raw, expected) in [
+            ("default", PermissionMode::Default),
+            ("Ask", PermissionMode::Default),
+            ("accept_edits", PermissionMode::AcceptEdits),
+            ("acceptEdits", PermissionMode::AcceptEdits),
+            ("Auto-edit", PermissionMode::AcceptEdits),
+            ("auto-edit", PermissionMode::AcceptEdits),
+            ("Plan", PermissionMode::Plan),
+            ("full_manage", PermissionMode::FullManage),
+            ("Full Manage", PermissionMode::FullManage),
+            ("fullManage", PermissionMode::FullManage),
+            ("orchestrator", PermissionMode::Orchestrator),
+        ] {
+            assert_eq!(parse_lenient(raw), Some(expected), "{raw}");
+        }
+        assert_eq!(parse_lenient("nonsense"), None);
+        assert_eq!(parse_lenient(""), None);
+    }
+
+    #[test]
+    fn prune_keeps_most_recent_entries() {
+        let mut entries: HashMap<String, Entry> = (0..(MAX_PERSISTED as u64 + 10))
+            .map(|index| {
+                (
+                    format!("s{index}"),
+                    Entry {
+                        mode: PermissionMode::Plan,
+                        parent: None,
+                        updated: index,
+                    },
+                )
+            })
+            .collect();
+        prune(&mut entries);
+        assert_eq!(entries.len(), MAX_PERSISTED);
+        assert!(!entries.contains_key("s0"));
+        assert!(entries.contains_key(&format!("s{}", MAX_PERSISTED + 9)));
+    }
+}

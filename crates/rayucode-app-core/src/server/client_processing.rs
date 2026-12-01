@@ -288,22 +288,21 @@ pub(super) async fn start_processing_message(
                 });
                 return None;
             }
-            Err(_) => match tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                agent.lock(),
-            )
-            .await
-            {
-                Ok(guard) => guard,
-                Err(_) => {
-                    let _ = client_event_tx.send(ServerEvent::Error {
-                        id,
-                        message: "Already processing a message".to_string(),
-                        retry_after_secs: None,
-                    });
-                    return None;
+            Err(_) => {
+                match tokio::time::timeout(std::time::Duration::from_millis(250), agent.lock())
+                    .await
+                {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: "Already processing a message".to_string(),
+                            retry_after_secs: None,
+                        });
+                        return None;
+                    }
                 }
-            },
+            }
         }
     };
     let turn_lease = match agent_guard.claim_server_turn() {
@@ -471,8 +470,22 @@ pub(super) async fn start_processing_message(
         );
         let result = match std::panic::AssertUnwindSafe(crate::tool::permission_gate::scope(
             &question_session,
-            permission_client,
-            crate::tool::ask_user_question::scope(&question_session, question_client, turn),
+            permission_client.clone(),
+            async {
+                if let Some(connection) = permission_client.as_ref() {
+                    crate::tool::permission_modes::register_prompter(&question_session, connection);
+                }
+                // Workers spawned during this turn inherit the mode it enforces.
+                crate::tool::permission_gate::observe_turn_mode(&question_session);
+                // Boxed so this extra async layer does not add another copy
+                // of the (large) turn future to the polling stack.
+                Box::pin(crate::tool::ask_user_question::scope(
+                    &question_session,
+                    question_client,
+                    turn,
+                ))
+                .await
+            },
         ))
         .catch_unwind()
         .await

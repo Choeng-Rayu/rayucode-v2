@@ -1150,6 +1150,14 @@ pub enum ServerEvent {
         risk_tier: Option<String>,
     },
 
+    /// The session's permission mode changed, from this or another attached
+    /// client. Sent only to connections that negotiated `supports_permissions`.
+    #[serde(rename = "permission_mode_changed")]
+    PermissionModeChanged {
+        session_id: String,
+        mode: PermissionMode,
+    },
+
     /// A running command is waiting for stdin input from the user
     #[serde(rename = "stdin_request")]
     StdinRequest {

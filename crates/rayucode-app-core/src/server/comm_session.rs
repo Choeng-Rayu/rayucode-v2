@@ -571,6 +571,10 @@ pub(super) async fn spawn_swarm_agent(
             &brief,
         ));
     }
+    // Workers run under their coordinator's permission mode: a Plan or Ask
+    // coordinator must not gain unrestricted edits by delegating. Recorded
+    // before the worker's first turn starts.
+    crate::tool::permission_modes::inherit_for_worker(req_session_id, &new_session_id);
     {
         let mut plans = swarm_plans.write().await;
         if let Some(plan) = plans.get_mut(swarm_id)
