@@ -540,7 +540,7 @@ mod tests {
             "model":"gpt-5.6-sol", "instructions":"static", "input":[], "tools":[],
             "store":false, "reasoning":{"effort":"low"}, "service_tier":"auto",
             "max_output_tokens":100, "prompt_cache_key":"a", "prompt_cache_retention":"24h",
-            "parallel_tool_calls":false, "tool_choice":"auto", "include":["reasoning.encrypted_content"],
+            "parallel_tool_calls":true, "tool_choice":"auto", "include":["reasoning.encrypted_content"],
             "context_management":[{"type":"compaction", "compact_threshold":1000}]
         });
         let mut next = request.clone();

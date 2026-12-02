@@ -155,8 +155,122 @@ pub struct VertexGenerateContentRequest {
     pub tools: Option<Vec<GeminiTool>>,
     #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
     pub tool_config: Option<GeminiToolConfig>,
+    #[serde(rename = "generationConfig", skip_serializing_if = "Option::is_none")]
+    pub generation_config: Option<GeminiGenerationConfig>,
     #[serde(rename = "session_id", skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiGenerationConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_config: Option<GeminiThinkingConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiThinkingConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<i32>,
+}
+
+pub fn normalize_gemini_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some("none"),
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+/// Build `generationConfig.thinkingConfig` for Gemini thinking-capable models.
+///
+/// Gemini 3+ and 4+ models use `thinkingLevel` (enum strings `MINIMAL`/`LOW`/`MEDIUM`/`HIGH`/`XHIGH`),
+/// clamped to levels accepted by the target model family. Gemini 2.5 models use `thinkingBudget`
+/// (token count). Non-thinking models (such as Gemini 2.0/1.5) and unset efforts return `None`
+/// so the request omits `generationConfig`.
+pub fn build_generation_config(
+    model: &str,
+    reasoning_effort: Option<&str>,
+) -> Option<GeminiGenerationConfig> {
+    let effort = reasoning_effort.and_then(normalize_gemini_reasoning_effort)?;
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("image") || lower.contains("embedding") || lower.contains("tts") {
+        return None;
+    }
+
+    let is_gemini_3_or_newer = lower.contains("gemini-3") || lower.contains("gemini-4");
+    if is_gemini_3_or_newer {
+        let supports_xhigh = lower.contains("gemini-4-neon") || lower.contains("gemini-4-hydrogen");
+        let is_gemini_3_pro_only_low_high =
+            lower.contains("gemini-3-pro") && !lower.contains("gemini-3.1");
+        let supports_minimal = lower.contains("flash") || lower.contains("robotics");
+
+        let level = match effort {
+            "none" | "minimal" => {
+                if supports_minimal {
+                    "MINIMAL"
+                } else {
+                    "LOW"
+                }
+            }
+            "low" => "LOW",
+            "medium" => {
+                if is_gemini_3_pro_only_low_high {
+                    "HIGH"
+                } else {
+                    "MEDIUM"
+                }
+            }
+            "high" => "HIGH",
+            "xhigh" => {
+                if supports_xhigh {
+                    "XHIGH"
+                } else {
+                    "HIGH"
+                }
+            }
+            _ => return None,
+        };
+        return Some(GeminiGenerationConfig {
+            thinking_config: Some(GeminiThinkingConfig {
+                thinking_level: Some(level.to_string()),
+                thinking_budget: None,
+            }),
+        });
+    }
+
+    if lower.contains("gemini-2.5") || lower.contains("gemini-pro-latest") {
+        let is_pro = lower.contains("pro");
+        let budget = match effort {
+            "none" => {
+                if is_pro {
+                    1_024
+                } else {
+                    0
+                }
+            }
+            "minimal" => 1_024,
+            "low" => 2_048,
+            "medium" => 8_192,
+            "high" | "xhigh" => 16_384,
+            _ => return None,
+        };
+        return Some(GeminiGenerationConfig {
+            thinking_config: Some(GeminiThinkingConfig {
+                thinking_level: None,
+                thinking_budget: Some(budget),
+            }),
+        });
+    }
+
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -915,5 +1029,44 @@ mod tests {
             .unwrap();
         assert!(content.role.is_empty());
         assert!(content.parts.is_empty());
+    }
+
+    #[test]
+    fn build_generation_config_maps_effort_for_gemini_3_and_25_and_skips_legacy() {
+        assert!(build_generation_config("gemini-3.1-pro-preview", None).is_none());
+        assert!(build_generation_config("gemini-2.0-flash", Some("high")).is_none());
+
+        let g3_flash = build_generation_config("gemini-3-flash-preview", Some("minimal")).unwrap();
+        assert_eq!(
+            g3_flash.thinking_config.unwrap().thinking_level.as_deref(),
+            Some("MINIMAL")
+        );
+
+        let g3_pro = build_generation_config("gemini-3-pro-preview", Some("medium")).unwrap();
+        assert_eq!(
+            g3_pro.thinking_config.unwrap().thinking_level.as_deref(),
+            Some("HIGH")
+        );
+
+        let g31_pro = build_generation_config("gemini-3.1-pro-preview", Some("medium")).unwrap();
+        assert_eq!(
+            g31_pro.thinking_config.unwrap().thinking_level.as_deref(),
+            Some("MEDIUM")
+        );
+
+        let g4_neon = build_generation_config("gemini-4-neon", Some("xhigh")).unwrap();
+        assert_eq!(
+            g4_neon.thinking_config.unwrap().thinking_level.as_deref(),
+            Some("XHIGH")
+        );
+
+        let g25_flash = build_generation_config("gemini-2.5-flash", Some("none")).unwrap();
+        assert_eq!(g25_flash.thinking_config.unwrap().thinking_budget, Some(0));
+
+        let g25_pro = build_generation_config("gemini-2.5-pro", Some("high")).unwrap();
+        assert_eq!(
+            g25_pro.thinking_config.unwrap().thinking_budget,
+            Some(16_384)
+        );
     }
 }

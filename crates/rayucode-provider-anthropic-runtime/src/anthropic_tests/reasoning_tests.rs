@@ -141,7 +141,7 @@ fn test_anthropic_explicit_none_effort_disables_thinking_even_with_show_thinking
 }
 
 #[test]
-fn test_anthropic_opus_5_5_defaults_to_low_effort() {
+fn test_anthropic_opus_5_5_defaults_to_medium_effort() {
     let provider = AnthropicProvider::new();
     *provider.reasoning_effort.write().unwrap() = None;
     *provider.model.write().unwrap() = "claude-opus-5-5".to_string();
@@ -149,7 +149,7 @@ fn test_anthropic_opus_5_5_defaults_to_low_effort() {
     for model in ["claude-opus-5-5", "claude-opus-5.5"] {
         assert_eq!(
             AnthropicProvider::default_reasoning_effort_for_model(model).as_deref(),
-            Some("low"),
+            Some("medium"),
         );
         let (thinking, output_config, _) =
             provider.build_reasoning_request_parts_inner(model, true, false);
@@ -157,11 +157,11 @@ fn test_anthropic_opus_5_5_defaults_to_low_effort() {
             output_config
                 .expect("default effort must reach the wire")
                 .effort,
-            "low"
+            "medium"
         );
         assert!(matches!(thinking, Some(ApiThinking::Adaptive { .. })));
     }
-    assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("medium"));
 
     // Explicit choices must still take precedence over the new default.
     provider.set_reasoning_effort("high").unwrap();
@@ -420,6 +420,13 @@ fn test_anthropic_opus_48_fast_mode_service_tier_serializes_priority() {
 
     assert_eq!(value["model"], "claude-opus-4-8");
     assert_eq!(value["service_tier"], "auto");
+
+    // Forking must clone the raw wire tier ("auto"), not the display label ("priority").
+    // Prior to the fix, fork() stored "priority", causing forked.service_tier() to
+    // return None and outgoing requests to send an invalid wire service_tier.
+    assert_eq!(provider.stored_service_tier().as_deref(), Some("auto"));
+    let forked = provider.fork();
+    assert_eq!(forked.service_tier().as_deref(), Some("priority"));
 }
 
 #[test]

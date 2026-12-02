@@ -1823,10 +1823,10 @@ fn test_anthropic_opus_5_low_effort_reaches_the_wire() {
         AnthropicProvider::default_reasoning_effort_for_model("claude-opus-5").as_deref(),
         Some("low"),
     );
-    // Opus 5.5 is rayu's default Claude model and also defaults to `low`.
+    // Opus 5.5 is rayu's default Claude model and defaults to `medium`.
     assert_eq!(
         AnthropicProvider::default_reasoning_effort_for_model("claude-opus-5-5").as_deref(),
-        Some("low"),
+        Some("medium"),
     );
     assert_eq!(
         AnthropicProvider::normalize_reasoning_effort("low").as_deref(),

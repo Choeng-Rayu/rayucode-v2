@@ -1055,3 +1055,26 @@ fn ensure_state_replaces_oauth_cache_when_switching_to_api_key() {
         );
     });
 }
+
+#[test]
+fn gemini_provider_tracks_and_forks_reasoning_effort() {
+    let provider = GeminiProvider::new();
+    provider.set_model("gemini-3.1-pro-preview").unwrap();
+    provider.set_reasoning_effort("medium").unwrap();
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("medium"));
+    assert_eq!(
+        provider.available_efforts(),
+        vec!["minimal", "low", "medium", "high"]
+    );
+
+    let forked = provider.fork();
+    assert_eq!(forked.reasoning_effort().as_deref(), Some("medium"));
+    forked.set_reasoning_effort("high").unwrap();
+    assert_eq!(forked.reasoning_effort().as_deref(), Some("high"));
+    assert_eq!(
+        provider.reasoning_effort().as_deref(),
+        Some("medium"),
+        "forked effort changes must stay isolated from parent"
+    );
+    assert!(provider.set_reasoning_effort("bogus").is_err());
+}

@@ -235,10 +235,6 @@ impl MemoryAgent {
         session_id: &str,
         messages: &[crate::message::Message],
     ) -> Result<()> {
-        let query = memory::format_focused_query_for_relevance(messages);
-        if query.trim().is_empty() {
-            return Ok(());
-        }
         let ss = self.sessions.entry(session_id.to_string()).or_default();
         // Optional writing is fire-and-forget and never delays a recall request.
         if ss.turns > 0
@@ -251,6 +247,18 @@ impl MemoryAgent {
                 ss.working_dir.clone(),
             );
         }
+        memory::clear_pending_memory(session_id);
+        // Avoid building per-turn relevance queries or waking recall backends
+        // while automatic recall is disabled. Explicit `memory` tool recall
+        // continues to work directly.
+        if !memory::automatic_recall_enabled() {
+            return Ok(());
+        }
+        let query = memory::format_focused_query_for_relevance(messages);
+        if query.trim().is_empty() {
+            return Ok(());
+        }
+        let ss = self.sessions.entry(session_id.to_string()).or_default();
         if ss
             .failed_at
             .is_some_and(|at| at.elapsed() < FAILURE_BACKOFF)
@@ -267,7 +275,6 @@ impl MemoryAgent {
         ss.last_query = Some(query);
         ss.last_check = Some(Instant::now());
         let manager = manager_for_working_dir(ss.working_dir.as_deref());
-        memory::clear_pending_memory(session_id);
         if !memory::memory_runtime_active() {
             return Ok(());
         }

@@ -166,9 +166,10 @@ pub fn format_focused_query_for_relevance(messages: &[crate::message::Message]) 
 /// so it can be unit-tested without constructing `Message` values.
 pub fn focus_query_text(raw: &str) -> String {
     let mut kept: Vec<String> = Vec::new();
-    let mut last_user: Option<String> = None;
+    let mut last_user_lines: Vec<String> = Vec::new();
     let mut in_reminder = false;
     let mut current_role_is_user = false;
+    let mut started_new_user_turn = false;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -192,10 +193,12 @@ pub fn focus_query_text(raw: &str) -> String {
         // Role markers emitted by format_message_context_with ("User:" / "Assistant:").
         if trimmed == "User:" {
             current_role_is_user = true;
+            started_new_user_turn = true;
             continue;
         }
         if trimmed == "Assistant:" {
             current_role_is_user = false;
+            started_new_user_turn = false;
             continue;
         }
 
@@ -212,14 +215,19 @@ pub fn focus_query_text(raw: &str) -> String {
 
         kept.push(trimmed.to_string());
         if current_role_is_user {
-            last_user = Some(trimmed.to_string());
+            if started_new_user_turn {
+                last_user_lines.clear();
+                started_new_user_turn = false;
+            }
+            last_user_lines.push(trimmed.to_string());
         }
     }
 
     let mut out = String::new();
-    // Lead with the most recent user intent so the query is anchored on it.
-    if let Some(user) = last_user {
-        out.push_str(&user);
+    // Lead with the full most recent substantive user intent so multiline
+    // prompts anchor on all of their lines rather than only the final line.
+    if !last_user_lines.is_empty() {
+        out.push_str(&last_user_lines.join("\n"));
         out.push('\n');
     }
     out.push_str(&kept.join("\n"));

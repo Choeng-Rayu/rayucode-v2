@@ -15,6 +15,7 @@ fn test_build_response_request_includes_stream_for_http() {
     );
     assert_eq!(request["stream"], serde_json::json!(true));
     assert_eq!(request["store"], serde_json::json!(false));
+    assert_eq!(request["parallel_tool_calls"], serde_json::json!(true));
 }
 
 #[test]
@@ -137,7 +138,7 @@ fn test_websocket_continuation_request_excludes_transport_fields() {
         continuation["prompt_cache_retention"] = prompt_cache_retention.clone();
     }
     continuation["store"] = serde_json::json!(false);
-    continuation["parallel_tool_calls"] = serde_json::json!(false);
+    continuation["parallel_tool_calls"] = serde_json::json!(true);
 
     assert!(
         continuation.get("stream").is_none(),
