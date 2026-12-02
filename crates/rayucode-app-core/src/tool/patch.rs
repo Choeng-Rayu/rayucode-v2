@@ -99,7 +99,7 @@ impl Tool for PatchTool {
                     patch.path
                 );
             }
-            let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let key = super::file_lock::key(&path);
             anyhow::ensure!(seen.insert(key), "duplicate patch path: {}", path.display());
             before.insert(patch.path.clone(), super::file_diff::snapshot(&path).await);
             prepared.push(prepare_patch(patch, path).await?);

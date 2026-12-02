@@ -72,12 +72,13 @@ impl Tool for WebFetchTool {
             super::session_http::client(&ctx.session_id, super::session_http::Profile::Shared)?;
         let params: WebFetchInput = serde_json::from_value(input)?;
 
-        // Validate URL
-        if !params.url.starts_with("http://") && !params.url.starts_with("https://") {
+        // Validate URL scheme case-insensitively
+        let lower_url = params.url.to_ascii_lowercase();
+        if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") {
             return Err(anyhow::anyhow!("URL must start with http:// or https://"));
         }
 
-        let timeout = params.timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
+        let timeout = params.timeout.unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
         let format = params.format.as_deref().unwrap_or("markdown");
 
         let response = client
@@ -96,9 +97,9 @@ impl Tool for WebFetchTool {
             return Err(anyhow::anyhow!("HTTP error: {}", status));
         }
 
-        // Check content length
+        // Check content length (compare in u64 to avoid 32-bit usize truncation)
         if let Some(len) = response.content_length()
-            && len as usize > MAX_SIZE
+            && len > MAX_SIZE as u64
         {
             return Err(anyhow::anyhow!(
                 "Response too large: {} bytes (max {} bytes)",

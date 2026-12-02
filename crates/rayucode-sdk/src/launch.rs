@@ -265,7 +265,25 @@ pub fn launch_instance(options: &LaunchOptions) -> Result<LaunchedInstance> {
         command.env("RAYU_WAKE_MODE", wake_mode.as_str());
     }
 
-    let mut child = match command.spawn() {
+    let spawn_result = {
+        let mut attempt = 0u32;
+        loop {
+            match command.spawn() {
+                Ok(child) => break Ok(child),
+                Err(cause)
+                    if cause.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 =>
+                {
+                    // On Linux, spawning a freshly written executable can briefly
+                    // hit ETXTBSY while another thread's concurrent fork() still
+                    // holds a CLOEXEC write fd before exec().
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(cause) => break Err(cause),
+            }
+        }
+    };
+    let mut child = match spawn_result {
         Ok(child) => child,
         Err(cause) => {
             cleanup_on_error();

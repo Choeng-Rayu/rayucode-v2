@@ -378,6 +378,20 @@ impl ResponsesStream {
         self.pending.push(StreamEvent::ToolUseEnd);
     }
 
+    fn extract_sse_data(raw: &str) -> String {
+        let data = raw
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if data.is_empty() {
+            raw.trim().to_string()
+        } else {
+            data
+        }
+    }
+
     fn next_event(&mut self) -> Option<StreamEvent> {
         if let Some(event) = self.pending.first().cloned() {
             self.pending.remove(0);
@@ -479,7 +493,11 @@ impl Stream for ResponsesStream {
                 Poll::Ready(None) => {
                     if !self.buffer.is_empty() {
                         let tail = std::mem::take(&mut self.buffer);
-                        self.parse_event(String::from_utf8_lossy(&tail).trim());
+                        let raw_tail = String::from_utf8_lossy(&tail);
+                        let data = Self::extract_sse_data(&raw_tail);
+                        if !data.is_empty() && data != "[DONE]" {
+                            self.parse_event(&data);
+                        }
                         if let Some(event) = self.pending.first().cloned() {
                             self.pending.remove(0);
                             return Poll::Ready(Some(Ok(event)));
@@ -750,5 +768,37 @@ mod tests {
             events.last(),
             Some(StreamEvent::MessageEnd { .. })
         ));
+    }
+
+    #[test]
+    fn responses_stream_parses_final_sse_event_without_trailing_blank_line() {
+        let payload = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n",
+            "\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":4}}}"
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let events = runtime.block_on(async {
+            let mut stream =
+                ResponsesStream::new(futures::stream::iter(vec![Ok(Bytes::from(payload))]));
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                events.push(event.expect("response event"));
+            }
+            events
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::TokenUsage {
+                input_tokens: Some(7),
+                output_tokens: Some(4),
+                ..
+            }
+        )));
     }
 }

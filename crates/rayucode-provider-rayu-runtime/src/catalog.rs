@@ -203,10 +203,23 @@ fn model_from_entry(
     }
 }
 
+fn access_status_blocks_use(access_status: Option<&str>) -> bool {
+    matches!(
+        access_status,
+        Some(
+            "request_required"
+                | "request_rejected"
+                | "request_pending"
+                | "policy_acceptance_required"
+        )
+    )
+}
+
 /// Map a `/me/entitlements` payload onto catalog rows.
 ///
 /// Visibility mirrors rayu-cli `syncRayuHostedProvider`: `hostedModels` when
-/// present, else `allowedModels`. Usability is membership in `allowedModels`.
+/// present, else `allowedModels`. Usability is membership in `allowedModels`
+/// and not blocked by an unsatisfied access/policy gate.
 /// Order is preserved (admin dashboard order) and ids are deduplicated.
 pub(crate) fn catalog_from_entitlements(
     entitlements: &rayucode_base::rayu::RayuEntitlements,
@@ -229,7 +242,12 @@ pub(crate) fn catalog_from_entitlements(
         if !seen.insert(id.clone()) {
             continue;
         }
-        let usable = allowed.contains(&id);
+        let status = entry
+            .access_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let usable = allowed.contains(&id) && !access_status_blocks_use(status);
         out.push(model_from_entry(entry, id, usable));
     }
     out
@@ -264,6 +282,8 @@ pub(crate) fn parse_gateway_models(
             continue;
         }
         let label = optional_trimmed(item.get("label")).filter(|label| *label != id);
+        let access_status = optional_trimmed(item.get("accessStatus"));
+        let usable = !access_status_blocks_use(access_status.as_deref());
         out.push(RayuCatalogModel {
             id,
             label,
@@ -276,13 +296,13 @@ pub(crate) fn parse_gateway_models(
             supports_image: optional_bool(item.get("supportsImage")),
             supports_tools: optional_bool(item.get("supportsTools")),
             access_mode: optional_trimmed(item.get("accessMode")),
-            access_status: optional_trimmed(item.get("accessStatus")),
+            access_status,
             requires_policy: optional_bool(item.get("requiresPolicy")),
             record_prompts: optional_bool(item.get("recordPrompts")),
             policy_version: optional_positive_u32(item.get("policyVersion")),
             policy_title: optional_trimmed(item.get("policyTitle")),
             request_url: optional_trimmed(item.get("requestUrl")),
-            usable: true,
+            usable,
         });
     }
     let tiers = value
@@ -1028,5 +1048,22 @@ mod tests {
     #[test]
     fn no_hardcoded_fallback_models_are_fabricated() {
         assert!(fallback_models().is_empty());
+    }
+
+    #[test]
+    fn gateway_models_mark_access_restricted_models_unusable() {
+        let body = r#"{
+            "object": "list",
+            "data": [
+                {"id": "rayu-restricted", "accessStatus": "request_required", "requestUrl": "https://rayu.ai/dashboard/models/request/rayu-restricted"},
+                {"id": "rayu-policy-gated", "accessStatus": "policy_acceptance_required"},
+                {"id": "rayu-open", "accessStatus": "approved"}
+            ]
+        }"#;
+        let (models, _) = parse_gateway_models(body).unwrap();
+        assert_eq!(models.len(), 3);
+        assert!(!models[0].usable);
+        assert!(!models[1].usable);
+        assert!(models[2].usable);
     }
 }

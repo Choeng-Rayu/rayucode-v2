@@ -17,7 +17,7 @@ fn locks() -> &'static LockMap {
     LOCKS.get_or_init(Default::default)
 }
 
-fn key(path: &Path) -> PathBuf {
+pub(crate) fn key(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }

@@ -461,3 +461,45 @@ async fn apply_patch_refuses_to_move_a_protected_path() {
     assert!(key.exists(), "protected source file must remain intact");
     assert!(!dest.exists(), "refused move must not write destination");
 }
+
+#[tokio::test]
+async fn apply_patch_preflight_normalizes_path_aliases_across_hunks() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let target = temp.path().join("demo.txt");
+    std::fs::write(&target, "alpha\n").expect("write");
+
+    // Hunk 1 modifies `./demo.txt` -> "beta\n"; hunk 2 modifies `demo.txt`
+    // expecting "beta\n". Preflight must recognize both paths as the same file.
+    let patch = "\
+*** Begin Patch
+*** Update File: ./demo.txt
+@@
+-alpha
++beta
+*** Update File: demo.txt
+@@
+-beta
++gamma
+*** End Patch";
+    let output = ApplyPatchTool
+        .execute(
+            serde_json::json!({ "patch_text": patch }),
+            ToolContext {
+                session_id: "patch-alias-preflight".to_string(),
+                message_id: "m".to_string(),
+                tool_call_id: "c".to_string(),
+                working_dir: Some(temp.path().to_path_buf()),
+                stdin_request_tx: None,
+                graceful_shutdown_signal: None,
+                execution_mode: crate::tool::ToolExecutionMode::Direct,
+            },
+        )
+        .await
+        .expect("alias preflight should succeed");
+    assert!(
+        !output.output.contains("preflight failed"),
+        "unexpected preflight error: {}",
+        output.output
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "gamma\n");
+}

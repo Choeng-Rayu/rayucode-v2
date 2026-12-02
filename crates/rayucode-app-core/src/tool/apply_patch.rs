@@ -164,7 +164,8 @@ impl Tool for ApplyPatchTool {
             match hunk {
                 PatchHunk::AddFile { path, contents } => {
                     let resolved = ctx.resolve_path(Path::new(path));
-                    virtual_files.insert(resolved, Some(contents.clone()));
+                    let key = super::file_lock::key(&resolved);
+                    virtual_files.insert(key, Some(contents.clone()));
                 }
                 PatchHunk::DeleteFile { path } => {
                     let resolved = ctx.resolve_path(Path::new(path));
@@ -176,14 +177,15 @@ impl Tool for ApplyPatchTool {
                         ));
                         continue;
                     }
-                    let exists = match virtual_files.get(&resolved) {
+                    let key = super::file_lock::key(&resolved);
+                    let exists = match virtual_files.get(&key) {
                         Some(entry) => entry.is_some(),
                         None => tokio::fs::try_exists(&resolved).await.unwrap_or(false),
                     };
                     if !exists {
                         preflight_errors.push(format!("✗ {}: failed to delete (file not found)", path));
                     } else {
-                        virtual_files.insert(resolved, None);
+                        virtual_files.insert(key, None);
                     }
                 }
                 PatchHunk::UpdateFile {
@@ -205,7 +207,8 @@ impl Tool for ApplyPatchTool {
                             continue;
                         }
                     }
-                    let current: Result<String> = match virtual_files.get(&resolved) {
+                    let key = super::file_lock::key(&resolved);
+                    let current: Result<String> = match virtual_files.get(&key) {
                         Some(Some(text)) => Ok(text.clone()),
                         Some(None) => Err(anyhow::anyhow!("file was deleted by an earlier hunk")),
                         None => tokio::fs::read_to_string(&resolved)
@@ -216,12 +219,13 @@ impl Tool for ApplyPatchTool {
                         Ok(updated) => {
                             if let Some(dest) = move_to {
                                 let dest_resolved = ctx.resolve_path(Path::new(dest));
-                                if !same_file_path(&resolved, &dest_resolved) {
-                                    virtual_files.insert(resolved, None);
+                                let dest_key = super::file_lock::key(&dest_resolved);
+                                if !same_file_path(&resolved, &dest_resolved) && key != dest_key {
+                                    virtual_files.insert(key, None);
                                 }
-                                virtual_files.insert(dest_resolved, Some(updated));
+                                virtual_files.insert(dest_key, Some(updated));
                             } else {
-                                virtual_files.insert(resolved, Some(updated));
+                                virtual_files.insert(key, Some(updated));
                             }
                         }
                         Err(err) => {
