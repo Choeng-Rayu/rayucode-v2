@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::PermissionMode;
 use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
 impl Agent {
@@ -515,10 +516,17 @@ impl Agent {
     }
 
     pub(super) async fn tool_definitions(&mut self) -> Vec<ToolDefinition> {
+        self.tool_definitions_with_mode().await.0
+    }
+
+    pub(super) async fn tool_definitions_with_mode(
+        &mut self,
+    ) -> (Vec<ToolDefinition>, Option<PermissionMode>) {
         let mut tools = self.turn_tool_definitions().await;
         self.add_question_definition(&mut tools);
-        crate::tool::permission_gate::filter_tool_definitions(self.session_id(), &mut tools);
-        tools
+        let mode =
+            crate::tool::permission_gate::filter_tool_definitions(self.session_id(), &mut tools);
+        (tools, mode)
     }
 
     fn add_question_definition(&self, tools: &mut Vec<ToolDefinition>) {

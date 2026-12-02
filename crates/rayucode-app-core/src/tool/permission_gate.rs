@@ -206,6 +206,18 @@ pub(crate) fn current_mode(session_id: &str) -> Option<PermissionMode> {
     Some(connection.mode_for(session_id))
 }
 
+pub(crate) fn should_report_mode(session_id: &str, mode: PermissionMode) -> bool {
+    if mode != PermissionMode::FullManage {
+        return true;
+    }
+    // Legacy connections implicitly default to Full Manage, including for
+    // sessions created with an explicitly empty system prompt.
+    client(session_id).is_some_and(|connection| {
+        let state = connection.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.session_scoped || state.mode_explicitly_set || state.detached
+    }) || super::permission_modes::is_worker(session_id)
+}
+
 /// Record the mode a live turn enforces, so workers it spawns inherit it even
 /// when the session never had a mode set explicitly.
 pub(crate) fn observe_turn_mode(session_id: &str) {
@@ -223,19 +235,8 @@ pub(crate) fn take_mode_notice(session_id: &str) -> Option<String> {
     }
     Some(
         match mode {
-            PermissionMode::Plan => {
-                "Permission mode is now Plan (read-only). File edits, shell commands and other \
-                 side effects are blocked; do not try to work around the block. Follow this \
-                 4-step workflow:\n\
-                 1. Explore read-only: inspect relevant files, symbols, tests, and conventions \
-                 in parallel before proposing changes.\n\
-                 2. Design cleanly: reuse existing abstractions and map out concrete edits, \
-                 edge cases, and failure modes.\n\
-                 3. Clarify ambiguities: if material requirements or trade-offs are unclear, \
-                 ask concise questions via `ask_user_question` instead of guessing.\n\
-                 4. Present a concrete plan: list critical file paths, ordered implementation \
-                 steps, and exact verification commands for the user to approve."
-            }
+            // Track entry for the exit notice. Plan guidance rides in the system prompt.
+            PermissionMode::Plan => return None,
             PermissionMode::Orchestrator => {
                 "Permission mode is now Orchestrator. You cannot edit files or run commands \
                  yourself. Break the work down and delegate changes to swarm workers, which \
@@ -274,12 +275,14 @@ pub(crate) fn apply_mode_change(
     true
 }
 
-/// Remove tools hidden by the session's active `PermissionMode`.
-pub(crate) fn filter_tool_definitions(session_id: &str, tools: &mut Vec<ToolDefinition>) {
-    let Some(mode) = current_mode(session_id) else {
-        return;
-    };
+/// Remove tools hidden by the session's active mode and return the mode used.
+pub(crate) fn filter_tool_definitions(
+    session_id: &str,
+    tools: &mut Vec<ToolDefinition>,
+) -> Option<PermissionMode> {
+    let mode = current_mode(session_id)?;
     tools.retain(|tool| !is_tool_hidden_for_mode(mode, &tool.name));
+    Some(mode)
 }
 
 /// Synchronous policy check for non-interactive modes (`Plan` and `Orchestrator`).
@@ -351,7 +354,7 @@ fn check_mode_policy(mode: PermissionMode, tool_name: &str) -> Result<()> {
     }
 }
 
-fn mode_label(mode: PermissionMode) -> &'static str {
+pub(crate) fn mode_label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Default => "Ask",
         PermissionMode::AcceptEdits => "Auto-edit",
@@ -1333,24 +1336,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_mode_notice_provides_structured_four_step_workflow_once() {
+    async fn plan_mode_notice_records_entry_for_the_exit_notice() {
         let session = sid("gate-plan-notice");
         let (tx, _rx) = mpsc::unbounded_channel();
         let conn = Arc::new(PermissionConnection::new(tx));
         conn.set_mode(PermissionMode::Plan);
 
-        scope(&session, Some(conn), async {
-            let notice = take_mode_notice(&session).expect("first Plan transition emits notice");
-            assert!(notice.contains("Plan (read-only)"));
-            assert!(notice.contains("1. Explore read-only"));
-            assert!(notice.contains("2. Design cleanly"));
-            assert!(notice.contains("3. Clarify ambiguities"));
-            assert!(notice.contains("4. Present a concrete plan"));
-            assert!(notice.contains("ask_user_question"));
+        scope(&session, Some(conn.clone()), async {
             assert!(
                 take_mode_notice(&session).is_none(),
-                "notice must not repeat while mode stays Plan"
+                "Plan guidance belongs in the provider request"
             );
+            assert!(take_mode_notice(&session).is_none());
+
+            conn.set_mode(PermissionMode::Default);
+            let notice = take_mode_notice(&session).expect("leaving Plan emits an exit notice");
+            assert!(notice.contains("Permission mode is now Ask"));
+            assert!(take_mode_notice(&session).is_none());
         })
         .await;
     }

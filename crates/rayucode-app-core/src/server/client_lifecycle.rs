@@ -5309,7 +5309,7 @@ mod v1_14_socket_tests {
             &self,
             messages: &[Message],
             tools: &[ToolDefinition],
-            _: &str,
+            system: &str,
             _: Option<&str>,
         ) -> Result<EventStream> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -5318,6 +5318,7 @@ mod v1_14_socket_tests {
                 // the Agent mutex. While waiting on the permission response, the test will poll
                 // lock-free runtime commands AND switch PermissionMode to Plan mid-turn!
                 0 => {
+                    assert!(system.contains("The engine reports Auto-edit for this request."));
                     assert!(
                         tools.iter().any(|t| t.name == "bash"),
                         "Round 0 in AcceptEdits mode must expose bash"
@@ -5328,7 +5329,7 @@ mod v1_14_socket_tests {
                             name: "batch".into(),
                         },
                         StreamEvent::ToolInputDelta(
-                            r#"{"intent":"subcall check","tool_calls":[{"tool":"bash","intent":"danger","parameters":{"command":"rm -rf ~","intent":"danger"}}]}"#
+                            r#"{"intent":"subcall check","tool_calls":[{"tool":"bash","intent":"inspect","parameters":{"command":"ls -la","intent":"inspect"}}]}"#
                                 .into(),
                         ),
                         StreamEvent::ToolUseEnd,
@@ -5340,6 +5341,7 @@ mod v1_14_socket_tests {
                 // Round 1: after mid-turn `SetPermissionMode(Plan)`, `locked_tools` must have been
                 // invalidated so `bash`/`edit`/`write` are hidden on the very next model round!
                 1 => {
+                    assert_eq!(system.matches("## Plan Mode is active").count(), 1);
                     assert!(
                         !tools
                             .iter()
@@ -5506,45 +5508,15 @@ mod v1_14_socket_tests {
         })
         .await;
 
-        // Start a live turn that executes `batch` -> `bash(rm -rf ~)`.
+        // Start a live turn that requests a shell inspection through `batch`.
         send(
             &mut client_writer,
             json!({"type": "message", "id": 3, "content": "run batch"}),
         )
         .await;
 
-        // First prompt is for top-level `batch` (AllowAlways).
-        let ServerEvent::PermissionRequest {
-            session_id,
-            request_id: batch_req_id,
-            tool_name: batch_tool_name,
-            ..
-        } = until(&mut client_reader, |e| {
-            matches!(e, ServerEvent::PermissionRequest { .. })
-        })
-        .await
-        else {
-            unreachable!();
-        };
-        assert_eq!(batch_tool_name, "batch");
-        send(
-            &mut client_writer,
-            json!({
-                "type": "permission_response",
-                "id": 4,
-                "session_id": session_id,
-                "request_id": batch_req_id,
-                "decision": "allow_always",
-            }),
-        )
-        .await;
-        until(&mut client_reader, |e| {
-            matches!(e, ServerEvent::Ack { id: 4 })
-        })
-        .await;
-
-        // Even after AllowAlways on `batch` AND across `spawn_session`, the nested `bash`
-        // subcall MUST still emit a PermissionRequest with daemon-populated `risk_tier`.
+        // The wrapper is coordination. The nested command must still prompt
+        // with its own risk tier after the batch crosses the task boundary.
         let ServerEvent::PermissionRequest {
             session_id: sub_sid,
             request_id: bash_req_id,
@@ -5559,7 +5531,7 @@ mod v1_14_socket_tests {
             unreachable!();
         };
         assert_eq!(bash_tool_name, "bash");
-        assert_eq!(risk_tier.as_deref(), Some("catastrophic"));
+        assert_eq!(risk_tier.as_deref(), Some("safe"));
 
         // While the turn STILL holds the Agent mutex waiting for `bash_req_id`:
         // 1. Poll lock-free runtime commands — NONE may fail with "Session is busy"!

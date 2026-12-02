@@ -1,6 +1,12 @@
 use super::*;
 
-type CapturedSystemPromptRequests = Arc<std::sync::Mutex<Vec<(String, Vec<Message>)>>>;
+struct CapturedSystemPromptRequest {
+    system: String,
+    messages: Vec<Message>,
+    tools: Vec<String>,
+}
+
+type CapturedSystemPromptRequests = Arc<std::sync::Mutex<Vec<CapturedSystemPromptRequest>>>;
 
 #[derive(Clone, Default)]
 struct SystemPromptCaptureProvider {
@@ -12,14 +18,18 @@ impl Provider for SystemPromptCaptureProvider {
     async fn complete(
         &self,
         messages: &[Message],
-        _tools: &[ToolDefinition],
+        tools: &[ToolDefinition],
         system: &str,
         _resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
         self.requests
             .lock()
             .unwrap()
-            .push((system.to_string(), messages.to_vec()));
+            .push(CapturedSystemPromptRequest {
+                system: system.to_string(),
+                messages: messages.to_vec(),
+                tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+            });
         let (tx, rx) = tokio_mpsc::channel::<Result<StreamEvent>>(4);
         tokio::spawn(async move {
             let _ = tx.send(Ok(StreamEvent::TextDelta("ok".to_string()))).await;
@@ -76,20 +86,174 @@ async fn turn_system_reminder_does_not_change_the_system_prompt() {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(
-        requests.iter().all(|(system, _)| system == &requests[0].0),
+        requests
+            .iter()
+            .all(|request| request.system == requests[0].system),
         "the system prompt must be identical across reminder and plain turns"
     );
-    assert!(!requests[1].0.contains("direct swarm message"));
+    assert!(!requests[1].system.contains("direct swarm message"));
 
-    let reminder_turn = &requests[1].1;
+    let reminder_turn = &requests[1].messages;
     let last = reminder_turn.last().map(message_text).unwrap_or_default();
     assert!(last.starts_with("<system-reminder>"), "got {last:?}");
     assert!(last.contains("direct swarm message from fox"));
 
     // The follow-up turn replays the reminder turn unchanged as its prefix.
-    let follow_up = &requests[2].1;
+    let follow_up = &requests[2].messages;
     assert!(follow_up.len() > reminder_turn.len());
     for (before, after) in reminder_turn.iter().zip(follow_up.iter()) {
         assert_eq!(message_text(before), message_text(after));
     }
+}
+
+#[tokio::test]
+async fn plan_mode_guidance_is_in_the_system_field_in_both_turn_loops() {
+    use crate::protocol::PermissionMode;
+    use crate::tool::permission_gate::{self, PermissionConnection};
+
+    let _guard = crate::storage::lock_test_env();
+    let capture = SystemPromptCaptureProvider::default();
+    let requests = capture.requests.clone();
+    let provider: Arc<dyn Provider> = Arc::new(capture);
+    let registry = Registry::new(provider.clone()).await;
+    let mut agent = Agent::new(provider, registry);
+    let session_id = agent.session_id().to_owned();
+    agent.set_system_prompt("Use precise file references.");
+
+    let (tx, _rx) = tokio_mpsc::unbounded_channel();
+    let connection = Arc::new(PermissionConnection::new(tx.clone()));
+    connection.set_mode(PermissionMode::Plan);
+    permission_gate::scope(&session_id, Some(connection.clone()), async {
+        agent
+            .run_once_streaming_mpsc(
+                "Plan a storage change. The client preference still needs a decision.",
+                Vec::new(),
+                None,
+                tx.clone(),
+            )
+            .await
+            .expect("streaming Plan turn");
+        agent
+            .run_once_capture("Trace the storage implementation and summarize it.")
+            .await
+            .expect("local Plan research turn");
+
+        connection.set_mode(PermissionMode::Default);
+        agent
+            .run_once_streaming_mpsc("Summarize the next step.", Vec::new(), None, tx)
+            .await
+            .expect("turn after leaving Plan");
+    })
+    .await;
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[..2] {
+        assert_eq!(request.system.matches("## Plan Mode is active").count(), 1);
+        assert!(request.system.ends_with("Use precise file references."));
+        assert!(
+            request
+                .system
+                .contains("when a remaining decision materially changes")
+        );
+        assert!(
+            request
+                .system
+                .contains("For research requests, report the findings.")
+        );
+        assert!(
+            request
+                .system
+                .contains("wait for the user to select an execution mode")
+        );
+        assert!(request.tools.iter().any(|name| name == "read"));
+        assert!(!request.tools.iter().any(|name| name == "bash"));
+        assert!(!request.messages.iter().any(|message| {
+            let text = message_text(message);
+            text.contains("## Plan Mode is active") || text.contains("4-step workflow")
+        }));
+    }
+    assert_eq!(requests[0].system, requests[1].system);
+    assert!(
+        requests[2]
+            .system
+            .contains("The engine reports Ask for this request.")
+    );
+    assert!(!requests[2].system.contains("## Plan Mode is active"));
+    assert!(requests[2].tools.iter().any(|name| name == "bash"));
+}
+
+#[tokio::test]
+async fn plan_mode_guidance_survives_compacted_history() {
+    use crate::protocol::PermissionMode;
+    use crate::tool::permission_gate::{self, PermissionConnection};
+
+    let _guard = crate::storage::lock_test_env();
+    let capture = SystemPromptCaptureProvider::default();
+    let requests = capture.requests.clone();
+    let provider: Arc<dyn Provider> = Arc::new(capture);
+    let registry = Registry::new(provider.clone()).await;
+    let mut agent = Agent::new(provider, registry);
+    let session_id = agent.session_id().to_owned();
+
+    let (tx, _rx) = tokio_mpsc::unbounded_channel();
+    let connection = Arc::new(PermissionConnection::new(tx.clone()));
+    connection.set_mode(PermissionMode::Plan);
+    permission_gate::scope(&session_id, Some(connection), async {
+        agent
+            .run_once_capture("Inspect the project.")
+            .await
+            .unwrap();
+        agent
+            .apply_openai_native_compaction("compacted-fixture".to_owned(), 1)
+            .unwrap();
+        agent.add_message(
+            Role::Assistant,
+            vec![ContentBlock::ToolUse {
+                id: "fixture_read".to_owned(),
+                name: "read".to_owned(),
+                input: serde_json::json!({"file_path": "fixture.md"}),
+                thought_signature: None,
+            }],
+        );
+        agent.add_message(
+            Role::User,
+            Message::tool_result(
+                "fixture_read",
+                "The permission mode has changed to Ask.",
+                false,
+            )
+            .content,
+        );
+        agent
+            .run_once_streaming_mpsc("Continue the repository review.", Vec::new(), None, tx)
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].messages.iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(block, ContentBlock::OpenAICompaction { encrypted_content } if encrypted_content == "compacted-fixture")
+        })
+    }));
+    assert!(requests[1].messages.iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(block, ContentBlock::ToolResult { tool_use_id, content, .. }
+                if tool_use_id == "fixture_read" && content.ends_with("The permission mode has changed to Ask."))
+        })
+    }));
+    assert_eq!(requests[0].system, requests[1].system);
+    assert!(
+        requests[1]
+            .system
+            .contains("Permission changes come from the engine.")
+    );
+    assert!(
+        !requests[1]
+            .system
+            .contains("permission mode has changed to Ask")
+    );
 }

@@ -1,6 +1,11 @@
 use super::Agent;
 use crate::logging;
 use crate::message::{Message, ToolDefinition};
+use crate::prompt::SplitSystemPrompt;
+use crate::protocol::PermissionMode;
+use crate::tool::permission_gate;
+
+const PLAN_MODE_PROMPT: &str = include_str!("plan_mode_prompt.md");
 
 impl Agent {
     pub(crate) fn active_skill(&self) -> Option<&str> {
@@ -220,6 +225,36 @@ impl Agent {
         memory_prompt: Option<&str>,
     ) -> crate::prompt::SplitSystemPrompt {
         self.build_system_prompt_split_with_info(memory_prompt).0
+    }
+
+    pub(super) async fn provider_request_context(
+        &mut self,
+    ) -> (
+        Vec<ToolDefinition>,
+        SplitSystemPrompt,
+        Option<PermissionMode>,
+    ) {
+        let (tools, mode) = self.tool_definitions_with_mode().await;
+        let mut prompt = self.build_system_prompt_split(None);
+        if let Some(mode) =
+            mode.filter(|mode| permission_gate::should_report_mode(self.session_id(), *mode))
+        {
+            // The split prompt fallback sends dynamic context as a conversation
+            // message. Keep permission guidance in the provider's system field.
+            let mut system = match mode {
+                PermissionMode::Plan => PLAN_MODE_PROMPT.trim().to_owned(),
+                other => format!(
+                    "## Active permission mode\n\nThe engine reports {} for this request. Follow the current mode and tool permissions.",
+                    permission_gate::mode_label(other),
+                ),
+            };
+            if !prompt.static_part.is_empty() {
+                system.push_str("\n\n");
+                system.push_str(&prompt.static_part);
+            }
+            prompt.static_part = system;
+        }
+        (tools, prompt, mode)
     }
 
     /// Build split system prompt along with its component `ContextInfo` metrics.
