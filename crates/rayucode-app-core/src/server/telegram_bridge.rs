@@ -397,6 +397,16 @@ impl Bridge {
         if let Some(session) = data.strip_prefix("session:") {
             return self.select(chat, session).await;
         }
+        if let Some(raw_idx) = data.strip_prefix("session_idx:") {
+            if let Ok(index) = raw_idx.parse::<usize>()
+                && let Some(session) = self.session_choices.get(index).cloned()
+            {
+                return self.select(chat, &session).await;
+            }
+            return self
+                .say(chat, "That session picker expired. Open /sessions again.")
+                .await;
+        }
         if let Some(raw) = data.strip_prefix("model:") {
             if let Some((menu, index)) = raw.split_once(':')
                 && menu == self.model_menu
@@ -713,7 +723,8 @@ impl Bridge {
         self.session_choices = sessions.iter().take(12).map(|row| row.id.clone()).collect();
         let buttons: Vec<_> = sessions.iter().take(self.session_choices.len()).enumerate().map(|(index, row)| {
             let title: String = row.title.chars().take(44).collect();
-            json!([{ "text": format!("{}. {title}", index + 1), "callback_data": format!("session:{}", row.id) }])
+            let callback_data = session_picker_callback_data(index, &row.id);
+            json!([{ "text": format!("{}. {title}", index + 1), "callback_data": callback_data }])
         }).collect();
         self.transport
             .send(
@@ -1352,4 +1363,36 @@ pub(super) fn keeps_daemon_alive() -> bool {
 pub(super) fn enabled(socket: &Path) -> bool {
     super::socket::is_shared_socket(socket)
         && super::lifecycle::temporary_server_policy_from_env().is_none()
+}
+
+/// Telegram Bot API restricts inline-keyboard `callback_data` to 64 bytes.
+/// Keep direct `session:<id>` when it fits for backwards compatibility, and
+/// fall back to `session_idx:<index>` for longer (57..=128 char) session IDs.
+fn session_picker_callback_data(index: usize, session_id: &str) -> String {
+    const PREFIX: &str = "session:";
+    if PREFIX.len() + session_id.len() <= 64 {
+        format!("{PREFIX}{session_id}")
+    } else {
+        format!("session_idx:{index}")
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    #[test]
+    fn session_picker_callback_data_respects_telegram_64_byte_limit() {
+        let normal = "session_hamster_1796203484821_2d5852c8925e051e";
+        assert_eq!(
+            session_picker_callback_data(0, normal),
+            format!("session:{normal}")
+        );
+        assert!(session_picker_callback_data(0, normal).len() <= 64);
+
+        let long_id = "s".repeat(128);
+        let fallback = session_picker_callback_data(3, &long_id);
+        assert_eq!(fallback, "session_idx:3");
+        assert!(fallback.len() <= 64);
+    }
 }

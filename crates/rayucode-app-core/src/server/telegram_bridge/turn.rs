@@ -85,6 +85,19 @@ fn subscribe_request(session: String) -> Request {
     }
 }
 
+fn contains_telegram_bot_token_path(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(pos) = rest.find("/bot") {
+        let after = &rest[pos + 4..];
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits >= 5 && after.as_bytes().get(digits) == Some(&b':') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 pub(super) fn sanitize_error_for_telegram(raw: &str) -> String {
     let compact: String = raw
         .chars()
@@ -95,7 +108,18 @@ pub(super) fn sanitize_error_for_telegram(raw: &str) -> String {
         return "Check the local Rayu session for details.".into();
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("bearer ") || lower.contains("rayu_sk_") || lower.contains("sk-ant-") {
+    if lower.contains("bearer ")
+        || lower.contains("rayu_sk_")
+        || lower.contains("sk-ant-")
+        || lower.contains("sk-proj-")
+        || lower.contains("sk-live-")
+        || lower.contains("aiza")
+        || lower.contains("ghp_")
+        || lower.contains("github_pat_")
+        || lower.contains("x-api-key")
+        || lower.contains("authorization:")
+        || contains_telegram_bot_token_path(&lower)
+    {
         return "Authentication error on the local Rayu host. Check local sign-in status.".into();
     }
     let truncated: String = trimmed.chars().take(240).collect();
@@ -377,7 +401,12 @@ async fn send_generated(
         None => std::env::current_dir()?,
     };
     let root = base_dir.join(".rayu/generated-images").canonicalize()?;
-    let path = Path::new(path).canonicalize()?;
+    let candidate = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        base_dir.join(path)
+    };
+    let path = candidate.canonicalize()?;
     ensure!(
         path.parent() == Some(&root) && path.is_file(),
         "Image is outside the generated image directory"
@@ -471,6 +500,14 @@ mod tests {
         assert!(
             sanitize_error_for_telegram("rayu_sk_live_12345 rejected")
                 .contains("Authentication error")
+        );
+        assert!(
+            sanitize_error_for_telegram("Failed https://api.telegram.org/bot123456:ABCDEF/getUpdates")
+                .contains("Authentication error")
+        );
+        assert_eq!(
+            sanitize_error_for_telegram("Missing file /home/user/bot-project/main.rs"),
+            "Missing file /home/user/bot-project/main.rs"
         );
         let long = "x".repeat(300);
         let out = sanitize_error_for_telegram(&long);
