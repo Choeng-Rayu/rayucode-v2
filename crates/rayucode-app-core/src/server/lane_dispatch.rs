@@ -246,6 +246,7 @@ async fn spawn_lane_worker(
         0,
         session_id.to_string(),
         Some(lane.to_string()),
+        false,
         None,
         None,
         // A fresh nonce per attempt: a lane that was reopened after its

@@ -1571,6 +1571,7 @@ pub(super) async fn handle_comm_assign_next(
                 &req_session_id,
                 &swarm_id,
                 None,
+                false,
                 working_dir.clone(),
                 None,
                 None,

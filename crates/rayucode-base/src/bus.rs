@@ -310,6 +310,10 @@ pub struct SwarmAwaitCompleted {
 pub struct SwarmWorkerReported {
     pub session_id: String,
     pub worker_session_id: String,
+    pub worker_name: Option<String>,
+    pub worker_status: String,
+    pub swarm_id: Option<String>,
+    pub report_body: Option<String>,
     pub notification: String,
 }
 
@@ -802,6 +806,10 @@ mod tests {
         bus.publish(BusEvent::SwarmWorkerReported(super::SwarmWorkerReported {
             session_id: "root".into(),
             worker_session_id: "worker".into(),
+            worker_name: Some("fox".into()),
+            worker_status: "ready".into(),
+            swarm_id: Some("swarm-1".into()),
+            report_body: Some("ready for next chunk".into()),
             notification: "ready for next chunk".into(),
         }));
         assert!(bus.runtime_delivery_checkpoint().is_none());

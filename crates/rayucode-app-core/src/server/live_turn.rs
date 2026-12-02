@@ -13,7 +13,7 @@
 //! `Done`/`Error` event (id 0) so attached clients can settle the externally
 //! started turn in their UI.
 
-use super::turn_failover::process_reserved_locked_message_with_server_failover;
+use super::turn_failover::process_reserved_locked_message_with_display_role_and_server_failover;
 use super::{
     SwarmEvent, SwarmMember, truncate_detail, update_member_status,
     update_member_status_with_report,
@@ -157,28 +157,16 @@ pub(super) async fn spawn_tracked_live_turn(
         let start_message_index = agent.message_count();
         let pending_queue = agent.soft_interrupt_queue();
         let (result, stop_reason) = catch_live_turn_panic(async {
-            if let Some(display_role) = display_role {
-                agent
-                    .run_reserved_streaming_mpsc(
-                        &turn_lease,
-                        &message,
-                        vec![],
-                        system_reminder,
-                        event_tx.clone(),
-                        Some(display_role),
-                    )
-                    .await
-            } else {
-                process_reserved_locked_message_with_server_failover(
-                    &mut agent,
-                    &turn_lease,
-                    &message,
-                    vec![],
-                    system_reminder,
-                    event_tx.clone(),
-                )
-                .await
-            }
+            process_reserved_locked_message_with_display_role_and_server_failover(
+                &mut agent,
+                &turn_lease,
+                &message,
+                vec![],
+                system_reminder,
+                display_role,
+                event_tx.clone(),
+            )
+            .await
         })
         .await;
         let completion_report = agent.recent_assistant_output_tail_after(start_message_index);
@@ -282,6 +270,16 @@ pub(super) async fn run_live_system_turn_if_idle(
     sessions: &SessionAgents,
     swarm: LiveTurnSwarmContext,
 ) -> bool {
+    run_live_system_turn_with_reminder_if_idle(session_id, message, None, sessions, swarm).await
+}
+
+pub(super) async fn run_live_system_turn_with_reminder_if_idle(
+    session_id: &str,
+    message: &str,
+    system_reminder: Option<String>,
+    sessions: &SessionAgents,
+    swarm: LiveTurnSwarmContext,
+) -> bool {
     let Some(agent) = idle_live_agent(session_id, sessions, &swarm.members).await else {
         return false;
     };
@@ -290,7 +288,7 @@ pub(super) async fn run_live_system_turn_if_idle(
         session_id,
         agent,
         message.to_string(),
-        None,
+        system_reminder,
         Some(crate::session::StoredDisplayRole::System),
         detail,
         swarm,

@@ -1054,6 +1054,7 @@ pub(super) async fn execute_swarm_command(
                 0,
                 coord_id.clone(),
                 None,
+                false,
                 parsed.working_dir.clone(),
                 parsed.task.clone(),
                 nonce,

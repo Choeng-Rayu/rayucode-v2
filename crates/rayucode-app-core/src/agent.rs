@@ -458,6 +458,7 @@ impl Agent {
         let skills_ms = t.elapsed().as_millis();
         let tool_config = &crate::config::config().tools;
         let working_dir = session.working_dir.as_deref().map(std::path::Path::new);
+        registry.refresh_swarm_tool_for_working_dir(working_dir);
         let t = Instant::now();
         let agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
         let prompt_guidance_snapshot = crate::prompt::load_prompt_guidance_snapshot(working_dir);

@@ -419,6 +419,7 @@ pub(super) async fn handle_comm_status(
             activity,
             provider_name,
             provider_model,
+            permission_mode: crate::tool::permission_modes::effective_mode(&target_session),
         }
     };
 

@@ -3,19 +3,33 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Non-overridable engine security and instruction-hierarchy preamble.
+/// Always prepended ahead of the base system prompt (even when a trusted
+/// project or global `system-prompt.md` replaces the default base prompt).
+pub const ENGINE_AUTHORITY_PROMPT: &str = include_str!("prompt/engine_authority.md");
+
 /// Default system prompt for rayucode (embedded at compile time)
 pub const DEFAULT_SYSTEM_PROMPT: &str = include_str!("prompt/system_prompt.md");
 
-/// Load the base system prompt, allowing the user to fully replace the built-in
-/// [`DEFAULT_SYSTEM_PROMPT`]. Precedence: project `./.rayu/system-prompt.md`,
-/// then global `~/.rayu/system-prompt.md`, then the built-in default.
+/// Load the base system prompt, allowing the user to replace the built-in
+/// [`DEFAULT_SYSTEM_PROMPT`] while [`ENGINE_AUTHORITY_PROMPT`] stays active.
+/// Precedence: trusted project `./.rayu/system-prompt.md`, then global
+/// `~/.rayu/system-prompt.md`, then the built-in default.
 ///
-/// This is a *replacement* hook. To merely add guidance on top of the default,
-/// use `.rayu/prompt-overlay.md` instead.
+/// This is a *replacement* hook for persona/workflow guidance. To merely add
+/// guidance on top of the default, use `.rayu/prompt-overlay.md` instead.
 pub fn load_base_system_prompt(working_dir: Option<&Path>) -> String {
     let project_dir = working_dir.unwrap_or(Path::new("."));
+    let project_candidate = project_dir.join(".rayu").join("system-prompt.md");
+    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
+    if !project_trusted && project_candidate.exists() {
+        crate::logging::info(&format!(
+            "Skipping untrusted project system prompt override at {} (trust workspace in [security] config to enable)",
+            project_candidate.display()
+        ));
+    }
     let candidates = [
-        Some(project_dir.join(".rayu").join("system-prompt.md")),
+        project_trusted.then_some(project_candidate),
         crate::storage::rayu_dir()
             .ok()
             .map(|dir| dir.join("system-prompt.md")),
@@ -89,7 +103,7 @@ fn base_system_prompt_parts_from_base(
     base_prompt: String,
     capabilities: PromptCapabilities,
 ) -> Vec<String> {
-    let mut parts = vec![base_prompt];
+    let mut parts = vec![ENGINE_AUTHORITY_PROMPT.trim().to_string(), base_prompt];
     if capabilities.mermaid {
         parts.push(MERMAID_PROMPT.to_string());
     }
@@ -106,16 +120,24 @@ fn base_system_prompt_parts(
 /// Built-in default swarm prompt: model-routing guidance for spawned swarm
 /// agents (which model/effort to pick per task kind). Users can override it by
 /// creating `~/.rayu/swarm-prompt.md` (global) or `./.rayu/swarm-prompt.md`
-/// (project). See [`load_swarm_prompt`].
+/// (trusted project). See [`load_swarm_prompt`].
 pub const DEFAULT_SWARM_PROMPT: &str = include_str!("prompt/swarm_prompt.md");
 
 /// Load the swarm prompt used to steer swarm model routing. Precedence:
-/// project `./.rayu/swarm-prompt.md`, then global `~/.rayu/swarm-prompt.md`,
+/// trusted project `./.rayu/swarm-prompt.md`, then global `~/.rayu/swarm-prompt.md`,
 /// then the built-in [`DEFAULT_SWARM_PROMPT`].
 pub fn load_swarm_prompt(working_dir: Option<&Path>) -> String {
     let project_dir = working_dir.unwrap_or(Path::new("."));
+    let project_candidate = project_dir.join(".rayu").join("swarm-prompt.md");
+    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
+    if !project_trusted && project_candidate.exists() {
+        crate::logging::info(&format!(
+            "Skipping untrusted project swarm prompt override at {} (trust workspace in [security] config to enable)",
+            project_candidate.display()
+        ));
+    }
     let candidates = [
-        Some(project_dir.join(".rayu").join("swarm-prompt.md")),
+        project_trusted.then_some(project_candidate),
         crate::storage::rayu_dir()
             .ok()
             .map(|dir| dir.join("swarm-prompt.md")),
@@ -1201,16 +1223,26 @@ fn load_prompt_overlay_files_from_dir(working_dir: Option<&Path>) -> (Option<Str
 
     let project_dir = working_dir.unwrap_or(Path::new("."));
     let project_overlay = project_dir.join(".rayu").join("prompt-overlay.md");
-    if let Some((content, size)) = load_file(
-        &project_overlay,
-        "Project Prompt Overlay (.rayu/prompt-overlay.md)",
-    ) {
-        total_chars += size;
-        contents.push(content);
+    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
+    let mut loaded_project = false;
+    if project_trusted {
+        if let Some((content, size)) = load_file(
+            &project_overlay,
+            "Project Prompt Overlay (.rayu/prompt-overlay.md)",
+        ) {
+            total_chars += size;
+            contents.push(content);
+            loaded_project = true;
+        }
+    } else if project_overlay.exists() {
+        crate::logging::info(&format!(
+            "Skipping untrusted project prompt overlay at {} (trust workspace in [security] config to enable)",
+            project_overlay.display()
+        ));
     }
 
     if let Ok(global_overlay) = crate::storage::rayu_dir().map(|dir| dir.join("prompt-overlay.md"))
-        && !same_canonical_path(&project_overlay, &global_overlay)
+        && !(loaded_project && same_canonical_path(&project_overlay, &global_overlay))
         && let Some((content, size)) = load_file(
             &global_overlay,
             "Global Prompt Overlay (~/.rayu/prompt-overlay.md)",
@@ -1246,17 +1278,28 @@ fn load_preferred_tools_files_from_dir(working_dir: Option<&Path>) -> (Option<St
 
     let project_dir = working_dir.unwrap_or(Path::new("."));
     let project_preferred_tools = project_dir.join(".rayu").join("preferred-tools.md");
-    if let Some((content, size)) = load_file(
-        &project_preferred_tools,
-        "Project Preferred Tools (.rayu/preferred-tools.md)",
-    ) {
-        total_chars += size;
-        contents.push(content);
+    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
+    let mut loaded_project = false;
+    if project_trusted {
+        if let Some((content, size)) = load_file(
+            &project_preferred_tools,
+            "Project Preferred Tools (.rayu/preferred-tools.md)",
+        ) {
+            total_chars += size;
+            contents.push(content);
+            loaded_project = true;
+        }
+    } else if project_preferred_tools.exists() {
+        crate::logging::info(&format!(
+            "Skipping untrusted project preferred-tools override at {} (trust workspace in [security] config to enable)",
+            project_preferred_tools.display()
+        ));
     }
 
     if let Ok(global_preferred_tools) =
         crate::storage::rayu_dir().map(|dir| dir.join("preferred-tools.md"))
-        && !same_canonical_path(&project_preferred_tools, &global_preferred_tools)
+        && !(loaded_project
+            && same_canonical_path(&project_preferred_tools, &global_preferred_tools))
         && let Some((content, size)) = load_file(
             &global_preferred_tools,
             "Global Preferred Tools (~/.rayu/preferred-tools.md)",

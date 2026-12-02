@@ -429,9 +429,28 @@ fn save_lane_links(session_id: &str, links: &[stages::LaneLink]) -> Result<()> {
     storage::write_json_fast(&todo_state_path(session_id, TodoFile::LaneLinks)?, links)
 }
 
+/// Remove any saved lane link between `coordinator` and `worker` for `lane` on
+/// both sides. Idempotent.
+pub fn unlink_worker_lane(coordinator: &str, worker: &str, lane: &str) -> Result<()> {
+    for session in [coordinator, worker] {
+        let mut links = load_lane_links(session);
+        let before = links.len();
+        links.retain(|existing| {
+            !(existing.coordinator == coordinator
+                && existing.worker == worker
+                && existing.lane == lane)
+        });
+        if links.len() != before {
+            save_lane_links(session, &links)?;
+        }
+    }
+    Ok(())
+}
+
 /// Give `worker` ownership of `lane` from `coordinator`'s todo list: seed the
-/// worker's todos with the lane and record the link on both sides. Returns the
-/// seeded todos (empty when the lane no longer exists).
+/// worker's todos with the lane, revoke any previously linked worker for that
+/// lane, and record the link on both sides. Returns the seeded todos (empty
+/// when the lane no longer exists).
 pub fn link_worker_lane(coordinator: &str, worker: &str, lane: &str) -> Result<Vec<TodoItem>> {
     let seeded = stages::lane_todos_for_worker(&load_todos(coordinator)?, lane);
     if seeded.is_empty() {
@@ -442,6 +461,25 @@ pub fn link_worker_lane(coordinator: &str, worker: &str, lane: &str) -> Result<V
         worker: worker.to_string(),
         lane: lane.to_string(),
     };
+    let displaced_workers: Vec<String> = load_lane_links(coordinator)
+        .into_iter()
+        .filter(|existing| {
+            existing.coordinator == coordinator
+                && existing.lane == lane
+                && existing.worker != worker
+        })
+        .map(|existing| existing.worker)
+        .collect();
+    for old_worker in displaced_workers {
+        let mut old_links = load_lane_links(&old_worker);
+        let before = old_links.len();
+        old_links.retain(|existing| {
+            !(existing.coordinator == coordinator && existing.lane == lane)
+        });
+        if old_links.len() != before {
+            save_lane_links(&old_worker, &old_links)?;
+        }
+    }
     for session in [coordinator, worker] {
         let mut links = load_lane_links(session);
         links.retain(|existing| {
@@ -456,14 +494,45 @@ pub fn link_worker_lane(coordinator: &str, worker: &str, lane: &str) -> Result<V
     Ok(seeded)
 }
 
+fn coordinator_confirms_worker_lane_owner(
+    coordinator_todos: &[TodoItem],
+    link: &stages::LaneLink,
+) -> bool {
+    let coord_links = load_lane_links(&link.coordinator);
+    let link_active = coord_links.iter().any(|existing| {
+        existing.coordinator == link.coordinator
+            && existing.worker == link.worker
+            && existing.lane == link.lane
+    });
+    if !link_active {
+        return false;
+    }
+    let open_lane_assigned_elsewhere = coordinator_todos.iter().any(|todo| {
+        stages::lane_id(todo) == link.lane
+            && !matches!(todo.status.as_str(), "completed" | "cancelled")
+            && todo
+                .assigned_to
+                .as_deref()
+                .is_some_and(|owner| owner != link.worker)
+    });
+    !open_lane_assigned_elsewhere
+}
+
 /// Mirror a just-saved todo list across its lane links. A worker's save
-/// rewrites its lane in the coordinator's list; a coordinator's save reseeds
+/// rewrites its lane in the coordinator's list only while the coordinator still
+/// recognizes that worker as the lane's owner; a coordinator's save reseeds
 /// each linked worker whose lane changed. Writes go through [`write_todos`],
 /// so mirroring never echoes back.
 fn sync_lanes_after_save(session_id: &str, todos: &[TodoItem]) {
-    for link in load_lane_links(session_id) {
+    let links = load_lane_links(session_id);
+    let mut stale_worker_links: Vec<stages::LaneLink> = Vec::new();
+    for link in links {
         let result = if link.worker == session_id {
             load_todos(&link.coordinator).and_then(|coordinator_todos| {
+                if !coordinator_confirms_worker_lane_owner(&coordinator_todos, &link) {
+                    stale_worker_links.push(link.clone());
+                    return Ok(());
+                }
                 match stages::merge_worker_lane(&coordinator_todos, &link, todos) {
                     Some(merged) => {
                         write_todos(&link.coordinator, &merged)?;
@@ -507,6 +576,20 @@ fn sync_lanes_after_save(session_id: &str, todos: &[TodoItem]) {
                 "lane sync {} -> {}: {error}",
                 session_id, link.lane
             ));
+        }
+    }
+    if !stale_worker_links.is_empty() {
+        let mut current = load_lane_links(session_id);
+        let before = current.len();
+        current.retain(|existing| {
+            !stale_worker_links.iter().any(|stale| {
+                existing.coordinator == stale.coordinator
+                    && existing.worker == stale.worker
+                    && existing.lane == stale.lane
+            })
+        });
+        if current.len() != before {
+            let _ = save_lane_links(session_id, &current);
         }
     }
 }
@@ -790,6 +873,67 @@ mod lane_sync_tests {
         save_todos("session_unlinked", &replacement).unwrap();
         assert_eq!(load_todos("session_unlinked").unwrap(), replacement);
         assert_eq!(load_todos(root).unwrap(), root_saved);
+        match previous_home {
+            Some(value) => crate::env::set_var("RAYU_HOME", value),
+            None => crate::env::remove_var("RAYU_HOME"),
+        }
+    }
+
+    #[test]
+    fn reassigned_lane_revokes_previous_worker_link_and_blocks_split_brain_writes() {
+        let _guard = crate::storage::lock_test_env();
+        let previous_home = std::env::var_os("RAYU_HOME");
+        let dir = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", dir.path());
+
+        let root = "session_reassign_root";
+        let old_worker = "session_reassign_old_worker";
+        let new_worker = "session_reassign_new_worker";
+        let task = laned("t1", 1, "auth");
+        let lane = stages::lane_id(&task);
+        save_todos(root, &[task]).unwrap();
+
+        link_worker_lane(root, old_worker, &lane).unwrap();
+        assert_eq!(load_lane_links(old_worker).len(), 1);
+
+        // Reassign lane to new_worker: old_worker's link must be revoked.
+        link_worker_lane(root, new_worker, &lane).unwrap();
+        assert!(
+            load_lane_links(old_worker).is_empty(),
+            "old worker lane link must be removed on reassignment"
+        );
+
+        // New worker updates the lane.
+        let mut new_todos = load_todos(new_worker).unwrap();
+        new_todos[0].content = "new worker progress".into();
+        new_todos[0].status = "in_progress".into();
+        save_todos(new_worker, &new_todos).unwrap();
+
+        // Even if a stale link somehow survived on disk for old_worker, its save
+        // must be rejected because coordinator links point to new_worker.
+        save_lane_links(
+            old_worker,
+            &[stages::LaneLink {
+                coordinator: root.to_string(),
+                worker: old_worker.to_string(),
+                lane: lane.clone(),
+            }],
+        )
+        .unwrap();
+        let mut stale_todos = load_todos(old_worker).unwrap();
+        stale_todos[0].content = "stale old worker clobber".into();
+        stale_todos[0].status = "completed".into();
+        save_todos(old_worker, &stale_todos).unwrap();
+
+        let root_after = load_todos(root).unwrap();
+        assert_eq!(root_after[0].content, "new worker progress");
+        assert_eq!(root_after[0].status, "in_progress");
+        assert_eq!(root_after[0].assigned_to.as_deref(), Some(new_worker));
+        assert!(
+            load_lane_links(old_worker).is_empty(),
+            "stale link should be pruned after rejected sync"
+        );
+
         match previous_home {
             Some(value) => crate::env::set_var("RAYU_HOME", value),
             None => crate::env::remove_var("RAYU_HOME"),

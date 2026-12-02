@@ -379,6 +379,7 @@ pub(super) async fn spawn_swarm_agent(
     req_session_id: &str,
     swarm_id: &str,
     lane_id: Option<String>,
+    reassign: bool,
     working_dir: Option<String>,
     initial_message: Option<String>,
     spawn_mode: Option<SwarmSpawnMode>,
@@ -463,10 +464,17 @@ pub(super) async fn spawn_swarm_agent(
         spawn_route_api_method,
     ));
 
-    // Validate the explicit lane before allocating or launching a worker.
+    // Validate the explicit lane (open tasks, no blockers, and no conflicting
+    // live owner unless `reassign` is set) before allocating or launching a worker.
     let mut startup_message = if let Some(lane_id) = lane_id.as_deref() {
-        let brief = super::swarm_todo_link::assignment_brief(req_session_id, lane_id, "")
-            .ok_or_else(|| anyhow::anyhow!("Todo lane {lane_id} has no open tasks"))?;
+        let members = swarm_members.read().await;
+        let brief = super::swarm_todo_link::validate_lane_claim(
+            req_session_id,
+            lane_id,
+            reassign,
+            &members,
+        )?;
+        drop(members);
         Some(super::swarm_todo_link::spawn_lane_message(
             initial_message.as_deref(),
             &brief,
@@ -722,6 +730,7 @@ pub(super) async fn handle_comm_spawn(
     id: u64,
     req_session_id: String,
     lane_id: Option<String>,
+    reassign: bool,
     working_dir: Option<String>,
     initial_message: Option<String>,
     request_nonce: Option<String>,
@@ -789,6 +798,7 @@ pub(super) async fn handle_comm_spawn(
             effort.clone().unwrap_or_default(),
             model.clone().unwrap_or_default(),
             label.clone().unwrap_or_default(),
+            reassign.to_string(),
         ],
     );
     let Some(mutation_state) = begin_or_replay(
@@ -808,6 +818,7 @@ pub(super) async fn handle_comm_spawn(
         &req_session_id,
         &swarm_id,
         lane_id,
+        reassign,
         working_dir,
         initial_message,
         spawn_mode,

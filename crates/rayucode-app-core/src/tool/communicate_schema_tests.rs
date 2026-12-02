@@ -334,12 +334,22 @@ fn description_includes_swarm_prompt_guidance() {
 
 #[test]
 fn existing_tool_keeps_prompt_while_new_tool_loads_edit() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("RAYU_HOME");
+    let rayu_home = tempfile::tempdir().unwrap();
+    crate::env::set_var("RAYU_HOME", rayu_home.path());
+
     let project = tempfile::tempdir().unwrap();
     let prompt_dir = project.path().join(".rayu");
     std::fs::create_dir_all(&prompt_dir).unwrap();
     let prompt_path = prompt_dir.join("swarm-prompt.md");
     std::fs::write(&prompt_path, "first routing version").unwrap();
 
+    // Untrusted workspace must ignore repo-local .rayu/swarm-prompt.md.
+    let untrusted = CommunicateTool::new_for_working_dir(Some(project.path()));
+    assert!(!untrusted.description().contains("first routing version"));
+
+    crate::config::Config::trust_workspace(project.path()).unwrap();
     let existing = CommunicateTool::new_for_working_dir(Some(project.path()));
     std::fs::write(&prompt_path, "second routing version").unwrap();
     let newly_created = CommunicateTool::new_for_working_dir(Some(project.path()));
@@ -351,6 +361,12 @@ fn existing_tool_keeps_prompt_while_new_tool_loads_edit() {
             .description()
             .contains("second routing version")
     );
+
+    if let Some(prev_home) = prev_home {
+        crate::env::set_var("RAYU_HOME", prev_home);
+    } else {
+        crate::env::remove_var("RAYU_HOME");
+    }
 }
 
 #[test]

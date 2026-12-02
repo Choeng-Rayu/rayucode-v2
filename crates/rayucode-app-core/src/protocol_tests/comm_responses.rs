@@ -229,6 +229,7 @@ fn test_comm_status_response_roundtrip() -> Result<()> {
             }),
             provider_name: None,
             provider_model: None,
+            permission_mode: Some(crate::protocol::PermissionMode::AcceptEdits),
         },
     };
 
@@ -241,6 +242,10 @@ fn test_comm_status_response_roundtrip() -> Result<()> {
     assert_eq!(id, 57);
     assert_eq!(snapshot.session_id, "sess-peer");
     assert_eq!(snapshot.friendly_name.as_deref(), Some("bear"));
+    assert_eq!(
+        snapshot.permission_mode,
+        Some(crate::protocol::PermissionMode::AcceptEdits)
+    );
     assert_eq!(
         snapshot
             .activity

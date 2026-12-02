@@ -619,6 +619,50 @@ pub struct AgentsConfig {
     /// Env override: `RAYU_SWARM_STALL_NUDGE`.
     #[serde(default)]
     pub swarm_stall_nudge: bool,
+    /// Allow DMs from another swarm (`to_swarm`) to autonomously wake an idle
+    /// session or soft-interrupt a running turn. Off by default so foreign
+    /// swarms can only emit UI notifications unless the receiver opts in.
+    /// Env override: `RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE`.
+    #[serde(default)]
+    pub swarm_allow_cross_swarm_wake: bool,
+}
+
+/// Trust policy for repository-controlled prompt overrides under `<repo>/.rayu/`
+/// (`system-prompt.md`, `swarm-prompt.md`, `prompt-overlay.md`, `preferred-tools.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPromptTrustMode {
+    /// Load repo-local `.rayu/*-prompt.md` overrides only when the workspace is
+    /// listed in `security.trusted_workspaces` (fail-closed default).
+    #[default]
+    TrustedOnly,
+    /// Always load repo-local `.rayu/*-prompt.md` overrides without checking
+    /// `security.trusted_workspaces`.
+    All,
+}
+
+impl ProjectPromptTrustMode {
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "trusted_only" | "trusted-only" | "trusted" => Some(Self::TrustedOnly),
+            "all" | "allow_all" | "allow-all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// Workspace and prompt security policy (`[security]` in `config.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Controls whether repository-controlled `.rayu/` prompt override files
+    /// are loaded. Global `~/.rayu/` files are always trusted, and the engine
+    /// authority/injection-defense preamble is never overridable.
+    pub project_prompt_trust: ProjectPromptTrustMode,
+    /// Canonical directory paths explicitly trusted by the user for loading
+    /// repository-controlled `.rayu/` prompt override files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_workspaces: Vec<String>,
 }
 
 fn default_swarm_stall_after_secs() -> u64 {
@@ -772,6 +816,7 @@ impl Default for AgentsConfig {
             swarm_max_concurrent_agents: default_swarm_max_concurrent_agents(),
             swarm_stall_after_secs: default_swarm_stall_after_secs(),
             swarm_stall_nudge: false,
+            swarm_allow_cross_swarm_wake: false,
         }
     }
 }

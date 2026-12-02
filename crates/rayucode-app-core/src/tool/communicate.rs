@@ -240,6 +240,7 @@ async fn spawn_assignment_session(ctx: &ToolContext, params: &CommunicateInput) 
         effort: None,
         label: None,
         lane_id: None,
+        reassign: None,
     };
 
     match send_request(spawn_request).await {
@@ -544,11 +545,12 @@ pub struct CommunicateTool {
 }
 
 impl CommunicateTool {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::new_for_working_dir(None)
     }
 
-    fn new_for_working_dir(working_dir: Option<&std::path::Path>) -> Self {
+    pub(crate) fn new_for_working_dir(working_dir: Option<&std::path::Path>) -> Self {
         const BASE_DESCRIPTION: &str =
             "Coordinate agents: spawn todo-lane workers, message them, and manage plans.";
         let swarm_prompt = crate::prompt::load_swarm_prompt(working_dir);
@@ -667,6 +669,9 @@ struct CommunicateInput {
     /// active phase.
     #[serde(default, alias = "stage")]
     phase: Option<u32>,
+    /// Explicitly reassign a lane already owned by another live worker.
+    #[serde(default)]
+    reassign: Option<bool>,
 }
 
 impl CommunicateInput {
@@ -853,6 +858,9 @@ impl Tool for CommunicateTool {
                 "delivery": {
                     "type": "string",
                     "enum": ["notify", "interrupt", "wake"]
+                },
+                "reassign": {
+                    "type": "boolean"
                 },
             }
         });
@@ -1413,6 +1421,7 @@ impl Tool for CommunicateTool {
                     effort: None,
                     label: Some(label),
                     lane_id: Some(lane_id.clone()),
+                    reassign: params.reassign,
                 };
 
                 match send_request(request).await {

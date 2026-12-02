@@ -330,6 +330,7 @@ async fn exercise_clear_session(shared_source: bool) -> Result<()> {
             urgent: false,
             source: rayucode_agent_runtime::SoftInterruptSource::User,
             client_id: None,
+            system_reminder: None,
         });
     old_background_signal.fire();
     old_cancel_signal.fire();

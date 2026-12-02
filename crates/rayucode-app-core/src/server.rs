@@ -471,7 +471,8 @@ pub use self::state::{
 };
 use self::state::{
     SessionInterruptQueues, fanout_live_client_event, fanout_session_event,
-    queue_soft_interrupt_for_session, register_background_tool_signal,
+    queue_soft_interrupt_for_session, queue_soft_interrupt_for_session_with_reminder,
+    register_background_tool_signal,
     register_session_event_sender, register_session_interrupt_queue, remove_background_tool_signal,
     remove_session_interrupt_queue, rename_background_tool_signal, rename_session_interrupt_queue,
     unregister_session_event_sender,
@@ -839,7 +840,11 @@ impl Server {
 
             let previous_status = session.status.clone();
             let provider = self.provider.fork();
-            let registry = crate::tool::Registry::new(provider.clone()).await;
+            let registry = crate::tool::Registry::new_for_working_dir(
+                provider.clone(),
+                session.working_dir.as_deref().map(std::path::Path::new),
+            )
+            .await;
             if session.is_canary {
                 registry.register_selfdev_tools().await;
             }

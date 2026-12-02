@@ -455,6 +455,18 @@ impl Config {
                 _ => {}
             }
         }
+        if let Ok(v) = std::env::var("RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.agents.swarm_allow_cross_swarm_wake = true,
+                "0" | "false" | "no" | "off" => self.agents.swarm_allow_cross_swarm_wake = false,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("RAYU_PROJECT_PROMPT_TRUST") {
+            if let Some(parsed) = ProjectPromptTrustMode::parse(&v) {
+                self.security.project_prompt_trust = parsed;
+            }
+        }
         if let Ok(v) = std::env::var("RAYU_MEMORY_JEV_PROVIDER") {
             self.agents.memory_jev_provider = v.trim().to_ascii_lowercase();
         }

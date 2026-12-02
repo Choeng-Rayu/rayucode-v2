@@ -130,6 +130,7 @@ impl AmbientRunnerHandle {
                 urgent: false,
                 source: SoftInterruptSource::User,
                 client_id: None,
+                system_reminder: None,
             });
             logging::info(&format!(
                 "{} message injected into active ambient cycle: {}",

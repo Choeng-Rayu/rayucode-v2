@@ -1005,6 +1005,7 @@ async fn session_agent_models_update_and_spawn_while_coordinator_busy() {
             "routing_busy",
             "routing-swarm",
             None,
+            false,
             Some(temp.path().to_string_lossy().into_owned()),
             None,
             Some(crate::config::SwarmSpawnMode::Headless),

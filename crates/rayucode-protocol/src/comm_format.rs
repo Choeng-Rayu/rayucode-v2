@@ -394,6 +394,9 @@ pub fn format_comm_status_snapshot(snapshot: &AgentStatusSnapshot) -> String {
     if let Some(swarm_id) = snapshot.swarm_id.as_deref() {
         output.push_str(&format!("  Swarm: {}\n", swarm_id));
     }
+    if let Some(permission_mode) = snapshot.permission_mode {
+        output.push_str(&format!("  Permissions: {}\n", permission_mode.as_str()));
+    }
 
     let mut meta = Vec::new();
     if snapshot.is_headless == Some(true) {
@@ -618,14 +621,54 @@ pub fn format_comm_awaited_members_with_reports(
                 &member.session_id,
                 &duplicate_names,
             );
+            let safe_name = escape_untrusted_attr(&name);
+            let safe_session = escape_untrusted_attr(&member.session_id);
+            let safe_status = escape_untrusted_attr(&member.status);
+            let safe_report = neutralize_untrusted_await_report(report);
             output.push_str(&format!(
-                "\n--- {} ({}) ---\n{}\n",
-                name, member.status, report
+                "\n--- {} ({}) ---\n<untrusted_swarm_data event_type=\"await_report\" from_session=\"{}\" from_name=\"{}\" status=\"{}\">\n{}\n</untrusted_swarm_data>\n",
+                name, member.status, safe_session, safe_name, safe_status, safe_report
             ));
         }
     }
 
     output
+}
+
+fn escape_untrusted_attr(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '\r' | '\n' | '\t' => ' ',
+            '<' | '>' => '_',
+            other => other,
+        })
+        .collect()
+}
+
+fn neutralize_untrusted_await_report(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let lower = body.to_ascii_lowercase();
+    let bytes = body.as_bytes();
+    let mut idx = 0;
+    const NEEDLES: &[&str] = &[
+        "</untrusted_swarm_data",
+        "<untrusted_swarm_data",
+        "</system-reminder",
+        "<system-reminder",
+    ];
+    while idx < bytes.len() {
+        let rest_lower = &lower[idx..];
+        if NEEDLES.iter().any(|needle| rest_lower.starts_with(needle)) {
+            out.push_str("&lt;");
+            idx += 1;
+        } else {
+            let ch = body[idx..].chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    out
 }
 
 pub fn format_comm_channels(channels: &[SwarmChannelInfo]) -> String {

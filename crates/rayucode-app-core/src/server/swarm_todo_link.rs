@@ -256,6 +256,54 @@ fn lane_brief(lane: &[TodoItem]) -> String {
     brief.trim_end().to_string()
 }
 
+/// Unified daemon-side lane claim check used by both manual `spawn` and
+/// automatic lane dispatch before allocating or seeding a worker. Validates:
+/// 1. `lane_id` is a valid lane with open tasks.
+/// 2. The lane has no open `blocked_by` dependencies.
+/// 3. No other live worker already owns open tasks in this lane unless
+///    `reassign` is explicitly true.
+pub(crate) fn validate_lane_claim(
+    coordinator_session: &str,
+    lane_id: &str,
+    reassign: bool,
+    members: &std::collections::HashMap<String, super::SwarmMember>,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(is_lane_task(lane_id), "Invalid todo lane id: {lane_id}");
+    let todos = crate::todo::load_todos(coordinator_session)?;
+    let lane = crate::todo::stages::lane_todos_for_worker(&todos, lane_id);
+    anyhow::ensure!(!lane.is_empty(), "Todo lane {lane_id} has no open tasks");
+
+    if let Some(plan_item) = plan_items_from_todos(&todos)
+        .into_iter()
+        .find(|item| item.id == lane_id)
+        && !plan_item.blocked_by.is_empty()
+    {
+        anyhow::bail!(
+            "Todo lane {lane_id} is blocked by: {}",
+            plan_item.blocked_by.join(", ")
+        );
+    }
+
+    if !reassign {
+        let existing_live_owner = todos
+            .iter()
+            .filter(|todo| is_open(todo) && crate::todo::stages::lane_id(todo) == lane_id)
+            .find_map(|todo| todo.assigned_to.as_deref())
+            .filter(|owner| {
+                members.get(*owner).is_some_and(|member| {
+                    !matches!(member.status.as_str(), "stopped" | "crashed" | "failed")
+                })
+            });
+        if let Some(owner) = existing_live_owner {
+            anyhow::bail!(
+                "Todo lane {lane_id} is already owned by live worker {owner}. Stop it or pass reassign=true to take over."
+            );
+        }
+    }
+
+    Ok(lane_brief(&lane))
+}
+
 /// Persist a worker's linked lane before it can begin inference. Unlike the
 /// best-effort assignment hook, spawn must surface persistence failures.
 pub(crate) fn seed_spawn_lane(
@@ -911,5 +959,72 @@ mod tests {
         items[0].assigned_to = Some("session_fox_1".into());
         apply_plan(&mut todos, &items);
         assert_eq!(todos[0].status, "completed");
+    }
+
+    #[test]
+    fn validate_lane_claim_enforces_blockers_and_live_ownership() {
+        let _guard = crate::storage::lock_test_env();
+        let home = tempfile::TempDir::new().unwrap();
+        let previous_home = std::env::var_os("RAYU_HOME");
+        crate::env::set_var("RAYU_HOME", home.path());
+
+        let mut p1 = laned("p1", 1, "parser");
+        p1.assigned_to = Some("worker-live".into());
+        let p2 = laned("p2", 2, "client");
+        crate::todo::save_todos("claim-coord", &[p1, p2]).unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let make_member = |id: &str, status: &str| super::super::SwarmMember {
+            session_id: id.into(),
+            event_tx: tx.clone(),
+            event_txs: std::collections::HashMap::new(),
+            working_dir: None,
+            swarm_id: Some("swarm-claim".into()),
+            swarm_enabled: true,
+            status: status.into(),
+            detail: None,
+            friendly_name: Some(id.into()),
+            report_back_to_session_id: Some("claim-coord".into()),
+            latest_completion_report: None,
+            role: "agent".into(),
+            joined_at: std::time::Instant::now(),
+            last_status_change: std::time::Instant::now(),
+            is_headless: true,
+            output_tail: None,
+            todo_progress: None,
+            todo_items: Vec::new(),
+            runtime: crate::protocol::SwarmMemberRuntime::default(),
+            task_label: None,
+        };
+
+        let mut members = std::collections::HashMap::from([(
+            "worker-live".to_string(),
+            make_member("worker-live", "running"),
+        )]);
+
+        // Phase 2 is blocked by open Phase 1 lane.
+        let blocked = validate_lane_claim("claim-coord", "lane:2:client", false, &members)
+            .unwrap_err()
+            .to_string();
+        assert!(blocked.contains("blocked by"), "{blocked}");
+
+        // Phase 1 is owned by a live worker -> rejected unless reassign=true.
+        let owned = validate_lane_claim("claim-coord", "lane:1:parser", false, &members)
+            .unwrap_err()
+            .to_string();
+        assert!(owned.contains("already owned by live worker"), "{owned}");
+
+        // Explicit reassign=true allows claiming the lane.
+        assert!(validate_lane_claim("claim-coord", "lane:1:parser", true, &members).is_ok());
+
+        // Once the prior owner stops/crashes, claiming without reassign succeeds.
+        members.get_mut("worker-live").unwrap().status = "stopped".into();
+        assert!(validate_lane_claim("claim-coord", "lane:1:parser", false, &members).is_ok());
+
+        if let Some(previous_home) = previous_home {
+            crate::env::set_var("RAYU_HOME", previous_home);
+        } else {
+            crate::env::remove_var("RAYU_HOME");
+        }
     }
 }

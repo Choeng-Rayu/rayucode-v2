@@ -854,6 +854,89 @@ impl Config {
         Ok(())
     }
 
+    pub fn canonical_workspace_entry(path: &std::path::Path) -> anyhow::Result<String> {
+        let canonical = std::fs::canonicalize(path).map_err(|err| {
+            anyhow::anyhow!(
+                "Cannot canonicalize workspace path {}: {}",
+                path.display(),
+                err
+            )
+        })?;
+        if canonical.parent().is_none() {
+            anyhow::bail!(
+                "Refusing to trust filesystem root '{}' as a workspace",
+                canonical.display()
+            );
+        }
+        let text = canonical.to_string_lossy().trim().to_string();
+        if text.is_empty() {
+            anyhow::bail!("Workspace path cannot be empty");
+        }
+        Ok(text)
+    }
+
+    /// Returns whether repository-controlled prompt override files under
+    /// `<project_dir>/.rayu/` are trusted to load.
+    pub fn is_project_prompts_trusted(project_dir: &std::path::Path) -> bool {
+        let cfg = crate::config::config();
+        match cfg.security.project_prompt_trust {
+            ProjectPromptTrustMode::All => true,
+            ProjectPromptTrustMode::TrustedOnly => {
+                let Ok(canonical_project) = std::fs::canonicalize(project_dir) else {
+                    return false;
+                };
+                cfg.security.trusted_workspaces.iter().any(|entry| {
+                    let trimmed = entry.trim();
+                    if trimmed.is_empty() {
+                        return false;
+                    }
+                    let Ok(trusted_root) = std::fs::canonicalize(trimmed) else {
+                        return false;
+                    };
+                    if trusted_root.parent().is_none() {
+                        return false;
+                    }
+                    canonical_project == trusted_root
+                        || canonical_project.starts_with(&trusted_root)
+                })
+            }
+        }
+    }
+
+    pub fn trust_workspace(path: &std::path::Path) -> anyhow::Result<()> {
+        let entry = Self::canonical_workspace_entry(path)?;
+        let mut cfg = Self::load_for_update()?;
+        if !cfg
+            .security
+            .trusted_workspaces
+            .iter()
+            .any(|value| value.trim() == entry)
+        {
+            cfg.security.trusted_workspaces.push(entry.clone());
+            cfg.security.trusted_workspaces.sort();
+            cfg.security.trusted_workspaces.dedup();
+            cfg.save()?;
+        }
+        crate::logging::info(&format!("Saved trusted workspace for project prompts: {entry}"));
+        Ok(())
+    }
+
+    pub fn untrust_workspace(path: &std::path::Path) -> anyhow::Result<()> {
+        let entry = Self::canonical_workspace_entry(path)?;
+        let mut cfg = Self::load_for_update()?;
+        let before = cfg.security.trusted_workspaces.len();
+        cfg.security
+            .trusted_workspaces
+            .retain(|value| value.trim() != entry);
+        if cfg.security.trusted_workspaces.len() != before {
+            cfg.save()?;
+            crate::logging::info(&format!(
+                "Removed trusted workspace for project prompts: {entry}"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn revoke_external_auth_source_for_path(
         source_id: &str,
         path: &std::path::Path,

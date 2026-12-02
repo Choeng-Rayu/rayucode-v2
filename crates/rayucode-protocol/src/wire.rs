@@ -25,6 +25,18 @@ pub enum PermissionMode {
     Orchestrator,
 }
 
+impl PermissionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "accept_edits",
+            Self::Plan => "plan",
+            Self::FullManage => "full_manage",
+            Self::Orchestrator => "orchestrator",
+        }
+    }
+}
+
 /// Interactive permission decision returned by a client.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -819,6 +831,10 @@ pub enum Request {
         /// otherwise derived from the first line of `initial_message`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        /// Explicit lane takeover flag: when true, spawning on a lane already
+        /// owned by another live worker revokes the previous worker's lane link.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reassign: Option<bool>,
     },
 
     /// List models/routes available for spawning swarm agents

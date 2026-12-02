@@ -555,7 +555,15 @@ impl Registry {
 
     /// Base tools that are stateless and can be shared across sessions.
     /// Created once and cached in a OnceLock, then cloned (cheap Arc bumps) per session.
+    #[cfg(test)]
     fn base_tools(skills: &Arc<RwLock<SkillRegistry>>) -> HashMap<String, Arc<dyn Tool>> {
+        Self::base_tools_for_working_dir(skills, None)
+    }
+
+    fn base_tools_for_working_dir(
+        skills: &Arc<RwLock<SkillRegistry>>,
+        working_dir: Option<&std::path::Path>,
+    ) -> HashMap<String, Arc<dyn Tool>> {
         use std::sync::OnceLock;
         static BASE: OnceLock<HashMap<String, Arc<dyn Tool>>> = OnceLock::new();
         let base = BASE.get_or_init(|| {
@@ -676,12 +684,24 @@ impl Registry {
         // description. Construct it once per session rather than sharing the
         // process-wide instance. Existing sessions keep their stable tool
         // definition (and provider KV cache), while newly created agents see
-        // prompt edits immediately.
-        Self::insert_tool(&mut tools, "swarm", communicate::CommunicateTool::new());
+        // prompt edits immediately and resolve `.rayu/swarm-prompt.md` from
+        // the session's working directory rather than the daemon's cwd.
+        Self::insert_tool(
+            &mut tools,
+            "swarm",
+            communicate::CommunicateTool::new_for_working_dir(working_dir),
+        );
         tools
     }
 
-    pub async fn new(_provider: Arc<dyn Provider>) -> Self {
+    pub async fn new(provider: Arc<dyn Provider>) -> Self {
+        Self::new_for_working_dir(provider, None).await
+    }
+
+    pub async fn new_for_working_dir(
+        _provider: Arc<dyn Provider>,
+        working_dir: Option<&std::path::Path>,
+    ) -> Self {
         let start = std::time::Instant::now();
         let skills_start = std::time::Instant::now();
         let skills = Self::shared_skills_registry();
@@ -699,7 +719,7 @@ impl Registry {
         let registry_struct_ms = registry_struct_start.elapsed().as_millis();
 
         let base_start = std::time::Instant::now();
-        let mut tools_map = Self::base_tools(&skills);
+        let mut tools_map = Self::base_tools_for_working_dir(&skills, working_dir);
         let base_ms = base_start.elapsed().as_millis();
 
         // Per-session tools that need provider/registry references
@@ -749,6 +769,24 @@ impl Registry {
             start.elapsed().as_millis()
         ));
         registry
+    }
+
+    /// Rebind the session's `swarm` tool to `working_dir` so `.rayu/swarm-prompt.md`
+    /// is resolved from the session workspace (subject to workspace trust) instead of
+    /// the daemon's process cwd.
+    pub(crate) fn refresh_swarm_tool_for_working_dir(
+        &self,
+        working_dir: Option<&std::path::Path>,
+    ) {
+        if let Ok(mut tools) = self.tools.try_write()
+            && tools.contains_key("swarm")
+        {
+            Self::insert_tool(
+                &mut tools,
+                "swarm",
+                communicate::CommunicateTool::new_for_working_dir(working_dir),
+            );
+        }
     }
 
     /// Get all tool definitions for the API

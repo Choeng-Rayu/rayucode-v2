@@ -10,6 +10,39 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, broadcast, mpsc};
 
+async fn find_foreign_swarm_requested_ids(
+    swarm_id: &str,
+    requested_ids: &[String],
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+) -> Vec<String> {
+    if requested_ids.is_empty() {
+        return Vec::new();
+    }
+    let members = swarm_members.read().await;
+    requested_ids
+        .iter()
+        .filter(|session_id| {
+            members
+                .get(session_id.as_str())
+                .is_some_and(|member| member.swarm_id.as_deref() != Some(swarm_id))
+        })
+        .cloned()
+        .collect()
+}
+
+async fn final_response_contains_foreign_member(
+    swarm_id: &str,
+    response_members: &[AwaitedMemberStatus],
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+) -> bool {
+    let members = swarm_members.read().await;
+    response_members.iter().any(|entry| {
+        members
+            .get(&entry.session_id)
+            .is_some_and(|member| member.swarm_id.as_deref() != Some(swarm_id))
+    })
+}
+
 pub(super) async fn awaited_member_statuses(
     req_session_id: &str,
     swarm_id: &str,
@@ -44,6 +77,7 @@ pub(super) async fn awaited_member_statuses(
         .map(|session_id| {
             let (name, status, completion_report) = members
                 .get(session_id)
+                .filter(|member| member.swarm_id.as_deref() == Some(swarm_id))
                 .map(|member| {
                     (
                         member.friendly_name.clone(),
@@ -363,6 +397,20 @@ pub(super) async fn handle_comm_await_members(
     };
 
     if let Some(swarm_id) = swarm_id {
+        let foreign_ids =
+            find_foreign_swarm_requested_ids(&swarm_id, &requested_ids, ctx.swarm_members).await;
+        if !foreign_ids.is_empty() {
+            let _ = ctx.client_event_tx.send(ServerEvent::Error {
+                id,
+                message: format!(
+                    "Cannot await session(s) outside your swarm: {}",
+                    foreign_ids.join(", ")
+                ),
+                retry_after_secs: None,
+            });
+            return;
+        }
+
         let key = request_key(
             &req_session_id,
             &swarm_id,
@@ -384,10 +432,18 @@ pub(super) async fn handle_comm_await_members(
 
         if let Some(final_response) = persisted
             .as_ref()
+            .filter(|state| state.swarm_id == swarm_id)
             .and_then(|state| state.final_response.clone())
         {
-            let current_still_satisfies =
-                initial_statuses.is_empty() || mode_satisfied(&initial_statuses, mode.as_deref());
+            let has_foreign = final_response_contains_foreign_member(
+                &swarm_id,
+                &final_response.members,
+                ctx.swarm_members,
+            )
+            .await;
+            let current_still_satisfies = !has_foreign
+                && (initial_statuses.is_empty()
+                    || mode_satisfied(&initial_statuses, mode.as_deref()));
             if current_still_satisfies {
                 let _ = ctx
                     .client_event_tx
@@ -720,5 +776,139 @@ pub(super) async fn resume_background_awaits(
             "Resumed {} background swarm await watcher(s) after startup ({} finalized as expired)",
             resumed, expired
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn make_member(
+        session_id: &str,
+        swarm_id: &str,
+        friendly_name: &str,
+        status: &str,
+        report: Option<&str>,
+    ) -> SwarmMember {
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        SwarmMember {
+            session_id: session_id.to_string(),
+            event_tx,
+            event_txs: HashMap::new(),
+            working_dir: None,
+            swarm_id: Some(swarm_id.to_string()),
+            swarm_enabled: true,
+            status: status.to_string(),
+            detail: None,
+            friendly_name: Some(friendly_name.to_string()),
+            report_back_to_session_id: None,
+            latest_completion_report: report.map(str::to_string),
+            role: "agent".to_string(),
+            joined_at: Instant::now(),
+            last_status_change: Instant::now(),
+            is_headless: true,
+            output_tail: None,
+            todo_progress: None,
+            todo_items: Vec::new(),
+            runtime: crate::protocol::SwarmMemberRuntime::default(),
+            task_label: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn await_members_rejects_foreign_swarm_explicit_ids_without_leaking_report() {
+        let _env_lock = crate::storage::lock_test_env();
+        let home = tempfile::tempdir().expect("tempdir");
+        let prev_home = std::env::var_os("RAYU_HOME");
+        crate::env::set_var("RAYU_HOME", home.path());
+
+        let swarm_members = Arc::new(RwLock::new(HashMap::from([
+            (
+                "coord-a".to_string(),
+                make_member("coord-a", "swarm-a", "eagle", "running", None),
+            ),
+            (
+                "worker-b".to_string(),
+                make_member(
+                    "worker-b",
+                    "swarm-b",
+                    "secret-bear",
+                    "completed",
+                    Some("CONFIDENTIAL SWARM B REPORT"),
+                ),
+            ),
+        ])));
+        let swarms_by_id = Arc::new(RwLock::new(HashMap::from([
+            ("swarm-a".to_string(), HashSet::from(["coord-a".to_string()])),
+            (
+                "swarm-b".to_string(),
+                HashSet::from(["worker-b".to_string()]),
+            ),
+        ])));
+        let (swarm_event_tx, _) = broadcast::channel(8);
+        let (client_event_tx, mut client_event_rx) = mpsc::unbounded_channel();
+        let runtime = AwaitMembersRuntime::default();
+
+        handle_comm_await_members(
+            99,
+            "coord-a".to_string(),
+            vec!["completed".to_string()],
+            vec!["worker-b".to_string()],
+            Some("all".to_string()),
+            Some(5),
+            false,
+            false,
+            false,
+            CommAwaitMembersContext {
+                client_event_tx: &client_event_tx,
+                swarm_members: &swarm_members,
+                swarms_by_id: &swarms_by_id,
+                swarm_event_tx: &swarm_event_tx,
+                await_members_runtime: &runtime,
+            },
+        )
+        .await;
+
+        match client_event_rx.recv().await {
+            Some(ServerEvent::Error { id, message, .. }) => {
+                assert_eq!(id, 99);
+                assert!(message.contains("outside your swarm"), "{message}");
+                assert!(!message.contains("CONFIDENTIAL SWARM B REPORT"));
+                assert!(!message.contains("secret-bear"));
+            }
+            other => panic!("expected cross-swarm Error, got {other:?}"),
+        }
+
+        // Direct status lookup also refuses to read foreign-swarm member state.
+        let statuses = awaited_member_statuses(
+            "coord-a",
+            "swarm-a",
+            &["worker-b".to_string()],
+            &["completed".to_string()],
+            &swarm_members,
+            &swarms_by_id,
+        )
+        .await;
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].status, "unknown");
+        assert_eq!(statuses[0].friendly_name, None);
+        assert_eq!(statuses[0].completion_report, None);
+
+        // Cached responses referencing a foreign member are detected and skipped.
+        let tainted = vec![AwaitedMemberStatus {
+            session_id: "worker-b".to_string(),
+            friendly_name: Some("secret-bear".to_string()),
+            status: "completed".to_string(),
+            done: true,
+            completion_report: Some("CONFIDENTIAL SWARM B REPORT".to_string()),
+        }];
+        assert!(final_response_contains_foreign_member("swarm-a", &tainted, &swarm_members).await);
+
+        if let Some(prev) = prev_home {
+            crate::env::set_var("RAYU_HOME", prev);
+        } else {
+            crate::env::remove_var("RAYU_HOME");
+        }
     }
 }

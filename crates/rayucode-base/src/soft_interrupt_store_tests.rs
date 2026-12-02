@@ -16,6 +16,7 @@ fn append_take_and_clear_round_trip() {
             urgent: true,
             source: SoftInterruptSource::System,
             client_id: None,
+            system_reminder: None,
         },
     )
     .expect("append first interrupt");
@@ -25,8 +26,9 @@ fn append_take_and_clear_round_trip() {
             content: "world".to_string(),
             images: Vec::new(),
             urgent: false,
-            source: SoftInterruptSource::BackgroundTask,
+            source: SoftInterruptSource::SwarmPeer,
             client_id: None,
+            system_reminder: Some("Review worker report".to_string()),
         },
     )
     .expect("append second interrupt");
@@ -36,6 +38,11 @@ fn append_take_and_clear_round_trip() {
     assert_eq!(loaded[0].content, "hello");
     assert!(loaded[0].urgent);
     assert_eq!(loaded[1].content, "world");
+    assert_eq!(loaded[1].source, SoftInterruptSource::SwarmPeer);
+    assert_eq!(
+        loaded[1].system_reminder.as_deref(),
+        Some("Review worker report")
+    );
 
     let taken = take(session_id).expect("take interrupts");
     assert_eq!(taken.len(), 2);
@@ -49,6 +56,7 @@ fn append_take_and_clear_round_trip() {
             urgent: false,
             source: SoftInterruptSource::User,
             client_id: None,
+            system_reminder: None,
         },
     )
     .expect("append later interrupt");
@@ -64,6 +72,7 @@ fn append_take_and_clear_round_trip() {
                 urgent: false,
                 source: SoftInterruptSource::User,
                 client_id: client_id.map(str::to_string),
+                system_reminder: None,
             },
         )
         .expect("append id-bearing interrupt");

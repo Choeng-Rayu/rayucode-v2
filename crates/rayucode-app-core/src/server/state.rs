@@ -664,6 +664,18 @@ pub(super) fn enqueue_soft_interrupt_with_id(
     source: SoftInterruptSource,
     client_id: Option<String>,
 ) -> bool {
+    enqueue_soft_interrupt_full(queue, content, images, urgent, source, client_id, None)
+}
+
+pub(super) fn enqueue_soft_interrupt_full(
+    queue: &SoftInterruptQueue,
+    content: String,
+    images: Vec<(String, String)>,
+    urgent: bool,
+    source: SoftInterruptSource,
+    client_id: Option<String>,
+    system_reminder: Option<String>,
+) -> bool {
     let content_bytes = content.len();
     let content_chars = content.chars().count();
     if let Ok(mut pending) = queue.lock() {
@@ -674,6 +686,7 @@ pub(super) fn enqueue_soft_interrupt_with_id(
             urgent,
             source,
             client_id,
+            system_reminder,
         });
         crate::logging::info(&format!(
             "SOFT_INTERRUPT_QUEUE_PUSH source={:?} urgent={} content_bytes={} content_chars={} pending_before={} pending_after={}",
@@ -990,8 +1003,31 @@ pub(super) async fn queue_soft_interrupt_for_session(
     queues: &SessionInterruptQueues,
     sessions: &super::SessionAgents,
 ) -> bool {
+    queue_soft_interrupt_for_session_with_reminder(
+        session_id, content, None, urgent, source, queues, sessions,
+    )
+    .await
+}
+
+pub(super) async fn queue_soft_interrupt_for_session_with_reminder(
+    session_id: &str,
+    content: String,
+    system_reminder: Option<String>,
+    urgent: bool,
+    source: SoftInterruptSource,
+    queues: &SessionInterruptQueues,
+    sessions: &super::SessionAgents,
+) -> bool {
     if let Some(queue) = queues.read().await.get(session_id).cloned() {
-        return enqueue_soft_interrupt(&queue, content, Vec::new(), urgent, source);
+        return enqueue_soft_interrupt_full(
+            &queue,
+            content,
+            Vec::new(),
+            urgent,
+            source,
+            None,
+            system_reminder,
+        );
     }
 
     let queue = {
@@ -1006,7 +1042,15 @@ pub(super) async fn queue_soft_interrupt_for_session(
 
     if let Some(queue) = queue {
         register_session_interrupt_queue(queues, session_id, queue.clone()).await;
-        enqueue_soft_interrupt(&queue, content, Vec::new(), urgent, source)
+        enqueue_soft_interrupt_full(
+            &queue,
+            content,
+            Vec::new(),
+            urgent,
+            source,
+            None,
+            system_reminder,
+        )
     } else {
         let session_exists = {
             let guard = sessions.read().await;
@@ -1025,6 +1069,7 @@ pub(super) async fn queue_soft_interrupt_for_session(
                 urgent,
                 source,
                 client_id: None,
+                system_reminder,
             },
         )
         .map(|_| true)

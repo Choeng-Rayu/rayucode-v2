@@ -44,6 +44,7 @@ fn public_prompt_builders_deduplicate_home_and_aliases_but_preserve_distinct_fil
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env_remove("RAYU_HOME")
+            .env("RAYU_PROJECT_PROMPT_TRUST", "all")
             .env("RAYU_PROMPT_ACCEPTANCE_CASE", case)
             .output()
             .unwrap();
@@ -55,12 +56,54 @@ fn public_prompt_builders_deduplicate_home_and_aliases_but_preserve_distinct_fil
         );
         println!("{case}: full/split prompt contents, headings, and counts passed");
     }
+
+    // Default trusted_only mode: untrusted distinct project skips repo-local .rayu overlays
+    // while still loading global ~/.rayu/ overlays.
+    let untrusted = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "prompt_guidance_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(&distinct)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env_remove("RAYU_HOME")
+        .env_remove("RAYU_PROJECT_PROMPT_TRUST")
+        .env("RAYU_PROMPT_ACCEPTANCE_CASE", "untrusted_distinct")
+        .output()
+        .unwrap();
+    assert!(
+        untrusted.status.success(),
+        "untrusted_distinct: {}\n{}",
+        String::from_utf8_lossy(&untrusted.stdout),
+        String::from_utf8_lossy(&untrusted.stderr)
+    );
 }
 
 #[test]
 #[ignore = "invoked in an isolated HOME/cwd by the parent acceptance test"]
 fn prompt_guidance_child() {
     let case = std::env::var("RAYU_PROMPT_ACCEPTANCE_CASE").unwrap();
+    if case == "untrusted_distinct" {
+        let (full, full_info) = build_system_prompt_full(None, &[], false, None, None);
+        let (split, split_info) = build_system_prompt_split(None, &[], false, None, None);
+        for prompt in [&full, &split.static_part] {
+            assert_eq!(prompt.matches(OVERLAY.trim()).count(), 1);
+            assert_eq!(prompt.matches(TOOLS.trim()).count(), 1);
+            assert!(!prompt.contains("# Project Prompt Overlay"));
+            assert!(!prompt.contains("# Project Preferred Tools"));
+            assert!(prompt.contains("# Global Prompt Overlay"));
+            assert!(prompt.contains("# Global Preferred Tools"));
+        }
+        for info in [full_info, split_info] {
+            assert_eq!(info.prompt_overlay_chars, OVERLAY.len());
+            assert_eq!(info.preferred_tools_chars, TOOLS.len());
+        }
+        return;
+    }
     let copies = if case == "distinct" { 2 } else { 1 };
     let (full, full_info) = build_system_prompt_full(None, &[], false, None, None);
     let (split, split_info) = build_system_prompt_split(None, &[], false, None, None);

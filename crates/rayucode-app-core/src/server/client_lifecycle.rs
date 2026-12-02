@@ -4276,6 +4276,7 @@ pub(super) async fn handle_client(
                 model,
                 effort,
                 label,
+                reassign,
             } => {
                 let spawn_mode = match parse_swarm_spawn_mode(id, spawn_mode, &client_event_tx) {
                     Some(spawn_mode) => spawn_mode,
@@ -4285,6 +4286,7 @@ pub(super) async fn handle_client(
                     id,
                     req_session_id,
                     lane_id,
+                    reassign.unwrap_or(false),
                     working_dir,
                     initial_message,
                     request_nonce,
@@ -4988,6 +4990,27 @@ pub(super) async fn process_reserved_message_streaming_mpsc(
     system_reminder: Option<String>,
     event_tx: mpsc::UnboundedSender<ServerEvent>,
 ) -> Result<()> {
+    process_reserved_message_streaming_mpsc_with_display_role(
+        agent,
+        lease,
+        content,
+        images,
+        system_reminder,
+        None,
+        event_tx,
+    )
+    .await
+}
+
+pub(super) async fn process_reserved_message_streaming_mpsc_with_display_role(
+    agent: &mut Agent,
+    lease: &crate::agent::TurnLease,
+    content: &str,
+    images: Vec<(String, String)>,
+    system_reminder: Option<String>,
+    display_role: Option<crate::session::StoredDisplayRole>,
+    event_tx: mpsc::UnboundedSender<ServerEvent>,
+) -> Result<()> {
     agent.validate_server_turn(lease)?;
     let session_id = agent.session_id().to_string();
     // A headless turn (swarm worker, reload recovery, relay) has no client
@@ -5003,7 +5026,7 @@ pub(super) async fn process_reserved_message_streaming_mpsc(
         images,
         system_reminder,
         event_tx,
-        None,
+        display_role,
     ));
     let result = if crate::tool::permission_gate::has_scope(&session_id) {
         turn.await

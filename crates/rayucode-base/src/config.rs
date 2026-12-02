@@ -10,10 +10,11 @@ pub use rayucode_config_types::{
     FeatureConfig, GatewayConfig, HookCommands, HooksConfig, KeybindingsConfig, LatexRenderingMode,
     LaunchHotkeyEntry, LaunchHotkeysConfig, MarkdownSpacingMode, MenubarConfig, NamedProviderAuth,
     NamedProviderConfig, NamedProviderModelConfig, NamedProviderType, NativeScrollbarConfig,
-    NotificationsConfig, PowerConfig, ProviderConfig, ReasoningDisplayMode, ResumeOpenElsewhere,
-    ResumeTimeMode, SafetyConfig, SessionConfig, SessionPickerResumeAction, SponsorsConfig,
-    SwarmSpawnMode, SwarmStripLayout, TerminalConfig, UpdateChannel, WebSearchConfig,
-    WebSearchEngine, find_agent_profile, merge_agent_profiles,
+    NotificationsConfig, PowerConfig, ProjectPromptTrustMode, ProviderConfig,
+    ReasoningDisplayMode, ResumeOpenElsewhere, ResumeTimeMode, SafetyConfig, SecurityConfig,
+    SessionConfig, SessionPickerResumeAction, SponsorsConfig, SwarmSpawnMode, SwarmStripLayout,
+    TerminalConfig, UpdateChannel, WebSearchConfig, WebSearchEngine, find_agent_profile,
+    merge_agent_profiles,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -260,11 +261,13 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "RAYU_OPENAI_SERVICE_TIER",
     "RAYU_OPENAI_TRANSPORT",
     "RAYU_ANTHROPIC_REASONING_EFFORT",
+    "RAYU_AUTO_BACKGROUND_TIMEOUT_MS",
     "RAYU_PRESERVE_REASONING_CONTEXT",
     "RAYU_PERFORMANCE",
     "RAYU_PIN_IMAGES",
     "RAYU_PIN_TODOS",
     "RAYU_PREVENT_SLEEP_WHILE_STREAMING",
+    "RAYU_PROJECT_PROMPT_TRUST",
     "RAYU_PROVIDER",
     "RAYU_PROMPT_ENTRY_ANIMATION",
     "RAYU_QUEUE_MODE",
@@ -295,6 +298,7 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "RAYU_MCP_TOOLS_TOKEN_THRESHOLD",
     "RAYU_CODEMODE",
     "RAYU_RETRY_BACKOFF_CAP_SECS",
+    "RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE",
     "RAYU_SWARM_ENABLED",
     "RAYU_SWARM_EFFORT",
     "RAYU_SWARM_ROOT_EFFORT",
@@ -661,6 +665,9 @@ pub struct Config {
 
     /// Daemon behavior for autonomous wake requests.
     pub server: ServerConfig,
+
+    /// Workspace trust & repository prompt override security policy.
+    pub security: SecurityConfig,
 
     /// Keybinding configuration
     pub keybindings: KeybindingsConfig,

@@ -236,14 +236,36 @@ pub(super) async fn process_reserved_locked_message_with_server_failover(
     system_reminder: Option<String>,
     event_tx: mpsc::UnboundedSender<ServerEvent>,
 ) -> anyhow::Result<()> {
-    agent.validate_server_turn(lease)?;
-    let reminder = system_reminder.clone();
-    let result = super::client_lifecycle::process_reserved_message_streaming_mpsc(
+    process_reserved_locked_message_with_display_role_and_server_failover(
         agent,
         lease,
         content,
         images,
         system_reminder,
+        None,
+        event_tx,
+    )
+    .await
+}
+
+pub(super) async fn process_reserved_locked_message_with_display_role_and_server_failover(
+    agent: &mut Agent,
+    lease: &crate::agent::TurnLease,
+    content: &str,
+    images: Vec<(String, String)>,
+    system_reminder: Option<String>,
+    display_role: Option<crate::session::StoredDisplayRole>,
+    event_tx: mpsc::UnboundedSender<ServerEvent>,
+) -> anyhow::Result<()> {
+    agent.validate_server_turn(lease)?;
+    let reminder = system_reminder.clone();
+    let result = super::client_lifecycle::process_reserved_message_streaming_mpsc_with_display_role(
+        agent,
+        lease,
+        content,
+        images,
+        system_reminder,
+        display_role,
         event_tx.clone(),
     )
     .await;

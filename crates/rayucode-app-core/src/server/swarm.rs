@@ -2033,6 +2033,10 @@ pub(super) async fn update_member_status_with_report_tldr(
                         crate::bus::SwarmWorkerReported {
                             session_id: recipient_session_id.clone(),
                             worker_session_id: session_id.to_string(),
+                            worker_name: agent_name.clone(),
+                            worker_status: status.to_string(),
+                            swarm_id: Some(id.clone()),
+                            report_body: completion_report.clone(),
                             notification: msg.clone(),
                         },
                     ));

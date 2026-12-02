@@ -676,6 +676,7 @@ pub(super) async fn handle_lightweight_control_request(
             model,
             effort,
             label,
+            reassign,
         } => {
             let spawn_mode = match parse_swarm_spawn_mode(id, spawn_mode, &client_event_tx) {
                 Some(spawn_mode) => spawn_mode,
@@ -685,6 +686,7 @@ pub(super) async fn handle_lightweight_control_request(
                 id,
                 req_session_id,
                 lane_id,
+                reassign.unwrap_or(false),
                 working_dir,
                 initial_message,
                 request_nonce,

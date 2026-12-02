@@ -129,6 +129,40 @@ pub(crate) fn mode(session_id: &str) -> Option<PermissionMode> {
     with_state(|state| state.entries.get(session_id).map(|entry| entry.mode))
 }
 
+/// Explicit or observed effective mode recorded for `session_id`, if any.
+pub(crate) fn effective_mode(session_id: &str) -> Option<PermissionMode> {
+    with_state(|state| {
+        state
+            .entries
+            .get(session_id)
+            .map(|entry| entry.mode)
+            .or_else(|| state.observed.get(session_id).copied())
+    })
+}
+
+fn mode_permissiveness_rank(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::Plan => 0,
+        PermissionMode::Default => 1,
+        PermissionMode::AcceptEdits => 2,
+        PermissionMode::FullManage | PermissionMode::Orchestrator => 3,
+    }
+}
+
+fn has_ancestor(entries: &HashMap<String, Entry>, session_id: &str, ancestor: &str) -> bool {
+    let mut current = session_id;
+    for _ in 0..MAX_PARENT_DEPTH {
+        let Some(parent) = entries.get(current).and_then(|entry| entry.parent.as_deref()) else {
+            return false;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
 /// Parse a stored or user-supplied mode: wire ids (`accept_edits`), camelCase
 /// client ids (`acceptEdits`) and UI labels (`Auto-edit`, `Full Manage`).
 /// Desktop has stored labels in automation `permission_mode` fields.
@@ -173,11 +207,19 @@ pub(crate) fn seed_child(parent: &str, child: &str, mode: PermissionMode) {
 }
 
 /// Record `mode` as the session's mode, keeping any worker parent link.
+///
+/// When a coordinating session reduces its effective worker ceiling (for
+/// example switching from `Orchestrator`/`FullManage` down to `AcceptEdits`,
+/// `Default`, or `Plan`), live descendant workers that are more permissive than
+/// the new ceiling are tightened to match and marked invalidated so running
+/// turns re-evaluate tool permissions immediately. Never widens a descendant
+/// that is already in a stricter mode.
 pub(crate) fn set_mode(session_id: &str, mode: PermissionMode) {
     if session_id.is_empty() {
         return;
     }
     with_state(|state| {
+        let now = now_secs();
         let entry = state
             .entries
             .entry(session_id.to_string())
@@ -187,8 +229,29 @@ pub(crate) fn set_mode(session_id: &str, mode: PermissionMode) {
                 updated: 0,
             });
         entry.mode = mode;
-        entry.updated = now_secs();
+        entry.updated = now;
         state.invalidated.insert(session_id.to_string());
+
+        let target_cap = worker_mode(mode);
+        let cap_rank = mode_permissiveness_rank(target_cap);
+        let descendants_to_tighten: Vec<String> = state
+            .entries
+            .iter()
+            .filter(|(child_id, child_entry)| {
+                child_id.as_str() != session_id
+                    && mode_permissiveness_rank(child_entry.mode) > cap_rank
+                    && has_ancestor(&state.entries, child_id, session_id)
+            })
+            .map(|(child_id, _)| child_id.clone())
+            .collect();
+        for child_id in descendants_to_tighten {
+            if let Some(child_entry) = state.entries.get_mut(&child_id) {
+                child_entry.mode = target_cap;
+                child_entry.updated = now;
+                state.invalidated.insert(child_id);
+            }
+        }
+
         prune(&mut state.entries);
         persist(&state.entries);
     });
@@ -429,5 +492,59 @@ mod tests {
         assert_eq!(entries.len(), MAX_PERSISTED);
         assert!(!entries.contains_key("s0"));
         assert!(entries.contains_key(&format!("s{}", MAX_PERSISTED + 9)));
+    }
+
+    #[test]
+    fn coordinator_downgrade_cascades_to_live_workers_and_grandchildren() {
+        let coordinator = unique("pm-coord");
+        let worker = unique("pm-worker");
+        let grandchild = unique("pm-grandchild");
+        let already_strict = unique("pm-strict");
+        let unrelated = unique("pm-other");
+
+        set_mode(&coordinator, PermissionMode::Orchestrator);
+        assert_eq!(
+            inherit_for_worker(&coordinator, &worker),
+            Some(PermissionMode::FullManage)
+        );
+        assert_eq!(
+            inherit_for_worker(&worker, &grandchild),
+            Some(PermissionMode::FullManage)
+        );
+        seed_child(&coordinator, &already_strict, PermissionMode::Plan);
+        set_mode(&unrelated, PermissionMode::FullManage);
+
+        // Drain initial invalidation flags before testing the downgrade cascade.
+        for id in [&coordinator, &worker, &grandchild, &already_strict, &unrelated] {
+            let _ = take_invalidated(id);
+        }
+
+        // Downgrading coordinator to Default tightens FullManage descendants
+        // without touching an already-stricter child or an unrelated session.
+        set_mode(&coordinator, PermissionMode::Default);
+        assert_eq!(mode(&worker), Some(PermissionMode::Default));
+        assert_eq!(mode(&grandchild), Some(PermissionMode::Default));
+        assert_eq!(mode(&already_strict), Some(PermissionMode::Plan));
+        assert_eq!(mode(&unrelated), Some(PermissionMode::FullManage));
+        assert!(take_invalidated(&worker));
+        assert!(take_invalidated(&grandchild));
+        assert!(!take_invalidated(&already_strict));
+        assert!(!take_invalidated(&unrelated));
+
+        // Further downgrade to Plan tightens everyone under the coordinator to Plan.
+        set_mode(&coordinator, PermissionMode::Plan);
+        assert_eq!(mode(&worker), Some(PermissionMode::Plan));
+        assert_eq!(mode(&grandchild), Some(PermissionMode::Plan));
+        assert!(take_invalidated(&worker));
+        assert!(take_invalidated(&grandchild));
+
+        // Widening the coordinator back to FullManage/Orchestrator must NOT
+        // silently widen children that are currently in Plan.
+        set_mode(&coordinator, PermissionMode::Orchestrator);
+        assert_eq!(mode(&worker), Some(PermissionMode::Plan));
+        assert_eq!(mode(&grandchild), Some(PermissionMode::Plan));
+        assert_eq!(mode(&already_strict), Some(PermissionMode::Plan));
+        assert!(!take_invalidated(&worker));
+        assert!(!take_invalidated(&grandchild));
     }
 }
