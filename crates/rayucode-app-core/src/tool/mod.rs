@@ -93,6 +93,10 @@ fn ensure_mcp_action_allowed(session_id: &str, surface: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn mcp_search_available(session_id: &str) -> bool {
+    !sdk::custom(session_id, "mcp") && ensure_mcp_action_allowed(session_id, "mcp_search").is_ok()
+}
+
 pub(crate) fn tool_name_is_disabled(disabled: &HashSet<String>, name: &str) -> bool {
     disabled.contains(name) || (disabled.contains("mcp") && is_mcp_tool_name(name))
 }
@@ -319,12 +323,16 @@ pub(crate) fn clear_session_tool_policy(session_id: &str) {
     policies.remove(session_id);
 }
 
-fn session_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
-    let mut policy = SESSION_TOOL_POLICIES
+fn registered_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
+    SESSION_TOOL_POLICIES
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(session_id)
-        .cloned();
+        .cloned()
+}
+
+fn session_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
+    let mut policy = registered_tool_policy(session_id);
     if let Some(config) = sdk::config(session_id) {
         let policy = policy.get_or_insert_with(SessionToolPolicy::default);
         if let Some(enabled) = config.enabled {
@@ -416,6 +424,7 @@ fn accepts_large_output(input: &Value) -> bool {
 /// the lifetime of the registry, including aliases retired after a reconnect.
 #[derive(Default)]
 struct McpPolicyIndex {
+    revision: u64,
     current: HashMap<String, (String, String)>,
     history: HashMap<(String, String), HashSet<String>>,
 }
@@ -774,25 +783,62 @@ impl Registry {
         tools.keys().cloned().collect()
     }
 
-    /// Tool definitions a session may call, honoring its registered allow and
-    /// deny policy. Per-server MCP tools are always listed individually and
-    /// legacy `mcp_search`/`mcp_call` aliases stay hidden. Scripts may use
-    /// unified `mcp` discovery/calls or address server tools directly.
-    /// Used by `codemode`.
-    pub(crate) async fn definitions_for_session(&self, session_id: &str) -> Vec<ToolDefinition> {
-        let policy = session_tool_policy(session_id);
-        let allowed = policy.as_ref().and_then(|p| p.allowed_tools.clone());
-        let mut defs = self.definitions(allowed.as_ref()).await;
-        if let Some(policy) = policy.as_ref() {
-            defs.retain(|def| !self.tool_is_disabled(&policy.disabled_tools, &def.name));
+    /// Resolve built-ins and SDK overlays before applying provider exposure.
+    pub(crate) async fn session_inventory(
+        &self,
+        session_id: &str,
+        allowed: Option<&HashSet<String>>,
+        disabled: Option<&HashSet<String>>,
+        surface: SessionSelfDevSurface,
+        sdk: Option<&crate::protocol::SessionToolConfig>,
+    ) -> Vec<ToolDefinition> {
+        let sdk_enabled = sdk
+            .and_then(|config| config.enabled.as_ref())
+            .map(|names| names.iter().cloned().collect());
+        let mut defs = self.definitions(sdk_enabled.as_ref().or(allowed)).await;
+        if sdk_enabled.is_none()
+            && let Some(disabled) = disabled
+        {
+            defs.retain(|def| !self.tool_is_disabled(disabled, &def.name));
         }
-        let surface = policy
-            .as_ref()
-            .and_then(|p| p.selfdev_surface)
-            .unwrap_or(SessionSelfDevSurface::Normal);
         apply_selfdev_tool_surface(&mut defs, surface);
+        if let Some(config) = sdk {
+            if !crate::telegram_remote::is_remote(session_id) {
+                sdk::apply_definitions(config, &mut defs);
+            }
+            let disabled = config.disabled.iter().cloned().collect();
+            defs.retain(|def| !self.tool_is_disabled(&disabled, &def.name));
+        }
+        defs
+    }
+
+    /// Callable inventory for scripts and nested tool recovery. Per-server MCP
+    /// aliases are available here without provider-native deferred loading.
+    pub(crate) async fn definitions_for_session(&self, session_id: &str) -> Vec<ToolDefinition> {
+        let policy = registered_tool_policy(session_id);
+        let sdk = sdk::config(session_id);
+        let mut defs = self
+            .session_inventory(
+                session_id,
+                policy.as_ref().and_then(|p| p.allowed_tools.as_ref()),
+                policy.as_ref().map(|p| &p.disabled_tools),
+                policy
+                    .as_ref()
+                    .and_then(|p| p.selfdev_surface)
+                    .unwrap_or_default(),
+                sdk.as_ref(),
+            )
+            .await;
+        if crate::telegram_remote::is_remote(session_id) {
+            defs.retain(|def| crate::telegram_remote::remote_tool_allowed(&def.name));
+        }
         permission_gate::filter_tool_definitions(session_id, &mut defs);
-        defs.retain(|def| !is_fixed_mcp_tool(&def.name));
+        defs.retain(|def| {
+            !is_fixed_mcp_tool(&def.name)
+                || sdk
+                    .as_ref()
+                    .is_some_and(|config| config.custom.iter().any(|tool| tool.name == def.name))
+        });
         defs
     }
 
@@ -1130,6 +1176,10 @@ impl Registry {
         }
     }
 
+    pub(crate) async fn has_tool(&self, session_id: &str, name: &str) -> bool {
+        sdk::custom(session_id, name) || self.tools.read().await.contains_key(name)
+    }
+
     /// Execute a tool by name
     pub async fn execute(&self, name: &str, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         self.execute_with_start(name, input, ctx, || {}).await
@@ -1165,6 +1215,21 @@ impl Registry {
             drop(tools);
             return crate::telegram_remote::media::send(input, &ctx).await;
         }
+        let tool: Arc<dyn Tool> = if is_custom {
+            Arc::new(sdk::CallbackTool(resolved_name.into()))
+        } else if let Some(tool) = tools.get(resolved_name) {
+            tool.clone()
+        } else {
+            drop(tools);
+            let available = self.definitions_for_session(&ctx.session_id).await;
+            let names: Vec<_> = available
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .filter(|name| *name != "batch")
+                .collect();
+            return Err(Self::unknown_tool(&ctx.session_id, name, &names));
+        };
+        drop(tools);
 
         if is_custom && let Some(config) = sdk::config(&ctx.session_id) {
             let disabled = config.disabled.into_iter().collect();
@@ -1207,29 +1272,6 @@ impl Registry {
         // Enforce session PermissionMode even on batch/codemode subcalls or direct
         // Registry::execute calls that bypass Agent::validate_tool_allowed.
         permission_gate::validate_mode_allows(&ctx.session_id, resolved_name)?;
-        let tool: Arc<dyn Tool> = if is_custom {
-            Arc::new(sdk::CallbackTool(resolved_name.into()))
-        } else {
-            match tools.get(resolved_name) {
-                Some(tool) => tool.clone(),
-                None => {
-                    // List available tools so the model can recover instead of
-                    // spiraling through hallucinated names like "ToolSearch" (#104).
-                    let mut available: Vec<&str> = tools.keys().map(|k| k.as_str()).collect();
-                    available.sort_unstable();
-                    let suggestions = Self::closest_tool_names(name, &available);
-                    let mut msg = format!("Unknown tool: {name}.");
-                    if !suggestions.is_empty() {
-                        msg.push_str(&format!(" Did you mean: {}?", suggestions.join(", ")));
-                    }
-                    msg.push_str(&format!(" Available tools: {}.", available.join(", ")));
-                    return Err(anyhow::anyhow!(msg));
-                }
-            }
-        };
-
-        // Drop the lock before executing
-        drop(tools);
 
         // Subcalls dispatched via batch/codemode (`ToolContext::for_subcall`) or direct
         // Registry invocations are not individually authorized by turn_streaming_mpsc, so
@@ -1530,15 +1572,23 @@ impl Registry {
     /// Register a tool dynamically (for MCP tools, etc.)
     pub async fn register(&self, name: String, tool: Arc<dyn Tool>) {
         let mut tools = self.tools.write().await;
-        let is_mcp = tool.mcp_identity().is_some();
-        tools.insert(name, tool);
-        if is_mcp {
+        let is_mcp = name.starts_with("mcp__") || tool.mcp_identity().is_some();
+        let previous = tools.insert(name, tool);
+        if is_mcp || previous.is_some_and(|tool| tool.mcp_identity().is_some()) {
             self.record_mcp_surface(&tools);
         }
     }
 
+    pub(crate) fn mcp_revision(&self) -> u64 {
+        self.mcp_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+    }
+
     fn record_mcp_surface(&self, tools: &HashMap<String, Arc<dyn Tool>>) {
         let mut index = self.mcp_policy.write().unwrap_or_else(|e| e.into_inner());
+        index.revision = index.revision.wrapping_add(1);
         index.current.clear();
         for (alias, tool) in tools {
             if let Some((server, raw)) = tool.mcp_identity() {
@@ -1594,17 +1644,6 @@ impl Registry {
         self.policy_names(name)
             .iter()
             .any(|name| tool_name_is_disabled(disabled, name))
-    }
-
-    /// Original `(server, tool)` for a registered MCP alias. Aliases are
-    /// sanitized for providers, so they cannot be split back reliably.
-    pub(crate) fn mcp_identity_for_alias(&self, alias: &str) -> Option<(String, String)> {
-        self.mcp_policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .current
-            .get(alias)
-            .cloned()
     }
 
     /// Whether this exact configured server has registered tools. Dispatch
@@ -2101,7 +2140,12 @@ impl Registry {
     pub async fn unregister(&self, name: &str) -> Option<Arc<dyn Tool>> {
         let mut tools = self.tools.write().await;
         let removed = tools.remove(name);
-        self.record_mcp_surface(&tools);
+        if removed
+            .as_ref()
+            .is_some_and(|tool| name.starts_with("mcp__") || tool.mcp_identity().is_some())
+        {
+            self.record_mcp_surface(&tools);
+        }
         removed
     }
 

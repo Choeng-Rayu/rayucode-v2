@@ -405,22 +405,7 @@ impl Agent {
             self.cache_tracker.reset();
             self.kv_cache_monitor.reset();
         }
-        // Allow the late-MCP-registration recheck to fire once for the next
-        // snapshot (e.g. after an explicit `mcp` reload).
-        self.mcp_late_register_resolved = false;
-    }
-
-    /// Unlock tools if a tool execution may have changed the registry
-    /// (e.g., mcp connect/disconnect/reload)
-    pub(super) fn unlock_tools_if_needed(&mut self, tool_name: &str) {
-        // Only explicit `eager` exposes per-server definitions in the cached
-        // tool list. Every other mode keeps that list fixed (native deferred
-        // loading or the `mcp` search/call surface), so an `mcp`
-        // connect/disconnect must not unlock it: that would be a needless
-        // full prompt-cache miss.
-        if tool_name == "mcp" && self.mcp_tools_mode == crate::config::McpToolsMode::Eager {
-            self.unlock_tools();
-        }
+        self.locked_mcp_revision = None;
     }
 
     pub fn is_canary(&self) -> bool {
@@ -514,8 +499,7 @@ impl Agent {
     }
 
     /// Prepare the static provider prefix while a client is idle. Unlike
-    /// `tool_definitions`, this does not pin the tool snapshot or consume the
-    /// one-shot late-MCP-discovery check before the first real turn.
+    /// `tool_definitions`, this leaves the first live request to pin the snapshot.
     pub(crate) async fn prewarm_provider(&self) {
         self.provider.set_session_id(&self.session.id);
         if self.session.is_canary {
@@ -579,7 +563,7 @@ impl Agent {
                 if native { "enabled" } else { "disabled" }
             ));
             self.locked_tools = None;
-            self.mcp_late_register_resolved = false;
+            self.locked_mcp_revision = None;
             self.cache_tracker.reset();
             self.kv_cache_monitor.reset();
         }
@@ -587,73 +571,46 @@ impl Agent {
             return self.native_deferred_tool_definitions().await;
         }
 
-        // Return locked tools if available (prevents cache invalidation from
-        // tools arriving asynchronously after the first API request).
-        //
-        // Exception: MCP servers connect on a background task and register
-        // `mcp__*` tools seconds after the session starts — typically *after*
-        // the first turn has already locked the snapshot. We deliberately do
-        // NOT block the first turn on MCP connection: servers can be slow or
-        // hang, and we want the user to be able to talk to the agent the moment
-        // the session spawns. The price is that the first locked snapshot is
-        // missing MCP tools, and the only other unlock path fires when the model
-        // calls the `mcp` management tool — which it cannot do without first
-        // seeing MCP tools (#206).
-        //
-        // So, exactly once per locked snapshot, if MCP tools have since appeared
-        // in the registry, we rebuild. This is a single intentional provider
-        // prompt-cache miss (the turn MCP tools first appear). The
-        // `mcp_late_register_resolved` flag makes this a one-shot check so we do
-        // not rescan the registry on every subsequent turn.
-        // Every mode except explicit `eager` keeps a cache-stable MCP surface:
-        // per-server tools registering later never change the locked list.
-        let locked_uses_fixed_mcp_surface =
-            self.mcp_tools_mode != crate::config::McpToolsMode::Eager;
-        if locked_uses_fixed_mcp_surface && let Some(locked) = self.locked_tools.clone() {
-            // Per-server tools may continue registering in the background, but
-            // the fixed surface cannot change as a result. Avoid a provider
-            // cache reset and registry scan; new tools are announced in the
-            // transcript instead (see `announce_late_mcp_tools`).
-            self.mcp_late_register_resolved = true;
-            return locked;
-        }
-        if let Some(ref locked) = self.locked_tools {
-            if self.mcp_late_register_resolved {
-                return locked.clone();
-            }
-            if self.registry_has_new_mcp_tools(locked).await {
-                logging::info(
-                    "MCP tools registered after first turn locked the tool snapshot — \
-                     rebuilding once to expose them. This is one intentional prompt-cache \
-                     miss; we accept it so the agent is reachable immediately at spawn \
-                     instead of blocking on MCP connection (#206).",
-                );
-                // Latch the one-shot guard and drop the stale snapshot directly.
-                // We intentionally do NOT call `unlock_tools()` here, because that
-                // re-arms the guard (it is the explicit-reload path) and would let
-                // the recheck fire again on every later turn.
-                self.mcp_late_register_resolved = true;
-                self.locked_tools = None;
-                self.cache_tracker.reset();
-                self.kv_cache_monitor.reset();
-            } else {
-                // No MCP tools have appeared. They may still be connecting, so
-                // leave the guard unset and re-check on the next turn. Once they
-                // appear (or never do, after the registry settles) we stop.
-                return locked.clone();
-            }
+        // Take the revision before reading definitions. A concurrent refresh
+        // will then be observed again on the next request.
+        let revision = (self.mcp_tools_mode == crate::config::McpToolsMode::Eager)
+            .then(|| self.registry.mcp_revision());
+        if let Some(locked) = &self.locked_tools
+            && self.locked_mcp_revision == revision
+        {
+            return locked.clone();
         }
 
         let tools = self.build_filtered_tool_definitions().await;
-
-        // Lock the tool list to prevent cache invalidation when more tools
-        // arrive asynchronously mid-session.
-        logging::info(&format!(
-            "Locking tool list at {} tools for cache stability",
-            tools.len()
-        ));
+        if let Some(locked) = &self.locked_tools {
+            let mode = crate::tool::permission_gate::current_mode(self.session_id());
+            let visible = |tool: &&ToolDefinition| {
+                mode.is_none_or(|mode| {
+                    !crate::tool::permission_gate::is_tool_hidden_for_mode(mode, &tool.name)
+                })
+            };
+            fn parts(tool: &ToolDefinition) -> (&str, &str, &serde_json::Value, bool) {
+                (
+                    &tool.name,
+                    &tool.description,
+                    &tool.input_schema,
+                    tool.defer_loading,
+                )
+            }
+            let unchanged = locked
+                .iter()
+                .filter(visible)
+                .map(parts)
+                .eq(tools.iter().filter(visible).map(parts));
+            if !unchanged {
+                logging::info("Refreshing tool snapshot after a change to the eager inventory");
+                self.cache_tracker.reset();
+                self.kv_cache_monitor.reset();
+            }
+        }
         self.locked_tools = Some(tools.clone());
         self.locked_tools_native_deferred = false;
+        self.locked_mcp_revision = revision;
         // Per-server definitions in the snapshot itself (eager mode) are
         // already described to the model; never announce them again.
         self.announced_mcp_tools.extend(
@@ -699,7 +656,7 @@ impl Agent {
                 eager
             }
         };
-        self.mcp_late_register_resolved = true;
+        self.locked_mcp_revision = None;
         let mut tools = eager;
         let eager_names: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
         tools.extend(
@@ -728,40 +685,37 @@ impl Agent {
         apply_mcp_exposure: bool,
     ) -> Vec<ToolDefinition> {
         let sdk = crate::tool::sdk::config(&self.session.id);
-        let enabled = sdk
-            .as_ref()
-            .and_then(|c| c.enabled.as_ref())
-            .map(|names| names.iter().cloned().collect());
-        let allowed = enabled.as_ref().or(self.allowed_tools.as_ref());
-        let mut tools = self.registry.definitions(allowed).await;
-        if enabled.is_none() && !self.disabled_tools.is_empty() {
-            tools.retain(|tool| {
-                !self
-                    .registry
-                    .tool_is_disabled(&self.disabled_tools, &tool.name)
-            });
-        }
-        crate::tool::apply_selfdev_tool_surface(&mut tools, self.selfdev_surface());
+        let mut tools = self
+            .registry
+            .session_inventory(
+                self.session_id(),
+                self.allowed_tools.as_ref(),
+                Some(&self.disabled_tools),
+                self.selfdev_surface(),
+                sdk.as_ref(),
+            )
+            .await;
         if apply_mcp_exposure {
-            self.apply_mcp_tool_exposure(&mut tools);
-        }
-        let mut tools = crate::tool::sdk::apply_definitions(&self.session.id, tools);
-        if let Some(config) = sdk.as_ref() {
-            let disabled = config.disabled.iter().cloned().collect();
-            tools.retain(|tool| !self.registry.tool_is_disabled(&disabled, &tool.name));
+            self.apply_mcp_tool_exposure(&mut tools, sdk.as_ref());
         }
         tools
     }
 
-    /// Replace per-server MCP definitions with the fixed search/call surface
-    /// according to the configured mode. Auto mode estimates the actual
-    /// serialized, already-filtered definitions the provider would receive.
-    fn apply_mcp_tool_exposure(&self, tools: &mut Vec<ToolDefinition>) {
+    /// Project the resolved inventory onto the provider's MCP surface.
+    fn apply_mcp_tool_exposure(
+        &self,
+        tools: &mut Vec<ToolDefinition>,
+        sdk: Option<&crate::protocol::SessionToolConfig>,
+    ) {
+        let is_mcp_proxy = |name: &str| {
+            name.starts_with("mcp__")
+                && sdk.is_none_or(|config| !config.custom.iter().any(|tool| tool.name == name))
+        };
         if self.native_deferred_mcp() {
             // Keep the unified MCP tool eager for discovery and management.
             // Search results load matching server definitions via references.
             for tool in tools.iter_mut() {
-                if tool.name.starts_with("mcp__") {
+                if is_mcp_proxy(&tool.name) {
                     tool.defer_loading = true;
                 }
             }
@@ -772,78 +726,93 @@ impl Agent {
         // change (late connect, `mcp connect`, crossing the threshold) then
         // rewrote the tool list and busted the whole prompt cache. On
         // providers without native deferred loading, `auto` therefore always
-        // uses the fixed `mcp` search/call surface; the definitions
-        // reach the model through the transcript instead.
+        // uses the fixed `mcp` search/call surface for live discovery.
         let deferred = !matches!(self.mcp_tools_mode, crate::config::McpToolsMode::Eager);
 
         if deferred {
-            tools.retain(|tool| !tool.name.starts_with("mcp__"));
+            tools.retain(|tool| !is_mcp_proxy(&tool.name));
         }
     }
 
-    /// Announce MCP tools that became available after the tool list locked,
-    /// by appending a note to the transcript before the next user message.
-    ///
-    /// Only used on the fixed `mcp` search/call surface (providers
-    /// without native deferred loading, in any mode but `eager`). The cached
-    /// tool list must never change, so this appended note, which carries
-    /// each tool's input schema, is how the model learns about servers that
-    /// finished connecting mid-session. Each tool is announced once.
+    /// Tell providers with the fixed MCP surface about newly available aliases.
+    /// Detailed third-party metadata comes from an explicit discovery result.
     pub(crate) async fn announce_late_mcp_tools(&mut self) {
-        if self.mcp_tools_mode == crate::config::McpToolsMode::Eager || self.native_deferred_mcp() {
+        if self.mcp_tools_mode == crate::config::McpToolsMode::Eager
+            || self.native_deferred_mcp()
+            || crate::telegram_remote::is_remote(self.session_id())
+            || !crate::tool::mcp_search_available(self.session_id())
+        {
             return;
         }
-        self.seed_announced_mcp_tools_from_transcript();
-        let current = self.build_filtered_tool_definitions_raw().await;
-        let fresh: Vec<ToolDefinition> = current
+        let mut inventory = self.build_filtered_tool_definitions_raw().await;
+        crate::tool::permission_gate::filter_tool_definitions(self.session_id(), &mut inventory);
+        if !inventory.iter().any(|tool| tool.name == "mcp") {
+            return;
+        }
+
+        let sdk = crate::tool::sdk::config(self.session_id());
+        let aliases: Vec<_> = inventory
             .into_iter()
-            .filter(|tool| {
-                tool.name.starts_with("mcp__") && !self.announced_mcp_tools.contains(&tool.name)
+            .map(|tool| tool.name)
+            .filter(|name| {
+                name.starts_with("mcp__")
+                    && name.len() <= 64
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    && sdk
+                        .as_ref()
+                        .is_none_or(|config| !config.custom.iter().any(|tool| tool.name == *name))
             })
+            .collect();
+        if aliases.is_empty() {
+            return;
+        }
+
+        self.seed_announced_mcp_tools_from_transcript();
+        let fresh: Vec<_> = aliases
+            .iter()
+            .filter(|name| !self.announced_mcp_tools.contains(*name))
+            .map(String::as_str)
             .collect();
         if fresh.is_empty() {
             return;
         }
-        let mut text = String::from(
-            "<system-reminder>\nNew MCP tools are available. They are not in your tool list; \
-             call them with mcp action=call (server, tool, arguments matching input_schema).\n",
-        );
-        for tool in fresh.iter().take(MAX_ANNOUNCED_MCP_TOOLS) {
-            let (server, raw) = self
-                .registry
-                .mcp_identity_for_alias(&tool.name)
-                .unwrap_or_else(|| {
-                    let (server, raw) = split_mcp_dispatch_name(&tool.name);
-                    (server.to_string(), raw.to_string())
-                });
-            text.push_str(&format!(
-                "- {}: server: {server}  tool: {raw}  ({})\n  input_schema: {}\n",
-                tool.name,
-                tool.description.trim(),
-                serde_json::to_string(&tool.input_schema).unwrap_or_else(|_| "{}".to_string()),
-            ));
+
+        let fingerprint = super::cache_request::stable_hash_str(&aliases.join("\n"));
+        let catalog = format!("MCP catalog: {fingerprint:016x}");
+        let already_announced = self.session.messages.iter().rev().any(|message| {
+            message.display_role == Some(StoredDisplayRole::System)
+                && message.content.iter().any(|block| {
+                    matches!(block,
+                        ContentBlock::Text { text, .. }
+                            if text.starts_with(LATE_MCP_ANNOUNCEMENT_MARKER)
+                                && text.lines().last() == Some(catalog.as_str())
+                    )
+                })
+        });
+        if !already_announced {
+            let shown = fresh.len().min(MAX_ANNOUNCED_MCP_TOOLS);
+            let mut text = format!(
+                "{LATE_MCP_ANNOUNCEMENT_MARKER} Use `mcp` with action `search` for their identities and schemas.\n"
+            );
+            for alias in &fresh[..shown] {
+                text.push_str(&format!("- {alias}\n"));
+            }
+            if fresh.len() > shown {
+                text.push_str(&format!("... and {} more.\n", fresh.len() - shown));
+            }
+            text.push_str(&catalog);
+            self.add_message_with_display_role(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text,
+                    cache_control: None,
+                }],
+                Some(StoredDisplayRole::System),
+            );
         }
-        if fresh.len() > MAX_ANNOUNCED_MCP_TOOLS {
-            text.push_str(&format!(
-                "... and {} more; use mcp action=search to find them.\n",
-                fresh.len() - MAX_ANNOUNCED_MCP_TOOLS
-            ));
-        }
-        text.push_str("</system-reminder>");
-        for tool in &fresh {
-            self.announced_mcp_tools.insert(tool.name.clone());
-        }
-        logging::info(&format!(
-            "Announcing {} late MCP tool(s) in the transcript (tool list stays cache-stable)",
-            fresh.len()
-        ));
-        self.add_message(
-            Role::User,
-            vec![ContentBlock::Text {
-                text,
-                cache_control: None,
-            }],
-        );
+        self.announced_mcp_tools.extend(aliases);
     }
 
     /// Announce skills installed after the session's system prompt was built.
@@ -937,7 +906,7 @@ impl Agent {
                         self.announced_mcp_tools.insert(tool_name.clone());
                     }
                     ContentBlock::Text { text, .. }
-                        if text.contains(LATE_MCP_ANNOUNCEMENT_MARKER) =>
+                        if text.starts_with("<system-reminder>\nNew MCP tools are available.") =>
                     {
                         for line in text.lines() {
                             if let Some(name) = line
@@ -956,24 +925,8 @@ impl Agent {
         self.announced_mcp_scan_index = self.session.messages.len();
     }
 
-    /// Returns true if the registry contains `mcp__*` tools (subject to the
-    /// session's `allowed_tools` filter) that are not present in the currently
-    /// locked snapshot. Used to detect the async MCP-registration race (#206).
-    async fn registry_has_new_mcp_tools(&self, locked: &[ToolDefinition]) -> bool {
-        let registry_names = self.registry.tool_names().await;
-        let allowed = self.allowed_tools.as_ref();
-        registry_names.iter().any(|name| {
-            name.starts_with("mcp__")
-                && allowed
-                    .map(|set| self.registry.tool_is_allowed(set, name))
-                    .unwrap_or(true)
-                && !self.registry.tool_is_disabled(&self.disabled_tools, name)
-                && !locked.iter().any(|t| &t.name == name)
-        })
-    }
-
     pub(crate) fn invalidate_sdk_tools(&mut self) {
-        self.mcp_late_register_resolved = false;
+        self.locked_mcp_revision = None;
         self.locked_tools = None;
         self.cache_tracker.reset();
         self.kv_cache_monitor.reset();
@@ -1129,13 +1082,26 @@ impl Agent {
         Ok(())
     }
 
+    pub(super) async fn validate_provider_tool_call(
+        &self,
+        name: &str,
+        definitions: &[ToolDefinition],
+    ) -> Result<()> {
+        let resolved = Registry::resolve_tool_name_for_session(self.session_id(), name);
+        let telegram_interaction = crate::telegram_remote::is_remote(self.session_id())
+            && matches!(resolved, "ask_user" | "propose_plan" | "send_media");
+        if definitions.iter().any(|tool| tool.name == resolved)
+            || telegram_interaction
+            || self.registry.has_tool(self.session_id(), resolved).await
+        {
+            return self.validate_tool_allowed(name);
+        }
+        let names: Vec<_> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+        Err(Registry::unknown_tool(self.session_id(), name, &names))
+    }
+
     pub(super) fn validate_tool_allowed(&self, name: &str) -> Result<()> {
-        let unqualified_name = name.strip_prefix("functions.").unwrap_or(name);
-        let name = if crate::tool::sdk::custom(&self.session.id, unqualified_name) {
-            unqualified_name
-        } else {
-            Registry::resolve_tool_name(unqualified_name)
-        };
+        let name = Registry::resolve_tool_name_for_session(self.session_id(), name);
         crate::tool::permission_gate::validate_mode_allows(&self.session.id, name)?;
         let mut sdk_enabled = false;
         if let Some(config) = crate::tool::sdk::config(&self.session.id) {
@@ -1624,18 +1590,9 @@ impl Agent {
 mod turn_usage;
 use turn_usage::turn_token_usage_after;
 /// Cap on tools listed in one late-MCP transcript announcement.
-const MAX_ANNOUNCED_MCP_TOOLS: usize = 32;
+const MAX_ANNOUNCED_MCP_TOOLS: usize = 8;
 
-/// Split a registry key `mcp__<server>__<tool>` into (server, tool).
-/// Server names cannot contain `__`, so the first separator is the split.
-fn split_mcp_dispatch_name(name: &str) -> (&str, &str) {
-    name.strip_prefix("mcp__")
-        .and_then(|rest| rest.split_once("__"))
-        .unwrap_or(("", name))
-}
-
-/// Stable header of the late-MCP transcript announcement; used to recognize
-/// earlier announcements when a session is restored.
+/// Stable heading of the late MCP transcript notice.
 const LATE_MCP_ANNOUNCEMENT_MARKER: &str = "New MCP tools are available.";
 
 /// Stable header of the late-skill transcript announcement; used to recognize

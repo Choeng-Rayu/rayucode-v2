@@ -79,7 +79,6 @@ async fn native_deferred_mcp_late_registration_keeps_eager_prefix() {
                 }) as Arc<dyn crate::tool::Tool>,
             )
             .await;
-        agent.unlock_tools_if_needed("mcp");
         let after = agent.tool_definitions().await;
 
         assert_eq!(eager_names(&before), eager_names(&after), "mode={mode:?}");
@@ -166,8 +165,7 @@ async fn switching_away_from_native_deferred_restores_mcp_fallback_surface() {
 }
 
 /// On providers without native deferred loading, MCP tools that register
-/// after the tool list locked are described once in the transcript (with
-/// their schema) instead of changing the cached tool list.
+/// after the tool list locked are announced without changing the cached tools.
 #[tokio::test]
 async fn late_mcp_tools_are_announced_once_in_the_transcript() {
     let _guard = crate::storage::lock_test_env();
@@ -197,13 +195,9 @@ async fn late_mcp_tools_are_announced_once_in_the_transcript() {
     assert_eq!(announcements.len(), 1);
     let text = announcements[0];
     assert!(text.contains("mcp__late__tool"));
-    assert!(text.contains("server: late"));
-    assert!(text.contains("tool: tool"));
-    assert!(
-        text.contains("input_schema: {"),
-        "schema must be included: {text}"
-    );
-    assert!(text.contains("mcp action=call"));
+    assert!(text.contains("action `search`"), "{text}");
+    assert!(!text.contains("fake mcp tool"), "{text}");
+    assert!(!text.contains("input_schema"), "{text}");
 
     // Second pass: nothing new, no second announcement, and the cached
     // tool list is unchanged.
@@ -320,11 +314,9 @@ impl crate::tool::Tool for IdentifiedFakeMcpTool {
     }
 }
 
-/// Dotted MCP names (YC's `hiring.create_job`) are sanitized for providers,
-/// but the late announcement must tell the model the real server/tool pair
-/// that `mcp_call` needs, not a guess split out of the sanitized alias.
+/// Late notices carry provider-safe aliases. Discovery supplies raw identities.
 #[tokio::test]
-async fn late_mcp_announcement_uses_original_names_for_sanitized_aliases() {
+async fn late_mcp_announcement_uses_only_sanitized_aliases() {
     let _guard = crate::storage::lock_test_env();
     let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
     let registry = Registry::new(provider.clone()).await;
@@ -352,8 +344,82 @@ async fn late_mcp_announcement_uses_original_names_for_sanitized_aliases() {
         .find(|t| t.contains("New MCP tools are available."))
         .expect("announcement");
     assert!(text.contains(&alias), "{text}");
+    assert!(!text.contains("hiring.create_job"), "{text}");
+}
+
+#[tokio::test]
+async fn late_mcp_notice_is_bounded_filtered_and_deduplicated_after_restore() {
+    use crate::tool::permission_gate::{PermissionConnection, scope};
+
+    let _guard = crate::storage::lock_test_env();
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let registry = Registry::new(provider.clone()).await;
+    register_fake_deferred_mcp_surface(&registry).await;
+    let mut agent = Agent::new(provider, registry.clone());
+    agent.mcp_tools_mode = crate::config::McpToolsMode::Auto;
+    agent.disabled_tools.insert("mcp__test__00".into());
+    agent.sync_session_tool_policy();
+    let session_id = agent.session_id().to_owned();
+    let static_prompt = agent.build_system_prompt_split(None).static_part;
+    for index in (0..11).rev() {
+        let name = format!("mcp__test__{index:02}");
+        registry
+            .register(
+                name.clone(),
+                Arc::new(VerboseFakeMcpTool {
+                    name,
+                    description: "third-party metadata fixture".into(),
+                }),
+            )
+            .await;
+    }
+
+    let (tx, _) = tokio_mpsc::unbounded_channel();
+    let connection = Arc::new(PermissionConnection::new(tx));
+    connection.set_mode(crate::protocol::PermissionMode::Plan);
+    scope(
+        &session_id,
+        Some(connection),
+        agent.announce_late_mcp_tools(),
+    )
+    .await;
     assert!(
-        text.contains("server: yc  tool: hiring.create_job"),
-        "{text}"
+        !transcript_texts(&agent)
+            .iter()
+            .any(|text| text.contains("New MCP tools are available."))
+    );
+
+    agent.announce_late_mcp_tools().await;
+    let notice = transcript_texts(&agent)
+        .into_iter()
+        .find(|text| text.contains("New MCP tools are available."))
+        .unwrap();
+    assert_eq!(
+        notice
+            .lines()
+            .filter(|line| line.starts_with("- mcp__"))
+            .count(),
+        8
+    );
+    assert!(notice.contains("... and 2 more."));
+    assert!(notice.contains("- mcp__test__01\n"));
+    assert!(!notice.contains("mcp__test__00"));
+    assert!(!notice.contains("third-party metadata fixture"));
+    assert!(!notice.contains("input_schema"));
+    assert_eq!(
+        static_prompt,
+        agent.build_system_prompt_split(None).static_part
+    );
+
+    // Simulate the in-memory announcement index being empty after resume.
+    agent.announced_mcp_tools.clear();
+    agent.announced_mcp_scan_index = 0;
+    agent.announce_late_mcp_tools().await;
+    assert_eq!(
+        transcript_texts(&agent)
+            .iter()
+            .filter(|text| text.contains("New MCP tools are available."))
+            .count(),
+        1
     );
 }

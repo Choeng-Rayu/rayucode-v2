@@ -549,7 +549,6 @@ async fn remote_connect_disconnect_reconnect_preserves_prompt_and_cache_baseline
                     "{}",
                     output.output
                 );
-                agent.unlock_tools_if_needed("mcp");
                 let tools = agent.tool_definitions().await;
                 assert_eq!(
                     eager_before,

@@ -312,17 +312,8 @@ pub struct Agent {
     /// to avoid cache invalidation when MCP tools arrive asynchronously.
     /// Cleared on compaction/reset.
     locked_tools: Option<Vec<ToolDefinition>>,
-    /// One-shot guard for the async MCP-registration race (#206).
-    ///
-    /// MCP servers connect on a background task and register `mcp__*` tools
-    /// seconds after the session starts (we deliberately do NOT block the first
-    /// turn on MCP connection, so the user can talk to the agent immediately).
-    /// The first turn therefore locks a snapshot without MCP tools. We allow
-    /// exactly one rebuild to pick them up — an intentional, one-time provider
-    /// prompt-cache miss. Once that rebuild happens (or we confirm there are no
-    /// MCP tools to wait for), this is set so the per-turn registry scan stops.
-    /// Reset whenever the tool list is intentionally unlocked.
-    mcp_late_register_resolved: bool,
+    /// Registry MCP revision represented by an explicit eager tool snapshot.
+    locked_mcp_revision: Option<u64>,
     /// Before/after token counts from the last context-limit auto-recovery,
     /// consumed when the turn loop announces the compaction to clients.
     last_recovery_compaction: Option<(u64, u64, usize)>,
@@ -511,7 +502,7 @@ impl Agent {
             last_usage: TokenUsage::default(),
             last_turn_rayu_credits: None,
             locked_tools: None,
-            mcp_late_register_resolved: false,
+            locked_mcp_revision: None,
             last_recovery_compaction: None,
             locked_tools_native_deferred: false,
             announced_mcp_tools: HashSet::new(),
@@ -856,7 +847,9 @@ impl Agent {
         self.last_usage = TokenUsage::default();
         self.last_turn_rayu_credits = None;
         self.locked_tools = None;
-        self.mcp_late_register_resolved = false;
+        self.locked_mcp_revision = None;
+        self.announced_mcp_tools.clear();
+        self.announced_mcp_scan_index = 0;
         self.rewind_undo_snapshot = None;
     }
 
@@ -968,7 +961,7 @@ impl Agent {
         self.kv_cache_monitor.reset();
         self.compaction_reinject_cache = None;
         self.locked_tools = None;
-        self.mcp_late_register_resolved = false;
+        self.locked_mcp_revision = None;
         self.provider_session_id = None;
         self.session.provider_session_id = None;
         self.session.save()?;
@@ -1398,7 +1391,7 @@ impl Agent {
             self.cache_tracker.reset();
             self.kv_cache_monitor.reset();
             self.locked_tools = None;
-            self.mcp_late_register_resolved = false;
+            self.locked_mcp_revision = None;
         }
 
         repaired

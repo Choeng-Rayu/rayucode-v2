@@ -154,25 +154,16 @@ pub(crate) fn custom(session: &str, name: &str) -> bool {
     config(session).is_some_and(|c| c.custom.iter().any(|t| t.name == name))
 }
 
-pub(crate) fn apply_definitions(
-    session: &str,
-    mut tools: Vec<ToolDefinition>,
-) -> Vec<ToolDefinition> {
-    if let Some(config) = config(session) {
-        let disabled: HashSet<_> = config.disabled.into_iter().collect();
-        for custom in config.custom {
-            tools.retain(|t| t.name != custom.name);
-            tools.push(ToolDefinition {
-                name: custom.name,
-                description: custom.description,
-                input_schema: custom.parameters,
-                defer_loading: false,
-            });
-        }
-        tools.retain(|t| !tool_name_is_disabled(&disabled, &t.name));
+pub(super) fn apply_definitions(config: &SessionToolConfig, tools: &mut Vec<ToolDefinition>) {
+    for custom in &config.custom {
+        tools.retain(|t| t.name != custom.name);
+        tools.push(ToolDefinition::new(
+            custom.name.clone(),
+            custom.description.clone(),
+            custom.parameters.clone(),
+        ));
     }
     tools.sort_by(|a, b| a.name.cmp(&b.name));
-    tools
 }
 
 pub(crate) fn wire_definitions(tools: Vec<ToolDefinition>) -> Vec<SessionToolDefinition> {

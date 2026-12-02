@@ -852,7 +852,10 @@ impl Agent {
                         }
                         let native_result = match tool_result {
                             Ok(output) => NativeToolResult::success(request_id, output.output),
-                            Err(e) => NativeToolResult::error(request_id, e.to_string()),
+                            Err(e) => NativeToolResult::error(
+                                request_id,
+                                Registry::provider_tool_error(self.session_id(), &e, &tools),
+                            ),
                         };
                         // Send result back to SDK bridge
                         if let Some(sender) = self.provider.native_result_sender() {
@@ -1292,7 +1295,6 @@ impl Agent {
                         wave_calls.into_iter().zip(wave_results)
                     {
                         crate::telemetry::record_tool_call();
-                        self.unlock_tools_if_needed(&tc.name);
                         logging::info(&format!(
                             "Tool finished: {} in {:.2}s",
                             tc.name,
@@ -1375,7 +1377,10 @@ impl Agent {
                                 if repeated_failures.record_failure(&tc.name, &tc.input) {
                                     stuck_loop_nudge_pending = true;
                                 }
-                                let error_msg = format!("Error: {}", e);
+                                let error_msg = format!(
+                                    "Error: {}",
+                                    Registry::provider_tool_error(self.session_id(), &e, &tools)
+                                );
                                 Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                                     session_id: self.session.id.clone(),
                                     message_id: message_id.clone(),
@@ -1472,7 +1477,7 @@ impl Agent {
                 // the tool itself later fails: it resets the malformed-round
                 // bound in handle_malformed_tool_round below.
                 executed_valid_call = true;
-                if let Err(err) = self.validate_tool_allowed(&tc.name) {
+                if let Err(err) = self.validate_provider_tool_call(&tc.name, &tools).await {
                     let err_msg = err.to_string();
                     logging::info(&format!(
                         "Tool '{}' rejected by session policy: {}",
@@ -1606,7 +1611,6 @@ impl Agent {
                 )
                 .await;
                 crate::telemetry::record_tool_call();
-                self.unlock_tools_if_needed(&tc.name);
                 let tool_elapsed = tool_start.elapsed();
                 logging::info(&format!(
                     "Tool finished: {} in {:.2}s",
@@ -1666,7 +1670,10 @@ impl Agent {
                             title: None,
                         }));
 
-                        let error_msg = format!("Error: {}", e);
+                        let error_msg = format!(
+                            "Error: {}",
+                            Registry::provider_tool_error(self.session_id(), &e, &tools)
+                        );
                         if trace {
                             eprintln!(
                                 "[trace] tool_exec_error name={} id={} {}",

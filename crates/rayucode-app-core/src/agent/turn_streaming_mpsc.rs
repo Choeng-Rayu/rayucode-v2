@@ -1080,7 +1080,10 @@ impl Agent {
                         }
                         let native_result = match tool_result {
                             Ok(output) => NativeToolResult::success(request_id, output.output),
-                            Err(e) => NativeToolResult::error(request_id, e.to_string()),
+                            Err(e) => NativeToolResult::error(
+                                request_id,
+                                Registry::provider_tool_error(self.session_id(), &e, &tools),
+                            ),
                         };
                         if let Some(sender) = self.provider.native_result_sender() {
                             // The provider can end its stream before the tool completes.
@@ -1774,7 +1777,6 @@ impl Agent {
                         for (wtc, (result, elapsed, interrupted)) in
                             wave_slice.iter().zip(wave_results)
                         {
-                            self.unlock_tools_if_needed(&wtc.name);
                             crate::session_metrics::record_activity(&self.session.id);
                             logging::info(&format!(
                                 "Tool finished: {} in {:.2}s",
@@ -1869,7 +1871,14 @@ impl Agent {
                                     if repeated_failures.record_failure(&wtc.name, &wtc.input) {
                                         stuck_loop_nudge_pending = true;
                                     }
-                                    let error_msg = format!("Error: {}", e);
+                                    let error_msg = format!(
+                                        "Error: {}",
+                                        Registry::provider_tool_error(
+                                            self.session_id(),
+                                            &e,
+                                            &tools
+                                        )
+                                    );
                                     let _ = event_tx.send(ServerEvent::ToolDone {
                                         tool_duration_ms: Some(elapsed.as_millis() as u64),
                                         id: wtc.id.clone(),
@@ -1968,7 +1977,7 @@ impl Agent {
                 // ToolResult error instead of aborting the turn so the model
                 // sees why the call was rejected and can recover without
                 // leaving an orphaned tool_use or triggering model failover.
-                if let Err(err) = self.validate_tool_allowed(&tc.name) {
+                if let Err(err) = self.validate_provider_tool_call(&tc.name, &tools).await {
                     let err_msg = err.to_string();
                     logging::info(&format!(
                         "Tool '{}' rejected by session policy: {}",
@@ -2171,8 +2180,6 @@ impl Agent {
                     }
                     outcome
                 };
-
-                self.unlock_tools_if_needed(&tc.name);
                 let tool_elapsed = tool_start.elapsed();
                 crate::session_metrics::record_activity(&self.session.id);
 
@@ -2229,7 +2236,10 @@ impl Agent {
                             if repeated_failures.record_failure(&tc.name, &tc.input) {
                                 stuck_loop_nudge_pending = true;
                             }
-                            let error_msg = format!("Error: {}", e);
+                            let error_msg = format!(
+                                "Error: {}",
+                                Registry::provider_tool_error(self.session_id(), &e, &tools)
+                            );
                             let _ = event_tx.send(ServerEvent::ToolDone {
                                 tool_duration_ms: Some(tool_start.elapsed().as_millis() as u64),
                                 id: tc.id.clone(),

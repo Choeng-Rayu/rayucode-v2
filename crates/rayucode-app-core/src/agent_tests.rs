@@ -2214,7 +2214,6 @@ async fn mcp_exposure_modes_select_eager_or_fixed_definitions() {
         .map(|tool| tool.name)
         .collect();
     assert_eq!(auto_deferred_names, stable_auto_names);
-    assert!(auto_deferred.mcp_late_register_resolved);
 }
 
 #[tokio::test]
@@ -2252,7 +2251,6 @@ async fn deferred_mcp_surface_ignores_late_per_tool_registration() {
         before, after,
         "fixed deferred surface must stay cache-stable"
     );
-    assert!(agent.mcp_late_register_resolved);
     assert!(!after.iter().any(|name| name.starts_with("mcp__")));
 }
 
@@ -2277,7 +2275,6 @@ async fn auto_mode_never_changes_the_tool_list_for_late_mcp_tools() {
             }) as Arc<dyn crate::tool::Tool>,
         )
         .await;
-    agent.unlock_tools_if_needed("mcp");
 
     let after = agent.tool_definitions().await;
     assert_eq!(
@@ -2285,7 +2282,6 @@ async fn auto_mode_never_changes_the_tool_list_for_late_mcp_tools() {
         serde_json::to_string(&after).unwrap(),
         "late MCP registration and the mcp tool must not change the cached tool list"
     );
-    assert!(agent.mcp_late_register_resolved);
 }
 
 /// Reproduction for #206: MCP tools that register on the registry *after* the
@@ -2353,81 +2349,53 @@ async fn mcp_tools_registered_after_lock_are_visible_to_agent() {
     );
 }
 
-/// The intentional, MCP-driven prompt-cache miss must happen at most ONCE per
-/// locked snapshot. After the first late-registered `mcp__*` tool is picked up
-/// (the one accepted miss), a *second* MCP tool that registers even later must
-/// NOT trigger another rebuild — otherwise a server that connects in waves would
-/// thrash the provider prompt cache. Guards the `mcp_late_register_resolved`
-/// one-shot flag (#206 follow-up).
 #[tokio::test]
-async fn mcp_late_registration_rebuild_happens_at_most_once() {
+async fn eager_mcp_tracks_each_catalog_change() {
     let _guard = crate::storage::lock_test_env();
     let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
     let registry = Registry::new(provider.clone()).await;
-    let mut agent = Agent::new(provider, registry);
-    // The late-registration rebuild (#206) only exists in explicit eager
-    // mode; every other mode keeps the tool list fixed for cache stability.
+    let mut agent = Agent::new(provider, registry.clone());
     agent.mcp_tools_mode = crate::config::McpToolsMode::Eager;
-
-    // First turn locks the snapshot with no MCP tools yet.
     let _ = agent.tool_definitions().await;
 
-    // First MCP tool arrives -> one accepted rebuild exposes it.
-    agent
-        .registry
-        .register(
-            "mcp__test__first".to_string(),
-            Arc::new(FakeMcpTool {
-                name: "mcp__test__first".to_string(),
-            }) as Arc<dyn crate::tool::Tool>,
-        )
-        .await;
-    let after_first = agent.tool_definitions().await;
-    assert!(
-        after_first.iter().any(|t| t.name == "mcp__test__first"),
-        "first late MCP tool must be picked up by the one accepted rebuild"
-    );
-    assert!(
-        agent.mcp_late_register_resolved,
-        "one-shot guard must latch after the accepted rebuild"
-    );
+    let first = "mcp__test__first";
+    let second = "mcp__test__second";
+    for name in [first, second] {
+        registry
+            .register(name.into(), Arc::new(FakeMcpTool { name: name.into() }))
+            .await;
+        assert!(
+            agent
+                .tool_definitions()
+                .await
+                .iter()
+                .any(|tool| tool.name == name)
+        );
+    }
+    let updated = || {
+        Arc::new(VerboseFakeMcpTool {
+            name: first.into(),
+            description: "updated tool".into(),
+        })
+    };
+    registry.register(first.into(), updated()).await;
+    let definitions = agent.tool_definitions().await;
+    let tool = definitions.iter().find(|tool| tool.name == first).unwrap();
+    assert_eq!(tool.description, "updated tool");
+    assert_eq!(tool.input_schema["properties"]["value"]["type"], "string");
 
-    // A SECOND MCP tool registers even later (server connected in a second
-    // wave). The one-shot guard means we do NOT rebuild again, so the snapshot
-    // stays cache-stable and this tool is intentionally not surfaced until the
-    // tool list is explicitly unlocked.
-    agent
-        .registry
-        .register(
-            "mcp__test__second".to_string(),
-            Arc::new(FakeMcpTool {
-                name: "mcp__test__second".to_string(),
-            }) as Arc<dyn crate::tool::Tool>,
-        )
-        .await;
-    let after_second = agent.tool_definitions().await;
-    let names: Vec<String> = after_second.iter().map(|t| t.name.clone()).collect();
-    assert!(
-        names.iter().any(|n| n == "mcp__test__first"),
-        "previously surfaced MCP tool must remain"
+    registry.register(first.into(), updated()).await;
+    assert_eq!(
+        serde_json::to_value(agent.tool_definitions().await).unwrap(),
+        serde_json::to_value(definitions).unwrap(),
     );
+    registry.unregister(second).await;
     assert!(
-        !names.iter().any(|n| n == "mcp__test__second"),
-        "second-wave MCP tool must NOT trigger a second cache-busting rebuild"
-    );
-
-    // An explicit unlock (e.g. the `mcp` reload tool) re-arms the one-shot guard
-    // and lets the next snapshot pick up everything currently registered.
-    agent.unlock_tools();
-    assert!(
-        !agent.mcp_late_register_resolved,
-        "explicit unlock must re-arm the one-shot guard"
-    );
-    let after_unlock = agent.tool_definitions().await;
-    let unlocked_names: Vec<String> = after_unlock.iter().map(|t| t.name.clone()).collect();
-    assert!(
-        unlocked_names.iter().any(|n| n == "mcp__test__second"),
-        "after explicit unlock, the second-wave MCP tool must finally surface"
+        !agent
+            .tool_definitions()
+            .await
+            .iter()
+            .any(|tool| tool.name == second)
     );
 }
 

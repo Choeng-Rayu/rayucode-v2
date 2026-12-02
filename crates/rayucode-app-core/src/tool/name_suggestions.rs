@@ -1,6 +1,54 @@
 use super::Registry;
 
+#[derive(Debug)]
+pub(crate) struct UnknownTool {
+    name: String,
+    message: String,
+}
+
+impl std::fmt::Display for UnknownTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UnknownTool {}
+
 impl Registry {
+    pub(crate) fn unknown_tool(session_id: &str, name: &str, available: &[&str]) -> anyhow::Error {
+        let mut message = format!("Unknown tool: {name}.");
+        let suggestions = Self::closest_tool_names(name, available);
+        if !suggestions.is_empty() {
+            message.push_str(&format!(" Did you mean: {}?", suggestions.join(", ")));
+        }
+        if available.contains(&"mcp") && super::mcp_search_available(session_id) {
+            message.push_str(
+                " Use MCP search (`mcp` with action `search`) to discover connected tools.",
+            );
+        } else if suggestions.is_empty() && !available.is_empty() {
+            message.push_str(" Check the tools provided for this request.");
+        }
+        UnknownTool {
+            name: name.to_owned(),
+            message,
+        }
+        .into()
+    }
+
+    /// Rerender a registry lookup error for the exact provider request.
+    pub(crate) fn provider_tool_error(
+        session_id: &str,
+        error: &anyhow::Error,
+        definitions: &[crate::message::ToolDefinition],
+    ) -> String {
+        if let Some(unknown) = error.downcast_ref::<UnknownTool>() {
+            let names: Vec<_> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+            Self::unknown_tool(session_id, &unknown.name, &names).to_string()
+        } else {
+            error.to_string()
+        }
+    }
+
     /// Suggest up to 3 available tool names that look similar to `name`.
     /// Uses cheap, dependency-free heuristics: case-insensitive equality,
     /// prefix/substring containment, then bounded edit distance. Helps the
@@ -12,6 +60,7 @@ impl Registry {
         }
         let mut scored: Vec<(usize, &str)> = available
             .iter()
+            .filter(|candidate| **candidate != name)
             .filter_map(|candidate| {
                 let hay = candidate.to_ascii_lowercase();
                 let score = if hay == needle {

@@ -219,6 +219,84 @@ async fn session_policy_applies_inside_scripts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sdk_callbacks_are_discoverable_and_use_their_owner() {
+    use crate::protocol::{ServerEvent, SessionToolConfig, SessionToolDefinition};
+
+    let session = "codemode-sdk-inventory";
+    let owner = "codemode-sdk-owner";
+    let registry = registry().await;
+    let _policy =
+        crate::tool::register_session_tool_policy(session, Some(HashSet::new()), HashSet::new());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let config = SessionToolConfig {
+        enabled: Some(vec!["codemode".into()]),
+        custom: ["echo_sdk", "shout", "hidden_sdk"]
+            .into_iter()
+            .map(|name| SessionToolDefinition {
+                name: name.into(),
+                description: format!("SDK callback {name}"),
+                parameters: json!({"type": "object"}),
+            })
+            .collect(),
+        disabled: vec!["hidden_sdk".into()],
+    };
+    super::super::sdk::configure(session, owner, config, tx).unwrap();
+
+    let execution = registry.execute(
+        "codemode",
+        json!({"code": "return { names: listTools().map(t => t.name), override: describeTool('shout').description, value: await tools.echo_sdk({}) };"}),
+        ctx(session),
+    );
+    let callback = async {
+        let Some(ServerEvent::ToolCall { call_id, name, .. }) = rx.recv().await else {
+            panic!("expected SDK callback");
+        };
+        assert_eq!(name, "echo_sdk");
+        super::super::sdk::complete(owner, session, &call_id, "callback-owned".into(), None)
+            .unwrap();
+    };
+    let (out, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(execution, callback)
+    })
+    .await
+    .expect("Codemode should dispatch the advertised callback");
+    let output = out.unwrap().output;
+    assert!(output.contains("SDK callback shout"), "{output}");
+    assert!(output.contains("callback-owned"), "{output}");
+    assert!(!output.contains("hidden_sdk"), "{output}");
+}
+
+#[tokio::test]
+async fn unknown_tools_suggest_only_available_names() {
+    let session = "unknown-tool-inventory";
+    let _policy =
+        crate::tool::register_session_tool_policy(session, None, HashSet::from(["shout".into()]));
+    let registry = registry().await;
+    registry
+        .register(
+            "side_panel".into(),
+            Arc::new(super::super::side_panel::SidePanelTool::new()),
+        )
+        .await;
+    let error = registry
+        .execute("lookupp", json!({}), ctx(session))
+        .await
+        .unwrap_err();
+    let nested = error.to_string();
+    assert!(nested.contains("Did you mean: lookup"), "{nested}");
+    for unavailable in ["shout", "side_panel", "MCP search"] {
+        assert!(!nested.contains(unavailable), "{nested}");
+    }
+    let provider = Registry::provider_tool_error(session, &error, &[]);
+    assert_eq!(provider, "Unknown tool: lookupp.");
+    let denied = registry
+        .execute("shout", json!({}), ctx(session))
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("is disabled"), "{denied}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn normal_session_hides_and_blocks_selfdev_tools_in_codemode() {
     let session = "codemode-selfdev-surface-test";
     let registry = registry().await;
