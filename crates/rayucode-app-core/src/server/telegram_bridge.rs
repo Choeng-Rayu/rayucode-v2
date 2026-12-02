@@ -167,6 +167,19 @@ impl Bridge {
         bridge.service().await
     }
 
+    fn sync_link_from_disk(&mut self, generation: uuid::Uuid) -> Result<bool> {
+        let Some(latest) = telegram_remote::load()?.filter(|link| {
+            link.generation == generation && !link.expired() && link.active_account()
+        }) else {
+            return Ok(false);
+        };
+        if self.link.selected != latest.selected {
+            self.link.selected = latest.selected;
+            self.model_choices.clear();
+        }
+        Ok(true)
+    }
+
     async fn service(&mut self) -> Result<()> {
         let (updates_tx, mut updates_rx) = mpsc::channel(1);
         let transport = Transport::new(self.link.mode.clone())?;
@@ -180,14 +193,8 @@ impl Bridge {
             tokio::select! {
                 result = &mut polling => return result,
                 _ = clock.tick() => {
-                    let Some(latest) = telegram_remote::load()?.filter(|link| {
-                        link.generation == generation && !link.expired() && link.active_account()
-                    }) else {
+                    if !self.sync_link_from_disk(generation)? {
                         return Ok(());
-                    };
-                    if self.link.selected != latest.selected {
-                        self.link.selected = latest.selected;
-                        self.model_choices.clear();
                     }
                     if self.album_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(900)) {
                         self.finish_album().await?;
@@ -202,12 +209,12 @@ impl Bridge {
                     }
                 }
                 Some(Batch { linked, updates, cursor, ack }) = updates_rx.recv() => {
-                    if !linked || !telegram_remote::load()?.is_some_and(|link| link.generation == generation) {
+                    if !linked || !self.sync_link_from_disk(generation)? {
                         return Ok(());
                     }
                     self.cursor = cursor;
                     for delivery in updates {
-                        if !telegram_remote::load()?.is_some_and(|link| link.generation == generation && link.active_account()) {
+                        if !self.sync_link_from_disk(generation)? {
                             return Ok(());
                         }
                         if delivery.id <= self.cursor.after {
