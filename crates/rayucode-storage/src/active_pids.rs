@@ -115,6 +115,16 @@ fn is_plain_file_name(session_id: &str) -> bool {
 /// other than the running one. `None` when the session is not live, is owned
 /// by this product, or its owner has exited (stale markers are ignored).
 pub fn session_owned_by_other_product(session_id: &str) -> Option<rayucode_core::product::Product> {
+    let product = session_owner_product(session_id)?;
+    if product == rayucode_core::product::Product::current() {
+        return None;
+    }
+    Some(product)
+}
+
+/// The product whose live process owns `session_id` (including the current
+/// product), or `None` when the session is not live or its owner exited.
+pub fn session_owner_product(session_id: &str) -> Option<rayucode_core::product::Product> {
     if !is_plain_file_name(session_id) {
         return None;
     }
@@ -123,10 +133,98 @@ pub fn session_owned_by_other_product(session_id: &str) -> Option<rayucode_core:
     let mut parts = raw.split_whitespace();
     let product = rayucode_core::product::Product::parse(parts.next()?)?;
     let pid = parts.next()?.parse::<u32>().ok()?;
-    if product == rayucode_core::product::Product::current() || !process_is_running(pid) {
+    if !process_is_running(pid) {
         return None;
     }
     Some(product)
+}
+
+/// Live `(session_id, product)` entries across all running product daemons.
+pub fn live_product_sessions() -> Vec<(String, rayucode_core::product::Product)> {
+    let Some(dir) = active_products_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(product) = session_owner_product(&name) {
+            out.push((name, product));
+        }
+    }
+    out
+}
+
+/// Directory storing per-product daemon socket metadata
+/// (`~/.rayu/product_sockets/<product>.json`). Kept separate from plain-text
+/// `active_products/<session_id>` so older binaries keep full compatibility
+/// while newer daemons can route cross-product Telegram turns and commands to
+/// whichever product daemon owns a live session.
+pub fn product_sockets_dir() -> Option<PathBuf> {
+    rayu_dir().ok().map(|d| d.join("product_sockets"))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProductSocketRecord {
+    product: String,
+    pid: u32,
+    socket_path: PathBuf,
+}
+
+/// Record the running product daemon's internal socket path in
+/// `~/.rayu/product_sockets/<product>.json` (0o700 dir, 0o600 file).
+pub fn register_product_socket(socket_path: &std::path::Path) {
+    let Some(dir) = product_sockets_dir() else {
+        return;
+    };
+    let product = rayucode_core::product::Product::current();
+    let path = dir.join(format!("{}.json", product.as_str()));
+    let record = ProductSocketRecord {
+        product: product.as_str().to_string(),
+        pid: std::process::id(),
+        socket_path: socket_path.to_path_buf(),
+    };
+    let _ = crate::write_json_secret(&path, &record);
+}
+
+/// Remove the running product's socket registry file if it is still owned by
+/// `expected_pid`, avoiding races with a replacement daemon.
+pub fn unregister_product_socket(expected_pid: u32) {
+    let Some(dir) = product_sockets_dir() else {
+        return;
+    };
+    let product = rayucode_core::product::Product::current();
+    let path = dir.join(format!("{}.json", product.as_str()));
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_str::<ProductSocketRecord>(&raw) else {
+        return;
+    };
+    if record.pid == expected_pid {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Resolve the live daemon socket path for `product`, if its registered PID is
+/// still alive and its socket path is reachable.
+pub fn product_socket_for(product: rayucode_core::product::Product) -> Option<PathBuf> {
+    let path = product_sockets_dir()?.join(format!("{}.json", product.as_str()));
+    let raw = std::fs::read_to_string(path).ok()?;
+    let record: ProductSocketRecord = serde_json::from_str(&raw).ok()?;
+    if rayucode_core::product::Product::parse(&record.product) != Some(product) {
+        return None;
+    }
+    if !process_is_running(record.pid) {
+        return None;
+    }
+    #[cfg(unix)]
+    if !record.socket_path.exists() {
+        return None;
+    }
+    Some(record.socket_path)
 }
 
 /// Remove every active-PID marker owned by `pid`, returning
@@ -630,6 +728,39 @@ mod tests {
         // Closing the session clears the marker.
         unregister_active_pid("session_shared");
         assert_eq!(session_owned_by_other_product("session_shared"), None);
+
+        rayucode_core::env::remove_var(RAYU_PRODUCT_ENV);
+        rayucode_core::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn product_socket_registry_tracks_live_owners_and_guards_pid() {
+        use rayucode_core::product::{Product, RAYU_PRODUCT_ENV};
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        rayucode_core::env::set_var("RAYU_HOME", temp.path());
+
+        let desktop_sock = temp.path().join("desktop with spaces").join("rayu.sock");
+        std::fs::create_dir_all(desktop_sock.parent().unwrap()).unwrap();
+        std::fs::write(&desktop_sock, "").unwrap();
+
+        rayucode_core::env::set_var(RAYU_PRODUCT_ENV, "desktop");
+        register_product_socket(&desktop_sock);
+        assert_eq!(
+            product_socket_for(Product::Desktop),
+            Some(desktop_sock.clone())
+        );
+
+        // Wrong PID must not clobber the active daemon's socket record.
+        unregister_product_socket(std::process::id().wrapping_add(1));
+        assert_eq!(
+            product_socket_for(Product::Desktop),
+            Some(desktop_sock.clone())
+        );
+
+        // Matching PID removes it cleanly.
+        unregister_product_socket(std::process::id());
+        assert_eq!(product_socket_for(Product::Desktop), None);
 
         rayucode_core::env::remove_var(RAYU_PRODUCT_ENV);
         rayucode_core::env::remove_var("RAYU_HOME");

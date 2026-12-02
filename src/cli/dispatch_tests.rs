@@ -439,3 +439,27 @@ fn shared_server_spawn_strips_implicit_run_tool_profile_only() {
         "owned temporary server keeps the run's coding profile"
     );
 }
+
+#[test]
+fn spawn_server_prefers_current_exe_for_non_cli_products_and_no_auto_update() {
+    let _guard = crate::storage::lock_test_env();
+    let current = std::env::current_exe().expect("current_exe");
+
+    // Explicit executable always wins.
+    let explicit = std::path::PathBuf::from("/tmp/custom-rayu-test-bin");
+    assert_eq!(
+        resolve_spawn_server_executable(Some(explicit.clone()), false),
+        Some(explicit)
+    );
+
+    // Non-CLI products (Desktop / VS Code) must spawn current_exe, never a stale shared-server.
+    crate::env::set_var(crate::product::RAYU_PRODUCT_ENV, "desktop");
+    assert_eq!(resolve_spawn_server_executable(None, false), Some(current.clone()));
+
+    // RAYU_NO_AUTO_UPDATE=1 also pins spawning to current_exe.
+    crate::env::remove_var(crate::product::RAYU_PRODUCT_ENV);
+    crate::env::set_var("RAYU_NO_AUTO_UPDATE", "1");
+    assert_eq!(resolve_spawn_server_executable(None, false), Some(current));
+
+    crate::env::remove_var("RAYU_NO_AUTO_UPDATE");
+}

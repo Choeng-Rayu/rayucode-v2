@@ -65,8 +65,6 @@ impl Agent {
         let mut repeated_failures = super::turn_loops::RepeatedFailureTracker::default();
         let mut stuck_loop_nudge_pending = false;
         let mut consecutive_malformed_tool_rounds = 0u32;
-        let mut turn_tool_calls = 0usize;
-        let mut todo_nudge_sent = false;
         let mut turn_rayu_credits = rayucode_message_types::RayuCreditsAccumulator::new();
         let mut pending_unpersisted_rayu_credits =
             rayucode_message_types::RayuCreditsAccumulator::new();

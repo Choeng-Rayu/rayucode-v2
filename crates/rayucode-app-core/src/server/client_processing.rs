@@ -471,6 +471,17 @@ pub(super) async fn start_processing_message(
                     .await
                 })
             };
+        let telegram_read_only_mode = if telegram_generation.is_some() {
+            match crate::tool::permission_modes::mode(&question_session) {
+                Some(
+                    mode @ (crate::protocol::PermissionMode::Plan
+                    | crate::protocol::PermissionMode::Orchestrator),
+                ) => Some(mode),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let turn = crate::telegram_remote::scope(
             telegram_session,
             telegram_generation,
@@ -487,12 +498,25 @@ pub(super) async fn start_processing_message(
                 crate::tool::permission_gate::observe_turn_mode(&question_session);
                 // Boxed so this extra async layer does not add another copy
                 // of the (large) turn future to the polling stack.
-                Box::pin(crate::tool::ask_user_question::scope(
-                    &question_session,
-                    question_client,
-                    turn,
-                ))
-                .await
+                if let Some(read_only_mode) = telegram_read_only_mode {
+                    Box::pin(crate::tool::permission_gate::scope_detached_with_mode(
+                        &question_session,
+                        Some(read_only_mode),
+                        crate::tool::ask_user_question::scope(
+                            &question_session,
+                            question_client,
+                            turn,
+                        ),
+                    ))
+                    .await
+                } else {
+                    Box::pin(crate::tool::ask_user_question::scope(
+                        &question_session,
+                        question_client,
+                        turn,
+                    ))
+                    .await
+                }
             },
         ))
         .catch_unwind()

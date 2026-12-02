@@ -81,11 +81,12 @@ static SECRET_HARDEN_STATE: LazyLock<Mutex<SecretHardenState>> =
 mod active_pids;
 pub use active_pids::{
     SessionCounts, SessionPresence, StreamingGuard, active_pids_dir, active_products_dir,
-    active_session_ids, find_active_session_id_by_pid, internal_pids_dir, mark_streaming,
-    prune_active_pids_owned_by, register_active_pid, session_counts, session_is_internal,
-    session_owned_by_other_product, session_presence, set_session_internal, streaming_pids_dir,
-    streaming_session_ids, unmark_streaming, unregister_active_pid, user_session_counts,
-    user_session_presence,
+    active_session_ids, find_active_session_id_by_pid, internal_pids_dir, live_product_sessions,
+    mark_streaming, product_socket_for, product_sockets_dir, prune_active_pids_owned_by,
+    register_active_pid, register_product_socket, session_counts, session_is_internal,
+    session_owned_by_other_product, session_owner_product, session_presence, set_session_internal,
+    streaming_pids_dir, streaming_session_ids, unmark_streaming, unregister_active_pid,
+    unregister_product_socket, user_session_counts, user_session_presence,
 };
 
 mod session_lease;

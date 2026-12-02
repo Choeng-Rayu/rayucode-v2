@@ -12,8 +12,11 @@
 //!   network failures, 5xx and proxy 403 keep it, because logging the user
 //!   out over a transient blip is worse than retrying.
 
+use rayucode_core::product::Product;
+
 use super::session::{
-    RayuSession, clear_session, is_access_token_expired, now_ms, read_session, write_session,
+    RayuSession, clear_session_for, find_session_for_account, is_access_token_expired, now_ms,
+    read_session, read_session_for, write_session_for,
 };
 use super::urls::api_base;
 
@@ -42,13 +45,20 @@ pub async fn access_token() -> Option<String> {
 /// session and that token is returned without a network round trip.
 /// Never panics and never logs token material.
 pub async fn refresh_access_token(stale: Option<&str>) -> Option<String> {
-    refresh_matching_account(stale, None).await
+    refresh_matching_account(Product::current(), stale, None).await
 }
 
-/// Obtain or renew the credential only while the selected account still owns
-/// the profile. Telegram links are bound to the account present at pairing.
-pub(crate) async fn telegram_access_token(account: i64, rejected: Option<&str>) -> Option<String> {
-    let session = read_session().filter(|session| session.user.id == account)?;
+/// Obtain or renew the credential for `account` across installed products
+/// (preferring `preferred`, e.g. the product that created the Telegram link).
+/// Telegram links are bound to the account present at pairing, while CLI,
+/// Desktop, and VS Code store their Rayu sign-ins in separate per-product
+/// auth files.
+pub(crate) async fn telegram_access_token(
+    account: i64,
+    preferred: Option<Product>,
+    rejected: Option<&str>,
+) -> Option<String> {
+    let (product, session) = find_session_for_account(account, preferred)?;
     if session.access_token.is_empty() {
         return None;
     }
@@ -56,15 +66,20 @@ pub(crate) async fn telegram_access_token(account: i64, rejected: Option<&str>) 
         return Some(session.access_token);
     }
     refresh_matching_account(
+        product,
         Some(rejected.unwrap_or(&session.access_token)),
         Some(account),
     )
     .await
 }
 
-async fn refresh_matching_account(stale: Option<&str>, account: Option<i64>) -> Option<String> {
+async fn refresh_matching_account(
+    product: Product,
+    stale: Option<&str>,
+    account: Option<i64>,
+) -> Option<String> {
     let matching_session =
-        || read_session().filter(|session| account.is_none_or(|id| session.user.id == id));
+        || read_session_for(product).filter(|session| account.is_none_or(|id| session.user.id == id));
     let session = matching_session()?;
     if let Some(token) = newer_file_token(&session, stale) {
         return Some(token);
@@ -75,7 +90,7 @@ async fn refresh_matching_account(stale: Option<&str>, account: Option<i64>) -> 
     if let Some(token) = newer_file_token(&session, stale) {
         return Some(token);
     }
-    let token = do_refresh(session).await?;
+    let token = do_refresh(product, session).await?;
     if account.is_some() {
         matching_session().filter(|session| session.access_token == token)?;
     }
@@ -96,8 +111,8 @@ fn newer_file_token(session: &RayuSession, stale: Option<&str>) -> Option<String
 /// Has the stored session moved on since `session` was read? A refresh is an
 /// async round trip and the file can be rewritten meanwhile; in that case the
 /// result must NOT overwrite the newer sign-in.
-fn session_still_current(session: &RayuSession) -> Option<RayuSession> {
-    let latest = read_session()?;
+fn session_still_current(product: Product, session: &RayuSession) -> Option<RayuSession> {
+    let latest = read_session_for(product)?;
     if latest.refresh_token != session.refresh_token {
         return None;
     }
@@ -114,25 +129,30 @@ struct RefreshResponse {
     expires_at: i64,
 }
 
-async fn do_refresh(session: RayuSession) -> Option<String> {
+async fn do_refresh(product: Product, session: RayuSession) -> Option<String> {
     if session.refresh_token.is_empty() {
         // Only drop the file we actually read — never a session another
         // sign-in wrote in the meantime.
-        if session_still_current(&session).is_some() {
-            clear_session();
+        if session_still_current(product, &session).is_some() {
+            clear_session_for(product);
         }
         return None;
     }
+    let client_header = if product == Product::current() {
+        super::client_product()
+    } else {
+        super::product_wire_id(product)
+    };
     let response = super::http_client()
         .post(format!("{}/cli/refresh", api_base()))
         // Product attribution rides a header, never the body: the backend's
         // strict DTO rejects unknown body fields with 400, and a 400 here is
         // treated as a definitive refusal that clears the session.
-        .header("x-rayu-client", super::client_product())
+        .header("x-rayu-client", client_header)
         .json(&serde_json::json!({ "refreshToken": session.refresh_token }))
         .send()
         .await;
-    let current = session_still_current(&session);
+    let current = session_still_current(product, &session);
     let response = match response {
         Ok(response) => response,
         // Offline/timeout: keep the session; the token may work next try.
@@ -141,12 +161,12 @@ async fn do_refresh(session: RayuSession) -> Option<String> {
     if !response.status().is_success() {
         if current.is_none() {
             // Another sign-in landed mid-flight; its tokens win.
-            return read_session().map(|latest| latest.access_token);
+            return read_session_for(product).map(|latest| latest.access_token);
         }
         // 403 is deliberately NOT definitive: the refresh controller never
         // returns one, so it more likely came from a proxy/WAF in front.
         if matches!(response.status().as_u16(), 400 | 401) {
-            clear_session();
+            clear_session_for(product);
         }
         return None;
     }
@@ -159,11 +179,11 @@ async fn do_refresh(session: RayuSession) -> Option<String> {
         return None;
     }
     let Some(mut current) = current else {
-        return read_session().map(|latest| latest.access_token);
+        return read_session_for(product).map(|latest| latest.access_token);
     };
     current.access_token = data.access_token;
     current.refresh_token = data.refresh_token;
     current.expires_at = data.expires_at;
-    write_session(&current).ok()?;
+    write_session_for(product, &current).ok()?;
     Some(current.access_token)
 }

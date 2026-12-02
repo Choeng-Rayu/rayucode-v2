@@ -232,10 +232,11 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                     crate::env::set_var("RAYU_NON_INTERACTIVE", "1");
                     tokio::time::timeout(
                         std::time::Duration::from_secs(30),
-                        spawn_server(
+                        spawn_server_with_executable(
                             &args.provider,
                             args.model.as_deref(),
                             args.provider_profile.as_deref(),
+                            Some(std::env::current_exe()?),
                         ),
                     )
                     .await
@@ -253,12 +254,14 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                     anyhow::bail!("`rayu api-bridge --stdio` is only supported on Unix platforms");
                 }
             }
-            // Start the daemon best-effort so SDK users have a working socket;
-            // continue if a usable daemon already holds the runtime dir.
-            if let Err(error) = spawn_server(
+            // Start the daemon best-effort using this exact binary so the
+            // harness bridge and daemon never diverge across stale shared-server
+            // symlinks; continue if a usable daemon already holds the runtime dir.
+            if let Err(error) = spawn_server_with_executable(
                 &args.provider,
                 args.model.as_deref(),
                 args.provider_profile.as_deref(),
+                std::env::current_exe().ok(),
             )
             .await
             {
@@ -1485,6 +1488,34 @@ fn apply_spawn_server_env(
 ///
 /// Split out so the contract with `Command::Serve` is testable without
 /// starting a process.
+fn should_prefer_current_exe_for_server_spawn() -> bool {
+    if crate::product::Product::current() != crate::product::Product::Cli {
+        return true;
+    }
+    matches!(
+        std::env::var("RAYU_NO_AUTO_UPDATE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn resolve_spawn_server_executable(
+    explicit: Option<std::path::PathBuf>,
+    client_requested_selfdev: bool,
+) -> Option<std::path::PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path);
+    }
+    if should_prefer_current_exe_for_server_spawn() {
+        return std::env::current_exe().ok();
+    }
+    build::shared_server_update_candidate(client_requested_selfdev)
+        .map(|(path, _)| path)
+        .or_else(|| std::env::current_exe().ok())
+}
+
 fn serve_subcommand_args(lifetime: ServerLifetime, owner_pid: u32) -> Vec<String> {
     let mut args = vec!["serve".to_string()];
     if lifetime == ServerLifetime::OwnedByThisProcess {
@@ -1540,11 +1571,7 @@ async fn spawn_server_with_lifetime(
         )),
     }
     let client_requested_selfdev = selfdev::client_selfdev_requested();
-    let exe = executable
-        .or_else(|| {
-            build::shared_server_update_candidate(client_requested_selfdev).map(|(path, _)| path)
-        })
-        .or_else(|| std::env::current_exe().ok())
+    let exe = resolve_spawn_server_executable(executable, client_requested_selfdev)
         .ok_or_else(|| anyhow::anyhow!("Could not determine executable path for server spawn"))?;
     let mut cmd = ProcessCommand::new(&exe);
     apply_spawn_server_env(

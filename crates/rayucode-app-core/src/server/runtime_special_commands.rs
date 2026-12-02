@@ -1350,9 +1350,20 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                         };
                         let expired = link.expired();
                         let active_account = link.active_account();
-                        let bridge_warning = if !bridge_running {
+                        let effective_bridge_running = bridge_running && active_account && !expired;
+                        let bridge_warning = if !active_account {
                             Some(
-                                "Telegram polling bridge is inactive on this daemon socket. Restart the shared daemon so incoming Telegram messages and QR pairing complete automatically."
+                                "The linked Rayu account is signed out. Sign in with the linked Rayu account to resume Telegram polling."
+                                    .to_string(),
+                            )
+                        } else if expired {
+                            Some(
+                                "Telegram pairing expired. Start a new pairing link to connect."
+                                    .to_string(),
+                            )
+                        } else if !bridge_running {
+                            Some(
+                                "Telegram polling bridge is inactive on this daemon socket. Restart the daemon so incoming Telegram messages and QR pairing complete automatically."
                                     .to_string(),
                             )
                         } else {
@@ -1373,7 +1384,7 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                             "auth_path": auth_path,
                             "uninstall_enabled": uninstall_enabled,
                             "pending_approvals_count": pending_count,
-                            "bridge_running": bridge_running,
+                            "bridge_running": effective_bridge_running,
                             "bridge_warning": bridge_warning,
                         })
                     }

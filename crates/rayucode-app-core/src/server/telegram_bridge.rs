@@ -33,6 +33,13 @@ pub(super) async fn run(socket: PathBuf, sessions: SessionAgents, server_name: S
                 BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
                 return Ok(());
             };
+            if link.expired() || !link.active_account() {
+                // Never hold `telegram-remote.poll.lock` when this daemon
+                // cannot authenticate for the active link (or pairing expired),
+                // so a signed-in product daemon can take leadership promptly.
+                BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
+                return Ok(());
+            }
             let Some(_leader) = telegram_remote::claim_polling()? else {
                 BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
                 return Ok(());
@@ -51,14 +58,20 @@ pub(super) async fn run(socket: PathBuf, sessions: SessionAgents, server_name: S
     }
 }
 
-/// True when a Telegram polling loop is active either inside this daemon process
-/// or in another daemon sharing the same `RAYU_HOME` (indicated by the advisory
-/// `telegram-remote.poll.lock` file being held).
+/// True when a Telegram polling loop is actively polling either inside this
+/// daemon process or in another daemon sharing the same `RAYU_HOME` (indicated
+/// by the advisory `telegram-remote.poll.lock` file being held).
 pub(super) fn is_polling_active_or_spawned() -> bool {
-    if BRIDGE_POLLING_ACTIVE.load(Ordering::Relaxed) || BRIDGE_TASK_SPAWNED.load(Ordering::Relaxed) {
+    if BRIDGE_POLLING_ACTIVE.load(Ordering::Relaxed) {
         return true;
     }
-    matches!(telegram_remote::claim_polling(), Ok(None))
+    if matches!(telegram_remote::claim_polling(), Ok(None)) {
+        return true;
+    }
+    // When no link is configured yet, report true if the background poller task
+    // is alive and ready to claim leadership as soon as pairing begins.
+    let has_configured_link = telegram_remote::load().ok().flatten().is_some();
+    !has_configured_link && BRIDGE_TASK_SPAWNED.load(Ordering::Relaxed)
 }
 
 struct Bridge {
@@ -240,7 +253,11 @@ impl Bridge {
                             Ok(Ok(())) => {}
                             Ok(Err(error)) => {
                                 crate::logging::warn(&format!("Telegram turn: {error}"));
-                                let _ = self.transport.send(chat, "The Telegram turn ended early. Check the local Rayu session.", None).await;
+                                let detail = turn::sanitize_error_for_telegram(&error.to_string());
+                                let _ = self
+                                    .transport
+                                    .send(chat, &format!("Telegram turn failed: {detail}"), None)
+                                    .await;
                             }
                             Err(error) => crate::logging::warn(&format!("Telegram turn task ended: {error}")),
                         }
@@ -491,6 +508,7 @@ impl Bridge {
             let _ = telegram_remote::replace(Some(self.link.generation), None);
             super::lifecycle::drain_session_saves_before_exit().await;
             let _ = crate::registry::unregister_server(&self.server_name).await;
+            crate::storage::unregister_product_socket(std::process::id());
             super::socket::cleanup_socket_pair(&self.socket);
             super::socket::cleanup_held_daemon_lock();
             std::process::exit(0);
@@ -587,15 +605,53 @@ impl Bridge {
         Ok(())
     }
 
+    async fn resolve_session_socket(&self, session_id: &str) -> PathBuf {
+        if self.sessions.read().await.contains_key(session_id) {
+            return self.socket.clone();
+        }
+        if let Some(owner) = crate::storage::session_owner_product(session_id)
+            && owner != rayucode_core::product::Product::current()
+            && let Some(remote_socket) = crate::storage::product_socket_for(owner)
+        {
+            return remote_socket;
+        }
+        self.socket.clone()
+    }
+
+    async fn resolve_session_working_dir(&self, session_id: &str) -> Option<PathBuf> {
+        if let Some(agent) = self.sessions.read().await.get(session_id).cloned()
+            && let Ok(guard) = agent.try_lock()
+            && let Some(dir) = guard.working_dir()
+        {
+            return Some(PathBuf::from(dir));
+        }
+        let id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::session::Session::load_startup_stub(&id)
+                .ok()
+                .and_then(|session| session.working_dir.map(PathBuf::from))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn eligible(&self, id: &str) -> bool {
         if !safe_session_id(id) {
             return false;
         }
         let agent = self.sessions.read().await.get(id).cloned();
-        if let Some(agent) = agent
-            && let Ok(agent) = agent.try_lock()
+        if let Some(agent) = agent {
+            if let Ok(agent) = agent.try_lock() {
+                return SessionRow::new(agent.session_for_history(), true).is_some();
+            }
+            // Busy mid-turn unsaved session: never reject just because try_lock contended.
+            return !crate::storage::session_is_internal(id);
+        }
+        if crate::storage::session_owner_product(id).is_some()
+            && !crate::storage::session_is_internal(id)
         {
-            return SessionRow::new(agent.session_for_history(), true).is_some();
+            return true;
         }
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -670,17 +726,33 @@ impl Bridge {
             "running"
         };
         let target = self.selected_agent().await;
-        let current_model = target
-            .as_ref()
-            .and_then(|agent| agent.try_lock().ok())
-            .map(|agent| {
-                format!(
-                    "\nProvider: {}\nModel: {}",
-                    agent.provider_name(),
-                    agent.provider_model()
-                )
-            })
-            .unwrap_or_default();
+        let current_model = if let Some(agent) = target.as_ref() {
+            agent
+                .try_lock()
+                .ok()
+                .map(|agent| {
+                    format!(
+                        "\nProvider: {}\nModel: {}",
+                        agent.provider_name(),
+                        agent.provider_model()
+                    )
+                })
+                .unwrap_or_default()
+        } else if let Some(selected_id) = self.link.selected.as_deref() {
+            let socket = self.resolve_session_socket(selected_id).await;
+            match turn::fetch_remote_session_info(&socket, selected_id).await {
+                Ok(info) => match (info.provider_name, info.provider_model) {
+                    (Some(provider), Some(model)) => {
+                        format!("\nProvider: {provider}\nModel: {model}")
+                    }
+                    (None, Some(model)) => format!("\nModel: {model}"),
+                    _ => String::new(),
+                },
+                Err(_) => String::new(),
+            }
+        } else {
+            String::new()
+        };
         self.say(chat, &format!("Rayu is linked.\nSession: {selected}\nTelegram turn: {state}{current_model}\nDevice: rayu-{device}", device = self.link.generation.simple())).await
     }
 
@@ -691,22 +763,35 @@ impl Bridge {
         self.sessions.read().await.get(selected).cloned()
     }
 
-    async fn models(&mut self, chat: i64, provider: Option<&str>) -> Result<()> {
-        let Some(agent) = self.selected_agent().await else {
-            return self
-                .say(
-                    chat,
-                    "Select an open session with /sessions to change its model.",
-                )
-                .await;
+    async fn load_selected_model_state(
+        &self,
+    ) -> std::result::Result<(String, Vec<rayucode_provider_core::ModelRoute>), String> {
+        let Some(selected) = self.link.selected.as_deref() else {
+            return Err("Select an open session with /sessions to change its model.".into());
         };
-        let (current, mut routes) = match agent.try_lock() {
-            Ok(agent) => (agent.provider_model(), agent.model_routes()),
-            Err(_) => {
-                return self
-                    .say(chat, "The session is busy. Try again after the turn.")
-                    .await;
-            }
+        if let Some(agent) = self.selected_agent().await {
+            return match agent.try_lock() {
+                Ok(agent) => Ok((agent.provider_model(), agent.model_routes())),
+                Err(_) => Err("The session is busy. Try again after the turn.".into()),
+            };
+        }
+        let socket = self.resolve_session_socket(selected).await;
+        match turn::fetch_remote_session_info(&socket, selected).await {
+            Ok(info) => Ok((
+                info.provider_model.unwrap_or_else(|| "default".into()),
+                info.available_model_routes,
+            )),
+            Err(error) => Err(format!(
+                "Could not inspect the selected session: {}",
+                turn::sanitize_error_for_telegram(&error.to_string())
+            )),
+        }
+    }
+
+    async fn models(&mut self, chat: i64, provider: Option<&str>) -> Result<()> {
+        let (current, mut routes) = match self.load_selected_model_state().await {
+            Ok(data) => data,
+            Err(message) => return self.say(chat, &message).await,
         };
         routes.retain(|route| route.available);
         let providers = provider == Some("");
@@ -749,20 +834,13 @@ impl Bridge {
     }
 
     async fn model(&self, chat: i64, name: &str) -> Result<()> {
-        let Some(agent) = self.selected_agent().await else {
-            return self.say(chat, "Select an open session first.").await;
+        let (_, routes) = match self.load_selected_model_state().await {
+            Ok(data) => data,
+            Err(message) => return self.say(chat, &message).await,
         };
-        let route = match agent.try_lock() {
-            Ok(agent) => agent
-                .model_routes()
-                .into_iter()
-                .find(|route| route.available && route.model == name),
-            Err(_) => {
-                return self
-                    .say(chat, "The session is busy. Try again after the turn.")
-                    .await;
-            }
-        };
+        let route = routes
+            .into_iter()
+            .find(|route| route.available && route.model == name);
         if let Some(route) = route {
             self.apply_route(
                 chat,
@@ -783,20 +861,32 @@ impl Bridge {
         chat: i64,
         selection: crate::provider::RouteSelection,
     ) -> Result<()> {
-        let Some(agent) = self.selected_agent().await else {
+        let Some(selected) = self.link.selected.as_deref() else {
             return self.say(chat, "Select an open session first.").await;
         };
-        let status = match agent.try_lock() {
-            Ok(mut agent) => match agent.set_route_selection(&selection) {
-                Ok(()) => {
-                    agent.reset_provider_session();
-                    format!("Model: {}", agent.provider_model())
-                }
-                Err(_) => {
-                    "This route is unavailable. Use /connect to configure providers locally.".into()
-                }
-            },
-            Err(_) => "The session is busy. Try again after the turn.".into(),
+        if let Some(agent) = self.selected_agent().await {
+            let status = match agent.try_lock() {
+                Ok(mut agent) => match agent.set_route_selection(&selection) {
+                    Ok(()) => {
+                        agent.reset_provider_session();
+                        format!("Model: {}", agent.provider_model())
+                    }
+                    Err(_) => {
+                        "This route is unavailable. Use /connect to configure providers locally."
+                            .into()
+                    }
+                },
+                Err(_) => "The session is busy. Try again after the turn.".into(),
+            };
+            return self.say(chat, &status).await;
+        }
+        let socket = self.resolve_session_socket(selected).await;
+        let status = match turn::set_remote_route(&socket, selected, selection).await {
+            Ok(model) => format!("Model: {model}"),
+            Err(error) => format!(
+                "Could not switch model: {}",
+                turn::sanitize_error_for_telegram(&error.to_string())
+            ),
         };
         self.say(chat, &status).await
     }
@@ -925,10 +1015,20 @@ impl Bridge {
         self.question_events = Some(question_rx);
         let transport = Transport::new(self.link.mode.clone())?;
         let generation = self.link.generation;
-        let socket = self.socket.clone();
+        let socket = self.resolve_session_socket(&session).await;
+        let working_dir = self.resolve_session_working_dir(&session).await;
         self.outbound.spawn(async move {
             turn::run(
-                &socket, &transport, chat, generation, session, content, images, rx, question_tx,
+                &socket,
+                &transport,
+                chat,
+                generation,
+                session,
+                content,
+                images,
+                rx,
+                question_tx,
+                working_dir,
             )
             .await
         });
@@ -1100,7 +1200,50 @@ impl SessionRow {
     }
 }
 
+fn product_badge(product: rayucode_core::product::Product) -> &'static str {
+    match product {
+        rayucode_core::product::Product::Desktop => "Desktop",
+        rayucode_core::product::Product::Vscode => "VS Code",
+        rayucode_core::product::Product::Cli => "CLI",
+    }
+}
+
 fn recent_rows(mut rows: Vec<SessionRow>) -> Result<Vec<SessionRow>> {
+    let live_products: HashMap<String, rayucode_core::product::Product> =
+        crate::storage::live_product_sessions()
+            .into_iter()
+            .filter(|(id, _)| safe_session_id(id) && !crate::storage::session_is_internal(id))
+            .collect();
+
+    // Ensure sessions live in other product daemons (including newly opened
+    // unsaved Desktop/VS Code sessions) appear in /sessions even before their
+    // first disk flush.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for (id, product) in &live_products {
+        if rows.iter().any(|row| row.id == *id) {
+            continue;
+        }
+        let badge = product_badge(*product);
+        if let Ok(session) = crate::session::Session::load_startup_stub(id)
+            && let Some(mut row) = SessionRow::new(&session, true)
+        {
+            if *product != rayucode_core::product::Product::current() {
+                row.title = format!("[{badge}] {}", row.title).chars().take(180).collect();
+            }
+            rows.push(row);
+        } else {
+            rows.push(SessionRow {
+                id: id.clone(),
+                title: format!("[{badge}] {id}"),
+                cwd: String::new(),
+                attached: true,
+                status: "active".into(),
+                started_at: now_ms.max(0),
+                updated_at: now_ms,
+            });
+        }
+    }
+
     let directory = crate::storage::rayu_dir()?.join("sessions");
     if let Ok(entries) = std::fs::read_dir(directory) {
         let mut entries: Vec<_> = entries
@@ -1121,8 +1264,14 @@ fn recent_rows(mut rows: Vec<SessionRow>) -> Result<Vec<SessionRow>> {
                 .filter(|id| safe_session_id(id))
                 && !rows.iter().any(|row| row.id == id)
                 && let Ok(session) = crate::session::Session::load_startup_stub(id)
-                && let Some(row) = SessionRow::new(&session, false)
+                && let Some(mut row) = SessionRow::new(&session, live_products.contains_key(id))
             {
+                if let Some(product) = live_products.get(id)
+                    && *product != rayucode_core::product::Product::current()
+                {
+                    let badge = product_badge(*product);
+                    row.title = format!("[{badge}] {}", row.title).chars().take(180).collect();
+                }
                 rows.push(row);
             }
         }
@@ -1133,11 +1282,7 @@ fn recent_rows(mut rows: Vec<SessionRow>) -> Result<Vec<SessionRow>> {
 }
 
 fn safe_session_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 56
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+    rayucode_base::telegram::remote::is_valid_session_id(id)
 }
 
 struct Batch {

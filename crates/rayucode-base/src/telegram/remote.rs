@@ -14,8 +14,22 @@ const MAX_IMAGE: usize = 10 * 1024 * 1024;
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Mode {
-    Hosted { account: i64 },
+    Hosted {
+        account: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_product: Option<String>,
+    },
     BotFather { token: String, bot_id: i64 },
+}
+
+/// Canonical session ID validation shared by Telegram session selection and
+/// remote bridge eligibility checks.
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
 pub struct Transport {
@@ -200,11 +214,19 @@ impl Transport {
         path: &str,
         configure: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
-        let Mode::Hosted { account } = self.mode else {
+        let Mode::Hosted {
+            account,
+            auth_product,
+        } = &self.mode
+        else {
             bail!("Rayu account link required");
         };
+        let account = *account;
+        let preferred = auth_product
+            .as_deref()
+            .and_then(rayucode_core::product::Product::parse);
         let url = format!("{}{path}", rayu::api_base().trim_end_matches('/'));
-        let token = rayu::telegram_access_token(account, None)
+        let token = rayu::telegram_access_token(account, preferred, None)
             .await
             .ok_or_else(|| {
                 anyhow::anyhow!("Sign in with the linked Rayu account using rayu login rayu")
@@ -214,7 +236,8 @@ impl Transport {
         };
         let response = send(&token).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            && let Some(renewed) = rayu::telegram_access_token(account, Some(&token)).await
+            && let Some(renewed) =
+                rayu::telegram_access_token(account, preferred, Some(&token)).await
         {
             return send(&renewed).await;
         }

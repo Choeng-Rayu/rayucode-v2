@@ -102,9 +102,15 @@ impl Link {
     }
 
     pub(crate) fn active_account(&self) -> bool {
-        match self.mode {
-            Mode::Hosted { account } => {
-                crate::rayu::read_session().is_some_and(|session| session.user.id == account)
+        match &self.mode {
+            Mode::Hosted {
+                account,
+                auth_product,
+            } => {
+                let preferred = auth_product
+                    .as_deref()
+                    .and_then(rayucode_core::product::Product::parse);
+                crate::rayu::find_session_for_account(*account, preferred).is_some()
             }
             Mode::BotFather { .. } => true,
         }
@@ -304,7 +310,11 @@ pub async fn hosted_pairing_with_code(replace_existing: bool) -> Result<(Link, S
         .context("Sign in locally with rayu login rayu before pairing the hosted bot.")?
         .user
         .id;
-    let transport = Transport::new(Mode::Hosted { account })?;
+    let auth_product = Some(rayucode_core::product::Product::current().as_str().to_string());
+    let transport = Transport::new(Mode::Hosted {
+        account,
+        auth_product,
+    })?;
     if transport.link().await?.linked {
         if !replace_existing {
             bail!(
@@ -409,11 +419,7 @@ pub fn disconnect_local(link: &Link) -> Result<()> {
 pub fn select_session(session_id: &str) -> Result<Link> {
     let trimmed = session_id.trim();
     anyhow::ensure!(
-        !trimmed.is_empty()
-            && trimmed.len() <= 128
-            && trimmed
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+        rayucode_base::telegram::remote::is_valid_session_id(trimmed),
         "Invalid session ID `{trimmed}`"
     );
     let _setup = claim_setup()?;
@@ -489,7 +495,10 @@ mod tests {
             token: String::new(),
             bot_id: 123,
         };
-        let hosted = Mode::Hosted { account: 42 };
+        let hosted = Mode::Hosted {
+            account: 42,
+            auth_product: None,
+        };
         let cursor = Cursor {
             generation: uuid::Uuid::new_v4(),
             after: 800_000,
@@ -504,5 +513,45 @@ mod tests {
         assert_eq!(reset.after, 0);
         assert_eq!(reset.generation, cursor.generation);
         assert_eq!(cursor.for_poll(&hosted, new_poll).after, 800_000);
+    }
+
+    #[test]
+    fn file_backed_tickets_are_single_use_and_reject_traversal() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let mut link = Link::new(
+            "test_bot".into(),
+            Mode::BotFather {
+                token: "123:abc".into(),
+                bot_id: 123,
+            },
+        );
+        link.owner = Some(999);
+        assert!(replace(None, Some(&link)).unwrap());
+
+        let long_session = format!("sess_{}", "a".repeat(80));
+        assert!(rayucode_base::telegram::remote::is_valid_session_id(&long_session));
+
+        let issued = ticket(&long_session, link.generation);
+        // Wrong session consumes/rejects.
+        let mut wrong = Some(issued.clone());
+        assert!(take_ticket(&mut wrong, "other_session").is_err());
+
+        // Fresh ticket succeeds once, then replay fails.
+        let issued2 = ticket(&long_session, link.generation);
+        let mut reminder = Some(issued2.clone());
+        assert_eq!(take_ticket(&mut reminder, &long_session).unwrap(), Some(link.generation));
+        assert!(reminder.is_none());
+
+        let mut replay = Some(issued2);
+        assert!(take_ticket(&mut replay, &long_session).is_err());
+
+        // Path traversal in ticket string is rejected before hitting disk.
+        let mut evil = Some(format!("{}../../etc/passwd", approvals::TICKET_PREFIX));
+        assert!(take_ticket(&mut evil, &long_session).is_err());
+
+        crate::env::remove_var("RAYU_HOME");
     }
 }

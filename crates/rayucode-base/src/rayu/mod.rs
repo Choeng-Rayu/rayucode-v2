@@ -87,8 +87,9 @@ pub use rayucode_build_meta::{
 pub(crate) use refresh::telegram_access_token;
 pub use refresh::{access_token, refresh_access_token};
 pub use session::{
-    RayuSession, RayuSessionUser, clear_session, has_usable_session, logout, read_session,
-    session_path, session_path_display, session_path_for, write_session,
+    RayuSession, RayuSessionUser, clear_session, clear_session_for, find_session_for_account,
+    has_usable_session, logout, read_session, read_session_for, session_path,
+    session_path_display, session_path_for, write_session, write_session_for,
 };
 pub use urls::{
     account_url, api_base, api_keys_url, config_dir, gateway_base, pricing_url, web_base,

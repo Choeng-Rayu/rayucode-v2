@@ -271,7 +271,11 @@ async fn telegram_hosted_retries_the_same_relay_after_token_rejection() {
     ]);
     crate::env::set_var("RAYU_API_URL", &base);
 
-    let transport = Transport::new(Mode::Hosted { account: 7 }).unwrap();
+    let transport = Transport::new(Mode::Hosted {
+        account: 7,
+        auth_product: None,
+    })
+    .unwrap();
     assert_eq!(transport.send(42, "fixture", None).await.unwrap(), 17);
     let [first, refresh, retry] = std::array::from_fn(|_| requests.recv().unwrap());
     assert!(first.starts_with("POST /telegram/send "));
@@ -300,18 +304,80 @@ async fn telegram_hosted_rejects_credentials_from_another_account() {
         format!("http://{}", listener.local_addr().unwrap()),
     );
 
-    let transport = Transport::new(Mode::Hosted { account: 8 }).unwrap();
+    let transport = Transport::new(Mode::Hosted {
+        account: 8,
+        auth_product: None,
+    })
+    .unwrap();
     assert!(transport.link().await.is_err());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
     assert!(
-        telegram_access_token(8, Some("prior-token"))
+        telegram_access_token(8, None, Some("prior-token"))
             .await
             .is_none()
     );
     assert_eq!(read_session().unwrap().user.id, 7);
+}
+
+#[tokio::test]
+async fn telegram_hosted_uses_and_refreshes_linked_product_auth_when_cli_is_signed_out() {
+    use crate::telegram::remote::{Mode, Transport};
+    use rayucode_core::product::Product;
+
+    let env = RayuTestEnv::new();
+    // CLI is signed out (no rayu-auth.json); only Desktop has a valid session.
+    let desktop_session = RayuSession {
+        access_token: "desktop-access-1".into(),
+        refresh_token: "desktop-refresh-1".into(),
+        expires_at: future_ms(),
+        user: RayuSessionUser {
+            id: 77,
+            email: Some("desktop@example.invalid".into()),
+            display_name: None,
+            avatar_url: None,
+            role: "user".into(),
+        },
+    };
+    write_session_for(Product::Desktop, &desktop_session).unwrap();
+    assert!(read_session().is_none());
+
+    let refreshed = serde_json::json!({
+        "accessToken": "desktop-access-2",
+        "refreshToken": "desktop-refresh-2",
+        "expiresAt": future_ms() + 3_600_000,
+    });
+    let (base, requests) = mock_server(vec![
+        (401, r#"{"error":"expired"}"#.into(), Duration::ZERO),
+        (200, refreshed.to_string(), Duration::ZERO),
+        (
+            200,
+            r#"{"ok":true,"result":{"message_id":99}}"#.into(),
+            Duration::ZERO,
+        ),
+    ]);
+    crate::env::set_var("RAYU_API_URL", &base);
+
+    let transport = Transport::new(Mode::Hosted {
+        account: 77,
+        auth_product: Some("desktop".into()),
+    })
+    .unwrap();
+    assert_eq!(transport.send(42, "hello from cli poller", None).await.unwrap(), 99);
+    let [first, refresh, retry] = std::array::from_fn(|_| requests.recv().unwrap());
+    assert!(first.contains("authorization: Bearer desktop-access-1\r\n"));
+    assert!(refresh.starts_with("POST /cli/refresh "));
+    assert!(refresh.to_ascii_lowercase().contains("x-rayu-client: studio\r\n"));
+    assert!(retry.contains("authorization: Bearer desktop-access-2\r\n"));
+    // Renewed token persisted back to Desktop's auth file, leaving CLI signed out.
+    assert!(read_session().is_none());
+    assert_eq!(
+        read_session_for(Product::Desktop).unwrap().access_token,
+        "desktop-access-2"
+    );
+    drop(env);
 }
 
 #[tokio::test]

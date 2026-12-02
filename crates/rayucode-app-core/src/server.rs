@@ -1198,6 +1198,7 @@ impl Server {
         // Spawn WebSocket gateway for iOS/web clients (if enabled)
         self.spawn_gateway(runtime.clone()).await;
         if telegram_bridge::enabled(&self.socket_path) {
+            crate::storage::register_product_socket(&self.socket_path);
             let _ = runtime
                 .spawn_background_task(telegram_bridge::run(
                     self.socket_path.clone(),
@@ -1276,6 +1277,7 @@ impl Server {
                     sigterm.recv().await;
                     crate::logging::info("Server received SIGTERM, shutting down gracefully");
                     let _ = crate::registry::unregister_server(&sigterm_server_name).await;
+                    crate::storage::unregister_product_socket(std::process::id());
                     lifecycle::drain_session_saves_before_exit().await;
                     crate::transport::remove_socket(&sigterm_socket_path);
                     crate::transport::remove_socket(&sigterm_debug_socket_path);
@@ -1837,6 +1839,7 @@ impl Server {
                                     idle_duration / 60
                                 ));
                                 let _ = crate::registry::unregister_server(&idle_server_name).await;
+                                crate::storage::unregister_product_socket(std::process::id());
                                 std::process::exit(EXIT_IDLE_TIMEOUT);
                             }
                         }

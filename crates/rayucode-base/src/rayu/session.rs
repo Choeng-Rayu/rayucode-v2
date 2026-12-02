@@ -83,12 +83,66 @@ pub(super) fn is_access_token_expired(session: &RayuSession, now: i64) -> bool {
 }
 
 pub fn read_session() -> Option<RayuSession> {
-    let text = std::fs::read_to_string(session_path()).ok()?;
+    read_session_for(Product::current())
+}
+
+/// Read the persisted Rayu account session for a specific product.
+pub fn read_session_for(product: Product) -> Option<RayuSession> {
+    let text = std::fs::read_to_string(session_path_for(product)).ok()?;
     serde_json::from_str(&text).ok()
 }
 
+/// Locate a usable Rayu session belonging to `account` across products.
+///
+/// Checks `preferred` first (e.g. the product that paired Telegram), then the
+/// running product, then the remaining products. Prefers a session whose token
+/// is non-expired or renewable over a dead token-less file.
+pub fn find_session_for_account(
+    account: i64,
+    preferred: Option<Product>,
+) -> Option<(Product, RayuSession)> {
+    let mut order = Vec::with_capacity(4);
+    for candidate in [
+        preferred,
+        Some(Product::current()),
+        Some(Product::Desktop),
+        Some(Product::Vscode),
+        Some(Product::Cli),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !order.contains(&candidate) {
+            order.push(candidate);
+        }
+    }
+
+    let now = now_ms();
+    let mut renewable_fallback: Option<(Product, RayuSession)> = None;
+    for product in order {
+        let Some(session) = read_session_for(product) else {
+            continue;
+        };
+        if session.user.id != account || session.access_token.is_empty() {
+            continue;
+        }
+        if !is_access_token_expired(&session, now) {
+            return Some((product, session));
+        }
+        if !session.refresh_token.is_empty() && renewable_fallback.is_none() {
+            renewable_fallback = Some((product, session));
+        }
+    }
+    renewable_fallback
+}
+
 pub fn write_session(session: &RayuSession) -> anyhow::Result<()> {
-    let path = session_path();
+    write_session_for(Product::current(), session)
+}
+
+/// Persist a Rayu account session to `product`'s owner-only session file.
+pub fn write_session_for(product: Product, session: &RayuSession) -> anyhow::Result<()> {
+    let path = session_path_for(product);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
@@ -123,7 +177,11 @@ pub(super) fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> anyhow::
 }
 
 pub fn clear_session() {
-    let _ = std::fs::remove_file(session_path());
+    clear_session_for(Product::current());
+}
+
+pub fn clear_session_for(product: Product) {
+    let _ = std::fs::remove_file(session_path_for(product));
 }
 
 /// True when the stored session can authenticate now, or can renew itself.
