@@ -482,13 +482,11 @@ async fn test_reload_persistable_bash_continues_in_background() {
             .expect("status_file should be present"),
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
-
     let status = crate::background::global()
-        .status(&task_id)
+        .wait(&task_id, Duration::from_secs(10), false)
         .await
         .expect("status should exist");
-    assert_eq!(status.status, BackgroundTaskStatus::Completed);
+    assert_eq!(status.task.status, BackgroundTaskStatus::Completed);
     let output = crate::background::global()
         .output(&task_id)
         .await

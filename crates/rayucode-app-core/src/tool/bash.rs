@@ -28,7 +28,7 @@ const MAX_OUTPUT_LEN: usize = 30000;
 const DEFAULT_TIMEOUT_MS: u64 = 120000;
 const PROGRESS_MARKER_PREFIX: &str = "RAYU_PROGRESS ";
 const CHECKPOINT_MARKER_PREFIX: &str = "RAYU_CHECKPOINT ";
-const BASH_TOOL_DESCRIPTION: &str = "Run a non-interactive bash command (no TTY/stdin; default timeout 120s, max 600s). Prefer dedicated tools over shell commands: `read` (not cat/head/tail), `agentgrep` (not grep/find), `edit`/`apply_patch`/`write` (not sed/perl/awk). Quote paths with spaces, put temp files in `$RAYU_SCRATCH_DIR`, and use `run_in_background: true` with `bg action=\"wait\"` instead of `sleep` loops. Never use `--no-verify` or destructive git/rm shortcuts without authorization.";
+const BASH_TOOL_DESCRIPTION: &str = "Run non-interactive bash (120s default, 600s max). Prefer agentgrep/rg: use `agentgrep` first. Use `rg --hidden --no-ignore` for hidden/ignored files. Use `read` for files and `edit`/`apply_patch`/`write` for edits. Quote spaced paths and use `$RAYU_SCRATCH_DIR` for temp files. Set `run_in_background: true` and wait with `bg` for long commands. Get authorization for destructive shortcuts and `--no-verify`.";
 const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run a non-interactive Windows cmd.exe command (compatibility name `bash`; default timeout 120s, max 600s). Use cmd.exe syntax, not Bash. Prefer dedicated tools (`read`, `agentgrep`, `edit`, `apply_patch`, `write`) over shell file manipulation, and use `run_in_background: true` with `bg action=\"wait\"` instead of sleep loops.";
 
 #[cfg(unix)]

@@ -1549,7 +1549,7 @@ impl Tool for TodoTool {
         item["additionalProperties"] = json!(false);
         schema["properties"]["phases"] = json!({
             "type": "array",
-            "description": "Replace entire plan; [] clears. Each phase needs phase (1+) and lanes:[{lane,items:[...]}]. Prefer patches after init.",
+            "description": "Replace plan. [] clears it. Use numbered phases with lanes and items. Prefer patches after init.",
             "items": {"type": "object", "required": ["phase", "lanes"], "additionalProperties": false,
                 "properties": {"phase": {"type": "integer", "minimum": 1}, "lanes": {
                     "type": "array", "minItems": 1, "items": {"type": "object", "required": ["lane", "items"], "additionalProperties": false,
