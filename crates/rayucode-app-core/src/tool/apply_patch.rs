@@ -164,6 +164,16 @@ impl Tool for ApplyPatchTool {
             match hunk {
                 PatchHunk::AddFile { path, contents } => {
                     let resolved = ctx.resolve_path(Path::new(path));
+                    if tokio::fs::symlink_metadata(&resolved)
+                        .await
+                        .is_ok_and(|meta| meta.is_dir())
+                    {
+                        preflight_errors.push(format!(
+                            "✗ {}: cannot add file (path is an existing directory)",
+                            path
+                        ));
+                        continue;
+                    }
                     let key = super::file_lock::key(&resolved);
                     virtual_files.insert(key, Some(contents.clone()));
                 }
@@ -178,14 +188,33 @@ impl Tool for ApplyPatchTool {
                         continue;
                     }
                     let key = super::file_lock::key(&resolved);
-                    let exists = match virtual_files.get(&key) {
-                        Some(entry) => entry.is_some(),
-                        None => tokio::fs::try_exists(&resolved).await.unwrap_or(false),
-                    };
-                    if !exists {
-                        preflight_errors.push(format!("✗ {}: failed to delete (file not found)", path));
-                    } else {
-                        virtual_files.insert(key, None);
+                    match virtual_files.get(&key) {
+                        Some(Some(_)) => {
+                            virtual_files.insert(key, None);
+                        }
+                        Some(None) => {
+                            preflight_errors.push(format!(
+                                "✗ {}: failed to delete (file already deleted by an earlier hunk)",
+                                path
+                            ));
+                        }
+                        None => match tokio::fs::symlink_metadata(&resolved).await {
+                            Ok(meta) if meta.is_dir() => {
+                                preflight_errors.push(format!(
+                                    "✗ {}: failed to delete (path is a directory, not a file)",
+                                    path
+                                ));
+                            }
+                            Ok(_) => {
+                                virtual_files.insert(key, None);
+                            }
+                            Err(_) => {
+                                preflight_errors.push(format!(
+                                    "✗ {}: failed to delete (file not found)",
+                                    path
+                                ));
+                            }
+                        },
                     }
                 }
                 PatchHunk::UpdateFile {
@@ -203,6 +232,16 @@ impl Tool for ApplyPatchTool {
                                 "✗ {}: refused, this path is protected and must never \
                                  be moved or removed by an agent",
                                 path
+                            ));
+                            continue;
+                        }
+                        if tokio::fs::symlink_metadata(&dest_resolved)
+                            .await
+                            .is_ok_and(|meta| meta.is_dir())
+                        {
+                            preflight_errors.push(format!(
+                                "✗ {}: cannot move to {} (destination is an existing directory)",
+                                path, dest
                             ));
                             continue;
                         }

@@ -623,3 +623,23 @@ fn strip_large_images_strips_all_when_single_image_exceeds_budget() {
     assert_eq!(stripped, 1);
     assert!(matches!(messages[0].content[0], ContentBlock::Text { .. }));
 }
+
+#[test]
+fn strip_compaction_analysis_ignores_summary_tag_mentioned_inside_analysis() {
+    let raw = "<analysis>\nI should put the failing test inside <summary> later.\n</analysis>\n<summary>\n1. Primary Request: Fix parser.\n</summary>";
+    assert_eq!(
+        strip_compaction_analysis(raw),
+        "1. Primary Request: Fix parser."
+    );
+}
+
+#[test]
+fn build_compaction_prompt_bounds_conversation_even_when_max_prompt_chars_is_tiny() {
+    let huge = vec![Message::user(&"A".repeat(20_000))];
+    let prompt = build_compaction_prompt(&huge, None, 100);
+    assert!(
+        !prompt.contains(&"A".repeat(1000)),
+        "tiny max_prompt_chars must not return an unbounded transcript"
+    );
+    assert!(prompt.contains("truncated to fit context window"));
+}

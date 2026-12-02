@@ -17,6 +17,8 @@ impl PatchTool {
 #[derive(Deserialize)]
 struct PatchInput {
     patch_text: String,
+    #[serde(default)]
+    intent: Option<String>,
 }
 
 #[derive(Debug)]
@@ -127,7 +129,7 @@ impl Tool for PatchTool {
                     op,
                     summary: Some(format!("patch {}: {}", patch.path, msg)),
                     detail: (!diff.is_empty()).then(|| diff.clone()),
-                    intent: None,
+                    intent: params.intent.clone(),
                 },
             ));
             touched_paths.push(patch.path.clone());

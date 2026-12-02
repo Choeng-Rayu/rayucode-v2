@@ -216,7 +216,7 @@ impl Agent {
                 let post_tokens = {
                     let all_messages = self.session.provider_messages();
                     if truncated > 0 {
-                        manager.seed_restored_messages_with(all_messages);
+                        manager.refresh_after_active_payload_truncation(all_messages);
                     }
                     manager.token_estimate_with(all_messages) as u64
                 };
@@ -235,6 +235,9 @@ impl Agent {
         };
 
         self.note_compaction_applied();
+        if truncated > 0 {
+            self.persist_session_best_effort("emergency payload truncation");
+        }
 
         logging::warn(&format!(
             "Context limit exceeded; auto-compacted and retrying (dropped {} messages, truncated {} oversized payloads, usage was {:.1}%)",
@@ -370,6 +373,7 @@ impl Agent {
 
         self.cache_tracker.reset();
         self.kv_cache_monitor.reset();
+        self.compaction_reinject_cache = None;
         self.locked_tools = None;
         self.provider_session_id = None;
         self.session.provider_session_id = None;
@@ -399,6 +403,7 @@ impl Agent {
 
         self.cache_tracker.reset();
         self.kv_cache_monitor.reset();
+        self.compaction_reinject_cache = None;
         self.locked_tools = None;
         self.provider_session_id = None;
         self.session.provider_session_id = None;

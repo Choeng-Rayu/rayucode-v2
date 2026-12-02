@@ -160,6 +160,86 @@ fn pending_nudge_is_injected_only_when_batch_is_available() {
 }
 
 #[test]
+fn post_compaction_reinject_merges_into_text_summary_without_splitting_tool_pairs() {
+    let reinject = user_text("<system-reminder># Session Context</system-reminder>");
+
+    // Case 1: Plain-text summary at index 0 merges cleanly into messages[0].content.
+    let mut with_summary = vec![
+        user_text("## Previous Conversation Summary\n\nSummary body"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                input: serde_json::json!({"file_path": "a.rs"}),
+                thought_signature: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        tool_result("call_1", "contents"),
+    ];
+    Agent::insert_post_compaction_reinject_message(&mut with_summary, reinject.clone(), true);
+    assert_eq!(with_summary.len(), 3, "must not insert an extra User message");
+    assert_eq!(with_summary[0].content.len(), 2);
+    assert!(matches!(with_summary[1].role, Role::Assistant));
+    assert!(matches!(
+        with_summary[2].content[0],
+        ContentBlock::ToolResult { .. }
+    ));
+
+    // Case 2: No active summary with [Assistant(ToolUse), User(ToolResult)] must prepend at 0,
+    // NEVER insert at index 1 between ToolUse and ToolResult.
+    let mut no_summary_tool_pair = vec![
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "call_2".to_string(),
+                name: "read".to_string(),
+                input: serde_json::json!({"file_path": "b.rs"}),
+                thought_signature: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        tool_result("call_2", "contents"),
+    ];
+    Agent::insert_post_compaction_reinject_message(
+        &mut no_summary_tool_pair,
+        reinject.clone(),
+        false,
+    );
+    assert_eq!(no_summary_tool_pair.len(), 3);
+    assert!(matches!(no_summary_tool_pair[0].role, Role::User));
+    assert!(matches!(no_summary_tool_pair[1].role, Role::Assistant));
+    assert!(matches!(
+        no_summary_tool_pair[2].content[0],
+        ContentBlock::ToolResult { .. }
+    ));
+
+    // Case 3: OpenAI native compaction block at index 0 inserts after it when next is not ToolResult.
+    let mut native_compaction = vec![
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::OpenAICompaction {
+                encrypted_content: "enc".to_string(),
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message::assistant_text("Continuing work"),
+    ];
+    Agent::insert_post_compaction_reinject_message(&mut native_compaction, reinject, true);
+    assert_eq!(native_compaction.len(), 3);
+    assert!(matches!(
+        native_compaction[0].content[0],
+        ContentBlock::OpenAICompaction { .. }
+    ));
+    assert!(matches!(native_compaction[1].role, Role::User));
+    assert!(matches!(native_compaction[2].role, Role::Assistant));
+}
+
+#[test]
 fn todo_nudge_fires_once_after_threshold_when_todos_empty() {
     let over_threshold = Agent::TOOL_CALLS_BEFORE_TODO_NUDGE + 1;
     assert!(Agent::should_inject_todo_nudge(

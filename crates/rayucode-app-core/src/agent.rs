@@ -852,6 +852,7 @@ impl Agent {
         self.graceful_shutdown.reset();
         self.cache_tracker.reset();
         self.kv_cache_monitor.reset();
+        self.compaction_reinject_cache = None;
         self.last_usage = TokenUsage::default();
         self.last_turn_rayu_credits = None;
         self.locked_tools = None;
@@ -965,6 +966,7 @@ impl Agent {
 
         self.cache_tracker.reset();
         self.kv_cache_monitor.reset();
+        self.compaction_reinject_cache = None;
         self.locked_tools = None;
         self.mcp_late_register_resolved = false;
         self.provider_session_id = None;
@@ -1050,12 +1052,59 @@ impl Agent {
         msg
     }
 
-    fn attach_post_compaction_context(&mut self, messages: &mut Vec<Message>, compacted_count: usize) {
+    /// Place a post-compaction `<system-reminder>` message into `messages`
+    /// without ever creating consecutive text-only `User` turns on top of a
+    /// text summary or splitting an `Assistant(ToolUse)` / `User(ToolResult)` pair.
+    pub(super) fn insert_post_compaction_reinject_message(
+        messages: &mut Vec<Message>,
+        reinject: Message,
+        has_active_summary: bool,
+    ) {
+        if messages.is_empty() {
+            return;
+        }
+        if has_active_summary {
+            let first_is_text_summary = matches!(messages[0].role, Role::User)
+                && !messages[0]
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::OpenAICompaction { .. }));
+            if first_is_text_summary {
+                messages[0].content.extend(reinject.content);
+                return;
+            }
+            let next_is_tool_result = messages.get(1).is_some_and(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            });
+            if !next_is_tool_result {
+                messages.insert(1, reinject);
+            }
+            return;
+        }
+        // No active summary (e.g. oversized OpenAI native compaction discarded):
+        // prepend at index 0 unless messages[0] itself is an orphaned ToolResult.
+        let first_is_tool_result = messages[0]
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+        if !first_is_tool_result {
+            messages.insert(0, reinject);
+        }
+    }
+
+    fn attach_post_compaction_context(
+        &mut self,
+        messages: &mut Vec<Message>,
+        compacted_count: usize,
+        has_active_summary: bool,
+    ) {
         if compacted_count == 0 || messages.is_empty() {
             return;
         }
         let reinject = self.post_compaction_reinject_message(compacted_count);
-        messages.insert(1, reinject);
+        Self::insert_post_compaction_reinject_message(messages, reinject, has_active_summary);
     }
 
     async fn messages_for_provider_async(&mut self) -> (Vec<Message>, Option<CompactionEvent>) {
@@ -1063,7 +1112,7 @@ impl Agent {
             let compaction = self.registry.compaction();
             let mut manager = compaction.write().await;
             let discarded_oversized_native = manager.discard_oversized_openai_native_compaction();
-            let (mut messages, compacted_count) = {
+            let (mut messages, compacted_count, has_active_summary) = {
                 let all_messages = self.session.provider_messages();
                 if self.provider.uses_rayu_compaction() {
                     let action = manager
@@ -1082,8 +1131,13 @@ impl Agent {
                         crate::compaction::CompactionAction::None => {}
                     }
                 }
+                // Read compacted_count/has_summary AFTER messages_for_api_with
+                // applies any newly completed background compaction so turn 1
+                // and turn 2 produce identical KV-cache-stable prefixes.
+                let messages = manager.messages_for_api_with(all_messages);
                 let compacted_count = manager.compacted_count();
-                (manager.messages_for_api_with(all_messages), compacted_count)
+                let has_active_summary = manager.stats().has_summary;
+                (messages, compacted_count, has_active_summary)
             };
             crate::server::live_status::set_compacting(&self.session.id, manager.is_compacting());
             let event = manager.take_compaction_event();
@@ -1095,7 +1149,7 @@ impl Agent {
                 self.note_compaction_applied();
                 self.persist_session_best_effort("compaction completion");
             }
-            self.attach_post_compaction_context(&mut messages, compacted_count);
+            self.attach_post_compaction_context(&mut messages, compacted_count, has_active_summary);
             let user_count = messages
                 .iter()
                 .filter(|message| matches!(message.role, Role::User))
@@ -1120,7 +1174,7 @@ impl Agent {
                 Ok(mut manager) => {
                     let discarded_oversized_native =
                         manager.discard_oversized_openai_native_compaction();
-                    let (mut messages, compacted_count) = {
+                    let (mut messages, compacted_count, has_active_summary) = {
                         let all_messages = self.session.provider_messages();
                         if self.provider.uses_rayu_compaction() {
                             let action =
@@ -1143,8 +1197,10 @@ impl Agent {
                                 crate::compaction::CompactionAction::None => {}
                             }
                         }
+                        let messages = manager.messages_for_api_with(all_messages);
                         let compacted_count = manager.compacted_count();
-                        (manager.messages_for_api_with(all_messages), compacted_count)
+                        let has_active_summary = manager.stats().has_summary;
+                        (messages, compacted_count, has_active_summary)
                     };
                     crate::server::live_status::set_compacting(
                         &self.session.id,
@@ -1159,7 +1215,11 @@ impl Agent {
                         self.note_compaction_applied();
                         self.persist_session_best_effort("compaction completion");
                     }
-                    self.attach_post_compaction_context(&mut messages, compacted_count);
+                    self.attach_post_compaction_context(
+                        &mut messages,
+                        compacted_count,
+                        has_active_summary,
+                    );
                     let user_count = messages
                         .iter()
                         .filter(|message| matches!(message.role, Role::User))

@@ -1694,6 +1694,12 @@ impl Agent {
                             crate::tool::permission_gate::current_connection(&self.session.id);
                         let terminal_env = crate::hooks::current_client_terminal_env();
                         let wave_slice = &tool_calls[tool_index..tool_index + wave_len];
+                        if inline_output_tap {
+                            for wtc in wave_slice {
+                                self.inline_tail.start_tool(&wtc.name, &wtc.input);
+                            }
+                            self.publish_inline_tail();
+                        }
                         let mut wave_futs = Vec::with_capacity(wave_len);
                         for wtc in wave_slice {
                             let session_id = self.session.id.clone();
@@ -1716,16 +1722,30 @@ impl Agent {
                             };
                             wave_futs.push(async move {
                                 let start = Instant::now();
-                                let auth = crate::tool::permission_gate::authorize_with_working_dir(
-                                    &session_id,
-                                    &name,
-                                    &input,
-                                    ctx.working_dir.clone(),
-                                )
-                                .await;
+                                let auth = tokio::select! {
+                                    biased;
+                                    _ = shutdown_signal.notified() => {
+                                        return (Err(anyhow::anyhow!("Tool call interrupted")), start.elapsed(), true);
+                                    }
+                                    res = crate::tool::permission_gate::authorize_with_working_dir(
+                                        &session_id,
+                                        &name,
+                                        &input,
+                                        ctx.working_dir.clone(),
+                                    ) => res,
+                                };
                                 if let Err(err) = auth {
-                                    return (Err(err), start.elapsed());
+                                    return (Err(err), start.elapsed(), false);
                                 }
+                                if trace {
+                                    eprintln!("[trace] tool_exec_start name={name} id={call_id}");
+                                }
+                                logging::info(&format!("Tool starting: {name}"));
+                                let _running = crate::running_tool_registry::register(
+                                    &session_id,
+                                    &call_id,
+                                    &name,
+                                );
                                 let exec = crate::hooks::with_optional_client_terminal_env(
                                     terminal_env,
                                     crate::tool::permission_gate::scope_with_authorized_call(
@@ -1738,18 +1758,81 @@ impl Agent {
                                         ),
                                     ),
                                 );
-                                let res = tokio::select! {
+                                tokio::select! {
                                     biased;
-                                    _ = shutdown_signal.notified() => Err(anyhow::anyhow!("Tool call interrupted")),
-                                    out = exec => out,
-                                };
-                                (res, start.elapsed())
+                                    _ = shutdown_signal.notified() => (
+                                        Err(anyhow::anyhow!("Tool call interrupted")),
+                                        start.elapsed(),
+                                        true,
+                                    ),
+                                    out = exec => (out, start.elapsed(), false),
+                                }
                             });
                         }
                         let wave_results = futures::future::join_all(wave_futs).await;
-                        for (wtc, (result, elapsed)) in wave_slice.iter().zip(wave_results) {
+                        let mut wave_interrupted = false;
+                        for (wtc, (result, elapsed, interrupted)) in
+                            wave_slice.iter().zip(wave_results)
+                        {
                             self.unlock_tools_if_needed(&wtc.name);
                             crate::session_metrics::record_activity(&self.session.id);
+                            logging::info(&format!(
+                                "Tool finished: {} in {:.2}s",
+                                wtc.name,
+                                elapsed.as_secs_f64()
+                            ));
+                            if inline_output_tap {
+                                self.inline_tail
+                                    .finish_tool(elapsed.as_secs_f64(), result.is_err());
+                            }
+                            if interrupted {
+                                wave_interrupted = true;
+                                if self.is_user_cancel() {
+                                    let interrupted_msg = format!(
+                                        "Tool '{}' interrupted by user after {:.1}s",
+                                        wtc.name,
+                                        elapsed.as_secs_f64()
+                                    );
+                                    let _ = event_tx.send(ServerEvent::ToolDone {
+                                        tool_duration_ms: Some(elapsed.as_millis() as u64),
+                                        id: wtc.id.clone(),
+                                        name: wtc.name.clone(),
+                                        output: interrupted_msg.clone(),
+                                        error: Some("interrupted by user".to_string()),
+                                    });
+                                    self.add_message_with_duration(
+                                        Role::User,
+                                        vec![ContentBlock::ToolResult {
+                                            tool_use_id: wtc.id.clone(),
+                                            content: interrupted_msg,
+                                            is_error: Some(true),
+                                        }],
+                                        Some(elapsed.as_millis() as u64),
+                                    );
+                                } else {
+                                    let (interrupted_msg, is_error) =
+                                        reload_interrupted_tool_result(wtc, elapsed.as_secs_f64());
+                                    let _ = event_tx.send(ServerEvent::ToolDone {
+                                        tool_duration_ms: Some(elapsed.as_millis() as u64),
+                                        id: wtc.id.clone(),
+                                        name: wtc.name.clone(),
+                                        output: interrupted_msg.clone(),
+                                        error: is_error
+                                            .then(|| "interrupted by reload".to_string()),
+                                    });
+                                    self.add_message_with_duration(
+                                        Role::User,
+                                        vec![ContentBlock::ToolResult {
+                                            tool_use_id: wtc.id.clone(),
+                                            content: interrupted_msg,
+                                            is_error: Some(is_error),
+                                        }],
+                                        Some(elapsed.as_millis() as u64),
+                                    );
+                                }
+                                tool_results_dirty = true;
+                                continue;
+                            }
                             match result {
                                 Ok(output) => {
                                     repeated_failures.record_success();
@@ -1773,7 +1856,8 @@ impl Agent {
                                             images: side_pane_images,
                                         });
                                     }
-                                    let blocks = tool_output_to_content_blocks(wtc.id.clone(), output);
+                                    let blocks =
+                                        tool_output_to_content_blocks(wtc.id.clone(), output);
                                     self.add_message_with_duration(
                                         Role::User,
                                         blocks,
@@ -1805,6 +1889,40 @@ impl Agent {
                                     tool_results_dirty = true;
                                 }
                             }
+                        }
+                        if inline_output_tap {
+                            self.publish_inline_tail();
+                        }
+                        if wave_interrupted
+                            || self.is_user_cancel()
+                            || self.is_graceful_shutdown()
+                        {
+                            let user_cancelled = self.is_user_cancel();
+                            for remaining_tc in &tool_calls[(tool_index + wave_len)..] {
+                                if user_cancelled {
+                                    let _ = event_tx.send(ServerEvent::ToolDone {
+                                        tool_duration_ms: Some(0),
+                                        id: remaining_tc.id.clone(),
+                                        name: remaining_tc.name.clone(),
+                                        output: "[Skipped - interrupted by user]".to_string(),
+                                        error: Some("interrupted by user".to_string()),
+                                    });
+                                }
+                                self.add_message(
+                                    Role::User,
+                                    vec![ContentBlock::ToolResult {
+                                        tool_use_id: remaining_tc.id.clone(),
+                                        content: if user_cancelled {
+                                            "[Skipped - interrupted by user]".to_string()
+                                        } else {
+                                            "[Skipped - server reloading]".to_string()
+                                        },
+                                        is_error: Some(true),
+                                    }],
+                                );
+                            }
+                            self.session.save()?;
+                            return Ok(());
                         }
                         skip_until = tool_index + wave_len;
                         continue;

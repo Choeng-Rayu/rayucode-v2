@@ -347,6 +347,19 @@ impl CompactionManager {
             .set_exact(all_messages.iter().map(message_char_count).sum());
     }
 
+    /// Recompute active-suffix character accounting after mutating payloads in
+    /// `[compacted_count..]` (e.g. emergency tool-result/image truncation).
+    ///
+    /// Unlike [`Self::seed_restored_messages_with`], this counts ONLY active
+    /// messages, preserves `suppress_compaction_until_new_message`, and clears
+    /// stale `observed_input_tokens` so the retry observes the reduced budget.
+    pub fn refresh_after_active_payload_truncation(&mut self, all_messages: &[Message]) {
+        self.total_turns = all_messages.len();
+        self.active_chars
+            .set_exact(self.active_message_chars_with(all_messages));
+        self.observed_input_tokens = None;
+    }
+
     pub fn seed_restored_stored_messages_with(
         &mut self,
         all_messages: &[crate::session::StoredMessage],
@@ -1079,35 +1092,101 @@ impl CompactionManager {
 
     /// Async variant of [`Self::ensure_context_fits`] that yields to the Tokio
     /// runtime (`tokio::time::sleep`) while waiting for an in-flight background
-    /// compaction at `CRITICAL_THRESHOLD`, avoiding blocking worker threads.
+    /// compaction at `CRITICAL_THRESHOLD`, avoiding blocking worker threads and
+    /// escalating directly to hard-compact if the wait expires.
     pub async fn ensure_context_fits_async(
         &mut self,
         all_messages: &[Message],
         provider: Arc<dyn Provider>,
     ) -> CompactionAction {
+        self.ensure_context_fits_async_with_wait(
+            all_messages,
+            provider,
+            std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_WAIT_MS),
+        )
+        .await
+    }
+
+    async fn ensure_context_fits_async_with_wait(
+        &mut self,
+        all_messages: &[Message],
+        provider: Arc<dyn Provider>,
+        pending_wait: std::time::Duration,
+    ) -> CompactionAction {
         self.refresh_context_cap();
         let usage = self.context_usage_with(all_messages);
-        if usage >= CRITICAL_THRESHOLD && self.pending_task.is_some() {
-            crate::logging::warn(&format!(
-                "[compaction] Context at {:.1}% with background compaction in flight — awaiting up to {}ms before hard compact",
-                usage * 100.0,
-                HARD_THRESHOLD_PENDING_WAIT_MS,
-            ));
-            let start = Instant::now();
-            let timeout = std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_WAIT_MS);
-            let poll = std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_POLL_MS);
-            while start.elapsed() < timeout {
-                if self
-                    .pending_task
-                    .as_ref()
-                    .map(|task| task.is_finished())
-                    .unwrap_or(false)
-                {
-                    break;
+        if usage >= CRITICAL_THRESHOLD {
+            if self.pending_task.is_some() {
+                crate::logging::warn(&format!(
+                    "[compaction] Context at {:.1}% with background compaction in flight — awaiting up to {}ms before hard compact",
+                    usage * 100.0,
+                    pending_wait.as_millis(),
+                ));
+                let start = Instant::now();
+                let poll = std::time::Duration::from_millis(HARD_THRESHOLD_PENDING_POLL_MS);
+                while start.elapsed() < pending_wait {
+                    if self
+                        .pending_task
+                        .as_ref()
+                        .map(|task| task.is_finished())
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(poll).await;
                 }
-                tokio::time::sleep(poll).await;
+                self.check_and_apply_compaction_with(all_messages);
+                let post_wait_usage = self.context_usage_with(all_messages);
+                if post_wait_usage >= CRITICAL_THRESHOLD {
+                    crate::logging::warn(&format!(
+                        "[compaction] Context still at {:.1}% after async wait ({}ms); escalating to hard compact",
+                        post_wait_usage * 100.0,
+                        start.elapsed().as_millis(),
+                    ));
+                    return match self.hard_compact_with(all_messages) {
+                        Ok(dropped) => {
+                            let post_usage = self.context_usage_with(all_messages);
+                            crate::logging::info(&format!(
+                                "[compaction] Hard compact dropped {} messages, context now at {:.1}%",
+                                dropped,
+                                post_usage * 100.0,
+                            ));
+                            CompactionAction::HardCompacted(dropped)
+                        }
+                        Err(reason) => {
+                            crate::logging::error(&format!(
+                                "[compaction] Hard compact failed at critical threshold: {}",
+                                reason
+                            ));
+                            CompactionAction::None
+                        }
+                    };
+                }
+            } else {
+                crate::logging::warn(&format!(
+                    "[compaction] Context at {:.1}% (critical threshold {:.0}%) — performing synchronous hard compact",
+                    usage * 100.0,
+                    CRITICAL_THRESHOLD * 100.0,
+                ));
+                return match self.hard_compact_with(all_messages) {
+                    Ok(dropped) => {
+                        let post_usage = self.context_usage_with(all_messages);
+                        crate::logging::info(&format!(
+                            "[compaction] Hard compact dropped {} messages, context now at {:.1}%",
+                            dropped,
+                            post_usage * 100.0,
+                        ));
+                        CompactionAction::HardCompacted(dropped)
+                    }
+                    Err(reason) => {
+                        crate::logging::error(&format!(
+                            "[compaction] Hard compact failed at critical threshold: {}",
+                            reason
+                        ));
+                        CompactionAction::None
+                    }
+                };
             }
-            self.check_and_apply_compaction_with(all_messages);
         }
         self.ensure_context_fits(all_messages, provider)
     }

@@ -102,28 +102,31 @@ First, briefly organize your chronology inside `<analysis>...</analysis>` tags (
 Keep the `<summary>` focused, concrete, and high-signal. You can search the full conversation later via `conversation_search` if you need raw historical text.
 REMINDER: Plain text only (`<analysis>` then `<summary>`). Do NOT call any tools."#;
 
-/// Extract the `<summary>...</summary>` body (or strip `<analysis>...</analysis>`)
+/// Extract the `<summary>...</summary>` body (after stripping `<analysis>...</analysis>`)
 /// so internal scratchpad reasoning does not consume post-compaction context.
 pub fn strip_compaction_analysis(summary: &str) -> String {
-    let trimmed = summary.trim();
-    if let (Some(start), Some(end)) = (trimmed.find("<summary>"), trimmed.rfind("</summary>"))
+    let mut working = summary.trim().to_string();
+    // Strip `<analysis>...</analysis>` blocks first so any mention of `<summary>`
+    // inside the scratchpad never hijacks `<summary>` extraction.
+    while let (Some(start), Some(end)) = (working.find("<analysis>"), working.find("</analysis>")) {
+        if start >= end {
+            break;
+        }
+        let before = working[..start].trim_end();
+        let after = working[end + "</analysis>".len()..].trim_start();
+        working = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => after.to_string(),
+            (false, true) => before.to_string(),
+            (false, false) => format!("{before}\n\n{after}"),
+        };
+    }
+    if let (Some(start), Some(end)) = (working.find("<summary>"), working.rfind("</summary>"))
         && start + "<summary>".len() <= end
     {
-        return trimmed[start + "<summary>".len()..end].trim().to_string();
+        return working[start + "<summary>".len()..end].trim().to_string();
     }
-    if let (Some(start), Some(end)) = (trimmed.find("<analysis>"), trimmed.find("</analysis>"))
-        && start < end
-    {
-        let mut out = String::new();
-        out.push_str(trimmed[..start].trim());
-        let after = trimmed[end + "</analysis>".len()..].trim();
-        if !out.is_empty() && !after.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(after);
-        return out.trim().to_string();
-    }
-    trimmed.to_string()
+    working.trim().to_string()
 }
 
 /// A completed summary covering turns up to a certain point
@@ -195,18 +198,22 @@ fn build_compaction_conversation_text_bounded(
     budget: usize,
 ) -> String {
     let full = build_compaction_conversation_text(messages, existing_summary);
-    if budget == 0 || full.len() <= budget {
+    if full.len() <= budget {
         return full;
     }
 
     const TRUNCATION_NOTICE: &str =
         "... [earlier conversation truncated to fit context window] ...\n\n";
 
+    if budget == 0 {
+        return TRUNCATION_NOTICE.trim_end().to_string();
+    }
+
     let mut out = String::new();
     if let Some(summary) = existing_summary {
-        // Reserve at most 25% of the compaction input budget for any previous
-        // summary so recent messages always retain the majority of the budget.
-        let prev_budget = (budget / 4).max(512).min(budget);
+        // Reserve at most 25% (capped at 50% on tiny budgets) for any previous
+        // summary so recent messages always retain at least half the budget.
+        let prev_budget = (budget / 4).max(256).min(budget / 2);
         let prev_header = "## Previous Summary\n\n";
         let prev_footer = "\n\n## New Conversation\n\n";
         let prev_text_budget = prev_budget.saturating_sub(prev_header.len() + prev_footer.len());

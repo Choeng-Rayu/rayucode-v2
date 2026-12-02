@@ -1236,32 +1236,99 @@ impl Agent {
                     let wave_calls: Vec<ToolCall> =
                         tool_calls[tool_index..tool_index + wave_len].to_vec();
                     let working_dir = self.working_dir().map(PathBuf::from);
+                    for tc in &wave_calls {
+                        if trace {
+                            eprintln!("[trace] tool_exec_start name={} id={}", tc.name, tc.id);
+                        }
+                        Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
+                            session_id: self.session.id.clone(),
+                            message_id: message_id.clone(),
+                            tool_call_id: tc.id.clone(),
+                            tool_name: tc.name.clone(),
+                            status: ToolStatus::Running,
+                            intent: tc.intent.clone(),
+                            title: None,
+                        }));
+                        logging::info(&format!("Tool starting: {}", tc.name));
+                    }
+                    Bus::global().publish(BusEvent::SubagentStatus(SubagentStatus {
+                        session_id: self.session.id.clone(),
+                        status: format!("running {} parallel read tools", wave_calls.len()),
+                        model: Some(self.provider.model()),
+                    }));
                     let futs = wave_calls.iter().map(|tc| {
                         let registry = self.registry.clone();
                         let name = tc.name.clone();
                         let input = tc.input.clone();
+                        let shutdown_signal = self.graceful_shutdown.clone();
                         let ctx = ToolContext {
                             session_id: self.session.id.clone(),
                             message_id: message_id.clone(),
                             tool_call_id: tc.id.clone(),
                             working_dir: working_dir.clone(),
                             stdin_request_tx: self.stdin_request_tx.clone(),
-                            graceful_shutdown_signal: Some(self.graceful_shutdown.clone()),
+                            graceful_shutdown_signal: Some(shutdown_signal.clone()),
                             execution_mode: ToolExecutionMode::AgentTurn,
                         };
                         async move {
                             let start = Instant::now();
-                            let result = super::turn_streaming_mpsc::execute_with_background(
+                            let exec = super::turn_streaming_mpsc::execute_with_background(
                                 registry, name, input, ctx,
-                            )
-                            .await;
-                            (result, start.elapsed())
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = shutdown_signal.notified() => (
+                                    Err(anyhow::anyhow!("Tool call interrupted")),
+                                    start.elapsed(),
+                                    true,
+                                ),
+                                result = exec => (result, start.elapsed(), false),
+                            }
                         }
                     });
                     let wave_results = futures::future::join_all(futs).await;
-                    for (tc, (result, elapsed)) in wave_calls.into_iter().zip(wave_results) {
+                    let mut wave_interrupted = false;
+                    for (tc, (result, elapsed, interrupted)) in
+                        wave_calls.into_iter().zip(wave_results)
+                    {
                         crate::telemetry::record_tool_call();
                         self.unlock_tools_if_needed(&tc.name);
+                        logging::info(&format!(
+                            "Tool finished: {} in {:.2}s",
+                            tc.name,
+                            elapsed.as_secs_f64()
+                        ));
+                        if interrupted {
+                            wave_interrupted = true;
+                            let error_msg = format!(
+                                "Tool '{}' interrupted after {:.1}s",
+                                tc.name,
+                                elapsed.as_secs_f64()
+                            );
+                            Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
+                                session_id: self.session.id.clone(),
+                                message_id: message_id.clone(),
+                                tool_call_id: tc.id.clone(),
+                                tool_name: tc.name.clone(),
+                                status: ToolStatus::Error,
+                                intent: tc.intent.clone(),
+                                title: None,
+                            }));
+                            if print_output {
+                                println!("\n  → {}", error_msg);
+                            }
+                            self.add_message_with_duration(
+                                Role::User,
+                                vec![ContentBlock::ToolResult {
+                                    tool_use_id: tc.id,
+                                    content: error_msg,
+                                    is_error: Some(true),
+                                }],
+                                Some(elapsed.as_millis() as u64),
+                            );
+                            tool_results_dirty = true;
+                            continue;
+                        }
                         match result {
                             Ok(output) => {
                                 repeated_failures.record_success();
@@ -1275,6 +1342,26 @@ impl Agent {
                                     intent: tc.intent.clone(),
                                     title: output.title.clone(),
                                 }));
+                                if trace {
+                                    eprintln!(
+                                        "[trace] tool_exec_done name={} id={}\n{}",
+                                        tc.name, tc.id, output.output
+                                    );
+                                }
+                                if print_output {
+                                    let preview = if output.output.len() > 200 {
+                                        format!(
+                                            "{}...",
+                                            crate::util::truncate_str(&output.output, 200)
+                                        )
+                                    } else {
+                                        output.output.clone()
+                                    };
+                                    println!(
+                                        "\n  → {}",
+                                        preview.lines().next().unwrap_or("(done)")
+                                    );
+                                }
                                 let blocks = tool_output_to_content_blocks(tc.id, output);
                                 self.add_message_with_duration(
                                     Role::User,
@@ -1298,6 +1385,15 @@ impl Agent {
                                     intent: tc.intent.clone(),
                                     title: None,
                                 }));
+                                if trace {
+                                    eprintln!(
+                                        "[trace] tool_exec_error name={} id={} {}",
+                                        tc.name, tc.id, error_msg
+                                    );
+                                }
+                                if print_output {
+                                    println!("\n  → {}", error_msg);
+                                }
                                 self.add_message_with_duration(
                                     Role::User,
                                     vec![ContentBlock::ToolResult {
@@ -1310,6 +1406,28 @@ impl Agent {
                                 tool_results_dirty = true;
                             }
                         }
+                    }
+                    if wave_interrupted
+                        || self.is_user_cancel()
+                        || self.is_graceful_shutdown()
+                    {
+                        let user_cancelled = self.is_user_cancel();
+                        for remaining_tc in &tool_calls[(tool_index + wave_len)..] {
+                            self.add_message(
+                                Role::User,
+                                vec![ContentBlock::ToolResult {
+                                    tool_use_id: remaining_tc.id.clone(),
+                                    content: if user_cancelled {
+                                        "[Skipped - interrupted by user]".to_string()
+                                    } else {
+                                        "[Skipped - server reloading]".to_string()
+                                    },
+                                    is_error: Some(true),
+                                }],
+                            );
+                        }
+                        self.session.save()?;
+                        return Ok(final_text);
                     }
                     skip_until = tool_index + wave_len;
                     continue;

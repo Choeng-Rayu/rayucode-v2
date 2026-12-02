@@ -503,3 +503,46 @@ async fn apply_patch_preflight_normalizes_path_aliases_across_hunks() {
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "gamma\n");
 }
+
+#[tokio::test]
+async fn apply_patch_preflight_rejects_directory_targets_atomically() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let valid_file = temp.path().join("good.txt");
+    let sub_dir = temp.path().join("existing_dir");
+    std::fs::write(&valid_file, "before\n").expect("write");
+    std::fs::create_dir(&sub_dir).expect("mkdir");
+
+    let patch = "\
+*** Begin Patch
+*** Update File: good.txt
+@@
+-before
++after
+*** Delete File: existing_dir
+*** End Patch";
+    let output = ApplyPatchTool
+        .execute(
+            serde_json::json!({ "patch_text": patch }),
+            ToolContext {
+                session_id: "patch-dir-preflight".to_string(),
+                message_id: "m".to_string(),
+                tool_call_id: "c".to_string(),
+                working_dir: Some(temp.path().to_path_buf()),
+                stdin_request_tx: None,
+                graceful_shutdown_signal: None,
+                execution_mode: crate::tool::ToolExecutionMode::Direct,
+            },
+        )
+        .await
+        .expect("preflight failure returns structured output");
+    assert!(
+        output.output.contains("No files changed") && output.output.contains("directory"),
+        "expected directory preflight rejection, got: {}",
+        output.output
+    );
+    assert_eq!(
+        std::fs::read_to_string(&valid_file).unwrap(),
+        "before\n",
+        "earlier hunk must remain untouched when a later hunk targets a directory"
+    );
+}
