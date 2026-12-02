@@ -29,7 +29,9 @@ fn test_anthropic_reasoning_effort_request_parts() {
 
     match thinking.expect("adaptive thinking should be enabled") {
         ApiThinking::Adaptive { display, .. } => assert_eq!(display, Some("summarized")),
-        ApiThinking::Enabled { .. } => panic!("Claude 4.6 should use adaptive thinking"),
+        ApiThinking::Enabled { .. } | ApiThinking::Disabled => {
+            panic!("Claude 4.6 should use adaptive thinking")
+        }
     }
     assert_eq!(
         output_config.expect("output_config should be set").effort,
@@ -91,7 +93,9 @@ fn test_anthropic_show_thinking_enables_adaptive_thinking_without_effort() {
         provider.build_reasoning_request_parts_inner("claude-sonnet-4-6", true, true);
     match thinking.expect("show_thinking should enable adaptive thinking") {
         ApiThinking::Adaptive { display, .. } => assert_eq!(display, Some("summarized")),
-        ApiThinking::Enabled { .. } => panic!("Sonnet 4.6 should use adaptive thinking"),
+        ApiThinking::Enabled { .. } | ApiThinking::Disabled => {
+            panic!("Sonnet 4.6 should use adaptive thinking")
+        }
     }
     assert!(
         output_config.is_none(),
@@ -137,7 +141,7 @@ fn test_anthropic_explicit_none_effort_disables_thinking_even_with_show_thinking
 }
 
 #[test]
-fn test_anthropic_opus_5_5_defaults_to_low_effort() {
+fn test_anthropic_opus_5_5_defaults_to_medium_effort() {
     let provider = AnthropicProvider::new();
     *provider.reasoning_effort.write().unwrap() = None;
     *provider.model.write().unwrap() = "claude-opus-5-5".to_string();
@@ -145,7 +149,7 @@ fn test_anthropic_opus_5_5_defaults_to_low_effort() {
     for model in ["claude-opus-5-5", "claude-opus-5.5"] {
         assert_eq!(
             AnthropicProvider::default_reasoning_effort_for_model(model).as_deref(),
-            Some("low"),
+            Some("medium"),
         );
         let (thinking, output_config, _) =
             provider.build_reasoning_request_parts_inner(model, true, false);
@@ -153,11 +157,11 @@ fn test_anthropic_opus_5_5_defaults_to_low_effort() {
             output_config
                 .expect("default effort must reach the wire")
                 .effort,
-            "low"
+            "medium"
         );
         assert!(matches!(thinking, Some(ApiThinking::Adaptive { .. })));
     }
-    assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("medium"));
 
     // Explicit choices must still take precedence over the new default.
     provider.set_reasoning_effort("high").unwrap();
@@ -190,7 +194,9 @@ fn test_anthropic_fable_defaults_to_high_effort() {
     );
     match thinking.expect("Fable default effort should enable adaptive thinking") {
         ApiThinking::Adaptive { display, .. } => assert_eq!(display, Some("summarized")),
-        ApiThinking::Enabled { .. } => panic!("Fable 5 should use adaptive thinking"),
+        ApiThinking::Enabled { .. } | ApiThinking::Disabled => {
+            panic!("Fable 5 should use adaptive thinking")
+        }
     }
 
     // The surfaced status mirrors the effective default for the active model.
@@ -304,7 +310,9 @@ fn test_anthropic_opus_defaults_to_xhigh_effort() {
     );
     match thinking.expect("Opus default effort should enable adaptive thinking") {
         ApiThinking::Adaptive { display, .. } => assert_eq!(display, Some("summarized")),
-        ApiThinking::Enabled { .. } => panic!("Opus 4.8 should use adaptive thinking"),
+        ApiThinking::Enabled { .. } | ApiThinking::Disabled => {
+            panic!("Opus 4.8 should use adaptive thinking")
+        }
     }
 
     // The surfaced status mirrors the effective default for the active model.
@@ -338,7 +346,9 @@ fn test_anthropic_show_thinking_enables_manual_thinking_without_effort() {
         provider.build_reasoning_request_parts_inner("claude-3-7-sonnet", false, true);
     match thinking.expect("show_thinking should enable manual thinking") {
         ApiThinking::Enabled { budget_tokens } => assert_eq!(budget_tokens, 1_024),
-        ApiThinking::Adaptive { .. } => panic!("Claude 3.7 Sonnet should use manual thinking"),
+        ApiThinking::Adaptive { .. } | ApiThinking::Disabled => {
+            panic!("Claude 3.7 Sonnet should use manual thinking")
+        }
     }
 }
 
@@ -410,6 +420,13 @@ fn test_anthropic_opus_48_fast_mode_service_tier_serializes_priority() {
 
     assert_eq!(value["model"], "claude-opus-4-8");
     assert_eq!(value["service_tier"], "auto");
+
+    // Forking must clone the raw wire tier ("auto"), not the display label ("priority").
+    // Prior to the fix, fork() stored "priority", causing forked.service_tier() to
+    // return None and outgoing requests to send an invalid wire service_tier.
+    assert_eq!(provider.stored_service_tier().as_deref(), Some("auto"));
+    let forked = provider.fork();
+    assert_eq!(forked.service_tier().as_deref(), Some("priority"));
 }
 
 #[test]
@@ -447,7 +464,9 @@ fn test_anthropic_manual_thinking_budget_for_opus_45() {
 
     match thinking.expect("manual thinking should be enabled") {
         ApiThinking::Enabled { budget_tokens } => assert_eq!(budget_tokens, 8_192),
-        ApiThinking::Adaptive { .. } => panic!("Claude Opus 4.5 should use manual thinking"),
+        ApiThinking::Adaptive { .. } | ApiThinking::Disabled => {
+            panic!("Claude Opus 4.5 should use manual thinking")
+        }
     }
     assert_eq!(output_config.unwrap().effort, "high");
     assert_eq!(temperature, None);

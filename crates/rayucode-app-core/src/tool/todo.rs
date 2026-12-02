@@ -1511,6 +1511,22 @@ impl Tool for TodoTool {
         });
         schema["properties"]["update"]["items"]["properties"] =
             schema["properties"]["todos"]["items"]["properties"].clone();
+        // Strip descriptions already defined on `phases`/`add` items from the
+        // `update` copy so those strings are not sent 3x in the tool schema.
+        if let Some(update_props) = schema["properties"]["update"]["items"]["properties"]
+            .as_object_mut()
+        {
+            for field in [
+                "name",
+                "waiting_on",
+                "confidence",
+                "completion_confidence",
+            ] {
+                if let Some(prop) = update_props.get_mut(field).and_then(|v| v.as_object_mut()) {
+                    prop.remove("description");
+                }
+            }
+        }
         schema["properties"]["update"]["items"]["properties"]["rename_to"] = json!({
             "type": "string", "minLength": 1,
             "description": "New unique name; preserves identity and dependencies."
@@ -1518,12 +1534,6 @@ impl Tool for TodoTool {
         schema["properties"]["update"]["items"]["additionalProperties"] = json!(false);
         schema["properties"]["add"]["items"]["properties"] = add_properties;
         schema["properties"]["add"]["items"]["additionalProperties"] = json!(false);
-        schema["properties"]["update"]["items"]["properties"]["waiting_on"] =
-            schema["properties"]["todos"]["items"]["properties"]["waiting_on"].clone();
-        schema["properties"]["update"]["items"]["properties"]["external_blocker"] =
-            schema["properties"]["todos"]["items"]["properties"]["external_blocker"].clone();
-        schema["properties"]["update"]["items"]["properties"]["completely_blocked"] =
-            schema["properties"]["todos"]["items"]["properties"]["completely_blocked"].clone();
         // The item schema is built locally above. Remove flat aliases from the
         // hierarchical representation without assuming the JSON object shape.
         let mut item = schema["properties"]["todos"]["items"].clone();

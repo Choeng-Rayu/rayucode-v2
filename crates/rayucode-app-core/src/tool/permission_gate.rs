@@ -66,7 +66,10 @@ fn classify_exact(name: &str) -> Option<ToolPermissionClass> {
         | "websearch"
         | "user_response"
         | "side_panel"
-        | "panel" => Some(ToolPermissionClass::ReadOnly),
+        | "panel"
+        | "skill_manage"
+        | "mcp_search"
+        | "integration_tools" => Some(ToolPermissionClass::ReadOnly),
 
         // File & document edit tools
         "edit"
@@ -84,7 +87,15 @@ fn classify_exact(name: &str) -> Option<ToolPermissionClass> {
         | "task"
         | "ask_user_question"
         | "ask_user"
-        | "propose_plan" => Some(ToolPermissionClass::Coordinate),
+        | "propose_plan"
+        // Wrappers whose every subcall is authorized individually by
+        // `Registry::execute`, so gating the wrapper itself would double-prompt
+        // in Ask mode and hide read-only batches in Plan/Orchestrator.
+        | "batch"
+        | "codemode"
+        // Manages the agent's own background tasks; spawning them still
+        // requires the gated `bash` tool.
+        | "bg" => Some(ToolPermissionClass::Coordinate),
 
         // Explicit command / external side-effect tools
         "bash"
@@ -161,6 +172,11 @@ pub(crate) fn current_connection(session_id: &str) -> Option<Arc<PermissionConne
     client(session_id)
 }
 
+/// Whether the current task already runs inside a permission gate for `session_id`.
+pub(crate) fn has_scope(session_id: &str) -> bool {
+    client(session_id).is_some()
+}
+
 /// Whether `tool_call_id` for `session_id` was already authorized at the top level
 /// of the current turn task.
 pub(crate) fn is_already_authorized(session_id: &str, tool_call_id: &str) -> bool {
@@ -174,14 +190,88 @@ pub(crate) fn is_already_authorized(session_id: &str, tool_call_id: &str) -> boo
 }
 
 /// Consume the mid-turn tool-invalidation flag set when `SetPermissionMode`
-/// arrives while the `Agent` mutex is busy.
+/// arrives while the `Agent` mutex is busy, from this connection or from any
+/// other client attached to the same session.
 pub(crate) fn take_tools_invalidated(session_id: &str) -> bool {
-    client(session_id).is_some_and(|connection| connection.take_tools_invalidated())
+    let connection_flag =
+        client(session_id).is_some_and(|connection| connection.take_tools_invalidated());
+    let session_flag = super::permission_modes::take_invalidated(session_id);
+    connection_flag || session_flag
 }
 
 /// Active `PermissionMode` for the current task-local session scope, if any.
+/// The session's recorded mode wins over the connection's default.
 pub(crate) fn current_mode(session_id: &str) -> Option<PermissionMode> {
-    client(session_id).map(|connection| connection.mode())
+    let connection = client(session_id)?;
+    Some(connection.mode_for(session_id))
+}
+
+/// Record the mode a live turn enforces, so workers it spawns inherit it even
+/// when the session never had a mode set explicitly.
+pub(crate) fn observe_turn_mode(session_id: &str) {
+    if let Some(mode) = current_mode(session_id) {
+        super::permission_modes::observe_effective_mode(session_id, mode);
+    }
+}
+
+/// Reminder to put in the transcript when the session's mode changed into or
+/// out of a mode that hides tools. `None` when nothing needs saying.
+pub(crate) fn take_mode_notice(session_id: &str) -> Option<String> {
+    let mode = current_mode(session_id)?;
+    if !super::permission_modes::needs_mode_notice(session_id, mode) {
+        return None;
+    }
+    Some(
+        match mode {
+            PermissionMode::Plan => {
+                "Permission mode is now Plan (read-only). File edits, shell commands and other \
+                 side effects are blocked; do not try to work around the block. Follow this \
+                 4-step workflow:\n\
+                 1. Explore read-only: inspect relevant files, symbols, tests, and conventions \
+                 in parallel before proposing changes.\n\
+                 2. Design cleanly: reuse existing abstractions and map out concrete edits, \
+                 edge cases, and failure modes.\n\
+                 3. Clarify ambiguities: if material requirements or trade-offs are unclear, \
+                 ask concise questions via `ask_user_question` instead of guessing.\n\
+                 4. Present a concrete plan: list critical file paths, ordered implementation \
+                 steps, and exact verification commands for the user to approve."
+            }
+            PermissionMode::Orchestrator => {
+                "Permission mode is now Orchestrator. You cannot edit files or run commands \
+                 yourself. Break the work down and delegate changes to swarm workers, which \
+                 run with full access, then review and integrate their results."
+            }
+            PermissionMode::Default => {
+                "Permission mode is now Ask. Edit and command tools are available again; the \
+                 user approves each file edit and command."
+            }
+            PermissionMode::AcceptEdits => {
+                "Permission mode is now Auto-edit. Edit and command tools are available again; \
+                 file edits apply directly and the user approves each command."
+            }
+            PermissionMode::FullManage => {
+                "Permission mode is now Full Manage. Edit and command tools are available again \
+                 and run without approval prompts."
+            }
+        }
+        .to_string(),
+    )
+}
+
+/// Apply a client's `SetPermissionMode` to `connection` and, for clients that
+/// follow session state, to the session itself. Returns whether the session
+/// mode changed, so peers attached to the session can be notified.
+pub(crate) fn apply_mode_change(
+    connection: &PermissionConnection,
+    session_id: &str,
+    mode: PermissionMode,
+) -> bool {
+    connection.set_mode(mode);
+    if !connection.follows_session_mode() || session_id.is_empty() {
+        return false;
+    }
+    super::permission_modes::set_mode(session_id, mode);
+    true
 }
 
 /// Remove tools hidden by the session's active `PermissionMode`.
@@ -197,7 +287,91 @@ pub(crate) fn validate_mode_allows(session_id: &str, tool_name: &str) -> Result<
     let Some(connection) = client(session_id) else {
         return Ok(());
     };
-    connection.check_mode_policy(tool_name)
+    check_mode_policy(connection.mode_for(session_id), tool_name)
+}
+
+/// Bind the session's permission policy to a turn that has no client
+/// connection of its own: a headless swarm worker, a scheduled task, or a
+/// turn resumed after a daemon reload. Returns `fut` unchanged when the
+/// session has no recorded mode, so legacy behavior is preserved.
+pub(crate) fn scope_detached<T>(
+    session_id: &str,
+    fut: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    let connection = detached_connection(session_id, None);
+    scope(session_id, connection, fut)
+}
+
+/// Like [`scope_detached`], but `mode` (when set) overrides the session's
+/// recorded mode for this turn only, without persisting it. Scheduled tasks
+/// use it to apply the schedule's own mode to an existing session.
+pub(crate) fn scope_detached_with_mode<T>(
+    session_id: &str,
+    mode: Option<PermissionMode>,
+    fut: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    let connection = detached_connection(session_id, mode);
+    scope(session_id, connection, fut)
+}
+
+fn detached_connection(
+    session_id: &str,
+    override_mode: Option<PermissionMode>,
+) -> Option<Arc<PermissionConnection>> {
+    let (mode, pinned) = match override_mode {
+        Some(mode) => (mode, true),
+        None => (super::permission_modes::mode(session_id)?, false),
+    };
+    let (events, _) = mpsc::unbounded_channel();
+    let connection = PermissionConnection::new_with_options(events, mode, false);
+    {
+        let mut state = connection.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.detached = true;
+        // A pinned override ignores later session changes for this turn.
+        state.session_scoped = !pinned;
+    }
+    Some(Arc::new(connection))
+}
+
+fn check_mode_policy(mode: PermissionMode, tool_name: &str) -> Result<()> {
+    let class = classify_tool(tool_name);
+    match (mode, class) {
+        (PermissionMode::Plan, ToolPermissionClass::Edit | ToolPermissionClass::Command) => {
+            bail!("Blocked by Plan mode (read-only): tool '{tool_name}' is not allowed")
+        }
+        (
+            PermissionMode::Orchestrator,
+            ToolPermissionClass::Edit | ToolPermissionClass::Command,
+        ) => {
+            bail!(
+                "Blocked by Orchestrator mode: delegate workspace changes to a worker (tool '{tool_name}' is blocked)"
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+fn mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Default => "Ask",
+        PermissionMode::AcceptEdits => "Auto-edit",
+        PermissionMode::Plan => "Plan",
+        PermissionMode::FullManage => "Full Manage",
+        PermissionMode::Orchestrator => "Orchestrator",
+    }
+}
+
+fn requires_prompt(mode: PermissionMode, class: ToolPermissionClass) -> bool {
+    match mode {
+        PermissionMode::FullManage | PermissionMode::Plan | PermissionMode::Orchestrator => false,
+        PermissionMode::AcceptEdits => matches!(class, ToolPermissionClass::Command),
+        PermissionMode::Default => {
+            matches!(
+                class,
+                ToolPermissionClass::Edit | ToolPermissionClass::Command
+            )
+        }
+    }
 }
 
 /// Authorize a tool call against the active `PermissionMode`, prompting the client
@@ -231,6 +405,14 @@ struct PendingPermission {
 struct PermissionState {
     closed: bool,
     interactive_prompts: bool,
+    /// Follow the session's recorded mode. True for clients that negotiated
+    /// permission prompts and for detached turns. Legacy sockets (the TUI,
+    /// older SDKs) keep their own connection mode so a mode picked in
+    /// Desktop never silently restricts a terminal with no mode UI.
+    session_scoped: bool,
+    /// Created by the daemon for a turn with no client (worker, schedule,
+    /// recovery). Approvals route to an attached client or fail closed.
+    detached: bool,
     mode: PermissionMode,
     mode_explicitly_set: bool,
     tools_invalidated: bool,
@@ -270,6 +452,8 @@ impl PermissionConnection {
             state: Mutex::new(PermissionState {
                 closed: false,
                 interactive_prompts,
+                session_scoped: interactive_prompts,
+                detached: false,
                 mode,
                 mode_explicitly_set: false,
                 tools_invalidated: false,
@@ -286,6 +470,7 @@ impl PermissionConnection {
     pub(crate) fn configure_interactive(&self, enabled: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.interactive_prompts = enabled;
+        state.session_scoped = enabled;
         if !state.mode_explicitly_set {
             state.mode = if enabled {
                 PermissionMode::Default
@@ -295,8 +480,52 @@ impl PermissionConnection {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn mode(&self) -> PermissionMode {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).mode
+    }
+
+    /// Effective mode for `session_id`: the session's recorded mode when this
+    /// connection follows session state and one is recorded, otherwise this
+    /// connection's own mode.
+    pub(crate) fn mode_for(&self, session_id: &str) -> PermissionMode {
+        let (session_scoped, own) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.session_scoped, state.mode)
+        };
+        if !session_scoped
+            && (self.is_detached() || !super::permission_modes::is_worker(session_id))
+        {
+            return own;
+        }
+        super::permission_modes::mode(session_id).unwrap_or(own)
+    }
+
+    pub(crate) fn is_interactive(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .interactive_prompts
+    }
+
+    pub(crate) fn follows_session_mode(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_scoped
+    }
+
+    fn is_detached(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detached
+    }
+
+    /// Whether this connection can still deliver and answer a prompt.
+    pub(crate) fn can_prompt(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.interactive_prompts && !state.closed && !self.events.is_closed()
     }
 
     pub(crate) fn set_mode(&self, mode: PermissionMode) {
@@ -327,6 +556,8 @@ impl PermissionConnection {
             state: Mutex::new(PermissionState {
                 closed: false,
                 interactive_prompts: state.interactive_prompts,
+                session_scoped: state.session_scoped,
+                detached: state.detached,
                 mode: state.mode,
                 mode_explicitly_set: state.mode_explicitly_set,
                 tools_invalidated: false,
@@ -371,25 +602,6 @@ impl PermissionConnection {
             .map_err(|_| anyhow!("Permission request was cancelled"))
     }
 
-    pub(crate) fn check_mode_policy(&self, tool_name: &str) -> Result<()> {
-        let mode = self.mode();
-        let class = classify_tool(tool_name);
-        match (mode, class) {
-            (PermissionMode::Plan, ToolPermissionClass::Edit | ToolPermissionClass::Command) => {
-                bail!("Blocked by Plan mode (read-only): tool '{tool_name}' is not allowed")
-            }
-            (
-                PermissionMode::Orchestrator,
-                ToolPermissionClass::Edit | ToolPermissionClass::Command,
-            ) => {
-                bail!(
-                    "Blocked by Orchestrator mode: delegate workspace changes to a worker (tool '{tool_name}' is blocked)"
-                )
-            }
-            _ => Ok(()),
-        }
-    }
-
     pub(crate) async fn authorize_tool(
         &self,
         session_id: &str,
@@ -397,26 +609,68 @@ impl PermissionConnection {
         input: &Value,
         working_dir: Option<std::path::PathBuf>,
     ) -> Result<()> {
-        self.check_mode_policy(tool_name)?;
+        let mode = self.mode_for(session_id);
+        check_mode_policy(mode, tool_name)?;
         let class = classify_tool(tool_name);
-        let tool_key = (session_id.to_string(), canonical_tool_key(session_id, tool_name));
+        if !requires_prompt(mode, class) {
+            return Ok(());
+        }
+        if !self.is_interactive() {
+            // This turn has no client of its own that can answer. Swarm
+            // workers and detached turns (scheduled tasks, recovery) with a
+            // recorded mode route the approval to a client attached to the
+            // session or its coordinator, and fail closed when nobody can
+            // approve. Legacy sockets keep their non-blocking behavior.
+            if !self.is_detached() && !super::permission_modes::is_worker(session_id) {
+                return Ok(());
+            }
+            if let Some((approver_session, approver)) =
+                super::permission_modes::approver_for(session_id)
+            {
+                let label = crate::id::extract_session_name(session_id)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| session_id.chars().take(12).collect());
+                return approver
+                    .prompt(
+                        &approver_session,
+                        session_id,
+                        tool_name,
+                        input,
+                        working_dir,
+                        Some(&label),
+                    )
+                    .await;
+            }
+            bail!(
+                "Denied: '{tool_name}' needs approval in {} mode, and no attached client can approve it",
+                mode_label(mode)
+            );
+        }
+        self.prompt(session_id, session_id, tool_name, input, working_dir, None)
+            .await
+    }
+
+    /// Raise an interactive `PermissionRequest` on this connection and wait
+    /// for the decision. `prompt_session` is the session the client is
+    /// attached to, and `origin_session` is the session whose turn wants to
+    /// run the tool (they differ when a worker's approval is routed to its
+    /// coordinator). `AllowAlways` is remembered per origin session.
+    async fn prompt(
+        &self,
+        prompt_session: &str,
+        origin_session: &str,
+        tool_name: &str,
+        input: &Value,
+        working_dir: Option<std::path::PathBuf>,
+        worker_label: Option<&str>,
+    ) -> Result<()> {
+        let tool_key = (
+            origin_session.to_string(),
+            canonical_tool_key(origin_session, tool_name),
+        );
 
         let (request_id, description, receiver) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let requires_prompt = match state.mode {
-                PermissionMode::FullManage => false,
-                PermissionMode::Plan | PermissionMode::Orchestrator => false,
-                PermissionMode::AcceptEdits => matches!(class, ToolPermissionClass::Command),
-                PermissionMode::Default => {
-                    matches!(class, ToolPermissionClass::Edit | ToolPermissionClass::Command)
-                }
-            };
-            if !requires_prompt {
-                return Ok(());
-            }
-            if !state.interactive_prompts {
-                return Ok(());
-            }
             if state.session_allowed_tools.contains(&tool_key) {
                 return Ok(());
             }
@@ -424,14 +678,16 @@ impl PermissionConnection {
                 bail!("Denied by user: permission client disconnected");
             }
             let request_id = crate::id::new_id("perm");
-            let description = describe_tool_call(tool_name, input);
-            let risk_tier = Some(
-                super::assess_tool_risk_tier(tool_name, input, working_dir).to_string(),
-            );
+            let mut description = describe_tool_call(tool_name, input);
+            if let Some(label) = worker_label {
+                description = format!("Worker {label}: {description}");
+            }
+            let risk_tier =
+                Some(super::assess_tool_risk_tier(tool_name, input, working_dir).to_string());
             let (tx, rx) = oneshot::channel();
             self.events
                 .send(ServerEvent::PermissionRequest {
-                    session_id: session_id.to_string(),
+                    session_id: prompt_session.to_string(),
                     request_id: request_id.clone(),
                     tool_name: tool_name.to_string(),
                     description: description.clone(),
@@ -442,7 +698,7 @@ impl PermissionConnection {
             state.pending.insert(
                 request_id.clone(),
                 PendingPermission {
-                    session_id: session_id.to_string(),
+                    session_id: prompt_session.to_string(),
                     answer: tx,
                 },
             );
@@ -455,7 +711,7 @@ impl PermissionConnection {
             format!("{tool_name}: {description}")
         };
         let _attention_guard = crate::server::attention_registry::register_attention(
-            session_id,
+            prompt_session,
             crate::protocol::AgentAttention {
                 kind: crate::protocol::AgentAttentionKind::Permission,
                 summary,
@@ -573,7 +829,25 @@ mod tests {
             );
         }
 
-        for name in ["subagent", "swarm", "task", "plan", "plan_status", "ask_user_question"] {
+        for name in ["skill_manage", "mcp_search", "integration_tools"] {
+            assert_eq!(
+                classify_tool(name),
+                ToolPermissionClass::ReadOnly,
+                "expected ReadOnly for {name}"
+            );
+        }
+
+        for name in [
+            "subagent",
+            "swarm",
+            "task",
+            "plan",
+            "plan_status",
+            "ask_user_question",
+            "batch",
+            "codemode",
+            "bg",
+        ] {
             assert_eq!(
                 classify_tool(name),
                 ToolPermissionClass::Coordinate,
@@ -589,6 +863,9 @@ mod tests {
             "browser_click",
             "browser_type",
             "mcp__github__create_issue",
+            "mcp_call",
+            "mcp",
+            "schedule",
         ] {
             assert_eq!(
                 classify_tool(name),
@@ -610,13 +887,27 @@ mod tests {
         assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "edit"));
         assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "write"));
         assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "write_excel"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "create_powerpoint"));
+        assert!(is_tool_hidden_for_mode(
+            PermissionMode::Plan,
+            "create_powerpoint"
+        ));
         assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "bash"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "browser_navigate"));
+        assert!(is_tool_hidden_for_mode(
+            PermissionMode::Plan,
+            "browser_navigate"
+        ));
 
         scope("s1", Some(conn.clone()), async {
-            assert!(authorize("s1", "read", &json!({"path": "a.rs"})).await.is_ok());
-            assert!(authorize("s1", "read_excel", &json!({"file_path": "a.xlsx"})).await.is_ok());
+            assert!(
+                authorize("s1", "read", &json!({"path": "a.rs"}))
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                authorize("s1", "read_excel", &json!({"file_path": "a.xlsx"}))
+                    .await
+                    .is_ok()
+            );
             for blocked in ["edit", "write", "bash", "write_excel", "create_powerpoint"] {
                 let err = authorize("s1", blocked, &json!({})).await.unwrap_err();
                 assert!(
@@ -634,13 +925,34 @@ mod tests {
         let conn = Arc::new(PermissionConnection::new(tx));
         conn.set_mode(PermissionMode::Orchestrator);
 
-        assert!(!is_tool_hidden_for_mode(PermissionMode::Orchestrator, "read"));
-        assert!(!is_tool_hidden_for_mode(PermissionMode::Orchestrator, "swarm"));
-        assert!(!is_tool_hidden_for_mode(PermissionMode::Orchestrator, "subagent"));
-        assert!(!is_tool_hidden_for_mode(PermissionMode::Orchestrator, "task"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Orchestrator, "edit"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Orchestrator, "write"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Orchestrator, "bash"));
+        assert!(!is_tool_hidden_for_mode(
+            PermissionMode::Orchestrator,
+            "read"
+        ));
+        assert!(!is_tool_hidden_for_mode(
+            PermissionMode::Orchestrator,
+            "swarm"
+        ));
+        assert!(!is_tool_hidden_for_mode(
+            PermissionMode::Orchestrator,
+            "subagent"
+        ));
+        assert!(!is_tool_hidden_for_mode(
+            PermissionMode::Orchestrator,
+            "task"
+        ));
+        assert!(is_tool_hidden_for_mode(
+            PermissionMode::Orchestrator,
+            "edit"
+        ));
+        assert!(is_tool_hidden_for_mode(
+            PermissionMode::Orchestrator,
+            "write"
+        ));
+        assert!(is_tool_hidden_for_mode(
+            PermissionMode::Orchestrator,
+            "bash"
+        ));
 
         scope("s1", Some(conn.clone()), async {
             assert!(authorize("s1", "read", &json!({})).await.is_ok());
@@ -665,7 +977,9 @@ mod tests {
 
         // ReadOnly & Coordinate run immediately without prompting.
         scope("s1", Some(conn.clone()), async {
-            authorize("s1", "read", &json!({"path": "Cargo.toml"})).await.unwrap();
+            authorize("s1", "read", &json!({"path": "Cargo.toml"}))
+                .await
+                .unwrap();
             authorize("s1", "swarm", &json!({})).await.unwrap();
         })
         .await;
@@ -771,10 +1085,18 @@ mod tests {
 
         // Edit tools run without prompting.
         scope("s1", Some(conn.clone()), async {
-            authorize("s1", "write", &json!({"file_path": "a.txt"})).await.unwrap();
-            authorize("s1", "edit", &json!({"file_path": "a.txt"})).await.unwrap();
-            authorize("s1", "write_excel", &json!({"file_path": "a.xlsx"})).await.unwrap();
-            authorize("s1", "create_powerpoint", &json!({"title": "Deck"})).await.unwrap();
+            authorize("s1", "write", &json!({"file_path": "a.txt"}))
+                .await
+                .unwrap();
+            authorize("s1", "edit", &json!({"file_path": "a.txt"}))
+                .await
+                .unwrap();
+            authorize("s1", "write_excel", &json!({"file_path": "a.xlsx"}))
+                .await
+                .unwrap();
+            authorize("s1", "create_powerpoint", &json!({"title": "Deck"}))
+                .await
+                .unwrap();
         })
         .await;
         assert!(rx.try_recv().is_err());
@@ -894,5 +1216,142 @@ mod tests {
         })
         .await;
         assert!(rx.try_recv().is_err());
+    }
+
+    fn sid(prefix: &str) -> String {
+        crate::id::new_id(prefix)
+    }
+
+    #[tokio::test]
+    async fn session_mode_set_by_one_client_applies_to_another() {
+        let session = sid("gate-shared");
+        let (tx_a, _rx_a) = mpsc::unbounded_channel();
+        let (tx_b, _rx_b) = mpsc::unbounded_channel();
+        let desktop = Arc::new(PermissionConnection::new(tx_a));
+        let vscode = Arc::new(PermissionConnection::new(tx_b));
+
+        assert!(apply_mode_change(&desktop, &session, PermissionMode::Plan));
+        scope(&session, Some(vscode.clone()), async {
+            let err = authorize(&session, "write", &json!({})).await.unwrap_err();
+            assert!(err.to_string().contains("Blocked by Plan mode"));
+        })
+        .await;
+
+        // A legacy TUI socket keeps its own mode and is not restricted.
+        let (tx_c, _rx_c) = mpsc::unbounded_channel();
+        let tui = Arc::new(PermissionConnection::new_non_interactive(tx_c));
+        assert!(!apply_mode_change(
+            &tui,
+            &session,
+            PermissionMode::FullManage
+        ));
+        assert_eq!(
+            super::super::permission_modes::mode(&session),
+            Some(PermissionMode::Plan)
+        );
+        scope(&session, Some(tui), async {
+            authorize(&session, "write", &json!({})).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn plan_coordinator_worker_is_blocked_without_a_client() {
+        let coordinator = sid("gate-plan-coord");
+        let worker = sid("gate-plan-worker");
+        super::super::permission_modes::set_mode(&coordinator, PermissionMode::Plan);
+        super::super::permission_modes::inherit_for_worker(&coordinator, &worker);
+
+        scope_detached(&worker, async {
+            let err = validate_mode_allows(&worker, "write").unwrap_err();
+            assert!(err.to_string().contains("Blocked by Plan mode"));
+            assert!(authorize(&worker, "read", &json!({})).await.is_ok());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn orchestrator_worker_can_edit_without_prompting() {
+        let coordinator = sid("gate-orch-coord");
+        let worker = sid("gate-orch-worker");
+        super::super::permission_modes::set_mode(&coordinator, PermissionMode::Orchestrator);
+        super::super::permission_modes::inherit_for_worker(&coordinator, &worker);
+
+        scope_detached(&worker, async {
+            authorize(&worker, "write", &json!({})).await.unwrap();
+            authorize(&worker, "bash", &json!({"command": "ls"}))
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ask_worker_routes_approval_to_coordinator_client() {
+        let coordinator = sid("gate-ask-coord");
+        let worker = sid("session_otter");
+        super::super::permission_modes::set_mode(&coordinator, PermissionMode::Default);
+        super::super::permission_modes::inherit_for_worker(&coordinator, &worker);
+
+        // Nobody attached yet: fail closed instead of running unreviewed.
+        let denied = scope_detached(&worker, async {
+            authorize(&worker, "bash", &json!({"command": "ls"})).await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            denied.to_string().contains("no attached client"),
+            "{denied}"
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let desktop = Arc::new(PermissionConnection::new(tx));
+        super::super::permission_modes::register_prompter(&coordinator, &desktop);
+
+        let worker_for_task = worker.clone();
+        let pending = tokio::spawn(async move {
+            scope_detached(&worker_for_task, async {
+                authorize(&worker_for_task, "bash", &json!({"command": "cargo test"})).await
+            })
+            .await
+        });
+        let Some(ServerEvent::PermissionRequest {
+            session_id,
+            request_id,
+            description,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected routed PermissionRequest");
+        };
+        assert_eq!(session_id, coordinator, "prompt shows on the coordinator");
+        assert!(description.starts_with("Worker "), "{description}");
+        desktop
+            .respond(&coordinator, &request_id, PermissionDecision::Allow)
+            .unwrap();
+        pending.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_mode_notice_provides_structured_four_step_workflow_once() {
+        let session = sid("gate-plan-notice");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let conn = Arc::new(PermissionConnection::new(tx));
+        conn.set_mode(PermissionMode::Plan);
+
+        scope(&session, Some(conn), async {
+            let notice = take_mode_notice(&session).expect("first Plan transition emits notice");
+            assert!(notice.contains("Plan (read-only)"));
+            assert!(notice.contains("1. Explore read-only"));
+            assert!(notice.contains("2. Design cleanly"));
+            assert!(notice.contains("3. Clarify ambiguities"));
+            assert!(notice.contains("4. Present a concrete plan"));
+            assert!(notice.contains("ask_user_question"));
+            assert!(
+                take_mode_notice(&session).is_none(),
+                "notice must not repeat while mode stays Plan"
+            );
+        })
+        .await;
     }
 }

@@ -67,7 +67,8 @@ mod capability_coverage_tests;
 pub const API_VERSION_MAJOR: u32 = 1;
 /// Protocol minor version. Additive changes.
 ///
-/// - 17: `product_isolation` and `product:<id>` capabilities; `--product`.
+/// - 17: `product_isolation` and `product:<id>` capabilities; `--product`;
+///   `external_sessions_antigravity`; session-scoped permission modes.
 pub const API_VERSION_MINOR: u32 = 17;
 
 /// Envelope wrapping every client-to-server frame.

@@ -86,7 +86,14 @@ pub async fn run_gateway(
     let registry = Arc::new(tokio::sync::RwLock::new(DeviceRegistry::load()));
 
     loop {
-        let (tcp_stream, peer_addr) = listener.accept().await?;
+        let (tcp_stream, peer_addr) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                logging::warn(&format!("Gateway accept error: {error}"));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let registry = Arc::clone(&registry);
         let client_tx = client_tx.clone();
 
@@ -113,7 +120,9 @@ async fn handle_connection(
     client_tx: tokio::sync::mpsc::UnboundedSender<GatewayClient>,
 ) -> Result<()> {
     let mut peek_buf = [0u8; 2048];
-    let n = tcp_stream.peek(&mut peek_buf).await?;
+    let n = tokio::time::timeout(Duration::from_secs(10), tcp_stream.peek(&mut peek_buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out reading initial request from {}", peer_addr))??;
     let request_head = String::from_utf8_lossy(&peek_buf[..n]);
 
     let is_websocket = request_head.lines().any(|line| {
@@ -340,11 +349,15 @@ fn http_response(status: u16, status_text: &str, body: &str) -> Vec<u8> {
 ///   GET  /health  - server status
 ///   POST /pair    - exchange pairing code for auth token
 ///   OPTIONS *     - CORS preflight
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn handle_http(
     mut tcp_stream: tokio::net::TcpStream,
     peer_addr: SocketAddr,
     registry: Arc<tokio::sync::RwLock<DeviceRegistry>>,
 ) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + HTTP_READ_TIMEOUT;
     let mut buf = vec![0u8; 8192];
     let mut filled = 0usize;
     // Read until end of headers. Clients like URLSession may deliver headers
@@ -353,7 +366,13 @@ async fn handle_http(
         if filled == buf.len() {
             buf.resize(buf.len() * 2, 0);
         }
-        let n = tcp_stream.read(&mut buf[filled..]).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("Timed out reading HTTP headers from {}", peer_addr);
+        }
+        let n = tokio::time::timeout(remaining, tcp_stream.read(&mut buf[filled..]))
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out reading HTTP headers from {}", peer_addr))??;
         if n == 0 {
             break None;
         }
@@ -382,21 +401,34 @@ async fn handle_http(
             }
         })
         .unwrap_or(0);
+    if content_length > MAX_HTTP_BODY_BYTES {
+        let body = serde_json::json!({"error": "Payload too large"});
+        let response = http_response(413, "Payload Too Large", &body.to_string());
+        tcp_stream.write_all(&response).await?;
+        tcp_stream.shutdown().await?;
+        return Ok(());
+    }
     let body_start = header_end + 4;
-    let expected_total = body_start.saturating_add(content_length.min(1024 * 1024));
+    let expected_total = body_start.saturating_add(content_length);
     while filled < expected_total {
         if filled == buf.len() {
             buf.resize(expected_total.max(buf.len() * 2), 0);
         }
-        let n = tcp_stream.read(&mut buf[filled..]).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("Timed out reading HTTP body from {}", peer_addr);
+        }
+        let n = tokio::time::timeout(remaining, tcp_stream.read(&mut buf[filled..]))
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out reading HTTP body from {}", peer_addr))??;
         if n == 0 {
             break;
         }
         filled += n;
     }
-    let request = String::from_utf8_lossy(&buf[..filled]);
+    let body_end = filled.min(expected_total);
 
-    let first_line = request.lines().next().unwrap_or("");
+    let first_line = headers_text.lines().next().unwrap_or("");
     let (method, path) = {
         let parts: Vec<&str> = first_line.split_whitespace().collect();
         if parts.len() >= 2 {
@@ -426,9 +458,10 @@ async fn handle_http(
         }
 
         ("POST", "/pair") => {
-            // Extract JSON body (after \r\n\r\n)
-            let body_str = request.split("\r\n\r\n").nth(1).unwrap_or("");
-            handle_pair_request(body_str, &registry).await
+            // Slice exact body bytes after `\r\n\r\n` rather than splitting on
+            // `\r\n\r\n` (which would truncate JSON payloads containing CRLF pairs).
+            let body_str = String::from_utf8_lossy(&buf[body_start..body_end]);
+            handle_pair_request(&body_str, &registry).await
         }
 
         ("OPTIONS", _) => {

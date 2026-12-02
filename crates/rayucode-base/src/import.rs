@@ -22,8 +22,9 @@ use rayucode_import_core::{
 pub use rayucode_import_core::{
     cursor_cwd_from_transcript_path, cursor_session_id_from_path,
     extract_external_text_from_json as extract_external_text_from_json_value,
-    imported_claude_code_session_id, imported_codex_session_id, imported_cursor_session_id,
-    imported_opencode_session_id, imported_pi_session_id, is_cursor_subagent_transcript,
+    imported_antigravity_session_id, imported_claude_code_session_id, imported_codex_session_id,
+    imported_cursor_session_id, imported_opencode_session_id, imported_pi_session_id,
+    is_cursor_subagent_transcript, load_antigravity_external_session,
 };
 use std::collections::HashSet;
 use std::fs::File;
@@ -608,6 +609,9 @@ pub fn imported_session_id_for_target(
         rayucode_session_types::ResumeTarget::CursorSession { session_id, .. } => {
             Some(imported_cursor_session_id(session_id))
         }
+        rayucode_session_types::ResumeTarget::AntigravitySession { session_id, .. } => {
+            Some(imported_antigravity_session_id(session_id))
+        }
     }
 }
 
@@ -682,6 +686,18 @@ pub fn resolve_resume_target_to_rayu(
             }
             imported_id
         }
+        ResumeTarget::AntigravitySession {
+            session_id,
+            session_path,
+        } => {
+            source_label = "antigravity";
+            let imported_id = imported_antigravity_session_id(session_id);
+            cache_hit = reuse_existing_imported_session(&imported_id);
+            if !cache_hit {
+                import_antigravity_session_from_path(Path::new(session_path), Some(session_id))?;
+            }
+            imported_id
+        }
     };
 
     crate::logging::info(&format!(
@@ -715,6 +731,11 @@ pub fn import_external_resume_id(resume_id: &str) -> Result<Option<String>> {
 
     if let Ok(path) = find_cursor_session_file(resume_id) {
         let session = import_cursor_session_from_path(&path, Some(resume_id))?;
+        return Ok(Some(session.id));
+    }
+
+    if let Ok(path) = find_antigravity_session_file(resume_id) {
+        let session = import_antigravity_session_from_path(&path, Some(resume_id))?;
         return Ok(Some(session.id));
     }
 
@@ -1556,6 +1577,164 @@ pub(crate) fn import_cursor_session_from_path_with_options(
 
     session.title = title.or_else(|| Some(format!("Cursor session {}", session_id)));
     finalize_imported_session_with_options(session, created_at, Some(created_at), force_overwrite)
+}
+
+fn find_antigravity_session_file(session_id: &str) -> Result<PathBuf> {
+    discovery::find_antigravity_transcript(&discovery::default_antigravity_dirs(), session_id)
+        .ok_or_else(|| anyhow::anyhow!("Antigravity session {} not found", session_id))
+}
+
+pub fn import_antigravity_session(session_id: &str) -> Result<Session> {
+    let path = find_antigravity_session_file(session_id)?;
+    import_antigravity_session_from_path(&path, Some(session_id))
+}
+
+pub fn import_antigravity_session_from_path(
+    session_path: &Path,
+    session_id_hint: Option<&str>,
+) -> Result<Session> {
+    import_antigravity_session_from_path_with_options(
+        session_path,
+        session_id_hint,
+        None,
+        None,
+        false,
+    )
+}
+
+/// Import an Antigravity `transcript_full.jsonl` into a Rayu session.
+///
+/// Tool calls and outputs become `ToolUse`/`ToolResult` blocks; the shared
+/// import normalization then flattens them to text and applies the history
+/// caps, exactly as for Claude Code imports. `model` is left unset on purpose:
+/// Antigravity model ids are not Rayu routes, so resume keeps the active model.
+pub(crate) fn import_antigravity_session_from_path_with_options(
+    session_path: &Path,
+    session_id_hint: Option<&str>,
+    target_session_id: Option<String>,
+    parent_id: Option<String>,
+    force_overwrite: bool,
+) -> Result<Session> {
+    use rayucode_import_core::AntigravityEvent;
+
+    // The conversation id comes from the transcript's own folder so a caller
+    // cannot pick the Rayu snapshot file name. A hint must agree with it.
+    let path_id = rayucode_import_core::antigravity_session_id_from_path(session_path);
+    let session_id = path_id
+        .or_else(|| {
+            session_id_hint
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+        .filter(|id| id != "." && id != ".." && !id.contains(['/', '\\', '\0']))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Not an Antigravity transcript path: {}",
+                session_path.display()
+            )
+        })?;
+    if let Some(hint) = session_id_hint.map(str::trim).filter(|id| !id.is_empty())
+        && hint != session_id
+    {
+        anyhow::bail!(
+            "Antigravity session id {hint} does not match transcript {}",
+            session_path.display()
+        );
+    }
+    let transcript = rayucode_import_core::parse_antigravity_transcript(session_path)
+        .with_context(|| format!("read Antigravity transcript {}", session_path.display()))?;
+    if !transcript.has_conversation() {
+        anyhow::bail!("Antigravity session {} has no conversation", session_id);
+    }
+    let meta = discovery::antigravity_meta_for(
+        &discovery::default_antigravity_dirs(),
+        session_path,
+        &session_id,
+    );
+
+    let rayu_id =
+        target_session_id.unwrap_or_else(|| imported_antigravity_session_id(&session_id));
+    let mut session = Session::create_with_id(rayu_id, parent_id, None);
+    session.provider_session_id = Some(session_id.clone());
+    session.provider_key = Some(rayucode_import_core::ANTIGRAVITY_SOURCE.to_string());
+    session.working_dir = meta.working_dir.clone();
+
+    for event in transcript.events.iter() {
+        let (role, block, timestamp) = match event {
+            AntigravityEvent::User { text, timestamp } => (
+                Role::User,
+                ContentBlock::Text {
+                    text: text.clone(),
+                    cache_control: None,
+                },
+                *timestamp,
+            ),
+            AntigravityEvent::Assistant { text, timestamp } => (
+                Role::Assistant,
+                ContentBlock::Text {
+                    text: text.clone(),
+                    cache_control: None,
+                },
+                *timestamp,
+            ),
+            AntigravityEvent::ToolCall {
+                id,
+                name,
+                input,
+                timestamp,
+            } => (
+                Role::Assistant,
+                ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                    thought_signature: None,
+                },
+                *timestamp,
+            ),
+            AntigravityEvent::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                timestamp,
+            } => (
+                Role::User,
+                ContentBlock::ToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    content: content.clone(),
+                    is_error: is_error.then_some(true),
+                },
+                *timestamp,
+            ),
+        };
+        session.append_stored_message(StoredMessage {
+            id: crate::id::new_id("msg"),
+            role,
+            content: vec![block],
+            display_role: None,
+            timestamp,
+            tool_duration_ms: None,
+            token_usage: None,
+        });
+    }
+
+    session.title = meta
+        .title
+        .clone()
+        .or_else(|| {
+            transcript
+                .first_user_text()
+                .map(|text| truncate_title_text(text, 72))
+        })
+        .or_else(|| Some(rayucode_import_core::antigravity_default_title(&session_id)));
+    let file_time = rayucode_import_core::file_modified_datetime(session_path);
+    let updated_at = meta.updated_at.or(transcript.updated_at).or(file_time);
+    let created_at = transcript
+        .created_at
+        .or(updated_at)
+        .unwrap_or_else(Utc::now);
+    finalize_imported_session_with_options(session, created_at, updated_at, force_overwrite)
 }
 
 #[cfg(test)]

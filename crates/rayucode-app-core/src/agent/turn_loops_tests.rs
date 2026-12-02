@@ -73,6 +73,67 @@ fn messages_end_with_tool_result_ignores_plain_user_prompt() {
 }
 
 #[test]
+fn messages_end_with_tool_result_ignores_initial_session_context_reminder() {
+    let messages = vec![
+        user_text("<system-reminder>\n# Session Context\nWorking directory: /repo\n</system-reminder>"),
+        user_text("hello"),
+    ];
+
+    assert!(
+        !Agent::messages_end_with_tool_result(&messages),
+        "initial # Session Context reminder must not make messages_end_with_tool_result always true"
+    );
+}
+
+#[test]
+fn messages_end_with_tool_result_stops_at_assistant_boundary() {
+    let messages = vec![
+        user_text("run check"),
+        tool_result("call_1", "ok"),
+        Message::assistant_text("Done."),
+        user_text("now explain the architecture"),
+    ];
+
+    assert!(
+        !Agent::messages_end_with_tool_result(&messages),
+        "older tool results before an assistant reply must not trigger post-tool continuation"
+    );
+}
+
+#[test]
+fn parallel_safe_read_only_classifier_excludes_mutating_and_stateful_tools() {
+    for safe in ["read", "agentgrep", "webfetch", "websearch", "session_search", "conversation_search"] {
+        assert!(
+            Agent::is_parallel_safe_read_only_tool(safe),
+            "{safe} should be parallel-safe"
+        );
+    }
+    for unsafe_tool in ["edit", "write", "apply_patch", "bash", "todo", "memory", "swarm", "batch", "codemode", "ask_user_question"] {
+        assert!(
+            !Agent::is_parallel_safe_read_only_tool(unsafe_tool),
+            "{unsafe_tool} must remain sequential"
+        );
+    }
+}
+
+#[test]
+fn repeated_failure_tracker_triggers_at_three_and_resets_on_success_or_change() {
+    let mut tracker = super::turn_loops::RepeatedFailureTracker::default();
+    let input = serde_json::json!({"command": "cargo test"});
+    assert!(!tracker.record_failure("bash", &input));
+    assert!(!tracker.record_failure("bash", &input));
+    assert!(tracker.record_failure("bash", &input));
+
+    tracker.record_success();
+    assert!(!tracker.record_failure("bash", &input));
+
+    let other = serde_json::json!({"command": "cargo check"});
+    assert!(!tracker.record_failure("bash", &other));
+    assert!(!tracker.record_failure("bash", &other));
+    assert!(tracker.record_failure("bash", &other));
+}
+
+#[test]
 fn sequential_tool_rounds_trigger_after_three_single_calls() {
     let mut rounds = 0;
     for _ in 0..3 {

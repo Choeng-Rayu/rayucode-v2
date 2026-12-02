@@ -623,3 +623,231 @@ async fn hook_process_replaces_daemon_terminal_env_with_client_snapshot() {
         "client-pane-b|herdr-pane-b|client-pane-b|herdr-pane-b"
     );
 }
+
+#[cfg(unix)]
+fn context_test_config(event_env: &'static str, hook: &str, timeout_ms: u64) -> impl Drop + use<> {
+    struct EnvReset(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..) {
+                match previous {
+                    Some(value) => crate::env::set_var(key, value),
+                    None => crate::env::remove_var(key),
+                }
+            }
+        }
+    }
+    let reset = EnvReset(vec![
+        (event_env, std::env::var_os(event_env)),
+        (
+            "RAYU_HOOK_CONTEXT_TIMEOUT_MS",
+            std::env::var_os("RAYU_HOOK_CONTEXT_TIMEOUT_MS"),
+        ),
+    ]);
+    crate::env::set_var(event_env, hook);
+    crate::env::set_var("RAYU_HOOK_CONTEXT_TIMEOUT_MS", timeout_ms.to_string());
+    reset
+}
+
+#[test]
+fn context_stdout_accepts_plain_text_and_hook_json_shapes() {
+    assert_eq!(parse_context_stdout("  \n "), None);
+    assert_eq!(
+        parse_context_stdout("You have superpowers.\n").as_deref(),
+        Some("You have superpowers.")
+    );
+    // Claude Code SessionStart shape.
+    assert_eq!(
+        parse_context_stdout(
+            r#"{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"boot"}}"#
+        )
+        .as_deref(),
+        Some("boot")
+    );
+    // Copilot / SDK shape and Cursor snake_case shape.
+    assert_eq!(
+        parse_context_stdout(r#"{"additionalContext":"sdk"}"#).as_deref(),
+        Some("sdk")
+    );
+    assert_eq!(
+        parse_context_stdout(r#"{"additional_context":"cursor"}"#).as_deref(),
+        Some("cursor")
+    );
+    // A JSON object with no context field contributes nothing.
+    assert_eq!(parse_context_stdout(r#"{"continue":true}"#), None);
+    // Text that merely starts with `{` but is not JSON is kept verbatim.
+    assert_eq!(
+        parse_context_stdout("{ not json").as_deref(),
+        Some("{ not json")
+    );
+}
+
+#[test]
+fn context_stdout_is_capped() {
+    let big = "x".repeat(CONTEXT_HOOK_LIMIT + 100);
+    let out = parse_context_stdout(&big).expect("context");
+    assert!(out.ends_with("[context truncated]"));
+    assert!(out.len() <= CONTEXT_HOOK_LIMIT + "\n[context truncated]".len());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_start_context_hook_injects_stdout_and_receives_env() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let script = write_executable_script(
+        temp.path(),
+        "boot.sh",
+        "#!/bin/sh\ncat > /dev/null\necho \"bootstrap for $RAYU_HOOK_EVENT source=$RAYU_HOOK_SOURCE\"\n",
+    );
+    let _env = context_test_config(
+        "RAYU_HOOK_SESSION_START_CONTEXT",
+        &script.to_string_lossy(),
+        5000,
+    );
+    let event = HookEvent::new("session_start_context")
+        .session_id("ses_ctx")
+        .field("SOURCE", "create");
+    assert_eq!(
+        run_context_hooks(&event, "").await.as_deref(),
+        Some("bootstrap for session_start_context source=create")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn turn_start_context_hook_reads_user_message_on_stdin() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let script = write_executable_script(
+        temp.path(),
+        "echo.sh",
+        "#!/bin/sh\nprintf '{\"additionalContext\":\"saw: %s\"}' \"$(cat)\"\n",
+    );
+    let _env = context_test_config(
+        "RAYU_HOOK_TURN_START_CONTEXT",
+        &script.to_string_lossy(),
+        5000,
+    );
+    let event = HookEvent::new("turn_start_context").session_id("ses_ctx");
+    assert_eq!(
+        run_context_hooks(&event, "fix the bug").await.as_deref(),
+        Some("saw: fix the bug")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn context_hooks_fail_open_on_timeout_and_when_disabled() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let slow = write_executable_script(
+        temp.path(),
+        "slow.sh",
+        "#!/bin/sh\nsleep 5\necho late\n",
+    );
+    {
+        let _env = context_test_config(
+            "RAYU_HOOK_SESSION_START_CONTEXT",
+            &slow.to_string_lossy(),
+            100,
+        );
+        let started = std::time::Instant::now();
+        let event = HookEvent::new("session_start_context");
+        assert_eq!(run_context_hooks(&event, "").await, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    let fast = write_executable_script(temp.path(), "fast.sh", "#!/bin/sh\necho hi\n");
+    let _env = context_test_config(
+        "RAYU_HOOK_SESSION_START_CONTEXT",
+        &fast.to_string_lossy(),
+        5000,
+    );
+    let previous = std::env::var_os("RAYU_HOOKS_DISABLED");
+    crate::env::set_var("RAYU_HOOKS_DISABLED", "1");
+    let event = HookEvent::new("session_start_context");
+    let result = run_context_hooks(&event, "").await;
+    match previous {
+        Some(value) => crate::env::set_var("RAYU_HOOKS_DISABLED", value),
+        None => crate::env::remove_var("RAYU_HOOKS_DISABLED"),
+    }
+    assert_eq!(result, None);
+}
+
+/// The exact shape superpowers ships in `hooks/hooks.json`.
+const SUPERPOWERS_HOOKS_JSON: &str = r#"{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.cmd\" session-start",
+            "shell": "bash",
+            "async": false
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      { "hooks": [ { "type": "command", "command": "notify-send hi" } ] }
+    ]
+  }
+}"#;
+
+#[test]
+fn plugin_hooks_json_maps_claude_events_to_rayu_keys() {
+    let _guard = crate::storage::lock_test_env();
+    let root = std::path::Path::new("/opt/superpowers");
+    let found = parse_plugin_hooks_json(root, SUPERPOWERS_HOOKS_JSON);
+    assert_eq!(found.len(), 2);
+    let session = found
+        .iter()
+        .find(|hook| hook.event == "SessionStart")
+        .expect("SessionStart hook");
+    assert_eq!(
+        session.command,
+        "\"/opt/superpowers/hooks/run-hook.cmd\" session-start"
+    );
+    assert_eq!(session.rayu_key, Some("session_start_context"));
+    let notification = found
+        .iter()
+        .find(|hook| hook.event == "Notification")
+        .expect("Notification hook");
+    assert_eq!(notification.rayu_key, None);
+    assert!(parse_plugin_hooks_json(root, "not json").is_empty());
+    assert!(parse_plugin_hooks_json(root, r#"{"hooks": 3}"#).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn detect_plugin_hooks_scans_roots_without_executing() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    // A canary script: if detection ever ran it, the marker would appear.
+    let marker = temp.path().join("ran");
+    let pack = temp.path().join("skills").join("superpowers");
+    std::fs::create_dir_all(pack.join("hooks")).expect("mkdir");
+    let script = write_executable_script(
+        &pack.join("hooks"),
+        "boot.sh",
+        &format!("#!/bin/sh\ntouch {}\n", marker.display()),
+    );
+    std::fs::write(
+        pack.join("hooks").join("hooks.json"),
+        format!(
+            r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"type":"command","command":"{}"}}]}}]}}}}"#,
+            script.display()
+        ),
+    )
+    .expect("write hooks.json");
+
+    let found = detect_plugin_hooks(&[temp.path().join("skills"), temp.path().join("missing")]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].root, pack);
+    assert_eq!(found[0].rayu_key, Some("session_start_context"));
+    assert!(!found[0].enabled);
+    assert!(!marker.exists(), "detection must never run hook scripts");
+}

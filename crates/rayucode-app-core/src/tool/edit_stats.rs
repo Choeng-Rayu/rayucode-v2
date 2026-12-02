@@ -161,7 +161,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stats().added, 302);
-        crate::tool::apply_patch::ApplyPatchTool.execute(json!({"patch_text":"*** Begin Patch\n*** Add File: h\n+one\n*** Update File: absent\n@@\n-bad\n+new\n*** End Patch"}), ctx.clone()).await.unwrap();
+        let failed_patch = crate::tool::apply_patch::ApplyPatchTool
+            .execute(
+                json!({"patch_text":"*** Begin Patch\n*** Add File: h\n+one\n*** Update File: absent\n@@\n-bad\n+new\n*** End Patch"}),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(failed_patch.output.contains("No files changed"));
+        assert_eq!(stats().added, 302);
+        crate::tool::apply_patch::ApplyPatchTool
+            .execute(
+                json!({"patch_text":"*** Begin Patch\n*** Add File: h\n+one\n*** End Patch"}),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
         assert_eq!(stats().added, 303);
         crate::tool::apply_patch::ApplyPatchTool
             .execute(

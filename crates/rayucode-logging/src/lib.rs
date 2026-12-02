@@ -180,9 +180,10 @@ fn context_prefix_for(ctx: &LogContext) -> String {
         parts.push(format!("srv:{}", server));
     }
     if let Some(ref session) = ctx.session {
-        // Truncate session name if too long
+        // Truncate session name safely on a UTF-8 char boundary so non-ASCII
+        // session titles never panic during logging.
         let short = if session.len() > 20 {
-            &session[..20]
+            &session[..session.floor_char_boundary(20)]
         } else {
             session
         };
@@ -846,5 +847,18 @@ mod tests {
         assert!(subdir.is_dir(), "subdirectories must survive");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn context_prefix_truncates_multibyte_session_names_safely() {
+        let ctx = LogContext {
+            server: None,
+            session: Some("セッション実装とデバッグ作業🦀".to_string()),
+            provider: None,
+            model: None,
+        };
+        let prefix = context_prefix_for(&ctx);
+        assert!(prefix.starts_with("[ses:"));
+        assert!(prefix.ends_with("] "));
     }
 }

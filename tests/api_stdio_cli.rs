@@ -38,6 +38,7 @@ fn exercise_stdio(close_daemon_first: bool) {
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("XDG_CACHE_HOME", root.path().join("cache"))
             .env("USE_RAYU_OAUTH", "false")
+            .env("RAYU_DEFERRED_AUTH_BOOTSTRAP", "1")
             .env("PATH", "/usr/bin:/bin")
             .args(["--no-update", "api", "--stdio"])
             .stdin(Stdio::piped())
@@ -81,6 +82,7 @@ fn exercise_stdio(close_daemon_first: bool) {
             client: "isolated-stdio-cli-test".into(),
             supports_user_response: false,
             supports_user_questions: false,
+            supports_permissions: false,
         },
     );
     let hello = rx

@@ -6,7 +6,8 @@ export type SessionSourceId =
   | "codex_desktop"
   | "cursor"
   | "opencode"
-  | "pi";
+  | "pi"
+  | "antigravity";
 
 export type SessionSourceFilter =
   | "all"
@@ -15,7 +16,8 @@ export type SessionSourceFilter =
   | "codex"
   | "cursor"
   | "opencode"
-  | "pi";
+  | "pi"
+  | "antigravity";
 
 export function normalizeSessionSource(raw?: string | null): SessionSourceId {
   const normalized = raw?.trim().toLowerCase().replace(/[\s-]+/g, "_") ?? "";
@@ -37,6 +39,9 @@ export function normalizeSessionSource(raw?: string | null): SessionSourceId {
       return "opencode";
     case "pi":
       return "pi";
+    case "antigravity":
+    case "agy":
+      return "antigravity";
     case "rayu":
     case "rayucode":
     default:
@@ -60,6 +65,8 @@ export function sessionSourceToFilterGroup(
       return "opencode";
     case "pi":
       return "pi";
+    case "antigravity":
+      return "antigravity";
     case "rayu":
     default:
       return "rayu";
@@ -82,6 +89,8 @@ export function formatSessionSourceLabel(source?: string | null): string {
       return "OpenCode";
     case "pi":
       return "Pi";
+    case "antigravity":
+      return "Antigravity";
     case "rayu":
     default:
       return "RayuCode";
@@ -376,6 +385,7 @@ export function deriveSidebarTree<TSession extends SidebarSessionLike>(
     cursor: 0,
     opencode: 0,
     pi: 0,
+    antigravity: 0,
   };
 
   for (const session of activeSessions) {

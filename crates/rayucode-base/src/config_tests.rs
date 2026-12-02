@@ -1772,10 +1772,10 @@ fn removed_overscroll_status_key_still_loads_config() {
 }
 #[test]
 fn tool_auto_background_timeout_configuration() {
-    assert_eq!(ToolConfig::default().auto_background_timeout_ms, 3_000);
+    assert_eq!(ToolConfig::default().auto_background_timeout_ms, 30_000);
     for contents in ["", "[tools]\n"] {
         let config: Config = toml::from_str(contents).unwrap();
-        assert_eq!(config.tools.auto_background_timeout_ms, 3_000);
+        assert_eq!(config.tools.auto_background_timeout_ms, 30_000);
     }
     for timeout in [0_u64, 1, 1250, 60_000, u64::MAX / 2] {
         let config: Config = toml::from_str(&format!(

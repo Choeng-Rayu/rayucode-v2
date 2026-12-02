@@ -58,6 +58,8 @@ impl Agent {
             self.begin_model_usage_turn(&input_id);
         }
         self.session.save()?;
+        self.prepare_interactive_turn_context(user_message, false)
+            .await;
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
         }
@@ -211,6 +213,13 @@ impl Agent {
         if let Some(reminder) = system_reminder {
             self.append_turn_system_reminder(&reminder)?;
         }
+        self.prepare_interactive_turn_context(
+            &user_message,
+            // System/background injections (swarm DMs, task completions) are
+            // not user requests: never match skills or run turn hooks on them.
+            continues_turn || display_role.is_some(),
+        )
+        .await;
         crate::telemetry::record_turn();
         let turn_started_at = Instant::now();
         let start_message_index = self.message_count();

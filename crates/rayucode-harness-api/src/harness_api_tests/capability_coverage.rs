@@ -72,6 +72,7 @@ const LEDGER: &[(&str, Disposition)] = &[
     ("InvalidateOpenAiUsage", Covered),
     ("Message", Covered),
     ("NotifyAuthChanged", Covered),
+    ("NotifySession", ClientInternal),
     ("PersistSession", ClientInternal),
     // SDK ping/pong also supports the TUI's transport readiness probe.
     ("Ping", Covered),
@@ -88,6 +89,7 @@ const LEDGER: &[(&str, Disposition)] = &[
     ("RuntimeCommand", Covered),
     ("SetAgentModel", Covered),
     ("SetCompactionMode", ClientInternal),
+    ("SetContextCap", ClientInternal),
     ("SetFeature", ClientInternal),
     ("SetModel", Covered),
     ("SetPremiumMode", ClientInternal),

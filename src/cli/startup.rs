@@ -197,7 +197,7 @@ pub async fn run() -> Result<()> {
     // particular, a first-ever `rayu telemetry disable` must not emit the
     // install event that the command is trying to opt out of. Keep the normal
     // startup ordering unchanged for every other invocation.
-    if !is_telemetry_subcommand_invocation(std::env::args_os()) {
+    if !is_telemetry_subcommand(&args) {
         telemetry::record_install_if_first_run();
         telemetry::record_upgrade_if_needed();
     }
@@ -219,51 +219,8 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-fn is_telemetry_subcommand_invocation(
-    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
-) -> bool {
-    let mut args = args.into_iter().skip(1);
-    while let Some(arg) = args.next() {
-        let arg = arg.as_ref();
-        if arg == std::ffi::OsStr::new("telemetry") {
-            return true;
-        }
-        let text = arg.to_string_lossy();
-        if !text.starts_with('-') {
-            return false;
-        }
-        if text == "--" {
-            return args
-                .next()
-                .is_some_and(|arg| arg.as_ref() == std::ffi::OsStr::new("telemetry"));
-        }
-        let option = text.split_once('=').map_or(text.as_ref(), |(name, _)| name);
-        let takes_separate_value = !text.contains('=')
-            && matches!(
-                option,
-                "-p" | "--provider"
-                    | "-C"
-                    | "--cwd"
-                    | "--remote-working-dir"
-                    | "--ssh"
-                    | "--ssh-binary"
-                    | "--ssh-server-socket"
-                    | "--spawn-hotkey"
-                    | "--socket"
-                    | "-m"
-                    | "--model"
-                    | "--provider-profile"
-                    | "--tool-profile"
-                    | "--mcp-tools"
-                    | "--mcp-tools-token-threshold"
-                    | "--tools"
-                    | "--disabled-tools"
-            );
-        if takes_separate_value && args.next().is_none() {
-            return false;
-        }
-    }
-    false
+fn is_telemetry_subcommand(args: &Args) -> bool {
+    matches!(args.command, Some(Command::Telemetry(_)))
 }
 
 /// Register provider runtimes that live downstream of `rayucode-base` with the
@@ -554,18 +511,28 @@ fn should_spawn_background_update_check(args: &Args) -> bool {
 }
 
 fn should_spawn_background_update_check_with_config(args: &Args, check_updates: bool) -> bool {
+    // Only spawn background update checks for interactive human sessions, never
+    // for daemons, machine-protocol bridges (`api-bridge`, `acp`), or one-shot
+    // scripting commands (`run`, `version`, `usage`, `telemetry`, etc.).
     check_updates
         && args.ssh.is_none()
         && !args.quiet
         && !args.no_update
-        && !matches!(
-            args.command,
-            Some(Command::Update { .. })
-                | Some(Command::Serve { .. })
-                | Some(Command::Server { .. })
-                | Some(Command::Acp { .. })
-        )
         && args.resume.is_none()
+        && matches!(
+            args.command,
+            None | Some(Command::Connect)
+                | Some(Command::Repl)
+                | Some(Command::SelfDev { .. })
+                | Some(Command::Login {
+                    json: false,
+                    print_auth_url: false,
+                    callback_url: None,
+                    auth_code: None,
+                    complete: false,
+                    ..
+                })
+        )
 }
 
 fn should_auto_install_update(args: &Args) -> bool {
@@ -1025,33 +992,40 @@ mod tests {
 
     #[test]
     fn telemetry_subcommand_skips_startup_telemetry() {
-        assert!(is_telemetry_subcommand_invocation([
+        assert!(is_telemetry_subcommand(&parse_args(&[
             "rayu",
             "telemetry",
             "disable"
-        ]));
-        assert!(is_telemetry_subcommand_invocation([
+        ])));
+        assert!(is_telemetry_subcommand(&parse_args(&[
             "rayu",
             "--no-update",
             "telemetry",
             "disable"
-        ]));
-        assert!(is_telemetry_subcommand_invocation([
+        ])));
+        assert!(is_telemetry_subcommand(&parse_args(&[
             "rayu",
             "--provider",
             "openai",
             "telemetry",
             "disable"
-        ]));
+        ])));
+        assert!(is_telemetry_subcommand(&parse_args(&[
+            "rayu",
+            "--resume",
+            "sess-123",
+            "telemetry",
+            "disable"
+        ])));
     }
 
     #[test]
     fn telemetry_prompt_does_not_skip_normal_startup_telemetry() {
-        assert!(!is_telemetry_subcommand_invocation([
+        assert!(!is_telemetry_subcommand(&parse_args(&[
             "rayu",
             "run",
             "telemetry"
-        ]));
+        ])));
     }
 
     #[test]
@@ -1118,6 +1092,27 @@ mod tests {
         ));
         assert!(!should_spawn_background_update_check_with_config(
             &args, false
+        ));
+    }
+
+    #[test]
+    fn non_interactive_and_protocol_commands_skip_background_update_checks() {
+        for argv in [
+            &["rayu", "api-bridge", "--stdio"][..],
+            &["rayu", "run", "--json", "hello"][..],
+            &["rayu", "telemetry", "disable"][..],
+            &["rayu", "version", "--json"][..],
+            &["rayu", "login", "--json"][..],
+        ] {
+            let args = parse_args(argv);
+            assert!(
+                !should_spawn_background_update_check_with_config(&args, true),
+                "command {argv:?} must not spawn a background update check"
+            );
+        }
+        assert!(should_spawn_background_update_check_with_config(
+            &parse_args(&["rayu"]),
+            true
         ));
     }
 

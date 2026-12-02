@@ -4,7 +4,6 @@ mod agentgrep;
 pub mod ambient;
 mod apply_patch;
 pub(crate) mod ask_user_question;
-pub(crate) mod permission_gate;
 mod bash;
 pub mod bash_progress;
 mod batch;
@@ -30,6 +29,8 @@ mod file_changes;
 mod file_diff;
 pub(crate) mod file_lock;
 mod gmail;
+pub(crate) mod permission_gate;
+pub(crate) mod permission_modes;
 // The initiative tool is intentionally unregistered (4928a1c92) but kept for re-enable.
 pub mod applet;
 #[allow(dead_code)]
@@ -151,8 +152,7 @@ pub(crate) fn apply_selfdev_tool_surface(
             tools.retain(|tool| !matches!(tool.name.as_str(), "desktop_selfdev" | "rayu_docs"));
             for tool in tools.iter_mut() {
                 if tool.name == "selfdev" {
-                    tool.description =
-                        selfdev::SelfDevTool::description_for(true).to_string();
+                    tool.description = selfdev::SelfDevTool::description_for(true).to_string();
                     tool.input_schema = selfdev::SelfDevTool::schema_for(true);
                 }
             }
@@ -1236,8 +1236,7 @@ impl Registry {
         // authorize them here against the active session PermissionMode (while avoiding
         // double-prompting on the exact top-level call already authorized by the turn,
         // even when a provider supplies a tool_call_id containing `:`).
-        if !telegram
-            && !permission_gate::is_already_authorized(&ctx.session_id, &ctx.tool_call_id)
+        if !telegram && !permission_gate::is_already_authorized(&ctx.session_id, &ctx.tool_call_id)
         {
             permission_gate::authorize_with_working_dir(
                 &ctx.session_id,
@@ -1252,7 +1251,9 @@ impl Registry {
             .working_dir
             .as_ref()
             .map(|dir| dir.display().to_string());
-        let approved_input = if telegram && resolved_name != rayucode_tool_types::questions::ASK_USER_QUESTION {
+        let approved_input = if telegram
+            && resolved_name != rayucode_tool_types::questions::ASK_USER_QUESTION
+        {
             crate::telegram_remote::authorize_tool(resolved_name, &input, &ctx.session_id).await?;
             Some(input.clone())
         } else {
@@ -2138,7 +2139,8 @@ pub(crate) fn assess_tool_risk_tier(
     input: &Value,
     working_dir: Option<std::path::PathBuf>,
 ) -> &'static str {
-    let resolved = Registry::resolve_tool_name(tool_name.strip_prefix("functions.").unwrap_or(tool_name));
+    let resolved =
+        Registry::resolve_tool_name(tool_name.strip_prefix("functions.").unwrap_or(tool_name));
     if matches!(resolved, "bash" | "shell" | "run_command") {
         if let Some(command) = input.get("command").and_then(Value::as_str) {
             let risk_ctx = rayucode_command_risk::RiskContext::from_env(working_dir);
@@ -2169,10 +2171,19 @@ mod permission_mode_registry_tests {
 
     #[test]
     fn assess_tool_risk_tier_maps_command_risk_and_tool_classes() {
-        assert_eq!(assess_tool_risk_tier("read", &json!({"path": "a.rs"}), None), "safe");
+        assert_eq!(
+            assess_tool_risk_tier("read", &json!({"path": "a.rs"}), None),
+            "safe"
+        );
         assert_eq!(assess_tool_risk_tier("swarm", &json!({}), None), "safe");
-        assert_eq!(assess_tool_risk_tier("edit", &json!({"file_path": "a.rs"}), None), "bounded");
-        assert_eq!(assess_tool_risk_tier("write", &json!({"file_path": "a.rs"}), None), "bounded");
+        assert_eq!(
+            assess_tool_risk_tier("edit", &json!({"file_path": "a.rs"}), None),
+            "bounded"
+        );
+        assert_eq!(
+            assess_tool_risk_tier("write", &json!({"file_path": "a.rs"}), None),
+            "bounded"
+        );
         assert_eq!(
             assess_tool_risk_tier("bash", &json!({"command": "ls -la"}), None),
             "safe"
@@ -2200,7 +2211,10 @@ mod permission_mode_registry_tests {
             .register("bash".into(), Arc::new(bash::BashTool::new()))
             .await;
         registry
-            .register("swarm".into(), Arc::new(communicate::CommunicateTool::new()))
+            .register(
+                "swarm".into(),
+                Arc::new(communicate::CommunicateTool::new()),
+            )
             .await;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2246,7 +2260,11 @@ mod permission_mode_registry_tests {
                 execution_mode: ToolExecutionMode::AgentTurn,
             };
             let err = registry
-                .execute("write", json!({"file_path": "a.txt", "content": "x", "intent": "write"}), ctx)
+                .execute(
+                    "write",
+                    json!({"file_path": "a.txt", "content": "x", "intent": "write"}),
+                    ctx,
+                )
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("Blocked by Orchestrator mode"));
@@ -2295,7 +2313,8 @@ mod permission_mode_registry_tests {
     }
 
     #[tokio::test]
-    async fn batch_and_codemode_subcalls_enforce_permissions_across_spawns_without_colon_double_prompt() {
+    async fn batch_and_codemode_subcalls_enforce_permissions_across_spawns_without_colon_double_prompt()
+     {
         let registry = Registry::empty();
         registry
             .register("read".into(), Arc::new(read::ReadTool::new()))
@@ -2305,7 +2324,10 @@ mod permission_mode_registry_tests {
             .await;
         let weak = registry.downgrade();
         registry
-            .register("batch".into(), Arc::new(batch::BatchTool::new(weak.clone())))
+            .register(
+                "batch".into(),
+                Arc::new(batch::BatchTool::new(weak.clone())),
+            )
             .await;
         registry
             .register(
@@ -2460,6 +2482,101 @@ mod permission_mode_registry_tests {
                 "expected Denied by user in codemode output, got: {rendered}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn batch_is_visible_in_plan_and_ask_prompts_only_for_its_subcall() {
+        let registry = Registry::empty();
+        registry
+            .register("read".into(), Arc::new(read::ReadTool::new()))
+            .await;
+        registry
+            .register("bash".into(), Arc::new(bash::BashTool::new()))
+            .await;
+        let weak = registry.downgrade();
+        registry
+            .register("batch".into(), Arc::new(batch::BatchTool::new(weak)))
+            .await;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn = Arc::new(permission_gate::PermissionConnection::new(tx));
+
+        // Plan: batch stays available for read-only fan-out, while a bash
+        // subcall inside it is still blocked.
+        conn.set_mode(PermissionMode::Plan);
+        let ctx = |id: &str| ToolContext {
+            session_id: "s-batch".into(),
+            message_id: "m1".into(),
+            tool_call_id: id.into(),
+            working_dir: None,
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: ToolExecutionMode::AgentTurn,
+        };
+        permission_gate::scope("s-batch", Some(conn.clone()), async {
+            let defs = registry.definitions_for_session("s-batch").await;
+            assert!(defs.iter().any(|d| d.name == "batch"));
+            let out = registry
+                .execute(
+                    "batch",
+                    json!({
+                        "intent": "plan batch",
+                        "tool_calls": [{
+                            "tool": "bash",
+                            "intent": "blocked",
+                            "parameters": {"command": "echo hi", "intent": "blocked"}
+                        }]
+                    }),
+                    ctx("plan-batch"),
+                )
+                .await
+                .unwrap();
+            assert!(
+                out.output.contains("Blocked by Plan mode"),
+                "expected Plan block inside batch, got: {}",
+                out.output
+            );
+        })
+        .await;
+        assert!(rx.try_recv().is_err(), "Plan mode must never prompt");
+
+        // Ask: an un-pre-authorized batch call must not prompt for the
+        // wrapper itself, only for its bash subcall.
+        conn.set_mode(PermissionMode::Default);
+        let reg_clone = registry.clone();
+        let conn_clone = conn.clone();
+        let worker = tokio::spawn(async move {
+            permission_gate::scope("s-batch", Some(conn_clone), async move {
+                reg_clone
+                    .execute(
+                        "batch",
+                        json!({
+                            "intent": "ask batch",
+                            "tool_calls": [{
+                                "tool": "bash",
+                                "intent": "sub",
+                                "parameters": {"command": "echo hi", "intent": "sub"}
+                            }]
+                        }),
+                        ctx("ask-batch"),
+                    )
+                    .await
+            })
+            .await
+        });
+        let Some(ServerEvent::PermissionRequest {
+            request_id,
+            tool_name,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected one PermissionRequest");
+        };
+        assert_eq!(tool_name, "bash", "the wrapper must not be prompted");
+        conn.respond("s-batch", &request_id, PermissionDecision::Deny)
+            .unwrap();
+        worker.await.unwrap().unwrap();
+        assert!(rx.try_recv().is_err(), "exactly one prompt expected");
     }
 }
 

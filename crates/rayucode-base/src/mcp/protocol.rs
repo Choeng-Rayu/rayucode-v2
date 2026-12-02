@@ -434,14 +434,11 @@ impl McpConfig {
         Ok(serde_json::from_str(&content)?)
     }
 
-    /// Save config to a JSON file
+    /// Save config atomically with owner-only permissions (0600 on Unix)
+    /// because server definitions may embed bearer tokens or API keys.
     pub fn save_to_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        crate::storage::write_text_secret(path, &json)
     }
 
     /// Expand environment references only after all config sources have been

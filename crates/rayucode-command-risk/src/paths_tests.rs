@@ -280,3 +280,50 @@ fn known_variables_do_not_bypass_protected_paths() {
         RiskLevel::Catastrophic
     );
 }
+
+#[test]
+fn globs_inside_recursively_protected_paths_stay_catastrophic_even_when_cwd_is_home() {
+    let home_cwd_ctx = RiskContext {
+        scratch_dir: Some(PathBuf::from("/home/u/.rayu/scratch")),
+        working_dir: Some(PathBuf::from("/home/u")),
+        home_dir: Some(PathBuf::from("/home/u")),
+    };
+    for raw in [
+        "~/.ssh/id_*",
+        "~/.ssh/*",
+        "~/.aws/cred*",
+        "/etc/passw?",
+        "/etc/*.conf",
+        "~/.*",
+        "~/?*",
+        "~/*.*",
+    ] {
+        let expanded = expand(raw, &home_cwd_ctx);
+        let finding = classify_target(&expanded, raw, true, &home_cwd_ctx)
+            .unwrap_or_else(|| panic!("{raw} produced no finding"));
+        assert_eq!(
+            finding.level,
+            RiskLevel::Catastrophic,
+            "{raw} must be Catastrophic even when working_dir == HOME"
+        );
+    }
+
+    // Narrower globs directly inside $HOME must still require confirmation,
+    // never silently downgrade to Low just because working_dir == $HOME.
+    let expanded = expand("~/foo*", &home_cwd_ctx);
+    let finding = classify_target(&expanded, "~/foo*", true, &home_cwd_ctx).expect("finding");
+    assert_eq!(finding.level, RiskLevel::Confirm);
+}
+
+#[test]
+fn normalize_relative_dot_does_not_become_root() {
+    let no_cwd_ctx = RiskContext {
+        scratch_dir: None,
+        working_dir: None,
+        home_dir: Some(PathBuf::from("/home/u")),
+    };
+    assert_eq!(normalize(Path::new(".")), PathBuf::from("."));
+    assert_eq!(normalize(Path::new("a/..")), PathBuf::from("."));
+    assert!(!is_catastrophic_target(Path::new("."), &no_cwd_ctx));
+    assert!(is_catastrophic_target(Path::new("/"), &no_cwd_ctx));
+}

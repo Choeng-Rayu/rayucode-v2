@@ -18,10 +18,13 @@ impl Agent {
     /// task half-done. The counter is per turn-loop, so a genuinely finished
     /// agent still exits promptly.
     pub(crate) const MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS: u32 = 5;
-    const SEQUENTIAL_TOOL_ROUNDS_BEFORE_BATCH_NUDGE: u32 = 3;
-    const BATCH_NUDGE: &str = "<system-reminder>Several tool calls have been made one at a time. If the next independent operations can run concurrently, use the batch tool instead of making more sequential calls. Keep sequential calls when one result is required to decide the next operation.</system-reminder>";
+    pub(super) const SEQUENTIAL_TOOL_ROUNDS_BEFORE_BATCH_NUDGE: u32 = 3;
+    pub(super) const BATCH_NUDGE: &str = "<system-reminder>Several tool calls have been made one at a time. If the next independent operations can run concurrently, emit them together in one response or use the batch tool instead of making more sequential calls. Keep sequential calls when one result is required to decide the next operation.</system-reminder>";
     pub(super) const TOOL_CALLS_BEFORE_TODO_NUDGE: usize = 20;
     pub(super) const TODO_NUDGE: &str = "<system-reminder>Many tool calls have been made but this session has no todos. Use the todo tool to plan and track this task, e.g. {\"phases\":[{\"phase\":1,\"lanes\":[{\"lane\":\"main\",\"items\":[{\"name\":\"...\",\"status\":\"pending\",\"priority\":\"high\",\"confidence\":\"plausible\"}]}]}]}.</system-reminder>";
+    pub(super) const REPEATED_FAILURE_THRESHOLD: u32 = 3;
+    pub(super) const REPEATED_FAILURE_NUDGE: &str = "<system-reminder>The exact same tool call has failed 3 times in a row. Stop retrying it verbatim. Inspect the error output and relevant files or state, diagnose the root cause, and try a different approach.</system-reminder>";
+    pub(super) const MAX_PARALLEL_READ_WAVE: usize = 8;
 
     pub(super) fn should_inject_todo_nudge(
         todo_nudge_sent: bool,
@@ -34,7 +37,12 @@ impl Agent {
             && todo_tool_available
             && todos_empty
     }
-    fn update_sequential_tool_rounds(current: u32, tool_count: usize, used_batch: bool) -> u32 {
+
+    pub(super) fn update_sequential_tool_rounds(
+        current: u32,
+        tool_count: usize,
+        used_batch: bool,
+    ) -> u32 {
         if tool_count == 1 && !used_batch {
             current.saturating_add(1)
         } else {
@@ -42,9 +50,67 @@ impl Agent {
         }
     }
 
-    fn should_inject_batch_nudge(pending: bool, batch_available: bool) -> bool {
+    pub(super) fn should_inject_batch_nudge(pending: bool, batch_available: bool) -> bool {
         pending && batch_available
     }
+
+    /// Strict whitelist of side-effect-free read/search tools that can safely
+    /// run concurrently in a parallel wave within a single assistant turn.
+    pub(super) fn is_parallel_safe_read_only_tool(name: &str) -> bool {
+        let unqualified = name.strip_prefix("functions.").unwrap_or(name);
+        let canonical = crate::tool::Registry::resolve_tool_name(unqualified);
+        matches!(
+            canonical,
+            "read"
+                | "read_file"
+                | "agentgrep"
+                | "glob"
+                | "grep"
+                | "search_files"
+                | "ls"
+                | "list_files"
+                | "webfetch"
+                | "websearch"
+                | "session_search"
+                | "conversation_search"
+                | "rayu_docs"
+                | "codesearch"
+        )
+    }
+}
+
+/// Detects repeated identical failing tool calls so the turn loop can break
+/// stuck retry cycles with a targeted diagnostic `<system-reminder>`.
+#[derive(Default)]
+pub(super) struct RepeatedFailureTracker {
+    last_signature: Option<String>,
+    consecutive: u32,
+}
+
+impl RepeatedFailureTracker {
+    pub(super) fn record_failure(&mut self, name: &str, input: &serde_json::Value) -> bool {
+        let sig = format!("{name}:{input}");
+        if self.last_signature.as_deref() == Some(sig.as_str()) {
+            self.consecutive = self.consecutive.saturating_add(1);
+        } else {
+            self.last_signature = Some(sig);
+            self.consecutive = 1;
+        }
+        self.consecutive >= Agent::REPEATED_FAILURE_THRESHOLD
+    }
+
+    pub(super) fn record_success(&mut self) {
+        self.last_signature = None;
+        self.consecutive = 0;
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.last_signature = None;
+        self.consecutive = 0;
+    }
+}
+
+impl Agent {
 
     pub(super) async fn run_turn(&mut self, print_output: bool) -> Result<String> {
         let _runtime_activity =
@@ -72,6 +138,8 @@ impl Agent {
         let mut batch_nudge_pending = false;
         let mut turn_tool_calls = 0usize;
         let mut todo_nudge_sent = false;
+        let mut repeated_failures = RepeatedFailureTracker::default();
+        let mut stuck_loop_nudge_pending = false;
         let mut consecutive_malformed_tool_rounds = 0u32;
         let mut turn_rayu_credits = rayucode_message_types::RayuCreditsAccumulator::new();
         self.last_turn_rayu_credits = None;
@@ -97,6 +165,19 @@ impl Agent {
                     repaired
                 ));
             }
+            if crate::tool::permission_gate::take_tools_invalidated(&self.session.id) {
+                self.invalidate_sdk_tools();
+            }
+            if let Some(notice) = crate::tool::permission_gate::take_mode_notice(&self.session.id) {
+                self.add_message_with_display_role(
+                    Role::User,
+                    vec![ContentBlock::Text {
+                        text: format!("<system-reminder>\n{notice}\n</system-reminder>"),
+                        cache_control: None,
+                    }],
+                    Some(crate::session::StoredDisplayRole::System),
+                );
+            }
             // Start provider transport setup before deriving and potentially
             // compacting the request history. This is the first point where the
             // stable request settings are available.
@@ -105,7 +186,7 @@ impl Agent {
             self.provider
                 .prewarm(&tools, &split_prompt.static_part)
                 .await;
-            let (messages, compaction_event) = self.messages_for_provider();
+            let (messages, compaction_event) = self.messages_for_provider_async().await;
             if let Some(event) = compaction_event {
                 // Reset cache tracker and tool lock on compaction since the message history changes
                 self.cache_tracker.reset();
@@ -176,6 +257,11 @@ impl Agent {
             ) {
                 messages_with_memory.push(Message::user(Self::TODO_NUDGE));
                 todo_nudge_sent = true;
+            }
+            if stuck_loop_nudge_pending {
+                messages_with_memory.push(Message::user(Self::REPEATED_FAILURE_NUDGE));
+                stuck_loop_nudge_pending = false;
+                repeated_failures.reset();
             }
             logging::info(&format!(
                 "API call starting: {} messages, {} tools",
@@ -1038,6 +1124,12 @@ impl Agent {
                 )? {
                     continue;
                 }
+                if self.maybe_continue_stranded_tool_use(
+                    stop_reason.as_deref(),
+                    &mut incomplete_continuations,
+                )? {
+                    continue;
+                }
                 if self.maybe_continue_incomplete_response(
                     stop_reason.as_deref(),
                     &mut incomplete_continuations,
@@ -1107,11 +1199,123 @@ impl Agent {
                 batch_nudge_pending = true;
             }
 
-            // Execute tools and add results
+            // Execute tools and add results (running contiguous read-only waves
+            // concurrently while keeping mutating/command calls strictly sequential)
             let mut malformed_calls: Vec<MalformedToolCallInfo> = Vec::new();
             let mut executed_valid_call = false;
             let mut tool_results_dirty = false;
-            for tc in tool_calls {
+            let tool_count = tool_calls.len();
+            let mut skip_until = 0usize;
+            for tool_index in 0..tool_count {
+                if tool_index < skip_until {
+                    continue;
+                }
+
+                // Detect a contiguous wave of >=2 valid, allowed, locally-executed
+                // read-only calls and execute them concurrently.
+                let mut wave_len = 0usize;
+                for candidate in tool_calls[tool_index..]
+                    .iter()
+                    .take(Self::MAX_PARALLEL_READ_WAVE)
+                {
+                    if Self::is_parallel_safe_read_only_tool(&candidate.name)
+                        && candidate.validation_error().is_none()
+                        && self.validate_tool_allowed(&candidate.name).is_ok()
+                        && !sdk_tool_results.contains_key(&candidate.id)
+                    {
+                        wave_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if wave_len >= 2 {
+                    executed_valid_call = true;
+                    let message_id = assistant_message_id
+                        .clone()
+                        .unwrap_or_else(|| self.session.id.clone());
+                    let wave_calls: Vec<ToolCall> =
+                        tool_calls[tool_index..tool_index + wave_len].to_vec();
+                    let working_dir = self.working_dir().map(PathBuf::from);
+                    let futs = wave_calls.iter().map(|tc| {
+                        let registry = self.registry.clone();
+                        let name = tc.name.clone();
+                        let input = tc.input.clone();
+                        let ctx = ToolContext {
+                            session_id: self.session.id.clone(),
+                            message_id: message_id.clone(),
+                            tool_call_id: tc.id.clone(),
+                            working_dir: working_dir.clone(),
+                            stdin_request_tx: self.stdin_request_tx.clone(),
+                            graceful_shutdown_signal: Some(self.graceful_shutdown.clone()),
+                            execution_mode: ToolExecutionMode::AgentTurn,
+                        };
+                        async move {
+                            let start = Instant::now();
+                            let result = super::turn_streaming_mpsc::execute_with_background(
+                                registry, name, input, ctx,
+                            )
+                            .await;
+                            (result, start.elapsed())
+                        }
+                    });
+                    let wave_results = futures::future::join_all(futs).await;
+                    for (tc, (result, elapsed)) in wave_calls.into_iter().zip(wave_results) {
+                        crate::telemetry::record_tool_call();
+                        self.unlock_tools_if_needed(&tc.name);
+                        match result {
+                            Ok(output) => {
+                                repeated_failures.record_success();
+                                let output = cap_tool_output_for_history(&tc.name, output);
+                                Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
+                                    session_id: self.session.id.clone(),
+                                    message_id: message_id.clone(),
+                                    tool_call_id: tc.id.clone(),
+                                    tool_name: tc.name.clone(),
+                                    status: ToolStatus::Completed,
+                                    intent: tc.intent.clone(),
+                                    title: output.title.clone(),
+                                }));
+                                let blocks = tool_output_to_content_blocks(tc.id, output);
+                                self.add_message_with_duration(
+                                    Role::User,
+                                    blocks,
+                                    Some(elapsed.as_millis() as u64),
+                                );
+                                tool_results_dirty = true;
+                            }
+                            Err(e) => {
+                                crate::telemetry::record_tool_failure();
+                                if repeated_failures.record_failure(&tc.name, &tc.input) {
+                                    stuck_loop_nudge_pending = true;
+                                }
+                                let error_msg = format!("Error: {}", e);
+                                Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
+                                    session_id: self.session.id.clone(),
+                                    message_id: message_id.clone(),
+                                    tool_call_id: tc.id.clone(),
+                                    tool_name: tc.name.clone(),
+                                    status: ToolStatus::Error,
+                                    intent: tc.intent.clone(),
+                                    title: None,
+                                }));
+                                self.add_message_with_duration(
+                                    Role::User,
+                                    vec![ContentBlock::ToolResult {
+                                        tool_use_id: tc.id,
+                                        content: error_msg,
+                                        is_error: Some(true),
+                                    }],
+                                    Some(elapsed.as_millis() as u64),
+                                );
+                                tool_results_dirty = true;
+                            }
+                        }
+                    }
+                    skip_until = tool_index + wave_len;
+                    continue;
+                }
+
+                let tc = tool_calls[tool_index].clone();
                 let message_id = assistant_message_id
                     .clone()
                     .unwrap_or_else(|| self.session.id.clone());
@@ -1294,6 +1498,7 @@ impl Agent {
 
                 match result {
                     Ok(output) => {
+                        repeated_failures.record_success();
                         let output = cap_tool_output_for_history(&tc.name, output);
                         Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                             session_id: self.session.id.clone(),
@@ -1330,6 +1535,9 @@ impl Agent {
                     }
                     Err(e) => {
                         crate::telemetry::record_tool_failure();
+                        if repeated_failures.record_failure(&tc.name, &tc.input) {
+                            stuck_loop_nudge_pending = true;
+                        }
                         Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                             session_id: self.session.id.clone(),
                             message_id: message_id.clone(),

@@ -1054,6 +1054,27 @@ pub struct HooksConfig {
     /// Max milliseconds to wait for the pre_tool gate before failing open
     /// (default: 5000). Env override: RAYU_HOOK_PRE_TOOL_TIMEOUT_MS.
     pub pre_tool_timeout_ms: u64,
+    /// Synchronous context hook when a session becomes active (create,
+    /// attach, resume) and again after compaction. Stdout, or a JSON object
+    /// with `additionalContext`, is injected once as a system reminder (e.g. a
+    /// skills bootstrap). Fields: SOURCE ("create"/"attach"/"resume"/
+    /// "compact"). Env override: RAYU_HOOK_SESSION_START_CONTEXT.
+    #[serde(default)]
+    pub session_start_context: Option<HookCommands>,
+    /// Synchronous context hook at the start of each user turn. Stdout or
+    /// `additionalContext` is injected as a system reminder for that turn.
+    /// The user message is on stdin. Fields: MODEL, SOURCE.
+    /// Env override: RAYU_HOOK_TURN_START_CONTEXT.
+    #[serde(default)]
+    pub turn_start_context: Option<HookCommands>,
+    /// Max milliseconds to wait for each context hook (default: 2000).
+    /// Env override: RAYU_HOOK_CONTEXT_TIMEOUT_MS.
+    #[serde(default = "default_context_hook_timeout_ms")]
+    pub context_timeout_ms: u64,
+}
+
+fn default_context_hook_timeout_ms() -> u64 {
+    2000
 }
 
 impl Default for HooksConfig {
@@ -1070,6 +1091,9 @@ impl Default for HooksConfig {
             post_tool_feedback: None,
             post_tool_feedback_timeout_ms: 10_000,
             pre_tool_timeout_ms: 5000,
+            session_start_context: None,
+            turn_start_context: None,
+            context_timeout_ms: default_context_hook_timeout_ms(),
         }
     }
 }

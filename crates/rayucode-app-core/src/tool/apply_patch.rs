@@ -53,6 +53,25 @@ enum PatchHunk {
     },
 }
 
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    false
+}
+
 /// A unified diff has `---`/`+++` file headers and no Codex patch envelope.
 fn is_unified_diff(text: &str) -> bool {
     if text.lines().any(|line| line.trim() == "*** Begin Patch") {
@@ -74,7 +93,7 @@ impl Tool for ApplyPatchTool {
     }
 
     fn description(&self) -> &str {
-        "Apply a multi-file patch (Codex *** Begin Patch or unified diff)."
+        "Atomically apply a multi-file patch in either Codex format (`*** Begin Patch` with `*** Add File:`, `*** Update File:`, `*** Delete File:`, optional `*** Move to:`, `*** End Patch`) or standard unified diff (`---`/`+++`). All hunks are validated before any file is written. Prefer `apply_patch` for coordinated multi-file edits and `edit` for targeted single-file replacements."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -133,6 +152,94 @@ impl Tool for ApplyPatchTool {
                     before.insert(path.clone(), super::file_diff::snapshot(&resolved).await);
                 }
             }
+        }
+
+        // Preflight every hunk in memory before mutating any file so a failure
+        // on hunk N never leaves earlier files partially written on disk.
+        let risk_ctx = rayucode_command_risk::RiskContext::from_env(ctx.working_dir.clone());
+        let mut virtual_files: std::collections::HashMap<std::path::PathBuf, Option<String>> =
+            std::collections::HashMap::new();
+        let mut preflight_errors: Vec<String> = Vec::new();
+        for hunk in &hunks {
+            match hunk {
+                PatchHunk::AddFile { path, contents } => {
+                    let resolved = ctx.resolve_path(Path::new(path));
+                    let key = super::file_lock::key(&resolved);
+                    virtual_files.insert(key, Some(contents.clone()));
+                }
+                PatchHunk::DeleteFile { path } => {
+                    let resolved = ctx.resolve_path(Path::new(path));
+                    if rayucode_command_risk::is_catastrophic_target(&resolved, &risk_ctx) {
+                        preflight_errors.push(format!(
+                            "✗ {}: refused, this path is protected and must never \
+                             be deleted by an agent",
+                            path
+                        ));
+                        continue;
+                    }
+                    let key = super::file_lock::key(&resolved);
+                    let exists = match virtual_files.get(&key) {
+                        Some(entry) => entry.is_some(),
+                        None => tokio::fs::try_exists(&resolved).await.unwrap_or(false),
+                    };
+                    if !exists {
+                        preflight_errors.push(format!("✗ {}: failed to delete (file not found)", path));
+                    } else {
+                        virtual_files.insert(key, None);
+                    }
+                }
+                PatchHunk::UpdateFile {
+                    path,
+                    move_to,
+                    chunks,
+                } => {
+                    let resolved = ctx.resolve_path(Path::new(path));
+                    if let Some(dest) = move_to {
+                        let dest_resolved = ctx.resolve_path(Path::new(dest));
+                        if !same_file_path(&resolved, &dest_resolved)
+                            && rayucode_command_risk::is_catastrophic_target(&resolved, &risk_ctx)
+                        {
+                            preflight_errors.push(format!(
+                                "✗ {}: refused, this path is protected and must never \
+                                 be moved or removed by an agent",
+                                path
+                            ));
+                            continue;
+                        }
+                    }
+                    let key = super::file_lock::key(&resolved);
+                    let current: Result<String> = match virtual_files.get(&key) {
+                        Some(Some(text)) => Ok(text.clone()),
+                        Some(None) => Err(anyhow::anyhow!("file was deleted by an earlier hunk")),
+                        None => tokio::fs::read_to_string(&resolved)
+                            .await
+                            .map_err(anyhow::Error::from),
+                    };
+                    match current.and_then(|text| apply_update_chunks_to_str(&text, &resolved, chunks)) {
+                        Ok(updated) => {
+                            if let Some(dest) = move_to {
+                                let dest_resolved = ctx.resolve_path(Path::new(dest));
+                                let dest_key = super::file_lock::key(&dest_resolved);
+                                if !same_file_path(&resolved, &dest_resolved) && key != dest_key {
+                                    virtual_files.insert(key, None);
+                                }
+                                virtual_files.insert(dest_key, Some(updated));
+                            } else {
+                                virtual_files.insert(key, Some(updated));
+                            }
+                        }
+                        Err(err) => {
+                            preflight_errors.push(format!("✗ {}: {}", path, err));
+                        }
+                    }
+                }
+            }
+        }
+        if !preflight_errors.is_empty() {
+            return Ok(ToolOutput::new(format!(
+                "No files changed. Patch preflight failed:\n{}",
+                preflight_errors.join("\n")
+            )));
         }
 
         let mut results = Vec::new();
@@ -258,6 +365,64 @@ impl Tool for ApplyPatchTool {
                             let diff = generate_diff_summary(&old_contents, &new_contents);
                             if let Some(dest) = move_to {
                                 let dest_resolved = ctx.resolve_path(Path::new(dest));
+                                if same_file_path(&resolved, &dest_resolved) {
+                                    // Moving a file onto itself (e.g. `./foo` vs `foo` or symlink)
+                                    // must update in-place; unlinking `resolved` after writing
+                                    // `dest_resolved` would destroy the file we just wrote.
+                                    tokio::fs::write(&resolved, &new_contents).await?;
+                                    super::edit_stats::record(
+                                        &ctx,
+                                        &old_contents,
+                                        &new_contents,
+                                        false,
+                                    )
+                                    .await;
+                                    super::file_changes::record_modified(
+                                        &ctx,
+                                        &resolved,
+                                        old_contents.as_bytes(),
+                                        before_mode,
+                                        new_contents.as_bytes(),
+                                    )
+                                    .await;
+                                    publish_file_touch(
+                                        &ctx,
+                                        &resolved,
+                                        path,
+                                        "modified",
+                                        &diff,
+                                        params.intent.as_deref(),
+                                    );
+                                    touched_paths.push(path.clone());
+                                    if diff.is_empty() {
+                                        results.push(format!(
+                                            "✓ {}: modified ({} hunks)",
+                                            path,
+                                            chunks.len()
+                                        ));
+                                    } else {
+                                        results.push(format!(
+                                            "✓ {}: modified ({} hunks)\n{}",
+                                            path,
+                                            chunks.len(),
+                                            diff
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                let risk_ctx = rayucode_command_risk::RiskContext::from_env(
+                                    ctx.working_dir.clone(),
+                                );
+                                if rayucode_command_risk::is_catastrophic_target(
+                                    &resolved, &risk_ctx,
+                                ) {
+                                    results.push(format!(
+                                        "✗ {}: refused, this path is protected and must never \
+                                         be moved or removed by an agent",
+                                        path
+                                    ));
+                                    continue;
+                                }
                                 if let Some(parent) = dest_resolved.parent() {
                                     tokio::fs::create_dir_all(parent).await?;
                                 }
@@ -551,8 +716,11 @@ fn build_file_touch_preview(diff: &str) -> Option<String> {
     Some(preview)
 }
 
-async fn apply_update_chunks(path: &Path, chunks: &[UpdateFileChunk]) -> Result<(String, String)> {
-    let original_contents = tokio::fs::read_to_string(path).await?;
+fn apply_update_chunks_to_str(
+    original_contents: &str,
+    path: &Path,
+    chunks: &[UpdateFileChunk],
+) -> Result<String> {
     let mut original_lines: Vec<String> = original_contents.split('\n').map(String::from).collect();
 
     if original_lines.last().is_some_and(String::is_empty) {
@@ -565,7 +733,13 @@ async fn apply_update_chunks(path: &Path, chunks: &[UpdateFileChunk]) -> Result<
     if !new_lines.last().is_some_and(String::is_empty) {
         new_lines.push(String::new());
     }
-    Ok((original_contents, new_lines.join("\n")))
+    Ok(new_lines.join("\n"))
+}
+
+async fn apply_update_chunks(path: &Path, chunks: &[UpdateFileChunk]) -> Result<(String, String)> {
+    let original_contents = tokio::fs::read_to_string(path).await?;
+    let updated = apply_update_chunks_to_str(&original_contents, path, chunks)?;
+    Ok((original_contents, updated))
 }
 
 /// Generate a compact diff with line numbers (max 30 lines).

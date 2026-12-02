@@ -4,10 +4,24 @@ use super::format_command_output;
 
 #[test]
 fn format_command_output_truncates_on_utf8_boundary() {
-    let input = format!("{}é", "a".repeat(29_999));
+    let input = format!("{}é{}", "a".repeat(11_999), "b".repeat(20_000));
     let output = format_command_output(input, None);
-    assert!(output.ends_with("\n... (output truncated)"));
-    assert!(output.starts_with(&"a".repeat(29_999)));
+    assert!(output.contains("output truncated:"));
+    assert!(output.starts_with(&"a".repeat(11_999)));
+    assert!(output.ends_with(&"b".repeat(18_000)));
+}
+
+#[test]
+fn format_command_output_preserves_head_and_tail_for_test_failures() {
+    let input = format!(
+        "SETUP_HEADER\n{}\nFAILED tests::important_assertion (exit 1)",
+        "x".repeat(40_000)
+    );
+    let output = format_command_output(input, Some(1));
+    assert!(output.starts_with("SETUP_HEADER\n"));
+    assert!(output.contains("output truncated:"));
+    assert!(output.contains("FAILED tests::important_assertion"));
+    assert!(output.ends_with("Exit code: 1"));
 }
 
 #[cfg(windows)]

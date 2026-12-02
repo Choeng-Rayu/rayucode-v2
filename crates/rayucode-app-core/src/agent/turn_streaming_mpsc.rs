@@ -58,6 +58,12 @@ impl Agent {
         let mut incomplete_continuations = 0u32;
         let mut empty_post_tool_continuations = 0u32;
         let mut fable_guardrail_reconsiderations = 0u32;
+        let mut sequential_single_tool_rounds = 0u32;
+        let mut batch_nudge_pending = false;
+        let mut turn_tool_calls = 0usize;
+        let mut todo_nudge_sent = false;
+        let mut repeated_failures = super::turn_loops::RepeatedFailureTracker::default();
+        let mut stuck_loop_nudge_pending = false;
         let mut consecutive_malformed_tool_rounds = 0u32;
         let mut turn_tool_calls = 0usize;
         let mut todo_nudge_sent = false;
@@ -96,6 +102,19 @@ impl Agent {
             if crate::tool::permission_gate::take_tools_invalidated(&self.session.id) {
                 self.invalidate_sdk_tools();
             }
+            // Plan and Orchestrator hide edit/command tools. Tell the model
+            // once per change, as a transcript reminder so the cached system
+            // prompt is untouched.
+            if let Some(notice) = crate::tool::permission_gate::take_mode_notice(&self.session.id) {
+                self.add_message_with_display_role(
+                    Role::User,
+                    vec![ContentBlock::Text {
+                        text: format!("<system-reminder>\n{notice}\n</system-reminder>"),
+                        cache_control: None,
+                    }],
+                    Some(crate::session::StoredDisplayRole::System),
+                );
+            }
             // Start provider transport setup before deriving and potentially
             // compacting the request history. This is the first point where the
             // stable request settings are available.
@@ -104,7 +123,7 @@ impl Agent {
             self.provider
                 .prewarm(&tools, &split_prompt.static_part)
                 .await;
-            let (messages, compaction_event) = self.messages_for_provider();
+            let (messages, compaction_event) = self.messages_for_provider_async().await;
             if let Some(event) = compaction_event {
                 // Reset cache tracker and tool lock on compaction since the message history changes
                 self.cache_tracker.reset();
@@ -193,6 +212,16 @@ impl Agent {
                 }
                 messages_with_memory.push(memory_msg);
             }
+            if Self::should_inject_batch_nudge(
+                batch_nudge_pending,
+                tools.iter().any(|tool| tool.name == "batch"),
+            ) {
+                let nudge = Message::user(Self::BATCH_NUDGE);
+                ephemeral_signature_messages.push(nudge.clone());
+                messages_with_memory.push(nudge);
+                batch_nudge_pending = false;
+                sequential_single_tool_rounds = 0;
+            }
             if Self::should_inject_todo_nudge(
                 todo_nudge_sent,
                 turn_tool_calls,
@@ -201,10 +230,17 @@ impl Agent {
                     .map(|t| t.is_empty())
                     .unwrap_or(false),
             ) {
-                let todo_nudge_msg = Message::user(Self::TODO_NUDGE);
-                ephemeral_signature_messages.push(todo_nudge_msg.clone());
-                messages_with_memory.push(todo_nudge_msg);
+                let nudge = Message::user(Self::TODO_NUDGE);
+                ephemeral_signature_messages.push(nudge.clone());
+                messages_with_memory.push(nudge);
                 todo_nudge_sent = true;
+            }
+            if stuck_loop_nudge_pending {
+                let nudge = Message::user(Self::REPEATED_FAILURE_NUDGE);
+                ephemeral_signature_messages.push(nudge.clone());
+                messages_with_memory.push(nudge);
+                stuck_loop_nudge_pending = false;
+                repeated_failures.reset();
             }
             logging::info(&format!(
                 "API call starting: {} messages, {} tools",
@@ -1474,10 +1510,9 @@ impl Agent {
                     }
                     NoToolCallOutcome::ContinueWithoutEvent => continue,
                     NoToolCallOutcome::ContinueWithSoftInterrupt { injected, point } => {
-                        if injected
-                            .iter()
-                            .any(|item| item.source == rayucode_agent_runtime::SoftInterruptSource::User)
-                        {
+                        if injected.iter().any(|item| {
+                            item.source == rayucode_agent_runtime::SoftInterruptSource::User
+                        }) {
                             turn_rayu_credits.reset();
                             pending_unpersisted_rayu_credits.reset();
                             self.last_turn_rayu_credits = None;
@@ -1548,10 +1583,9 @@ impl Agent {
                     // === INJECTION POINT D: After provider-handled tools, before next API call ===
                     let injected = self.inject_soft_interrupts();
                     if !injected.is_empty() {
-                        if injected
-                            .iter()
-                            .any(|item| item.source == rayucode_agent_runtime::SoftInterruptSource::User)
-                        {
+                        if injected.iter().any(|item| {
+                            item.source == rayucode_agent_runtime::SoftInterruptSource::User
+                        }) {
                             turn_rayu_credits.reset();
                             pending_unpersisted_rayu_credits.reset();
                             self.last_turn_rayu_credits = None;
@@ -1566,13 +1600,29 @@ impl Agent {
                 }
             }
 
-            // Execute tools and add results
+            turn_tool_calls += tool_calls.len();
+            let used_batch = tool_calls.iter().any(|tc| tc.name == "batch");
+            sequential_single_tool_rounds = Self::update_sequential_tool_rounds(
+                sequential_single_tool_rounds,
+                tool_calls.len(),
+                used_batch,
+            );
+            if sequential_single_tool_rounds >= Self::SEQUENTIAL_TOOL_ROUNDS_BEFORE_BATCH_NUDGE {
+                batch_nudge_pending = true;
+            }
+
+            // Execute tools and add results (running contiguous read-only waves
+            // concurrently while keeping mutating/command calls strictly sequential)
             let tool_count = tool_calls.len();
             turn_tool_calls += tool_count;
             let mut malformed_calls: Vec<MalformedToolCallInfo> = Vec::new();
             let mut executed_valid_call = false;
             let mut tool_results_dirty = false;
+            let mut skip_until = 0usize;
             for tool_index in 0..tool_count {
+                if tool_index < skip_until {
+                    continue;
+                }
                 // === INJECTION POINT C (before): Check for urgent abort before each tool (except first) ===
                 if tool_index > 0 && self.has_urgent_interrupt() {
                     crate::telemetry::record_user_cancelled();
@@ -1590,10 +1640,9 @@ impl Agent {
                     let tools_remaining = tool_count - tool_index;
                     let injected = self.inject_soft_interrupts();
                     if !injected.is_empty() {
-                        if injected
-                            .iter()
-                            .any(|item| item.source == rayucode_agent_runtime::SoftInterruptSource::User)
-                        {
+                        if injected.iter().any(|item| {
+                            item.source == rayucode_agent_runtime::SoftInterruptSource::User
+                        }) {
                             turn_rayu_credits.reset();
                             pending_unpersisted_rayu_credits.reset();
                             self.last_turn_rayu_credits = None;
@@ -1617,6 +1666,151 @@ impl Agent {
                     }
                     self.persist_session_best_effort("streamed tool output");
                     break; // Skip remaining tools
+                }
+
+                // Detect a contiguous wave of >=2 valid, allowed, locally-executed
+                // read-only calls and run them concurrently in parallel.
+                if !telegram_turn {
+                    let mut wave_len = 0usize;
+                    for candidate in tool_calls[tool_index..]
+                        .iter()
+                        .take(Self::MAX_PARALLEL_READ_WAVE)
+                    {
+                        if Self::is_parallel_safe_read_only_tool(&candidate.name)
+                            && candidate.validation_error().is_none()
+                            && self.validate_tool_allowed(&candidate.name).is_ok()
+                            && !sdk_tool_results.contains_key(&candidate.id)
+                        {
+                            wave_len += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if wave_len >= 2 {
+                        executed_valid_call = true;
+                        let message_id = assistant_message_id
+                            .clone()
+                            .unwrap_or_else(|| self.session.id.clone());
+                        let working_dir = self.working_dir().map(PathBuf::from);
+                        let perm_conn =
+                            crate::tool::permission_gate::current_connection(&self.session.id);
+                        let terminal_env = crate::hooks::current_client_terminal_env();
+                        let wave_slice = &tool_calls[tool_index..tool_index + wave_len];
+                        let mut wave_futs = Vec::with_capacity(wave_len);
+                        for wtc in wave_slice {
+                            let session_id = self.session.id.clone();
+                            let call_id = wtc.id.clone();
+                            let name = wtc.name.clone();
+                            let input = wtc.input.clone();
+                            let registry = self.registry.clone();
+                            let tool_progress_tx = event_tx.clone();
+                            let perm_conn = perm_conn.clone();
+                            let terminal_env = terminal_env.clone();
+                            let shutdown_signal = self.graceful_shutdown.clone();
+                            let ctx = ToolContext {
+                                session_id: session_id.clone(),
+                                message_id: message_id.clone(),
+                                tool_call_id: call_id.clone(),
+                                working_dir: working_dir.clone(),
+                                stdin_request_tx: self.stdin_request_tx.clone(),
+                                graceful_shutdown_signal: Some(shutdown_signal.clone()),
+                                execution_mode: ToolExecutionMode::AgentTurn,
+                            };
+                            wave_futs.push(async move {
+                                let start = Instant::now();
+                                let auth = crate::tool::permission_gate::authorize_with_working_dir(
+                                    &session_id,
+                                    &name,
+                                    &input,
+                                    ctx.working_dir.clone(),
+                                )
+                                .await;
+                                if let Err(err) = auth {
+                                    return (Err(err), start.elapsed());
+                                }
+                                let exec = crate::hooks::with_optional_client_terminal_env(
+                                    terminal_env,
+                                    crate::tool::permission_gate::scope_with_authorized_call(
+                                        &session_id,
+                                        perm_conn,
+                                        &call_id,
+                                        crate::tool::bash_progress::with_bash_progress(
+                                            tool_progress_tx,
+                                            registry.execute(&name, input, ctx),
+                                        ),
+                                    ),
+                                );
+                                let res = tokio::select! {
+                                    biased;
+                                    _ = shutdown_signal.notified() => Err(anyhow::anyhow!("Tool call interrupted")),
+                                    out = exec => out,
+                                };
+                                (res, start.elapsed())
+                            });
+                        }
+                        let wave_results = futures::future::join_all(wave_futs).await;
+                        for (wtc, (result, elapsed)) in wave_slice.iter().zip(wave_results) {
+                            self.unlock_tools_if_needed(&wtc.name);
+                            crate::session_metrics::record_activity(&self.session.id);
+                            match result {
+                                Ok(output) => {
+                                    repeated_failures.record_success();
+                                    let output = cap_tool_output_for_history(&wtc.name, output);
+                                    let _ = event_tx.send(ServerEvent::ToolDone {
+                                        tool_duration_ms: Some(elapsed.as_millis() as u64),
+                                        id: wtc.id.clone(),
+                                        name: wtc.name.clone(),
+                                        output: output.output.clone(),
+                                        error: None,
+                                    });
+                                    let side_pane_images = tool_output_side_pane_images(
+                                        &wtc.id,
+                                        &wtc.name,
+                                        &wtc.input,
+                                        &output,
+                                    );
+                                    if !side_pane_images.is_empty() {
+                                        let _ = event_tx.send(ServerEvent::SidePaneImages {
+                                            session_id: self.session.id.clone(),
+                                            images: side_pane_images,
+                                        });
+                                    }
+                                    let blocks = tool_output_to_content_blocks(wtc.id.clone(), output);
+                                    self.add_message_with_duration(
+                                        Role::User,
+                                        blocks,
+                                        Some(elapsed.as_millis() as u64),
+                                    );
+                                    tool_results_dirty = true;
+                                }
+                                Err(e) => {
+                                    if repeated_failures.record_failure(&wtc.name, &wtc.input) {
+                                        stuck_loop_nudge_pending = true;
+                                    }
+                                    let error_msg = format!("Error: {}", e);
+                                    let _ = event_tx.send(ServerEvent::ToolDone {
+                                        tool_duration_ms: Some(elapsed.as_millis() as u64),
+                                        id: wtc.id.clone(),
+                                        name: wtc.name.clone(),
+                                        output: error_msg.clone(),
+                                        error: Some(error_msg.clone()),
+                                    });
+                                    self.add_message_with_duration(
+                                        Role::User,
+                                        vec![ContentBlock::ToolResult {
+                                            tool_use_id: wtc.id.clone(),
+                                            content: error_msg,
+                                            is_error: Some(true),
+                                        }],
+                                        Some(elapsed.as_millis() as u64),
+                                    );
+                                    tool_results_dirty = true;
+                                }
+                            }
+                        }
+                        skip_until = tool_index + wave_len;
+                        continue;
+                    }
                 }
                 let tc = &tool_calls[tool_index];
 
@@ -1776,45 +1970,55 @@ impl Agent {
                     crate::tool::permission_gate::current_connection(&self.session.id);
                 let perm_session_id_for_spawn = self.session.id.clone();
                 let perm_call_id_for_spawn = tc.id.clone();
-                let run_tool = async move {
-                    crate::tool::permission_gate::scope_with_authorized_call(
-                        &perm_session_id_for_spawn,
-                        perm_conn_for_spawn,
-                        &perm_call_id_for_spawn,
-                        async move {
-                            let on_start = || {
-                                if trace {
-                                    eprintln!(
-                                        "[trace] tool_exec_start name={tool_name_for_spawn} id={call_id}"
-                                    );
-                                }
-                                logging::info(&format!("Tool starting: {tool_name_for_spawn}"));
-                                if telegram_turn {
-                                    let _ = tool_progress_tx.send(ServerEvent::ToolExec {
-                                        id: call_id,
-                                        name: tool_name_for_spawn.clone(),
-                                    });
-                                }
-                            };
-                            crate::tool::bash_progress::with_bash_progress(
-                                tool_progress_tx.clone(),
-                                registry_clone.execute_with_start(
-                                    &tool_name_for_spawn,
-                                    tool_input_for_spawn,
-                                    ctx,
-                                    on_start,
-                                ),
-                            )
-                            .await
-                        },
+                let terminal_env_for_spawn = crate::hooks::current_client_terminal_env();
+                // Box `run_tool` so the nested task-local scopes + tool dispatch
+                // future do not inflate `turn_streaming_mpsc`'s stack frame.
+                let run_tool = Box::pin(async move {
+                    crate::hooks::with_optional_client_terminal_env(
+                        terminal_env_for_spawn,
+                        crate::tool::permission_gate::scope_with_authorized_call(
+                            &perm_session_id_for_spawn,
+                            perm_conn_for_spawn,
+                            &perm_call_id_for_spawn,
+                            async move {
+                                let on_start = || {
+                                    if trace {
+                                        eprintln!(
+                                            "[trace] tool_exec_start name={tool_name_for_spawn} id={call_id}"
+                                        );
+                                    }
+                                    logging::info(&format!(
+                                        "Tool starting: {tool_name_for_spawn}"
+                                    ));
+                                    if telegram_turn {
+                                        let _ = tool_progress_tx.send(ServerEvent::ToolExec {
+                                            id: call_id,
+                                            name: tool_name_for_spawn.clone(),
+                                        });
+                                    }
+                                };
+                                crate::tool::bash_progress::with_bash_progress(
+                                    tool_progress_tx.clone(),
+                                    registry_clone.execute_with_start(
+                                        &tool_name_for_spawn,
+                                        tool_input_for_spawn,
+                                        ctx,
+                                        on_start,
+                                    ),
+                                )
+                                .await
+                            },
+                        ),
                     )
                     .await
-                };
+                });
                 let shutdown_signal = self.graceful_shutdown.clone();
                 let foreground_budget = tool_handoff::foreground_budget();
                 let mut automatic_background = false;
                 let mut background_handle = None;
-                let tool_result = if telegram_turn || crate::tool::ask_user_question::is_question(&tc.name) {
+                let tool_result = if telegram_turn
+                    || crate::tool::ask_user_question::is_question(&tc.name)
+                {
                     // A human reply belongs to the foreground turn.
                     // Neither a timer nor Alt+B may detach it.
                     tokio::select! {
@@ -1872,6 +2076,7 @@ impl Agent {
 
                     match result {
                         Ok(output) => {
+                            repeated_failures.record_success();
                             let output = cap_tool_output_for_history(&tc.name, output);
                             let _ = event_tx.send(ServerEvent::ToolDone {
                                 tool_duration_ms: Some(tool_start.elapsed().as_millis() as u64),
@@ -1905,6 +2110,9 @@ impl Agent {
                             tool_results_dirty = true;
                         }
                         Err(e) => {
+                            if repeated_failures.record_failure(&tc.name, &tc.input) {
+                                stuck_loop_nudge_pending = true;
+                            }
                             let error_msg = format!("Error: {}", e);
                             let _ = event_tx.send(ServerEvent::ToolDone {
                                 tool_duration_ms: Some(tool_start.elapsed().as_millis() as u64),

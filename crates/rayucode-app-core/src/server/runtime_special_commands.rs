@@ -1909,7 +1909,7 @@ async fn features(args: &[String]) -> Result<(Value, String)> {
     }
 }
 
-const LIFECYCLE_HOOKS: [&str; 7] = [
+const LIFECYCLE_HOOKS: [&str; 9] = [
     "pre_tool",
     "post_tool",
     "post_tool_feedback",
@@ -1917,6 +1917,8 @@ const LIFECYCLE_HOOKS: [&str; 7] = [
     "turn_end",
     "session_start",
     "session_end",
+    "session_start_context",
+    "turn_start_context",
 ];
 
 async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, String)> {
@@ -1970,7 +1972,8 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
 
     let check_providers = matches!(scope, "all" | "providers" | "status");
     let working_dir_owned = ctx.working_dir.clone();
-    let (config_result, mcp_summary, hooks) = tokio::task::spawn_blocking(move || {
+    let (config_result, mcp_summary, hooks, detected_plugin_hooks) =
+        tokio::task::spawn_blocking(move || {
         let cfg_res = if check_providers {
             Some(crate::config::Config::load_strict().map(|_| ()).map_err(|e| e.to_string()))
         } else {
@@ -1992,7 +1995,28 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
                 })
             })
             .collect();
-        (cfg_res, mcp_counts, hooks)
+        // Read-only: report hooks that installed skill/plugin packs ship so
+        // the user can opt in. Nothing here executes them.
+        let global = crate::skill::SkillRegistry::shared_snapshot();
+        let effective = crate::skill::SkillRegistry::effective_for_working_dir(
+            &global,
+            working_dir_owned.as_deref(),
+        );
+        let detected: Vec<Value> = crate::hooks::detect_plugin_hooks(
+            &effective.hook_detection_roots(working_dir_owned.as_deref()),
+        )
+        .into_iter()
+        .map(|hook| {
+            json!({
+                "root": hook.root.display().to_string(),
+                "event": hook.event,
+                "command": hook.command,
+                "rayu_key": hook.rayu_key,
+                "enabled": hook.enabled,
+            })
+        })
+        .collect();
+        (cfg_res, mcp_counts, hooks, detected)
     })
     .await?;
 
@@ -2053,6 +2077,39 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
             "pass",
             format!("{configured_hooks}/{} hooks configured", LIFECYCLE_HOOKS.len()),
         );
+        let pending: Vec<&Value> = detected_plugin_hooks
+            .iter()
+            .filter(|hook| hook["enabled"] != true)
+            .collect();
+        if !pending.is_empty() {
+            let detail = pending
+                .iter()
+                .map(|hook| match hook["rayu_key"].as_str() {
+                    Some(key) => format!(
+                        "{} {} -> add to [hooks] {key}: {}",
+                        hook["root"].as_str().unwrap_or_default(),
+                        hook["event"].as_str().unwrap_or_default(),
+                        hook["command"].as_str().unwrap_or_default()
+                    ),
+                    None => format!(
+                        "{} {} (no rayu equivalent)",
+                        hook["root"].as_str().unwrap_or_default(),
+                        hook["event"].as_str().unwrap_or_default()
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            push_check(
+                "providers",
+                "plugin_hooks",
+                "Plugin Hooks",
+                "warn",
+                format!(
+                    "{} plugin hook(s) detected but not enabled (rayu never runs them automatically): {detail}",
+                    pending.len()
+                ),
+            );
+        }
     }
 
     let data = json!({
@@ -2066,6 +2123,7 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
         "active_provider": ctx.provider_name,
         "active_model": ctx.provider_model,
         "hooks": hooks,
+        "detected_plugin_hooks": detected_plugin_hooks,
     });
     let message = format!(
         "Doctor ({scope}): {pass} pass, {warn} warn, {fail} fail."
@@ -2076,7 +2134,7 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
 async fn session_search(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, String)> {
     use crate::tool::Tool;
     if args.is_empty() {
-        bail!("Usage: session_search <query> [--scope <rayu|claude|codex|cursor|pi|opencode|all>] [--limit <n>]");
+        bail!("Usage: session_search <query> [--scope <rayu|claude|codex|cursor|pi|opencode|antigravity|all>] [--limit <n>]");
     }
     let mut scope: Option<String> = None;
     let mut limit: Option<i64> = None;

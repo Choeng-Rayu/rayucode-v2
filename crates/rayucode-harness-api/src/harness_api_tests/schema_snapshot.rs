@@ -412,7 +412,7 @@ fn rust_sdk_only_frame(variant: &str) -> bool {
 // `sdk/typescript/src/protocol.ts`. Once the TypeScript SDK bumps to minor 16,
 // this exemption automatically disables itself and enforces full parity.
 fn pending_ts_sdk_v1_16_mirror(sdk: &str, variant: &str, field: Option<&str>) -> bool {
-    if sdk.contains("API_VERSION_MINOR = 16") {
+    if sdk.contains("API_VERSION_MINOR = 16") || sdk.contains("API_VERSION_MINOR = 17") {
         return false;
     }
     matches!(
@@ -910,7 +910,7 @@ fn permission_mode_and_permission_frames_wire_shapes_and_aliases() {
         perm_hello
     );
 
-    assert!(API_VERSION_MINOR >= 16);
+    assert!(API_VERSION_MINOR >= 17);
 
     let event = ServerFrame::event(ApiEvent::PermissionRequest {
         session_id: "s1".into(),

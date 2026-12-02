@@ -3315,3 +3315,152 @@ async fn resume_heals_stale_credential_route_after_credential_type_change() {
         "workers inheriting the healed session must target the live credential"
     );
 }
+
+/// Engine skill auto-activation: matched once per session, explicit skills
+/// win, user-only skills never match, and the system prompt stays stable.
+#[test]
+fn skill_auto_activation_injects_once_and_respects_explicit_skills() {
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => crate::env::set_var(key, value),
+                    None => crate::env::remove_var(key),
+                }
+            }
+            crate::config::invalidate_config_cache();
+        }
+    }
+    let _restore = RestoreEnv(vec![
+        ("RAYU_HOME", std::env::var_os("RAYU_HOME")),
+        (
+            "RAYU_SKILLS_AUTO_ACTIVATE",
+            std::env::var_os("RAYU_SKILLS_AUTO_ACTIVATE"),
+        ),
+    ]);
+    crate::env::set_var("RAYU_HOME", home.path());
+    crate::env::set_var("RAYU_SKILLS_AUTO_ACTIVATE", "on");
+    crate::config::invalidate_config_cache();
+
+    let project = tempfile::tempdir().unwrap();
+    let write_skill = |name: &str, frontmatter: &str| {
+        let dir = project.path().join(".rayu/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\n{frontmatter}---\n\nBody of {name}.\n"),
+        )
+        .unwrap();
+    };
+    write_skill(
+        "free-port",
+        "description: Find and release whatever holds a TCP port (address already in use)\n",
+    );
+    write_skill(
+        "grill-me",
+        "description: A relentless interview to grill a plan or design\ndisable-model-invocation: true\n",
+    );
+    write_skill(
+        "defuddle",
+        "description: Extract clean Markdown from HTML pages\n",
+    );
+
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let mut agent = Agent::new_with_initial_working_dir(
+        provider,
+        Registry::empty(),
+        Some(project.path().to_str().unwrap()),
+    );
+    let prompt_before = agent.build_system_prompt_split(None).static_part;
+    let count = |agent: &Agent, needle: &str| {
+        transcript_texts(agent)
+            .into_iter()
+            .filter(|text| text.contains(needle))
+            .count()
+    };
+
+    agent.maybe_auto_activate_skill("server fails: address already in use on port 3000");
+    assert_eq!(count(&agent, "Auto-activated skill: `free-port`"), 1);
+    assert_eq!(count(&agent, "Body of free-port."), 1);
+
+    // Same request again: never injected twice.
+    agent.maybe_auto_activate_skill("address already in use again on the same port");
+    assert_eq!(count(&agent, "Auto-activated skill: `free-port`"), 1);
+
+    // User-only skill is never auto-activated, even when named.
+    agent.maybe_auto_activate_skill("grill me relentlessly on this plan and design");
+    assert_eq!(count(&agent, "Body of grill-me."), 0);
+
+    // An explicit / client-selected skill suppresses matching.
+    agent.active_skill = Some("defuddle".to_string());
+    agent.maybe_auto_activate_skill("extract this HTML page as clean markdown");
+    assert_eq!(count(&agent, "Auto-activated skill: `defuddle`"), 0);
+    agent.active_skill = None;
+
+    // A restored session (fresh in-memory set) must not re-inject.
+    agent.auto_activated_skills.clear();
+    agent.skill_autoload_scan_index = 0;
+    agent.maybe_auto_activate_skill("address already in use on port 8080 now");
+    assert_eq!(count(&agent, "Auto-activated skill: `free-port`"), 1);
+
+    // All of this lives in the transcript; the cached prefix is unchanged.
+    assert_eq!(agent.build_system_prompt_split(None).static_part, prompt_before);
+}
+
+#[test]
+fn skill_auto_activation_suggest_mode_and_off_mode() {
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let previous_home = std::env::var_os("RAYU_HOME");
+    let previous_mode = std::env::var_os("RAYU_SKILLS_AUTO_ACTIVATE");
+    crate::env::set_var("RAYU_HOME", home.path());
+
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(".rayu/skills/free-port");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: free-port\ndescription: Find and release whatever holds a TCP port (address already in use)\n---\n\nBody of free-port.\n",
+    )
+    .unwrap();
+    let new_agent = || {
+        let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+        Agent::new_with_initial_working_dir(
+            provider,
+            Registry::empty(),
+            Some(project.path().to_str().unwrap()),
+        )
+    };
+
+    crate::env::set_var("RAYU_SKILLS_AUTO_ACTIVATE", "suggest");
+    crate::config::invalidate_config_cache();
+    let mut agent = new_agent();
+    agent.maybe_auto_activate_skill("address already in use on port 3000");
+    let texts = transcript_texts(&agent);
+    assert!(texts.iter().any(|t| t.contains("Suggested skill: `free-port`")));
+    assert!(!texts.iter().any(|t| t.contains("Body of free-port.")));
+
+    crate::env::set_var("RAYU_SKILLS_AUTO_ACTIVATE", "off");
+    crate::config::invalidate_config_cache();
+    let mut agent = new_agent();
+    agent.maybe_auto_activate_skill("address already in use on port 3000");
+    assert!(
+        !transcript_texts(&agent)
+            .iter()
+            .any(|t| t.contains("free-port"))
+    );
+
+    for (key, value) in [
+        ("RAYU_HOME", previous_home),
+        ("RAYU_SKILLS_AUTO_ACTIVATE", previous_mode),
+    ] {
+        match value {
+            Some(value) => crate::env::set_var(key, value),
+            None => crate::env::remove_var(key),
+        }
+    }
+    crate::config::invalidate_config_cache();
+}

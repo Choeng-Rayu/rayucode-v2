@@ -992,13 +992,30 @@ fn test_filter_mode_cycles_through_requested_session_sources() {
     cursor.provider_key = Some("cursor".to_string());
     cursor.source = SessionSource::Cursor;
 
-    let mut picker = SessionPicker::new(vec![saved, claude_code, codex, pi, opencode, cursor]);
+    let mut antigravity = make_session(
+        "imported_antigravity_agy-demo",
+        "antigravity",
+        false,
+        SessionStatus::Closed,
+    );
+    antigravity.provider_key = Some("antigravity".to_string());
+    antigravity.source = SessionSource::Antigravity;
+
+    let mut picker = SessionPicker::new(vec![
+        saved,
+        claude_code,
+        codex,
+        pi,
+        opencode,
+        cursor,
+        antigravity,
+    ]);
     picker.all_sessions[0].working_dir = Some("/work/project".to_string());
     picker.set_current_dir(Some("/work/project/".to_string()));
     picker.rebuild_items();
 
     assert_eq!(picker.filter_mode, SessionFilterMode::All);
-    assert_eq!(picker.visible_sessions.len(), 6);
+    assert_eq!(picker.visible_sessions.len(), 7);
 
     picker.cycle_filter_mode();
     assert_eq!(picker.filter_mode, SessionFilterMode::Cloud);
@@ -1080,8 +1097,17 @@ fn test_filter_mode_cycles_through_requested_session_sources() {
     );
 
     picker.cycle_filter_mode();
+    assert_eq!(picker.filter_mode, SessionFilterMode::Antigravity);
+    assert_eq!(picker.visible_sessions.len(), 1);
+    assert!(
+        picker
+            .visible_session_iter()
+            .all(SessionPicker::session_is_antigravity)
+    );
+
+    picker.cycle_filter_mode();
     assert_eq!(picker.filter_mode, SessionFilterMode::All);
-    assert_eq!(picker.visible_sessions.len(), 6);
+    assert_eq!(picker.visible_sessions.len(), 7);
 }
 
 #[test]

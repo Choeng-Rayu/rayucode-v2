@@ -151,6 +151,8 @@ describe("deriveSidebarTree", () => {
     expect(normalizeSessionSource("cursor")).toBe("cursor");
     expect(normalizeSessionSource("opencode")).toBe("opencode");
     expect(normalizeSessionSource("pi")).toBe("pi");
+    expect(normalizeSessionSource("antigravity")).toBe("antigravity");
+    expect(normalizeSessionSource("agy")).toBe("antigravity");
 
     expect(sessionSourceToFilterGroup("claude_code")).toBe("claude");
     expect(sessionSourceToFilterGroup("claude_desktop")).toBe("claude");
@@ -159,6 +161,7 @@ describe("deriveSidebarTree", () => {
     expect(sessionSourceToFilterGroup("cursor")).toBe("cursor");
     expect(sessionSourceToFilterGroup("opencode")).toBe("opencode");
     expect(sessionSourceToFilterGroup("pi")).toBe("pi");
+    expect(sessionSourceToFilterGroup("antigravity")).toBe("antigravity");
     expect(sessionSourceToFilterGroup(undefined)).toBe("rayu");
 
     expect(formatSessionSourceLabel("rayu")).toBe("RayuCode");
@@ -169,6 +172,7 @@ describe("deriveSidebarTree", () => {
     expect(formatSessionSourceLabel("cursor")).toBe("Cursor");
     expect(formatSessionSourceLabel("opencode")).toBe("OpenCode");
     expect(formatSessionSourceLabel("pi")).toBe("Pi");
+    expect(formatSessionSourceLabel("antigravity")).toBe("Antigravity");
   });
 
   it("computes sourceCounts before sourceFilter and filters groups, ungrouped, pinned, and flat", () => {
@@ -221,6 +225,13 @@ describe("deriveSidebarTree", () => {
         source: "cursor",
       },
       {
+        id: "s-antigravity",
+        title: "Antigravity chat",
+        workingDir: "",
+        updatedAtMs: 540,
+        source: "antigravity",
+      },
+      {
         id: "s-archived-claude",
         title: "Archived Claude chat",
         workingDir: "/Users/dev/rayucode-v2",
@@ -240,13 +251,14 @@ describe("deriveSidebarTree", () => {
     expect(claudeTree.activeSourceFilter).toBe("claude");
     // Counts include all non-archived, scope-visible sessions BEFORE applying sourceFilter
     expect(claudeTree.sourceCounts).toEqual({
-      all: 6,
+      all: 7,
       rayu: 1,
       claude: 2,
       codex: 2,
       cursor: 1,
       opencode: 0,
       pi: 0,
+      antigravity: 1,
     });
     expect(
       claudeTree.groups.find((g) => g.workspace.id === "ws-a")?.sessions.map((s) => s.id)
@@ -271,14 +283,22 @@ describe("deriveSidebarTree", () => {
     });
     // s-codex-desktop belongs to out-of-scope ws-b, so it is excluded from scope-visible sourceCounts
     expect(scopedCodexTree.sourceCounts).toEqual({
-      all: 5,
+      all: 6,
       rayu: 1,
       claude: 2,
       codex: 1,
       cursor: 1,
       opencode: 0,
       pi: 0,
+      antigravity: 1,
     });
     expect(scopedCodexTree.flat.map((s) => s.id)).toEqual(["s-codex-cli"]);
+
+    const antigravityTree = deriveSidebarTree({
+      sessions: mixedSessions,
+      workspaces,
+      sourceFilter: "antigravity",
+    });
+    expect(antigravityTree.flat.map((s) => s.id)).toEqual(["s-antigravity"]);
   });
 });

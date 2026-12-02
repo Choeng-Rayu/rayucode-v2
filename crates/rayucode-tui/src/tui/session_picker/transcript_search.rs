@@ -1058,7 +1058,8 @@ fn transcript_paths(session: &SessionInfo) -> Vec<PathBuf> {
         | ResumeTarget::CodexSession { session_path, .. }
         | ResumeTarget::PiSession { session_path }
         | ResumeTarget::OpenCodeSession { session_path, .. }
-        | ResumeTarget::CursorSession { session_path, .. } => vec![PathBuf::from(session_path)],
+        | ResumeTarget::CursorSession { session_path, .. }
+        | ResumeTarget::AntigravitySession { session_path, .. } => vec![PathBuf::from(session_path)],
     }
 }
 

@@ -16,15 +16,17 @@ pub use rayucode_provider_gemini::{
     AVAILABLE_MODELS, CODE_ASSIST_API_VERSION, CODE_ASSIST_ENDPOINT, ClientMetadata,
     CodeAssistGenerateRequest, CodeAssistGenerateResponse, DEFAULT_MODEL, GEMINI_API_ENDPOINT,
     GEMINI_API_VERSION, GeminiCandidate, GeminiContent, GeminiFunctionCall,
-    GeminiFunctionCallingConfig, GeminiFunctionDeclaration, GeminiFunctionResponse, GeminiPart,
-    GeminiPromptFeedback, GeminiRuntimeState, GeminiTool, GeminiToolConfig, GeminiUsageMetadata,
-    GeminiUserTier, IneligibleTier, InlineData, LoadCodeAssistRequest, LoadCodeAssistResponse,
+    GeminiFunctionCallingConfig, GeminiFunctionDeclaration, GeminiFunctionResponse,
+    GeminiGenerationConfig, GeminiPart, GeminiPromptFeedback, GeminiRuntimeState,
+    GeminiThinkingConfig, GeminiTool, GeminiToolConfig, GeminiUsageMetadata, GeminiUserTier,
+    IneligibleTier, InlineData, LoadCodeAssistRequest, LoadCodeAssistResponse,
     LongRunningOperationResponse, OnboardUserRequest, OnboardUserResponse, ProjectRef,
     USER_TIER_FREE, VertexGenerateContentRequest, VertexGenerateContentResponse, build_contents,
-    build_system_instruction_with_tool_guard, build_tools, choose_onboard_tier, client_metadata,
-    extract_gemini_model_ids, gemini_fallback_models, google_cloud_project_from_env,
-    ineligible_or_project_error, is_gemini_model_id, load_code_assist_request,
-    merge_gemini_model_lists, validate_load_code_assist_response,
+    build_generation_config, build_system_instruction_with_tool_guard, build_tools,
+    choose_onboard_tier, client_metadata, extract_gemini_model_ids, gemini_fallback_models,
+    google_cloud_project_from_env, ineligible_or_project_error, is_gemini_model_id,
+    load_code_assist_request, merge_gemini_model_lists, normalize_gemini_reasoning_effort,
+    validate_load_code_assist_response,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -44,6 +46,7 @@ struct PersistedCatalog {
 pub struct GeminiProvider {
     client: reqwest::Client,
     model: Arc<RwLock<String>>,
+    reasoning_effort: Arc<RwLock<Option<String>>>,
     state: Arc<Mutex<Option<CachedGeminiState>>>,
     fetched_models: Arc<RwLock<Vec<String>>>,
 }
@@ -74,14 +77,26 @@ struct CachedGeminiState {
 impl GeminiProvider {
     pub fn new() -> Self {
         let model = std::env::var("RAYU_GEMINI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
+        let reasoning_effort = std::env::var("RAYU_GEMINI_REASONING_EFFORT")
+            .ok()
+            .and_then(|raw| normalize_gemini_reasoning_effort(&raw))
+            .map(str::to_string);
         let provider = Self {
             client: gemini_http_client(),
             model: Arc::new(RwLock::new(model)),
+            reasoning_effort: Arc::new(RwLock::new(reasoning_effort)),
             state: Arc::new(Mutex::new(None)),
             fetched_models: Arc::new(RwLock::new(Vec::new())),
         };
         provider.seed_cached_catalog();
         provider
+    }
+
+    fn stored_reasoning_effort(&self) -> Option<String> {
+        self.reasoning_effort
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn base_url() -> String {
@@ -519,6 +534,10 @@ impl GeminiProvider {
                         function_calling_config: GeminiFunctionCallingConfig { mode: "AUTO" },
                     })
                 },
+                generation_config: build_generation_config(
+                    model,
+                    self.stored_reasoning_effort().as_deref(),
+                ),
                 session_id: Some(
                     resume_session_id
                         .filter(|value| !value.trim().is_empty())
@@ -634,6 +653,7 @@ impl Provider for GeminiProvider {
                 let provider = GeminiProvider {
                     client: provider.client.clone(),
                     model: provider.model.clone(),
+                    reasoning_effort: provider.reasoning_effort.clone(),
                     state: state_cache.clone(),
                     fetched_models: provider.fetched_models.clone(),
                 };
@@ -1040,10 +1060,50 @@ impl Provider for GeminiProvider {
         true
     }
 
+    fn reasoning_effort(&self) -> Option<String> {
+        self.stored_reasoning_effort()
+    }
+
+    fn set_reasoning_effort(&self, effort: &str) -> Result<()> {
+        let trimmed = effort.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            *self
+                .reasoning_effort
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            return Ok(());
+        }
+        let normalized = normalize_gemini_reasoning_effort(trimmed).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid Gemini reasoning effort '{}'. Supported: none, minimal, low, medium, high, xhigh",
+                effort
+            )
+        })?;
+        *self
+            .reasoning_effort
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(normalized.to_string());
+        Ok(())
+    }
+
+    fn available_efforts(&self) -> Vec<&'static str> {
+        let lower = self.model().to_ascii_lowercase();
+        if lower.contains("gemini-4-neon") || lower.contains("gemini-4-hydrogen") {
+            vec!["low", "medium", "high", "xhigh"]
+        } else if lower.contains("gemini-3") || lower.contains("gemini-4") {
+            vec!["minimal", "low", "medium", "high"]
+        } else if lower.contains("gemini-2.5") || lower.contains("gemini-pro-latest") {
+            vec!["none", "minimal", "low", "medium", "high"]
+        } else {
+            vec![]
+        }
+    }
+
     fn fork(&self) -> Arc<dyn Provider> {
         Arc::new(Self {
             client: self.client.clone(),
             model: Arc::new(RwLock::new(self.model())),
+            reasoning_effort: Arc::new(RwLock::new(self.stored_reasoning_effort())),
             state: self.state.clone(),
             fetched_models: self.fetched_models.clone(),
         })
@@ -1060,6 +1120,7 @@ impl Clone for GeminiProvider {
         Self {
             client: self.client.clone(),
             model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
             state: self.state.clone(),
             fetched_models: self.fetched_models.clone(),
         }

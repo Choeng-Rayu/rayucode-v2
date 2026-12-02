@@ -748,7 +748,9 @@ impl AnthropicProvider {
     /// cheaper models stay cheap.
     fn default_reasoning_effort_for_model(model: &str) -> Option<String> {
         let key = Self::normalized_model_key(model);
-        if key.contains("claude-opus-5") {
+        if key.contains("claude-opus-5-5") || key.contains("claude-opus-5.5") {
+            Some("medium".to_string())
+        } else if key.contains("claude-opus-5") {
             Some("low".to_string())
         } else if key.contains("claude-opus") {
             Some(if Self::model_supports_xhigh_effort(model) {
@@ -805,6 +807,13 @@ impl AnthropicProvider {
                 other
             ),
         }
+    }
+
+    fn stored_service_tier(&self) -> Option<String> {
+        self.service_tier
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
     fn current_service_tier_for_model(&self, model: &str) -> Option<String> {
@@ -1685,7 +1694,7 @@ impl Provider for AnthropicProvider {
                     .clone(),
             )),
             reasoning_effort: Arc::new(std::sync::RwLock::new(self.stored_reasoning_effort())),
-            service_tier: Arc::new(std::sync::RwLock::new(self.service_tier())),
+            service_tier: Arc::new(std::sync::RwLock::new(self.stored_service_tier())),
             credentials: Arc::new(RwLock::new(None)),
             oauth_account: std::sync::RwLock::new(self.oauth_account_label()),
             credential_mode: Arc::new(RwLock::new(self.credential_mode_snapshot())),

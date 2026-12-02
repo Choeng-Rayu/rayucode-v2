@@ -288,22 +288,21 @@ pub(super) async fn start_processing_message(
                 });
                 return None;
             }
-            Err(_) => match tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                agent.lock(),
-            )
-            .await
-            {
-                Ok(guard) => guard,
-                Err(_) => {
-                    let _ = client_event_tx.send(ServerEvent::Error {
-                        id,
-                        message: "Already processing a message".to_string(),
-                        retry_after_secs: None,
-                    });
-                    return None;
+            Err(_) => {
+                match tokio::time::timeout(std::time::Duration::from_millis(250), agent.lock())
+                    .await
+                {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: "Already processing a message".to_string(),
+                            retry_after_secs: None,
+                        });
+                        return None;
+                    }
                 }
-            },
+            }
         }
     };
     let turn_lease = match agent_guard.claim_server_turn() {
@@ -440,25 +439,29 @@ pub(super) async fn start_processing_message(
         let event_tx = tx.clone();
         let mut stop_reason = crate::protocol::TurnStopReason::Failure;
         let question_session = telegram_session.clone();
-        let turn = crate::telegram_remote::scope(
-            telegram_session,
-            telegram_generation,
-            crate::hooks::with_client_terminal_env(client_terminal_env, async {
-                if telegram_generation.is_some() {
+        // Box the inner turn future before wrapping it in task-local scopes and
+        // `catch_unwind` so each wrapper holds a pointer instead of duplicating
+        // the large provider-loop state machine on a 2 MiB Tokio worker stack.
+        let turn_lease_ref = &turn_lease;
+        let inner_turn: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> =
+            if telegram_generation.is_some() {
+                Box::pin(async move {
                     let mut guard = agent.lock().await;
                     super::process_reserved_message_streaming_mpsc(
                         &mut guard,
-                        &turn_lease,
+                        turn_lease_ref,
                         &content,
                         images,
                         system_reminder,
                         event_tx,
                     )
                     .await
-                } else {
+                })
+            } else {
+                Box::pin(async move {
                     super::super::turn_failover::process_reserved_message_with_server_failover(
                         agent,
-                        &turn_lease,
+                        turn_lease_ref,
                         &content,
                         images,
                         system_reminder,
@@ -466,13 +469,31 @@ pub(super) async fn start_processing_message(
                         server_failover,
                     )
                     .await
-                }
-            }),
+                })
+            };
+        let turn = crate::telegram_remote::scope(
+            telegram_session,
+            telegram_generation,
+            crate::hooks::with_client_terminal_env(client_terminal_env, inner_turn),
         );
         let result = match std::panic::AssertUnwindSafe(crate::tool::permission_gate::scope(
             &question_session,
-            permission_client,
-            crate::tool::ask_user_question::scope(&question_session, question_client, turn),
+            permission_client.clone(),
+            async {
+                if let Some(connection) = permission_client.as_ref() {
+                    crate::tool::permission_modes::register_prompter(&question_session, connection);
+                }
+                // Workers spawned during this turn inherit the mode it enforces.
+                crate::tool::permission_gate::observe_turn_mode(&question_session);
+                // Boxed so this extra async layer does not add another copy
+                // of the (large) turn future to the polling stack.
+                Box::pin(crate::tool::ask_user_question::scope(
+                    &question_session,
+                    question_client,
+                    turn,
+                ))
+                .await
+            },
         ))
         .catch_unwind()
         .await
@@ -557,7 +578,30 @@ pub(super) async fn start_processing_message(
         drop(turn_lease);
     });
     *state.task = crate::runtime_activity::spawn_session(client_session_id, task);
-    state.task.is_some().then_some(fallback_handle)
+    if state.task.is_none() {
+        *state.client_is_processing = false;
+        *state.message_id = None;
+        *state.session_id = None;
+        update_member_status(
+            client_session_id,
+            "ready",
+            None,
+            swarm.members,
+            swarm.swarms_by_id,
+            Some(swarm.event_history),
+            Some(swarm.event_counter),
+            Some(swarm.event_tx),
+        )
+        .await;
+        let _ = client_event_tx.send(ServerEvent::Error {
+            id,
+            message: "Server is shutting down or temporarily unable to start a new turn"
+                .to_string(),
+            retry_after_secs: None,
+        });
+        return None;
+    }
+    Some(fallback_handle)
 }
 
 pub(super) async fn cancel_processing_message(

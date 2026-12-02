@@ -363,7 +363,14 @@ pub async fn run(options: CompanionOptions) -> Result<()> {
         let companion = companion.clone();
         async move {
             loop {
-                let (stream, _) = listener.accept().await?;
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        rayucode_base::logging::warn(&format!("companion: accept error: {error}"));
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let companion = companion.clone();
                 tokio::spawn(async move {
                     if let Err(error) = serve(stream, &companion).await {

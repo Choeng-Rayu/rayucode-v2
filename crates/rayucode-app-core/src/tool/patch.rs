@@ -87,10 +87,21 @@ impl Tool for PatchTool {
         // Never apply a later failure after silently overwriting earlier files.
         let mut prepared = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let mut before = std::collections::BTreeMap::new();
+        let risk_ctx = rayucode_command_risk::RiskContext::from_env(ctx.working_dir.clone());
         for patch in &patches {
             let path = ctx.resolve_path(Path::new(&patch.path));
-            let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if patch.is_delete
+                && rayucode_command_risk::is_catastrophic_target(&path, &risk_ctx)
+            {
+                anyhow::bail!(
+                    "{}: refused, this path is protected and must never be deleted by an agent",
+                    patch.path
+                );
+            }
+            let key = super::file_lock::key(&path);
             anyhow::ensure!(seen.insert(key), "duplicate patch path: {}", path.display());
+            before.insert(patch.path.clone(), super::file_diff::snapshot(&path).await);
             prepared.push(prepare_patch(patch, path).await?);
         }
         // The locks coordinate tools in this process. Recheck preimages too,
@@ -98,8 +109,28 @@ impl Tool for PatchTool {
         for file in &prepared {
             file.verify_unchanged().await?;
         }
+        let mut touched_paths = Vec::new();
         for (patch, file) in patches.iter().zip(prepared) {
+            let resolved = file.path.clone();
+            let op = if patch.is_delete {
+                crate::bus::FileOp::Write
+            } else if patch.is_new {
+                crate::bus::FileOp::Write
+            } else {
+                crate::bus::FileOp::Edit
+            };
             let (msg, diff) = file.apply(&ctx).await?;
+            crate::bus::Bus::global().publish(crate::bus::BusEvent::FileTouch(
+                crate::bus::FileTouch {
+                    session_id: ctx.session_id.clone(),
+                    path: resolved,
+                    op,
+                    summary: Some(format!("patch {}: {}", patch.path, msg)),
+                    detail: (!diff.is_empty()).then(|| diff.clone()),
+                    intent: None,
+                },
+            ));
+            touched_paths.push(patch.path.clone());
             if diff.is_empty() {
                 results.push(format!("✓ {}: {}", patch.path, msg));
             } else {
@@ -109,7 +140,21 @@ impl Tool for PatchTool {
 
         let mut body = results.join("\n\n");
         config_watch.finish(&mut body);
-        Ok(ToolOutput::new(body))
+        let mut unified = String::new();
+        for path in touched_paths {
+            let resolved = ctx.resolve_path(Path::new(&path));
+            let after = super::file_diff::snapshot(&resolved).await;
+            if let (Some(Some((old_exists, old_text))), Some((new_exists, new_text))) =
+                (before.get(&path), after)
+            {
+                let old_hdr = if *old_exists { path.as_str() } else { "/dev/null" };
+                let new_hdr = if new_exists { path.as_str() } else { "/dev/null" };
+                unified.push_str(&super::file_diff::unified(
+                    old_hdr, new_hdr, old_text, &new_text,
+                ));
+            }
+        }
+        Ok(super::file_diff::attach(ToolOutput::new(body), unified))
     }
 }
 

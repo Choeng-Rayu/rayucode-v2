@@ -7,7 +7,15 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+pub mod antigravity;
 pub mod repo_ranking;
+
+pub use antigravity::{
+    ANTIGRAVITY_SOURCE, AntigravityConversationMeta, AntigravityEvent, AntigravityTranscript,
+    antigravity_default_title, antigravity_file_uri_to_path, antigravity_session_id_from_path,
+    antigravity_transcript_path, imported_antigravity_session_id,
+    load_antigravity_external_session, parse_antigravity_transcript,
+};
 
 pub type ImportCoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

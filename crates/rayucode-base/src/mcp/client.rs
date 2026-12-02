@@ -287,12 +287,13 @@ impl McpClient {
         let stderr_tail_writer = Arc::clone(&stderr_tail);
         let mut stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
+            let mut buf = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) => break,
                     Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
                             crate::logging::warn(&format!(
@@ -338,15 +339,16 @@ impl McpClient {
         let reader_name = name.clone();
         let mut reader = BufReader::new(stdout);
         tokio::spawn(async move {
-            let mut line = String::new();
+            let mut buf = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
                     Ok(0) => {
                         crate::logging::debug(&format!("MCP [{}]: stdout EOF", reader_name));
                         break;
                     }
                     Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
                         if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
                             if let Some(id) = response.id {
                                 let mut pending = pending_clone.lock().await;

@@ -132,6 +132,14 @@ pub fn memory_runtime_active() -> bool {
     crate::jev::JevClient::available()
 }
 
+/// Whether background automatic memory recall is enabled on turns.
+///
+/// Automatic recall is currently disabled globally; explicit recall via the
+/// `memory` tool remains available through `memory_jev::recall`.
+pub const fn automatic_recall_enabled() -> bool {
+    false
+}
+
 fn emit_memory_activity(event_tx: Option<&MemoryEventSink>) {
     let (Some(event_tx), Some(activity)) = (event_tx, activity_snapshot()) else {
         return;

@@ -467,10 +467,29 @@ type SelfDevBuildCommand = build::SelfDevBuildCommand;
 
 impl Drop for BuildLockGuard {
     fn drop(&mut self) {
-        // Windows does not allow deleting an open lock file. Close the handle
-        // before unlinking so self-dev builds do not leave a permanent lock.
-        self.file.take();
-        let _ = std::fs::remove_file(&self.path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same_inode = self
+                .file
+                .as_ref()
+                .and_then(|file| file.metadata().ok())
+                .zip(std::fs::metadata(&self.path).ok())
+                .is_some_and(|(held, on_disk)| {
+                    held.dev() == on_disk.dev() && held.ino() == on_disk.ino()
+                });
+            if same_inode {
+                let _ = std::fs::remove_file(&self.path);
+            }
+            self.file.take();
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows does not allow deleting an open lock file. Close the handle
+            // before unlinking so self-dev builds do not leave a permanent lock.
+            self.file.take();
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -785,22 +804,37 @@ impl SelfDevTool {
     fn try_acquire_build_lock(worktree_scope: &str) -> Result<Option<BuildLockGuard>> {
         use std::fs::OpenOptions;
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
 
         let path = Self::build_lock_path(worktree_scope)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
-        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if ret == 0 {
-            Ok(Some(BuildLockGuard {
-                file: Some(file),
-                path,
-            }))
-        } else {
-            Ok(None)
+        for _ in 0..16 {
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?;
+            let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if ret != 0 {
+                return Ok(None);
+            }
+
+            let locked_meta = file.metadata()?;
+            match std::fs::metadata(&path) {
+                Ok(path_meta)
+                    if path_meta.dev() == locked_meta.dev()
+                        && path_meta.ino() == locked_meta.ino() =>
+                {
+                    return Ok(Some(BuildLockGuard {
+                        file: Some(file),
+                        path,
+                    }));
+                }
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            }
         }
+        Ok(None)
     }
 
     #[cfg(not(unix))]

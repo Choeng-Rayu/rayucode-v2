@@ -51,6 +51,7 @@ struct RegistryHost {
     registry: Registry,
     ctx: ToolContext,
     permission_connection: Option<Arc<super::permission_gate::PermissionConnection>>,
+    terminal_env: Option<Vec<(String, String)>>,
     counter: AtomicUsize,
 }
 
@@ -60,6 +61,7 @@ impl Host for RegistryHost {
         let registry = self.registry.clone();
         let sub_ctx = self.ctx.for_subcall(format!("codemode-{n}-{name}"));
         let perm_conn = self.permission_connection.clone();
+        let terminal_env = self.terminal_env.clone();
         Box::pin(async move {
             if super::ask_user_question::is_question(&name) {
                 return Err("Call ask_user_question directly so it can wait for the user".into());
@@ -69,10 +71,13 @@ impl Host for RegistryHost {
                 other => return Err(format!("arguments must be an object, got {other}")),
             };
             let session_id = sub_ctx.session_id.clone();
-            match super::permission_gate::scope(
-                &session_id,
-                perm_conn,
-                registry.execute(&name, args, sub_ctx),
+            match crate::hooks::with_optional_client_terminal_env(
+                terminal_env,
+                super::permission_gate::scope(
+                    &session_id,
+                    perm_conn,
+                    registry.execute(&name, args, sub_ctx),
+                ),
             )
             .await
             {
@@ -125,13 +130,7 @@ fn save_store(session_id: &str, store: &Map<String, Value>) {
         let _ = std::fs::remove_file(&path);
         return;
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, Value::Object(store.clone()).to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = crate::storage::write_json(&path, store);
 }
 
 fn truncate(text: String, max: usize) -> String {
@@ -236,6 +235,7 @@ impl Tool for CodemodeTool {
         let host = Arc::new(RegistryHost {
             registry,
             permission_connection: super::permission_gate::current_connection(&ctx.session_id),
+            terminal_env: crate::hooks::current_client_terminal_env(),
             ctx: ctx.clone(),
             counter: AtomicUsize::new(0),
         });

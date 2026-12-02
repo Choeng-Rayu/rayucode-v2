@@ -28,6 +28,7 @@ impl Agent {
         self.locked_tools = None;
         self.provider_session_id = None;
         self.session.provider_session_id = None;
+        self.compaction_reinject_cache = None;
     }
 
     pub fn poll_compaction_completion_event(&mut self) -> Option<CompactionEvent> {
@@ -165,9 +166,9 @@ impl Agent {
         let context_limit = self.provider.context_window() as u64;
         let compaction = self.registry.compaction();
 
-        let (dropped, usage_pct) = match compaction.try_write() {
+        let (dropped, truncated, usage_pct) = match compaction.try_write() {
             Ok(mut manager) => {
-                let (dropped, usage_pct) = {
+                let (dropped, pre_tokens, usage_pct, still_over, compacted_count) = {
                     let all_messages = self.session.provider_messages();
                     manager.update_observed_input_tokens(context_limit);
                     let usage_pct = manager.context_usage_with(all_messages) * 100.0;
@@ -175,25 +176,57 @@ impl Agent {
                     // least the limit even if the local estimate is lower.
                     let pre_tokens = manager.effective_token_count_with(all_messages) as u64;
                     let dropped = match manager.hard_compact_with(all_messages) {
-                        Ok(dropped) => dropped,
+                        Ok(dropped) => Some(dropped),
                         Err(reason) => {
                             logging::warn(&format!(
-                                "Context-limit auto-recovery failed: hard compact failed ({})",
+                                "Context-limit auto-recovery: hard compact skipped/failed ({})",
                                 reason
                             ));
-                            return false;
+                            None
                         }
                     };
-                    let post_tokens = manager.token_estimate_with(all_messages) as u64;
-                    self.last_recovery_compaction = Some((pre_tokens, post_tokens, dropped));
-                    (dropped, usage_pct)
+                    let still_over =
+                        dropped.is_none() || manager.context_usage_with(all_messages) > 1.0;
+                    (
+                        dropped.unwrap_or(0),
+                        pre_tokens,
+                        usage_pct,
+                        still_over,
+                        manager.compacted_count(),
+                    )
                 };
+                // Escalate to truncating oversized active tool outputs/images
+                // when dropping older turns alone did not bring context under
+                // budget (mirrors CompactionManager::recover_within_budget).
+                let truncated = if still_over {
+                    self.session.emergency_truncate_active_payloads(
+                        compacted_count,
+                        crate::compaction::EMERGENCY_TOOL_RESULT_MAX_CHARS,
+                        crate::compaction::EMERGENCY_IMAGE_MAX_CHARS,
+                    )
+                } else {
+                    0
+                };
+                if dropped == 0 && truncated == 0 {
+                    logging::warn(
+                        "Context-limit auto-recovery failed: neither hard compact nor emergency truncation reclaimed space",
+                    );
+                    return false;
+                }
+                let post_tokens = {
+                    let all_messages = self.session.provider_messages();
+                    if truncated > 0 {
+                        manager.seed_restored_messages_with(all_messages);
+                    }
+                    manager.token_estimate_with(all_messages) as u64
+                };
+                self.last_recovery_compaction = Some((pre_tokens, post_tokens, dropped));
                 crate::server::live_status::set_compacting(
                     &self.session.id,
                     manager.is_compacting(),
                 );
                 self.sync_session_compaction_state_from_manager(&manager);
-                (dropped, usage_pct)
+                (dropped, truncated, usage_pct)
             }
             Err(_) => {
                 logging::warn("Context-limit auto-recovery skipped: compaction manager lock busy");
@@ -201,15 +234,11 @@ impl Agent {
             }
         };
 
-        self.cache_tracker.reset();
-        self.kv_cache_monitor.reset();
-        self.locked_tools = None;
-        self.provider_session_id = None;
-        self.session.provider_session_id = None;
+        self.note_compaction_applied();
 
         logging::warn(&format!(
-            "Context limit exceeded; auto-compacted and retrying (dropped {} messages, usage was {:.1}%)",
-            dropped, usage_pct
+            "Context limit exceeded; auto-compacted and retrying (dropped {} messages, truncated {} oversized payloads, usage was {:.1}%)",
+            dropped, truncated, usage_pct
         ));
         crate::runtime_memory_log::emit_event(
             crate::runtime_memory_log::RuntimeMemoryLogEvent::new(

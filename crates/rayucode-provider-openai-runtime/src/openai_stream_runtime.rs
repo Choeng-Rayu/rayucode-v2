@@ -898,7 +898,7 @@ async fn continue_persistent_ws_locked(
         );
     }
     continuation_request["store"] = serde_json::json!(false);
-    continuation_request["parallel_tool_calls"] = serde_json::json!(false);
+    continuation_request["parallel_tool_calls"] = serde_json::json!(true);
 
     if full_replay {
         // A drained cancelled response may contain unseen tool calls. Reuse

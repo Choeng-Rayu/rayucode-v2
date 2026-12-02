@@ -237,11 +237,15 @@ fn debug_socket_path() -> std::path::PathBuf {
     let main = std::env::var_os("RAYU_SOCKET")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| rayucode_base::storage::runtime_dir().join("rayu.sock"));
-    let name = main
+    let filename = main
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("rayu.sock")
-        .replace(".sock", "-debug.sock");
+        .unwrap_or("rayu.sock");
+    let name = if let Some(base) = filename.strip_suffix(".sock") {
+        format!("{base}-debug.sock")
+    } else {
+        format!("{filename}-debug.sock")
+    };
     main.with_file_name(name)
 }
 

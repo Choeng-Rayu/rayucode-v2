@@ -1263,16 +1263,26 @@ impl Server {
             .await;
         });
 
-        // On SIGTERM: log, unregister, let in-flight session saves finish, exit.
+        // On SIGTERM: log, unregister, let in-flight session saves finish,
+        // clean up sockets/metadata/held daemon lock, and exit.
         #[cfg(unix)]
         {
             let sigterm_server_name = self.identity.name.clone();
+            let sigterm_socket_path = self.socket_path.clone();
+            let sigterm_debug_socket_path = self.debug_socket_path.clone();
             tokio::spawn(async move {
                 use tokio::signal::unix::{SignalKind, signal};
                 if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
                     sigterm.recv().await;
+                    crate::logging::info("Server received SIGTERM, shutting down gracefully");
                     let _ = crate::registry::unregister_server(&sigterm_server_name).await;
                     lifecycle::drain_session_saves_before_exit().await;
+                    crate::transport::remove_socket(&sigterm_socket_path);
+                    crate::transport::remove_socket(&sigterm_debug_socket_path);
+                    lifecycle::cleanup_temporary_metadata(&sigterm_socket_path);
+                    let _ =
+                        std::fs::remove_file(format!("{}.hash", sigterm_socket_path.display()));
+                    socket::cleanup_held_daemon_lock();
                     std::process::exit(0);
                 }
             });

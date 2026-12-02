@@ -54,15 +54,53 @@ impl PromptCapabilities {
     }
 }
 
-fn base_system_prompt_parts(
+/// Snapshot of filesystem-backed static prompt guidance captured once per
+/// session so mid-session edits to `.rayu/` files never invalidate the
+/// provider KV cache prefix.
+#[derive(Debug, Clone)]
+pub struct PromptGuidanceSnapshot {
+    pub base_prompt: String,
+    pub overlay: (Option<String>, usize),
+    pub preferred_tools: (Option<String>, usize),
+}
+
+impl Default for PromptGuidanceSnapshot {
+    fn default() -> Self {
+        Self {
+            base_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            overlay: (None, 0),
+            preferred_tools: (None, 0),
+        }
+    }
+}
+
+/// Capture filesystem-backed prompt guidance (`.rayu/system-prompt.md`,
+/// `.rayu/prompt-overlay.md`, `.rayu/preferred-tools.md`) once at a session
+/// boundary.
+pub fn load_prompt_guidance_snapshot(working_dir: Option<&Path>) -> PromptGuidanceSnapshot {
+    PromptGuidanceSnapshot {
+        base_prompt: load_base_system_prompt(working_dir),
+        overlay: load_prompt_overlay_files_from_dir(working_dir),
+        preferred_tools: load_preferred_tools_files_from_dir(working_dir),
+    }
+}
+
+fn base_system_prompt_parts_from_base(
+    base_prompt: String,
     capabilities: PromptCapabilities,
-    working_dir: Option<&Path>,
 ) -> Vec<String> {
-    let mut parts = vec![load_base_system_prompt(working_dir)];
+    let mut parts = vec![base_prompt];
     if capabilities.mermaid {
         parts.push(MERMAID_PROMPT.to_string());
     }
     parts
+}
+
+fn base_system_prompt_parts(
+    capabilities: PromptCapabilities,
+    working_dir: Option<&Path>,
+) -> Vec<String> {
+    base_system_prompt_parts_from_base(load_base_system_prompt(working_dir), capabilities)
 }
 
 /// Built-in default swarm prompt: model-routing guidance for spawned swarm
@@ -515,6 +553,29 @@ pub fn build_system_prompt_split_with_agents_md(
     )
 }
 
+/// Build a split prompt using already-captured `AGENTS.md` and `.rayu/` prompt
+/// guidance snapshots so mid-session file edits never bust the provider cache.
+pub fn build_system_prompt_split_with_snapshots(
+    skill_prompt: Option<&str>,
+    available_skills: &[SkillInfo],
+    is_selfdev: bool,
+    memory_prompt: Option<&str>,
+    working_dir: Option<&Path>,
+    agents_md: (Option<String>, ContextInfo),
+    guidance: &PromptGuidanceSnapshot,
+) -> (SplitSystemPrompt, ContextInfo) {
+    build_system_prompt_split_with_capabilities_and_snapshots(
+        skill_prompt,
+        available_skills,
+        is_selfdev,
+        memory_prompt,
+        working_dir,
+        PromptCapabilities::current(),
+        agents_md,
+        guidance,
+    )
+}
+
 fn build_system_prompt_split_with_capabilities_and_agents_md(
     skill_prompt: Option<&str>,
     available_skills: &[SkillInfo],
@@ -524,7 +585,31 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     capabilities: PromptCapabilities,
     agents_md: (Option<String>, ContextInfo),
 ) -> (SplitSystemPrompt, ContextInfo) {
-    let mut static_parts = base_system_prompt_parts(capabilities, working_dir);
+    let guidance = load_prompt_guidance_snapshot(working_dir);
+    build_system_prompt_split_with_capabilities_and_snapshots(
+        skill_prompt,
+        available_skills,
+        is_selfdev,
+        memory_prompt,
+        working_dir,
+        capabilities,
+        agents_md,
+        &guidance,
+    )
+}
+
+fn build_system_prompt_split_with_capabilities_and_snapshots(
+    skill_prompt: Option<&str>,
+    available_skills: &[SkillInfo],
+    is_selfdev: bool,
+    memory_prompt: Option<&str>,
+    working_dir: Option<&Path>,
+    capabilities: PromptCapabilities,
+    agents_md: (Option<String>, ContextInfo),
+    guidance: &PromptGuidanceSnapshot,
+) -> (SplitSystemPrompt, ContextInfo) {
+    let mut static_parts =
+        base_system_prompt_parts_from_base(guidance.base_prompt.clone(), capabilities);
     let mut dynamic_parts = Vec::new();
     let mut info = ContextInfo {
         system_prompt_chars: static_parts.join("\n\n").len(),
@@ -553,19 +638,16 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     info.has_global_agents_md = md_info.has_global_agents_md;
     info.global_agents_md_chars = md_info.global_agents_md_chars;
 
-    // Add optional prompt overlays from ~/.rayu/ and ./.rayu/
-    let (overlay_content, overlay_chars) = load_prompt_overlay_files_from_dir(working_dir);
-    if let Some(content) = overlay_content {
-        info.prompt_overlay_chars = overlay_chars;
-        static_parts.push(content);
+    // Add optional prompt overlays from ~/.rayu/ and ./.rayu/ (snapshotted per session)
+    if let Some(ref content) = guidance.overlay.0 {
+        info.prompt_overlay_chars = guidance.overlay.1;
+        static_parts.push(content.clone());
     }
 
-    // Add optional preferred-tool guidance (static per project/user)
-    let (preferred_tools_content, preferred_tools_chars) =
-        load_preferred_tools_files_from_dir(working_dir);
-    if let Some(content) = preferred_tools_content {
-        info.preferred_tools_chars = preferred_tools_chars;
-        static_parts.push(content);
+    // Add optional preferred-tool guidance (snapshotted per session)
+    if let Some(ref content) = guidance.preferred_tools.0 {
+        info.preferred_tools_chars = guidance.preferred_tools.1;
+        static_parts.push(content.clone());
     }
 
     // Add available skills list (fairly static)
@@ -664,11 +746,21 @@ pub fn build_session_context(working_dir: Option<&Path>) -> String {
     lines.extend(session_datetime_lines());
     lines.push(format!("OS: {}", std::env::consts::OS));
     lines.push(format!("Architecture: {}", std::env::consts::ARCH));
+    if let Some(shell) = current_shell_label() {
+        lines.push(format!("Shell: {}", shell));
+    }
     lines.push(format!(
         "RayuCode version: {} ({})",
         rayucode_build_meta::version(),
         rayucode_build_meta::git_hash()
     ));
+
+    if let Ok(rayu_dir) = crate::storage::rayu_dir() {
+        lines.push(format!(
+            "Scratchpad directory: {}",
+            rayu_dir.join("scratch").display()
+        ));
+    }
 
     if let Some(hardware) = hardware_context() {
         lines.push(hardware);
@@ -678,11 +770,30 @@ pub fn build_session_context(working_dir: Option<&Path>) -> String {
     if let Some(cwd) = cwd.as_deref() {
         lines.push(format!("Working directory: {}", cwd.display()));
         if let Some(git_info) = get_git_info(Some(cwd)) {
+            lines.push("Is git repository: true".to_string());
             lines.push(git_info);
+        } else {
+            lines.push("Is git repository: false".to_string());
         }
     }
 
     lines.join("\n")
+}
+
+fn current_shell_label() -> Option<String> {
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| Some("cmd.exe".to_string()))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    }
 }
 
 fn session_datetime_lines() -> [String; 3] {
@@ -773,6 +884,23 @@ fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
         }
     }
 
+    // Default / main branch if origin/HEAD is configured
+    let mut head_command = Command::new("git");
+    if let Some(dir) = working_dir {
+        head_command.current_dir(dir);
+    }
+    if let Ok(output) = head_command
+        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .output()
+        && output.status.success()
+    {
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let main_branch = raw.strip_prefix("origin/").unwrap_or(&raw);
+        if !main_branch.is_empty() {
+            info.push(format!("  Main branch: {}", main_branch));
+        }
+    }
+
     // Short status (modified files count)
     let mut status_command = Command::new("git");
     if let Some(dir) = working_dir {
@@ -794,10 +922,31 @@ fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
         }
     }
 
+    // Recent commits (last 5 one-line summaries for rapid repo orientation)
+    let mut log_command = Command::new("git");
+    if let Some(dir) = working_dir {
+        log_command.current_dir(dir);
+    }
+    if let Ok(output) = log_command
+        .args(["log", "-n", "5", "--oneline", "--no-decorate"])
+        .output()
+        && output.status.success()
+    {
+        let log_out = String::from_utf8_lossy(&output.stdout);
+        let commits: Vec<&str> = log_out.lines().filter(|l| !l.trim().is_empty()).collect();
+        if !commits.is_empty() {
+            info.push("  Recent commits:".to_string());
+            for line in commits {
+                let clipped = crate::util::truncate_str(line, 120);
+                info.push(format!("    {}", clipped));
+            }
+        }
+    }
+
     if info.len() > 1 {
         Some(info.join("\n"))
     } else {
-        None
+        Some("Git:\n  Status: clean (no commits yet)".to_string())
     }
 }
 
@@ -960,6 +1109,7 @@ fn load_instruction_files_from_dirs(
     }
 
     for (rel, label) in [
+        ("CLAUDE.md", "Project Instructions (CLAUDE.md)"),
         ("RAYU.md", "Project Instructions (RAYU.md)"),
         (".rayu/RAYU.md", "Project Instructions (.rayu/RAYU.md)"),
         ("RAYU.local.md", "Project Instructions (RAYU.local.md)"),
@@ -998,13 +1148,29 @@ fn load_instruction_files_from_dirs(
 
     if contents.is_empty() {
         (None, info)
+    } else if contents.len() == 1 {
+        (Some(contents.remove(0)), info)
     } else {
+        // Several files loaded: state how they combine so conflicts resolve
+        // predictably. Load order is unchanged (project before global, and
+        // within a scope AGENTS.md, RAYU.md, .rayu/RAYU.md, RAYU.local.md).
+        contents.insert(0, INSTRUCTION_PRECEDENCE_NOTE.to_string());
         (Some(contents.join("\n\n")), info)
     }
 }
 
-/// Load instruction files (`AGENTS.md`, `RAYU.md`, `RAYU.local.md`, `.rayu/RAYU.md`,
-/// and global `~/AGENTS.md`, `~/.rayu/RAYU.md`) from a specific working directory.
+/// Precedence rule prepended when more than one instruction file loads.
+const INSTRUCTION_PRECEDENCE_NOTE: &str = "# Instruction Precedence\n\n\
+Several instruction files follow. When they conflict: the user's direct requests \
+win, then project files over global files. Within the project, later and more \
+specific files refine earlier ones (AGENTS.md, then CLAUDE.md, then RAYU.md, \
+then .rayu/RAYU.md, then RAYU.local.md). Global files (~/AGENTS.md, ~/.rayu/RAYU.md) \
+apply only where the project files are silent.";
+
+/// Load instruction files from a working directory, in this order: project
+/// `AGENTS.md`, `RAYU.md`, `.rayu/RAYU.md`, `RAYU.local.md`, then global
+/// `~/AGENTS.md` and `~/.rayu/RAYU.md`. Files resolving to the same path load
+/// once. With several files, an "Instruction Precedence" header is prepended.
 pub fn load_agents_md_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, ContextInfo) {
     let project_dir = working_dir.unwrap_or(Path::new("."));
     let global_agents_md = crate::storage::user_home_path("AGENTS.md").ok();

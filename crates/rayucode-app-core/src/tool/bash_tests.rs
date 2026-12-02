@@ -996,12 +996,12 @@ fn gate_ctx(working_dir: &str) -> ToolContext {
 
 #[tokio::test]
 async fn bash_refuses_to_delete_the_home_directory() {
+    let _env_guard = crate::storage::lock_test_env();
     // The #604 incident, at the real tool boundary.
     let temp = tempfile::tempdir().expect("temp home");
     let home = temp.path().to_string_lossy().to_string();
-    let previous = std::env::var("HOME").ok();
-    // SAFETY: single-threaded test setup; restored below.
-    unsafe { std::env::set_var("HOME", &home) };
+    let previous = std::env::var_os("HOME");
+    crate::env::set_var("HOME", &home);
 
     let canary = temp.path().join("precious.txt");
     std::fs::write(&canary, "user data").expect("write canary");
@@ -1014,8 +1014,8 @@ async fn bash_refuses_to_delete_the_home_directory() {
         .await;
 
     match previous {
-        Some(value) => unsafe { std::env::set_var("HOME", value) },
-        None => unsafe { std::env::remove_var("HOME") },
+        Some(value) => crate::env::set_var("HOME", value),
+        None => crate::env::remove_var("HOME"),
     }
 
     let error = result.expect_err("deleting HOME must be refused");
@@ -1100,15 +1100,15 @@ async fn bash_does_not_interfere_with_ordinary_commands() {
 
 #[tokio::test]
 async fn indirect_dispatch_paths_cannot_bypass_the_gate() {
+    let _env_guard = crate::storage::lock_test_env();
     // batch, and every other caller, dispatch through Tool::execute rather than
     // reimplementing it, so the gate lives at the only chokepoint. Assert that
     // directly: calling execute for a background job (the one path that returns
     // early) is still gated.
     let temp = tempfile::tempdir().expect("temp home");
     let home = temp.path().to_string_lossy().to_string();
-    let previous = std::env::var("HOME").ok();
-    // SAFETY: single-threaded test setup; restored below.
-    unsafe { std::env::set_var("HOME", &home) };
+    let previous = std::env::var_os("HOME");
+    crate::env::set_var("HOME", &home);
     let canary = temp.path().join("precious.txt");
     std::fs::write(&canary, "user data").expect("canary");
 
@@ -1123,8 +1123,8 @@ async fn indirect_dispatch_paths_cannot_bypass_the_gate() {
         .await;
 
     match previous {
-        Some(value) => unsafe { std::env::set_var("HOME", value) },
-        None => unsafe { std::env::remove_var("HOME") },
+        Some(value) => crate::env::set_var("HOME", value),
+        None => crate::env::remove_var("HOME"),
     }
 
     assert!(
@@ -1223,6 +1223,162 @@ async fn test_foreground_kill_on_timeout_kills_process_group_with_exit_124() {
     assert!(
         !probe2.exists(),
         "killed reload-persistable process wrote artifact!"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_reload_persistable_user_cancel_kills_instead_of_detaching() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let probe = temp.path().join("user_cancel_survived.txt");
+    let tool = BashTool::new();
+    let signal = rayucode_agent_runtime::InterruptSignal::new();
+    let cancel_signal = signal.clone();
+
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        cancel_signal.fire_user_cancel();
+    });
+
+    let result = tool
+        .execute(
+            json!({
+                "command": format!("sleep 2; echo SURVIVED > {}", probe.display()),
+                "timeout": 10000
+            }),
+            make_agent_ctx(signal),
+        )
+        .await;
+    cancel_task.await.expect("cancel task");
+
+    let err = result.expect_err("user cancel must interrupt the command instead of detaching it");
+    assert!(
+        err.to_string().contains("interrupted by user"),
+        "unexpected error: {err:#}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(
+        !probe.exists(),
+        "user-cancelled reload-persistable process must be killed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_aborted_foreground_and_reload_persistable_futures_kill_process_groups() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let direct_probe = temp.path().join("aborted_direct.txt");
+    let reload_probe = temp.path().join("aborted_reload.txt");
+    let direct_started = temp.path().join("direct_started");
+    let reload_started = temp.path().join("reload_started");
+
+    let direct_handle = tokio::spawn({
+        let direct_probe = direct_probe.clone();
+        let direct_started = direct_started.clone();
+        async move {
+            let _ = BashTool::new()
+                .execute(
+                    json!({
+                        "command": format!(
+                            "touch {}; sleep 1.5; echo SURVIVED > {}",
+                            direct_started.display(),
+                            direct_probe.display()
+                        ),
+                        "timeout": 10000
+                    }),
+                    make_ctx(None),
+                )
+                .await;
+        }
+    });
+
+    let reload_handle = tokio::spawn({
+        let reload_probe = reload_probe.clone();
+        let reload_started = reload_started.clone();
+        async move {
+            let signal = rayucode_agent_runtime::InterruptSignal::new();
+            let _ = BashTool::new()
+                .execute(
+                    json!({
+                        "command": format!(
+                            "touch {}; sleep 1.5; echo SURVIVED > {}",
+                            reload_started.display(),
+                            reload_probe.display()
+                        ),
+                        "timeout": 10000
+                    }),
+                    make_agent_ctx(signal),
+                )
+                .await;
+        }
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while (!direct_started.exists() || !reload_started.exists())
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(direct_started.exists(), "direct child did not start");
+    assert!(reload_started.exists(), "reload child did not start");
+
+    direct_handle.abort();
+    reload_handle.abort();
+    let _ = direct_handle.await;
+    let _ = reload_handle.await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    assert!(
+        !direct_probe.exists(),
+        "aborted direct foreground bash leaked process group"
+    );
+    assert!(
+        !reload_probe.exists(),
+        "aborted reload-persistable bash leaked process group"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_background_bash_handles_non_utf8_output_without_truncating() {
+    let tool = BashTool::new();
+    let out = tool
+        .execute(
+            json!({
+                "command": "printf 'before\\n\\xff\\xfe\\n'; printf 'after-stdout\\n'; printf '\\xfferr\\nafter-stderr\\n' >&2",
+                "run_in_background": true
+            }),
+            make_ctx(None),
+        )
+        .await
+        .expect("background bash should launch");
+    let metadata = out.metadata.expect("background metadata");
+    let task_id = metadata["task_id"].as_str().expect("task_id");
+    let output_file = std::path::PathBuf::from(metadata["output_file"].as_str().expect("output_file"));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(status) = crate::background::global().status(task_id).await
+            && !matches!(status.status, BackgroundTaskStatus::Running)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background task did not complete"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let content = std::fs::read_to_string(&output_file).expect("read background output");
+    assert!(content.contains("before"), "missing pre-binary stdout: {content}");
+    assert!(
+        content.contains("after-stdout"),
+        "stdout stopped draining after invalid UTF-8: {content}"
+    );
+    assert!(
+        content.contains("after-stderr"),
+        "stderr stopped draining after invalid UTF-8: {content}"
     );
 }
 

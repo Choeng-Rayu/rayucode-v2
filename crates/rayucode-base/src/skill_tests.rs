@@ -7,6 +7,7 @@ fn test_skill(name: &str, description: &str, content: &str) -> Skill {
         allowed_tools: None,
         content: content.to_string(),
         path: PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+        activation: SkillActivation::default(),
         search_text: std::sync::OnceLock::from(build_skill_search_text(name, description, content)),
     }
 }
@@ -104,6 +105,76 @@ fn allowed_tools_rejects_non_string_sequence_values() {
     .expect("write skill");
 
     assert!(SkillRegistry::parse_skill_inner(&path).is_err());
+}
+
+#[test]
+fn activation_frontmatter_parses_claude_and_rayu_fields() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        // Absent: eligible, no triggers (today's behavior).
+        ("", SkillActivation::default()),
+        // Claude Code grill-me style: user-invoked only.
+        (
+            "disable-model-invocation: true\n",
+            SkillActivation {
+                disable_model_invocation: true,
+                ..SkillActivation::default()
+            },
+        ),
+        (
+            "auto-activate: false\ntriggers: Cut A Release, changelog\n",
+            SkillActivation {
+                auto_activate: Some(false),
+                triggers: vec!["cut a release".to_string(), "changelog".to_string()],
+                ..SkillActivation::default()
+            },
+        ),
+        (
+            "triggers:\n  - port in use\n  - '  '\n",
+            SkillActivation {
+                triggers: vec!["port in use".to_string()],
+                ..SkillActivation::default()
+            },
+        ),
+    ];
+    for (index, (extra, expected)) in cases.into_iter().enumerate() {
+        let path = temp.path().join(format!("skill-{index}.md"));
+        std::fs::write(
+            &path,
+            format!("---\nname: test\ndescription: Test skill\n{extra}---\n\nBody\n"),
+        )
+        .expect("write skill");
+        let skill = SkillRegistry::parse_skill_inner(&path).expect("parse skill");
+        assert_eq!(skill.activation, expected, "case {index}");
+    }
+}
+
+#[test]
+fn activation_eligibility_respects_opt_outs() {
+    assert!(SkillActivation::default().allows_auto_activation());
+    assert!(
+        !SkillActivation {
+            disable_model_invocation: true,
+            ..SkillActivation::default()
+        }
+        .allows_auto_activation()
+    );
+    assert!(
+        !SkillActivation {
+            auto_activate: Some(false),
+            ..SkillActivation::default()
+        }
+        .allows_auto_activation()
+    );
+}
+
+#[test]
+fn legacy_commands_are_never_auto_activated() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let path = temp.path().join("deploy.md");
+    std::fs::write(&path, "Deploy the app to production.\n").expect("write command");
+    let skill = SkillRegistry::parse_legacy_command(&path, "deploy").expect("parse command");
+    assert!(!skill.activation.allows_auto_activation());
 }
 
 #[test]

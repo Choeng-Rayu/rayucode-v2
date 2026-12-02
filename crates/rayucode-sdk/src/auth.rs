@@ -276,7 +276,7 @@ fn callback_provider_error(input: &str) -> Option<Error> {
 
 impl AuthFlow {
     pub fn start(&self) -> Result<AuthPrompt> {
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(*state, State::Created) {
             return Err(invalid("Login was already started"));
         }
@@ -318,7 +318,8 @@ impl AuthFlow {
         ) {
             // Bind before the caller can open the browser. A busy loopback port
             // is not fatal: the existing manual callback input remains available.
-            *self.0.callback.lock().unwrap() = callback::CallbackListener::bind(&url).map(Arc::new);
+            *self.0.callback.lock().unwrap_or_else(|e| e.into_inner()) =
+                callback::CallbackListener::bind(&url).map(Arc::new);
         }
         *state = State::Pending(input_kind);
         Ok(AuthPrompt {
@@ -342,7 +343,11 @@ impl AuthFlow {
     /// Whether `start` bound the OAuth redirect's loopback port. If false, use
     /// the prompt's manual input method. No listener is used for hosted redirects.
     pub fn has_callback_listener(&self) -> bool {
-        self.0.callback.lock().unwrap().is_some()
+        self.0
+            .callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// Wait off the UI thread for a browser redirect and complete via the same
@@ -361,7 +366,7 @@ impl AuthFlow {
             .0
             .callback
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| invalid("This login has no automatic browser callback"))?;
         let input = match listener.wait(&self.0) {
@@ -390,7 +395,7 @@ impl AuthFlow {
                 "Login input must be a non-empty single line of at most 16 KiB",
             ));
         }
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let State::Pending(kind) = *state else {
             return Err(invalid("Login is not awaiting completion"));
         };
@@ -434,7 +439,7 @@ impl AuthFlow {
         self.0.cancelled.store(true, Ordering::Release);
         self.0.close_callback();
         self.0.kill_child();
-        let _state = self.0.state.lock().unwrap();
+        let _state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         self.0.close_callback();
         let (value, success) = self.0.execute(Operation::Cancel, None)?;
         if !success || value["status"] != "cancelled" {
@@ -447,7 +452,12 @@ impl AuthFlow {
 
 impl FlowInner {
     fn close_callback(&self) {
-        if let Some(listener) = self.callback.lock().unwrap().take() {
+        if let Some(listener) = self
+            .callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             listener.close();
         }
     }
@@ -510,7 +520,12 @@ impl FlowInner {
     }
 
     fn kill_child(&self) {
-        if let Some(child) = self.child.lock().unwrap().as_mut() {
+        if let Some(child) = self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -547,7 +562,7 @@ impl FlowInner {
             let _ = std::io::copy(&mut reader, &mut std::io::sink());
             let _ = error_tx.send(prefix);
         });
-        *self.child.lock().unwrap() = Some(child);
+        *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
         // Writing even a bounded payload can block on a full pipe. Keep it off the
         // cancellation thread, and never format the payload or I/O error.
         let payload = input.map(|s| s.as_bytes().to_vec());
@@ -600,9 +615,9 @@ impl FlowInner {
                     status = self
                         .child
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .as_mut()
-                        .unwrap()
+                        .ok_or_else(|| failed("Login process disappeared"))?
                         .try_wait()
                         .map_err(|_| failed("Could not wait for login process"))?;
                 }
@@ -628,7 +643,10 @@ impl FlowInner {
         if result.is_err() {
             self.kill_child();
         }
-        self.child.lock().unwrap().take();
+        self.child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         result
     }
 }

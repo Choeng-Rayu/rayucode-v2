@@ -651,6 +651,13 @@ pub fn list_sessions() -> Result<()> {
                     crate::import::imported_cursor_session_id(session_id),
                 ],
             ),
+            rayucode_tui_session_picker::ResumeTarget::AntigravitySession { session_id, .. } => (
+                exe.to_path_buf(),
+                vec![
+                    "--resume".to_string(),
+                    crate::import::imported_antigravity_session_id(session_id),
+                ],
+            ),
         }
     }
 
@@ -691,6 +698,9 @@ pub fn list_sessions() -> Result<()> {
             }
             rayucode_tui_session_picker::ResumeTarget::CursorSession { session_id, .. } => {
                 format!("▮ Cursor {}", &session_id[..session_id.len().min(8)])
+            }
+            rayucode_tui_session_picker::ResumeTarget::AntigravitySession { session_id, .. } => {
+                format!("△ Antigravity {}", &session_id[..session_id.len().min(8)])
             }
         };
         let title = crate::output_style::terminal_text(&title).into_owned();

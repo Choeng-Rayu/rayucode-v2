@@ -15,7 +15,7 @@ const TEMP_SERVER_EXIT_CODE: i32 = super::EXIT_IDLE_TIMEOUT;
 /// Exiting between a checkpoint's snapshot write and journal delete used to
 /// duplicate history on the next load (#1632).
 pub(crate) async fn drain_session_saves_before_exit() {
-    crate::logging::info("Server received SIGTERM, shutting down gracefully");
+    crate::logging::info("Draining in-flight session saves before server shutdown");
     let drained = tokio::task::spawn_blocking(|| {
         crate::session::drain_saves_for_shutdown(Duration::from_secs(5))
     })
@@ -216,6 +216,7 @@ async fn shutdown_temporary_server(
     debug_socket_path: &Path,
 ) -> ! {
     let _ = crate::registry::unregister_server(server_name).await;
+    drain_session_saves_before_exit().await;
     crate::transport::remove_socket(socket_path);
     crate::transport::remove_socket(debug_socket_path);
     cleanup_temporary_metadata(socket_path);

@@ -700,12 +700,23 @@ async fn print_tool_definition_token_report() {
     }
 }
 
-/// Tool descriptions are always-on prompt cost, so they are capped at ~20
-/// estimated tokens. Behavioral guidance belongs in parameter descriptions.
-/// Exemptions must be justified inline.
+/// Tool descriptions are always-on prompt cost, so caps are tiered:
+/// - Core coding tools (`read`, `edit`, `write`, `apply_patch`, `bash`,
+///   `agentgrep`, `memory`) carry concrete operational guidance up to 120 tokens.
+/// - Secondary tools stay under 30 estimated tokens unless explicitly exempted.
 #[tokio::test]
 async fn tool_descriptions_stay_under_token_cap() {
-    const DESCRIPTION_TOKEN_CAP: usize = 20;
+    const CORE_CODING_TOKEN_CAP: usize = 120;
+    const SECONDARY_TOKEN_CAP: usize = 30;
+    const CORE_CODING_TOOLS: &[&str] = &[
+        "read",
+        "edit",
+        "write",
+        "apply_patch",
+        "bash",
+        "agentgrep",
+        "memory",
+    ];
     // integration_tools keeps a deliberate second sentence explaining that catalog
     // entries integrate directly with the agent.
     // swarm appends the user-tunable swarm-prompt.md by design.
@@ -735,21 +746,59 @@ async fn tool_descriptions_stay_under_token_cap() {
         .await
         .into_iter()
         .filter(|def| !EXEMPT.contains(&def.name.as_str()))
-        .filter(|def| def.description_token_estimate() > DESCRIPTION_TOKEN_CAP)
-        .map(|def| {
-            format!(
-                "{} (~{} tokens): {}",
-                def.name,
-                def.description_token_estimate(),
-                def.description
-            )
+        .filter_map(|def| {
+            let cap = if CORE_CODING_TOOLS.contains(&def.name.as_str()) {
+                CORE_CODING_TOKEN_CAP
+            } else {
+                SECONDARY_TOKEN_CAP
+            };
+            let est = def.description_token_estimate();
+            (est > cap).then(|| format!("{} (~{} > {} tokens): {}", def.name, est, cap, def.description))
         })
         .collect();
     assert!(
         over_cap.is_empty(),
-        "tool descriptions over the {DESCRIPTION_TOKEN_CAP}-token cap:\n{}",
+        "tool descriptions over their tiered token cap:\n{}",
         over_cap.join("\n")
     );
+}
+
+#[tokio::test]
+async fn coding_tool_profile_reclaims_non_coding_eager_token_budget() {
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
+    let registry = Registry::new(provider).await;
+    let full_defs = registry.definitions(None).await;
+    let coding_cfg = crate::config::ToolConfig {
+        profile: "coding".to_string(),
+        ..Default::default()
+    };
+    let coding_allowed = coding_cfg.allowed_tools();
+    let coding_defs = registry.definitions(coding_allowed.as_ref()).await;
+
+    let full_tokens = rayucode_message_types::ToolDefinition::aggregate_prompt_token_estimate(&full_defs);
+    let coding_tokens =
+        rayucode_message_types::ToolDefinition::aggregate_prompt_token_estimate(&coding_defs);
+
+    assert!(
+        coding_tokens < full_tokens.saturating_sub(2_000),
+        "expected coding profile ({coding_tokens} tok) to save >2000 tokens vs full ({full_tokens} tok)"
+    );
+    assert!(
+        coding_tokens <= 9_200,
+        "coding profile eager tool definitions grew to {coding_tokens} tokens"
+    );
+    for core in ["read", "edit", "write", "apply_patch", "bash", "agentgrep", "todo", "batch", "bg"] {
+        assert!(
+            coding_defs.iter().any(|d| d.name == core),
+            "coding profile missing core tool {core}"
+        );
+    }
+    for non_coding in ["gmail", "calendar", "panel", "open", "browser", "schedule", "maintainer_feedback"] {
+        assert!(
+            !coding_defs.iter().any(|d| d.name == non_coding),
+            "coding profile should omit non-coding tool {non_coding}"
+        );
+    }
 }
 
 fn collect_param_descriptions(schema: &Value, path: &str, out: &mut Vec<(String, String)>) {

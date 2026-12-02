@@ -158,6 +158,10 @@ pub struct BridgeState {
     pub client_name: Option<String>,
     /// Session id assigned by the daemon for this connection.
     pub session_id: Option<String>,
+    /// Last `permission_mode_changed` forwarded to the client, so the reply
+    /// to `set_permission_mode` and the daemon's own broadcast (newer
+    /// daemons send both) surface as a single event.
+    last_permission_mode: Option<(String, rayucode_harness_api::PermissionMode)>,
     /// Legacy id of the in-flight `message` request, so `done` maps to
     /// `turn_done`.
     pending_message_id: Option<u64>,
@@ -608,11 +612,9 @@ impl BridgeState {
                         api_id,
                         crate::capabilities::rpc_snapshot_to_api_event(snapshot),
                     ))],
-                    Err(err) => Self::error_reply(
-                        api_id,
-                        ErrorCode::InvalidRequest,
-                        &err.to_string(),
-                    ),
+                    Err(err) => {
+                        Self::error_reply(api_id, ErrorCode::InvalidRequest, &err.to_string())
+                    }
                 }
             }
             "patch_config" => {
@@ -647,11 +649,9 @@ impl BridgeState {
                         }
                         out
                     }
-                    Err(err) => Self::error_reply(
-                        api_id,
-                        ErrorCode::InvalidRequest,
-                        &err.to_string(),
-                    ),
+                    Err(err) => {
+                        Self::error_reply(api_id, ErrorCode::InvalidRequest, &err.to_string())
+                    }
                 }
             }
             "archive_session" => {
@@ -942,6 +942,12 @@ impl BridgeState {
                 let sources: Option<Vec<String>> = request
                     .get("sources")
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
+                // Opt-in sources (Antigravity) are only *discovered* when named,
+                // so older clients never receive an external row they cannot
+                // label or open. Already-imported sessions are ordinary Rayu
+                // sessions and keep using the client's own filter.
+                let discovery_sources =
+                    rayucode_base::import::discovery::api_default_source_filter(sources.as_deref());
                 // A fresh API connection has not received a daemon `state`
                 // snapshot. Start with every persisted record, then merge the
                 // live snapshot so unattached dashboards and global event
@@ -1097,13 +1103,12 @@ impl BridgeState {
                 rayucode_harness_api::enrich_sessions_from_local_edit_stats(&mut sessions);
 
                 if include_external {
-                    let scan_limit = limit.unwrap_or(
-                        rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT,
-                    );
+                    let scan_limit = limit
+                        .unwrap_or(rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT);
                     let external = self.prefetched_external_sessions.take().unwrap_or_else(|| {
                         rayucode_base::import::discovery::list_external_sessions(
                             scan_limit,
-                            sources.as_deref(),
+                            Some(&discovery_sources),
                         )
                     });
                     sessions = merge_session_infos_with_external(
@@ -1722,18 +1727,34 @@ impl BridgeState {
             }
             "question_response" => {
                 if !self.supports_user_questions {
-                    return Self::error_reply(api_id, ErrorCode::InvalidRequest, "User questions are not enabled on this connection");
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "User questions are not enabled on this connection",
+                    );
                 }
-                let Ok(rayucode_harness_api::ApiRequest::QuestionResponse { session_id, request_id, response }) =
-                    serde_json::from_value(request.clone())
+                let Ok(rayucode_harness_api::ApiRequest::QuestionResponse {
+                    session_id,
+                    request_id,
+                    response,
+                }) = serde_json::from_value(request.clone())
                 else {
-                    return Self::error_reply(api_id, ErrorCode::InvalidRequest, "Invalid question response");
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "Invalid question response",
+                    );
                 };
                 if self.session_id.as_deref() != Some(&session_id) {
-                    return Self::error_reply(api_id, ErrorCode::InvalidRequest, "Question belongs to another session");
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "Question belongs to another session",
+                    );
                 }
                 let id = self.legacy_id();
-                self.pending_simple.push((id, api_id, SimpleKind::ToolControl));
+                self.pending_simple
+                    .push((id, api_id, SimpleKind::ToolControl));
                 vec![Outbound::Legacy(json!({
                     "type": "question_response", "id": id,
                     "session_id": session_id, "request_id": request_id, "response": response,
@@ -1859,14 +1880,8 @@ impl BridgeState {
             | "conversation_search"
             | "memory"
             | "todo" => "safe",
-            "edit"
-            | "multiedit"
-            | "write"
-            | "patch"
-            | "apply_patch"
-            | "write_excel"
-            | "create_powerpoint"
-            | "save_template" => "bounded",
+            "edit" | "multiedit" | "write" | "patch" | "apply_patch" | "write_excel"
+            | "create_powerpoint" | "save_template" => "bounded",
             "bash" | "shell" | "run_command" => {
                 let Some(cmd) = input.get("command").and_then(Value::as_str) else {
                     return Some("confirm".into());
@@ -2252,12 +2267,12 @@ impl BridgeState {
                     if event["type"] == "error" {
                         self.pending_message_id = None;
                         let message = event["message"].as_str().unwrap_or("").to_string();
-                        let code =
-                            crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal);
-                        let mut err_frames = vec![ServerFrame::event(ApiEvent::Error {
-                            code,
-                            message,
-                        })];
+                        let code = crate::capabilities::classify_daemon_error(
+                            &message,
+                            ErrorCode::Internal,
+                        );
+                        let mut err_frames =
+                            vec![ServerFrame::event(ApiEvent::Error { code, message })];
                         self.stamp_stream_frames(&mut err_frames, active_turn_id.as_deref());
                         return err_frames;
                     }
@@ -2340,17 +2355,16 @@ impl BridgeState {
         let kind = event["type"].as_str().unwrap_or("");
         if kind == "runtime_command_result" {
             let legacy_id = event["id"].as_u64().unwrap_or(0);
-            let (api_id, is_global) = if let Some(api_id) =
-                self.take_simple(legacy_id, SimpleKind::RuntimeCommand)
-            {
-                (api_id, false)
-            } else if let Some(api_id) =
-                self.take_simple(legacy_id, SimpleKind::GlobalRuntimeCommand)
-            {
-                (api_id, true)
-            } else {
-                return vec![];
-            };
+            let (api_id, is_global) =
+                if let Some(api_id) = self.take_simple(legacy_id, SimpleKind::RuntimeCommand) {
+                    (api_id, false)
+                } else if let Some(api_id) =
+                    self.take_simple(legacy_id, SimpleKind::GlobalRuntimeCommand)
+                {
+                    (api_id, true)
+                } else {
+                    return vec![];
+                };
             let Ok(command) = serde_json::from_value(event["command"].clone()) else {
                 return vec![ServerFrame::reply(
                     api_id,
@@ -2438,8 +2452,11 @@ impl BridgeState {
                 }
                 let mut payload = event.clone();
                 payload["ev"] = json!(kind);
-                serde_json::from_value::<ApiEvent>(payload).ok()
-                    .map(ServerFrame::event).into_iter().collect()
+                serde_json::from_value::<ApiEvent>(payload)
+                    .ok()
+                    .map(ServerFrame::event)
+                    .into_iter()
+                    .collect()
             }
             "permission_request" => {
                 if !self.supports_permissions
@@ -2482,10 +2499,7 @@ impl BridgeState {
                 {
                     return vec![];
                 }
-                vec![ServerFrame::event(ApiEvent::PermissionModeChanged {
-                    session_id,
-                    mode,
-                })]
+                self.permission_mode_frame(session_id, mode)
             }
             "tool_call" => {
                 // A custom call is an execution request, not a tool-start update.
@@ -2632,10 +2646,11 @@ impl BridgeState {
                                 save_label: metadata
                                     .as_ref()
                                     .and_then(PersistedSessionMetadata::save_label),
-                                source: rayucode_base::import::discovery::infer_imported_session_source(
-                                    &session_id,
-                                )
-                                .map(|(src, _)| src.to_string()),
+                                source:
+                                    rayucode_base::import::discovery::infer_imported_session_source(
+                                        &session_id,
+                                    )
+                                    .map(|(src, _)| src.to_string()),
                                 external_session_id:
                                     rayucode_base::import::discovery::infer_imported_session_source(
                                         &session_id,
@@ -3597,10 +3612,14 @@ impl BridgeState {
                     SimpleKind::Ok | SimpleKind::ToolControl => {
                         vec![ServerFrame::reply(api_id, ApiEvent::Ok)]
                     }
-                    SimpleKind::SetPermissionMode { session_id, mode } => vec![
-                        ServerFrame::reply(api_id, ApiEvent::Ok),
-                        ServerFrame::event(ApiEvent::PermissionModeChanged { session_id, mode }),
-                    ],
+                    SimpleKind::SetPermissionMode { session_id, mode } => {
+                        let mut frames = vec![ServerFrame::reply(api_id, ApiEvent::Ok)];
+                        // The caller's own change is always confirmed; only
+                        // the daemon's follow-up broadcast is deduplicated.
+                        self.last_permission_mode = None;
+                        frames.extend(self.permission_mode_frame(session_id, mode));
+                        frames
+                    }
                     SimpleKind::Credential {
                         provider,
                         configured,
@@ -4462,6 +4481,29 @@ impl BridgeState {
         )
     }
 
+    /// Emit `permission_mode_changed` unless the same mode was just reported
+    /// for the same session.
+    fn permission_mode_frame(
+        &mut self,
+        session_id: String,
+        mode: rayucode_harness_api::PermissionMode,
+    ) -> Vec<ServerFrame> {
+        if self
+            .last_permission_mode
+            .as_ref()
+            .is_some_and(|(last_session, last_mode)| {
+                *last_session == session_id && *last_mode == mode
+            })
+        {
+            return vec![];
+        }
+        self.last_permission_mode = Some((session_id.clone(), mode));
+        vec![ServerFrame::event(ApiEvent::PermissionModeChanged {
+            session_id,
+            mode,
+        })]
+    }
+
     fn error_reply(api_id: u64, code: ErrorCode, message: &str) -> Vec<Outbound> {
         vec![Outbound::Reply(ServerFrame::reply(
             api_id,
@@ -4710,10 +4752,13 @@ pub fn list_external_projects_reply(api_id: u64, request: &Value) -> ServerFrame
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // Opt-in sources (Antigravity) are only listed when the client names them.
+    let requested = source.map(|s| vec![s.to_string()]);
+    let sources = rayucode_base::import::discovery::api_default_source_filter(requested.as_deref());
 
-    let projects = rayucode_base::import::discovery::list_external_projects(
+    let projects = rayucode_base::import::discovery::list_external_projects_for_sources(
         rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT,
-        source,
+        Some(&sources),
     )
     .into_iter()
     .map(|project| {
@@ -4759,11 +4804,13 @@ pub fn import_external_sessions_reply(api_id: u64, request: &Value) -> ServerFra
 
     let discovery_items: Vec<rayucode_base::import::discovery::ImportExternalItem> = items
         .into_iter()
-        .map(|item| rayucode_base::import::discovery::ImportExternalItem {
-            source: item.source,
-            external_session_id: item.external_session_id,
-            external_path: item.external_path,
-        })
+        .map(
+            |item| rayucode_base::import::discovery::ImportExternalItem {
+                source: item.source,
+                external_session_id: item.external_session_id,
+                external_path: item.external_path,
+            },
+        )
         .collect();
 
     let outcome = rayucode_base::import::discovery::import_external_sessions(

@@ -1,9 +1,16 @@
 //! Shared parallel discovery, project grouping, deduplication, and conflict-safe
 //! import/re-sync for external coding-agent sessions (Claude Code CLI, Claude
-//! Desktop, Codex CLI, Codex Desktop, Cursor, OpenCode, and Pi).
+//! Desktop, Codex CLI, Codex Desktop, Cursor, OpenCode, Pi, and Antigravity).
+
+#[path = "import_discovery_antigravity.rs"]
+mod antigravity;
+
+pub(crate) use antigravity::{antigravity_meta_for, find_antigravity_transcript};
+pub use antigravity::load_antigravity_external_records;
 
 use crate::import::{
-    count_visible_user_turns, import_codex_session_from_path,
+    count_visible_user_turns, import_antigravity_session_from_path_with_options,
+    import_codex_session_from_path,
     import_codex_session_from_path_with_options, import_cursor_session_from_path,
     import_cursor_session_from_path_with_options, import_opencode_session_from_path,
     import_opencode_session_from_path_with_options, import_pi_session,
@@ -16,7 +23,8 @@ use rayucode_import_core::{
     ClaudeCodeSessionInfo, SessionsIndex, claude_code_session_info_from_index,
     codex_title_candidate, collect_files_recursive, collect_recent_files_recursive,
     cursor_cwd_from_transcript_path, cursor_session_id_from_path, extract_external_text_from_json,
-    extract_text_from_json_value, imported_claude_code_session_id, imported_codex_session_id,
+    extract_text_from_json_value, imported_antigravity_session_id, imported_claude_code_session_id,
+    imported_codex_session_id,
     imported_cursor_session_id, imported_opencode_session_id, imported_pi_session_id,
     is_cursor_subagent_transcript, parse_rfc3339_json, resolve_claude_session_path,
     truncate_title_text,
@@ -42,7 +50,45 @@ pub const ALL_EXTERNAL_SOURCES: &[&str] = &[
     "cursor",
     "opencode",
     "pi",
+    "antigravity",
 ];
+
+/// Sources an API client receives only when it names them in `sources`.
+///
+/// Clients built before a source existed cannot label or open its sessions, so
+/// a request without an explicit filter (or with `"all"`) leaves them out.
+/// The TUI calls discovery without this rule. See [`api_default_source_filter`].
+pub const OPT_IN_EXTERNAL_SOURCES: &[&str] = &["antigravity"];
+
+/// Expand an API client's `sources` filter so opt-in sources are only included
+/// when explicitly named.
+///
+/// - `None`, empty, or a filter containing `"all"` become every default source
+///   (all of [`ALL_EXTERNAL_SOURCES`] except [`OPT_IN_EXTERNAL_SOURCES`]), plus
+///   `"rayu"` and any opt-in source the filter names explicitly.
+/// - Any other filter is returned unchanged.
+pub fn api_default_source_filter(sources: Option<&[String]>) -> Vec<String> {
+    let filter = sources.unwrap_or_default();
+    let wants_all = filter.is_empty()
+        || filter
+            .iter()
+            .any(|token| token.trim().eq_ignore_ascii_case("all"));
+    if !wants_all {
+        return filter.to_vec();
+    }
+    let mut out = vec!["rayu".to_string()];
+    for source in ALL_EXTERNAL_SOURCES {
+        let opt_in = OPT_IN_EXTERNAL_SOURCES.contains(source);
+        let named = filter.iter().any(|token| {
+            expand_source_token(token).contains(source)
+                && !token.trim().eq_ignore_ascii_case("all")
+        });
+        if !opt_in || named {
+            out.push((*source).to_string());
+        }
+    }
+    out
+}
 
 /// Configurable roots for external tool discovery. Production code uses
 /// [`DiscoveryRoots::default_from_env`]; unit tests construct explicit temp-dir roots.
@@ -58,6 +104,9 @@ pub struct DiscoveryRoots {
     pub cursor_projects_dir: Option<PathBuf>,
     pub opencode_sessions_dir: Option<PathBuf>,
     pub pi_sessions_dir: Option<PathBuf>,
+    /// Antigravity store folders (`~/.gemini/antigravity-cli`, IDE stores).
+    /// The first store wins on ties when one conversation appears in several.
+    pub antigravity_dirs: Vec<PathBuf>,
 }
 
 impl DiscoveryRoots {
@@ -77,8 +126,17 @@ impl DiscoveryRoots {
             )
             .ok(),
             pi_sessions_dir: crate::storage::user_home_path(".pi/agent/sessions").ok(),
+            antigravity_dirs: default_antigravity_dirs(),
         }
     }
+}
+
+/// Standard Antigravity store folders, respecting `RAYU_HOME` sandboxing.
+pub fn default_antigravity_dirs() -> Vec<PathBuf> {
+    rayucode_import_core::antigravity::ANTIGRAVITY_STORE_RELATIVE_DIRS
+        .iter()
+        .filter_map(|relative| crate::storage::user_home_path(relative).ok())
+        .collect()
 }
 
 /// Platform-aware path to Claude Desktop's Code tab session metadata directory.
@@ -263,6 +321,9 @@ pub fn infer_imported_session_source(session_id: &str) -> Option<(&'static str, 
     if let Some(rest) = session_id.strip_prefix("imported_pi_") {
         return Some(("pi", rest.to_string()));
     }
+    if let Some(rest) = session_id.strip_prefix("imported_antigravity_") {
+        return Some(("antigravity", rest.to_string()));
+    }
     None
 }
 
@@ -278,6 +339,7 @@ fn expand_source_token(token: &str) -> Vec<&'static str> {
             "cursor",
             "opencode",
             "pi",
+            "antigravity",
         ],
         "rayu" => vec!["rayu"],
         "claude" => vec!["claude_code", "claude_desktop"],
@@ -289,6 +351,7 @@ fn expand_source_token(token: &str) -> Vec<&'static str> {
         "cursor" => vec!["cursor"],
         "opencode" => vec!["opencode"],
         "pi" => vec!["pi"],
+        "antigravity" | "agy" => vec!["antigravity"],
         _ => Vec::new(),
     }
 }
@@ -353,6 +416,7 @@ pub fn list_external_sessions_with_roots(
     let want_cursor = enabled.contains("cursor");
     let want_opencode = enabled.contains("opencode");
     let want_pi = enabled.contains("pi");
+    let want_antigravity = enabled.contains("antigravity");
 
     let mut sessions = std::thread::scope(|scope| {
         let claude = (want_claude_code || want_claude_desktop).then(|| {
@@ -369,9 +433,14 @@ pub fn list_external_sessions_with_roots(
         let opencode =
             want_opencode.then(|| scope.spawn(move || discover_opencode_sessions(roots, scan_limit)));
         let pi = want_pi.then(|| scope.spawn(move || discover_pi_sessions(roots, scan_limit)));
+        let antigravity = want_antigravity.then(|| {
+            scope.spawn(move || {
+                antigravity::discover_antigravity_sessions(&roots.antigravity_dirs, scan_limit)
+            })
+        });
 
         let mut out = Vec::new();
-        for handle in [claude, codex, cursor, opencode, pi].into_iter().flatten() {
+        for handle in [claude, codex, cursor, opencode, pi, antigravity].into_iter().flatten() {
             if let Ok(found) = handle.join() {
                 out.extend(found);
             }
@@ -407,7 +476,26 @@ pub fn list_external_projects_with_roots(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| vec![s.to_string()]);
-    let sessions = list_external_sessions_with_roots(roots, scan_limit, filter_vec.as_deref());
+    list_external_projects_for_sources_with_roots(roots, scan_limit, filter_vec.as_deref())
+}
+
+/// Group discovered external sessions for an arbitrary `sources` filter, using
+/// the standard roots. API clients pass the result of
+/// [`api_default_source_filter`] here so opt-in sources stay hidden by default.
+pub fn list_external_projects_for_sources(
+    scan_limit: usize,
+    sources: Option<&[String]>,
+) -> Vec<ExternalProjectSummary> {
+    let roots = DiscoveryRoots::default_from_env();
+    list_external_projects_for_sources_with_roots(&roots, scan_limit, sources)
+}
+
+fn list_external_projects_for_sources_with_roots(
+    roots: &DiscoveryRoots,
+    scan_limit: usize,
+    sources: Option<&[String]>,
+) -> Vec<ExternalProjectSummary> {
+    let sessions = list_external_sessions_with_roots(roots, scan_limit, sources);
 
     let mut groups: BTreeMap<(String, String), ExternalProjectSummary> = BTreeMap::new();
     for session in sessions {
@@ -807,6 +895,7 @@ fn normalize_import_source(raw: &str) -> Option<&'static str> {
         "cursor" => Some("cursor"),
         "opencode" => Some("opencode"),
         "pi" => Some("pi"),
+        "antigravity" | "agy" => Some("antigravity"),
         _ => None,
     }
 }
@@ -818,6 +907,7 @@ fn canonical_imported_session_id(source: &str, external_session_id: &str, path: 
         "cursor" => imported_cursor_session_id(external_session_id),
         "opencode" => imported_opencode_session_id(external_session_id),
         "pi" => imported_pi_session_id(path),
+        "antigravity" => imported_antigravity_session_id(external_session_id),
         _ => format!("imported_{source}_{external_session_id}"),
     }
 }
@@ -897,6 +987,13 @@ fn run_importer(
                 import_pi_session(&path_str)
             }
         }
+        "antigravity" => import_antigravity_session_from_path_with_options(
+            path,
+            Some(external_session_id),
+            target_session_id,
+            parent_id,
+            force_overwrite,
+        ),
         other => anyhow::bail!("Unsupported external source: {other}"),
     }
 }

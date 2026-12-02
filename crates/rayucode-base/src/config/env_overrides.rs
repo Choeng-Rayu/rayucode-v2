@@ -574,6 +574,29 @@ impl Config {
         {
             self.hooks.post_tool_feedback_timeout_ms = parsed;
         }
+        hook_env_override(
+            &mut self.hooks.session_start_context,
+            "RAYU_HOOK_SESSION_START_CONTEXT",
+        );
+        hook_env_override(
+            &mut self.hooks.turn_start_context,
+            "RAYU_HOOK_TURN_START_CONTEXT",
+        );
+        if let Ok(v) = std::env::var("RAYU_HOOK_CONTEXT_TIMEOUT_MS")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            self.hooks.context_timeout_ms = parsed;
+        }
+        if let Ok(v) = std::env::var("RAYU_AUTO_BACKGROUND_TIMEOUT_MS")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            self.tools.auto_background_timeout_ms = parsed;
+        }
+        if let Ok(v) = std::env::var("RAYU_SKILLS_AUTO_ACTIVATE")
+            && let Some(mode) = crate::config::SkillAutoActivateMode::parse(&v)
+        {
+            self.skills.auto_activate = mode;
+        }
         if let Ok(v) = std::env::var("RAYU_HOOK_PRE_TOOL_TIMEOUT_MS") {
             if let Ok(parsed) = v.trim().parse::<u64>() {
                 self.hooks.pre_tool_timeout_ms = parsed;
