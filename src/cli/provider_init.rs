@@ -1426,18 +1426,18 @@ pub async fn login_and_bootstrap_provider(
         LoginProviderTarget::Cursor => {
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "cursor");
-            Arc::new(rayucode_provider_cursor_runtime::CursorCliProvider::new())
+            instantiate_archived_runtime(crate::provider::external::CURSOR_RUNTIME)?
         }
         LoginProviderTarget::Copilot => Arc::new(provider::MultiProvider::new()),
         LoginProviderTarget::Gemini => {
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "gemini");
-            Arc::new(rayucode_provider_gemini_runtime::GeminiProvider::new())
+            instantiate_archived_runtime(crate::provider::external::GEMINI_RUNTIME)?
         }
         LoginProviderTarget::Antigravity => {
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "antigravity");
-            Arc::new(rayucode_provider_antigravity_runtime::AntigravityProvider::new())
+            instantiate_archived_runtime(crate::provider::external::ANTIGRAVITY_RUNTIME)?
         }
         LoginProviderTarget::Google => {
             anyhow::bail!("Google login cannot be used as a model provider bootstrap");
@@ -1445,6 +1445,11 @@ pub async fn login_and_bootstrap_provider(
     };
 
     Ok(runtime)
+}
+
+fn instantiate_archived_runtime(key: &str) -> Result<Arc<dyn provider::Provider>> {
+    crate::provider::external::instantiate_external_provider(key)
+        .ok_or_else(|| anyhow::anyhow!("{}", crate::rayu::other_providers_disabled_message()))
 }
 
 pub async fn init_provider(
@@ -1605,7 +1610,7 @@ async fn init_provider_with_model_policy(
             init_notice("Using Cursor native HTTPS provider (experimental)");
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "cursor");
-            Arc::new(rayucode_provider_cursor_runtime::CursorCliProvider::new())
+            instantiate_archived_runtime(crate::provider::external::CURSOR_RUNTIME)?
         }
         ProviderChoice::Copilot => {
             ensure_copilot_auth_allowed_for_explicit_choice()?;
@@ -1624,7 +1629,7 @@ async fn init_provider_with_model_policy(
             }
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "gemini");
-            Arc::new(rayucode_provider_gemini_runtime::GeminiProvider::new())
+            instantiate_archived_runtime(crate::provider::external::GEMINI_RUNTIME)?
         }
         ProviderChoice::GrokBuild => {
             init_notice("Using Grok Build subscription (Grok CLI login, direct HTTPS)");
@@ -1704,7 +1709,7 @@ async fn init_provider_with_model_policy(
             init_notice("Using Antigravity provider (experimental)");
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "antigravity");
-            Arc::new(rayucode_provider_antigravity_runtime::AntigravityProvider::new())
+            instantiate_archived_runtime(crate::provider::external::ANTIGRAVITY_RUNTIME)?
         }
         ProviderChoice::Google => {
             init_notice(

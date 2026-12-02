@@ -161,16 +161,16 @@ fn save_test_openrouter_model_cache(namespace: &str, source_api_base: &str, mode
     let rayu_home = std::env::var_os("RAYU_HOME").expect("test RAYU_HOME should be set");
     let cache_dir = std::path::PathBuf::from(rayu_home).join("cache");
     std::fs::create_dir_all(&cache_dir).expect("create model cache dir");
-    let cache = rayucode_provider_openrouter::DiskCache {
-        cached_at: rayucode_provider_openrouter::current_unix_secs().expect("current unix time"),
+    let cache = crate::provider::openrouter::DiskCache {
+        cached_at: crate::provider::openrouter::current_unix_secs().expect("current unix time"),
         source_api_base: Some(source_api_base.to_string()),
         models: model_ids
             .iter()
-            .map(|id| rayucode_provider_openrouter::ModelInfo {
+            .map(|id| crate::provider::openrouter::ModelInfo {
                 id: (*id).to_string(),
                 name: String::new(),
                 context_length: None,
-                pricing: rayucode_provider_openrouter::ModelPricing::default(),
+                pricing: crate::provider::openrouter::ModelPricing::default(),
                 created: None,
                 ..Default::default()
             })
@@ -751,10 +751,8 @@ fn standard_openrouter_catalog_refresh_fires_when_named_profile_owns_slot() {
             crate::env::set_var("RAYU_OPENROUTER_CACHE_NAMESPACE", "mynvidia");
 
             // Other tests in this process may already have attempted (or be
-            // running) an `openrouter` catalog refresh; clear the process-wide
-            // backoff/in-flight tracker or this assertion is flaky under
-            // parallel test execution.
-            rayucode_provider_openrouter_runtime::reset_profile_catalog_refresh_tracker_for_tests();
+            // running) an `openrouter` catalog refresh; clear the test tracker.
+            reset_test_openrouter_refresh_tracker();
 
             assert!(
                 openrouter::maybe_schedule_standard_openrouter_catalog_refresh(
@@ -955,10 +953,18 @@ fn test_openai_runtime() -> Arc<StubExternalRuntime> {
     Arc::new(StubExternalRuntime::openai())
 }
 
+#[path = "tests/stub_openrouter_runtime.rs"]
+mod stub_openrouter_runtime;
+use stub_openrouter_runtime::{
+    StubOpenRouterRuntime, reset_test_openrouter_refresh_tracker,
+    test_maybe_schedule_standard_openrouter_refresh,
+};
+
 /// Register the shared external-runtime stubs for every downstream provider
 /// slot base can hot-initialize. Called by `with_clean_provider_test_env` so
 /// hot-init/startup tests find a runtime the way the real binary does.
 fn register_test_external_runtimes() {
+    reset_test_openrouter_refresh_tracker();
     external::register_external_provider(external::ANTHROPIC_RUNTIME, || {
         test_anthropic_runtime() as Arc<dyn Provider>
     });
@@ -968,31 +974,12 @@ fn register_test_external_runtimes() {
     external::register_external_provider(external::CURSOR_RUNTIME, test_cursor_runtime);
     external::register_external_provider(external::ANTIGRAVITY_RUNTIME, test_antigravity_runtime);
     external::register_external_provider(external::COPILOT_RUNTIME, test_copilot_runtime);
-    // OpenRouter tests exercise the real runtime (profile-scoped catalogs,
-    // transport identities), so register the real factory like the binary's
-    // composition root does. The dev-dependency cycle is test-only.
     external::register_openrouter_factory(|spec| {
-        use external::OpenRouterRuntimeSpec;
-        use rayucode_provider_openrouter_runtime::OpenRouterProvider;
-        let provider: Arc<dyn Provider> = match spec {
-            OpenRouterRuntimeSpec::Default => Arc::new(OpenRouterProvider::new()?),
-            OpenRouterRuntimeSpec::OpenRouterApiKey => {
-                Arc::new(OpenRouterProvider::new_openrouter_api_key_runtime()?)
-            }
-            OpenRouterRuntimeSpec::CompatibleProfile(profile) => Arc::new(
-                OpenRouterProvider::new_openai_compatible_profile_runtime(profile)?,
-            ),
-            OpenRouterRuntimeSpec::NamedProfile { name, config } => Arc::new(
-                OpenRouterProvider::new_named_openai_compatible(&name, &config)?,
-            ),
-        };
-        Ok(provider)
+        Ok(Arc::new(StubOpenRouterRuntime::from_spec(spec)?) as Arc<dyn Provider>)
     });
-    external::register_profile_catalog_refresh(
-        rayucode_provider_openrouter_runtime::maybe_schedule_openai_compatible_profile_catalog_refresh,
-    );
+    external::register_profile_catalog_refresh(|_profile, _context| false);
     external::register_standard_openrouter_catalog_refresh(
-        rayucode_provider_openrouter_runtime::maybe_schedule_standard_openrouter_catalog_refresh,
+        test_maybe_schedule_standard_openrouter_refresh,
     );
 }
 

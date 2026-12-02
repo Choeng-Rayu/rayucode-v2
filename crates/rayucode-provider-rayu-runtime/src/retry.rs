@@ -248,12 +248,16 @@ impl State {
     /// Replays the request. Returns the terminal error when replay is no
     /// longer possible.
     async fn replay(&mut self, mut cause: String) -> Option<anyhow::Error> {
+        let mut skip_backoff = false;
         loop {
-            rayucode_base::logging::warn(&format!(
-                "Rayu gateway stream failed (attempt {}/{MAX_ATTEMPTS}, partial_output={}); replaying request: {cause}",
-                self.attempt, self.saw_output
-            ));
-            tokio::time::sleep(backoff(self.attempt)).await;
+            if !skip_backoff {
+                rayucode_base::logging::warn(&format!(
+                    "Rayu gateway stream failed (attempt {}/{MAX_ATTEMPTS}, partial_output={}); replaying request: {cause}",
+                    self.attempt, self.saw_output
+                ));
+                tokio::time::sleep(backoff(self.attempt)).await;
+            }
+            skip_backoff = false;
             self.attempt += 1;
             match (self.open)().await {
                 Ok(stream) => {
@@ -288,9 +292,17 @@ impl State {
                         return Some(error);
                     }
                     self.capacity_spent += wait;
+                    rayucode_base::logging::warn(&format!(
+                        "Rayu gateway at capacity during replay; retrying in {:.1}s (waited {:.1}s of {}s): {}",
+                        wait.as_secs_f64(),
+                        self.capacity_spent.as_secs_f64(),
+                        CAPACITY_BUDGET.as_secs(),
+                        error.to_string().lines().next().unwrap_or("")
+                    ));
                     tokio::time::sleep(wait).await;
-                    // Retry the same attempt number after the wait.
+                    // Retry the same attempt number immediately after the capacity wait.
                     self.attempt -= 1;
+                    skip_backoff = true;
                     cause = format!("{error:#}");
                 }
                 Err(error) => return Some(error),

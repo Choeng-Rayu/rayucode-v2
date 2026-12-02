@@ -241,10 +241,10 @@ fn resolved_named_profile_suggests_newest_cached_live_release() {
     let _guard = EnvGuard::save(&["RAYU_HOME"]);
     let temp = tempfile::tempdir().expect("tempdir");
     crate::env::set_var("RAYU_HOME", temp.path());
-    rayucode_provider_openrouter::save_disk_cache_with_source_for_namespace(
+    crate::provider::openrouter::save_disk_cache_with_source_for_namespace(
         "cerebras",
         &[
-            rayucode_provider_openrouter::ModelInfo {
+            crate::provider::openrouter::ModelInfo {
                 id: "older-model".to_string(),
                 name: String::new(),
                 context_length: None,
@@ -252,7 +252,7 @@ fn resolved_named_profile_suggests_newest_cached_live_release() {
                 created: Some(1_700_000_000),
                 ..Default::default()
             },
-            rayucode_provider_openrouter::ModelInfo {
+            crate::provider::openrouter::ModelInfo {
                 id: "newer-model".to_string(),
                 name: String::new(),
                 context_length: None,
@@ -280,10 +280,10 @@ fn resolved_named_profile_skips_non_chat_models_when_picking_newest_default() {
     let _guard = EnvGuard::save(&["RAYU_HOME"]);
     let temp = tempfile::tempdir().expect("tempdir");
     crate::env::set_var("RAYU_HOME", temp.path());
-    rayucode_provider_openrouter::save_disk_cache_with_source_for_namespace(
+    crate::provider::openrouter::save_disk_cache_with_source_for_namespace(
         "cerebras",
         &[
-            rayucode_provider_openrouter::ModelInfo {
+            crate::provider::openrouter::ModelInfo {
                 id: "older-chat-model".to_string(),
                 name: String::new(),
                 context_length: None,
@@ -291,7 +291,7 @@ fn resolved_named_profile_skips_non_chat_models_when_picking_newest_default() {
                 created: Some(1_700_000_000),
                 ..Default::default()
             },
-            rayucode_provider_openrouter::ModelInfo {
+            crate::provider::openrouter::ModelInfo {
                 id: "newer-chat-model".to_string(),
                 name: String::new(),
                 context_length: None,
@@ -300,7 +300,7 @@ fn resolved_named_profile_skips_non_chat_models_when_picking_newest_default() {
                 ..Default::default()
             },
             // Newest of all, but a non-chat (TTS) model that must be skipped.
-            rayucode_provider_openrouter::ModelInfo {
+            crate::provider::openrouter::ModelInfo {
                 id: "canopylabs/orpheus-v1-english".to_string(),
                 name: String::new(),
                 context_length: None,
@@ -308,7 +308,7 @@ fn resolved_named_profile_skips_non_chat_models_when_picking_newest_default() {
                 created: Some(1_900_000_000),
                 ..Default::default()
             },
-            rayucode_provider_openrouter::ModelInfo {
+            crate::provider::openrouter::ModelInfo {
                 id: "whisper-large-v3".to_string(),
                 name: String::new(),
                 context_length: None,
@@ -1147,7 +1147,7 @@ fn quality_tier_ranks_flagship_above_bare_above_cheap() {
 
 #[test]
 fn newest_release_picker_prefers_strongest_tier_over_newest_cheap() {
-    use rayucode_provider_openrouter::ModelInfo;
+    use crate::provider::openrouter::ModelInfo;
     let _lock = crate::storage::lock_test_env();
     let _env = EnvGuard::save(&["RAYU_HOME"]);
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1165,7 +1165,7 @@ fn newest_release_picker_prefers_strongest_tier_over_newest_cheap() {
     // A heterogeneous proxy catalog (like OpenCode Zen): the NEWEST model is a
     // cheap `*-flash`, but a slightly older flagship-marked model exists. The
     // picker must choose the flagship, not the newest-cheap.
-    rayucode_provider_openrouter::save_disk_cache_with_source_for_namespace(
+    crate::provider::openrouter::save_disk_cache_with_source_for_namespace(
         "deepseek",
         &[
             mk("deepseek-v4-flash", 1_900_000_000), // newest, but cheap tier
@@ -1187,7 +1187,7 @@ fn newest_release_picker_prefers_strongest_tier_over_newest_cheap() {
 /// within the same second, and repeated calls must keep returning the answer.
 #[test]
 fn newest_release_picker_memo_follows_catalog_changes() {
-    use rayucode_provider_openrouter::ModelInfo;
+    use crate::provider::openrouter::ModelInfo;
     let _lock = crate::storage::lock_test_env();
     let _env = EnvGuard::save(&["RAYU_HOME"]);
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1202,7 +1202,7 @@ fn newest_release_picker_memo_follows_catalog_changes() {
         ..Default::default()
     };
     let save = |models: &[ModelInfo]| {
-        rayucode_provider_openrouter::save_disk_cache_with_source_for_namespace(
+        crate::provider::openrouter::save_disk_cache_with_source_for_namespace(
             "deepseek",
             models,
             Some("https://api.deepseek.com"),
@@ -1233,7 +1233,7 @@ fn newest_release_picker_memo_follows_catalog_changes() {
 
 #[test]
 fn newest_release_picker_uses_recency_within_a_tier() {
-    use rayucode_provider_openrouter::ModelInfo;
+    use crate::provider::openrouter::ModelInfo;
     let _lock = crate::storage::lock_test_env();
     let _env = EnvGuard::save(&["RAYU_HOME"]);
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1249,7 +1249,7 @@ fn newest_release_picker_uses_recency_within_a_tier() {
     };
 
     // All same (bare frontier) tier: recency decides.
-    rayucode_provider_openrouter::save_disk_cache_with_source_for_namespace(
+    crate::provider::openrouter::save_disk_cache_with_source_for_namespace(
         "deepseek",
         &[
             mk("deepseek-v3", 1_700_000_000),

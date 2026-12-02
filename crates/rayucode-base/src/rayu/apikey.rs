@@ -43,7 +43,11 @@ fn read_api_key_from_env_file() -> Option<String> {
     };
     let prefix = format!("{RAYU_API_KEY_ENV}=");
     for line in content.lines() {
-        if let Some(raw) = line.strip_prefix(&prefix) {
+        let trimmed = line.trim_start();
+        let trimmed = trimmed
+            .strip_prefix("export ")
+            .map_or(trimmed, str::trim_start);
+        if let Some(raw) = trimmed.strip_prefix(&prefix) {
             let candidate = sanitize_env_value(raw);
             if candidate.starts_with(KEY_PREFIX) {
                 return Some(candidate.to_string());
@@ -337,6 +341,19 @@ mod tests {
         assert!(!has_api_key());
         crate::env::set_var(RAYU_API_KEY_ENV, "");
         assert!(!has_api_key());
+
+        // `rayu.env` with `export` prefix and whitespace is also accepted.
+        let config_dir = crate::storage::app_config_dir().unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join(ENV_FILE),
+            "  export RAYU_API_KEY=\"rayu_sk_live_from_export\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured_api_key().as_deref(),
+            Some("rayu_sk_live_from_export")
+        );
         drop(env);
     }
 

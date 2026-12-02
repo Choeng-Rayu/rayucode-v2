@@ -1,157 +1,105 @@
-//! Antigravity pure protocol types plus the credentialed catalog fetch
-//! (compatibility shim).
+//! Disconnected Antigravity compatibility shim.
 //!
-//! The Antigravity provider *runtime* (`AntigravityProvider`) now lives in the
-//! downstream `rayucode-provider-antigravity-runtime` crate so provider edits do
-//! not rebuild the base -> app-core -> tui spine. The binary's composition
-//! root registers it via [`crate::provider::external`].
-//!
-//! Base keeps two things here:
-//! - re-exports of the pure request/response types and helpers (from
-//!   `rayucode-provider-antigravity`) at their historical paths, and
-//! - the credentialed `fetchAvailableModels` catalog snapshot, because base's
-//!   `/usage` report needs per-model quota data without a runtime instance.
+//! Both `rayucode-provider-antigravity` and `rayucode-provider-antigravity-runtime`
+//! have been moved to `crates/un-use-provider/` and disconnected from the Rayu-only
+//! build. This module retains the minimal pure metadata/types needed by existing
+//! base code while returning a disabled error on live catalog calls.
 
-use crate::auth::antigravity as antigravity_auth;
-use anyhow::{Context, Result};
-use chrono::Utc;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
-pub use rayucode_provider_antigravity::is_known_model;
-pub use rayucode_provider_antigravity::{
-    AVAILABLE_MODELS, CatalogModel, CatalogSnapshot, DEFAULT_FALLBACK_MODEL,
-    FetchAvailableModelsResponse, PersistedCatalog, X_GOOG_API_CLIENT,
-    antigravity_compatible_schema, antigravity_user_agent, catalog_is_stale, catalog_model_detail,
-    client_metadata_header, fetch_models_api_url, is_retryable_empty_turn,
-    merge_antigravity_model_ids, parse_fetch_available_models_response, remap_unsupported_model,
-};
+pub const DEFAULT_FALLBACK_MODEL: &str = "gemini-3-flash";
+pub const AVAILABLE_MODELS: &[&str] = &[
+    "claude-opus-4-6-thinking",
+    "claude-sonnet-4-6",
+    "gemini-3.1-pro-high",
+    "gemini-3.1-pro-low",
+    "gemini-3-flash",
+    "gemini-3-flash-agent",
+    "gemini-3.5-flash-low",
+    "gpt-oss-120b-medium",
+];
+pub const DEFAULT_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
+pub const ENDPOINT_ENV: &str = "RAYU_ANTIGRAVITY_ENDPOINT";
 
-/// Path of the persisted warm-catalog cache shared by the runtime crate and
-/// base's `/usage` report.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CatalogSnapshot {
+    pub models: Vec<CatalogModel>,
+    pub default_model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CatalogModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction_milli: Option<u16>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct PersistedCatalog {
+    pub models: Vec<CatalogModel>,
+    pub fetched_at_rfc3339: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+pub fn is_known_model(model: &str) -> bool {
+    let normalized = model.trim();
+    !normalized.is_empty() && AVAILABLE_MODELS.contains(&normalized)
+}
+
+fn is_valid_endpoint_base(value: &str) -> bool {
+    let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !value.contains(['?', '#'])
+}
+
+pub fn antigravity_endpoint() -> String {
+    match std::env::var(ENDPOINT_ENV) {
+        Ok(value) => {
+            let trimmed = value.trim().trim_end_matches('/');
+            if !trimmed.is_empty() && is_valid_endpoint_base(trimmed) {
+                trimmed.to_string()
+            } else {
+                DEFAULT_ENDPOINT.to_string()
+            }
+        }
+        Err(_) => DEFAULT_ENDPOINT.to_string(),
+    }
+}
+
 pub fn persisted_catalog_path() -> Result<std::path::PathBuf> {
     Ok(crate::storage::app_config_dir()?.join("antigravity_models_cache.json"))
 }
 
-/// Load the persisted warm catalog, if present, non-empty, and fetched from
-/// the currently resolved Cloud Code endpoint. A catalog cached from a
-/// different endpoint (e.g. after an endpoint default change or a new
-/// `RAYU_ANTIGRAVITY_ENDPOINT`) is discarded rather than served stale: the
-/// set of models an endpoint serves is endpoint-specific, so reusing it could
-/// offer a model id the current endpoint cannot actually serve.
 pub fn load_persisted_catalog() -> Option<PersistedCatalog> {
-    let path = persisted_catalog_path().ok()?;
-    crate::storage::read_json(&path)
-        .ok()
-        .filter(|catalog: &PersistedCatalog| {
-            !catalog.models.is_empty()
-                && rayucode_provider_antigravity::catalog_matches_current_endpoint(catalog)
-        })
+    None
 }
 
-/// Persist the warm catalog so later processes skip the cold fetch.
-pub fn persist_catalog(snapshot: &CatalogSnapshot) {
-    if snapshot.models.is_empty() {
-        return;
-    }
-    let Ok(path) = persisted_catalog_path() else {
-        return;
-    };
-    let payload = PersistedCatalog {
-        models: snapshot.models.clone(),
-        fetched_at_rfc3339: Utc::now().to_rfc3339(),
-        default_model_id: snapshot.default_model_id.clone(),
-        endpoint: Some(rayucode_provider_antigravity::antigravity_endpoint()),
-    };
-    if let Err(error) = crate::storage::write_json(&path, &payload) {
-        crate::logging::warn(&format!(
-            "Failed to persist Antigravity model catalog {}: {}",
-            path.display(),
-            error
-        ));
-    }
-}
+pub fn persist_catalog(_snapshot: &CatalogSnapshot) {}
 
-async fn fetch_available_models_with_project(
-    client: &reqwest::Client,
-    access_token: &str,
-    project_id: Option<&str>,
-) -> Result<CatalogSnapshot> {
-    let request = if let Some(project_id) = project_id.filter(|value| !value.trim().is_empty()) {
-        serde_json::json!({ "project": project_id })
-    } else {
-        serde_json::json!({})
-    };
-
-    let response = client
-        .post(fetch_models_api_url())
-        .header(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", access_token),
-        )
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::USER_AGENT, antigravity_user_agent())
-        .header(
-            reqwest::header::HeaderName::from_static("x-goog-api-client"),
-            X_GOOG_API_CLIENT,
-        )
-        .header(
-            reqwest::header::HeaderName::from_static("client-metadata"),
-            client_metadata_header(),
-        )
-        .json(&request)
-        .send()
-        .await
-        .context("Failed to fetch Antigravity model catalog")?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = crate::util::http_error_body(response, "HTTP error").await;
-        anyhow::bail!(
-            "Antigravity model catalog request failed ({}): {}",
-            status,
-            body.trim()
-        );
-    }
-
-    let parsed: FetchAvailableModelsResponse = response
-        .json()
-        .await
-        .context("Failed to decode Antigravity model catalog response")?;
-    Ok(parse_fetch_available_models_response(&parsed))
-}
-
-/// Fetch the live Antigravity model catalog using the resolved Google OAuth
-/// credential, trying the stored project id, then a freshly-resolved project
-/// id, then no project.
-///
-/// Shared by the runtime crate's prefetch/doctor paths and base's `/usage`
-/// report (per-model `remaining_fraction` quota + reset times).
-pub async fn fetch_catalog_snapshot(client: &reqwest::Client) -> Result<CatalogSnapshot> {
-    let mut tokens = antigravity_auth::load_or_refresh_tokens().await?;
-
-    if let Some(project_id) = tokens
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        && let Ok(snapshot) =
-            fetch_available_models_with_project(client, &tokens.access_token, Some(project_id))
-                .await
-        && !snapshot.models.is_empty()
-    {
-        return Ok(snapshot);
-    }
-
-    if let Ok(project_id) = antigravity_auth::fetch_project_id(&tokens.access_token).await {
-        tokens.project_id = Some(project_id.clone());
-        let _ = antigravity_auth::save_tokens(&tokens);
-        if let Ok(snapshot) =
-            fetch_available_models_with_project(client, &tokens.access_token, Some(&project_id))
-                .await
-            && !snapshot.models.is_empty()
-        {
-            return Ok(snapshot);
-        }
-    }
-
-    fetch_available_models_with_project(client, &tokens.access_token, None).await
+pub async fn fetch_catalog_snapshot(_client: &reqwest::Client) -> Result<CatalogSnapshot> {
+    anyhow::bail!("{}", crate::rayu::other_providers_disabled_message())
 }

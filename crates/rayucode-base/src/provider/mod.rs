@@ -24,6 +24,7 @@ mod multi_provider;
 pub mod openai;
 pub mod openai_request;
 pub mod openrouter;
+mod openrouter_cache;
 pub mod pricing;
 mod registry;
 mod route_builders;
@@ -181,7 +182,7 @@ pub fn stores_reasoning_content_for_context(provider_name: &str) -> bool {
     }
     matches!(
         provider_name.to_ascii_lowercase().as_str(),
-        "openrouter" | "anthropic" | "openai"
+        "openrouter" | "anthropic" | "openai" | "rayu" | "rayu subscription"
     )
 }
 
@@ -197,8 +198,8 @@ fn openai_compatible_profile_catalog_cache_is_stale(cached_at: u64, now: u64) ->
 pub(crate) fn cached_live_models_for_openai_compatible_profile(
     resolved: &crate::provider_catalog::ResolvedOpenAiCompatibleProfile,
 ) -> Option<(Vec<String>, bool)> {
-    let cache = rayucode_provider_openrouter::load_disk_cache_entry_for_namespace(&resolved.id)?;
-    let cache_is_stale = rayucode_provider_openrouter::current_unix_secs()
+    let cache = openrouter_cache::load_disk_cache_entry_for_namespace(&resolved.id)?;
+    let cache_is_stale = openrouter_cache::current_unix_secs()
         .map(|now| openai_compatible_profile_catalog_cache_is_stale(cache.cached_at, now))
         .unwrap_or(false);
     let source_api_base = cache
@@ -293,9 +294,7 @@ fn standard_openrouter_profile_configured() -> bool {
 }
 
 fn configured_standard_openrouter_profile_routes() -> Vec<ModelRoute> {
-    let Some(cache) =
-        rayucode_provider_openrouter::load_disk_cache_entry_for_namespace("openrouter")
-    else {
+    let Some(cache) = openrouter_cache::load_disk_cache_entry_for_namespace("openrouter") else {
         return Vec::new();
     };
 
@@ -3322,7 +3321,15 @@ pub fn cache_ttl_for_provider_model(provider: &str, model: Option<&str>) -> Opti
             300
         }),
         "openrouter" => Some(300),
-        "rayu" | "rayu subscription" => Some(300),
+        "rayu" | "rayu subscription" => Some(
+            if anthropic::is_cache_ttl_1h()
+                && model.is_some_and(|m| m.to_ascii_lowercase().contains("claude"))
+            {
+                60 * 60
+            } else {
+                300
+            },
+        ),
         "gemini" => Some(300),
         "copilot" => None,
         "cursor" => None,
@@ -3380,68 +3387,17 @@ mod bedrock_placeholder_default_tests {
         );
     }
 
-    /// End to end through the real construction path: a cached Bedrock catalog
-    /// on disk must make a freshly built provider start on the newest Claude
-    /// flagship instead of the 2024 placeholder; with no catalog it stays put.
+    /// AWS Bedrock is disconnected in the Rayu-only build: `new_bedrock_provider`
+    /// keeps the stub placeholder, exposes no catalog, and reports no credentials.
     #[test]
-    fn new_bedrock_provider_starts_on_newest_cached_flagship() {
-        let _guard = crate::storage::lock_test_env();
-        let temp = tempfile::tempdir().expect("tempdir");
-        let keys = [
-            "RAYU_HOME",
-            "RAYU_BEDROCK_MODEL",
-            "RAYU_BEDROCK_REGION",
-            "AWS_REGION",
-            "AWS_DEFAULT_REGION",
-        ];
-        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-        for key in &keys[1..] {
-            crate::env::remove_var(key);
-        }
-        crate::env::set_var("RAYU_HOME", temp.path());
-
+    fn new_bedrock_provider_is_disconnected_stub() {
         let fresh = new_bedrock_provider();
         assert_eq!(
             fresh.model(),
-            bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL,
-            "no catalog: keep placeholder rather than guess from the known list"
+            bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL
         );
-
-        let cache = crate::storage::app_config_dir()
-            .expect("config dir")
-            .join("bedrock_models_cache.json");
-        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-        std::fs::write(
-            &cache,
-            serde_json::json!({
-                "models": [
-                    "anthropic.claude-3-5-sonnet-20241022-v2:0",
-                    "anthropic.claude-sonnet-4-20250514-v1:0",
-                    "anthropic.claude-opus-6-v1:0",
-                ],
-                "inference_profiles": [],
-                "region": null,
-                "fetched_at_rfc3339": "2026-10-01T00:00:00Z",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let promoted = new_bedrock_provider().model();
-
-        crate::env::set_var(
-            "RAYU_BEDROCK_MODEL",
-            "anthropic.claude-3-5-haiku-20241022-v1:0",
-        );
-        let pinned = new_bedrock_provider().model();
-
-        for (key, value) in saved {
-            match value {
-                Some(value) => crate::env::set_var(key, value),
-                None => crate::env::remove_var(key),
-            }
-        }
-        assert_eq!(promoted, "anthropic.claude-opus-6-v1:0");
-        assert_eq!(pinned, "anthropic.claude-3-5-haiku-20241022-v1:0");
+        assert!(!fresh.has_catalog());
+        assert!(!bedrock::BedrockProvider::has_credentials());
     }
 
     #[test]

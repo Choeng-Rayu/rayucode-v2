@@ -208,7 +208,16 @@ impl Sidecar {
     }
 
     fn with_configured_model(configured_model: Option<String>) -> Self {
-        let (backend, model, provider) = if let Some(model) = configured_model {
+        let (backend, model, provider) = if !crate::rayu::other_providers_enabled() {
+            if let Some(model) = configured_model.as_deref()
+                && let Some(provider) = crate::provider::active_provider_fork()
+                && crate::provider::set_model_with_auth_refresh(provider.as_ref(), model).is_ok()
+            {
+                (SidecarBackend::Provider, provider.model(), Some(provider))
+            } else {
+                Self::auto_select_backend()
+            }
+        } else if let Some(model) = configured_model {
             match crate::provider::provider_for_model(&model) {
                 Some("openai") => (SidecarBackend::OpenAI, model, None),
                 Some("claude") => (SidecarBackend::Claude, model, None),
@@ -235,21 +244,19 @@ impl Sidecar {
     }
 
     /// Pick the best available sidecar backend.
-    ///
-    /// Preference order:
-    /// 1. OpenAI GPT-5.6 Luna at reasoning=none if Codex creds exist.
-    /// 2. Claude haiku (dedicated fast/cheap OAuth path) if Claude creds exist.
-    /// 3. The live agent provider (works for EVERY provider rayu supports:
-    ///    Copilot, Antigravity, Gemini, Cursor, Bedrock, OpenRouter, and even
-    ///    OpenAI/Claude API-key setups), dispatched via `complete_simple`.
-    ///
-    /// Only when no provider is registered at all do we fall back to Claude,
-    /// which then fails on use with a clear credentials error.
+    /// In Rayu-only builds (`!other_providers_enabled()`), always routes through
+    /// the active provider fork and never probes Codex/Claude credentials.
     fn auto_select_backend() -> (
         SidecarBackend,
         String,
         Option<Arc<dyn crate::provider::Provider>>,
     ) {
+        if !crate::rayu::other_providers_enabled() {
+            return match crate::provider::active_provider_fork() {
+                Some(provider) => (SidecarBackend::Provider, provider.model(), Some(provider)),
+                None => (SidecarBackend::Provider, String::new(), None),
+            };
+        }
         if auth::codex::load_credentials().is_ok() {
             (
                 SidecarBackend::OpenAI,
@@ -263,13 +270,8 @@ impl Sidecar {
                 None,
             )
         } else if let Some(provider) = crate::provider::active_provider_fork() {
-            // Dispatch through whatever provider the user is running on. The
-            // model string is informational here; the provider already has the
-            // user's selected model and routes accordingly.
             (SidecarBackend::Provider, provider.model(), Some(provider))
         } else {
-            // No credentials and no live provider: default to Claude so the
-            // eventual error message is actionable.
             (
                 SidecarBackend::Claude,
                 SIDECAR_CLAUDE_MODEL.to_string(),
@@ -278,18 +280,11 @@ impl Sidecar {
         }
     }
 
-    /// Whether a usable LLM backend is actually reachable for the sidecar right
-    /// now. Unlike [`Sidecar::auto_select_backend`] this does NOT fall back to a
-    /// Claude placeholder when nothing is logged in: it returns `true` only when
-    /// real Codex/Claude credentials exist or a live agent provider is
-    /// registered.
-    ///
-    /// Re-evaluated live (reads credentials/provider state on each call) so that
-    /// adding or removing a login is reflected without a restart. This is the
-    /// signal the memory system uses to decide whether the LLM precision judge
-    /// can run; if it returns `false`, memory's sidecar mode is treated as
-    /// unavailable rather than silently degrading to the no-LLM path.
+    /// Whether a usable LLM backend is reachable for the sidecar right now.
     pub fn llm_backend_available() -> bool {
+        if !crate::rayu::other_providers_enabled() {
+            return crate::provider::active_provider_fork().is_some();
+        }
         auth::codex::load_credentials().is_ok()
             || auth::claude::load_credentials().is_ok()
             || crate::provider::active_provider_fork().is_some()
@@ -300,9 +295,7 @@ impl Sidecar {
         &self.model
     }
 
-    /// Construct a sidecar pinned to a specific Claude model (used by the
-    /// memory recall benchmark judge so the relevance labels come from a strong,
-    /// fixed model regardless of the user's configured memory model).
+    /// Construct a sidecar pinned to a specific Claude model (benchmark judge).
     pub fn with_claude_model(model: impl Into<String>) -> Self {
         Self {
             client: crate::provider::shared_http_client(),
@@ -314,9 +307,7 @@ impl Sidecar {
         }
     }
 
-    /// Construct a sidecar pinned to a specific OpenAI model via Codex/OpenAI
-    /// OAuth, with an optional explicit reasoning effort (e.g. "none"/"minimal"
-    /// for no-thinking). Used by the memory recall benchmark judge.
+    /// Construct a sidecar pinned to a specific OpenAI model (benchmark judge).
     pub fn with_openai_model(model: impl Into<String>, reasoning_effort: Option<String>) -> Self {
         Self {
             client: crate::provider::shared_http_client(),
@@ -338,21 +329,21 @@ impl Sidecar {
     }
 
     /// Simple completion - send a prompt, get a response.
-    /// Routes to the correct API based on the detected backend.
     pub async fn complete(&self, system: &str, user_message: &str) -> Result<String> {
         match self.backend {
-            SidecarBackend::OpenAI => self.complete_openai(system, user_message).await,
-            SidecarBackend::Claude => self.complete_claude(system, user_message).await,
+            SidecarBackend::OpenAI => {
+                crate::rayu::require_other_providers_enabled()?;
+                self.complete_openai(system, user_message).await
+            }
+            SidecarBackend::Claude => {
+                crate::rayu::require_other_providers_enabled()?;
+                self.complete_claude(system, user_message).await
+            }
             SidecarBackend::Provider => self.complete_via_provider(system, user_message).await,
         }
     }
 
-    /// Complete via the live agent provider (`complete_simple`).
-    ///
-    /// This is the universal path: it works for every provider rayu supports,
-    /// because `complete_simple` is a default method on the `Provider` trait that
-    /// collects the streamed `TextDelta`s into a single string. The provider was
-    /// forked at construction time, so it carries the user's selected model.
+    /// Complete via the live forked agent provider (`complete_simple_with_usage`).
     async fn complete_via_provider(&self, system: &str, user_message: &str) -> Result<String> {
         let provider = self.provider.as_ref().context(
             "No active provider registered for sidecar; memory features require a logged-in provider",
@@ -1751,3 +1742,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "sidecar_rayu_tests.rs"]
+mod rayu_tests;

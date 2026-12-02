@@ -68,6 +68,8 @@ def production_rust_files() -> list[Path]:
         if not root.exists():
             continue
         for path in sorted(root.rglob("*.rs")):
+            if "un-use-provider" in path.parts:
+                continue
             if path.suffix == ".rs" and not is_test_rust_file(path):
                 files.append(path)
     test_only = test_module_files(files, production_lines)

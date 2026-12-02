@@ -290,11 +290,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo_bin="$(rustup which cargo)"
-          python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-provider-grok-build-runtime --lib
-          python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-provider-openrouter-runtime --lib
-          python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-provider-gemini-runtime --lib developer_catalog
-          python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-provider-copilot-runtime -p rayucode-provider-cursor-runtime -p rayucode-provider-antigravity-runtime --lib
-          python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-provider-bedrock --features aws-sdk --lib
+          python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-provider-rayu-runtime --lib
+          python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-provider-doctor --lib
+          python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-base --lib catalog_rayu
           python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-base --lib catalog_refresh_reaches_every_runtime_slot_and_compatible_profile
           python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-base --lib forced_catalog_refresh_bypasses_freshness_and_throttle_but_not_in_flight
           python3 .github/scripts/run_with_timeout.py 600 "$cargo_bin" test --locked --target ${{ matrix.target }} -p rayucode-app-core --lib model_prefetch

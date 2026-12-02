@@ -401,7 +401,7 @@ fn choose_default_model_auto_promotes_unlisted_newer_opus() {
 fn choose_default_model_realistic_catalog_no_longer_pins_opus_4_6() {
     // Shape of a real paid-tier /models response: the shipped fallback list,
     // newer flagships, and non-picker entries such as embeddings.
-    let mut models = copilot_models(rayucode_provider_copilot::FALLBACK_MODELS);
+    let mut models = copilot_models(crate::provider::copilot::FALLBACK_MODELS);
     models.extend(copilot_models(&[
         "claude-opus-4.8",
         "claude-opus-5.5",

@@ -2162,10 +2162,10 @@ mod tests {
         let _env = EnvGuard::new(&["RAYU_HOME"]);
         let temp = tempfile::tempdir().expect("tempdir");
         crate::env::set_var("RAYU_HOME", temp.path());
-        rayucode_provider_openrouter::save_disk_cache_with_source_for_namespace(
+        crate::provider::openrouter::save_disk_cache_with_source_for_namespace(
             "cerebras",
             &[
-                rayucode_provider_openrouter::ModelInfo {
+                crate::provider::openrouter::ModelInfo {
                     id: "llama3.1-8b".to_string(),
                     name: String::new(),
                     context_length: None,
@@ -2173,7 +2173,7 @@ mod tests {
                     created: Some(1_700_000_000),
                     ..Default::default()
                 },
-                rayucode_provider_openrouter::ModelInfo {
+                crate::provider::openrouter::ModelInfo {
                     id: "qwen-3-235b-a22b-instruct-2507".to_string(),
                     name: String::new(),
                     context_length: None,

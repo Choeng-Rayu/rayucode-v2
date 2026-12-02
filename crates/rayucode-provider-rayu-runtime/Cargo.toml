@@ -12,11 +12,12 @@ path = "src/lib.rs"
 anyhow = "1"
 async-trait = "0.1"
 futures = "0.3"
-# default-features = false: see rayucode-provider-openrouter-runtime/Cargo.toml.
+# default-features = false: see rayucode-base/Cargo.toml.
 rayucode-base = { path = "../rayucode-base", default-features = false }
+rayucode-logging = { path = "../rayucode-logging" }
 rayucode-message-types = { path = "../rayucode-message-types" }
 rayucode-provider-core = { path = "../rayucode-provider-core" }
-rayucode-provider-anthropic = { path = "../rayucode-provider-anthropic" }
+rayucode-schema-dialect = { path = "../rayucode-schema-dialect" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2", "system-proxy", "rustls-tls", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

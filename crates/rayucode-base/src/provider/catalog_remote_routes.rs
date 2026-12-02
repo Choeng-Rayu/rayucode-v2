@@ -453,7 +453,7 @@ pub(super) fn remote_openai_compatible_profile_models(
     };
 
     if let Some(cache) =
-        rayucode_provider_openrouter::load_disk_cache_entry_for_namespace(&resolved.id)
+        crate::provider::openrouter::load_disk_cache_entry_for_namespace(&resolved.id)
     {
         let source_matches = cache
             .source_api_base

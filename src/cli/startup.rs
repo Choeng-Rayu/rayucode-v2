@@ -224,99 +224,13 @@ fn is_telemetry_subcommand(args: &Args) -> bool {
 }
 
 /// Register provider runtimes that live downstream of `rayucode-base` with the
-/// base crate's external provider registry. Keep every downstream runtime
-/// registration in this one function so the composition-root wiring stays
-/// discoverable as more providers move out of the base crate.
+/// base crate's external provider registry. Only the Rayu hosted runtime (Rayu
+/// OAuth + `RAYU_API_KEY`) is linked into this build; all third-party provider
+/// crates live disconnected in `crates/un-use-provider/`.
 pub fn register_external_provider_runtimes() {
     crate::provider::external::register_external_provider(
         crate::provider::external::RAYU_RUNTIME,
         || std::sync::Arc::new(rayucode_provider_rayu_runtime::RayuProvider::new()),
-    );
-    if !crate::rayu::other_providers_enabled() {
-        return;
-    }
-    crate::provider::external::register_external_provider(
-        crate::provider::external::GROK_BUILD_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_grok_build_runtime::GrokBuildProvider::new()),
-    );
-    crate::provider::external::register_external_provider(
-        crate::provider::external::GEMINI_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_gemini_runtime::GeminiProvider::new()),
-    );
-    crate::provider::external::register_external_provider(
-        crate::provider::external::CURSOR_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_cursor_runtime::CursorCliProvider::new()),
-    );
-    crate::provider::external::register_external_provider(
-        crate::provider::external::ANTIGRAVITY_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_antigravity_runtime::AntigravityProvider::new()),
-    );
-    crate::provider::external::register_external_provider(
-        crate::provider::external::ANTHROPIC_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_anthropic_runtime::AnthropicProvider::new()),
-    );
-    // OpenRouter serves several identities (aggregator, pinned API-key
-    // runtime, direct OpenAI-compatible profiles, named config profiles)
-    // through one concrete type, so it registers a parameterized factory.
-    crate::provider::external::register_openrouter_factory(|spec| {
-        use crate::provider::external::OpenRouterRuntimeSpec;
-        use rayucode_provider_openrouter_runtime::OpenRouterProvider;
-        let provider: std::sync::Arc<dyn crate::provider::Provider> = match spec {
-            OpenRouterRuntimeSpec::Default => std::sync::Arc::new(OpenRouterProvider::new()?),
-            OpenRouterRuntimeSpec::OpenRouterApiKey => {
-                std::sync::Arc::new(OpenRouterProvider::new_openrouter_api_key_runtime()?)
-            }
-            OpenRouterRuntimeSpec::CompatibleProfile(profile) => std::sync::Arc::new(
-                OpenRouterProvider::new_openai_compatible_profile_runtime(profile)?,
-            ),
-            OpenRouterRuntimeSpec::NamedProfile { name, config } => std::sync::Arc::new(
-                OpenRouterProvider::new_named_openai_compatible(&name, &config)?,
-            ),
-        };
-        Ok(provider)
-    });
-    crate::provider::external::register_profile_catalog_refresh(
-        rayucode_provider_openrouter_runtime::maybe_schedule_openai_compatible_profile_catalog_refresh,
-    );
-    crate::provider::external::register_standard_openrouter_catalog_refresh(
-        rayucode_provider_openrouter_runtime::maybe_schedule_standard_openrouter_catalog_refresh,
-    );
-    // API-backed OpenAI routes use Codex/platform credentials. The runtime is
-    // still registered without them so browser-backed ChatGPT models remain
-    // usable through the logged-in Firefox session.
-    crate::provider::external::register_external_provider_fallible(
-        crate::provider::external::OPENAI_RUNTIME,
-        || {
-            let provider = match crate::auth::codex::load_credentials() {
-                Ok(credentials) => {
-                    rayucode_provider_openai_runtime::OpenAIProvider::new(credentials)
-                }
-                Err(_) => rayucode_provider_openai_runtime::OpenAIProvider::new_browser_only(),
-            };
-            Some(std::sync::Arc::new(provider) as std::sync::Arc<dyn crate::provider::Provider>)
-        },
-    );
-    // Copilot's constructor is fallible (needs a GitHub token) and the runtime
-    // wants tier detection scheduled right after construction, eagerly for
-    // interactive sessions and deferred for non-interactive ones. That policy
-    // lives here in the composition root so base stays provider-agnostic.
-    crate::provider::external::register_external_provider_fallible(
-        crate::provider::external::COPILOT_RUNTIME,
-        || {
-            let provider = std::sync::Arc::new(
-                rayucode_provider_copilot_runtime::CopilotApiProvider::new().ok()?,
-            );
-            let eager_tier_detection = std::env::var("RAYU_NON_INTERACTIVE").is_err();
-            if eager_tier_detection && tokio::runtime::Handle::try_current().is_ok() {
-                let p_clone = std::sync::Arc::clone(&provider);
-                tokio::spawn(async move {
-                    p_clone.detect_tier_and_set_default().await;
-                });
-            } else {
-                provider.complete_init_without_tier_detection();
-            }
-            Some(provider as std::sync::Arc<dyn crate::provider::Provider>)
-        },
     );
 }
 
@@ -1125,36 +1039,33 @@ mod tests {
     #[test]
     fn external_provider_runtimes_register_and_instantiate() {
         register_external_provider_runtimes();
-        for (key, expected_name) in [
-            (crate::provider::external::GEMINI_RUNTIME, "gemini"),
-            (crate::provider::external::CURSOR_RUNTIME, "cursor"),
-            (
-                crate::provider::external::ANTIGRAVITY_RUNTIME,
-                "antigravity",
+        assert!(
+            crate::provider::external::external_provider_registered(
+                crate::provider::external::RAYU_RUNTIME
             ),
-            (crate::provider::external::RAYU_RUNTIME, "rayu"),
+            "rayu runtime should be registered"
+        );
+        let provider = crate::provider::external::instantiate_external_provider(
+            crate::provider::external::RAYU_RUNTIME,
+        )
+        .expect("rayu runtime factory should instantiate");
+        assert_eq!(provider.name(), "rayu");
+
+        // All third-party provider runtimes live in crates/un-use-provider/ and
+        // must remain unregistered in the Rayu-only composition root.
+        for disconnected in [
+            crate::provider::external::ANTHROPIC_RUNTIME,
+            crate::provider::external::OPENAI_RUNTIME,
+            crate::provider::external::GEMINI_RUNTIME,
+            crate::provider::external::CURSOR_RUNTIME,
+            crate::provider::external::ANTIGRAVITY_RUNTIME,
+            crate::provider::external::COPILOT_RUNTIME,
+            crate::provider::external::GROK_BUILD_RUNTIME,
         ] {
             assert!(
-                crate::provider::external::external_provider_registered(key),
-                "{key} runtime should be registered"
+                !crate::provider::external::external_provider_registered(disconnected),
+                "{disconnected} runtime must remain unregistered"
             );
-            let provider = crate::provider::external::instantiate_external_provider(key)
-                .unwrap_or_else(|| panic!("{key} runtime factory should instantiate"));
-            assert_eq!(provider.name(), expected_name);
-            // Rayu's catalog is intentionally 100% server-managed with no
-            // hardcoded fallback model IDs, so a cold start without a cached
-            // disk catalog legitimately begins with an empty model until live
-            // catalog prefetch completes.
-            if key != crate::provider::external::RAYU_RUNTIME {
-                assert!(!provider.model().is_empty());
-            }
         }
-
-        // Copilot's factory is fallible (requires a GitHub token), so only
-        // assert registration; instantiation legitimately returns None when no
-        // Copilot credentials exist on the machine running the tests.
-        assert!(crate::provider::external::external_provider_registered(
-            crate::provider::external::COPILOT_RUNTIME
-        ));
     }
 }

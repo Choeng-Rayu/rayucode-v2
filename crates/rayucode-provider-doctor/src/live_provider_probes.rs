@@ -15,8 +15,6 @@ use serde::Deserialize;
 use rayucode_base::message::{ContentBlock, Message, Role, StreamEvent, ToolDefinition};
 use rayucode_base::provider::Provider;
 use rayucode_base::provider_catalog::{OpenAiCompatibleProfile, ResolvedOpenAiCompatibleProfile};
-use rayucode_provider_anthropic_runtime::AnthropicProvider;
-use rayucode_provider_antigravity_runtime::AntigravityProvider;
 
 /// Resolve the per-request timeout for an OpenAI-compatible smoke probe.
 ///
@@ -460,14 +458,10 @@ pub async fn run_live_openai_compatible_tool_smoke(
 // `provider-doctor claude` validates the real subscription path instead of a
 // parallel HTTP re-implementation that could silently drift.
 
-/// A small wrapper so the doctor can build a provider once and reuse it across
-/// the chat/stream/tool stages (each stage opens its own request).
-fn build_native_claude_provider(model: &str) -> anyhow::Result<AnthropicProvider> {
-    let provider = AnthropicProvider::new();
-    provider
-        .set_model(model)
-        .with_context(|| format!("select Claude model `{model}` for native probe"))?;
-    Ok(provider)
+/// Native Claude runtime has been moved to `crates/un-use-provider/` and
+/// disconnected in the Rayu-only build.
+fn build_native_claude_provider(_model: &str) -> anyhow::Result<std::sync::Arc<dyn Provider>> {
+    anyhow::bail!("{}", rayucode_base::rayu::other_providers_disabled_message())
 }
 
 /// Convert the provider's streamed token-usage event into the OpenAI-style
@@ -778,7 +772,7 @@ pub async fn run_live_claude_native_smoke(
     }];
     let system = "You are a live provider smoke test. Answer with the exact requested token only.";
     let outcome = consume_native_stream(
-        &provider,
+        provider.as_ref(),
         &messages,
         &[],
         system,
@@ -850,7 +844,7 @@ pub async fn run_live_claude_native_stream_smoke(
     while attempts < MAX_ATTEMPTS {
         attempts += 1;
         let candidate = consume_native_stream(
-            &provider,
+            provider.as_ref(),
             &messages,
             &[],
             system,
@@ -961,7 +955,7 @@ pub async fn run_live_claude_native_tool_smoke(
     }];
 
     let first = consume_native_stream(
-        &provider,
+        provider.as_ref(),
         &first_turn,
         &tools,
         system,
@@ -1022,7 +1016,7 @@ pub async fn run_live_claude_native_tool_smoke(
     });
 
     let second = consume_native_stream(
-        &provider,
+        provider.as_ref(),
         &followup,
         &tools,
         system,
@@ -1067,7 +1061,7 @@ pub async fn run_live_claude_native_reasoning_smoke(
     model: &str,
 ) -> anyhow::Result<rayucode_base::live_tests::LiveVerificationStage> {
     let provider = build_native_claude_provider(model)?;
-    run_live_native_provider_reasoning_smoke(&provider, model, "Claude").await
+    run_live_native_provider_reasoning_smoke(provider.as_ref(), model, "Claude").await
 }
 
 // === Native Antigravity probes ============================================
@@ -1080,13 +1074,12 @@ pub async fn run_live_claude_native_reasoning_smoke(
 // per-model schema normalization, and Gemini-3 thought-signature replay) so
 // `provider-doctor antigravity` exercises the exact path a real session uses.
 
-/// Build a fresh native Antigravity provider pinned to `model`.
-fn build_native_antigravity_provider(model: &str) -> anyhow::Result<AntigravityProvider> {
-    let provider = AntigravityProvider::new();
-    provider
-        .set_model(model)
-        .with_context(|| format!("select Antigravity model `{model}` for native probe"))?;
-    Ok(provider)
+/// Native Antigravity runtime has been moved to `crates/un-use-provider/` and
+/// disconnected in the Rayu-only build.
+fn build_native_antigravity_provider(
+    _model: &str,
+) -> anyhow::Result<std::sync::Arc<dyn Provider>> {
+    anyhow::bail!("{}", rayucode_base::rayu::other_providers_disabled_message())
 }
 
 /// Stage: non-streaming chat completion (a single coherent final answer).
@@ -1106,7 +1099,7 @@ pub async fn run_live_antigravity_native_smoke(
     }];
     let system = "You are a live provider smoke test. Answer with the exact requested token only.";
     let outcome = consume_native_stream(
-        &provider,
+        provider.as_ref(),
         &messages,
         &[],
         system,
@@ -1174,7 +1167,7 @@ pub async fn run_live_antigravity_native_stream_smoke(
     while attempts < MAX_ATTEMPTS {
         attempts += 1;
         let candidate = consume_native_stream(
-            &provider,
+            provider.as_ref(),
             &messages,
             &[],
             system,
@@ -1248,7 +1241,7 @@ pub async fn run_live_antigravity_native_tool_smoke(
     model: &str,
 ) -> anyhow::Result<rayucode_base::live_tests::LiveVerificationStage> {
     let provider = build_native_antigravity_provider(model)?;
-    run_live_native_provider_tool_smoke(&provider, model, "Antigravity").await
+    run_live_native_provider_tool_smoke(provider.as_ref(), model, "Antigravity").await
 }
 
 /// Stage: reasoning capability (observe-only).
@@ -1260,7 +1253,7 @@ pub async fn run_live_antigravity_native_reasoning_smoke(
     model: &str,
 ) -> anyhow::Result<rayucode_base::live_tests::LiveVerificationStage> {
     let provider = build_native_antigravity_provider(model)?;
-    run_live_native_provider_reasoning_smoke(&provider, model, "Antigravity").await
+    run_live_native_provider_reasoning_smoke(provider.as_ref(), model, "Antigravity").await
 }
 
 // === Generic native-runtime probes ========================================

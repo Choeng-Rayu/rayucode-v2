@@ -18,11 +18,12 @@ use crate::provider_catalog::{
     load_api_key_from_env_or_config, normalize_api_base, openai_compatible_profiles,
     resolve_openai_compatible_profile,
 };
-pub use rayucode_provider_openrouter::{
-    EndpointInfo, ModelInfo, ModelPricing, ModelTimestampIndex, ProviderRouting,
-    all_model_timestamps, load_endpoints_disk_cache_public, load_model_pricing_disk_cache_public,
+pub use super::openrouter_cache::{
+    DiskCache, EndpointInfo, ModelInfo, ModelPricing, ModelTimestampIndex, ParsedProvider,
+    ProviderRouting, all_model_timestamps, current_unix_secs, load_disk_cache_entry_for_namespace,
+    load_endpoints_disk_cache_public, load_model_pricing_disk_cache_public,
     load_model_timestamp_index, model_created_timestamp, model_created_timestamp_from_index,
-    parse_model_spec, save_endpoints_disk_cache,
+    parse_model_spec, save_disk_cache_with_source_for_namespace, save_endpoints_disk_cache,
 };
 
 /// Whether the standard OpenRouter public catalog (disk cache) lists a model.
@@ -33,7 +34,7 @@ pub use rayucode_provider_openrouter::{
 /// exclusive), letting the model picker skip fabricated OpenRouter fallback
 /// routes that would 400 with "not a valid model ID" at request time.
 pub fn standard_catalog_lists_model(model_id: &str) -> Option<bool> {
-    let cache = rayucode_provider_openrouter::load_disk_cache_entry_for_namespace("openrouter")?;
+    let cache = super::openrouter_cache::load_disk_cache_entry_for_namespace("openrouter")?;
     if cache.models.is_empty() {
         return None;
     }

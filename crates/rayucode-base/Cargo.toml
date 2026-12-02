@@ -65,19 +65,10 @@ hex = "0.4"
 url = "2"
 open = "5"               # Open URLs in browser
 rayucode-auth-types = { path = "../rayucode-auth-types" }
-rayucode-azure-auth = { path = "../rayucode-azure-auth" }
 rayucode-agent-runtime = { path = "../rayucode-agent-runtime" }
 rayucode-provider-metadata = { path = "../rayucode-provider-metadata" }
 rayucode-provider-env = { path = "../rayucode-provider-env" }
 rayucode-provider-core = { path = "../rayucode-provider-core" }
-# default-features=false so this crate's `bedrock` feature (below) controls the
-# AWS SDK stack; the pure model-metadata/credential-detection layer is always on.
-rayucode-provider-bedrock = { path = "../rayucode-provider-bedrock", default-features = false }
-rayucode-provider-antigravity = { path = "../rayucode-provider-antigravity" }
-rayucode-provider-copilot = { path = "../rayucode-provider-copilot" }
-rayucode-provider-openai = { path = "../rayucode-provider-openai" }
-rayucode-provider-openrouter = { path = "../rayucode-provider-openrouter" }
-rayucode-provider-gemini = { path = "../rayucode-provider-gemini" }
 # NOTE: this foundation layer intentionally does NOT depend on any `rayucode-tui-*`
 # crate. The two pure-data/string symbols it used to reach for (`ResumeTarget`,
 # `reasoning_line_markup`) were moved to `rayucode-session-types` and
@@ -126,7 +117,7 @@ flate2 = "1"
 tempfile = "3"
 
 [features]
-default = ["bedrock"]
+default = []
 # Compiles the in-crate test helpers (storage::lock_test_env,
 # auth::test_sandbox, bus::reset_models_updated_publish_state_for_tests, ...) as
 # `pub` so downstream crates' test targets can reach them. Enabled as a
@@ -146,10 +137,9 @@ jemalloc-prof = [
     "tikv-jemalloc-ctl/profiling",
 ]
 embeddings = ["dep:rayucode-embedding"]
-# Live AWS Bedrock support (the ~20-crate AWS SDK stack) lives in
-# rayucode-provider-bedrock (aws-sdk); forward there. Without it the Bedrock
-# provider still compiles but live calls return an explanatory error.
-bedrock = ["rayucode-provider-bedrock/aws-sdk"]
+# Kept as a no-op feature for compatibility with existing CLI/CI feature flags;
+# AWS Bedrock was moved to crates/un-use-provider/ in Rayu-only builds.
+bedrock = []
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading"] }
@@ -161,10 +151,6 @@ global-hotkey = "0.7"
 rayucode-build-meta = { path = "../rayucode-build-meta", features = ["test-support"] }
 # The browserless login integration test installs the real terminal presenter.
 rayucode-terminal-prompt = { path = "../rayucode-terminal-prompt" }
-# Dev-only cycle (cargo permits dev-dependencies on dependents): base's
-# MultiProvider routing tests exercise the real OpenRouter/OpenAI-compatible
-# runtime through the composition-root registry, exactly like the binary.
-rayucode-provider-openrouter-runtime = { path = "../rayucode-provider-openrouter-runtime" }
 # The Rayu catalog discovery regression tests exercise the real Rayu runtime.
 rayucode-provider-rayu-runtime = { path = "../rayucode-provider-rayu-runtime" }
 # Paused-time (auto-advancing virtual clock) tests for the background stall watchdog.

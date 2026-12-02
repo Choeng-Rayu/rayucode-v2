@@ -8,16 +8,17 @@
 //! moved off the vetted gateway URL. Model ids on the wire are BARE (the
 //! `rayu:` routing prefix is stripped before sending).
 //!
-//! Request shaping reuses [`rayucode_provider_anthropic`] (format_messages /
-//! format_tools / build_system_param); the SSE parser is this crate's own
-//! compact implementation ([`sse`]). A 401 before any model output triggers a
-//! single token refresh and replay (the grok-build `AuthRetryStream` pattern).
+//! Request shaping lives in the crate's own [`messages_wire`] module
+//! (format_messages / format_tools / build_system_param_split); the SSE parser
+//! is this crate's own compact implementation ([`sse`]). A 401 before any model
+//! output triggers a single token refresh and replay (`AuthRetryStream`).
 //!
 //! The model catalog is LIVE ([`catalog`]): JWT sessions fetch
 //! `/me/entitlements`, API keys fetch the gateway's `/v1/models`. The small
 //! static array in `catalog` is an offline fallback only, never an allowlist.
 
 mod catalog;
+mod messages_wire;
 mod retry;
 mod sse;
 
@@ -26,12 +27,12 @@ pub use catalog::{CatalogRoute, RayuCatalogModel, small_fast_model_for};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
-use rayucode_message_types::{Message, StreamEvent, ToolDefinition};
-use rayucode_provider_anthropic::{
+use messages_wire::{
     ApiOutputConfig, ApiRequest, ApiThinking, attach_tool_thought_signatures,
-    build_system_param_split, format_messages, format_messages_with_identity, format_tools,
+    build_system_param_split, format_messages, format_messages_with_cache, format_tools,
     request_tools,
 };
+use rayucode_message_types::{Message, StreamEvent, ToolDefinition};
 use rayucode_provider_core::{
     EventStream, ModelCatalogRefreshSummary, ModelRoute, Provider, summarize_model_catalog_refresh,
 };
@@ -170,19 +171,19 @@ impl RayuProvider {
 
         let cache_ttl_1h = rayucode_base::provider::anthropic::is_cache_ttl_1h()
             && model.to_ascii_lowercase().contains("claude");
-        let mut api_messages = format_messages(messages, false);
+        let mut api_messages = format_messages(messages);
         attach_tool_thought_signatures(&mut api_messages, messages);
-        let api_messages = format_messages_with_identity(api_messages, false, cache_ttl_1h);
+        let api_messages = format_messages_with_cache(api_messages, cache_ttl_1h);
         let api_tools = if supports_tools == Some(false) {
             None
         } else {
-            request_tools(format_tools(tools, false, cache_ttl_1h), Vec::new())
+            request_tools(format_tools(tools, cache_ttl_1h), Vec::new())
         };
 
         let request = ApiRequest {
             model: model.clone(),
             max_tokens,
-            system: build_system_param_split(system_static, system_dynamic, false, cache_ttl_1h),
+            system: build_system_param_split(system_static, system_dynamic, cache_ttl_1h),
             messages: api_messages,
             tools: api_tools,
             metadata: None,

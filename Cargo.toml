@@ -45,27 +45,11 @@ members = [
     "crates/rayucode-storage",
     "crates/rayucode-side-panel-types",
     "crates/rayucode-applet-types",
-    "crates/rayucode-azure-auth",
     "crates/rayucode-notify-email",
     "crates/rayucode-provider-metadata",
     "crates/rayucode-provider-env",
     "crates/rayucode-provider-core",
     "crates/rayucode-schema-dialect",
-    "crates/rayucode-provider-bedrock",
-    "crates/rayucode-provider-anthropic",
-    "crates/rayucode-provider-antigravity",
-    "crates/rayucode-provider-copilot",
-    "crates/rayucode-provider-openrouter",
-    "crates/rayucode-provider-openai",
-    "crates/rayucode-provider-gemini",
-    "crates/rayucode-provider-gemini-runtime",
-    "crates/rayucode-provider-cursor-runtime",
-    "crates/rayucode-provider-antigravity-runtime",
-    "crates/rayucode-provider-copilot-runtime",
-    "crates/rayucode-provider-openrouter-runtime",
-    "crates/rayucode-provider-anthropic-runtime",
-    "crates/rayucode-provider-openai-runtime",
-    "crates/rayucode-provider-grok-build-runtime",
     "crates/rayucode-provider-rayu-runtime",
     "crates/rayucode-provider-doctor",
     "crates/rayucode-tui-markdown",
@@ -100,6 +84,9 @@ members = [
     "crates/rayucode-render-core",
     "vendor/ratatui-rayucode/ratatui-core",
     "vendor/ratatui-rayucode/ratatui-widgets",
+]
+exclude = [
+    "crates/un-use-provider",
 ]
 
 [workspace.dependencies]
@@ -208,17 +195,9 @@ rayucode-companion = { path = "crates/rayucode-companion" }
 # `rayu provider-doctor` / provider diagnostics; sits downstream of rayucode-base
 # so doctor edits do not rebuild the base -> app-core -> tui spine.
 rayucode-provider-doctor = { path = "crates/rayucode-provider-doctor" }
-# Gemini provider runtime; sits downstream of rayucode-base so gemini edits do
-# not rebuild the base -> app-core -> tui spine. Registered with the external
-# provider registry at startup (src/cli/startup.rs).
-rayucode-provider-gemini-runtime = { path = "crates/rayucode-provider-gemini-runtime" }
-rayucode-provider-cursor-runtime = { path = "crates/rayucode-provider-cursor-runtime" }
-rayucode-provider-antigravity-runtime = { path = "crates/rayucode-provider-antigravity-runtime" }
-rayucode-provider-copilot-runtime = { path = "crates/rayucode-provider-copilot-runtime" }
-rayucode-provider-openrouter-runtime = { path = "crates/rayucode-provider-openrouter-runtime" }
-rayucode-provider-anthropic-runtime = { path = "crates/rayucode-provider-anthropic-runtime" }
-rayucode-provider-openai-runtime = { path = "crates/rayucode-provider-openai-runtime" }
-rayucode-provider-grok-build-runtime = { path = "crates/rayucode-provider-grok-build-runtime" }
+# Rayu hosted provider runtime (Rayu OAuth + RAYU_API_KEY); registered with the
+# external provider registry at startup (src/cli/startup.rs). All other
+# third-party provider crates live disconnected in crates/un-use-provider/.
 rayucode-provider-rayu-runtime = { path = "crates/rayucode-provider-rayu-runtime" }
 rayucode-selfdev-types = { path = "crates/rayucode-selfdev-types" }
 rayucode-harness-api-server = { path = "crates/rayucode-harness-api-server" }
@@ -244,8 +223,8 @@ jemalloc-prof = [
 # Local embeddings and PDF extraction live in rayucode-base / rayucode-app-core;
 # these features just forward down the stack.
 embeddings = ["rayucode-tui/embeddings"]
-# Live AWS Bedrock support (the AWS SDK stack) lives in rayucode-provider-bedrock;
-# forwards down through rayucode-tui -> rayucode-app-core -> rayucode-base.
+# Kept as a no-op feature for compatibility with existing CLI/CI feature flags;
+# AWS Bedrock lives disconnected in crates/un-use-provider/.
 bedrock = ["rayucode-tui/bedrock"]
 # Internal release feature: build a supported OpenSSL inside the CentOS 7
 # compatibility image while preserving the glibc 2.17 runtime baseline.

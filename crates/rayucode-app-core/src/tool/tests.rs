@@ -1270,7 +1270,7 @@ fn closest_tool_names_suggests_near_misses() {
 }
 
 #[tokio::test]
-async fn unknown_tool_error_lists_available_tools_and_suggestions() {
+async fn unknown_tool_error_suggests_an_available_alternative() {
     let provider: Arc<dyn Provider> = Arc::new(MockProvider);
     let registry = Registry::new(provider).await;
     registry.register_ambient_tools().await;
@@ -1285,18 +1285,18 @@ async fn unknown_tool_error_lists_available_tools_and_suggestions() {
         execution_mode: ToolExecutionMode::Direct,
     };
     let err = registry
-        .execute("ToolSearch", serde_json::json!({}), ctx)
+        .execute("agentgrepp", serde_json::json!({}), ctx)
         .await
-        .expect_err("ToolSearch is not a real tool");
+        .expect_err("agentgrepp is not a real tool");
     let msg = err.to_string();
-    assert!(msg.contains("Unknown tool: ToolSearch"), "got: {msg}");
+    assert!(msg.contains("Unknown tool: agentgrepp"), "got: {msg}");
     assert!(
-        msg.contains("Available tools:"),
-        "error must list available tools so the model can recover (#104): {msg}"
+        msg.contains("Did you mean: agentgrep"),
+        "error should offer a real alternative: {msg}"
     );
     assert!(
-        msg.contains("end_ambient_cycle"),
-        "available list should include registered ambient tools: {msg}"
+        !msg.contains("end_ambient_cycle"),
+        "error should not dump unrelated registry entries: {msg}"
     );
 }
 
@@ -1321,13 +1321,13 @@ async fn gemini_build_tools_from_registry_definitions_omits_const_keywords() {
     let registry = Registry::new(provider).await;
     let defs = registry.definitions(None).await;
 
-    let built = crate::provider::gemini::build_tools(&defs).expect("gemini tools");
-    let parameters = &built[0].function_declarations;
-
-    assert!(!schema_contains_key(
-        &serde_json::json!(parameters),
-        "const"
-    ));
+    use rayucode_schema_dialect::{normalize, registry::GEMINI};
+    let declarations: Vec<(String, Value)> = defs
+        .iter()
+        .map(|tool| (tool.name.clone(), normalize(&tool.input_schema, &GEMINI)))
+        .collect();
+    let schemas: Vec<&Value> = declarations.iter().map(|(_, p)| p).collect();
+    assert!(!schema_contains_key(&serde_json::json!(schemas), "const"));
 
     // Gemini rejects the whole generateContent request when any `required` entry
     // names a property the same object does not declare, which made every
@@ -1336,12 +1336,8 @@ async fn gemini_build_tools_from_registry_definitions_omits_const_keywords() {
     // `test_tool_definitions_do_not_expose_invalid_array_schemas` cannot prove
     // the adapter output is clean, and the adapter is what Gemini actually sees.
     let mut dangling = Vec::new();
-    for declaration in parameters {
-        collect_dangling_required(
-            &declaration.parameters,
-            &format!("tool `{}`", declaration.name),
-            &mut dangling,
-        );
+    for (name, parameters) in &declarations {
+        collect_dangling_required(parameters, &format!("tool `{name}`"), &mut dangling);
     }
     assert!(
         dangling.is_empty(),

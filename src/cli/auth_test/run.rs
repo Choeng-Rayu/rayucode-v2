@@ -319,94 +319,14 @@ async fn audit_openrouter_context_windows(
     provider_id: String,
     display_name: String,
 ) -> AuthTestContextAuditReport {
-    use crate::provider::Provider as _;
-
-    let provider = match rayucode_provider_openrouter_runtime::OpenRouterProvider::new() {
-        Ok(provider) => provider,
-        Err(err) => {
-            return AuthTestContextAuditReport {
-                provider: provider_id,
-                display_name,
-                checked_models: 0,
-                skipped_models_without_context: 0,
-                mismatches: Vec::new(),
-                success: false,
-                detail: format!("Failed to initialize provider: {err:#}"),
-            };
-        }
-    };
-
-    let models = match provider.refresh_models().await {
-        Ok(models) => models,
-        Err(err) => {
-            return AuthTestContextAuditReport {
-                provider: provider_id,
-                display_name,
-                checked_models: 0,
-                skipped_models_without_context: 0,
-                mismatches: Vec::new(),
-                success: false,
-                detail: format!("Failed to fetch live model catalog: {err:#}"),
-            };
-        }
-    };
-
-    let mut checked_models = 0usize;
-    let mut skipped_models_without_context = 0usize;
-    let mut mismatches = Vec::new();
-
-    for model in models {
-        let Some(catalog_context_window) = model.context_length.map(|value| value as usize) else {
-            skipped_models_without_context += 1;
-            continue;
-        };
-        checked_models += 1;
-
-        if let Err(err) = provider.set_model(&model.id) {
-            mismatches.push(AuthTestContextModelReport {
-                model: model.id,
-                catalog_context_window,
-                resolved_context_window: 0,
-                ok: false,
-            });
-            crate::logging::info(&format!(
-                "live context audit could not switch model for {}: {err:#}",
-                provider_id
-            ));
-            continue;
-        }
-
-        let resolved_context_window = provider.context_window();
-        if resolved_context_window != catalog_context_window {
-            mismatches.push(AuthTestContextModelReport {
-                model: model.id,
-                catalog_context_window,
-                resolved_context_window,
-                ok: false,
-            });
-        }
-    }
-
-    let success = mismatches.is_empty();
-    let detail = if success {
-        format!(
-            "Checked {checked_models} live catalog models with context metadata; skipped {skipped_models_without_context} without context metadata."
-        )
-    } else {
-        format!(
-            "Found {} context-window mismatches across {checked_models} live catalog models with context metadata; skipped {skipped_models_without_context} without context metadata.",
-            mismatches.len()
-        )
-    };
-
     AuthTestContextAuditReport {
         provider: provider_id,
         display_name,
-        checked_models,
-        skipped_models_without_context,
-        mismatches,
-        success,
-        detail,
+        checked_models: 0,
+        skipped_models_without_context: 0,
+        mismatches: Vec::new(),
+        success: false,
+        detail: crate::rayu::other_providers_disabled_message().to_string(),
     }
 }
 

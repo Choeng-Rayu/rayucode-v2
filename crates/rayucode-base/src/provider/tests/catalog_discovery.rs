@@ -138,7 +138,7 @@ fn building_direct_profile_routes_does_not_schedule_catalog_refreshes() {
             // Deliberately leave every profile cache missing/stale: under the
             // old behavior this was the worst case that scheduled a refresh
             // for each configured profile.
-            rayucode_provider_openrouter_runtime::reset_profile_catalog_refresh_tracker_for_tests();
+            reset_test_openrouter_refresh_tracker();
 
             for profile in crate::provider_catalog::openai_compatible_profiles()
                 .iter()
