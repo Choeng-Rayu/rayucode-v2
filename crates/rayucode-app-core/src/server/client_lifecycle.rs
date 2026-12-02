@@ -87,6 +87,40 @@ const REQUEST_HANDLER_STALL_THRESHOLDS_MS: [u64; 3] = [2_000, 10_000, 60_000];
 mod subscribe_context;
 use subscribe_context::*;
 
+/// Largest single JSON-line request accepted from a daemon client (128 MiB).
+/// Sits above the harness API bridge's 64 MiB cap while bounding daemon memory
+/// against unterminated or malformed streams.
+const MAX_CLIENT_FRAME_BYTES: u64 = 128 * 1024 * 1024;
+/// Release frame buffers whose capacity grew beyond this threshold once parsed
+/// so transient large attachments do not pin RAM for the connection's lifetime.
+const LARGE_CLIENT_FRAME_CAPACITY: usize = 256 * 1024;
+
+/// Cancellation-safe, size-bounded newline frame reader for daemon sockets.
+///
+/// Unlike `AsyncBufReadExt::read_line` paired with `line.clear()` before a
+/// `tokio::select!`, `read_until` appends into a persistent `Vec<u8>` buffer
+/// and preserves partial bytes (including split multi-byte UTF-8 sequences)
+/// whenever another `select!` branch wakes first.
+async fn read_client_frame_bytes<R>(
+    reader: &mut R,
+    frame: &mut Vec<u8>,
+    max_bytes: u64,
+) -> std::io::Result<usize>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let remaining = max_bytes.saturating_sub(frame.len() as u64);
+    let mut limited = tokio::io::AsyncReadExt::take(reader, remaining);
+    limited.read_until(b'\n', frame).await?;
+    if frame.len() as u64 >= max_bytes && !frame.ends_with(b"\n") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Client request frame exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(frame.len())
+}
+
 fn event_for_transport(
     mut event: ServerEvent,
     supports_turn_identity: bool,
@@ -799,11 +833,14 @@ pub(super) async fn handle_client(
     let (reader, writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let writer = Arc::new(Mutex::new(writer));
-    let mut line = String::new();
+    let mut read_buf = Vec::new();
+    let mut line;
 
     let mut initial_request = loop {
-        line.clear();
-        let n = match reader.read_line(&mut line).await {
+        read_buf.clear();
+        let n = match read_client_frame_bytes(&mut reader, &mut read_buf, MAX_CLIENT_FRAME_BYTES)
+            .await
+        {
             Ok(n) => n,
             Err(error) => {
                 crate::logging::error(&format!(
@@ -816,6 +853,22 @@ pub(super) async fn handle_client(
         if n == 0 {
             return Ok(());
         }
+        line = match String::from_utf8(std::mem::take(&mut read_buf)) {
+            Ok(text) => text,
+            Err(error) => {
+                let event = ServerEvent::Error {
+                    id: 0,
+                    message: format!("Invalid UTF-8 in request: {}", error),
+                    retry_after_secs: None,
+                };
+                let json = encode_event(&event);
+                let mut w = writer.lock().await;
+                if w.write_all(json.as_bytes()).await.is_err() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -1223,16 +1276,34 @@ pub(super) async fn handle_client(
         let mut request = if let Some(request) = pending_request.take() {
             request
         } else {
-            line.clear();
+            // Release any large previously-decoded request string, but NEVER
+            // clear `read_buf` here: if another `select!` arm (bus event, turn
+            // completion, debug command) wakes while a multi-chunk client frame
+            // is mid-flight, `read_until` retains partial bytes in `read_buf`.
+            if line.capacity() > LARGE_CLIENT_FRAME_CAPACITY {
+                line = String::new();
+            } else {
+                line.clear();
+            }
             tokio::select! {
             biased;
             // Prioritize direct client I/O so subscribe/ping/message requests do not get
             // starved behind noisy background bus traffic.
-            n = reader.read_line(&mut line) => {
+            n = read_client_frame_bytes(&mut reader, &mut read_buf, MAX_CLIENT_FRAME_BYTES) => {
                 let n = match n {
                     Ok(n) => n,
                     Err(e) => {
                         crate::logging::error(&format!("Client read error: {}", e));
+                        if e.kind() == std::io::ErrorKind::InvalidData {
+                            let event = ServerEvent::Error {
+                                id: 0,
+                                message: format!("Invalid request: {}", e),
+                                retry_after_secs: None,
+                            };
+                            let json = encode_event(&event);
+                            let mut w = writer.lock().await;
+                            let _ = w.write_all(json.as_bytes()).await;
+                        }
                         break;
                     }
                 };
@@ -1363,6 +1434,22 @@ pub(super) async fn handle_client(
             }
             }
 
+            line = match String::from_utf8(std::mem::take(&mut read_buf)) {
+                Ok(text) => text,
+                Err(e) => {
+                    let event = ServerEvent::Error {
+                        id: 0,
+                        message: format!("Invalid request: Invalid UTF-8: {}", e),
+                        retry_after_secs: None,
+                    };
+                    let json = encode_event(&event);
+                    let mut w = writer.lock().await;
+                    if w.write_all(json.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             match decode_request(&line) {
                 Ok(r) => r,
                 Err(e) => {
@@ -5821,5 +5908,51 @@ mod v1_14_socket_tests {
             .expect("server task shutdown")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_client_frame_bytes_survives_select_cancellation_and_enforces_limit() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        // Split a JSON frame right inside a 4-byte UTF-8 emoji across two writes
+        // and fire a competing `select!` branch in between.
+        let full = "{\"type\":\"message\",\"id\":1,\"content\":\"hi 🦀\"}\n";
+        let emoji_pos = full.find('🦀').unwrap();
+        let split_at = emoji_pos + 2; // mid-UTF-8 codepoint
+
+        writer
+            .write_all(&full.as_bytes()[..split_at])
+            .await
+            .unwrap();
+        let mut frame = Vec::new();
+
+        // First poll consumes the first half, then `rx.recv()` cancels it.
+        tx.send(()).unwrap();
+        let mut woke_other_arm = false;
+        loop {
+            tokio::select! {
+                n = read_client_frame_bytes(&mut reader, &mut frame, 1024) => {
+                    assert_eq!(n.unwrap(), full.len());
+                    break;
+                }
+                Some(()) = rx.recv() => {
+                    woke_other_arm = true;
+                    // Deliver the remaining bytes (second half of UTF-8 emoji + newline).
+                    writer.write_all(&full.as_bytes()[split_at..]).await.unwrap();
+                }
+            }
+        }
+        assert!(woke_other_arm, "competing select arm should have fired");
+        assert_eq!(std::str::from_utf8(&frame).unwrap(), full);
+
+        // Oversized unterminated frame must fail cleanly with InvalidData.
+        frame.clear();
+        writer.write_all(&vec![b'x'; 200]).await.unwrap();
+        let err = read_client_frame_bytes(&mut reader, &mut frame, 128)
+            .await
+            .expect_err("oversized frame must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

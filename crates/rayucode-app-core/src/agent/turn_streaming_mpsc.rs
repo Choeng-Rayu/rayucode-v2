@@ -1967,7 +1967,9 @@ impl Agent {
                 let perm_session_id_for_spawn = self.session.id.clone();
                 let perm_call_id_for_spawn = tc.id.clone();
                 let terminal_env_for_spawn = crate::hooks::current_client_terminal_env();
-                let run_tool = async move {
+                // Box `run_tool` so the nested task-local scopes + tool dispatch
+                // future do not inflate `turn_streaming_mpsc`'s stack frame.
+                let run_tool = Box::pin(async move {
                     crate::hooks::with_optional_client_terminal_env(
                         terminal_env_for_spawn,
                         crate::tool::permission_gate::scope_with_authorized_call(
@@ -2005,7 +2007,7 @@ impl Agent {
                         ),
                     )
                     .await
-                };
+                });
                 let shutdown_signal = self.graceful_shutdown.clone();
                 let foreground_budget = tool_handoff::foreground_budget();
                 let mut automatic_background = false;

@@ -1054,8 +1054,31 @@ impl App {
                 }
             });
 
-            // Accept new connections
-            while let Ok((stream, _)) = listener.accept().await {
+            struct DebugSocketCleanup {
+                broadcast: tokio::task::AbortHandle,
+                socket_path: std::path::PathBuf,
+            }
+            impl Drop for DebugSocketCleanup {
+                fn drop(&mut self) {
+                    self.broadcast.abort();
+                    let _ = std::fs::remove_file(&self.socket_path);
+                }
+            }
+            let _cleanup = DebugSocketCleanup {
+                broadcast: broadcast_handle.abort_handle(),
+                socket_path: socket_path.clone(),
+            };
+
+            // Accept new connections without exiting on transient accept errors
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        crate::logging::warn(&format!("TUI debug socket accept error: {error}"));
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let (_, writer) = stream.into_split();
                 let mut writer = writer;
 
@@ -1065,9 +1088,6 @@ impl App {
                     clients.lock().await.push(writer);
                 }
             }
-
-            broadcast_handle.abort();
-            let _ = std::fs::remove_file(&socket_path);
         })
     }
 

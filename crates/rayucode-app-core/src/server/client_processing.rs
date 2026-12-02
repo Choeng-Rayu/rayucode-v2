@@ -439,25 +439,29 @@ pub(super) async fn start_processing_message(
         let event_tx = tx.clone();
         let mut stop_reason = crate::protocol::TurnStopReason::Failure;
         let question_session = telegram_session.clone();
-        let turn = crate::telegram_remote::scope(
-            telegram_session,
-            telegram_generation,
-            crate::hooks::with_client_terminal_env(client_terminal_env, async {
-                if telegram_generation.is_some() {
+        // Box the inner turn future before wrapping it in task-local scopes and
+        // `catch_unwind` so each wrapper holds a pointer instead of duplicating
+        // the large provider-loop state machine on a 2 MiB Tokio worker stack.
+        let turn_lease_ref = &turn_lease;
+        let inner_turn: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> =
+            if telegram_generation.is_some() {
+                Box::pin(async move {
                     let mut guard = agent.lock().await;
                     super::process_reserved_message_streaming_mpsc(
                         &mut guard,
-                        &turn_lease,
+                        turn_lease_ref,
                         &content,
                         images,
                         system_reminder,
                         event_tx,
                     )
                     .await
-                } else {
+                })
+            } else {
+                Box::pin(async move {
                     super::super::turn_failover::process_reserved_message_with_server_failover(
                         agent,
-                        &turn_lease,
+                        turn_lease_ref,
                         &content,
                         images,
                         system_reminder,
@@ -465,8 +469,12 @@ pub(super) async fn start_processing_message(
                         server_failover,
                     )
                     .await
-                }
-            }),
+                })
+            };
+        let turn = crate::telegram_remote::scope(
+            telegram_session,
+            telegram_generation,
+            crate::hooks::with_client_terminal_env(client_terminal_env, inner_turn),
         );
         let result = match std::panic::AssertUnwindSafe(crate::tool::permission_gate::scope(
             &question_session,

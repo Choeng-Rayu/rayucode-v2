@@ -312,7 +312,16 @@ pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<(
     );
     let (config_tx, _) = tokio::sync::broadcast::channel::<ServerFrame>(64);
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // Transient accept errors (EMFILE/ENFILE/ECONNABORTED/EINTR)
+                // must not crash the bridge and disconnect every active client.
+                eprintln!("harness API bridge: accept error: {error}");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let legacy = legacy_socket.clone();
         let config_bus = config_tx.clone();
         tokio::spawn(async move {
