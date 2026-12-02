@@ -402,3 +402,40 @@ auth = "none"
         ProviderChoice::OpenaiCompatible
     ));
 }
+
+#[test]
+fn shared_server_spawn_strips_implicit_run_tool_profile_only() {
+    use std::ffi::OsStr;
+
+    let mut shared_implicit = ProcessCommand::new("rayu");
+    apply_spawn_server_env(&mut shared_implicit, ServerLifetime::Shared, false, true);
+    assert!(
+        shared_implicit
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("RAYU_TOOL_PROFILE") && v.is_none()),
+        "shared daemon spawn must strip implicit `rayu run` tool profile"
+    );
+
+    let mut shared_explicit = ProcessCommand::new("rayu");
+    apply_spawn_server_env(&mut shared_explicit, ServerLifetime::Shared, false, false);
+    assert!(
+        !shared_explicit
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("RAYU_TOOL_PROFILE") && v.is_none()),
+        "explicit user tool profile must not be stripped"
+    );
+
+    let mut owned_implicit = ProcessCommand::new("rayu");
+    apply_spawn_server_env(
+        &mut owned_implicit,
+        ServerLifetime::OwnedByThisProcess,
+        false,
+        true,
+    );
+    assert!(
+        !owned_implicit
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("RAYU_TOOL_PROFILE") && v.is_none()),
+        "owned temporary server keeps the run's coding profile"
+    );
+}

@@ -168,3 +168,43 @@ fn test_authorize_ws_device_rejects_unknown_and_revoked_with_401() {
         auth::authorize_ws_device(&registry, &token).expect_err("revoked token must be rejected");
     assert_eq!(err.status(), 401);
 }
+
+#[test]
+fn test_device_registry_save_uses_owner_only_permissions_and_rfc3339_expiry() {
+    let _env_guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prev = std::env::var_os("RAYU_HOME");
+    crate::env::set_var("RAYU_HOME", temp.path());
+
+    let mut registry = DeviceRegistry::default();
+    let future_with_offset = (chrono::Utc::now() + chrono::Duration::minutes(5))
+        .with_timezone(&chrono::FixedOffset::east_opt(3600).unwrap())
+        .to_rfc3339();
+    registry.pending_codes.push(rayucode_gateway_types::PairingCode {
+        code: "123456".to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        expires_at: future_with_offset,
+    });
+    registry.save().expect("save devices.json");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(temp.path().join("devices.json"))
+            .expect("stat devices.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "devices.json must be owner-only (0600)");
+    }
+
+    assert!(
+        registry.validate_code("123456"),
+        "valid non-Z RFC3339 offset expiration must be accepted"
+    );
+
+    match prev {
+        Some(v) => crate::env::set_var("RAYU_HOME", v),
+        None => crate::env::remove_var("RAYU_HOME"),
+    }
+}

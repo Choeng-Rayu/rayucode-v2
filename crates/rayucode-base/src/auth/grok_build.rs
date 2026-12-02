@@ -293,13 +293,8 @@ fn store_tokens_at(
     }
     scopes.insert(scope, Value::Object(entry));
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    std::fs::write(&temporary, serde_json::to_vec_pretty(&scopes)?)?;
-    crate::platform::set_permissions_owner_only(&temporary)?;
-    std::fs::rename(&temporary, path)?;
+    let contents = serde_json::to_string_pretty(&scopes)?;
+    crate::storage::write_text_secret(path, &contents)?;
     Ok(())
 }
 
