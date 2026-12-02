@@ -932,8 +932,8 @@ fn test_generated_default_config_has_expected_user_defaults() {
     );
     assert_eq!(
         parsed.display.reasoning_display(),
-        rayucode_config_types::ReasoningDisplayMode::Full,
-        "freshly created user config should show the full reasoning trace"
+        rayucode_config_types::ReasoningDisplayMode::Compact,
+        "freshly created user config should default to compact reasoning display"
     );
 
     if let Some(prev) = prev_home {

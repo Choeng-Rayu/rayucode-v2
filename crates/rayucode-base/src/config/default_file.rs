@@ -1063,8 +1063,8 @@ mod tests {
         );
         assert_eq!(
             config.display.reasoning_display(),
-            ReasoningDisplayMode::Full,
-            "the shipped user config must keep the full reasoning trace visible"
+            ReasoningDisplayMode::Compact,
+            "the shipped user config must default to compact reasoning display"
         );
     }
 
