@@ -225,8 +225,16 @@ pub(crate) fn take_mode_notice(session_id: &str) -> Option<String> {
         match mode {
             PermissionMode::Plan => {
                 "Permission mode is now Plan (read-only). File edits, shell commands and other \
-                 side effects are blocked. Investigate with read-only tools and finish with a \
-                 concrete plan for the user to approve; do not try to work around the block."
+                 side effects are blocked; do not try to work around the block. Follow this \
+                 4-step workflow:\n\
+                 1. Explore read-only: inspect relevant files, symbols, tests, and conventions \
+                 in parallel before proposing changes.\n\
+                 2. Design cleanly: reuse existing abstractions and map out concrete edits, \
+                 edge cases, and failure modes.\n\
+                 3. Clarify ambiguities: if material requirements or trade-offs are unclear, \
+                 ask concise questions via `ask_user_question` instead of guessing.\n\
+                 4. Present a concrete plan: list critical file paths, ordered implementation \
+                 steps, and exact verification commands for the user to approve."
             }
             PermissionMode::Orchestrator => {
                 "Permission mode is now Orchestrator. You cannot edit files or run commands \
@@ -1322,5 +1330,28 @@ mod tests {
             .respond(&coordinator, &request_id, PermissionDecision::Allow)
             .unwrap();
         pending.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_mode_notice_provides_structured_four_step_workflow_once() {
+        let session = sid("gate-plan-notice");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let conn = Arc::new(PermissionConnection::new(tx));
+        conn.set_mode(PermissionMode::Plan);
+
+        scope(&session, Some(conn), async {
+            let notice = take_mode_notice(&session).expect("first Plan transition emits notice");
+            assert!(notice.contains("Plan (read-only)"));
+            assert!(notice.contains("1. Explore read-only"));
+            assert!(notice.contains("2. Design cleanly"));
+            assert!(notice.contains("3. Clarify ambiguities"));
+            assert!(notice.contains("4. Present a concrete plan"));
+            assert!(notice.contains("ask_user_question"));
+            assert!(
+                take_mode_notice(&session).is_none(),
+                "notice must not repeat while mode stays Plan"
+            );
+        })
+        .await;
     }
 }
