@@ -935,7 +935,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enable_other_provider_false_locks_cli_providers_and_login_to_rayu() {
+    async fn rayu_only_mode_locks_cli_providers_and_login_to_rayu() {
         let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
 
         let listed = list_cli_providers();
@@ -954,18 +954,22 @@ mod tests {
             crate::cli::login::LoginOptions::default(),
         )
         .await
-        .expect_err("non-Rayu CLI login must fail cleanly when ENABLE_OTHER_PROVIDER=false");
+        .expect_err("non-Rayu CLI login must fail cleanly in Rayu-only mode");
         assert!(
-            login_err.to_string().contains("ENABLE_OTHER_PROVIDER=false"),
+            login_err
+                .to_string()
+                .contains(crate::rayu::other_providers_disabled_message()),
             "unexpected login error: {login_err}"
         );
 
         let init_err = provider_init::init_provider_for_validation(&ProviderChoice::Openai, None)
             .await
             .err()
-            .expect("non-Rayu provider init must fail cleanly when ENABLE_OTHER_PROVIDER=false");
+            .expect("non-Rayu provider init must fail cleanly in Rayu-only mode");
         assert!(
-            init_err.to_string().contains("ENABLE_OTHER_PROVIDER=false"),
+            init_err
+                .to_string()
+                .contains(crate::rayu::other_providers_disabled_message()),
             "unexpected init error: {init_err}"
         );
     }

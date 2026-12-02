@@ -3,12 +3,12 @@
 # installed binary and from the shared production daemon.
 #
 # Why this exists: `rayu` never loads `./.env` at runtime. Only Cargo reads it,
-# and only for ENABLE_OTHER_PROVIDER and RAYU_FALLBACK_MODEL. Every runtime
-# setting in `.env` (RAYU_API_URL, RAYU_GATEWAY_URL, RAYU_WEB_URL,
-# USE_RAYU_OAUTH, RAYU_NO_TELEMETRY, ...) reaches a process only if the shell
-# that starts it exported those variables. Running `./target/release/rayu`
-# directly therefore talks to the production endpoints no matter what `.env`
-# says, which is easy to misread as ".env was baked into the build".
+# and only for RAYU_FALLBACK_MODEL. Every runtime setting in `.env`
+# (RAYU_API_URL, RAYU_GATEWAY_URL, RAYU_WEB_URL, RAYU_NO_TELEMETRY, ...) reaches
+# a process only if the shell that starts it exported those variables. Running
+# `./target/release/rayu` directly therefore talks to the production endpoints
+# no matter what `.env` says, which is easy to misread as ".env was baked into
+# the build".
 #
 # This wrapper fixes that and keeps the run self-contained:
 #   * exports `.env` into the child process,

@@ -266,7 +266,7 @@ async fn third_party_account_rpcs_are_rejected_when_other_providers_disabled() {
             Ok(ServerEvent::Error { id, message, .. }) => {
                 assert_eq!(id, expected_id);
                 assert!(
-                    message.contains("ENABLE_OTHER_PROVIDER=false"),
+                    message.contains(crate::rayu::other_providers_disabled_message()),
                     "unexpected error for id {expected_id}: {message}"
                 );
             }

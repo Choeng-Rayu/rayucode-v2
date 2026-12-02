@@ -5,7 +5,6 @@ env:
   RAYU_CI_BUILD: "1"
   RAYU_RELEASE_BUILD: "1"
   RAYU_USE_PLAIN_CARGO: "1"
-  ENABLE_OTHER_PROVIDER: ${{ vars.ENABLE_OTHER_PROVIDER || 'false' }}
   RAYU_FALLBACK_MODEL: ${{ vars.RAYU_FALLBACK_MODEL || 'deepseek-v4.1-flash-1017-cloud' }}
   # CI builds without the local parallel-frontend rustc wrapper from .cargo/config.toml.
   CARGO_BUILD_RUSTC_WRAPPER: ""

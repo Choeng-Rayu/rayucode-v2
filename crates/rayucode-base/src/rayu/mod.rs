@@ -77,7 +77,7 @@ pub use error::{
 pub use login::{PreparedRayuLogin, RayuLoginOptions, exchange_callback_url, login};
 pub use onboarding::{has_completed_first_run_onboarding, mark_first_run_onboarding_completed};
 pub use rayucode_build_meta::{
-    DEFAULT_FALLBACK_MODEL, ENABLE_OTHER_PROVIDER, default_fallback_model, other_providers_enabled,
+    DEFAULT_FALLBACK_MODEL, default_fallback_model, other_providers_enabled,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use rayucode_build_meta::{
@@ -95,13 +95,13 @@ pub use urls::{
     account_url, api_base, api_keys_url, config_dir, gateway_base, pricing_url, web_base,
 };
 
-/// Error guidance shown whenever a non-Rayu provider is requested in a build
-/// compiled with `ENABLE_OTHER_PROVIDER=false`.
+/// Error guidance shown whenever a non-Rayu provider is requested in this
+/// Rayu-only build.
 pub fn other_providers_disabled_message() -> &'static str {
-    "Other providers are disabled in this build (ENABLE_OTHER_PROVIDER=false). Use Rayu authentication ('rayu login --provider rayu' / '/login rayu') or RAYU_API_KEY, or recompile with ENABLE_OTHER_PROVIDER=true."
+    "Only the Rayu provider is supported in this build. Use Rayu authentication ('rayu login --provider rayu' / '/login rayu') or set RAYU_API_KEY."
 }
 
-/// Returns `Err` when third-party / non-Rayu providers are disabled at compile time.
+/// Returns `Err` when third-party / non-Rayu providers are disabled.
 pub fn require_other_providers_enabled() -> anyhow::Result<()> {
     if !other_providers_enabled() {
         anyhow::bail!("{}", other_providers_disabled_message());
@@ -153,8 +153,8 @@ pub fn preferred_fallback_model() -> Option<String> {
 
 /// Whether first-install / pre-provider Rayu authentication enforcement is active.
 ///
-/// When compiled with `ENABLE_OTHER_PROVIDER=false`, Rayu authentication is always
-/// required because no other provider is available in the build.
+/// In production Rayu-only builds (`!other_providers_enabled()`), Rayu
+/// authentication is always required because no other provider is compiled in.
 ///
 /// Otherwise honors `USE_RAYU_OAUTH`: `0`/`false`/`off`/`no` disables;
 /// `1`/`true`/`yes`/`on` enables. Defaults to `true` in production binaries and

@@ -947,7 +947,7 @@ fn deferred_multiprovider_and_auth_status_respect_rayu_gate_and_config_sources()
 }
 
 #[test]
-fn enable_other_provider_false_locks_auth_and_multiprovider_to_rayu_only() {
+fn rayu_only_mode_locks_auth_and_multiprovider_to_rayu_only() {
     use crate::provider::Provider;
 
     let env = RayuTestEnv::new();
@@ -1035,7 +1035,7 @@ fn enable_other_provider_false_locks_auth_and_multiprovider_to_rayu_only() {
                 .set_model(blocked)
                 .expect_err(&format!("{blocked} must be rejected in Rayu-only mode"));
             assert!(
-                err.to_string().contains("ENABLE_OTHER_PROVIDER=false"),
+                err.to_string().contains(other_providers_disabled_message()),
                 "unexpected error for {blocked}: {err}"
             );
         }
@@ -1074,7 +1074,7 @@ fn enable_other_provider_false_locks_auth_and_multiprovider_to_rayu_only() {
 }
 
 #[tokio::test]
-async fn enable_other_provider_false_unauthenticated_completion_and_fork_never_mention_openrouter() {
+async fn rayu_only_mode_unauthenticated_completion_and_fork_never_mention_openrouter() {
     use crate::provider::Provider;
 
     let env = RayuTestEnv::new();

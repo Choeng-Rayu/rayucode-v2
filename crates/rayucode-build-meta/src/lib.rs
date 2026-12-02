@@ -30,12 +30,6 @@ pub const UPDATE_SEMVER: &str = env!("RAYU_UPDATE_SEMVER");
 pub const CHANGELOG: &str = env!("RAYU_CHANGELOG");
 /// Compile-time root crate package version.
 pub const PKG_VERSION: &str = env!("RAYU_PKG_VERSION");
-/// Compile-time switch controlling whether non-Rayu providers are enabled.
-///
-/// Resolved at build time from `ENABLE_OTHER_PROVIDER` (process env takes precedence over
-/// workspace `.env`, defaulting to `true`).
-pub const ENABLE_OTHER_PROVIDER: bool =
-    matches!(env!("RAYU_ENABLE_OTHER_PROVIDER").as_bytes(), b"true");
 /// Compile-time preferred Ctrl+Y / failover fallback model.
 ///
 /// Resolved at build time from `RAYU_FALLBACK_MODEL` (process env takes precedence over
@@ -67,13 +61,12 @@ fn is_test_harness_exe() -> bool {
     })
 }
 
-/// Returns whether non-Rayu providers are enabled for this build.
+/// Returns whether non-Rayu providers are enabled.
 ///
-/// In production binaries this returns the compile-time constant [`ENABLE_OTHER_PROVIDER`].
-/// In Cargo unit-test harness executables (`target/<profile>/deps/*`), it defaults to `true`
-/// unless explicitly scoped with [`scoped_other_providers_enabled_for_tests`] so existing
-/// multi-provider unit tests remain independent of the developer's local `.env`, while spawned
-/// `rayu` binaries still observe [`ENABLE_OTHER_PROVIDER`].
+/// Production binaries are unconditionally Rayu-only (`false`).
+/// In Cargo unit-test harness executables (`target/<profile>/deps/*`), this defaults to `true`
+/// unless scoped with [`scoped_other_providers_enabled_for_tests`] so legacy unit tests remain
+/// runnable while spawned `rayu` binaries always enforce Rayu-only mode.
 pub fn other_providers_enabled() -> bool {
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -84,7 +77,7 @@ pub fn other_providers_enabled() -> bool {
             return true;
         }
     }
-    ENABLE_OTHER_PROVIDER
+    false
 }
 
 /// RAII guard restoring the previous thread-local `other_providers_enabled` test override on drop.

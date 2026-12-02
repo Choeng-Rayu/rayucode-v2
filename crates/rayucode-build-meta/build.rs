@@ -127,15 +127,6 @@ fn main() {
 
     let dotenv_path = repo_root.join(".env");
     let dotenv_contents = fs::read_to_string(&dotenv_path).ok();
-    let env_enable_other_provider = std::env::var("ENABLE_OTHER_PROVIDER").ok();
-    let (enable_other_provider, enable_other_provider_warning) =
-        build_inputs::resolve_enable_other_provider(
-            env_enable_other_provider.as_deref(),
-            dotenv_contents.as_deref(),
-        );
-    if let Some(warning) = enable_other_provider_warning {
-        println!("cargo:warning={warning}");
-    }
     let env_fallback_model = std::env::var("RAYU_FALLBACK_MODEL").ok();
     let default_fallback_model = build_inputs::resolve_fallback_model(
         env_fallback_model.as_deref(),
@@ -153,14 +144,6 @@ fn main() {
     println!("cargo:rustc-env=RAYU_GIT_TAG={}", git_tag);
     println!("cargo:rustc-env=RAYU_CHANGELOG={}", changelog);
     println!("cargo:rustc-env=RAYU_PKG_VERSION={}", pkg_version);
-    println!(
-        "cargo:rustc-env=RAYU_ENABLE_OTHER_PROVIDER={}",
-        if enable_other_provider {
-            "true"
-        } else {
-            "false"
-        }
-    );
     println!(
         "cargo:rustc-env=RAYU_FALLBACK_MODEL={}",
         default_fallback_model
@@ -207,7 +190,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RAYU_BUILD_GIT_DATE");
     println!("cargo:rerun-if-env-changed=RAYU_BUILD_GIT_DIRTY");
     println!("cargo:rerun-if-env-changed=RAYU_BUILD_GIT_TAG");
-    println!("cargo:rerun-if-env-changed=ENABLE_OTHER_PROVIDER");
     println!("cargo:rerun-if-env-changed=RAYU_FALLBACK_MODEL");
     if dotenv_path.exists() {
         println!("cargo:rerun-if-changed={}", dotenv_path.display());

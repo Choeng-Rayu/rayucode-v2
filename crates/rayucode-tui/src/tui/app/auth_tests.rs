@@ -1081,7 +1081,7 @@ fn rayu_auth_gate_forces_rayu_onboarding_and_blocks_esc_3p_and_turns() -> anyhow
 }
 
 #[test]
-fn enable_other_provider_false_hides_third_party_providers_across_tui() -> anyhow::Result<()> {
+fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()> {
     with_temp_rayu_home(|| {
         let _rayu_dir = RayuConfigDirGuard::new();
         let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
@@ -1118,14 +1118,14 @@ fn enable_other_provider_false_hides_third_party_providers_across_tui() -> anyho
             crate::tui::PickerAction::Logout(provider) if provider.id == "rayu"
         ));
 
-        // /login openai is blocked with ENABLE_OTHER_PROVIDER=false message.
+        // /login openai is blocked with the Rayu-only error message.
         app.input = "/login openai".to_string();
         app.submit_input();
-        assert!(
-            app.display_messages
-                .last()
-                .is_some_and(|m| m.role == "error" && m.content.contains("ENABLE_OTHER_PROVIDER=false"))
-        );
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.role == "error"
+                && m.content
+                    .contains(crate::rayu::other_providers_disabled_message())
+        }));
 
         // /login rayu-api opens Rayu API key entry directly.
         app.input = "/login rayu-api".to_string();
@@ -1197,11 +1197,11 @@ fn enable_other_provider_false_hides_third_party_providers_across_tui() -> anyho
         // /reset command itself is rejected in Rayu-only mode.
         app.input = "/reset".to_string();
         app.submit_input();
-        assert!(
-            app.display_messages
-                .last()
-                .is_some_and(|m| m.role == "error" && m.content.contains("ENABLE_OTHER_PROVIDER=false"))
-        );
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.role == "error"
+                && m.content
+                    .contains(crate::rayu::other_providers_disabled_message())
+        }));
 
         // Empty /usage card mentions Rayu only (never claude/openai).
         let usage_cards = app.usage_cards(&[], false, 0, 0, false);
@@ -1218,11 +1218,11 @@ fn enable_other_provider_false_hides_third_party_providers_across_tui() -> anyho
                 label: "work".to_string(),
             },
         );
-        assert!(
-            app.display_messages
-                .last()
-                .is_some_and(|m| m.role == "error" && m.content.contains("ENABLE_OTHER_PROVIDER=false"))
-        );
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.role == "error"
+                && m.content
+                    .contains(crate::rayu::other_providers_disabled_message())
+        }));
         super::auth_account_commands::execute_account_command_local(
             &mut app,
             super::auth_types::AccountCommand::Remove {
@@ -1230,11 +1230,11 @@ fn enable_other_provider_false_hides_third_party_providers_across_tui() -> anyho
                 label: "work".to_string(),
             },
         );
-        assert!(
-            app.display_messages
-                .last()
-                .is_some_and(|m| m.role == "error" && m.content.contains("ENABLE_OTHER_PROVIDER=false"))
-        );
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.role == "error"
+                && m.content
+                    .contains(crate::rayu::other_providers_disabled_message())
+        }));
 
         // Typing `/login` opens an inline preview showing ONLY Rayu options.
         app.set_input_for_test("/login");
@@ -1331,7 +1331,7 @@ fn enable_other_provider_false_hides_third_party_providers_across_tui() -> anyho
         );
         app.pending_login = None;
 
-        // `/usage openai` and `/auth doctor openai` are rejected with ENABLE_OTHER_PROVIDER=false,
+        // `/usage openai` and `/auth doctor openai` are rejected in Rayu-only mode,
         // and review/judge one-shot override never falls back to OpenAI.
         assert_eq!(
             super::commands_review::preferred_one_shot_review_override(),
@@ -1339,18 +1339,17 @@ fn enable_other_provider_false_hides_third_party_providers_across_tui() -> anyho
         );
         app.input = "/usage openai".to_string();
         app.submit_input();
-        assert!(
-            app.display_messages
-                .last()
-                .is_some_and(|m| m.role == "error" && m.content.contains("ENABLE_OTHER_PROVIDER=false"))
-        );
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.role == "error"
+                && m.content
+                    .contains(crate::rayu::other_providers_disabled_message())
+        }));
         app.input = "/auth doctor openai".to_string();
         app.submit_input();
-        assert!(
-            app.display_messages
-                .last()
-                .is_some_and(|m| m.content.contains("ENABLE_OTHER_PROVIDER=false"))
-        );
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.content
+                .contains(crate::rayu::other_providers_disabled_message())
+        }));
 
         Ok(())
     })
