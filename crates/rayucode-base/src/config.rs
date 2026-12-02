@@ -1019,9 +1019,6 @@ impl ToolConfig {
                     "edit",
                     "apply_patch",
                     "agentgrep",
-                    "ls",
-                    "glob",
-                    "grep",
                     "todo",
                     "batch",
                     "bg",
@@ -1049,7 +1046,6 @@ impl ToolConfig {
                     "edit",
                     "apply_patch",
                     "agentgrep",
-                    "ls",
                     "batch",
                     "mcp",
                 ]
@@ -1059,18 +1055,10 @@ impl ToolConfig {
             )
         } else if matches!(profile.as_str(), "minimal" | "lite" | "small") {
             Some(
-                [
-                    "bash",
-                    "read",
-                    "write",
-                    "edit",
-                    "apply_patch",
-                    "agentgrep",
-                    "ls",
-                ]
-                .into_iter()
-                .map(|name| name.to_string())
-                .collect(),
+                ["bash", "read", "write", "edit", "apply_patch", "agentgrep"]
+                    .into_iter()
+                    .map(|name| name.to_string())
+                    .collect(),
             )
         } else {
             None

@@ -797,6 +797,29 @@ fn tool_config_minimal_profile_allows_core_coding_tools() {
 }
 
 #[test]
+fn tool_profiles_use_canonical_file_search_names() {
+    for profile in ["coding", "acp", "minimal"] {
+        let config = ToolConfig {
+            profile: profile.into(),
+            ..ToolConfig::default()
+        };
+        let names = config.allowed_tools().unwrap();
+        assert!(names.contains("agentgrep"), "{profile}");
+        for legacy in ["ls", "glob", "grep"] {
+            assert!(!names.contains(legacy), "{profile} contains {legacy}");
+        }
+    }
+    let config = ToolConfig {
+        enabled: vec!["grep".into()],
+        ..ToolConfig::default()
+    };
+    assert_eq!(
+        config.allowed_tools().unwrap(),
+        std::collections::HashSet::from(["agentgrep".into()]),
+    );
+}
+
+#[test]
 fn tool_config_explicit_enabled_and_disabled_lists_compose() {
     let cfg = ToolConfig {
         enabled: vec![
