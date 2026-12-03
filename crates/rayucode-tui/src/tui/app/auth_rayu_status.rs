@@ -5,7 +5,9 @@ impl App {
     /// card fetched from the gateway in the background. No tier or billing
     /// copy — Rayu accounts are plan + credits.
     pub(in crate::tui::app) fn show_rayu_status(&mut self) {
-        let session = crate::rayu::read_session();
+        let session = crate::rayu::has_usable_session()
+            .then(crate::rayu::read_session)
+            .flatten();
         let has_api_key = crate::rayu::has_api_key();
 
         let mut message = String::from("Rayu Account Status\n\n");

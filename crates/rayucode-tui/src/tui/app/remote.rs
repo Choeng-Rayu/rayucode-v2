@@ -1022,6 +1022,30 @@ pub(super) async fn handle_bus_event(
             }
             true
         }
+        Ok(BusEvent::AuthInvalidated { provider }) => {
+            if crate::tui::is_ssh_remote() {
+                return true;
+            }
+            crate::auth::AuthStatus::invalidate_cache();
+            app.invalidate_model_picker_cache();
+            if !crate::rayu::other_providers_enabled() && !crate::rayu::has_credentials() {
+                app.remote_model_options.clear();
+                app.remote_available_entries.clear();
+                app.remote_provider_model = None;
+            }
+            let provider_hint = provider
+                .as_deref()
+                .and_then(auth_provider_hint_for_login_provider);
+            if let Err(error) = remote
+                .notify_auth_changed_event(provider_hint, None, false)
+                .await
+            {
+                crate::logging::warn(&format!(
+                    "Failed to notify server about auth logout: {error}"
+                ));
+            }
+            true
+        }
         Ok(BusEvent::OnboardingModelValidated(result)) => {
             app.handle_onboarding_model_validated(result)
         }

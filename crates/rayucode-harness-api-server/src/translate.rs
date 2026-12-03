@@ -1255,6 +1255,9 @@ impl BridgeState {
                 {
                     return Self::error_reply(api_id, ErrorCode::Internal, &message);
                 }
+                if provider == "rayu" {
+                    rayucode_base::rayu::sync_after_api_key_file_update(configured);
+                }
                 let id = self.legacy_id();
                 self.pending_simple.push((
                     id,

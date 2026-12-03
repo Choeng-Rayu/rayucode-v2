@@ -296,6 +296,13 @@ pub(crate) enum Command {
         api_key_env: Option<String>,
     },
 
+    /// Log out of Rayu (clear local session, saved API key, and cached catalogs)
+    Logout {
+        /// Optional provider target (`rayu` clears session + saved API key; `rayu-api` clears only saved RAYU_API_KEY).
+        #[arg(value_enum, id = "logout_provider", value_name = "PROVIDER")]
+        provider: Option<ProviderChoice>,
+    },
+
     /// Log in to and manage your Rayu account
     Account {
         #[command(subcommand)]

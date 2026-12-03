@@ -445,7 +445,9 @@ pub(crate) fn resolve_auth_test_targets(
         && !all_configured
         && !matches!(
             choice,
-            super::provider_init::ProviderChoice::Auto | super::provider_init::ProviderChoice::Rayu
+            super::provider_init::ProviderChoice::Auto
+                | super::provider_init::ProviderChoice::Rayu
+                | super::provider_init::ProviderChoice::RayuApi
         )
     {
         crate::rayu::require_other_providers_enabled()?;

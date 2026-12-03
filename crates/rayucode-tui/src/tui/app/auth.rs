@@ -192,16 +192,23 @@ impl App {
     }
 
     pub(super) fn show_interactive_login(&mut self) {
-        if self.rayu_gate_show_login() {
+        if crate::rayu::other_providers_enabled()
+            && self.display_messages.is_empty()
+            && self.rayu_gate_show_login()
+        {
             return;
         }
         crate::telemetry::record_setup_step_once("login_picker_opened");
         self.open_login_picker_inline();
-        self.set_status_notice(if crate::rayu::other_providers_enabled() {
-            "Login: choose a provider"
-        } else {
-            "Login: choose Rayu account or API key"
-        });
+        self.set_status_notice(
+            if crate::rayu::other_providers_enabled()
+                && !super::onboarding_flow::rayu_auth_gate_active_in_tui()
+            {
+                "Login: choose a provider"
+            } else {
+                "Login: choose Rayu account or API key"
+            },
+        );
     }
 
     pub(super) fn show_interactive_logout(&mut self) {
@@ -305,6 +312,10 @@ impl App {
         match result {
             Ok(message) => {
                 crate::auth::AuthStatus::invalidate_cache();
+                self.invalidate_model_picker_cache();
+                Bus::global().publish(BusEvent::AuthInvalidated {
+                    provider: Some(provider.id.to_string()),
+                });
                 self.push_display_message(DisplayMessage::system(message));
                 self.set_status_notice(format!("Logout: {}", provider.display_name));
             }
@@ -425,6 +436,8 @@ impl App {
         }
 
         crate::auth::AuthStatus::invalidate_cache();
+        self.invalidate_model_picker_cache();
+        Bus::global().publish(BusEvent::AuthInvalidated { provider: None });
 
         let message = if summary.is_empty() {
             "No automated logins to clear.".to_string()
@@ -573,11 +586,18 @@ impl App {
         self.start_claude_login_for_account(&label);
     }
 
+    pub(super) fn abort_rayu_oauth_login_task(&mut self) {
+        if let Some(handle) = self.rayu_oauth_login_task.take() {
+            handle.abort();
+        }
+    }
+
     /// Rayu account sign-in through the shared loopback flow
     /// (`rayucode_base::rayu::login`). The browser path opens `{web}/cli-login`
     /// and waits for the 127.0.0.1 callback; the headless path prints the
     /// login URL guidance and accepts a pasted callback URL instead.
     pub(super) fn start_rayu_login(&mut self) {
+        self.abort_rayu_oauth_login_task();
         let headless = crate::auth::browser_suppressed(false);
         if headless {
             self.push_display_message(DisplayMessage::system(format!(
@@ -613,10 +633,11 @@ impl App {
         )));
         self.set_status_notice("Rayu account: waiting for browser sign-in");
         self.begin_pending_login(PendingLogin::Rayu);
-        handle.spawn(async move {
+        let task = handle.spawn(async move {
             let result = prepared.wait_and_exchange().await;
             super::App::publish_rayu_oauth_login_result(result, false);
         });
+        self.rayu_oauth_login_task = Some(task.abort_handle());
     }
 
     /// Headless completion: exchange a pasted callback URL. The backend
@@ -659,17 +680,54 @@ impl App {
         self.set_status_notice("Rayu account management");
     }
 
+    fn clear_pending_rayu_login(&mut self) {
+        self.abort_rayu_oauth_login_task();
+        if self
+            .pending_login
+            .as_ref()
+            .and_then(PendingLogin::telemetry_context)
+            .is_some_and(|(provider, _)| provider == "rayu")
+        {
+            self.pending_login = None;
+        }
+    }
+
+    fn remaining_rayu_api_key_logout_note() -> Option<&'static str> {
+        if crate::rayu::has_env_api_key() {
+            Some(
+                "\n\nNote: RAYU_API_KEY is still set in your shell environment; unset it to stop using it.",
+            )
+        } else if crate::rayu::has_api_key() {
+            Some(
+                "\n\nNote: RAYU_API_KEY is still present in read-only ~/.rayu/providers.json; remove it there to stop using it.",
+            )
+        } else {
+            None
+        }
+    }
+
     pub(super) fn start_rayu_account_logout(&mut self) {
+        self.clear_pending_rayu_login();
         self.set_status_notice("Rayu account: logging out");
-        let configured = crate::rayu::has_credentials();
+        let configured = crate::rayu::has_credentials()
+            || crate::rayu::read_session().is_some()
+            || crate::rayu::has_saved_api_key();
         match crate::rayu::logout() {
             Ok(()) => {
                 crate::auth::AuthStatus::invalidate_cache();
-                self.push_display_message(DisplayMessage::system(if configured {
-                    "Rayu Account Logout\n\nThe local session, API-key state, and Rayu caches were securely cleared.".to_string()
+                self.invalidate_model_picker_cache();
+                Bus::global().publish(BusEvent::AuthInvalidated {
+                    provider: Some("rayu".to_string()),
+                });
+                let mut body = if configured {
+                    "Rayu Account Logout\n\nThe local session, saved API key, and Rayu caches were securely cleared.".to_string()
                 } else {
                     "Rayu Account Logout\n\nNo local credential was present. Local account cache is clear.".to_string()
-                }));
+                };
+                if let Some(note) = Self::remaining_rayu_api_key_logout_note() {
+                    body.push_str(note);
+                }
+                self.push_display_message(DisplayMessage::system(body));
                 self.set_status_notice("Rayu account logout complete");
             }
             Err(error) => {
@@ -677,6 +735,43 @@ impl App {
                     "Rayu Account Logout\n\nFailed to securely clear local credentials: {error}"
                 )));
                 self.set_status_notice("Rayu logout failed");
+            }
+        }
+    }
+
+    pub(super) fn start_rayu_api_key_logout(&mut self) {
+        self.clear_pending_rayu_login();
+        self.set_status_notice("Rayu API key: clearing");
+        let had_saved_key = crate::rayu::has_saved_api_key();
+        let has_session = crate::rayu::has_usable_session();
+        match crate::rayu::logout_api_key() {
+            Ok(()) => {
+                crate::auth::AuthStatus::invalidate_cache();
+                self.invalidate_model_picker_cache();
+                Bus::global().publish(BusEvent::AuthInvalidated {
+                    provider: Some("rayu".to_string()),
+                });
+                let mut body = if had_saved_key {
+                    "Rayu API Key Logout\n\nCleared the saved RAYU_API_KEY and cached Rayu API-key state.".to_string()
+                } else {
+                    "Rayu API Key Logout\n\nNo saved RAYU_API_KEY was found in rayu.env.".to_string()
+                };
+                if has_session {
+                    body.push_str(
+                        "\n\nYour Rayu account session is still active. Run /logout rayu to sign out of it too.",
+                    );
+                }
+                if let Some(note) = Self::remaining_rayu_api_key_logout_note() {
+                    body.push_str(note);
+                }
+                self.push_display_message(DisplayMessage::system(body));
+                self.set_status_notice("Rayu API key cleared");
+            }
+            Err(error) => {
+                self.push_display_message(DisplayMessage::error(format!(
+                    "Rayu API Key Logout\n\nFailed to clear saved RAYU_API_KEY: {error}"
+                )));
+                self.set_status_notice("Rayu API key logout failed");
             }
         }
     }
@@ -1722,10 +1817,16 @@ impl App {
     pub(super) fn handle_login_input(&mut self, pending: PendingLogin, input: String) {
         let trimmed = input.trim();
         if trimmed == "/cancel" {
-            if matches!(&pending, PendingLogin::Exchanging { .. }) {
+            if matches!(
+                &pending,
+                PendingLogin::Exchanging { .. } | PendingLogin::RayuApiKeyValidating
+            ) {
                 self.set_status_notice("Login exchange is running. Wait for completion.");
                 self.pending_login = Some(pending);
                 return;
+            }
+            if matches!(&pending, PendingLogin::Rayu | PendingLogin::RayuCallback) {
+                self.abort_rayu_oauth_login_task();
             }
             // Signal the Muse subscription background task (if any) and drop
             // its credential slot: no late progress, error, or approval event
@@ -1787,6 +1888,12 @@ impl App {
             PendingLogin::Exchanging { provider } => {
                 self.set_status_notice("Login only: exchanging credentials, input not sent to AI");
                 self.pending_login = Some(PendingLogin::Exchanging { provider });
+            }
+            PendingLogin::RayuApiKeyValidating => {
+                self.set_status_notice(
+                    "Login only: validating Rayu API key, input not sent to AI",
+                );
+                self.pending_login = Some(PendingLogin::RayuApiKeyValidating);
             }
             PendingLogin::Remote => {
                 // SSH input must never fall through to laptop credential handlers.
@@ -3056,6 +3163,9 @@ impl App {
         // slot can never switch the provider.
         if self.take_muse_subscription_approval(&login) {
             return;
+        }
+        if login.provider == "rayu" {
+            self.rayu_oauth_login_task = None;
         }
         crate::auth::AuthStatus::invalidate_cache();
         crate::logging::event_info(

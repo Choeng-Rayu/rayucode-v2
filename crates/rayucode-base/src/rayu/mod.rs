@@ -65,9 +65,10 @@ pub use api::{
     fetch_credits, fetch_entitlements, fetch_me, gateway_credential, has_credentials,
 };
 pub use apikey::{
-    ApiKeyVerdict, api_key_verdict_message, clear_apikey_state, clear_saved_api_key,
-    configured_api_key, ensure_api_key_validated_once, has_api_key, has_validated_api_key,
-    relaunch_api_key_issue, save_api_key, validate_api_key,
+    ApiKeyVerdict, activate_api_key, api_key_verdict_message, clear_apikey_state,
+    clear_saved_api_key, configured_api_key, ensure_api_key_validated_once, has_api_key,
+    has_env_api_key, has_saved_api_key, has_validated_api_key, logout_api_key,
+    relaunch_api_key_issue, save_api_key, sync_after_api_key_file_update, validate_api_key,
 };
 pub use error::{
     ParsedRayuError, RAYU_LIMIT_HEADER, RayuAuthKind, RayuErrorContext, RayuErrorKind,
@@ -94,6 +95,15 @@ pub use session::{
 pub use urls::{
     account_url, api_base, api_keys_url, config_dir, gateway_base, pricing_url, web_base,
 };
+
+/// Whether a login/logout provider argument explicitly targets the Rayu API
+/// key (`RAYU_API_KEY`) flow rather than Rayu browser OAuth.
+pub fn is_rayu_api_key_alias(arg: &str) -> bool {
+    matches!(
+        arg.trim().to_ascii_lowercase().as_str(),
+        "rayu-api" | "rayu-key" | "rayu-apikey" | "api-key"
+    )
+}
 
 /// Error guidance shown whenever a non-Rayu provider is requested in this
 /// Rayu-only build.

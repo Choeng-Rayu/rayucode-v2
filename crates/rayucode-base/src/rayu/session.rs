@@ -202,23 +202,10 @@ pub fn has_usable_session() -> bool {
     !session.refresh_token.is_empty()
 }
 
-/// Sign out of the running product: remove its session and every cached
-/// artifact that belongs to the signed-in account, so nothing leaks into the
-/// next account's view. Best-effort per artifact; the session removal is the
-/// one hard guarantee.
-///
-/// Only the CLI also clears the saved `RAYU_API_KEY` (its historical
-/// behavior). The key is shared by every product, so a VS Code or Desktop
-/// sign-out must leave it, and the other products' sign-ins, untouched.
-pub fn logout() -> anyhow::Result<()> {
-    clear_session();
-    if Product::current() == Product::Cli
-        && let Err(err) = super::apikey::clear_saved_api_key()
-    {
-        crate::logging::warn(&format!(
-            "Could not clear saved Rayu API key during logout: {err}"
-        ));
-    }
+/// Remove account-scoped caches (entitlements, feature usage, and endpoint-
+/// scoped Rayu model catalog caches) so a logout or credential switch never
+/// leaks stale account/catalog state into the next credential.
+pub(super) fn clear_account_caches() {
     // Account-scoped caches in the shared Rayu config dir.
     let dir = config_dir();
     for name in ["rayu-entitlements.json", "rayu-feature-usage.json"] {
@@ -240,6 +227,26 @@ pub fn logout() -> anyhow::Result<()> {
             }
         }
     }
+}
+
+/// Sign out of the running product: remove its session and every cached
+/// artifact that belongs to the signed-in account, so nothing leaks into the
+/// next account's view. Best-effort per artifact; the session removal is the
+/// one hard guarantee.
+///
+/// Only the CLI also clears the saved `RAYU_API_KEY` (its historical
+/// behavior). The key is shared by every product, so a VS Code or Desktop
+/// sign-out must leave it, and the other products' sign-ins, untouched.
+pub fn logout() -> anyhow::Result<()> {
+    clear_session();
+    if Product::current() == Product::Cli
+        && let Err(err) = super::apikey::clear_saved_api_key()
+    {
+        crate::logging::warn(&format!(
+            "Could not clear saved Rayu API key during logout: {err}"
+        ));
+    }
+    clear_account_caches();
     crate::auth::AuthStatus::invalidate_cache();
     Ok(())
 }

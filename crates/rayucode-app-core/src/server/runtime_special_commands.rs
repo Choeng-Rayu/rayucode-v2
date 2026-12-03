@@ -284,6 +284,45 @@ fn logout(args: &[String]) -> Result<(Value, String)> {
         [name, confirmation] if confirmation == "confirm" => (name.as_str(), true),
         _ => bail!("Usage: `/logout <provider> confirm`. Nothing was removed."),
     };
+    if crate::rayu::is_rayu_api_key_alias(name) {
+        if !confirmed {
+            return Ok((
+                json!({"confirmation_required": true, "provider": "rayu-api", "scope": "runtime host"}),
+                "To remove the saved Rayu API key stored by Rayu on the attached runtime host, run `/logout rayu-api confirm`. Other apps' credentials, Rayu OAuth sessions, and externally supplied environment keys are not revoked. No credential was removed.".into(),
+            ));
+        }
+        let had_saved_api_key = crate::rayu::has_saved_api_key();
+        let mut cleared_api_key = false;
+        let mut errors = Vec::new();
+        match crate::rayu::logout_api_key() {
+            Ok(()) => {
+                if had_saved_api_key {
+                    if crate::rayu::has_saved_api_key() {
+                        errors.push(
+                            "Saved API-key removal failed: RAYU_API_KEY is still present in rayu.env".into(),
+                        );
+                    } else {
+                        cleared_api_key = true;
+                    }
+                }
+            }
+            Err(error) => errors.push(format!("Saved API-key removal failed: {error}")),
+        }
+        crate::auth::AuthStatus::invalidate_cached_status();
+        let data = json!({"provider": "rayu-api", "scope": "runtime host", "removed_oauth_accounts": 0,
+            "saved_api_key_cleared": cleared_api_key, "cleared": errors.is_empty(), "errors": errors, "live_provider_reloaded": false,
+            "external_credentials_revoked": false});
+        let mut message = format!(
+            "Rayu API Key stored credential cleanup: removed 0 Rayu-managed OAuth account(s); saved API key cleared: {cleared_api_key}. Existing provider instances may still hold in-memory credentials until reconnect/reinitialization. External credentials and upstream tokens were not revoked."
+        );
+        if !errors.is_empty() {
+            message.push_str(&format!(
+                "\n\nCleanup was only partially successful:\n{}",
+                errors.join("\n")
+            ));
+        }
+        return Ok((data, message));
+    }
     let provider = resolve_login_provider(name)
         .with_context(|| format!("Unknown provider `{name}`. Nothing was removed."))?;
     let supported = matches!(
@@ -324,28 +363,17 @@ fn logout(args: &[String]) -> Result<(Value, String)> {
             Ok(()) => cleared_api_key = true,
             Err(error) => errors.push(format!("Saved API-key removal failed: {error}")),
         };
-    let has_saved_rayu_api_key = || {
-        let prefix = format!("{}=", crate::rayu::RAYU_API_KEY_ENV);
-        crate::storage::app_config_dir()
-            .ok()
-            .and_then(|dir| std::fs::read_to_string(dir.join("rayu.env")).ok())
-            .is_some_and(|content| {
-                content.lines().any(|line| {
-                    line.trim_start()
-                        .strip_prefix(&prefix)
-                        .is_some_and(|value| !value.trim().is_empty())
-                })
-            })
-    };
     match provider.target {
         LoginProviderTarget::Rayu => {
             let had_session = crate::rayu::session_path().exists();
-            let had_saved_api_key = has_saved_rayu_api_key();
+            let had_saved_api_key = crate::rayu::has_saved_api_key();
+            let clears_shared_api_key =
+                rayucode_core::product::Product::current() == rayucode_core::product::Product::Cli;
             match crate::rayu::logout() {
                 Ok(()) => {
                     removed_oauth_accounts = usize::from(had_session);
-                    if had_saved_api_key {
-                        if has_saved_rayu_api_key() {
+                    if clears_shared_api_key && had_saved_api_key {
+                        if crate::rayu::has_saved_api_key() {
                             errors.push(
                                 "Saved API-key removal failed: RAYU_API_KEY is still present in rayu.env".into(),
                             );
@@ -3093,6 +3121,33 @@ endpoint = \"https://example.invalid\"
         assert_eq!(second_data["removed_oauth_accounts"], 0);
         assert_eq!(second_data["saved_api_key_cleared"], false);
         assert_eq!(second_data["errors"].as_array().map(Vec::len), Some(0));
+
+        // `/logout rayu-api` requires confirmation and clears ONLY the saved API key,
+        // leaving a separate OAuth session untouched.
+        crate::rayu::write_session(&session).unwrap();
+        let env_path = crate::rayu::save_api_key("rayu_sk_live_api_only_logout").unwrap();
+        std::fs::write(temp.path().join("rayu-apikey-state.json"), "{}").unwrap();
+
+        let (api_prompt, api_prompt_msg) = logout(&["rayu-api".into()]).unwrap();
+        assert_eq!(api_prompt["confirmation_required"], true);
+        assert_eq!(api_prompt["provider"], "rayu-api");
+        assert!(api_prompt_msg.contains("/logout rayu-api confirm"));
+        assert!(crate::rayu::has_saved_api_key());
+
+        let (api_cleared, _) = logout(&["rayu-api".into(), "confirm".into()]).unwrap();
+        assert_eq!(api_cleared["provider"], "rayu-api");
+        assert_eq!(api_cleared["cleared"], true);
+        assert_eq!(api_cleared["removed_oauth_accounts"], 0);
+        assert_eq!(api_cleared["saved_api_key_cleared"], true);
+        assert!(!crate::rayu::has_saved_api_key());
+        assert!(!temp.path().join("rayu-apikey-state.json").exists());
+        assert!(
+            !env_path.exists()
+                || !std::fs::read_to_string(&env_path)
+                    .unwrap()
+                    .contains("RAYU_API_KEY=")
+        );
+        assert!(crate::rayu::has_usable_session());
     }
 
     #[tokio::test]

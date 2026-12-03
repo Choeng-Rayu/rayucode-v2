@@ -332,17 +332,8 @@ fn apply_effects(
                 *apikey_task = Some(tokio::spawn(async move {
                     let verdict = rayu::validate_api_key(&key).await;
                     let save_error = if verdict == ApiKeyVerdict::Valid {
-                        if !rayu::has_usable_session() {
-                            rayu::clear_session();
-                        }
-                        match rayu::save_api_key(&key) {
-                            Ok(_) => {
-                                if std::env::var_os(rayu::RAYU_API_KEY_ENV).is_some() {
-                                    crate::env::set_var(rayu::RAYU_API_KEY_ENV, &key);
-                                }
-                                crate::auth::AuthStatus::invalidate_cache();
-                                None
-                            }
+                        match rayu::activate_api_key(&key) {
+                            Ok(_) => None,
                             Err(err) => Some(format!("Could not save Rayu API key: {err}")),
                         }
                     } else {

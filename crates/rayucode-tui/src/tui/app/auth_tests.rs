@@ -1106,16 +1106,20 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
             crate::tui::PickerAction::LoginRayuApiKey
         ));
 
-        // /logout inline picker shows ONLY Rayu (no "All providers" or 3P providers).
+        // /logout inline picker shows ONLY Rayu + Rayu API Key (no "All providers" or 3P providers).
         app.open_logout_picker_inline();
         let logout_picker = app
             .inline_interactive_state
             .as_ref()
             .expect("logout picker should open");
-        assert_eq!(logout_picker.entries.len(), 1);
+        assert_eq!(logout_picker.entries.len(), 2);
         assert!(matches!(
             logout_picker.entries[0].action,
             crate::tui::PickerAction::Logout(provider) if provider.id == "rayu"
+        ));
+        assert!(matches!(
+            logout_picker.entries[1].action,
+            crate::tui::PickerAction::LogoutRayuApiKey
         ));
 
         // /login openai is blocked with the Rayu-only error message.
@@ -1350,6 +1354,329 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
             m.content
                 .contains(crate::rayu::other_providers_disabled_message())
         }));
+
+        Ok(())
+    })
+}
+
+#[test]
+fn login_rayu_api_live_preview_enter_never_launches_browser_oauth() -> anyhow::Result<()> {
+    with_temp_rayu_home(|| {
+        let _rayu_dir = RayuConfigDirGuard::new();
+        let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
+        // Seed an active OAuth session so Rayu [0] is also "active" — previously
+        // the fuzzy preview matcher still picked Rayu [0] ("API key / CLI") and
+        // opened browser OAuth when the user typed `/login rayu-api` + Enter.
+        crate::rayu::write_session(&crate::rayu::RayuSession {
+            access_token: "existing-oauth-jwt".into(),
+            refresh_token: "existing-oauth-refresh".into(),
+            expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            user: crate::rayu::RayuSessionUser {
+                id: 1,
+                email: Some("user@example.invalid".into()),
+                display_name: Some("User".into()),
+                avatar_url: None,
+                role: "user".into(),
+            },
+        })?;
+        crate::auth::AuthStatus::invalidate_cache();
+
+        let mut app = crate::tui::app::tests::create_test_app();
+
+        // Entry [0] (Rayu OAuth) must NOT claim "API key / CLI" in its metadata.
+        app.open_login_picker_inline();
+        let picker = app.inline_interactive_state.as_ref().unwrap();
+        assert_eq!(picker.entries.len(), 2);
+        let oauth_opt = picker.entries[0].options.first().unwrap();
+        assert_eq!(oauth_opt.provider, "OAuth");
+        assert!(
+            !oauth_opt.detail.to_ascii_lowercase().contains("api key"),
+            "Rayu OAuth row must not advertise API key: {}",
+            oauth_opt.detail
+        );
+        app.inline_interactive_state = None;
+
+        for alias in ["rayu-api", "rayu-key", "rayu-apikey", "api-key"] {
+            // Path A: live preview key handler (real TUI key loop when typing `/login <alias>` + Enter).
+            app.pending_login = None;
+            app.inline_interactive_state = None;
+            app.set_input_for_test(&format!("/login {alias}"));
+            app.sync_model_picker_preview_from_input();
+            let preview = app
+                .inline_interactive_state
+                .as_ref()
+                .expect("login preview should be open");
+            assert_eq!(preview.filtered.len(), 1, "alias `{alias}` must match only Rayu API Key");
+            assert!(matches!(
+                preview.entries[preview.filtered[0]].action,
+                crate::tui::PickerAction::LoginRayuApiKey
+            ));
+            let handled = app.handle_inline_interactive_preview_key(
+                &crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )?;
+            assert!(handled);
+            assert!(
+                matches!(
+                    &app.pending_login,
+                    Some(super::auth_types::PendingLogin::ApiKeyProfile {
+                        provider_id,
+                        key_name,
+                        ..
+                    }) if provider_id == "rayu" && key_name == "RAYU_API_KEY"
+                ),
+                "preview Enter for `/login {alias}` opened wrong login state: {:?}",
+                app.pending_login
+            );
+
+            // Path B: submit_input() -> activate_picker_from_preview().
+            app.pending_login = None;
+            app.inline_interactive_state = None;
+            app.set_input_for_test(&format!("/login {alias}"));
+            app.sync_model_picker_preview_from_input();
+            app.submit_input();
+            assert!(
+                matches!(
+                    &app.pending_login,
+                    Some(super::auth_types::PendingLogin::ApiKeyProfile {
+                        provider_id,
+                        key_name,
+                        ..
+                    }) if provider_id == "rayu" && key_name == "RAYU_API_KEY"
+                ),
+                "submit_input for `/login {alias}` opened wrong login state: {:?}",
+                app.pending_login
+            );
+        }
+
+        Ok(())
+    })
+}
+
+#[test]
+fn typing_login_rayu_api_during_onboarding_gate_is_not_hijacked() -> anyhow::Result<()> {
+    with_temp_rayu_home(|| {
+        let _rayu_dir = RayuConfigDirGuard::new();
+        let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
+        let mut app = crate::tui::app::tests::create_test_app();
+        app.onboarding_flow = Some(super::onboarding_flow::OnboardingFlow {
+            phase: super::onboarding_flow::OnboardingPhase::LoginOpenAi {
+                yes_highlighted: true,
+            },
+        });
+
+        // Once the user starts typing `/login rayu-api` into the composer,
+        // `LoginOpenAi` must NOT swallow `l`, `n`, ` `, or `Enter` (which used
+        // to trigger browser OAuth mid-typing).
+        app.set_input_for_test("/login");
+        for code in [
+            crossterm::event::KeyCode::Char(' '),
+            crossterm::event::KeyCode::Char('l'),
+            crossterm::event::KeyCode::Char('n'),
+            crossterm::event::KeyCode::Char('1'),
+            crossterm::event::KeyCode::Enter,
+        ] {
+            assert!(
+                !app.handle_onboarding_continue_prompt_key(code),
+                "key {code:?} must not be hijacked while composer input is non-empty"
+            );
+            assert!(app.pending_login.is_none());
+        }
+
+        Ok(())
+    })
+}
+
+#[test]
+fn logout_rayu_api_and_mid_session_login_and_failure_highlight_work_cleanly() -> anyhow::Result<()> {
+    with_temp_rayu_home(|| {
+        let _rayu_dir = RayuConfigDirGuard::new();
+        let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
+        let mut app = crate::tui::app::tests::create_test_app();
+
+        // Seed both an OAuth session and a saved RAYU_API_KEY.
+        crate::rayu::write_session(&crate::rayu::RayuSession {
+            access_token: "session-jwt".into(),
+            refresh_token: "session-rt".into(),
+            expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            user: crate::rayu::RayuSessionUser {
+                id: 7,
+                email: Some("dev@example.invalid".into()),
+                display_name: Some("Dev".into()),
+                avatar_url: None,
+                role: "user".into(),
+            },
+        })?;
+        crate::rayu::save_api_key("rayu_sk_live_tui_logout_api_test")?;
+        crate::auth::AuthStatus::invalidate_cache();
+
+        // `/logout ` suggestions include both `/logout rayu` and `/logout rayu-api`.
+        app.set_input_for_test("/logout ");
+        let logout_suggestions = app.command_suggestions();
+        assert!(logout_suggestions.iter().any(|(cmd, _)| cmd == "/logout rayu"));
+        assert!(
+            logout_suggestions
+                .iter()
+                .any(|(cmd, _)| cmd == "/logout rayu-api")
+        );
+
+        // `/logout rayu-api` removes saved API key without error and preserves OAuth session.
+        app.set_input_for_test("/logout rayu-api");
+        app.submit_input();
+        assert!(!crate::rayu::has_saved_api_key());
+        assert!(crate::rayu::has_usable_session());
+        assert!(
+            app.display_messages
+                .last()
+                .is_some_and(|m| m.role == "system" && m.content.contains("Cleared the saved RAYU_API_KEY")),
+            "unexpected /logout rayu-api message: {:?}",
+            app.display_messages.last().map(|m| (&m.role, &m.content))
+        );
+
+        // Bare `/logout` opens the inline 2-option logout picker; `/logout rayu`
+        // executes immediately, clears the OAuth session, and warns if shell env
+        // RAYU_API_KEY is still set.
+        app.inline_interactive_state = None;
+        app.set_input_for_test("/logout");
+        app.submit_input();
+        assert_eq!(
+            app.inline_interactive_state
+                .as_ref()
+                .map(|p| p.entries.len()),
+            Some(2)
+        );
+        app.inline_interactive_state = None;
+
+        let _env_key = GateEnvGuard::set(&[("RAYU_API_KEY", Some("rayu_sk_live_shell_env_key"))]);
+        app.set_input_for_test("/logout rayu");
+        app.submit_input();
+        assert!(!crate::rayu::has_usable_session());
+        assert!(
+            app.display_messages
+                .last()
+                .is_some_and(|m| m.content.contains("still set in your shell environment")),
+            "expected shell env warning on /logout rayu: {:?}",
+            app.display_messages.last().map(|m| &m.content)
+        );
+        drop(_env_key);
+
+        // Mid-session `/login` (with existing display messages) opens the inline 2-option picker
+        // instead of activating an invisible welcome card.
+        assert!(!app.display_messages.is_empty());
+        app.inline_interactive_state = None;
+        app.show_interactive_login();
+        let picker = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("mid-session /login must open inline picker");
+        assert_eq!(picker.kind, crate::tui::PickerKind::Login);
+        assert_eq!(picker.entries.len(), 2);
+
+        // API key failure while in the Rayu gate highlights Option 2 (API key),
+        // not Option 1 (browser OAuth).
+        app.onboarding_flow = Some(super::onboarding_flow::OnboardingFlow {
+            phase: super::onboarding_flow::OnboardingPhase::LoginOpenAi {
+                yes_highlighted: true,
+            },
+        });
+        app.pending_login = Some(super::auth_types::PendingLogin::RayuApiKeyValidating);
+        let _gate = GateEnvGuard::set(&[("USE_RAYU_OAUTH", Some("true"))]);
+        assert!(app.handle_rayu_gate_login_failed(Some("That Rayu API key was rejected")));
+        assert!(matches!(
+            app.onboarding_phase(),
+            Some(super::onboarding_flow::OnboardingPhase::LoginOpenAi {
+                yes_highlighted: false
+            })
+        ));
+
+        Ok(())
+    })
+}
+
+#[test]
+fn rayu_api_key_submission_clears_existing_oauth_session_so_gateway_uses_api_key()
+-> anyhow::Result<()> {
+    with_temp_rayu_home(|| {
+        let _rayu_dir = RayuConfigDirGuard::new();
+        let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
+
+        // Seed an active OAuth session before entering an API key.
+        crate::rayu::write_session(&crate::rayu::RayuSession {
+            access_token: "old-session-jwt".into(),
+            refresh_token: "old-session-rt".into(),
+            expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            user: crate::rayu::RayuSessionUser {
+                id: 9,
+                email: Some("oauth@example.invalid".into()),
+                display_name: Some("OAuth User".into()),
+                avatar_url: None,
+                role: "user".into(),
+            },
+        })?;
+        assert!(crate::rayu::has_usable_session());
+
+        // Stand up a local mock gateway returning 200 with spendable credits.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"plan":"pro","planName":"Pro","creditsPerPeriod":100.0,"usedCredits":1.0,"remainingCredits":99.0,"resetSeconds":3600,"topupBalance":0.0,"topUpEnabled":false}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        let _gw = GateEnvGuard::set(&[("RAYU_GATEWAY_URL", Some(&base))]);
+
+        let rt = tokio::runtime::Runtime::new()?;
+        let _enter = rt.enter();
+
+        let mut app = crate::tui::app::tests::create_test_app();
+        app.start_rayu_api_key_login();
+        let pending = app.pending_login.take().expect("ApiKeyProfile pending");
+        let submitted_key = "rayu_sk_live_tui_replaces_oauth_session";
+        app.handle_login_input(pending, submitted_key.to_string());
+
+        // Validation state uses RayuApiKeyValidating (telemetry method = "api_key", not "oauth").
+        assert!(matches!(
+            app.pending_login,
+            Some(super::auth_types::PendingLogin::RayuApiKeyValidating)
+        ));
+        assert_eq!(
+            app.pending_login
+                .as_ref()
+                .and_then(super::auth_types::PendingLogin::telemetry_context),
+            Some(("rayu".to_string(), "api_key".to_string()))
+        );
+
+        let _ = server.join();
+        // Give the spawned validation task a brief moment to complete activate_api_key().
+        rt.block_on(async {
+            for _ in 0..50 {
+                if !crate::rayu::has_usable_session()
+                    && crate::rayu::configured_api_key().as_deref() == Some(submitted_key)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+
+        assert!(
+            !crate::rayu::has_usable_session(),
+            "submitting a valid Rayu API key must clear the prior OAuth session"
+        );
+        assert_eq!(
+            rt.block_on(crate::rayu::gateway_credential()).as_deref(),
+            Some(submitted_key),
+            "gateway_credential() must immediately return the API key, not the old OAuth JWT"
+        );
 
         Ok(())
     })

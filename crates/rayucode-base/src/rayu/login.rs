@@ -333,8 +333,9 @@ pub(super) async fn exchange_code(code: &str, state: &str) -> Result<RayuSession
     }
     write_session(&session).context("Could not save the Rayu session")?;
     // Rayu Auth and Rayu API key are either-or credentials: a fresh account
-    // login invalidates any recorded API-key verdict (best-effort).
+    // login invalidates any recorded API-key verdict and cached catalogs.
     super::apikey::clear_apikey_state();
+    super::session::clear_account_caches();
     crate::auth::AuthStatus::invalidate_cache();
     Ok(session.user)
 }

@@ -2554,6 +2554,23 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(ref mut picker) = self.inline_interactive_state {
+                    if picker.kind == PickerKind::Login {
+                        let filter_trimmed = picker.filter.trim().to_string();
+                        if crate::rayu::is_rayu_api_key_alias(&filter_trimmed) {
+                            self.inline_interactive_state = None;
+                            self.input.clear();
+                            self.cursor_pos = 0;
+                            self.start_rayu_api_key_login();
+                            return Ok(true);
+                        }
+                        if picker.filtered.is_empty() && !filter_trimmed.is_empty() {
+                            // Close preview and fall through to slash command
+                            // dispatch so unknown providers or aliases aren't
+                            // silently dropped.
+                            self.inline_interactive_state = None;
+                            return Ok(false);
+                        }
+                    }
                     if picker.filtered.is_empty() {
                         self.inline_interactive_state = None;
                         self.input.clear();
@@ -3967,6 +3984,10 @@ impl App {
                         self.inline_interactive_state = None;
                         self.start_logout_provider(provider);
                     }
+                    PickerAction::LogoutRayuApiKey => {
+                        self.inline_interactive_state = None;
+                        self.start_rayu_api_key_logout();
+                    }
                     PickerAction::LogoutAll => {
                         self.inline_interactive_state = None;
                         self.start_logout_all();
@@ -4272,30 +4293,55 @@ impl App {
             // Prepare the query once per keystroke instead of re-parsing and
             // re-lowercasing it for every entry.
             let prepared = rayucode_fuzzy::PreparedTokenQuery::new(&picker.filter);
+            let is_rayu_api_alias = picker.kind == PickerKind::Login
+                && crate::rayu::is_rayu_api_key_alias(query);
             let mut scored: Vec<(usize, bool, i32, bool)> = picker
                 .entries
                 .iter()
                 .enumerate()
                 .filter_map(|(i, m)| {
+                    if is_rayu_api_alias {
+                        return match m.action {
+                            PickerAction::LoginRayuApiKey | PickerAction::LogoutRayuApiKey => {
+                                Some((i, true, 10_000, false))
+                            }
+                            _ => None,
+                        };
+                    }
                     let filter_text = picker.filter_text(m);
-                    prepared.score(&filter_text).map(|s| {
-                        let is_rayu = m.active_option().is_some_and(|route| {
-                            route.available
-                                && route
-                                    .api_method
-                                    .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
-                        });
-                        let exact = m.name.eq_ignore_ascii_case(query)
-                            || (is_rayu
-                                && m.name
-                                    .strip_prefix("rayu:")
-                                    .is_some_and(|bare| bare.eq_ignore_ascii_case(query_bare)));
-                        let usage_bonus = m.usage_score.min(i32::MAX as u32) as i32;
-                        let bonus = usage_bonus
-                            + if m.recommended { 5 } else { 0 }
-                            + if is_rayu { 10 } else { 0 };
-                        (i, exact, s.saturating_add(bonus), is_rayu)
-                    })
+                    let action_exact = picker.kind == PickerKind::Login
+                        && match m.action {
+                            PickerAction::Login(provider) | PickerAction::Logout(provider) => {
+                                provider.id.eq_ignore_ascii_case(query)
+                                    || provider
+                                        .aliases
+                                        .iter()
+                                        .any(|alias| alias.eq_ignore_ascii_case(query))
+                            }
+                            _ => false,
+                        };
+                    prepared
+                        .score(&filter_text)
+                        .or_else(|| action_exact.then_some(5_000))
+                        .map(|s| {
+                            let is_rayu = m.active_option().is_some_and(|route| {
+                                route.available
+                                    && route
+                                        .api_method
+                                        .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+                            });
+                            let exact = action_exact
+                                || m.name.eq_ignore_ascii_case(query)
+                                || (is_rayu
+                                    && m.name
+                                        .strip_prefix("rayu:")
+                                        .is_some_and(|bare| bare.eq_ignore_ascii_case(query_bare)));
+                            let usage_bonus = m.usage_score.min(i32::MAX as u32) as i32;
+                            let bonus = usage_bonus
+                                + if m.recommended { 5 } else { 0 }
+                                + if is_rayu { 10 } else { 0 };
+                            (i, exact, s.saturating_add(bonus), is_rayu)
+                        })
                 })
                 .collect();
             scored.sort_by(|a, b| {

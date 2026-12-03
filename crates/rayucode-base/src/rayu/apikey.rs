@@ -84,6 +84,18 @@ pub fn has_api_key() -> bool {
     configured_api_key().is_some()
 }
 
+/// Whether `RAYU_API_KEY` is persisted in `app_config_dir()/rayu.env`.
+pub fn has_saved_api_key() -> bool {
+    read_api_key_from_env_file().is_some()
+}
+
+/// Whether `RAYU_API_KEY` is set directly in the process environment.
+pub fn has_env_api_key() -> bool {
+    std::env::var(RAYU_API_KEY_ENV)
+        .ok()
+        .is_some_and(|raw| sanitize_env_value(&raw).starts_with(KEY_PREFIX))
+}
+
 /// Persist `RAYU_API_KEY` to `app_config_dir()/rayu.env` with `0600` permissions.
 /// Never writes to `providers.json`.
 pub fn save_api_key(key: &str) -> anyhow::Result<PathBuf> {
@@ -94,6 +106,27 @@ pub fn save_api_key(key: &str) -> anyhow::Result<PathBuf> {
     let path = crate::storage::app_config_dir()?.join(ENV_FILE);
     crate::storage::upsert_env_file_value(&path, RAYU_API_KEY_ENV, Some(trimmed))?;
     reset_validated_cache();
+    Ok(path)
+}
+
+/// Persist `RAYU_API_KEY` AND make it the active Rayu credential for the
+/// running product.
+///
+/// Because `gateway_credential()` and catalog routing prefer an active OAuth
+/// session whenever one exists, explicitly authenticating with an API key
+/// clears the running product's OAuth session and account-scoped caches so the
+/// API key actually takes effect instead of being silently shadowed by a prior
+/// browser sign-in. Also refreshes an already-set in-process `RAYU_API_KEY` env
+/// var so it does not shadow the newly saved key.
+pub fn activate_api_key(key: &str) -> anyhow::Result<PathBuf> {
+    let trimmed = sanitize_env_value(key);
+    let path = save_api_key(trimmed)?;
+    super::session::clear_session();
+    super::session::clear_account_caches();
+    if std::env::var_os(RAYU_API_KEY_ENV).is_some() {
+        crate::env::set_var(RAYU_API_KEY_ENV, trimmed);
+    }
+    crate::auth::AuthStatus::invalidate_cache();
     Ok(path)
 }
 
@@ -109,6 +142,29 @@ pub fn clear_saved_api_key() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Clear only the saved `RAYU_API_KEY`, its cached verdict, and Rayu catalog
+/// caches while leaving any separate OAuth account session untouched.
+pub fn logout_api_key() -> anyhow::Result<()> {
+    clear_saved_api_key()?;
+    super::session::clear_account_caches();
+    crate::auth::AuthStatus::invalidate_cache();
+    Ok(())
+}
+
+/// Synchronize Rayu session/cache state after an external writer (such as the
+/// Harness API bridge's owner-only credential writer) updates or clears
+/// `RAYU_API_KEY` in `rayu.env`.
+pub fn sync_after_api_key_file_update(configured: bool) {
+    reset_validated_cache();
+    if configured {
+        super::session::clear_session();
+    } else {
+        clear_apikey_state();
+    }
+    super::session::clear_account_caches();
+    crate::auth::AuthStatus::invalidate_cache();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

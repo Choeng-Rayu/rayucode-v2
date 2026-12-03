@@ -79,7 +79,10 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         return super::ssh::run(args).await;
     }
     if !crate::rayu::other_providers_enabled() {
-        if !matches!(args.provider, ProviderChoice::Auto | ProviderChoice::Rayu) {
+        if !matches!(
+            args.provider,
+            ProviderChoice::Auto | ProviderChoice::Rayu | ProviderChoice::RayuApi
+        ) {
             anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
         }
         if args
@@ -422,6 +425,24 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 options,
             )
             .await?;
+        }
+        Some(Command::Logout {
+            provider: logout_provider,
+        }) => {
+            let target = logout_provider.unwrap_or(args.provider);
+            match target {
+                ProviderChoice::Auto | ProviderChoice::Rayu => account::run_logout().await?,
+                ProviderChoice::RayuApi => account::run_logout_api_key().await?,
+                _ => {
+                    if !crate::rayu::other_providers_enabled() {
+                        anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
+                    }
+                    anyhow::bail!(
+                        "CLI `rayu logout` supports `rayu` or `rayu-api`. Use `/logout {}` in the TUI for other providers.",
+                        target.as_arg_value()
+                    );
+                }
+            }
         }
         Some(Command::Account { action }) => match action {
             super::args::AccountCommand::Login {

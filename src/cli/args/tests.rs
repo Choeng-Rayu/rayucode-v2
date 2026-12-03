@@ -1306,3 +1306,49 @@ fn serve_and_api_bridge_accept_product_and_legacy_aliases() {
     assert_eq!(args.requested_product(), None);
     assert!(Args::try_parse_from(["rayu", "serve", "--product", "web"]).is_err());
 }
+
+#[test]
+fn login_rayu_api_and_top_level_logout_parse_cleanly() {
+    let args = Args::try_parse_from(["rayu", "login", "rayu-api"]).unwrap();
+    assert!(matches!(
+        args.command,
+        Some(Command::Login {
+            provider: Some(ProviderChoice::RayuApi),
+            ..
+        })
+    ));
+
+    for alias in ["rayu-api", "rayu-key", "rayu-apikey"] {
+        let args = Args::try_parse_from([
+            "rayu",
+            "login",
+            "--provider",
+            alias,
+            "--api-key",
+            "rayu_sk_live_cli_parse_test",
+        ])
+        .unwrap();
+        assert_eq!(args.provider, ProviderChoice::RayuApi);
+        assert!(matches!(
+            args.command,
+            Some(Command::Login {
+                api_key: Some(ref key),
+                ..
+            }) if key == "rayu_sk_live_cli_parse_test"
+        ));
+    }
+
+    let bare_logout = Args::try_parse_from(["rayu", "logout"]).unwrap();
+    assert!(matches!(
+        bare_logout.command,
+        Some(Command::Logout { provider: None })
+    ));
+
+    let api_logout = Args::try_parse_from(["rayu", "logout", "rayu-api"]).unwrap();
+    assert!(matches!(
+        api_logout.command,
+        Some(Command::Logout {
+            provider: Some(ProviderChoice::RayuApi)
+        })
+    ));
+}

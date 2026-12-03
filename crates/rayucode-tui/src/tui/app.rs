@@ -1809,6 +1809,10 @@ pub struct App {
     ambient_system_prompt: Option<String>,
     /// Pending login flow: if set, next input is intercepted as OAuth code or API key
     pending_login: Option<PendingLogin>,
+    /// Abort handle for an in-flight Rayu loopback OAuth wait task so `/cancel`,
+    /// `/logout`, or switching to `/login rayu-api` stops late browser redirects
+    /// from overwriting credentials.
+    rayu_oauth_login_task: Option<tokio::task::AbortHandle>,
     remote_login: Option<auth_remote::RemoteLogin>,
     remote_login_onboarding: auth_remote::Onboarding,
     /// Pending account picker follow-up input (new label or setting value)

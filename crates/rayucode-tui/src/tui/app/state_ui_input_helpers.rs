@@ -926,6 +926,38 @@ impl App {
             return self.rank_suggestions(input, suggestions);
         }
 
+        if prefix.starts_with("/logout ") {
+            let mut suggestions: Vec<(String, &'static str)> = Vec::new();
+            if !crate::rayu::other_providers_enabled() {
+                suggestions.push((
+                    "/logout rayu".into(),
+                    "Clear Rayu account session, saved API key, and caches",
+                ));
+                suggestions.push((
+                    "/logout rayu-api".into(),
+                    "Clear saved RAYU_API_KEY from rayu.env",
+                ));
+            } else {
+                suggestions.push(("/logout all".into(), "Log out of all configured providers"));
+                suggestions.extend(
+                    crate::provider_catalog::tui_login_providers()
+                        .iter()
+                        .filter(|provider| {
+                            !matches!(
+                                provider.target,
+                                crate::provider_catalog::LoginProviderTarget::AutoImport
+                            )
+                        })
+                        .map(|provider| (format!("/logout {}", provider.id), provider.menu_detail)),
+                );
+                suggestions.push((
+                    "/logout rayu-api".into(),
+                    "Clear saved RAYU_API_KEY from rayu.env",
+                ));
+            }
+            return self.rank_suggestions(input, suggestions);
+        }
+
         if prefix.starts_with("/account ") || prefix.starts_with("/accounts ") {
             if !crate::rayu::other_providers_enabled() {
                 let suggestions = vec![

@@ -244,6 +244,12 @@ pub(super) fn handle_bus_event(
             app.handle_login_completed(login);
             true
         }
+        Ok(BusEvent::AuthInvalidated { .. }) => {
+            crate::auth::AuthStatus::invalidate_cache();
+            app.invalidate_model_picker_cache();
+            app.provider.on_auth_changed();
+            true
+        }
         Ok(BusEvent::OnboardingModelValidated(result)) => {
             app.handle_onboarding_model_validated(result)
         }

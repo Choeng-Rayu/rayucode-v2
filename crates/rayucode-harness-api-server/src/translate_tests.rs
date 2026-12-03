@@ -2676,6 +2676,69 @@ fn credential_provisioning_normalizes_gemini_and_supports_rayu() {
         "RAYU_API_KEY=rayu-secret\n"
     );
 
+    // Setting a Rayu API key via alias `rayu-api` clears any prior OAuth session
+    // and account caches so the runtime immediately switches to the API key.
+    let session_path = home.path.join("rayu-auth.json");
+    let entitlements_path = home.path.join("rayu-entitlements.json");
+    std::fs::write(
+        &session_path,
+        r#"{"accessToken":"old-jwt","refreshToken":"old-rt","expiresAt":9999999999999,"user":{"id":1,"email":"a@b.test","displayName":"A","avatarUrl":null,"role":"user"}}"#,
+    )
+    .unwrap();
+    std::fs::write(&entitlements_path, "{}").unwrap();
+
+    let outbound = state.api_request_to_legacy(&json!({
+        "req": "set_api_key",
+        "id": 80,
+        "provider": "rayu-api",
+        "api_key": "rayu_sk_live_bridge_switch"
+    }));
+    let [Outbound::Legacy(notify)] = outbound.as_slice() else {
+        panic!("rayu-api set_api_key should notify the daemon: {outbound:?}");
+    };
+    assert_eq!(notify["provider"], "rayu");
+    assert_eq!(
+        std::fs::read_to_string(config.join("rayu.env")).unwrap(),
+        "RAYU_API_KEY=rayu_sk_live_bridge_switch\n"
+    );
+    assert!(
+        !session_path.exists(),
+        "set_api_key(rayu-api) must clear prior OAuth session file"
+    );
+    assert!(
+        !entitlements_path.exists(),
+        "set_api_key(rayu-api) must clear stale account caches"
+    );
+
+    // Clearing the Rayu API key removes RAYU_API_KEY and apikey state while preserving
+    // any separate OAuth session file.
+    std::fs::write(
+        &session_path,
+        r#"{"accessToken":"fresh-jwt","refreshToken":"fresh-rt","expiresAt":9999999999999,"user":{"id":1,"email":"a@b.test","displayName":"A","avatarUrl":null,"role":"user"}}"#,
+    )
+    .unwrap();
+    let apikey_state = home.path.join("rayu-apikey-state.json");
+    std::fs::write(&apikey_state, "{}").unwrap();
+    let outbound = state.api_request_to_legacy(&json!({
+        "req": "clear_api_key",
+        "id": 81,
+        "provider": "rayu-api"
+    }));
+    let [Outbound::Legacy(notify)] = outbound.as_slice() else {
+        panic!("rayu-api clear_api_key should notify the daemon: {outbound:?}");
+    };
+    assert_eq!(notify["provider"], "rayu");
+    assert!(
+        !std::fs::read_to_string(config.join("rayu.env"))
+            .unwrap()
+            .contains("RAYU_API_KEY=")
+    );
+    assert!(!apikey_state.exists());
+    assert!(
+        session_path.exists(),
+        "clear_api_key(rayu-api) must not remove a separate OAuth session"
+    );
+
     let event = only_reply_event(state.api_request_to_legacy(&json!({
         "req": "set_api_key",
         "id": 9,

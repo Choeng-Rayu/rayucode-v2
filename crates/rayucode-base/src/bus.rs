@@ -454,6 +454,9 @@ pub enum BusEvent {
     UsageReportProgress(rayucode_usage_types::ProviderUsageProgress),
     /// OAuth/login flow completed in the background
     LoginCompleted(LoginCompleted),
+    /// Local credential removal/logout completed and active providers/daemons
+    /// must drop cached auth and model catalogs immediately.
+    AuthInvalidated { provider: Option<String> },
     /// First-run onboarding finished validating the auto-selected default model.
     OnboardingModelValidated(OnboardingModelValidated),
     /// Local `!cmd` shell command completed from the input line

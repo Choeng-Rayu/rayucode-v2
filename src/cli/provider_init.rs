@@ -25,6 +25,9 @@ pub enum ProviderChoice {
     /// Rayu (RayuCode) hosted models: account session or RAYU_API_KEY.
     #[value(alias = "rayucode")]
     Rayu,
+    /// Rayu (RayuCode) hosted models authenticated explicitly via RAYU_API_KEY.
+    #[value(name = "rayu-api", alias = "rayu-key", alias = "rayu-apikey")]
+    RayuApi,
     /// Native Claude (Anthropic OAuth/API). `claude-subprocess` is kept as a
     /// hidden alias for old scripts; the Claude Code CLI subprocess transport
     /// has been removed.
@@ -158,6 +161,7 @@ impl ProviderChoice {
     pub fn as_arg_value(&self) -> &'static str {
         match self {
             Self::Rayu => "rayu",
+            Self::RayuApi => "rayu-api",
             Self::Claude => "claude",
             Self::AnthropicApi => "anthropic-api",
             Self::Openai => "openai",
@@ -499,7 +503,12 @@ pub fn profile_for_choice(choice: &ProviderChoice) -> Option<OpenAiCompatiblePro
 
 #[allow(deprecated)]
 pub fn login_provider_for_choice(choice: &ProviderChoice) -> Option<LoginProviderDescriptor> {
-    if !crate::rayu::other_providers_enabled() && !matches!(choice, ProviderChoice::Rayu) {
+    if matches!(choice, ProviderChoice::RayuApi) {
+        return Some(crate::provider_catalog::RAYU_LOGIN_PROVIDER);
+    }
+    if !crate::rayu::other_providers_enabled()
+        && !matches!(choice, ProviderChoice::Rayu | ProviderChoice::RayuApi)
+    {
         return None;
     }
     PROVIDER_CHOICE_LOGIN_PROVIDERS
@@ -1539,7 +1548,10 @@ async fn init_provider_with_model_policy(
         {
             anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
         }
-        if !matches!(choice, ProviderChoice::Auto | ProviderChoice::Rayu) {
+        if !matches!(
+            choice,
+            ProviderChoice::Auto | ProviderChoice::Rayu | ProviderChoice::RayuApi
+        ) {
             anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
         }
     }
@@ -1567,12 +1579,15 @@ async fn init_provider_with_model_policy(
             output::stderr_info(message);
         }
     };
-    if !matches!(choice, ProviderChoice::Auto | ProviderChoice::Rayu) {
+    if !matches!(
+        choice,
+        ProviderChoice::Auto | ProviderChoice::Rayu | ProviderChoice::RayuApi
+    ) {
         super::startup::require_cli_auth_gate()?;
     }
 
     let provider: Arc<dyn provider::Provider> = match choice {
-        ProviderChoice::Rayu => {
+        ProviderChoice::Rayu | ProviderChoice::RayuApi => {
             init_notice("Using Rayu hosted models (Rayu account or RAYU_API_KEY)");
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "rayu");

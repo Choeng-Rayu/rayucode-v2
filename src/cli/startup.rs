@@ -655,7 +655,7 @@ pub(super) async fn login_rayu_api_key_cli(
             }
         }
     }
-    let env_path = crate::rayu::save_api_key(trimmed)?;
+    let env_path = crate::rayu::activate_api_key(trimmed)?;
     crate::telemetry::record_auth_success("rayu", "api_key");
     if json {
         println!(
@@ -696,6 +696,19 @@ pub(super) fn prompt_rayu_login_prefers_api_key() -> Result<bool> {
 /// CLI Rayu login entry point supporting both browser OAuth and API keys.
 pub(super) async fn run_rayu_login_cli(options: &super::login::LoginOptions) -> Result<()> {
     use std::io::IsTerminal;
+    if options.rayu_api_key_only {
+        if options.print_auth_url || options.callback_url.is_some() || options.auth_code.is_some() {
+            anyhow::bail!(
+                "`rayu login rayu-api` configures RAYU_API_KEY and does not use OAuth URL/callback flags. Pass `--api-key rayu_sk_live_...` or run interactively."
+            );
+        }
+        return login_rayu_api_key_cli(
+            options.openai_compatible_api_key.as_deref(),
+            options.no_validate,
+            options.json,
+        )
+        .await;
+    }
     if options.openai_compatible_api_key.is_some()
         || (!options.print_auth_url
             && options.callback_url.is_none()
@@ -1067,5 +1080,61 @@ mod tests {
                 "{disconnected} runtime must remain unregistered"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn login_rayu_api_key_cli_clears_prior_oauth_session_so_gateway_uses_api_key() {
+        let _env = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let saved: Vec<_> = ["RAYU_HOME", "RAYU_AUTH_CONFIG_DIR", "RAYU_API_KEY"]
+            .into_iter()
+            .map(|k| (k, std::env::var_os(k)))
+            .collect();
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(val) => crate::env::set_var(k, val),
+                        None => crate::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(saved);
+        crate::env::set_var("RAYU_HOME", temp.path());
+        crate::env::remove_var("RAYU_AUTH_CONFIG_DIR");
+        crate::env::remove_var("RAYU_API_KEY");
+
+        let session = crate::rayu::RayuSession {
+            access_token: "old-cli-oauth-jwt".into(),
+            refresh_token: "old-cli-refresh".into(),
+            expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            user: crate::rayu::RayuSessionUser {
+                id: 1,
+                email: Some("cli@example.invalid".into()),
+                display_name: Some("CLI".into()),
+                avatar_url: None,
+                role: "user".into(),
+            },
+        };
+        crate::rayu::write_session(&session).unwrap();
+        assert_eq!(
+            crate::rayu::gateway_credential().await.as_deref(),
+            Some("old-cli-oauth-jwt")
+        );
+
+        let key = "rayu_sk_live_cli_replaces_oauth";
+        login_rayu_api_key_cli(Some(key), true, true).await.unwrap();
+        assert!(!crate::rayu::has_usable_session());
+        assert_eq!(
+            crate::rayu::gateway_credential().await.as_deref(),
+            Some(key)
+        );
     }
 }

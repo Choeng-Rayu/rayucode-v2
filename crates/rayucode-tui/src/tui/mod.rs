@@ -2010,6 +2010,7 @@ pub enum PickerAction {
         accept: bool,
     },
     Logout(crate::provider_catalog::LoginProviderDescriptor),
+    LogoutRayuApiKey,
     LogoutAll,
     Usage {
         id: String,
@@ -2067,6 +2068,7 @@ fn estimate_picker_action_bytes(action: &PickerAction) -> usize {
     match action {
         PickerAction::Model
         | PickerAction::LoginRayuApiKey
+        | PickerAction::LogoutRayuApiKey
         | PickerAction::Account(
             AccountPickerAction::RayuStatus | AccountPickerAction::RayuManage,
         )

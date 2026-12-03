@@ -28,11 +28,7 @@ pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
         .strip_prefix("/login ")
         .or_else(|| trimmed.strip_prefix("/auth "))
     {
-        let normalized_arg = provider.trim().to_ascii_lowercase();
-        if matches!(
-            normalized_arg.as_str(),
-            "rayu-api" | "rayu-key" | "rayu-apikey" | "api-key"
-        ) {
+        if crate::rayu::is_rayu_api_key_alias(provider) {
             app.start_rayu_api_key_login();
             return true;
         }
@@ -69,6 +65,10 @@ pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
     if let Some(provider) = trimmed.strip_prefix("/logout ") {
         if matches!(provider.trim(), "all" | "*") {
             app.start_logout_all();
+            return true;
+        }
+        if crate::rayu::is_rayu_api_key_alias(provider) {
+            app.start_rayu_api_key_logout();
             return true;
         }
         let providers = crate::provider_catalog::tui_login_providers();

@@ -105,7 +105,16 @@ impl App {
             return;
         }
         let status = crate::auth::AuthStatus::check_fast();
-        let providers = crate::provider_catalog::tui_login_providers();
+        let rayu_only_picker = !crate::rayu::other_providers_enabled()
+            || (!logout && super::super::onboarding_flow::rayu_auth_gate_active_in_tui());
+        let providers = if rayu_only_picker {
+            vec![crate::provider_catalog::RAYU_LOGIN_PROVIDER]
+        } else {
+            crate::provider_catalog::tui_login_providers()
+        };
+        let has_rayu_session = crate::rayu::has_usable_session();
+        let has_rayu_key = crate::rayu::has_api_key();
+        let has_saved_rayu_key = crate::rayu::has_saved_api_key();
         let mut models = providers
             .into_iter()
             .filter(|provider| {
@@ -118,6 +127,69 @@ impl App {
                     ))
             })
             .map(|provider| {
+                if rayu_only_picker
+                    && matches!(
+                        provider.target,
+                        crate::provider_catalog::LoginProviderTarget::Rayu
+                    )
+                {
+                    return if logout {
+                        let any_rayu = has_rayu_session || has_rayu_key;
+                        PickerEntry {
+                            name: provider.display_name.to_string(),
+                            options: vec![PickerOption {
+                                provider: "OAuth + API key".to_string(),
+                                api_method: if any_rayu { "logout" } else { "signed out" }
+                                    .to_string(),
+                                available: true,
+                                detail: "Clear Rayu account session, saved API key, and cached catalogs"
+                                    .to_string(),
+                                estimated_reference_cost_micros: None,
+                            }],
+                            action: PickerAction::Logout(provider),
+                            selected_option: 0,
+                            is_current: any_rayu,
+                            is_default: false,
+                            is_favorite: false,
+                            recommended: false,
+                            recommendation_rank: usize::MAX,
+                            usage_score: 0,
+                            old: false,
+                            created_date: None,
+                            effort: None,
+                        }
+                    } else {
+                        PickerEntry {
+                            name: provider.display_name.to_string(),
+                            options: vec![PickerOption {
+                                provider: "OAuth".to_string(),
+                                api_method: if has_rayu_session { "active" } else { "setup" }
+                                    .to_string(),
+                                available: true,
+                                detail: if has_rayu_session {
+                                    format!(
+                                        "Rayu account session (`{}`) · Sign in or switch Rayu account in browser",
+                                        crate::rayu::session_path_display()
+                                    )
+                                } else {
+                                    "Sign in with your Rayu account in the browser".to_string()
+                                },
+                                estimated_reference_cost_micros: None,
+                            }],
+                            action: PickerAction::Login(provider),
+                            selected_option: 0,
+                            is_current: has_rayu_session,
+                            is_default: false,
+                            is_favorite: false,
+                            recommended: provider.recommended,
+                            recommendation_rank: usize::MAX,
+                            usage_score: 0,
+                            old: false,
+                            created_date: None,
+                            effort: None,
+                        }
+                    };
+                }
                 let assessment = status.assessment_for_provider(provider);
                 let auth_state = assessment.state;
                 let state_label = match auth_state {
@@ -163,7 +235,7 @@ impl App {
             .collect::<Vec<_>>();
 
         if !logout {
-            if crate::rayu::other_providers_enabled() {
+            if !rayu_only_picker {
                 let mut saved_accounts =
                     super::super::auth_account_picker_saved_accounts::saved_login_picker_entries(
                         self.provider.name(),
@@ -172,19 +244,26 @@ impl App {
                 saved_accounts.extend(models);
                 models = saved_accounts;
             } else {
-                let has_key = crate::rayu::has_api_key();
                 models.push(PickerEntry {
                     name: "Rayu API Key".to_string(),
                     options: vec![PickerOption {
                         provider: "API key".to_string(),
-                        api_method: if has_key { "configured" } else { "setup" }.to_string(),
+                        api_method: if has_rayu_key && !has_rayu_session {
+                            "active"
+                        } else if has_rayu_key {
+                            "configured"
+                        } else {
+                            "setup"
+                        }
+                        .to_string(),
                         available: true,
-                        detail: "Enter or replace RAYU_API_KEY (rayu_sk_live_…)".to_string(),
+                        detail: "rayu-api · Enter or replace RAYU_API_KEY (rayu_sk_live_…)"
+                            .to_string(),
                         estimated_reference_cost_micros: None,
                     }],
                     action: PickerAction::LoginRayuApiKey,
                     selected_option: 0,
-                    is_current: has_key && !crate::rayu::has_usable_session(),
+                    is_current: has_rayu_key && !has_rayu_session,
                     is_default: false,
                     is_favorite: false,
                     recommended: false,
@@ -195,6 +274,33 @@ impl App {
                     effort: None,
                 });
             }
+        } else if rayu_only_picker {
+            models.push(PickerEntry {
+                name: "Rayu API Key".to_string(),
+                options: vec![PickerOption {
+                    provider: "API key".to_string(),
+                    api_method: if has_saved_rayu_key {
+                        "logout"
+                    } else {
+                        "not saved"
+                    }
+                    .to_string(),
+                    available: true,
+                    detail: "rayu-api · Clear saved RAYU_API_KEY from rayu.env".to_string(),
+                    estimated_reference_cost_micros: None,
+                }],
+                action: PickerAction::LogoutRayuApiKey,
+                selected_option: 0,
+                is_current: has_rayu_key && !has_rayu_session,
+                is_default: false,
+                is_favorite: false,
+                recommended: false,
+                recommendation_rank: usize::MAX,
+                usage_score: 0,
+                old: false,
+                created_date: None,
+                effort: None,
+            });
         }
 
         if logout && crate::rayu::other_providers_enabled() {
