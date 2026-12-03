@@ -96,6 +96,7 @@ fn openai_oauth_route(model: &str) -> crate::provider::ModelRoute {
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     }
 }
 
@@ -108,6 +109,7 @@ fn claude_oauth_route(model: &str) -> crate::provider::ModelRoute {
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     }
 }
 
@@ -1193,6 +1195,7 @@ fn test_ctrl_y_fallback_prefers_configured_rayu_fallback_model_over_gpt_generati
             detail: "Rayu hosted models · live catalog".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         };
 
         app.is_remote = true;
@@ -1303,6 +1306,7 @@ fn test_ctrl_y_rayu_prefixed_route_confirms_bare_model_changed_and_handles_upstr
             detail: "Rayu hosted models · live catalog".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         };
 
         app.is_remote = true;

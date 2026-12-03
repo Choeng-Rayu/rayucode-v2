@@ -1478,6 +1478,7 @@ impl Provider for BedrockProvider {
                     },
                     usage: None,
                     cheapness: Self::route_pricing(&model),
+                    access: None,
                 }
             })
             .collect()

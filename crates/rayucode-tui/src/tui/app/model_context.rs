@@ -1436,6 +1436,11 @@ impl App {
         self.restore_failed_input_to_box();
 
         let visible_error = Self::compact_provider_failure(&error);
+        if self.maybe_open_model_access_dialog_from_error(&error) {
+            self.push_display_message(DisplayMessage::error(visible_error));
+            self.set_status_notice("Model access action required");
+            return;
+        }
         if is_request_payload_too_large_error(&error) {
             // 413 is a request body-size rejection driven by inline images.
             // Strip oversized images now so a manual resubmit (or auto-poke

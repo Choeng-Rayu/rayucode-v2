@@ -61,8 +61,11 @@ mod session;
 mod urls;
 
 pub use api::{
-    RayuApiKeyLimits, RayuCredits, RayuEntitlements, RayuMe, RayuModelEntry, RayuTeamCredits,
-    fetch_credits, fetch_entitlements, fetch_me, gateway_credential, has_credentials,
+    RayuApiKeyLimits, RayuCredits, RayuEntitlements, RayuMe, RayuModelAcceptanceDetail,
+    RayuModelAccessDetail, RayuModelAccessModel, RayuModelAccessRequestDetail, RayuModelEntry,
+    RayuModelPolicyDetail, RayuTeamCredits, accept_model_policy, cancel_model_access_request,
+    fetch_credits, fetch_entitlements, fetch_me, fetch_model_access_detail, gateway_credential,
+    has_credentials, model_request_url,
 };
 pub use apikey::{
     ApiKeyVerdict, activate_api_key, api_key_verdict_message, clear_apikey_state,
@@ -71,9 +74,10 @@ pub use apikey::{
     relaunch_api_key_issue, save_api_key, sync_after_api_key_file_update, validate_api_key,
 };
 pub use error::{
-    ParsedRayuError, RAYU_LIMIT_HEADER, RayuAuthKind, RayuErrorContext, RayuErrorKind,
-    RayuGatewayError, extract_rayu_limit_header, format_reset_eta, is_rayu_account_wide_failure,
-    is_self_contained_rayu_guidance, sanitize_custom_error_message,
+    ModelAccessErrorInfo, ParsedRayuError, RAYU_LIMIT_HEADER, RayuAuthKind, RayuErrorContext,
+    RayuErrorKind, RayuGatewayError, extract_model_access_error_from_anyhow,
+    extract_model_access_error_from_text, extract_rayu_limit_header, format_reset_eta,
+    is_rayu_account_wide_failure, is_self_contained_rayu_guidance, sanitize_custom_error_message,
 };
 pub use login::{PreparedRayuLogin, RayuLoginOptions, exchange_callback_url, login};
 pub use onboarding::{has_completed_first_run_onboarding, mark_first_run_onboarding_completed};

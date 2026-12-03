@@ -67,7 +67,7 @@ impl BridgeState {
         let code = crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal);
         Some(ServerFrame::reply(
             api_id,
-            ApiEvent::Error { code, message },
+            ApiEvent::Error { code, message, detail_code: None, model_code: None, request_url: None },
         ))
     }
 }

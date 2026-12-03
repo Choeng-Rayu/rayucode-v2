@@ -56,6 +56,12 @@ pub(in crate::tui::app) fn handle_model_command(app: &mut App, trimmed: &str) ->
     if let Some(model_name) = trimmed.strip_prefix("/model ") {
         app.record_keybinding_slow(crate::tui::app::shortcut_hints::LearnableAction::ModelSwitch);
         let model_name = model_name.trim();
+        if let Some((locked_code, access)) = app.find_governance_locked_route_for_model(model_name)
+        {
+            app.open_model_access_dialog_for_route(&locked_code, &access);
+            app.set_status_notice("Model access action required");
+            return true;
+        }
         match app.provider.set_model(model_name) {
             Ok(()) => {
                 let active_model = app.finalize_model_switch(model_name);
@@ -74,11 +80,16 @@ pub(in crate::tui::app) fn handle_model_command(app: &mut App, trimmed: &str) ->
                 app.set_status_notice(format!("Model → {}", model_name));
             }
             Err(e) => {
+                let err_text = e.to_string();
                 app.push_display_message(DisplayMessage::error(model_switch_failure_message(
-                    &e.to_string(),
+                    &err_text,
                     app.is_remote,
                 )));
-                app.set_status_notice("Model switch failed");
+                if app.maybe_open_model_access_dialog_from_error(&err_text) {
+                    app.set_status_notice("Model access action required");
+                } else {
+                    app.set_status_notice("Model switch failed");
+                }
             }
         }
         return true;

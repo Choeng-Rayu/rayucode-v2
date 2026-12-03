@@ -59,6 +59,7 @@ impl App {
                         format!("/agents {}", agent_model_target_slug(target))
                     },
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: PickerAction::AgentTarget(target),
                 selected_option: 0,
@@ -145,6 +146,7 @@ impl App {
                                 detail: "Clear Rayu account session, saved API key, and cached catalogs"
                                     .to_string(),
                                 estimated_reference_cost_micros: None,
+                                access: None,
                             }],
                             action: PickerAction::Logout(provider),
                             selected_option: 0,
@@ -175,6 +177,7 @@ impl App {
                                     "Sign in with your Rayu account in the browser".to_string()
                                 },
                                 estimated_reference_cost_micros: None,
+                                access: None,
                             }],
                             action: PickerAction::Login(provider),
                             selected_option: 0,
@@ -214,6 +217,7 @@ impl App {
                         available: true,
                         detail: format!("{} · {}", assessment.method_detail, provider.menu_detail),
                         estimated_reference_cost_micros: None,
+                        access: None,
                     }],
                     action: if logout {
                         PickerAction::Logout(provider)
@@ -260,6 +264,7 @@ impl App {
                         detail: "rayu-api · Enter or replace RAYU_API_KEY (rayu_sk_live_…)"
                             .to_string(),
                         estimated_reference_cost_micros: None,
+                        access: None,
                     }],
                     action: PickerAction::LoginRayuApiKey,
                     selected_option: 0,
@@ -288,6 +293,7 @@ impl App {
                     available: true,
                     detail: "rayu-api · Clear saved RAYU_API_KEY from rayu.env".to_string(),
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: PickerAction::LogoutRayuApiKey,
                 selected_option: 0,
@@ -315,6 +321,7 @@ impl App {
                         available: true,
                         detail: "Log out of every provider with a saved session".to_string(),
                         estimated_reference_cost_micros: None,
+                        access: None,
                     }],
                     action: PickerAction::LogoutAll,
                     selected_option: 0,
@@ -412,6 +419,7 @@ impl App {
                                 available: true,
                                 detail: "not in current picker catalog".to_string(),
                                 estimated_reference_cost_micros: None,
+                                access: None,
                             }],
                             action: PickerAction::AgentModelChoice {
                                 target,
@@ -450,6 +458,7 @@ impl App {
                             format!("clear only this session override · {}", inherit_summary)
                         },
                         estimated_reference_cost_micros: None,
+                        access: None,
                     }],
                     action: PickerAction::AgentModelChoice {
                         target,

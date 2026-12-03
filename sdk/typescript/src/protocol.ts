@@ -8,11 +8,12 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 17;
+export const API_VERSION_MINOR = 18;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
 export const FRAME_FIDELITY_CAPABILITY = "frame_fidelity_v1";
+export const MODEL_ACCESS_GOVERNANCE_CAPABILITY = "model_access_governance";
 /**
  * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
  * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
@@ -338,6 +339,16 @@ export function compareModelUsage(a?: ModelUsage | null, b?: ModelUsage | null):
     || (b.last_selected_unix_secs ?? -1) - (a.last_selected_unix_secs ?? -1);
 }
 
+export interface ModelAccessInfo {
+  access_mode?: string;
+  access_status?: string;
+  requires_policy?: boolean;
+  record_prompts?: boolean;
+  policy_version?: number;
+  policy_title?: string;
+  request_url?: string;
+}
+
 export interface ModelRouteInfo {
   model: string;
   provider: string;
@@ -351,6 +362,8 @@ export interface ModelRouteInfo {
   default_effort?: string;
   /** Effective context window in tokens, when known. */
   context_window?: number;
+  /** Per-model access/policy governance metadata when supplied by the runtime. */
+  access?: ModelAccessInfo;
 }
 
 export interface TextMatch {
@@ -717,7 +730,14 @@ export type ApiEvent =
   | { ev: "hello_ok"; version: number; minor_version?: number; server: string; capabilities?: string[] }
   | { ev: "ok" }
   | { ev: "runtime_command_result"; session_id: string; command: RuntimeCommand; data: unknown; message: string }
-  | { ev: "error"; code: ErrorCode; message: string }
+  | {
+      ev: "error";
+      code: ErrorCode;
+      message: string;
+      detail_code?: string;
+      model_code?: string;
+      request_url?: string;
+    }
   | { ev: "sessions"; sessions: SessionInfo[] }
   | { ev: "external_projects"; projects: ExternalProjectInfo[] }
   | {

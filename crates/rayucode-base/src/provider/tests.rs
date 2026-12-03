@@ -895,6 +895,7 @@ impl Provider for StubExternalRuntime {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect()
     }

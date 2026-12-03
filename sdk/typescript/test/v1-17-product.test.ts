@@ -21,7 +21,7 @@ import {
 } from "../dist/index.js";
 
 test("v1.17 advertises product isolation", () => {
-  assert.equal(API_VERSION_MINOR, 17);
+  assert.ok(API_VERSION_MINOR >= 17);
   assert.equal(PRODUCT_ISOLATION_CAPABILITY, "product_isolation");
   assert.equal(productFromCapabilities(["sessions", "product:vscode"]), "vscode");
   assert.equal(productFromCapabilities(["sessions"]), undefined);

@@ -236,6 +236,7 @@ pub(super) fn picker_route_selection(
         detail: route.detail.clone(),
         usage: None,
         cheapness: None,
+        access: None,
     })
 }
 
@@ -369,6 +370,7 @@ mod tests {
             available: true,
             detail: String::new(),
             estimated_reference_cost_micros: None,
+            access: None,
         }
     }
 

@@ -1276,6 +1276,7 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
                 crate::provider::ModelRoute {
                     model: "rayu:glm-5.1".to_string(),
@@ -1285,6 +1286,7 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
             ],
         );

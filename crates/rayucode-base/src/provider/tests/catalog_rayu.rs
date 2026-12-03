@@ -532,6 +532,7 @@ mod catalog_rayu {
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
                 ModelRoute {
                     model: "rayu:deepseek-v4.1-flash-1017-cloud".to_string(),
@@ -541,6 +542,7 @@ mod catalog_rayu {
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
                 ModelRoute {
                     model: "rayu:qwen4-max-preview".to_string(),
@@ -550,6 +552,7 @@ mod catalog_rayu {
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
             ];
             let preferred = crate::auth::lifecycle::globally_preferred_default_route(&mixed_routes)

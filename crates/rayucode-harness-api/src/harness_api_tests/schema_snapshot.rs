@@ -412,7 +412,10 @@ fn rust_sdk_only_frame(variant: &str) -> bool {
 // `sdk/typescript/src/protocol.ts`. Once the TypeScript SDK bumps to minor 16,
 // this exemption automatically disables itself and enforces full parity.
 fn pending_ts_sdk_v1_16_mirror(sdk: &str, variant: &str, field: Option<&str>) -> bool {
-    if sdk.contains("API_VERSION_MINOR = 16") || sdk.contains("API_VERSION_MINOR = 17") {
+    if sdk.contains("API_VERSION_MINOR = 16")
+        || sdk.contains("API_VERSION_MINOR = 17")
+        || sdk.contains("API_VERSION_MINOR = 18")
+    {
         return false;
     }
     matches!(
@@ -1374,6 +1377,7 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
         ],
         default_effort: Some("medium".into()),
         context_window: Some(200_000),
+        access: None,
     };
     let raw_route = serde_json::to_string(&route).unwrap();
     assert!(raw_route.contains(r#""supported_efforts""#));
@@ -1399,6 +1403,9 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
     let busy = ApiEvent::Error {
         code: ErrorCode::Busy,
         message: "turn in progress".into(),
+        detail_code: None,
+        model_code: None,
+        request_url: None,
     };
     assert!(
         serde_json::to_string(&busy)
@@ -1408,6 +1415,9 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
     let unsupported = ApiEvent::Error {
         code: ErrorCode::Unsupported,
         message: "effort unsupported".into(),
+        detail_code: None,
+        model_code: None,
+        request_url: None,
     };
     assert!(
         serde_json::to_string(&unsupported)
@@ -1419,8 +1429,77 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
 #[test]
 fn v1_17_product_isolation_capabilities_are_stable() {
     assert_eq!(API_VERSION_MAJOR, 1);
-    assert_eq!(API_VERSION_MINOR, 17);
+    assert!(API_VERSION_MINOR >= 17);
     assert_eq!(crate::PRODUCT_ISOLATION_CAPABILITY, "product_isolation");
     assert_eq!(crate::product_capability("desktop"), "product:desktop");
     assert!(crate::product_capability("vscode").starts_with(crate::PRODUCT_CAPABILITY_PREFIX));
+}
+
+#[test]
+fn v1_18_model_access_governance_contract_is_stable() {
+    assert_eq!(API_VERSION_MAJOR, 1);
+    assert_eq!(API_VERSION_MINOR, 18);
+    assert_eq!(
+        crate::MODEL_ACCESS_GOVERNANCE_CAPABILITY,
+        "model_access_governance"
+    );
+
+    let legacy_err: ApiEvent = serde_json::from_value(serde_json::json!({
+        "ev": "error",
+        "code": "internal",
+        "message": "plain failure"
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_err,
+        ApiEvent::Error {
+            code: ErrorCode::Internal,
+            message: "plain failure".into(),
+            detail_code: None,
+            model_code: None,
+            request_url: None,
+        }
+    );
+    let legacy_json = serde_json::to_string(&legacy_err).unwrap();
+    assert!(!legacy_json.contains("detail_code"));
+
+    let governed_err = ApiEvent::Error {
+        code: ErrorCode::Internal,
+        message: "Permission required".into(),
+        detail_code: Some("model_access_request_required".into()),
+        model_code: Some("deepseek-4.1-flash-1017-special".into()),
+        request_url: Some(
+            "https://rayucode.com/dashboard/models/request/deepseek-4.1-flash-1017-special".into(),
+        ),
+    };
+    let governed_json = serde_json::to_string(&governed_err).unwrap();
+    assert!(governed_json.contains(r#""detail_code":"model_access_request_required""#));
+    assert!(governed_json.contains(r#""model_code":"deepseek-4.1-flash-1017-special""#));
+
+    let route = ModelRouteInfo {
+        model: "deepseek-4.1-flash-1017-special".into(),
+        provider: "Rayu".into(),
+        api_method: "rayu".into(),
+        available: false,
+        detail: "rayu-hosted".into(),
+        usage: None,
+        supported_efforts: vec![],
+        default_effort: None,
+        context_window: None,
+        access: Some(ModelAccessInfo {
+            access_mode: Some("restricted".into()),
+            access_status: Some("policy_acceptance_required".into()),
+            requires_policy: Some(true),
+            record_prompts: Some(true),
+            policy_version: Some(1),
+            policy_title: Some("Uncensored Terms".into()),
+            request_url: Some(
+                "https://rayucode.com/dashboard/models/request/deepseek-4.1-flash-1017-special"
+                    .into(),
+            ),
+        }),
+    };
+    let rt: ModelRouteInfo =
+        serde_json::from_str(&serde_json::to_string(&route).unwrap()).unwrap();
+    assert_eq!(rt, route);
 }

@@ -648,6 +648,13 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
                 app.push_display_message(DisplayMessage::error("Usage: /model <name>"));
                 return Ok(());
             }
+            if let Some((locked_code, access)) =
+                app.find_governance_locked_route_for_model(model_name)
+            {
+                app.open_model_access_dialog_for_route(&locked_code, &access);
+                app.set_status_notice("Model access action required");
+                return Ok(());
+            }
             app.upstream_provider = None;
             app.cancel_pending_provider_failover("Provider auto-switch canceled");
             remote.set_model(model_name).await?;

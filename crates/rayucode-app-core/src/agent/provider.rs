@@ -667,6 +667,7 @@ mod reasoning_effort_sync_tests {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
         );
         agent.set_route_selection(&sol_route).unwrap();
@@ -693,6 +694,7 @@ mod reasoning_effort_sync_tests {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
         );
         agent.set_route_selection(&cursor_route).unwrap();

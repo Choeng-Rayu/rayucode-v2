@@ -4,6 +4,9 @@ fn error(message: &str) -> ApiEvent {
     ApiEvent::Error {
         code: ErrorCode::Internal,
         message: message.to_string(),
+        detail_code: None,
+        model_code: None,
+        request_url: None,
     }
 }
 
@@ -235,6 +238,7 @@ fn request_errors_and_busy_rejections_are_ignored() {
     let unknown = ApiEvent::Error {
         code: ErrorCode::UnknownSession,
         message: "timed out".into(),
+        ..
     };
     assert_eq!(retry.observe(&unknown, now), RetryDecision::None);
     assert_eq!(

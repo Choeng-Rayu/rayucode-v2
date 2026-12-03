@@ -56,6 +56,9 @@ fn session_mutations_correlate_interleaved_terminals_after_receipt() {
                         ApiEvent::Error {
                             code: ErrorCode::Internal,
                             message: "Invalid session environment".into(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         }
                     }
                 )],
@@ -187,6 +190,9 @@ fn fallible_controls_wait_for_terminal_reply_without_settling_concurrent_turn() 
                             ApiEvent::Error {
                                 code: expected_code,
                                 message: error.into(),
+                                detail_code: None,
+                                model_code: None,
+                                request_url: None,
                             }
                         }
                     )],
@@ -1485,7 +1491,7 @@ fn stateful_requests_before_attach_are_refused_locally() {
         };
         assert_eq!(frame.reply_to, Some(7));
         match &frame.event {
-            ApiEvent::Error { code, message } => {
+            ApiEvent::Error { code, message, .. } => {
                 assert_eq!(*code, ErrorCode::UnknownSession, "{req}");
                 assert!(
                     message.contains("session_does_not_exist"),
@@ -1513,7 +1519,7 @@ fn requests_for_another_session_do_not_hit_the_attached_one() {
         panic!("clear for another session must not reach the daemon");
     };
     match &frame.event {
-        ApiEvent::Error { code, message } => {
+        ApiEvent::Error { code, message, .. } => {
             assert_eq!(*code, ErrorCode::UnknownSession);
             assert!(message.contains("s1") && message.contains("some_other_session"));
         }
@@ -1732,7 +1738,7 @@ fn a_rejected_model_change_fails_the_request() {
         [frame] => {
             assert_eq!(frame.reply_to, Some(4));
             match &frame.event {
-                ApiEvent::Error { code, message } => {
+                ApiEvent::Error { code, message, .. } => {
                     assert_eq!(*code, ErrorCode::InvalidRequest);
                     assert_eq!(message, "unknown model");
                 }
@@ -5155,6 +5161,9 @@ fn file_change_errors_correlate_without_disrupting_active_turn() {
                     ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: expected_msg.into(),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     }
                 )],
                 "scoped={scoped}, req={req}"

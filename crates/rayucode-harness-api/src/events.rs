@@ -28,7 +28,21 @@ pub enum ApiEvent {
     },
 
     /// Request failed.
-    Error { code: ErrorCode, message: String },
+    Error {
+        code: ErrorCode,
+        message: String,
+        /// Optional domain-specific refusal code (e.g. `model_access_request_required`,
+        /// `model_access_request_pending`, `model_policy_acceptance_required`,
+        /// `model_permission_required`). Omitted for ordinary errors.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail_code: Option<String>,
+        /// Optional model code associated with a model-access refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_code: Option<String>,
+        /// Optional actionable HTTPS URL associated with a model-access refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_url: Option<String>,
+    },
 
     /// Reply to `ListSessions`.
     Sessions { sessions: Vec<SessionInfo> },
@@ -718,6 +732,25 @@ pub struct ImportSkipInfo {
     pub existing_session_id: Option<String>,
 }
 
+/// Governance & access policy metadata attached to a hosted `ModelRouteInfo`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelAccessInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_policy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_prompts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelRouteInfo {
     pub model: String,
@@ -737,6 +770,9 @@ pub struct ModelRouteInfo {
     /// Effective context window in tokens, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Per-model access/policy governance metadata when supplied by the runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ModelAccessInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

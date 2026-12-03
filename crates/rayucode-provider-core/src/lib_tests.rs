@@ -395,6 +395,7 @@ impl Provider for SnapshotTestProvider {
             detail: "test route".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }]
     }
 

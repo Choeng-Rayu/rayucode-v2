@@ -131,6 +131,7 @@ impl AuthUxStateSpaceProvider {
                 },
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
         for model in self.models {
@@ -146,6 +147,7 @@ impl AuthUxStateSpaceProvider {
                 },
                 usage: None,
                 cheapness: None,
+                access: None,
             });
             if self.include_generic_profile_duplicate {
                 routes.push(crate::provider::ModelRoute {
@@ -160,6 +162,7 @@ impl AuthUxStateSpaceProvider {
                     },
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
         }
@@ -178,6 +181,7 @@ impl MixedModelRoutesProvider {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "claude-opus-4-6".to_string(),
@@ -187,6 +191,7 @@ impl MixedModelRoutesProvider {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "Qwen/Qwen3-Coder-480B-A35B-Instruct".to_string(),
@@ -196,6 +201,7 @@ impl MixedModelRoutesProvider {
                 detail: "https://llm.chutes.ai/v1".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "deepseek/deepseek-v4-pro".to_string(),
@@ -205,6 +211,7 @@ impl MixedModelRoutesProvider {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
         ]
     }
@@ -460,6 +467,7 @@ impl Provider for CountingModelRoutesProvider {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect()
     }
@@ -1602,6 +1610,7 @@ impl Provider for AzureLoginMockProvider {
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }]
     }
 
@@ -2042,6 +2051,7 @@ fn test_model_picker_filter_text_includes_provider_and_method() {
             available: true,
             detail: "https://llm.comtegra.cloud/v1".to_string(),
             estimated_reference_cost_micros: None,
+            access: None,
         }],
         action: crate::tui::PickerAction::Model,
         selected_option: 0,

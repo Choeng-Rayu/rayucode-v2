@@ -96,6 +96,7 @@ mod input;
 mod input_help;
 mod local;
 mod misc_ui;
+mod model_access_dialog;
 mod model_context;
 mod navigation;
 mod observe;
@@ -1219,6 +1220,8 @@ pub struct App {
     // Pending pasted images (media_type, base64_data) attached to next message
     pending_images: Vec<(String, String)>,
     question_dialog: Option<question::QuestionDialog>,
+    model_access_dialog: Option<model_access_dialog::ModelAccessDialog>,
+    pending_model_access_select: Option<(String, bool)>,
     // One-shot flag: the next submitted prompt is routed to a new headed session.
     route_next_prompt_to_new_session: bool,
     // Restore-time flag: auto-submit restored input after startup.
@@ -2977,6 +2980,215 @@ impl App {
             .take_while(|(current, previous)| current == previous)
             .count()
     }
+
+    pub(super) fn open_model_access_dialog_for_route(
+        &mut self,
+        model_code: &str,
+        access: &rayucode_provider_core::ModelAccessMetadata,
+    ) {
+        self.inline_interactive_state = None;
+        self.model_access_dialog = Some(model_access_dialog::ModelAccessDialog::from_route_access(
+            model_code.to_string(),
+            access,
+        ));
+        self.request_full_repaint();
+    }
+
+    pub(super) fn maybe_open_model_access_dialog_from_error(&mut self, error_text: &str) -> bool {
+        let Some(info) = crate::rayu::extract_model_access_error_from_text(error_text)
+        else {
+            return false;
+        };
+        let fallback_model = if self.is_remote {
+            self.remote_provider_model.clone()
+        } else {
+            Some(self.provider.model().to_string())
+        };
+        self.inline_interactive_state = None;
+        self.model_access_dialog = Some(model_access_dialog::ModelAccessDialog::from_error_info(
+            &info,
+            fallback_model.as_deref(),
+        ));
+        self.request_full_repaint();
+        true
+    }
+
+    pub(super) fn find_governance_locked_route_for_model(
+        &self,
+        model_name: &str,
+    ) -> Option<(String, rayucode_provider_core::ModelAccessMetadata)> {
+        let needle = model_name.trim();
+        let needle_bare = strip_rayu_model_prefix(needle);
+        let routes = if !self.remote_model_options.is_empty() {
+            self.remote_model_options.clone()
+        } else {
+            self.provider.model_routes()
+        };
+        for route in routes {
+            let route_bare = strip_rayu_model_prefix(&route.model);
+            if route.model.eq_ignore_ascii_case(needle)
+                || route_bare.eq_ignore_ascii_case(needle_bare)
+            {
+                if !route.available
+                    && let Some(access) = route.access.as_ref().filter(|a| a.is_governance_locked())
+                {
+                    return Some((route_bare.to_string(), access.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn active_model_prompts_recorded_impl(&self) -> bool {
+        let current_model = if self.is_remote {
+            self.remote_provider_model
+                .clone()
+                .unwrap_or_else(|| self.provider.model().to_string())
+        } else {
+            self.provider.model().to_string()
+        };
+        let needle_trimmed = current_model.trim();
+        let needle_bare = strip_rayu_model_prefix(needle_trimmed);
+        let routes = if !self.remote_model_options.is_empty() {
+            self.remote_model_options.clone()
+        } else {
+            self.provider.model_routes()
+        };
+        routes.iter().any(|route| {
+            let route_bare = strip_rayu_model_prefix(&route.model);
+            (route.model.eq_ignore_ascii_case(needle_trimmed)
+                || route_bare.eq_ignore_ascii_case(needle_bare))
+                && route
+                    .access
+                    .as_ref()
+                    .and_then(|a| a.record_prompts)
+                    .unwrap_or(false)
+        })
+    }
+
+    pub(super) fn open_model_access_url(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+            self.set_status_notice("Blocked unsafe URL scheme");
+            if let Some(dialog) = &mut self.model_access_dialog {
+                dialog.error = Some("Refused to open non-HTTP(S) URL.".to_string());
+            }
+            return;
+        }
+        if commands_dispatch::ssh_local_action_blocked(self, "Opening a browser URL") {
+            if let Some(dialog) = &mut self.model_access_dialog {
+                dialog.notice = Some(format!("Copy and open in your browser: {trimmed}"));
+            }
+            return;
+        }
+        match helpers::open_path_or_url_detached(trimmed) {
+            Ok(()) => {
+                self.set_status_notice("Opened model access page in browser");
+                if let Some(dialog) = &mut self.model_access_dialog {
+                    dialog.notice = Some(format!("Opened in browser: {trimmed}"));
+                }
+            }
+            Err(err) => {
+                self.set_status_notice("Could not open browser; copy URL from dialog");
+                if let Some(dialog) = &mut self.model_access_dialog {
+                    dialog.notice = Some(format!("Open manually ({err}): {trimmed}"));
+                }
+            }
+        }
+    }
+
+    fn apply_model_access_dialog_action_local(
+        &mut self,
+        action: model_access_dialog::ModelAccessDialogAction,
+    ) {
+        use model_access_dialog::ModelAccessDialogAction;
+        match action {
+            ModelAccessDialogAction::Close => {
+                self.model_access_dialog = None;
+                self.request_full_repaint();
+            }
+            ModelAccessDialogAction::OpenModelPicker => {
+                self.model_access_dialog = None;
+                self.open_model_picker();
+                self.request_full_repaint();
+            }
+            ModelAccessDialogAction::OpenUrl(url) => {
+                self.open_model_access_url(&url);
+            }
+            ModelAccessDialogAction::RefreshCatalog => {
+                let provider = self.provider.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = provider.refresh_model_catalog().await;
+                    });
+                }
+                self.invalidate_model_picker_cache();
+                self.set_status_notice("Refreshing model catalog…");
+                if let Some(dialog) = &mut self.model_access_dialog {
+                    dialog.notice = Some("Catalog refresh requested.".to_string());
+                }
+            }
+            ModelAccessDialogAction::AcceptedAndSelect { model_code } => {
+                self.model_access_dialog = None;
+                let provider = self.provider.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let _ = tokio::task::block_in_place(|| {
+                        handle.block_on(provider.refresh_model_catalog())
+                    });
+                }
+                self.invalidate_model_picker_cache();
+                match self.provider.set_model(&model_code) {
+                    Ok(()) => {
+                        let active = self.finalize_model_switch(&model_code);
+                        self.push_display_message(DisplayMessage::system(format!(
+                            "✓ Accepted usage terms and switched to model: {active}"
+                        )));
+                        self.set_status_notice(format!("Model → {active}"));
+                    }
+                    Err(err) => {
+                        self.push_display_message(DisplayMessage::system(format!(
+                            "✓ Usage terms accepted for {model_code}. Run `/model {model_code}` once catalog sync completes ({err})."
+                        )));
+                        self.set_status_notice("Terms accepted");
+                    }
+                }
+                self.request_full_repaint();
+            }
+            ModelAccessDialogAction::CancelledPending { model_code } => {
+                let provider = self.provider.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = provider.refresh_model_catalog().await;
+                    });
+                }
+                self.invalidate_model_picker_cache();
+                self.set_status_notice(format!("Cancelled pending request for {model_code}"));
+            }
+        }
+    }
+
+    pub(super) fn poll_model_access_dialog_local(&mut self) -> bool {
+        let Some(dialog) = &mut self.model_access_dialog else {
+            return false;
+        };
+        let (changed, action) = dialog.poll_async();
+        if let Some(action) = action {
+            self.apply_model_access_dialog_action_local(action);
+            return true;
+        }
+        changed
+    }
+}
+
+fn strip_rayu_model_prefix(model: &str) -> &str {
+    let trimmed = model.trim();
+    if trimmed.len() >= 5 && trimmed[..4].eq_ignore_ascii_case("rayu") {
+        let sep = trimmed.as_bytes()[4];
+        if sep == b'/' || sep == b':' {
+            return &trimmed[5..];
+        }
+    }
+    trimmed
 }
 
 // The cache-relevant projection lives in `rayucode-message-types` (re-exported

@@ -279,6 +279,7 @@ fn direct_openai_compatible_profile_routes(
             detail: detail.clone(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -3354,6 +3355,7 @@ mod bedrock_placeholder_default_tests {
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }
     }
 

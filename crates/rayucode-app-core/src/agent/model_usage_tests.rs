@@ -21,6 +21,7 @@ impl UsageProvider {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect()
     }

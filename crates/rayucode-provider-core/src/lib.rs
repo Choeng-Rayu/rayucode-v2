@@ -938,6 +938,54 @@ pub struct NativeCompactionResult {
     pub usage: Option<SimpleCompletionUsage>,
 }
 
+/// Governance & access metadata attached to a hosted model route (e.g. Rayu
+/// restricted/uncensored models requiring team approval, policy acceptance, or
+/// fail-closed prompt audit logging).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelAccessMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_policy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_prompts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_url: Option<String>,
+}
+
+impl ModelAccessMetadata {
+    /// Whether this route is blocked by a restricted-model permission or policy gate.
+    pub fn is_governance_locked(&self) -> bool {
+        matches!(
+            self.access_status.as_deref(),
+            Some(
+                "request_required"
+                    | "request_pending"
+                    | "request_rejected"
+                    | "policy_acceptance_required"
+                    | "permission_required"
+                    | "denied"
+            )
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.access_mode.is_none()
+            && self.access_status.is_none()
+            && self.requires_policy.is_none()
+            && self.record_prompts.is_none()
+            && self.policy_version.is_none()
+            && self.policy_title.is_none()
+            && self.request_url.is_none()
+    }
+}
+
 /// A single route to access a model: model + provider + API method
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelRoute {
@@ -950,6 +998,8 @@ pub struct ModelRoute {
     pub cheapness: Option<RouteCheapnessEstimate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<rayucode_usage_types::ModelUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ModelAccessMetadata>,
 }
 
 /// Exact runtime identity for a selected model route.

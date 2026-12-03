@@ -112,6 +112,7 @@ pub struct ParsedRayuError {
     pub message: Option<String>,
     pub code: Option<String>,
     pub request_url: Option<String>,
+    pub model_code: Option<String>,
     pub rayu_code: Option<String>,
     pub rayu_custom: bool,
     pub reason: Option<String>,
@@ -188,6 +189,10 @@ impl ParsedRayuError {
                 if parsed.request_url.is_none() {
                     parsed.request_url = non_empty_str(cand.get("request_url"))
                         .or_else(|| non_empty_str(cand.get("requestUrl")));
+                }
+                if parsed.model_code.is_none() {
+                    parsed.model_code = non_empty_str(cand.get("model_code"))
+                        .or_else(|| non_empty_str(cand.get("modelCode")));
                 }
                 if parsed.error_type.is_none() {
                     // Ignore Anthropic's outer `"type": "error"` envelope discriminator
@@ -323,6 +328,155 @@ impl RayuGatewayError {
     pub fn is_unauthorized(&self) -> bool {
         self.status == Some(401) || self.kind == RayuErrorKind::Unauthorized
     }
+
+    /// Extract structured governance details when this error is a restricted-model
+    /// permission or usage-policy refusal (`RayuErrorKind::ModelAccessRestricted`).
+    pub fn model_access_info(&self) -> Option<ModelAccessErrorInfo> {
+        if self.kind != RayuErrorKind::ModelAccessRestricted {
+            return None;
+        }
+        let code = self
+            .parsed
+            .rayu_code
+            .as_deref()
+            .or(self.parsed.code.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| infer_model_access_code_from_text(&self.message));
+        Some(ModelAccessErrorInfo {
+            code,
+            model_code: self
+                .parsed
+                .model_code
+                .clone()
+                .or_else(|| extract_model_code_from_text(&self.message)),
+            request_url: self
+                .parsed
+                .request_url
+                .clone()
+                .or_else(|| extract_https_url_from_text(&self.message)),
+            message: self.message.clone(),
+        })
+    }
+}
+
+/// Structured governance refusal details used by TUI/Desktop/VS Code to open
+/// the No-Permission or First-Time Terms & Conditions popup dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelAccessErrorInfo {
+    pub code: String,
+    pub model_code: Option<String>,
+    pub request_url: Option<String>,
+    pub message: String,
+}
+
+fn infer_model_access_code_from_text(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("model_policy_acceptance_required")
+        || lower.contains("accept the active usage policy")
+        || lower.contains("usage policy acceptance")
+    {
+        "model_policy_acceptance_required".to_string()
+    } else if lower.contains("model_access_request_pending")
+        || lower.contains("pending administrator review")
+        || lower.contains("pending rayucode team review")
+    {
+        "model_access_request_pending".to_string()
+    } else if lower.contains("model_access_request_required")
+        || lower.contains("/dashboard/models/request/")
+    {
+        "model_access_request_required".to_string()
+    } else {
+        "model_permission_required".to_string()
+    }
+}
+
+fn extract_https_url_from_text(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | ';' | '"' | '\''));
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn extract_model_code_from_text(text: &str) -> Option<String> {
+    if let Some(url) = extract_https_url_from_text(text)
+        && let Some((_, tail)) = url.split_once("/dashboard/models/request/")
+    {
+        let raw = tail.split(['?', '#']).next().unwrap_or(tail).trim();
+        if !raw.is_empty() {
+            return Some(percent_decode_simple(raw));
+        }
+    }
+    for prefix in ["model '", "model \"", "Model '", "Model \""] {
+        if let Some((_, rest)) = text.split_once(prefix) {
+            let quote = prefix.chars().last().unwrap_or('\'');
+            if let Some((code, _)) = rest.split_once(quote) {
+                let code = code.trim();
+                if !code.is_empty() {
+                    return Some(code.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+/// Extract structured model-access governance details from a live `anyhow::Error`
+/// (preferring typed [`RayuGatewayError`] downcast before falling back to text parsing).
+pub fn extract_model_access_error_from_anyhow(err: &anyhow::Error) -> Option<ModelAccessErrorInfo> {
+    for cause in err.chain() {
+        if let Some(rayu_err) = cause.downcast_ref::<RayuGatewayError>() {
+            return rayu_err.model_access_info();
+        }
+    }
+    extract_model_access_error_from_text(&err.to_string())
+}
+
+/// Fallback text classifier for model-access governance errors serialized over legacy wires.
+pub fn extract_model_access_error_from_text(text: &str) -> Option<ModelAccessErrorInfo> {
+    let lower = text.to_ascii_lowercase();
+    let is_governance = lower.contains("model_access_request_required")
+        || lower.contains("model_access_request_pending")
+        || lower.contains("model_policy_acceptance_required")
+        || lower.contains("model_permission_required")
+        || lower.contains("/dashboard/models/request/")
+        || lower.contains("don't have permission to use model")
+        || lower.contains("accept the active usage policy")
+        || lower.contains("request access from the rayucode team")
+        || lower.contains("request access from an administrator");
+    if !is_governance {
+        return None;
+    }
+    Some(ModelAccessErrorInfo {
+        code: infer_model_access_code_from_text(text),
+        model_code: extract_model_code_from_text(text),
+        request_url: extract_https_url_from_text(text),
+        message: text.to_string(),
+    })
 }
 
 impl fmt::Display for RayuGatewayError {
@@ -404,7 +558,10 @@ pub fn is_rayu_account_wide_failure(error: &str) -> bool {
         || lower.contains("model_access_request_required")
         || lower.contains("model_access_request_pending")
         || lower.contains("model_policy_acceptance_required")
+        || lower.contains("model_permission_required")
         || lower.contains("/dashboard/models/request/")
+        || lower.contains("don't have permission to use model")
+        || lower.contains("request access from the rayucode team")
         || lower.contains("admin approval or usage policy acceptance is required")
         || lower.contains("must request access from an administrator")
         || lower.contains("access request for model")
@@ -479,6 +636,8 @@ pub fn is_self_contained_rayu_guidance(error: &str) -> bool {
     lower.contains("/login rayu")
         || lower.contains("/dashboard/api-keys")
         || lower.contains("/dashboard/models/request/")
+        || lower.contains("don't have permission to use model")
+        || lower.contains("request access from the rayucode team")
         || lower.contains(&plans)
         || lower.contains(&dashboard)
         || lower.contains(&api_keys)
@@ -749,6 +908,7 @@ fn classify_and_format_http(
                 "model_access_request_required"
                     | "model_access_request_pending"
                     | "model_policy_acceptance_required"
+                    | "model_permission_required"
             ) || lower_msg.contains("/dashboard/models/request/")
             {
                 let msg = sanitize_inline(raw_msg, 360);
@@ -760,9 +920,16 @@ fn classify_and_format_http(
                 let formatted = match (msg.is_empty(), url) {
                     (false, Some(u)) if !msg.contains(u) => format!("{msg} ({u})"),
                     (false, _) => msg,
+                    (true, Some(u)) if err_code == "model_permission_required" => format!(
+                        "You don't have permission to use this model. Please request access from the RayuCode team: {u}"
+                    ),
                     (true, Some(u)) => format!(
                         "Admin approval or usage policy acceptance is required for this model (HTTP 403): {u}"
                     ),
+                    (true, None) if err_code == "model_permission_required" => {
+                        "You don't have permission to use this model. Please contact the RayuCode team."
+                            .to_string()
+                    }
                     (true, None) => {
                         "Admin approval or usage policy acceptance is required for this model (HTTP 403)."
                             .to_string()
@@ -1809,5 +1976,44 @@ mod tests {
         );
         assert_eq!(fallback_policy_err.kind, RayuErrorKind::ModelAccessRestricted);
         assert!(!is_rayu_account_wide_failure(&fallback_policy_err.message));
+
+        // Non-requestable restricted model (`model_permission_required`) MUST tell the user
+        // they don't have permission and to contact the RayuCode team — never /plans.
+        let perm_err = RayuGatewayError::from_http_response(
+            403,
+            r#"{"error":{"type":"permission_error","rayu_code":"model_permission_required","model_code":"deepseek-4.1-flash-1017-special","message":"You don't have permission to use model \"deepseek-4.1-flash-1017-special\". Please request access from the RayuCode team."}}"#,
+            None,
+            None,
+            ctx(RayuAuthKind::AccountJwt),
+        );
+        assert_eq!(perm_err.kind, RayuErrorKind::ModelAccessRestricted);
+        assert!(!perm_err.message.contains("/plans"));
+        assert!(perm_err.message.contains("RayuCode team"));
+        assert!(!is_rayu_account_wide_failure(&perm_err.message));
+        let info = perm_err.model_access_info().expect("structured info");
+        assert_eq!(info.code, "model_permission_required");
+        assert_eq!(
+            info.model_code.as_deref(),
+            Some("deepseek-4.1-flash-1017-special")
+        );
+
+        let wrapped = anyhow::Error::new(perm_err.clone()).context("stream failed");
+        let extracted = extract_model_access_error_from_anyhow(&wrapped).expect("downcast info");
+        assert_eq!(extracted.code, "model_permission_required");
+        assert_eq!(
+            extracted.model_code.as_deref(),
+            Some("deepseek-4.1-flash-1017-special")
+        );
+
+        let from_text = extract_model_access_error_from_text(
+            "You have access to model 'uncensored-pro', but you must review and accept the active usage policy (v2) before using it: https://rayucode.com/dashboard/models/request/uncensored-pro",
+        )
+        .expect("text fallback info");
+        assert_eq!(from_text.code, "model_policy_acceptance_required");
+        assert_eq!(from_text.model_code.as_deref(), Some("uncensored-pro"));
+        assert_eq!(
+            from_text.request_url.as_deref(),
+            Some("https://rayucode.com/dashboard/models/request/uncensored-pro")
+        );
     }
 }

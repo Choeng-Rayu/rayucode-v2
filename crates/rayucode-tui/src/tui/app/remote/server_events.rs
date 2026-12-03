@@ -1588,6 +1588,9 @@ fn handle_server_event_inner(
                     title: None,
                     tool_data: None,
                 });
+                if app.maybe_open_model_access_dialog_from_error(&message) {
+                    app.set_status_notice("Model access action required");
+                }
             }
             app.is_processing = false;
             app.status = ProcessingStatus::Idle;
@@ -2924,11 +2927,15 @@ fn handle_server_event_inner(
                 app.push_display_message(DisplayMessage::error(
                     crate::tui::app::model_context::model_switch_failure_message(&err, true),
                 ));
-                app.set_status_notice(if account_switch_failed {
-                    "Account switch failed"
+                if app.maybe_open_model_access_dialog_from_error(&err) {
+                    app.set_status_notice("Model access action required");
                 } else {
-                    "Model switch failed"
-                });
+                    app.set_status_notice(if account_switch_failed {
+                        "Account switch failed"
+                    } else {
+                        "Model switch failed"
+                    });
+                }
             } else {
                 // ModelChanged predates capability metadata. Fetch the typed
                 // History catalog after a successful model/account switch.
@@ -3119,6 +3126,11 @@ fn handle_server_event_inner(
                 explicit_refresh_summary_shown = true;
             }
             let outcome = app.replace_remote_model_catalog_snapshot(model_catalog_snapshot);
+            let mut promoted_access_select = false;
+            if let Some((_, ready)) = app.pending_model_access_select.as_mut() {
+                *ready = true;
+                promoted_access_select = true;
+            }
             if !outcome.catalog_changed {
                 // Exact duplicate of the catalog we already hold. Shared-server
                 // bus chatter rebroadcasts this frequently; skip the cache
@@ -3126,7 +3138,7 @@ fn handle_server_event_inner(
                 // catalog noise cannot stall the input line. An explicit
                 // user-requested refresh still repaints so its summary message
                 // appears immediately.
-                return explicit_refresh_summary_shown;
+                return explicit_refresh_summary_shown || promoted_access_select;
             }
             app.remote_model_catalog_generation =
                 app.remote_model_catalog_generation.saturating_add(1);

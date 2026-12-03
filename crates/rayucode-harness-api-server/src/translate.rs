@@ -13,6 +13,17 @@ use rayucode_harness_api::{
     ApiEvent, ErrorCode, ExternalProjectInfo, HistoryMessage, ImportSkipInfo, MessageOrigin,
     MessageVisibility, ModelRouteInfo, ServerFrame, SessionInfo, TextMatch,
 };
+
+pub(super) fn api_error_from_daemon_message(code: ErrorCode, message: String) -> ApiEvent {
+    let gov = rayucode_base::rayu::extract_model_access_error_from_text(&message);
+    ApiEvent::Error {
+        code,
+        message,
+        detail_code: gov.as_ref().map(|g| g.code.clone()),
+        model_code: gov.as_ref().and_then(|g| g.model_code.clone()),
+        request_url: gov.and_then(|g| g.request_url),
+    }
+}
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -427,6 +438,9 @@ impl BridgeState {
                             "not attached to session `{requested}`; call attach_session first (it is not attached, or does not exist)"
                         )
                     },
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
             ))];
         }
@@ -448,6 +462,9 @@ impl BridgeState {
                     message: format!(
                         "this connection is attached to `{attached}`, not `{requested}`; attach to it first or use another connection"
                     ),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
             ))];
         }
@@ -1540,6 +1557,9 @@ impl BridgeState {
                         ApiEvent::Error {
                             code: ErrorCode::InvalidRequest,
                             message: "set_model needs a non-empty `model`".into(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     ))];
                 }
@@ -1559,6 +1579,9 @@ impl BridgeState {
                         ApiEvent::Error {
                             code: ErrorCode::InvalidRequest,
                             message: "set_reasoning_effort needs a non-empty `effort`".into(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     ))];
                 }
@@ -1811,6 +1834,9 @@ impl BridgeState {
                             message: "permission prompts are not enabled on this connection \
                                       (set `supports_permissions: true` in `hello`)"
                                 .into(),
+                                detail_code: None,
+                                model_code: None,
+                                request_url: None,
                         },
                     ))];
                 }
@@ -1849,6 +1875,9 @@ impl BridgeState {
                 ApiEvent::Error {
                     code: ErrorCode::UnknownRequest,
                     message: format!("unknown request: {other}"),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
             ))],
         }
@@ -2274,8 +2303,9 @@ impl BridgeState {
                             &message,
                             ErrorCode::Internal,
                         );
-                        let mut err_frames =
-                            vec![ServerFrame::event(ApiEvent::Error { code, message })];
+                        let mut err_frames = vec![ServerFrame::event(
+                            api_error_from_daemon_message(code, message),
+                        )];
                         self.stamp_stream_frames(&mut err_frames, active_turn_id.as_deref());
                         return err_frames;
                     }
@@ -2294,7 +2324,7 @@ impl BridgeState {
                         crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal);
                     return vec![ServerFrame::reply(
                         api_id,
-                        ApiEvent::Error { code, message },
+                        api_error_from_daemon_message(code, message),
                     )];
                 }
                 if self.pending_control_done_ids.contains(&id)
@@ -2374,6 +2404,9 @@ impl BridgeState {
                     ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: "Invalid runtime command response".into(),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     },
                 )];
             };
@@ -2443,6 +2476,9 @@ impl BridgeState {
                     Err(error) => ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: format!("invalid daemon tools response: {error}"),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -2858,6 +2894,9 @@ impl BridgeState {
                                     message: format!(
                                         "invalid daemon file_changes_state response: {error}"
                                     ),
+                                    detail_code: None,
+                                    model_code: None,
+                                    request_url: None,
                                 },
                             )],
                             None => vec![],
@@ -2900,6 +2939,9 @@ impl BridgeState {
                     Err(error) => ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: format!("invalid daemon file_change_diff response: {error}"),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -2919,6 +2961,9 @@ impl BridgeState {
                         message: format!(
                             "invalid daemon file_change_action_result response: {error}"
                         ),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -3335,13 +3380,13 @@ impl BridgeState {
                 // Relayed as a real error so a client sees a failed request
                 // instead of a silent no-op that leaves the picker wrong.
                 if let Some(error) = event["error"].as_str() {
-                    let frame = ApiEvent::Error {
-                        code: crate::capabilities::classify_daemon_error(
+                    let frame = api_error_from_daemon_message(
+                        crate::capabilities::classify_daemon_error(
                             error,
                             ErrorCode::InvalidRequest,
                         ),
-                        message: error.to_string(),
-                    };
+                        error.to_string(),
+                    );
                     return match reply_to {
                         Some(api_id) => vec![ServerFrame::reply(api_id, frame)],
                         None => vec![],
@@ -3416,6 +3461,9 @@ impl BridgeState {
                                 ErrorCode::InvalidRequest,
                             ),
                             message: error.to_string(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     )],
                     None => std::iter::once(ServerFrame::reply(api_id, ApiEvent::Ok))
@@ -3442,6 +3490,9 @@ impl BridgeState {
                                 ErrorCode::InvalidRequest,
                             ),
                             message,
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     )];
                 }
@@ -3668,6 +3719,9 @@ impl BridgeState {
                         ApiEvent::Error {
                             code,
                             message: event["message"].as_str().unwrap_or("").to_string(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     )];
                 }
@@ -3702,10 +3756,10 @@ impl BridgeState {
                         .position(|(legacy_id, _, _)| *legacy_id == id)
                         .map(|index| self.pending_simple.remove(index).1)
                 });
-                let frame_event = ApiEvent::Error {
-                    code: crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal),
+                let frame_event = api_error_from_daemon_message(
+                    crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal),
                     message,
-                };
+                );
                 let mut frames = vec![match reply_to {
                     Some(api_id) => ServerFrame::reply(api_id, frame_event),
                     None => ServerFrame::event(frame_event),
@@ -3850,6 +3904,7 @@ impl BridgeState {
                         supported_efforts: Vec::new(),
                         default_effort: None,
                         context_window: route["context_window"].as_u64(),
+                        access: serde_json::from_value(route["access"].clone()).unwrap_or(None),
                     };
                     crate::capabilities::enrich_model_route(&mut info);
                     Some(info)
@@ -4513,6 +4568,9 @@ impl BridgeState {
             ApiEvent::Error {
                 code,
                 message: message.to_string(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
         ))]
     }
@@ -4801,6 +4859,9 @@ pub fn import_external_sessions_reply(api_id: u64, request: &Value) -> ServerFra
             ApiEvent::Error {
                 code: ErrorCode::InvalidRequest,
                 message: "Invalid import_external_sessions request".to_string(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
         );
     };

@@ -49,6 +49,7 @@ pub fn simplified_model_routes_for_picker(
                     detail: "Rayu hosted models · live catalog".to_string(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
         }
@@ -65,6 +66,7 @@ pub fn simplified_model_routes_for_picker(
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
         return dedupe_model_routes(routes);
@@ -82,6 +84,7 @@ pub fn simplified_model_routes_for_picker(
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
             continue;
         }
@@ -104,6 +107,7 @@ pub fn simplified_model_routes_for_picker(
                     },
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
                 continue;
             }
@@ -116,6 +120,7 @@ pub fn simplified_model_routes_for_picker(
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
             if auth.openai_has_api_key {
@@ -127,6 +132,7 @@ pub fn simplified_model_routes_for_picker(
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
             if auth.openai == AuthState::NotConfigured {
@@ -138,6 +144,7 @@ pub fn simplified_model_routes_for_picker(
                     detail: "no credentials".to_string(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
             continue;
@@ -205,6 +212,7 @@ pub fn simplified_model_routes_for_picker(
             detail,
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -217,6 +225,7 @@ pub fn simplified_model_routes_for_picker(
             detail: "simplified catalog".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -409,6 +418,7 @@ pub fn append_simplified_anthropic_model_routes(
             detail,
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 }
@@ -499,6 +509,7 @@ pub(super) fn multiprovider_model_routes(provider: &MultiProvider) -> Vec<ModelR
             detail: "OPENROUTER_API_KEY not set".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -606,6 +617,7 @@ pub(super) fn append_anthropic_routes(
                     detail,
                     usage: None,
                     cheapness: cheapness_for_route(&model, "Anthropic", "claude-api"),
+                    access: None,
                 });
             }
         }
@@ -816,6 +828,7 @@ fn named_provider_profile_routes(
             detail: detail.clone(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
     routes
@@ -854,6 +867,7 @@ fn append_gemini_routes(provider: &MultiProvider, routes: &mut Vec<ModelRoute>) 
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
     }
@@ -876,6 +890,7 @@ fn append_cursor_routes(provider: &MultiProvider, routes: &mut Vec<ModelRoute>) 
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
     }
@@ -978,6 +993,7 @@ fn append_openrouter_routes(
                 detail,
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
         // Add per-provider routes from endpoints cache

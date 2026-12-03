@@ -421,6 +421,7 @@ mod tests {
                 detail: String::new(),
                 cheapness: None,
                 usage: None,
+                access: None,
             }]
         }
         fn fork(&self) -> Arc<dyn Provider> {

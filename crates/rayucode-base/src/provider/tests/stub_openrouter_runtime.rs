@@ -311,6 +311,7 @@ impl Provider for StubOpenRouterRuntime {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect()
     }

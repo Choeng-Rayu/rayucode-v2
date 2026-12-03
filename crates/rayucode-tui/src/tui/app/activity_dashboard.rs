@@ -1582,7 +1582,10 @@ impl App {
     /// prompts and consumes all other pastes so nothing leaks into the hidden
     /// composer.
     pub(crate) fn handle_activity_dashboard_paste(&mut self, text: &str) -> bool {
-        if !self.activity_dashboard.open || self.question_dialog.is_some() {
+        if !self.activity_dashboard.open
+            || self.question_dialog.is_some()
+            || self.model_access_dialog.is_some()
+        {
             return false;
         }
         let cleaned = sanitize_pasted_single_line(text);
@@ -1607,7 +1610,10 @@ impl App {
     /// Scrolls the hovered pane (tree or peek) and consumes clicks so hidden
     /// transcript/composer controls underneath are never activated.
     pub(crate) fn handle_activity_dashboard_mouse(&mut self, mouse: MouseEvent) -> bool {
-        if !self.activity_dashboard.open || self.question_dialog.is_some() {
+        if !self.activity_dashboard.open
+            || self.question_dialog.is_some()
+            || self.model_access_dialog.is_some()
+        {
             return false;
         }
         let layout = self.activity_dashboard.layout_metrics.get();
@@ -1649,7 +1655,10 @@ impl App {
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> bool {
-        if !self.activity_dashboard.open || self.question_dialog.is_some() {
+        if !self.activity_dashboard.open
+            || self.question_dialog.is_some()
+            || self.model_access_dialog.is_some()
+        {
             return false;
         }
 

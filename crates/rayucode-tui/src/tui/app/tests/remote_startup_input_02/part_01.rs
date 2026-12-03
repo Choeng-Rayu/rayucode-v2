@@ -120,6 +120,7 @@ fn test_model_picker_bedrock_selection_prefixes_model() {
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     }];
 
     app.open_model_picker();
@@ -164,6 +165,7 @@ fn test_model_picker_bedrock_arn_selection_prefixes_model() {
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     }];
 
     app.open_model_picker();
@@ -236,6 +238,7 @@ fn test_remote_placeholder_only_openai_routes_are_replaced_with_real_routes() {
             detail: "refreshing route details…".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
 
         app.open_model_picker();
@@ -275,6 +278,7 @@ fn test_remote_hydrated_catalog_restores_missing_direct_bedrock_route() {
             detail: "compacted route snapshot".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
 
         app.open_model_picker();
@@ -398,6 +402,7 @@ fn test_remote_cached_oauth_only_claude_route_gains_api_key_route_in_picker() {
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
 
         app.open_model_picker();
@@ -450,6 +455,7 @@ fn test_remote_rayu_catalog_is_not_augmented_with_local_auth_routes() {
             detail: "stale cached route".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
 
         app.open_model_picker();
@@ -509,6 +515,7 @@ fn test_remote_mixed_catalog_keeps_rayu_separate_from_other_providers() {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "glm-4.6".to_string(),
@@ -518,6 +525,7 @@ fn test_remote_mixed_catalog_keeps_rayu_separate_from_other_providers() {
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "kimi-k2".to_string(),
@@ -527,6 +535,7 @@ fn test_remote_mixed_catalog_keeps_rayu_separate_from_other_providers() {
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "qwen3-coder".to_string(),
@@ -536,6 +545,7 @@ fn test_remote_mixed_catalog_keeps_rayu_separate_from_other_providers() {
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "deepseek/deepseek-v4-pro".to_string(),
@@ -545,6 +555,7 @@ fn test_remote_mixed_catalog_keeps_rayu_separate_from_other_providers() {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
         ];
 
@@ -615,6 +626,7 @@ fn test_remote_active_rayu_mixed_catalog_does_not_rebrand_openrouter_models() {
                 detail: "DeepSeek-V4.1-flash:lastest · Credits x0.5 · 1M ctx".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "rayu:qwen4-max-preview".to_string(),
@@ -624,6 +636,7 @@ fn test_remote_active_rayu_mixed_catalog_does_not_rebrand_openrouter_models() {
                 detail: "Qwen4 Max · Credits x1.0 · 256k ctx".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "rayu:longcat-2.5".to_string(),
@@ -633,6 +646,7 @@ fn test_remote_active_rayu_mixed_catalog_does_not_rebrand_openrouter_models() {
                 detail: "Long Cat 2.5 · Credits x0.5 · 256k ctx".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "rayu:claude-haiku-5.5".to_string(),
@@ -642,6 +656,7 @@ fn test_remote_active_rayu_mixed_catalog_does_not_rebrand_openrouter_models() {
                 detail: "claude-haiku-5.5 · Credits x1 · 200k ctx".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "deepseek/deepseek-v4.1-flash:batch".to_string(),
@@ -651,6 +666,7 @@ fn test_remote_active_rayu_mixed_catalog_does_not_rebrand_openrouter_models() {
                 detail: "recently added".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
@@ -660,6 +676,7 @@ fn test_remote_active_rayu_mixed_catalog_does_not_rebrand_openrouter_models() {
                 detail: "recently added".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
         ];
 
@@ -732,6 +749,7 @@ fn test_remote_model_picker_pins_rayu_above_current_openrouter_and_filters_rayu_
                 detail: "DeepSeek-V4.1 · Credits x0.5".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "rayu:qwen4-max-preview".to_string(),
@@ -741,6 +759,7 @@ fn test_remote_model_picker_pins_rayu_above_current_openrouter_and_filters_rayu_
                 detail: "Qwen4 Max · Credits x1.0".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "anthropic/claude-opus-5.5".to_string(),
@@ -750,6 +769,7 @@ fn test_remote_model_picker_pins_rayu_above_current_openrouter_and_filters_rayu_
                 detail: "OpenRouter flagship".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "qwen/qwen4-max-preview".to_string(),
@@ -759,6 +779,7 @@ fn test_remote_model_picker_pins_rayu_above_current_openrouter_and_filters_rayu_
                 detail: "OpenRouter mirror".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
         ];
 
@@ -821,6 +842,7 @@ fn test_remote_non_rayu_catalog_does_not_gain_rayu_routes() {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "deepseek/deepseek-v4-pro".to_string(),
@@ -830,6 +852,7 @@ fn test_remote_non_rayu_catalog_does_not_gain_rayu_routes() {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
         ];
 
@@ -873,6 +896,7 @@ fn test_remote_non_rayu_catalog_repairs_poisoned_all_rayu_routes() {
                 detail: "poisoned cache".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect();
 
@@ -907,6 +931,7 @@ fn test_model_picker_ctrl_b_bedrock_selection_saves_bedrock_default() {
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
 
         app.open_model_picker();
@@ -2289,6 +2314,7 @@ fn test_model_picker_effort_variants_follow_each_route_vocabulary() {
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     });
 
     app.open_model_picker();
@@ -2334,6 +2360,7 @@ fn test_model_picker_plain_selection_stages_no_effort_in_remote_mode() {
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     });
 
     app.open_model_picker();
@@ -2389,6 +2416,7 @@ fn test_model_switch_notice_omits_placeholder_route_details() {
             detail: "refreshing route details…".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
 
         app.open_model_picker();

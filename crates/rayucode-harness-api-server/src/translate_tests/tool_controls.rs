@@ -175,7 +175,10 @@ fn session_tool_controls_require_attachment_and_negotiated_support() {
                 9,
                 ApiEvent::Error {
                     code: ErrorCode::Internal,
-                    message: "invalid tool".into()
+                    message: "invalid tool".into(),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 }
             )]
         );

@@ -657,6 +657,7 @@ impl Provider for CursorCliProvider {
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect()
     }

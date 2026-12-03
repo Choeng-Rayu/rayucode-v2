@@ -174,6 +174,106 @@ pub struct RayuEntitlements {
     pub subagent_tiers: Option<serde_json::Value>,
 }
 
+/// Model summary returned by `GET {api}/me/model-access/{code}`.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RayuModelAccessModel {
+    pub id: i64,
+    pub code: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub access_mode: Option<String>,
+    #[serde(default)]
+    pub requestable: bool,
+}
+
+/// Active usage policy returned by `GET {api}/me/model-access/{code}`.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RayuModelPolicyDetail {
+    pub id: i64,
+    pub slug: String,
+    pub title: String,
+    pub risk_level: String,
+    pub version: u32,
+    pub summary: String,
+    pub content: String,
+    #[serde(default)]
+    pub recording_disclosure: Option<String>,
+    #[serde(default)]
+    pub requires_admin_approval: bool,
+    #[serde(default)]
+    pub requires_identity_verification: bool,
+    #[serde(default)]
+    pub requires_policy_acceptance: bool,
+    #[serde(default)]
+    pub record_prompts: bool,
+    #[serde(default)]
+    pub prompt_retention_days: Option<u32>,
+}
+
+/// Latest user policy acceptance summary returned by `GET {api}/me/model-access/{code}`.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RayuModelAcceptanceDetail {
+    pub accepted_version: u32,
+    pub accepted_at: String,
+    #[serde(default)]
+    pub acknowledged_recording: bool,
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Latest access request summary returned by `GET {api}/me/model-access/{code}`.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RayuModelAccessRequestDetail {
+    pub id: i64,
+    pub status: String,
+    #[serde(default)]
+    pub submitted_email: Option<String>,
+    #[serde(default)]
+    pub identity_document_url: Option<String>,
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub policy_version: u32,
+    #[serde(default)]
+    pub rejection_reason: Option<String>,
+    #[serde(default)]
+    pub granted_expires_at: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub reviewed_at: Option<String>,
+}
+
+/// Full per-user model governance state from `GET {api}/me/model-access/{code}`.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RayuModelAccessDetail {
+    pub model: RayuModelAccessModel,
+    #[serde(default)]
+    pub user_email: Option<String>,
+    pub access_status: String,
+    #[serde(default)]
+    pub effective_access: bool,
+    #[serde(default)]
+    pub has_active_grant: bool,
+    #[serde(default)]
+    pub grant_expires_at: Option<String>,
+    #[serde(default)]
+    pub denied_reason: Option<String>,
+    #[serde(default)]
+    pub policy: Option<RayuModelPolicyDetail>,
+    #[serde(default)]
+    pub acceptance: Option<RayuModelAcceptanceDetail>,
+    #[serde(default)]
+    pub latest_request: Option<RayuModelAccessRequestDetail>,
+}
+
 async fn bearer_jwt() -> anyhow::Result<String> {
     super::access_token()
         .await
@@ -287,6 +387,143 @@ pub async fn fetch_entitlements() -> anyhow::Result<RayuEntitlements> {
         "Could not reach the Rayu account service",
         "account /me/entitlements",
         "Rayu account service returned invalid entitlements",
+    )
+    .await
+}
+
+fn strip_rayu_prefix(code: &str) -> &str {
+    let trimmed = code.trim();
+    if trimmed.len() >= 5 && trimmed[..4].eq_ignore_ascii_case("rayu") {
+        let sep = trimmed.as_bytes()[4];
+        if sep == b'/' || sep == b':' {
+            return &trimmed[5..];
+        }
+    }
+    trimmed
+}
+
+fn encode_model_code_segment(code: &str) -> String {
+    let bare = strip_rayu_prefix(code);
+    let mut out = String::with_capacity(bare.len());
+    for b in bare.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            byte => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Canonical web URL for requesting access or reviewing a model's usage policy.
+pub fn model_request_url(model_code: &str) -> String {
+    let encoded = encode_model_code_segment(model_code);
+    format!(
+        "{}/dashboard/models/request/{encoded}",
+        super::web_base().trim_end_matches('/')
+    )
+}
+
+async fn post_json_with_jwt_refresh<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+    url: &str,
+    credential: &str,
+    body: &B,
+    reach_error: &'static str,
+    endpoint_label: &'static str,
+    parse_error: &'static str,
+) -> anyhow::Result<T> {
+    let auth = RayuAuthKind::from_credential(credential);
+    let send_once = |bearer: &str| {
+        super::http_client()
+            .post(url)
+            .bearer_auth(bearer)
+            .header("x-rayu-client", super::client_product())
+            .json(body)
+            .send()
+    };
+    let mut response = send_once(credential)
+        .await
+        .map_err(|_| anyhow::anyhow!(reach_error))?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && auth == RayuAuthKind::AccountJwt
+        && super::has_usable_session()
+        && let Some(fresh) = super::refresh_access_token(Some(credential)).await
+    {
+        response = send_once(&fresh)
+            .await
+            .map_err(|_| anyhow::anyhow!(reach_error))?;
+    }
+    if !response.status().is_success() {
+        return Err(http_response_error(response, auth, endpoint_label).await);
+    }
+    response
+        .json::<T>()
+        .await
+        .map_err(|_| anyhow::anyhow!(parse_error))
+}
+
+/// Fetch live policy terms and access state for a hosted model (`GET {api}/me/model-access/{code}`).
+pub async fn fetch_model_access_detail(model_code: &str) -> anyhow::Result<RayuModelAccessDetail> {
+    let token = bearer_jwt().await?;
+    let encoded = encode_model_code_segment(model_code);
+    let url = format!("{}/me/model-access/{encoded}", api_base());
+    get_json_with_jwt_refresh(
+        &url,
+        &token,
+        true,
+        "Could not reach the Rayu account service",
+        "account /me/model-access",
+        "Rayu account service returned invalid model access details",
+    )
+    .await
+}
+
+/// Accept the active usage policy for a permitted model directly in-app
+/// (`POST {api}/me/model-access/{code}/accept-policy`, `source: "in_app_acceptance"`).
+pub async fn accept_model_policy(
+    model_code: &str,
+    accepted_policy_version: u32,
+    acknowledge_recording: bool,
+) -> anyhow::Result<RayuModelAccessDetail> {
+    let token = bearer_jwt().await?;
+    let encoded = encode_model_code_segment(model_code);
+    let url = format!("{}/me/model-access/{encoded}/accept-policy", api_base());
+    let payload = serde_json::json!({
+        "acceptedPolicyVersion": accepted_policy_version,
+        "agreeToPolicy": true,
+        "acknowledgeRecording": acknowledge_recording,
+        "source": "in_app_acceptance",
+    });
+    post_json_with_jwt_refresh(
+        &url,
+        &token,
+        &payload,
+        "Could not reach the Rayu account service",
+        "account /me/model-access/accept-policy",
+        "Rayu account service returned an invalid policy acceptance response",
+    )
+    .await
+}
+
+/// Cancel the signed-in user's pending access request for a model
+/// (`POST {api}/me/model-access/{code}/cancel-request`).
+pub async fn cancel_model_access_request(
+    model_code: &str,
+) -> anyhow::Result<RayuModelAccessDetail> {
+    let token = bearer_jwt().await?;
+    let encoded = encode_model_code_segment(model_code);
+    let url = format!("{}/me/model-access/{encoded}/cancel-request", api_base());
+    post_json_with_jwt_refresh(
+        &url,
+        &token,
+        &serde_json::json!({}),
+        "Could not reach the Rayu account service",
+        "account /me/model-access/cancel-request",
+        "Rayu account service returned an invalid cancellation response",
     )
     .await
 }

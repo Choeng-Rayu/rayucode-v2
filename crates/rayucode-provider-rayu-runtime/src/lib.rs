@@ -610,13 +610,16 @@ fn format_rayu_route_detail(model: &catalog::RayuCatalogModel) -> String {
     if !model.usable {
         match model.access_status.as_deref() {
             Some("request_required") | Some("request_rejected") => {
-                detail.push_str(" (request admin access & accept policy)");
+                detail.push_str(" (no permission — request RayuCode team)");
             }
             Some("request_pending") => {
-                detail.push_str(" (access request pending admin review)");
+                detail.push_str(" (access request pending RayuCode team review)");
             }
             Some("policy_acceptance_required") => {
-                detail.push_str(" (accept usage policy to enable)");
+                detail.push_str(" (accept Terms & Conditions before first use)");
+            }
+            Some("permission_required") | Some("denied") => {
+                detail.push_str(" (no permission — contact RayuCode team)");
             }
             _ => {
                 detail.push_str(" (visible, not included in your plan)");
@@ -913,14 +916,27 @@ impl Provider for RayuProvider {
             .best_known()
             .models
             .into_iter()
-            .map(|model| ModelRoute {
-                detail: format_rayu_route_detail(&model),
-                model: model.id,
-                provider: rayucode_base::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
-                api_method: rayucode_base::rayu::RAYU_ROUTE_API_METHOD.to_string(),
-                available: model.usable,
-                usage: None,
-                cheapness: None,
+            .map(|model| {
+                let detail = format_rayu_route_detail(&model);
+                let access = rayucode_provider_core::ModelAccessMetadata {
+                    access_mode: model.access_mode,
+                    access_status: model.access_status,
+                    requires_policy: model.requires_policy,
+                    record_prompts: model.record_prompts,
+                    policy_version: model.policy_version,
+                    policy_title: model.policy_title,
+                    request_url: model.request_url,
+                };
+                ModelRoute {
+                    detail,
+                    model: model.id,
+                    provider: rayucode_base::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
+                    api_method: rayucode_base::rayu::RAYU_ROUTE_API_METHOD.to_string(),
+                    available: model.usable,
+                    usage: None,
+                    cheapness: None,
+                    access: (!access.is_empty()).then_some(access),
+                }
             })
             .collect()
     }

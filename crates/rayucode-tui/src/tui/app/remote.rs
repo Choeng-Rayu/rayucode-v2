@@ -372,6 +372,34 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     needs_redraw |= app.prune_irrelevant_background_tasks();
     needs_redraw |= app.refresh_side_panel_linked_content_if_due();
     needs_redraw |= app.poll_model_picker_load();
+    if let Some(dialog) = &mut app.model_access_dialog {
+        let (changed, action) = dialog.poll_async();
+        needs_redraw |= changed;
+        if let Some(action) = action {
+            handle_remote_model_access_action(app, remote, action).await;
+            needs_redraw = true;
+        }
+    }
+    if let Some((model_code, true)) = app.pending_model_access_select.as_ref().cloned() {
+        app.pending_model_access_select = None;
+        app.cancel_pending_provider_failover("Provider auto-switch canceled");
+        match remote.set_model(&model_code).await {
+            Ok(_) => {
+                app.remote_model_switch_in_flight = true;
+                app.push_display_message(DisplayMessage::system(format!(
+                    "✓ Accepted usage terms. Switching to model: {model_code}"
+                )));
+                app.set_status_notice(format!("Model → {model_code}"));
+            }
+            Err(error) => {
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Usage terms accepted, but switching to {model_code} failed: {error}"
+                )));
+                app.set_status_notice("Model switch failed");
+            }
+        }
+        needs_redraw = true;
+    }
     needs_redraw |= app.poll_session_picker_load();
     needs_redraw |= app.poll_session_picker_presence();
     needs_redraw |= app.poll_session_picker_search_submission();
@@ -723,6 +751,32 @@ async fn apply_terminal_event<B: Backend>(
     remote: &mut RemoteConnection,
     event: Option<std::result::Result<Event, std::io::Error>>,
 ) -> Result<bool> {
+    if app.model_access_dialog.is_some() {
+        match &event {
+            Some(Ok(Event::Key(key)))
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('c') =>
+            {
+                // Keep normal interrupt/copy behavior.
+            }
+            Some(Ok(Event::Key(key))) => {
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    crate::tui::ui::note_key_event_read();
+                    app.note_client_interaction();
+                    if !(key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
+                        && let Some(dialog) = &mut app.model_access_dialog
+                        && let Some(action) = dialog.handle_key(
+                            rayucode_tui_core::korean_input::normalize_key_event(*key),
+                        )
+                    {
+                        handle_remote_model_access_action(app, remote, action).await;
+                    }
+                }
+                return Ok(key.kind != KeyEventKind::Release);
+            }
+            _ => {}
+        }
+    }
     if app.question_dialog.is_some() {
         match &event {
             Some(Ok(Event::Key(key)))
@@ -1391,6 +1445,7 @@ pub(super) fn handle_disconnect(
     reason: Option<RemoteDisconnectReason>,
 ) {
     app.question_dialog = None;
+    app.model_access_dialog = None;
     app.reset_activity_dashboard_on_disconnect();
     app.remote_model_switch_in_flight = false;
     app.pending_agent_model_request_id = None;
@@ -2631,6 +2686,64 @@ fn handle_disconnected_key_internal(
     }
 
     Ok(())
+}
+
+async fn handle_remote_model_access_action(
+    app: &mut App,
+    remote: &mut RemoteConnection,
+    action: super::model_access_dialog::ModelAccessDialogAction,
+) {
+    use super::model_access_dialog::ModelAccessDialogAction;
+    match action {
+        ModelAccessDialogAction::Close => {
+            app.model_access_dialog = None;
+            app.request_full_repaint();
+        }
+        ModelAccessDialogAction::OpenModelPicker => {
+            app.model_access_dialog = None;
+            app.open_model_picker();
+            app.request_full_repaint();
+        }
+        ModelAccessDialogAction::OpenUrl(url) => {
+            app.open_model_access_url(&url);
+        }
+        ModelAccessDialogAction::RefreshCatalog => {
+            match remote.refresh_models().await {
+                Ok(()) => {
+                    app.set_status_notice("Refreshing model catalog…");
+                    if let Some(dialog) = &mut app.model_access_dialog {
+                        dialog.notice = Some("Requested model catalog refresh from daemon.".to_string());
+                    }
+                }
+                Err(err) => {
+                    if let Some(dialog) = &mut app.model_access_dialog {
+                        dialog.error = Some(format!("Failed to refresh catalog: {err}"));
+                    }
+                }
+            }
+        }
+        ModelAccessDialogAction::AcceptedAndSelect { model_code } => {
+            app.model_access_dialog = None;
+            app.pending_model_access_select = Some((model_code.clone(), false));
+            match remote.refresh_models().await {
+                Ok(()) => {
+                    app.set_status_notice(format!("Terms accepted — unlocking {model_code}…"));
+                }
+                Err(err) => {
+                    app.pending_model_access_select = None;
+                    app.push_display_message(DisplayMessage::system(format!(
+                        "✓ Terms accepted for {model_code}, but catalog refresh failed ({err}). Run `/model refresh` then `/model {model_code}`."
+                    )));
+                    app.set_status_notice("Terms accepted");
+                }
+            }
+            app.request_full_repaint();
+        }
+        ModelAccessDialogAction::CancelledPending { model_code } => {
+            let _ = remote.refresh_models().await;
+            app.set_status_notice(format!("Cancelled pending request for {model_code}"));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -709,6 +709,7 @@ impl App {
                     available: true,
                     detail: "use the current active model".to_string(),
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: PickerAction::SubagentModelChoice { inherit: true },
                 selected_option: 0,
@@ -1412,6 +1413,7 @@ impl App {
                     available: true,
                     detail: "updating model list…".to_string(),
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: PickerAction::Model,
                 selected_option: 0,
@@ -1742,6 +1744,7 @@ impl App {
                 detail: "catalog still loading".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             }]
         } else {
             routes
@@ -1793,6 +1796,7 @@ impl App {
                     available: r.available,
                     detail: r.detail.clone(),
                     estimated_reference_cost_micros: r.estimated_reference_cost_micros(),
+                    access: r.access.clone(),
                 });
         }
         let grouping_ms = grouping_started.elapsed().as_millis();
@@ -4092,6 +4096,15 @@ impl App {
                     }
                     PickerAction::Model => {
                         if !route.available {
+                            if let Some(access) =
+                                route.access.as_ref().filter(|a| a.is_governance_locked())
+                            {
+                                let bare_name = model_entry_base_name(&entry);
+                                let access_clone = access.clone();
+                                self.open_model_access_dialog_for_route(&bare_name, &access_clone);
+                                self.set_status_notice("Model access action required");
+                                return Ok(());
+                            }
                             self.push_display_message(DisplayMessage::error(
                                 crate::tui::app::model_context::unavailable_model_route_message(
                                     &entry.name,

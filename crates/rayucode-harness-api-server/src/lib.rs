@@ -404,6 +404,9 @@ where
             let frame = ServerFrame::event(ApiEvent::Error {
                 code: ErrorCode::InvalidRequest,
                 message: format!("first frame must be a JSON `hello`: {error}"),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             });
             write_json_line(&mut write_half, &frame).await?;
             return Ok(());
@@ -424,6 +427,9 @@ where
                     hello["min_version"].as_u64().unwrap_or(0),
                     hello["max_version"].as_u64().unwrap_or(0),
                 ),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
         );
         write_json_line(&mut write_half, &frame).await?;
@@ -486,6 +492,7 @@ where
                 rayucode_harness_api::CONFIG_CAPABILITY,
                 rayucode_harness_api::FRAME_FIDELITY_CAPABILITY,
                 rayucode_harness_api::PRODUCT_ISOLATION_CAPABILITY,
+                rayucode_harness_api::MODEL_ACCESS_GOVERNANCE_CAPABILITY,
             ]
             .into_iter()
             .map(str::to_string)
@@ -567,6 +574,9 @@ where
                         let frame = ServerFrame::event(ApiEvent::Error {
                             code: ErrorCode::InvalidRequest,
                             message: error.to_string(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         });
                         write_json_line(&mut write_half, &frame).await?;
                         return Ok(());
@@ -589,6 +599,9 @@ where
                         let frame = ServerFrame::event(ApiEvent::Error {
                             code: ErrorCode::InvalidRequest,
                             message: error.to_string(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         });
                         write_json_line(&mut write_half, &frame).await?;
                         continue;
@@ -617,6 +630,9 @@ where
                                 ApiEvent::Error {
                                     code: ErrorCode::Internal,
                                     message: "Could not verify runtime command support because the daemon capability probe failed. Retry the command once the runtime is responsive. The command was not executed.".into(),
+                                    detail_code: None,
+                                    model_code: None,
+                                    request_url: None,
                                 },
                             )).await?;
                             continue;
@@ -645,6 +661,9 @@ where
                             ApiEvent::Error {
                                 code: ErrorCode::Internal,
                                 message: format!("external session task failed: {err}"),
+                                detail_code: None,
+                                model_code: None,
+                                request_url: None,
                             },
                         )
                     });
@@ -762,6 +781,9 @@ where
                     let frame = ServerFrame::event(ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: "daemon connection closed".into(),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     });
                     write_json_line(&mut write_half, &frame).await?;
                     return Ok(());
@@ -830,6 +852,9 @@ async fn send_unattached_lightweight_control(
                 ApiEvent::Error {
                     code: ErrorCode::Internal,
                     message: format!("failed to connect legacy socket for control request: {err}"),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
             )];
         }
@@ -839,6 +864,9 @@ async fn send_unattached_lightweight_control(
                 ApiEvent::Error {
                     code: ErrorCode::Internal,
                     message: "timed out connecting legacy socket for control request".into(),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
             )];
         }
@@ -851,6 +879,9 @@ async fn send_unattached_lightweight_control(
             ApiEvent::Error {
                 code: ErrorCode::Internal,
                 message: format!("failed to write control request: {err}"),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
         )];
     }
@@ -891,6 +922,9 @@ async fn send_unattached_lightweight_control(
         ApiEvent::Error {
             code: ErrorCode::Internal,
             message: "daemon closed control socket before replying".into(),
+            detail_code: None,
+            model_code: None,
+            request_url: None,
         },
     )]
 }

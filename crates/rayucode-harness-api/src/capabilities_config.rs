@@ -11,6 +11,9 @@ pub const FRAME_FIDELITY_CAPABILITY: &str = "frame_fidelity_v1";
 pub const PRODUCT_ISOLATION_CAPABILITY: &str = "product_isolation";
 /// Prefix of the capability naming the product a bridge serves.
 pub const PRODUCT_CAPABILITY_PREFIX: &str = "product:";
+/// Bridge surfaces per-model access/policy governance metadata on `ModelRouteInfo`
+/// and structured `detail_code`/`model_code`/`request_url` fields on `ApiEvent::Error`.
+pub const MODEL_ACCESS_GOVERNANCE_CAPABILITY: &str = "model_access_governance";
 
 /// Capability string naming `product` (`cli`, `vscode` or `desktop`).
 pub fn product_capability(product: &str) -> String {

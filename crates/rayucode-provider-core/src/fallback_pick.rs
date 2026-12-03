@@ -249,6 +249,7 @@ mod tests {
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }
     }
 
@@ -453,6 +454,7 @@ mod generation_tests {
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }
     }
 
@@ -616,6 +618,7 @@ mod unified_rank_tests {
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }
     }
 
@@ -684,6 +687,7 @@ mod preferred_fallback_tests {
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }
     }
 

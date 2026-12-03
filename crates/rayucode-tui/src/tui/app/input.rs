@@ -3319,6 +3319,19 @@ impl App {
             return Ok(());
         }
 
+        if self.model_access_dialog.is_some()
+            && !(modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c'))
+        {
+            let action = self
+                .model_access_dialog
+                .as_mut()
+                .and_then(|dialog| dialog.handle_key(KeyEvent::new(code, modifiers)));
+            if let Some(action) = action {
+                self.apply_model_access_dialog_action_local(action);
+            }
+            return Ok(());
+        }
+
         if handle_modal_key(self, code, modifiers)? {
             return Ok(());
         }

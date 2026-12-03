@@ -663,6 +663,7 @@ mod tests {
             supported_efforts: Vec::new(),
             default_effort: None,
             context_window: None,
+            access: None,
         }
     }
 

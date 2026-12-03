@@ -569,7 +569,7 @@ impl RayucodeClient {
                 client.capabilities = capabilities;
                 Ok(client)
             }
-            ApiEvent::Error { code, message } => Err(Error::new(ErrorKind::Harness(code), message)),
+            ApiEvent::Error { code, message, .. } => Err(Error::new(ErrorKind::Harness(code), message)),
             other => Err(Error::new(
                 ErrorKind::HandshakeFailed,
                 format!("unexpected reply to hello: {other:?}"),
@@ -673,7 +673,7 @@ impl RayucodeClient {
     fn request_ok(&self, request: ApiRequest) -> Result<ServerFrame> {
         let frame = self.request(request)?;
         match frame.event {
-            ApiEvent::Error { code, message } => Err(Error::new(ErrorKind::Harness(code), message)),
+            ApiEvent::Error { code, message, .. } => Err(Error::new(ErrorKind::Harness(code), message)),
             _ => Ok(frame),
         }
     }
@@ -1831,7 +1831,7 @@ impl RayucodeClient {
                     text_stream.finish(&mut result);
                     return Ok(result);
                 }
-                ApiEvent::Error { code, message } => {
+                ApiEvent::Error { code, message, .. } => {
                     return Err(Error::new(ErrorKind::Harness(code), message));
                 }
                 _ => {}

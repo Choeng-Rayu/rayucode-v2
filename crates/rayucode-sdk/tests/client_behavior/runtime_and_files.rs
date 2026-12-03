@@ -62,6 +62,9 @@ fn runtime_commands_preserve_an_old_bridge_rejection_without_retrying() {
             ApiEvent::Error {
                 code: ErrorCode::UnknownRequest,
                 message: "Upgrade the runtime host with rayu server reload".into(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
             writer,
         );
@@ -100,6 +103,7 @@ fn ga_runtime_and_file_methods_map_requests_and_typed_replies() {
             supported_efforts: Vec::new(),
             default_effort: None,
             context_window: None,
+            access: None,
         },
         ModelRouteInfo {
             usage: None,
@@ -111,6 +115,7 @@ fn ga_runtime_and_file_methods_map_requests_and_typed_replies() {
             supported_efforts: Vec::new(),
             default_effort: None,
             context_window: None,
+            access: None,
         },
     ];
     let reply_routes = routes.clone();

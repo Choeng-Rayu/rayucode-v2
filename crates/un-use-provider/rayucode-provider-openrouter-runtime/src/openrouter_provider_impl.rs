@@ -674,6 +674,7 @@ impl Provider for OpenRouterProvider {
                     detail: route_detail,
                     usage: None,
                     cheapness: None,
+                    access: None,
                 }
             })
             .collect()

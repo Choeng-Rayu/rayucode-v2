@@ -83,6 +83,7 @@ fn picker_option_with_method(provider: &str, api_method: &str) -> PickerOption {
         available: true,
         detail: String::new(),
         estimated_reference_cost_micros: None,
+        access: None,
     }
 }
 
@@ -662,6 +663,7 @@ fn model_route(model: &str, provider: &str, api_method: &str) -> crate::provider
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     }
 }
 

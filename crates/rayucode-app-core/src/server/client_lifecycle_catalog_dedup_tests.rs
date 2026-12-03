@@ -89,6 +89,7 @@ fn catalog_dedup_keeps_model_and_auth_route_changes() {
             detail: "cached 12m ago".into(),
             usage: None,
             cheapness: None,
+            access: None,
         }],
     };
     let key = available_models_dedup_key(&baseline);

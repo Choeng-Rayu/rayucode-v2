@@ -735,19 +735,29 @@ impl App {
 
 impl crate::tui::TuiState for App {
     fn question_active(&self) -> bool {
-        self.question_dialog.is_some()
+        self.question_dialog.is_some() || self.model_access_dialog.is_some()
     }
 
     fn question_panel_height(&self, width: u16, budget: u16) -> u16 {
-        self.question_dialog
-            .as_ref()
-            .map_or(0, |dialog| dialog.height(width, budget))
+        if let Some(dialog) = &self.question_dialog {
+            dialog.height(width, budget)
+        } else if let Some(dialog) = &self.model_access_dialog {
+            dialog.height(width, budget)
+        } else {
+            0
+        }
     }
 
     fn draw_question_panel(&self, frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect) {
         if let Some(dialog) = &self.question_dialog {
             dialog.draw(frame, area);
+        } else if let Some(dialog) = &self.model_access_dialog {
+            dialog.draw(frame, area);
         }
+    }
+
+    fn active_model_prompts_recorded(&self) -> bool {
+        self.active_model_prompts_recorded_impl()
     }
 
     fn hibernation_frame(&self) -> Option<&ratatui::buffer::Buffer> {
