@@ -210,3 +210,30 @@ fn root_and_relative_directory_words_are_not_treated_as_dropped_folders() {
     assert!(parse_dropped_paths("..").is_none());
     assert!(parse_dropped_paths("crates").is_none());
 }
+
+#[test]
+fn mid_sentence_drop_adds_trailing_space_and_accepts_uppercase_file_url() {
+    let (dir, _file) = fixture();
+    let folder = dir.path().join("drop directory");
+    let upper_url = url::Url::from_file_path(&folder)
+        .unwrap()
+        .to_string()
+        .replacen("file://", "FILE://", 1);
+    assert_eq!(parse_dropped_paths(&upper_url).unwrap(), vec![folder.clone()]);
+
+    let mut app = create_test_app();
+    app.set_input_for_test("Reviewplease".to_string());
+    app.cursor_pos = "Review".len();
+    handle_paste(&mut app, format!("'{}'", folder.display()));
+    assert_eq!(app.input, format!("Review \"{}\" please", folder.display()));
+}
+
+#[cfg(unix)]
+#[test]
+fn double_quoted_path_preserves_non_escape_backslash() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(r"win\style.txt");
+    std::fs::write(&file, b"ok").unwrap();
+    let quoted = format!("\"{}\"", file.display());
+    assert_eq!(parse_dropped_paths(&quoted).unwrap(), vec![file]);
+}

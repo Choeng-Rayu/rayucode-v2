@@ -362,6 +362,11 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
             .get(..app.cursor_pos)
             .and_then(|before| before.chars().next_back())
             .is_some_and(|ch| !ch.is_whitespace());
+        let needs_trailing_space = app
+            .input
+            .get(app.cursor_pos..)
+            .and_then(|after| after.chars().next())
+            .is_some_and(|ch| !ch.is_whitespace());
         if needs_leading_space {
             insert_input_text(app, " ");
         }
@@ -391,6 +396,10 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
                     file_count += 1;
                 }
             }
+        }
+
+        if needs_trailing_space {
+            insert_input_text(app, " ");
         }
 
         app.set_status_notice(format_dropped_notice(image_count, file_count, folder_count));
@@ -522,12 +531,19 @@ pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
     let mut token = String::new();
     let mut quote = None;
     let mut escaped = false;
-    for ch in trimmed.chars() {
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
         if escaped {
             token.push(ch);
             escaped = false;
-        } else if ch == '\\' && quote != Some('\'') {
+        } else if ch == '\\' && quote.is_none() {
             escaped = true;
+        } else if ch == '\\' && quote == Some('"') {
+            if matches!(chars.peek(), Some('"' | '\\')) {
+                token.push(chars.next().unwrap());
+            } else {
+                token.push('\\');
+            }
         } else if matches!(ch, '\'' | '"') {
             if quote == Some(ch) {
                 quote = None;
@@ -557,7 +573,10 @@ pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
     tokens
         .into_iter()
         .map(|token| {
-            let path = if token.starts_with("file://") {
+            let path = if token
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+            {
                 url::Url::parse(&token).ok()?.to_file_path().ok()?
             } else {
                 PathBuf::from(token)
