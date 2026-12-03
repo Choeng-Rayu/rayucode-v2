@@ -2563,7 +2563,7 @@ fn composer_top_rule(model: &str, width: usize, border: Style) -> Line<'static> 
 
 fn composer_top_rule_with_recording(
     model: &str,
-    prompts_recorded: bool,
+    _prompts_recorded: bool,
     width: usize,
     border: Style,
 ) -> Line<'static> {
@@ -2575,14 +2575,7 @@ fn composer_top_rule_with_recording(
         .chars()
         .filter(|ch| !ch.is_control())
         .collect::<String>();
-    let mut raw_spans = vec![Span::styled(model, Style::default().fg(dim_color()))];
-    if prompts_recorded {
-        raw_spans.push(Span::styled(" · ", Style::default().fg(dim_color())));
-        raw_spans.push(Span::styled(
-            "Recorded",
-            Style::default().fg(rayucode_tui_style::theme::warning_color()),
-        ));
-    }
+    let raw_spans = vec![Span::styled(model, Style::default().fg(dim_color()))];
     let label = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
         &Line::from(raw_spans),
         width - 5,
