@@ -194,6 +194,7 @@ impl App {
             .replace(IncrementalMarkdownRenderer::new(None));
         self.agent_edited_cache.replace(None);
         self.command_suggestions_cache.replace(None);
+        self.workspace_mention_cache.replace(None);
         crate::tui::ui::release_idle_render_caches();
         crate::process_memory::release_retained_heap("tui_hibernation");
         let after = private_memory_bytes();

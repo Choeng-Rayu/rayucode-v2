@@ -100,12 +100,14 @@ fn command_suggestions_overlay_rect(
     Some(Rect::new(input_area.x, y, input_area.width, height))
 }
 
-/// Whether the command palette is active for the current composer state.
+/// Whether the command/mention palette is active for the current composer state.
 fn command_suggestions_active(app: &dyn TuiState, suggestions: &[(String, &'static str)]) -> bool {
     let mode = composer_mode(app.input(), app.is_remote_mode());
+    let mention_active =
+        app::active_file_mention_before_cursor(app.input(), app.cursor_pos()).is_some();
     !suggestions.is_empty()
         && matches!(mode, ComposerMode::SlashCommand | ComposerMode::Chat)
-        && (matches!(mode, ComposerMode::SlashCommand) || !app.is_processing())
+        && (matches!(mode, ComposerMode::SlashCommand) || mention_active || !app.is_processing())
 }
 
 /// Draw the Ctrl+R reverse prompt-history search overlay. Reuses the
@@ -256,9 +258,13 @@ pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiS
     frame.render_widget(Paragraph::new(lines), rect);
 }
 
-/// Extract the slash-command portion of the typed input that should be matched
-/// against suggestion command tokens for highlighting purposes.
-fn command_suggestion_needle(input: &str) -> Option<String> {
+/// Extract the active slash-command or `@` file/folder mention query that
+/// should be matched against suggestion labels for character highlighting.
+fn command_suggestion_needle(input: &str, cursor_pos: usize) -> Option<String> {
+    if let Some(mention) = app::active_file_mention_before_cursor(input, cursor_pos) {
+        let needle = mention.highlight_needle();
+        return (!needle.is_empty()).then_some(needle);
+    }
     let trimmed = input.trim_start();
     if !trimmed.starts_with('/') {
         return None;
@@ -3182,6 +3188,7 @@ fn wrap_input_text_with_ghost<'a>(
         })
         .collect();
     let pasted_ranges = find_pasted_text_tag_ranges(input, pasted_attached);
+    let mention_ranges = app::find_file_mention_char_ranges(input);
     let cursor_char_pos = crate::tui::core::byte_offset_to_char_index(input, cursor_pos);
     let wrapped_segments = wrap_input_segments(input, line_width);
     let mut lines: Vec<Line> = Vec::new();
@@ -3238,6 +3245,11 @@ fn wrap_input_text_with_ghost<'a>(
                     rgb(255, 193, 7)
                 };
                 Style::default().fg(color).bold()
+            } else if mention_ranges
+                .iter()
+                .any(|range| range.contains(&position))
+            {
+                Style::default().fg(rgb(130, 210, 170)).bold()
             } else {
                 Style::default()
             };

@@ -2532,6 +2532,10 @@ fn handle_disconnected_key_internal(
         }
     }
 
+    if app.handle_command_suggestion_key(code, modifiers) {
+        return Ok(());
+    }
+
     if input::is_alternate_enter(code, modifiers) {
         queue_message_for_reconnect(app);
         return Ok(());

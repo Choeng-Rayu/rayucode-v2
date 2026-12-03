@@ -488,6 +488,38 @@ impl App {
         suggestions
     }
 
+    fn workspace_mention_root(&self) -> Option<PathBuf> {
+        self.session
+            .working_dir
+            .as_deref()
+            .filter(|dir| !dir.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+            .or_else(|| std::env::current_dir().ok().filter(|path| path.is_dir()))
+    }
+
+    fn file_mention_suggestions(
+        &self,
+        mention: &super::file_mentions::ActiveFileMention,
+    ) -> Vec<(String, &'static str)> {
+        let Some(root) = self.workspace_mention_root() else {
+            return Vec::new();
+        };
+        let mut cache_ref = self.workspace_mention_cache.borrow_mut();
+        let refresh = cache_ref
+            .as_ref()
+            .is_none_or(|cache| !cache.is_fresh_for(&root));
+        if refresh {
+            *cache_ref = Some(super::file_mentions::WorkspaceMentionCache::build(
+                root.clone(),
+            ));
+        }
+        let Some(cache) = cache_ref.as_ref() else {
+            return Vec::new();
+        };
+        super::file_mentions::rank_workspace_mentions(&root, cache.entries(), &mention.query)
+    }
+
     /// Get command suggestions based on current input (or base input for cycling)
     pub(super) fn get_suggestions_for(&self, input: &str) -> Vec<(String, &'static str)> {
         let cursor = if input == self.input {
@@ -495,6 +527,18 @@ impl App {
         } else {
             input.len()
         };
+        if !crate::tui::is_ssh_remote()
+            && let Some(mention) =
+                super::file_mentions::active_file_mention_before_cursor(input, cursor)
+        {
+            if input == self.input
+                && self.mention_popup_dismissed_input.as_deref() == Some(self.input.as_str())
+            {
+                return Vec::new();
+            }
+            return self.file_mention_suggestions(&mention);
+        }
+
         let input = super::slash_command_parser::active_token_before_cursor(input, cursor)
             .map_or(input, |(start, end)| &input[start..end]);
         let input = input.trim_start();
@@ -1357,6 +1401,9 @@ impl App {
                 .as_ref()
                 .filter(|picker| picker.preview)
                 .map(|picker| picker.kind),
+            cursor_pos: self.cursor_pos.min(self.input.len()),
+            mention_dismissed: self.mention_popup_dismissed_input.as_deref()
+                == Some(self.input.as_str()),
         }
     }
 
@@ -1456,12 +1503,113 @@ impl App {
             KeyCode::Char('k') if modifiers.contains(KeyModifiers::CONTROL) => {
                 self.move_command_suggestion_selection(-1)
             }
+            KeyCode::Esc
+                if modifiers.is_empty()
+                    && super::file_mentions::active_file_mention_before_cursor(
+                        &self.input,
+                        self.cursor_pos,
+                    )
+                    .is_some() =>
+            {
+                self.mention_popup_dismissed_input = Some(self.input.clone());
+                self.command_suggestion_selected = 0;
+                true
+            }
             KeyCode::Enter if modifiers.is_empty() => self.accept_selected_command_suggestion(),
             _ => false,
         }
     }
 
+    fn accept_file_mention_suggestion(
+        &mut self,
+        mention: super::file_mentions::ActiveFileMention,
+        add_trailing_space_for_dir: bool,
+    ) -> bool {
+        let suggestions = self.clamp_command_suggestion_selection();
+        if suggestions.is_empty() {
+            return false;
+        }
+        let current_token = &self.input[mention.token_start..mention.token_end];
+        let mut selected_idx = self.command_suggestion_selected;
+        let mut selected = suggestions[selected_idx].0.clone();
+
+        if current_token == selected {
+            if add_trailing_space_for_dir {
+                // On Enter, when the user already typed the exact file or folder
+                // token, let Enter submit the prompt instead of requiring a
+                // redundant second Enter.
+                return false;
+            }
+            // On Tab when the current folder is already exact (e.g. `@src/`),
+            // advance into the first child if one exists, otherwise finish with
+            // a trailing space.
+            if super::file_mentions::formatted_mention_is_dir(&selected)
+                && suggestions.len() > 1
+            {
+                selected_idx = (selected_idx + 1) % suggestions.len();
+                selected = suggestions[selected_idx].0.clone();
+            } else {
+                let next_ws = self.input[mention.token_end..]
+                    .chars()
+                    .next()
+                    .filter(|ch| ch.is_whitespace());
+                if let Some(ws) = next_ws {
+                    self.cursor_pos = (mention.token_end + ws.len_utf8()).min(self.input.len());
+                } else {
+                    self.remember_input_undo_state();
+                    self.input.insert(mention.token_end, ' ');
+                    self.cursor_pos = (mention.token_end + 1).min(self.input.len());
+                }
+                self.tab_completion_state = None;
+                self.mention_popup_dismissed_input = None;
+                self.command_suggestion_selected = 0;
+                return true;
+            }
+        }
+
+        let is_dir = super::file_mentions::formatted_mention_is_dir(&selected);
+        let append_space = !is_dir || add_trailing_space_for_dir;
+        let existing_ws_len = self.input[mention.token_end..]
+            .chars()
+            .next()
+            .filter(|ch| ch.is_whitespace())
+            .map_or(0, char::len_utf8);
+
+        let (replacement, new_cursor) = if append_space {
+            if existing_ws_len > 0 {
+                let cursor = mention.token_start + selected.len() + existing_ws_len;
+                (selected, cursor)
+            } else {
+                let cursor = mention.token_start + selected.len() + 1;
+                (format!("{selected} "), cursor)
+            }
+        } else {
+            // Folder drill-down on Tab: keep caret inside the folder mention so
+            // the user can keep typing to filter children.
+            let cursor = if selected.starts_with("@\"") && selected.ends_with('"') {
+                mention.token_start + selected.len().saturating_sub(1)
+            } else {
+                mention.token_start + selected.len()
+            };
+            (selected, cursor)
+        };
+
+        self.remember_input_undo_state();
+        self.input
+            .replace_range(mention.token_start..mention.token_end, &replacement);
+        self.cursor_pos = new_cursor.min(self.input.len());
+        self.tab_completion_state = None;
+        self.mention_popup_dismissed_input = None;
+        self.command_suggestion_selected = 0;
+        true
+    }
+
     pub(super) fn accept_selected_command_suggestion(&mut self) -> bool {
+        if let Some(mention) =
+            super::file_mentions::active_file_mention_before_cursor(&self.input, self.cursor_pos)
+        {
+            return self.accept_file_mention_suggestion(mention, true);
+        }
         let suggestions = self.clamp_command_suggestion_selection();
         let Some((cmd, _)) = suggestions.get(self.command_suggestion_selected).cloned() else {
             return false;
@@ -1620,6 +1768,17 @@ impl App {
 
     /// Autocomplete current input - cycles through suggestions on repeated Tab
     pub fn autocomplete(&mut self) -> bool {
+        if !crate::tui::is_ssh_remote()
+            && let Some(mention) = super::file_mentions::active_file_mention_before_cursor(
+                &self.input,
+                self.cursor_pos,
+            )
+        {
+            // Explicit Tab re-opens/completes even if Esc dismissed earlier.
+            self.mention_popup_dismissed_input = None;
+            return self.accept_file_mention_suggestion(mention, false);
+        }
+
         if let Some(range) =
             super::slash_command_parser::active_token_before_cursor(&self.input, self.cursor_pos)
         {
@@ -1750,6 +1909,7 @@ impl App {
     /// Reset tab completion state (call when user types/modifies input)
     pub fn reset_tab_completion(&mut self) {
         self.tab_completion_state = None;
+        self.mention_popup_dismissed_input = None;
         self.command_suggestion_selected = 0;
     }
 

@@ -81,6 +81,10 @@ mod debug;
 mod dictation;
 mod event_wrappers;
 mod file_changes;
+mod file_mentions;
+pub(crate) use file_mentions::{
+    active_file_mention_before_cursor, find_file_mention_char_ranges, has_file_mention_candidate,
+};
 mod handterm_native_scroll;
 pub(crate) mod helpers;
 mod hotkey_feedback;
@@ -780,6 +784,12 @@ struct CommandSuggestionsSignature {
     /// `Some(kind)` while an inline picker preview is open, which suppresses
     /// the textual suggestion list for the matching command.
     inline_preview_kind: Option<crate::tui::PickerKind>,
+    /// Caret byte position, since embedded `/` commands and `@` file/folder
+    /// mentions follow the cursor within `input`.
+    cursor_pos: usize,
+    /// Whether the user pressed Esc to dismiss the `@` mention popup for the
+    /// current exact input buffer.
+    mention_dismissed: bool,
 }
 
 /// Session-wide token and cache accounting accumulated across all turns.
@@ -960,6 +970,11 @@ pub struct App {
     input: String,
     reset_hint_seen: RefCell<Option<(String, Instant)>>,
     command_candidates_cache: RefCell<Option<CommandCandidatesCache>>,
+    /// Short-TTL cache of workspace files & folders for `@` mention completion.
+    workspace_mention_cache: RefCell<Option<file_mentions::WorkspaceMentionCache>>,
+    /// Exact input buffer for which the user dismissed the `@` mention popup
+    /// with Esc; cleared on any subsequent input edit.
+    mention_popup_dismissed_input: Option<String>,
     /// Per-input memo for `command_suggestions()`; see
     /// [`CommandSuggestionsCache`].
     command_suggestions_cache: RefCell<Option<CommandSuggestionsCache>>,
