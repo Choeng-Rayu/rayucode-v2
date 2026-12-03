@@ -355,8 +355,20 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
     // handled by explicit clipboard shortcuts instead (Ctrl+V/Alt+V/Cmd+V smart-paste).
     if let Some(paths) = parse_dropped_paths(&text) {
         let item_count = paths.len();
+        let has_existing_text = !app.input.trim().is_empty();
+        let quote_for_context = item_count > 1 || has_existing_text;
+        let needs_leading_space = app
+            .input
+            .get(..app.cursor_pos)
+            .and_then(|before| before.chars().next_back())
+            .is_some_and(|ch| !ch.is_whitespace());
+        if needs_leading_space {
+            insert_input_text(app, " ");
+        }
+
         let mut image_count = 0;
         let mut file_count = 0;
+        let mut folder_count = 0;
 
         for (index, path) in paths.into_iter().enumerate() {
             if index > 0 {
@@ -371,24 +383,17 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
                 );
                 image_count += 1;
             } else {
-                insert_input_text(app, &format_dropped_path(&path, item_count > 1));
-                file_count += 1;
+                let is_dir = path.is_dir();
+                insert_input_text(app, &format_dropped_path(&path, quote_for_context));
+                if is_dir {
+                    folder_count += 1;
+                } else {
+                    file_count += 1;
+                }
             }
         }
 
-        let notice = match (image_count, file_count) {
-            (images, 0) => format!(
-                "Dropped {images} image{}",
-                if images == 1 { "" } else { "s" }
-            ),
-            (0, files) => format!("Dropped {files} file{}", if files == 1 { "" } else { "s" }),
-            (images, files) => format!(
-                "Dropped {images} image{} and {files} file{}",
-                if images == 1 { "" } else { "s" },
-                if files == 1 { "" } else { "s" }
-            ),
-        };
-        app.set_status_notice(notice);
+        app.set_status_notice(format_dropped_notice(image_count, file_count, folder_count));
     } else if let Some(url) = super::extract_image_url(&text) {
         crate::logging::info(&format!("Downloading image from pasted URL: {}", url));
         app.set_status_notice("Downloading image...");
@@ -477,13 +482,39 @@ fn attach_dropped_images(app: &mut App) -> bool {
     true
 }
 
+fn format_dropped_notice(images: usize, files: usize, folders: usize) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if images > 0 {
+        parts.push(format!("{images} image{}", if images == 1 { "" } else { "s" }));
+    }
+    if files > 0 {
+        parts.push(format!("{files} file{}", if files == 1 { "" } else { "s" }));
+    }
+    if folders > 0 {
+        parts.push(format!(
+            "{folders} folder{}",
+            if folders == 1 { "" } else { "s" }
+        ));
+    }
+    match parts.as_slice() {
+        [only] => format!("Dropped {only}"),
+        [first, second] => format!("Dropped {first} and {second}"),
+        [first, second, third] => format!("Dropped {first}, {second}, and {third}"),
+        _ => "Dropped items".to_string(),
+    }
+}
+
+fn is_dropped_path(path: &std::path::Path) -> bool {
+    path.is_file() || (path.is_dir() && path.is_absolute() && path.file_name().is_some())
+}
+
 pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
     if crate::tui::is_ssh_remote() {
         return None;
     }
     let trimmed = text.trim();
     let literal_path = PathBuf::from(trimmed);
-    if literal_path.is_file() {
+    if is_dropped_path(&literal_path) {
         return Some(vec![literal_path]);
     }
 
@@ -531,7 +562,7 @@ pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
             } else {
                 PathBuf::from(token)
             };
-            path.is_file().then_some(path)
+            is_dropped_path(&path).then_some(path)
         })
         .collect()
 }

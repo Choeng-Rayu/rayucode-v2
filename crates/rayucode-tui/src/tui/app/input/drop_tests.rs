@@ -140,3 +140,73 @@ fn issue_1206_image_drop_still_attaches_bytes() {
         )]
     );
 }
+
+#[test]
+fn dropped_folder_resolves_across_escaping_quotes_and_file_urls() {
+    let (dir, _file) = fixture();
+    let folder = dir.path().join("drop directory");
+    let path = folder.to_str().unwrap();
+    for dropped in [
+        path.replace(' ', "\\ "),
+        format!("'{path}'"),
+        format!("\"{path}\""),
+        url::Url::from_file_path(&folder).unwrap().to_string(),
+    ] {
+        let mut app = create_test_app();
+        handle_paste(&mut app, dropped.clone());
+        assert!(std::path::Path::new(&app.input).is_dir(), "{}", app.input);
+        assert_eq!(std::path::PathBuf::from(&app.input), folder);
+        assert_eq!(
+            app.status_notice.as_ref().map(|(msg, _)| msg.as_str()),
+            Some("Dropped 1 folder")
+        );
+
+        let mut promoted = create_test_app();
+        promoted.set_input_for_test(dropped.clone());
+        assert!(promote_dropped_images(&mut promoted), "{dropped}");
+        assert_eq!(std::path::PathBuf::from(&promoted.input), folder);
+    }
+}
+
+#[test]
+fn dropped_folder_and_file_and_image_mix_and_preserve_existing_prompt_spacing() {
+    let (dir, file) = fixture();
+    let folder = dir.path().join("drop directory");
+    let image = dir.path().join("sample.png");
+    let payload = crate::tui::app::input::tiny_png_bytes_for_test();
+    std::fs::write(&image, &payload).unwrap();
+
+    // Mixed image + file + folder drop reports accurate counts and keeps paths separable.
+    let mut app = create_test_app();
+    handle_paste(
+        &mut app,
+        format!(
+            "'{}' '{}' '{}'",
+            image.display(),
+            file.display(),
+            folder.display()
+        ),
+    );
+    assert_eq!(app.pending_images.len(), 1);
+    assert!(app.input.contains("[image 1]"));
+    assert!(app.input.contains(&format!("\"{}\"", file.display())));
+    assert!(app.input.contains(&format!("\"{}\"", folder.display())));
+    assert_eq!(
+        app.status_notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("Dropped 1 image, 1 file, and 1 folder")
+    );
+
+    // Dropping a folder onto non-empty prompt text inserts a leading space and quotes spaces.
+    let mut existing = create_test_app();
+    existing.set_input_for_test("Review".to_string());
+    handle_paste(&mut existing, format!("'{}'", folder.display()));
+    assert_eq!(existing.input, format!("Review \"{}\"", folder.display()));
+}
+
+#[test]
+fn root_and_relative_directory_words_are_not_treated_as_dropped_folders() {
+    assert!(parse_dropped_paths("/").is_none());
+    assert!(parse_dropped_paths(".").is_none());
+    assert!(parse_dropped_paths("..").is_none());
+    assert!(parse_dropped_paths("crates").is_none());
+}
