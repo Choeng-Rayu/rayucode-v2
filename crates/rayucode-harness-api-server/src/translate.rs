@@ -969,10 +969,31 @@ impl BridgeState {
                 // snapshot. Start with every persisted record, then merge the
                 // live snapshot so unattached dashboards and global event
                 // subscribers discover complete session state.
+                let include_native_rayu = sources.as_deref().is_none_or(|filter| {
+                    rayucode_base::import::discovery::source_matches_filter("rayu", Some(filter))
+                });
                 let limit = request["limit"].as_u64().map(|limit| limit as usize);
-                let mut ids: BTreeSet<String> =
-                    Self::stored_session_ids(limit).into_iter().collect();
-                let saved_ids: Vec<String> = if limit.is_some() {
+                // When the client explicitly asks for only external source(s) (e.g.
+                // `sources: ["codex"]`), avoid loading hundreds of unrelated native
+                // Rayu sessions just to discard them after filtering; keep only
+                // already-imported sessions whose source matches the filter.
+                let mut ids: BTreeSet<String> = if include_native_rayu {
+                    Self::stored_session_ids(limit).into_iter().collect()
+                } else {
+                    Self::stored_session_ids(None)
+                        .into_iter()
+                        .filter(|id| {
+                            rayucode_base::import::discovery::infer_imported_session_source(id)
+                                .is_some_and(|(src, _)| {
+                                    rayucode_base::import::discovery::source_matches_filter(
+                                        src,
+                                        sources.as_deref(),
+                                    )
+                                })
+                        })
+                        .collect()
+                };
+                let saved_ids: Vec<String> = if limit.is_some() && include_native_rayu {
                     // Bookmarks are how users find old work, so a recency
                     // limit must never hide them from pickers.
                     Self::saved_session_ids()
@@ -980,9 +1001,11 @@ impl BridgeState {
                     Vec::new()
                 };
                 let ids_loaded = list_started.elapsed();
-                ids.extend(self.known_sessions.iter().cloned());
-                if let Some(attached) = self.session_id.clone() {
-                    ids.insert(attached);
+                if include_native_rayu {
+                    ids.extend(self.known_sessions.iter().cloned());
+                    if let Some(attached) = self.session_id.clone() {
+                        ids.insert(attached);
+                    }
                 }
                 if let Some(limit) = limit {
                     let mut recent: Vec<_> = ids.into_iter().collect();
@@ -992,13 +1015,15 @@ impl BridgeState {
                     recent.truncate(limit);
                     ids = recent.into_iter().collect();
                     ids.extend(saved_ids);
-                    if let Some(attached) = self.session_id.clone() {
+                    if include_native_rayu && let Some(attached) = self.session_id.clone() {
                         ids.insert(attached);
                     }
                 }
                 // Connected user clients must remain discoverable even when
                 // their idle session is older than the persisted recency page.
-                ids.extend(self.user_connected_sessions.iter().cloned());
+                if include_native_rayu {
+                    ids.extend(self.user_connected_sessions.iter().cloned());
+                }
                 // Titles are deliberately not cached. A rename is persisted
                 // before `SessionRenamed` is broadcast, and every list call
                 // should reflect that newest canonical value even on another
@@ -4747,13 +4772,39 @@ fn merge_session_infos_with_external(
     });
 
     if let Some(limit) = limit {
-        let mut kept_non_saved = 0usize;
+        // Apply per-source-group budgets so heavy native Rayu histories never
+        // crowd out Codex, Claude Code, Antigravity, Cursor, OpenCode, or Pi
+        // sessions from the unified listing. When a caller explicitly filters
+        // out native `rayu`, each requested external source gets the full `limit`.
+        let include_native_rayu = sources
+            .is_none_or(|filter| source_matches_filter("rayu", Some(filter)));
+        let external_bucket_limit = if include_native_rayu {
+            limit.min(100)
+        } else {
+            limit
+        };
+        let mut kept_by_bucket: BTreeMap<&'static str, usize> = BTreeMap::new();
         out.retain(|session| {
             if session.saved || session.user_connected {
                 return true;
             }
-            if kept_non_saved < limit {
-                kept_non_saved += 1;
+            let bucket = match session.source.as_deref().unwrap_or("rayu") {
+                "claude_code" | "claude_desktop" => "claude",
+                "codex" | "codex_desktop" => "codex",
+                "cursor" => "cursor",
+                "opencode" => "opencode",
+                "pi" => "pi",
+                "antigravity" => "antigravity",
+                _ => "rayu",
+            };
+            let cap = if bucket == "rayu" {
+                limit
+            } else {
+                external_bucket_limit
+            };
+            let count = kept_by_bucket.entry(bucket).or_insert(0);
+            if *count < cap {
+                *count += 1;
                 true
             } else {
                 false

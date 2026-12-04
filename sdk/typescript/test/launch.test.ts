@@ -329,3 +329,174 @@ test(
     fs.rmSync(sandbox, { recursive: true, force: true });
   },
 );
+
+test(
+  "launchInstance adopts an already-live socket on a persistent home instead of unlinking it",
+  { skip: process.platform === "win32" },
+  async () => {
+    const net = await import("node:net");
+    const { launchInstance } = await import("../dist/launch.js");
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "rayu-sdk-live-adopt-"));
+    const home = path.join(sandbox, "instance");
+    const runDir = path.join(home, "run");
+    fs.mkdirSync(runDir, { recursive: true });
+    const socketPath = path.join(runDir, "rayu-api.sock");
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    const spawnMarker = path.join(sandbox, "spawned");
+    const binary = path.join(sandbox, "fake-rayu");
+    fs.writeFileSync(binary, `#!/bin/sh\necho spawned > "${spawnMarker}"\nexit 1\n`, {
+      mode: 0o700,
+    });
+
+    try {
+      const instance = await launchInstance({
+        binary,
+        rayuHome: home,
+        inheritLogins: false,
+        startupTimeoutMs: 2000,
+      });
+      assert.equal(instance.socketPath, socketPath);
+      assert.equal(
+        fs.existsSync(spawnMarker),
+        false,
+        "must not spawn a second bridge or unlink a live socket",
+      );
+      assert.equal(fs.existsSync(socketPath), true);
+      await instance.shutdown();
+      assert.equal(fs.existsSync(socketPath), true, "adopted shutdown must not kill external bridge");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "launchInstance reclaims an orphaned dead-socket bridge lock holder and retries cleanly",
+  { skip: process.platform === "win32" },
+  async () => {
+    const { spawn } = await import("node:child_process");
+    const { launchInstance } = await import("../dist/launch.js");
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "rayu-sdk-orphan-lock-"));
+    const home = path.join(sandbox, "instance");
+    const runDir = path.join(home, "run");
+    fs.mkdirSync(runDir, { recursive: true });
+    const socketPath = path.join(runDir, "rayu-api.sock");
+    const lockPath = path.join(runDir, "rayu-api.lock");
+
+    // Spawn a dummy process holding the exact `--api-socket <socketPath>` argv
+    // and write its PID into rayu-api.lock (simulating an orphaned dead-socket bridge).
+    const orphanScript = path.join(sandbox, "orphan.mjs");
+    fs.writeFileSync(
+      orphanScript,
+      `setInterval(() => {}, 1000);\n`,
+      { mode: 0o700 },
+    );
+    const orphan = spawn(
+      process.execPath,
+      [orphanScript, "api-bridge", "--api-socket", socketPath],
+      { stdio: "ignore" },
+    );
+    assert.ok(orphan.pid, "orphan process should start");
+    fs.writeFileSync(lockPath, `${orphan.pid}\n`);
+
+    // Fake rayu binary: if orphan is still alive, exit 0 with the real bridge
+    // stderr ("another bridge already owns ...; exiting"); once orphan is gone,
+    // bind a real Unix listener at `socketPath`.
+    const binary = path.join(sandbox, "fake-rayu.mjs");
+    fs.writeFileSync(
+      binary,
+      `#!${process.execPath}
+import fs from "node:fs";
+import net from "node:net";
+const orphanPid = ${orphan.pid};
+const socketPath = ${JSON.stringify(socketPath)};
+let orphanAlive = false;
+try { process.kill(orphanPid, 0); orphanAlive = true; } catch {}
+if (orphanAlive) {
+  process.stderr.write("Starting server...\\nharness API bridge: another bridge already owns " + socketPath + "; exiting\\n");
+  process.exit(0);
+}
+const server = net.createServer();
+server.listen(socketPath);
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+`,
+      { mode: 0o700 },
+    );
+
+    try {
+      const instance = await launchInstance({
+        binary,
+        rayuHome: home,
+        inheritLogins: false,
+        startupTimeoutMs: 5000,
+      });
+      assert.equal(instance.socketPath, socketPath);
+      let orphanStillAlive = false;
+      try {
+        process.kill(orphan.pid, 0);
+        orphanStillAlive = true;
+      } catch {}
+      assert.equal(orphanStillAlive, false, "orphaned lock holder must be terminated");
+      await instance.shutdown();
+    } finally {
+      try {
+        orphan.kill("SIGKILL");
+      } catch {}
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  },
+);
+
+test("RayucodeClient.close caches shutdown promise so repeated close calls await completion", async () => {
+  const { RayucodeClient } = await import("../dist/index.js");
+  let resolveShutdown!: () => void;
+  let shutdownCalls = 0;
+  let shutdownFinished = false;
+  const fakeTransport = {
+    write: () => {},
+    onData: () => {},
+    onClose: () => {},
+    close: () => {},
+  };
+  const client = new (RayucodeClient as unknown as new (
+    t: typeof fakeTransport,
+    reqTimeout: number,
+    name: string,
+  ) => InstanceType<typeof RayucodeClient>)(fakeTransport, 1000, "test");
+  (client as unknown as { instance?: { shutdown: () => Promise<void> } }).instance = {
+    shutdown: () => {
+      shutdownCalls += 1;
+      return new Promise<void>((resolve) => {
+        resolveShutdown = () => {
+          shutdownFinished = true;
+          resolve();
+        };
+      });
+    },
+  };
+
+  // First caller fires close() unawaited (like SessionSocketPool.closeAll),
+  // second caller awaits close() (like RayuDaemonClient.shutdown).
+  const first = client.close();
+  const second = client.close();
+  assert.equal(shutdownCalls, 1);
+  assert.equal(shutdownFinished, false);
+
+  let secondResolved = false;
+  const secondDone = second.then(() => {
+    secondResolved = true;
+  });
+  await Promise.resolve();
+  assert.equal(
+    secondResolved,
+    false,
+    "second close() caller must wait for instance.shutdown() instead of resolving immediately",
+  );
+
+  resolveShutdown();
+  await Promise.all([first, secondDone]);
+  assert.equal(secondResolved, true);
+  assert.equal(shutdownFinished, true);
+});

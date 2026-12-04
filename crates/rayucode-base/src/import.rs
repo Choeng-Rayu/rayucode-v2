@@ -15,11 +15,13 @@ use rayucode_import_core::{
     ClaudeCodeContent, ClaudeCodeContentBlock, ClaudeCodeEntry, ClaudeCodeSessionInfo,
     SessionIndexEntry, SessionsIndex, claude_code_session_info_from_index,
     claude_text_from_content, claude_title_candidate, clean_optional_text, codex_title_candidate,
-    collect_files_recursive, extract_external_text_from_json, extract_opencode_part_text,
-    extract_text_from_json_value, ordered_claude_code_message_entries, parse_rfc3339_json,
-    parse_rfc3339_string, resolve_claude_session_path, truncate_title, truncate_title_text,
+    collect_files_recursive, extract_external_text_from_json,
+    extract_opencode_part_text, extract_text_from_json_value,
+    ordered_claude_code_message_entries, parse_rfc3339_json, parse_rfc3339_string,
+    resolve_claude_session_path, truncate_title, truncate_title_text,
 };
 pub use rayucode_import_core::{
+    collect_codex_files_recursive, collect_recent_codex_files_recursive,
     cursor_cwd_from_transcript_path, cursor_session_id_from_path,
     extract_external_text_from_json as extract_external_text_from_json_value,
     imported_antigravity_session_id, imported_claude_code_session_id, imported_codex_session_id,
@@ -290,12 +292,10 @@ pub fn list_claude_code_sessions_lazy(scan_limit: usize) -> Result<Vec<ClaudeCod
 
     for project_dir in &project_dirs {
         let index_path = project_dir.join("sessions-index.json");
-        if index_path.exists() {
-            let content = std::fs::read_to_string(&index_path)
-                .with_context(|| format!("Failed to read {}", index_path.display()))?;
-            let index: SessionsIndex = serde_json::from_str(&content)
-                .with_context(|| format!("Failed to parse {}", index_path.display()))?;
-
+        if index_path.exists()
+            && let Ok(content) = std::fs::read_to_string(&index_path)
+            && let Ok(index) = serde_json::from_str::<SessionsIndex>(&content)
+        {
             for entry in index.entries {
                 if entry.is_sidechain.unwrap_or(false) {
                     continue;
@@ -1075,13 +1075,28 @@ fn finalize_imported_session_with_options(
     Ok(session)
 }
 
+/// Open a Codex rollout file (`.jsonl` or zstd-compressed `.jsonl.zst`) for line-by-line reading.
+pub fn open_codex_rollout_reader(path: &Path) -> std::io::Result<Box<dyn BufRead>> {
+    let file = File::open(path)?;
+    let is_zst = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"));
+    if is_zst {
+        let decoder = zstd::stream::read::Decoder::new(file)?;
+        Ok(Box::new(BufReader::new(decoder)))
+    } else {
+        Ok(Box::new(BufReader::new(file)))
+    }
+}
+
 fn find_codex_session_file(session_id: &str) -> Result<PathBuf> {
     let root = crate::storage::user_home_path(".codex/sessions")?;
-    for path in collect_files_recursive(&root, "jsonl") {
-        let Ok(file) = File::open(&path) else {
+    for path in collect_codex_files_recursive(&root) {
+        let Ok(reader) = open_codex_rollout_reader(&path) else {
             continue;
         };
-        let mut lines = BufReader::new(file).lines();
+        let mut lines = reader.lines();
         let Some(Ok(first_line)) = lines.next() else {
             continue;
         };
@@ -1119,8 +1134,7 @@ pub(crate) fn import_codex_session_from_path_with_options(
     parent_id: Option<String>,
     force_overwrite: bool,
 ) -> Result<Session> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let reader = open_codex_rollout_reader(path)?;
     let mut lines = reader.lines();
     let Some(first_line) = lines.next() else {
         anyhow::bail!("Codex session file is empty: {}", path.display())

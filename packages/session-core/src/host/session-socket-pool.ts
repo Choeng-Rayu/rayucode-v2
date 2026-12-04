@@ -398,6 +398,46 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
     return fresh;
   }
 
+  /**
+   * Explicitly evict an idle pooled socket for `sessionId` (for example after
+   * re-importing/re-syncing an external session on disk so the next attach
+   * reloads fresh history from the engine).
+   *
+   * Protected sessions (active turn or pending permission) are never evicted.
+   */
+  evictSession(sessionId: string): boolean {
+    if (!sessionId) return false;
+    const client = this.sessionClients.get(sessionId);
+    if (!client) return false;
+    if (
+      this.activeTurnSessions.has(sessionId) ||
+      this.pendingPermissionSessions.has(sessionId)
+    ) {
+      return false;
+    }
+
+    this.sessionClients.delete(sessionId);
+    const boundSet = this.clientToSessions.get(client);
+    boundSet?.delete(sessionId);
+    const remainingBound = boundSet?.size ?? 0;
+    if (remainingBound === 0) {
+      this.clientToSessions.delete(client);
+    }
+
+    if (this.focusedSessionId === sessionId) {
+      this.focusedSessionId = null;
+    }
+
+    this.onClientEvicted?.(sessionId, client);
+
+    if (remainingBound === 0 && !this.pinnedClients.has(client)) {
+      this.closeClientSafely(client, sessionId);
+    } else if (typeof client.detachSession === "function") {
+      void client.detachSession(sessionId).catch(() => {});
+    }
+    return true;
+  }
+
   evictOverflowIdleClients(protectedSessionId?: string): void {
     while (this.sessionClients.size > this.maxIdleClients) {
       let evictKey: string | null = null;

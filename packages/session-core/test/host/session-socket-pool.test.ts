@@ -27,6 +27,14 @@ class MockSessionClient extends EventEmitter implements SessionClientLike {
   }
 }
 
+class DetachableMockSessionClient extends MockSessionClient {
+  detachedSessions: string[] = [];
+
+  async detachSession(sessionId: string): Promise<void> {
+    this.detachedSessions.push(sessionId);
+  }
+}
+
 describe("SessionSocketPool", () => {
   it("keeps running session socket alive when switching to other sessions", async () => {
     let counter = 0;
@@ -192,5 +200,47 @@ describe("SessionSocketPool", () => {
       { ev: "credential_updated", provider: "rayu" },
     ]);
     expect(sessionFrames).toEqual([]);
+  });
+
+  it("evicts an idle session socket explicitly while keeping active turns and pinned control sockets safe", async () => {
+    let counter = 0;
+    const evicted: string[] = [];
+    const pool = new SessionSocketPool<DetachableMockSessionClient>({
+      dialClient: async () => new DetachableMockSessionClient(`sock-${++counter}`),
+      onClientEvicted: (sid) => evicted.push(sid),
+    });
+
+    const idle = await pool.dialFreshClient();
+    pool.register("sess-idle", idle);
+    pool.setFocusedSession("sess-idle");
+
+    const active = await pool.dialFreshClient();
+    pool.register("sess-active", active);
+    pool.markTurnActive("sess-active");
+
+    const pinned = await pool.dialFreshClient();
+    pool.pinClient(pinned);
+    pool.register("sess-pinned", pinned);
+
+    // Active turn is protected from explicit eviction.
+    expect(pool.evictSession("sess-active")).toBe(false);
+    expect(pool.has("sess-active")).toBe(true);
+    expect(active.closed).toBe(false);
+
+    // Idle focused session is evicted and detached/closed.
+    expect(pool.evictSession("sess-idle")).toBe(true);
+    expect(pool.has("sess-idle")).toBe(false);
+    expect(pool.getFocusedSession()).toBeNull();
+    expect(idle.detachedSessions).toEqual(["sess-idle"]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(idle.closed).toBe(true);
+
+    // Pinned primary socket is unbound and detached, never closed.
+    expect(pool.evictSession("sess-pinned")).toBe(true);
+    expect(pool.has("sess-pinned")).toBe(false);
+    expect(pinned.detachedSessions).toEqual(["sess-pinned"]);
+    expect(pinned.closed).toBe(false);
+
+    expect(evicted).toEqual(["sess-idle", "sess-pinned"]);
   });
 });

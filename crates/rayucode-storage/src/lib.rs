@@ -266,11 +266,14 @@ pub fn app_config_dir() -> Result<PathBuf> {
     Ok(config_dir.join("rayucode"))
 }
 
-/// Resolve a path under the user's home directory, but sandbox it under
-/// `$RAYU_HOME/external/` when `RAYU_HOME` is set.
+/// Resolve a path under the user's home directory, sandboxing it under
+/// `$RAYU_HOME/external/` only when `RAYU_HOME` redirects away from the user's
+/// real `~/.rayu` directory.
 ///
-/// This keeps external provider auth files isolated during tests and sandboxed
-/// runs without changing default on-disk locations for normal users.
+/// This keeps external provider auth and session files isolated during tests
+/// and sandboxed runs while allowing clients that explicitly pass the user's
+/// canonical `~/.rayu` as `RAYU_HOME` (such as RayuCode Desktop) to discover
+/// real `~/.claude`, `~/.codex`, and `~/.gemini/antigravity-cli` stores.
 pub fn user_home_path(relative: impl AsRef<Path>) -> Result<PathBuf> {
     let relative = relative.as_ref();
     if relative.is_absolute() {
@@ -280,8 +283,13 @@ pub fn user_home_path(relative: impl AsRef<Path>) -> Result<PathBuf> {
         );
     }
 
-    if let Ok(path) = std::env::var("RAYU_HOME") {
-        return Ok(PathBuf::from(path).join("external").join(relative));
+    if running_with_sandboxed_home()
+        && let Ok(path) = std::env::var("RAYU_HOME")
+    {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed).join("external").join(relative));
+        }
     }
 
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("No home directory"))?;

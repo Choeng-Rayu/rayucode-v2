@@ -12,7 +12,7 @@
  * `close()`.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -185,8 +185,8 @@ export interface LaunchOptions {
   inheritLogins?: boolean;
   /** Path to the rayu binary. Defaults to the npm-bundled runtime, then `rayu` on PATH. */
   binary?: string;
-  /** Extra environment variables for the instance. */
-  env?: Record<string, string>;
+  /** Extra environment variables for the instance. Pass `undefined` to unset a default key. */
+  env?: Record<string, string | undefined>;
   /**
    * Permit launching with no configured credentials for signed-out inspection
    * (sets `RAYU_DEFERRED_AUTH_BOOTSTRAP=1`). Defaults to `false`.
@@ -233,8 +233,8 @@ export interface LaunchedInstance {
   socketPath: string;
   /** The instance's `RAYU_HOME`. */
   rayuHome: string;
-  /** The bridge process. */
-  process: ChildProcess;
+  /** The bridge process, or `undefined` when adopting an already-live bridge on a persistent home. */
+  process?: ChildProcess;
   /** Stop the instance and clean up anything it created. */
   shutdown(): Promise<void>;
 }
@@ -457,11 +457,12 @@ async function stopInstanceDaemon(
   _binary: string,
   rayuHome: string,
   runtimeDir: string,
+  waitForRegistryMs = 2000,
 ): Promise<void> {
   // The API socket can become connectable just before the daemon writes its
   // servers.json entry. close() may therefore run during this small startup
   // window, so do not silently give up after a single registry read.
-  const pid = await waitForDaemonPid(rayuHome, runtimeDir);
+  const pid = await waitForDaemonPid(rayuHome, runtimeDir, waitForRegistryMs);
   if (pid === undefined) return;
 
   const signal = (sig: NodeJS.Signals) => {
@@ -485,7 +486,7 @@ async function stopInstanceDaemon(
   // things) that can take fifteen seconds. Nothing there is worth preserving:
   // the instance is ephemeral and about to be deleted, so a short graceful
   // window followed by SIGKILL is both faster and more predictable.
-  const gracePeriod = Date.now() + 2000;
+  const gracePeriod = Date.now() + 1500;
   while (Date.now() < gracePeriod) {
     if (!processExists(pid)) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -495,11 +496,184 @@ async function stopInstanceDaemon(
 
   // SIGKILL is not instant: the kernel still has to tear the process down, and
   // returning before it is gone races the delete that follows.
-  const hardDeadline = Date.now() + 5000;
+  const hardDeadline = Date.now() + 2000;
   while (Date.now() < hardDeadline) {
     if (!processExists(pid)) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
+}
+
+function lockPathForSocket(socketPath: string): string {
+  return socketPath.endsWith(".sock")
+    ? `${socketPath.slice(0, -".sock".length)}.lock`
+    : `${socketPath}.lock`;
+}
+
+function readBridgeLockPidSync(socketPath: string): number | undefined {
+  try {
+    const raw = fs.readFileSync(lockPathForSocket(socketPath), "utf8").trim();
+    const pid = Number.parseInt(raw, 10);
+    if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+      return pid;
+    }
+  } catch {
+    // Missing or unreadable lock file.
+  }
+  return undefined;
+}
+
+function readLinuxProcArgv(pid: number): string[] | undefined {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    if (!raw) return undefined;
+    return raw.split("\0").filter(Boolean);
+  } catch {
+    return undefined;
+  }
+}
+
+function findOrphanedBridgePidsForSocket(socketPath: string): number[] {
+  if (process.platform === "win32") return [];
+  const resolvedTarget = path.resolve(socketPath);
+  const found = new Set<number>();
+
+  const matchesSocketArgv = (argv: string[]): boolean => {
+    const hasApiBridge = argv.includes("api-bridge");
+    if (!hasApiBridge) return false;
+    for (let i = 0; i < argv.length; i += 1) {
+      const arg = argv[i];
+      if (arg === "--api-socket" && i + 1 < argv.length) {
+        const candidate = argv[i + 1];
+        if (candidate === socketPath || path.resolve(candidate) === resolvedTarget) {
+          return true;
+        }
+      } else if (arg?.startsWith("--api-socket=")) {
+        const candidate = arg.slice("--api-socket=".length);
+        if (candidate === socketPath || path.resolve(candidate) === resolvedTarget) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const lockPid = readBridgeLockPidSync(socketPath);
+  if (lockPid !== undefined && processExists(lockPid)) {
+    if (process.platform === "linux") {
+      const argv = readLinuxProcArgv(lockPid);
+      if (!argv || argv.includes("api-bridge")) {
+        found.add(lockPid);
+      }
+    } else {
+      found.add(lockPid);
+    }
+  }
+
+  // Legacy <= v3.0.38 bridges create 0-byte rayu-api.lock files without a PID.
+  // Scan same-user processes for an exact `api-bridge --api-socket <socketPath>`
+  // match so we can cleanly recover an orphaned dead-socket bridge without ever
+  // touching CLI daemons or other products' bridges.
+  if (process.platform === "linux") {
+    const myUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    try {
+      for (const entry of fs.readdirSync("/proc")) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number.parseInt(entry, 10);
+        if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+        if (myUid !== undefined) {
+          try {
+            if (fs.statSync(`/proc/${pid}`).uid !== myUid) continue;
+          } catch {
+            continue;
+          }
+        }
+        const argv = readLinuxProcArgv(pid);
+        if (argv && matchesSocketArgv(argv)) {
+          found.add(pid);
+        }
+      }
+    } catch {
+      // /proc unavailable
+    }
+  } else if (process.platform === "darwin") {
+    try {
+      const out = execFileSync("ps", ["-eo", "pid=,args="], {
+        encoding: "utf8",
+        timeout: 2000,
+      });
+      for (const line of out.split(/\r?\n/)) {
+        const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+        if (!match) continue;
+        const pid = Number.parseInt(match[1] ?? "", 10);
+        const args = match[2] ?? "";
+        if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+        if (
+          /\bapi-bridge\b/.test(args) &&
+          (args.includes(`--api-socket ${socketPath}`) ||
+            args.includes(`--api-socket=${socketPath}`) ||
+            args.includes(`--api-socket ${resolvedTarget}`) ||
+            args.includes(`--api-socket=${resolvedTarget}`))
+        ) {
+          found.add(pid);
+        }
+      }
+    } catch {
+      // ps unavailable
+    }
+  }
+
+  return Array.from(found);
+}
+
+async function reclaimOrphanedBridgeLock(socketPath: string): Promise<boolean> {
+  // Never disturb a live, accepting bridge.
+  if (await isEndpointReady(socketPath)) {
+    return false;
+  }
+  const pids = findOrphanedBridgePidsForSocket(socketPath);
+  if (pids.length === 0) {
+    return false;
+  }
+  for (const pid of pids) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // Already exited.
+    }
+  }
+  const graceDeadline = Date.now() + 1500;
+  while (Date.now() < graceDeadline) {
+    if (pids.every((pid) => !processExists(pid))) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  for (const pid of pids) {
+    if (!processExists(pid)) continue;
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+  const killDeadline = Date.now() + 1000;
+  while (Date.now() < killDeadline) {
+    if (pids.every((pid) => !processExists(pid))) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  try {
+    if (!(await isEndpointReady(socketPath))) {
+      fs.unlinkSync(socketPath);
+    }
+  } catch {
+    // Already absent.
+  }
+  return true;
+}
+
+function isBridgeLockContention(code: number | null, stderr: string): boolean {
+  if (code === 0 && /another bridge already owns\b/i.test(stderr)) {
+    return true;
+  }
+  return /harness API bridge: lock .* is held.*unreachable/i.test(stderr);
 }
 
 /** True while `pid` is still a live process. */
@@ -593,20 +767,7 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
   const runtimeDir = path.join(rayuHome, "run");
   fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
   const socketPath = path.join(runtimeDir, "rayu-api.sock");
-
-  // A reused `rayuHome` still holds the previous run's socket files. The
-  // startup loop waits for the API socket to *appear*, so a leftover one makes
-  // launch() return immediately against a socket nothing is listening on, and
-  // the first request fails with ECONNREFUSED. Clearing them is safe: a live
-  // instance on this home would mean two daemons sharing one state directory,
-  // which is already unsupported.
-  for (const stale of ["rayu-api.sock", "rayu.sock", "rayu-debug.sock", "rayu.sock.hash"]) {
-    try {
-      fs.unlinkSync(path.join(runtimeDir, stale));
-    } catch {
-      // Absent, which is the normal case for a fresh home.
-    }
-  }
+  const daemonSocketPath = path.join(runtimeDir, "rayu.sock");
 
   const product: RayuProduct = options.product ?? "cli";
   if (options.inheritLogins ?? true) {
@@ -618,7 +779,7 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
     RAYU_HOME: rayuHome,
     RAYU_RUNTIME_DIR: runtimeDir,
     RAYU_API_SOCKET: socketPath,
-    RAYU_SOCKET: path.join(runtimeDir, "rayu.sock"),
+    RAYU_SOCKET: daemonSocketPath,
     RAYU_PRODUCT: product,
     // A non-CLI product's Rayu sign-in lives in the user's home, not the
     // private instance home, so it survives the instance and is the same file
@@ -637,200 +798,297 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
       : { RAYU_SWARM_MODEL: options.swarmModel }),
     ...(options.wakeMode === undefined ? {} : { RAYU_WAKE_MODE: options.wakeMode }),
   };
-  const effectiveRayuHome = spawnedEnv.RAYU_HOME ?? rayuHome;
+  const explicitlyUnsetRayuHome =
+    options.env !== undefined &&
+    Object.prototype.hasOwnProperty.call(options.env, "RAYU_HOME") &&
+    options.env.RAYU_HOME === undefined;
+  if (explicitlyUnsetRayuHome) {
+    delete spawnedEnv.RAYU_HOME;
+  }
+  const effectiveRayuHome =
+    spawnedEnv.RAYU_HOME ?? (explicitlyUnsetRayuHome ? userRayuHome() : rayuHome);
 
-  const child = spawn(
-    binary,
-    // `--no-update` turns off the bridge's own update check, which also runs for
-    // source builds.
-    ["--no-update", "api-bridge", "--api-socket", socketPath],
-    {
-      cwd: options.workingDir ?? process.cwd(),
-      env: spawnedEnv,
-      stdio: ["ignore", "ignore", options.inheritStderr ? "inherit" : "pipe"],
-      detached: false,
-    },
-  );
-
-  // Keep the last of stderr: when startup fails, the reason is in there, and
-  // "timed out" alone sends the caller looking in the wrong place.
-  let stderr = "";
-  child.stderr?.on("data", (chunk: Buffer) => {
-    stderr = (stderr + chunk.toString()).slice(-4000);
-  });
-
-  let exited: { code: number | null; signal: string | null } | undefined;
-  child.once("exit", (code, signal) => {
-    exited = { code, signal };
-  });
-
-  // A spawn failure (rayu not installed, which is the most likely first-run
-  // problem) emits "error" on the child. Node treats an unlistened "error" as
-  // a fatal throw from deep inside child_process, so without this the caller
-  // cannot catch it at all: their process dies with a raw ENOENT stack instead
-  // of being told to install rayu.
-  let spawnError: NodeJS.ErrnoException | undefined;
-  child.once("error", (error: NodeJS.ErrnoException) => {
-    spawnError = error;
-    exited = { code: null, signal: null };
-  });
-
-
-  const shutdown = async (): Promise<void> => {
-    // A spawn that never started has no daemon to stop and nothing to wait
-    // for. Running the full shutdown here would spend its whole budget trying
-    // to talk to a daemon that does not exist, and the instance home would be
-    // left behind by the very error path that is supposed to clean it up.
-    if (spawnError) {
-      if (ephemeral) removeInstanceHome(rayuHome);
-      return;
-    }
-
-    // Stop the daemon *before* the bridge, not after.
-    //
-    // The instance's daemon is a separate process that the bridge spawned, so
-    // killing the bridge does not stop it: it keeps running, keeps writing
-    // sessions and caches into the instance home, and outlives close(). It is
-    // asked to stop over its own socket, and that socket goes away when the
-    // daemon starts shutting down, so doing this after the bridge dies races
-    // a window where `server stop` reports "no running server found" and the
-    // daemon is simply leaked.
-    await stopInstanceDaemon(binary, effectiveRayuHome, runtimeDir);
-
-    if (exited === undefined) {
-      child.kill("SIGTERM");
-      // Give it a moment to unwind before insisting.
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          child.kill("SIGKILL");
-          resolve();
-        }, 3000);
-        timer.unref?.();
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
-
-    if (ephemeral) {
-      // Even after the daemon is asked to stop, work it already started can
-      // land after the first delete: the session-search indexer writes a
-      // multi-megabyte file, and that write finishes seconds later, recreating
-      // the directory behind a delete that had already succeeded. So deleting
-      // once and seeing an empty result proves nothing. Require the home to
-      // stay gone across a settle window, and keep trying for long enough to
-      // outlast a slow flush.
-      const deadline = Date.now() + (options.cleanupTimeoutMs ?? 30_000);
-      while (Date.now() < deadline) {
-        removeInstanceHome(rayuHome);
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        if (fs.existsSync(rayuHome)) continue;
-        await new Promise((resolve) => setTimeout(resolve, 750));
-        if (!fs.existsSync(rayuHome)) return;
-      }
-      // Out of time. A leaked temp directory is a much smaller problem than a
-      // close() that never returns, but it should not be silent.
-      if (fs.existsSync(rayuHome)) {
-        process.emitWarning(
-          `rayu instance home was still being written to and could not be removed: ${rayuHome}`,
-        );
-      }
-    }
-  };
-
-  // A consumer who crashes, or simply forgets close(), would otherwise leave
-  // the daemon running forever: a server embedding rayu would accumulate one
-  // instance per restart, each holding a temp directory and a model
-  // connection. Node runs "exit" handlers on a normal exit and after an
-  // uncaught exception, which covers everything short of SIGKILL.
-  const reapOnExit = () => {
-    try {
-      if (exited === undefined) child.kill("SIGTERM");
-    } catch {
-      // Already gone.
-    }
-    // The daemon calls setsid(), so it leads its own session and no signal
-    // aimed at the bridge can reach it. Killing the bridge alone is exactly
-    // the leak this handler exists to prevent.
-    const pid = readDaemonPidSync(effectiveRayuHome, runtimeDir);
-    if (pid !== undefined && !hasActiveOvernightRun(effectiveRayuHome)) {
-      // SIGKILL, not SIGTERM: an exit handler cannot await, so there is no
-      // chance to wait for a graceful shutdown, and a SIGTERM'd daemon would
-      // still be flushing when this process is gone, recreating the very
-      // directory being removed below. Skip hard-kill when overnight jobs exist.
-      try {
-        // Negative pid: the daemon leads a group, so its helpers go with it.
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          // Already gone.
-        }
-      }
-    }
-
-    // Remove the home too. Reaping the daemon alone still leaves a temp
-    // directory per crash, which for a server that restarts is the same
-    // unbounded growth in a different resource.
-    if (ephemeral) {
-      try {
-        removeInstanceHome(rayuHome);
-      } catch {
-        // Best-effort: an exit handler must not throw.
-      }
-    }
-  };
-  process.once("exit", reapOnExit);
-
-  const deadline = Date.now() + (options.startupTimeoutMs ?? 30_000);
-  while (Date.now() < deadline) {
-    if (spawnError) {
-      process.removeListener("exit", reapOnExit);
-      await shutdown();
-      const binaryName = binary;
-      const platformPackage = platformBinaryPackage();
-      throw new HarnessError(
-        "rayu_not_found",
-        spawnError.code === "ENOENT"
-          ? `could not run \`${binaryName}\`: rayu is not installed, or not on PATH. ` +
-            (platformPackage
-              ? `The bundled runtime package (${platformPackage}) is missing. Reinstall without ` +
-                "--omit=optional, install rayu from https://rayucode.com, or pass `binary` with its full path."
-              : "Install rayu from https://rayucode.com, or pass `binary` with its full path.")
-          : `could not run \`${binaryName}\`: ${spawnError.message}`,
-      );
-    }
-    if (exited) {
-      process.removeListener("exit", reapOnExit);
-      await shutdown();
-      throw new HarnessError(
-        "startup_failed",
-        `rayu exited during startup (code ${exited.code}, signal ${exited.signal})` +
-          (stderr ? `:\n${stderr.trim()}` : ""),
-      );
-    }
-    if (await isEndpointReady(socketPath)) {
-      return {
-        socketPath,
-        rayuHome: effectiveRayuHome,
-        process: child,
-        shutdown: async () => {
-          process.removeListener("exit", reapOnExit);
-          await shutdown();
-        },
-      };
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  // If a healthy bridge is ALREADY accepting connections on this persistent
+  // home's API socket, adopt it instead of unlinking its live socket out from
+  // under it (which would leave it holding `rayu-api.lock` forever while every
+  // subsequent spawn fails with "another bridge already owns ...; exiting").
+  if (!ephemeral && (await isEndpointReady(socketPath))) {
+    return {
+      socketPath,
+      rayuHome: effectiveRayuHome,
+      shutdown: async () => {},
+    };
   }
 
-  process.removeListener("exit", reapOnExit);
-  await shutdown();
+  // Only remove genuinely dead socket files (never unlink a live listener).
+  if (!(await isEndpointReady(socketPath))) {
+    try {
+      fs.unlinkSync(socketPath);
+    } catch {
+      // Absent, which is the normal case for a fresh home.
+    }
+  }
+  if (!(await isEndpointReady(daemonSocketPath))) {
+    for (const stale of ["rayu.sock", "rayu-debug.sock", "rayu.sock.hash"]) {
+      try {
+        fs.unlinkSync(path.join(runtimeDir, stale));
+      } catch {
+        // Absent, which is the normal case for a fresh home.
+      }
+    }
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const launchedAt = Date.now();
+    const child = spawn(
+      binary,
+      // `--no-update` turns off the bridge's own update check, which also runs for
+      // source builds.
+      ["--no-update", "api-bridge", "--api-socket", socketPath],
+      {
+        cwd: options.workingDir ?? process.cwd(),
+        env: spawnedEnv,
+        stdio: ["ignore", "ignore", options.inheritStderr ? "inherit" : "pipe"],
+        detached: false,
+      },
+    );
+
+    // Keep the last of stderr: when startup fails, the reason is in there, and
+    // "timed out" alone sends the caller looking in the wrong place.
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString()).slice(-4000);
+    });
+
+    let processExited = false;
+    let exited: { code: number | null; signal: string | null } | undefined;
+    child.once("exit", () => {
+      processExited = true;
+    });
+    // Wait for `"close"` (not `"exit"`) before reading `stderr` so piped
+    // startup diagnostics like `"another bridge already owns ..."` are fully
+    // drained before deciding whether to reclaim an orphaned bridge lock.
+    child.once("close", (code, signal) => {
+      processExited = true;
+      exited = { code, signal };
+    });
+
+    // A spawn failure (rayu not installed, which is the most likely first-run
+    // problem) emits "error" on the child. Node treats an unlistened "error" as
+    // a fatal throw from deep inside child_process, so without this the caller
+    // cannot catch it at all: their process dies with a raw ENOENT stack instead
+    // of being told to install rayu.
+    let spawnError: NodeJS.ErrnoException | undefined;
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      spawnError = error;
+      processExited = true;
+      exited = { code: null, signal: null };
+    });
+
+    // A consumer who crashes, or simply forgets close(), would otherwise leave
+    // the daemon running forever: a server embedding rayu would accumulate one
+    // instance per restart, each holding a temp directory and a model
+    // connection. Node runs "exit" handlers on a normal exit and after an
+    // uncaught exception, which covers everything short of SIGKILL.
+    const reapOnExit = () => {
+      try {
+        if (!processExited) child.kill("SIGTERM");
+      } catch {
+        // Already gone.
+      }
+      // The daemon calls setsid(), so it leads its own session and no signal
+      // aimed at the bridge can reach it. Killing the bridge alone is exactly
+      // the leak this handler exists to prevent.
+      const pid = readDaemonPidSync(effectiveRayuHome, runtimeDir);
+      if (pid !== undefined && !hasActiveOvernightRun(effectiveRayuHome)) {
+        // SIGKILL, not SIGTERM: an exit handler cannot await, so there is no
+        // chance to wait for a graceful shutdown, and a SIGTERM'd daemon would
+        // still be flushing when this process is gone, recreating the very
+        // directory being removed below. Skip hard-kill when overnight jobs exist.
+        try {
+          // Negative pid: the daemon leads a group, so its helpers go with it.
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+
+      // Remove the home too. Reaping the daemon alone still leaves a temp
+      // directory per crash, which for a server that restarts is the same
+      // unbounded growth in a different resource.
+      if (ephemeral) {
+        try {
+          removeInstanceHome(rayuHome);
+        } catch {
+          // Best-effort: an exit handler must not throw.
+        }
+      }
+    };
+    process.once("exit", reapOnExit);
+
+    let shutdownPromise: Promise<void> | undefined;
+    const shutdown = (): Promise<void> => {
+      if (shutdownPromise) return shutdownPromise;
+      shutdownPromise = (async () => {
+        try {
+          // A spawn that never started has no daemon to stop and nothing to wait
+          // for. Running the full shutdown here would spend its whole budget trying
+          // to talk to a daemon that does not exist, and the instance home would be
+          // left behind by the very error path that is supposed to clean it up.
+          if (spawnError) {
+            if (ephemeral) removeInstanceHome(rayuHome);
+            return;
+          }
+
+          // Stop bridge and daemon in parallel so shutting down Desktop fits
+          // comfortably inside Electron's `before-quit` budget and always
+          // releases `rayu-api.lock` before the host process exits.
+          const stopBridge = async (): Promise<void> => {
+            if (processExited) return;
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              return;
+            }
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // Already gone.
+                }
+                resolve();
+              }, 1500);
+              timer.unref?.();
+              child.once("exit", () => {
+                clearTimeout(timer);
+                resolve();
+              });
+            });
+          };
+
+          const registryWaitMs = Date.now() - launchedAt < 5_000 ? 2000 : 150;
+          await Promise.all([
+            stopInstanceDaemon(binary, effectiveRayuHome, runtimeDir, registryWaitMs),
+            stopBridge(),
+          ]);
+
+          if (ephemeral) {
+            // Even after the daemon is asked to stop, work it already started can
+            // land after the first delete: the session-search indexer writes a
+            // multi-megabyte file, and that write finishes seconds later, recreating
+            // the directory behind a delete that had already succeeded. So deleting
+            // once and seeing an empty result proves nothing. Require the home to
+            // stay gone across a settle window, and keep trying for long enough to
+            // outlast a slow flush.
+            const deadline = Date.now() + (options.cleanupTimeoutMs ?? 30_000);
+            while (Date.now() < deadline) {
+              removeInstanceHome(rayuHome);
+              await new Promise((resolve) => setTimeout(resolve, 250));
+              if (fs.existsSync(rayuHome)) continue;
+              await new Promise((resolve) => setTimeout(resolve, 750));
+              if (!fs.existsSync(rayuHome)) return;
+            }
+            // Out of time. A leaked temp directory is a much smaller problem than a
+            // close() that never returns, but it should not be silent.
+            if (fs.existsSync(rayuHome)) {
+              process.emitWarning(
+                `rayu instance home was still being written to and could not be removed: ${rayuHome}`,
+              );
+            }
+          }
+        } finally {
+          // Keep `reapOnExit` armed for the entire duration of shutdown so a host
+          // process exiting early (for example Electron's before-quit race) still
+          // signals the bridge and daemon rather than orphaning them.
+          process.removeListener("exit", reapOnExit);
+        }
+      })();
+      return shutdownPromise;
+    };
+
+    const deadline = Date.now() + (options.startupTimeoutMs ?? 30_000);
+    let retryAfterOrphanReclaim = false;
+    while (Date.now() < deadline) {
+      if (spawnError) {
+        await shutdown();
+        const binaryName = binary;
+        const platformPackage = platformBinaryPackage();
+        throw new HarnessError(
+          "rayu_not_found",
+          spawnError.code === "ENOENT"
+            ? `could not run \`${binaryName}\`: rayu is not installed, or not on PATH. ` +
+              (platformPackage
+                ? `The bundled runtime package (${platformPackage}) is missing. Reinstall without ` +
+                  "--omit=optional, install rayu from https://rayucode.com, or pass `binary` with its full path."
+                : "Install rayu from https://rayucode.com, or pass `binary` with its full path.")
+            : `could not run \`${binaryName}\`: ${spawnError.message}`,
+        );
+      }
+      if (exited) {
+        if (isBridgeLockContention(exited.code, stderr)) {
+          process.removeListener("exit", reapOnExit);
+          // First check if a concurrent healthy bridge just finished binding.
+          const probeDeadline = Date.now() + 500;
+          while (Date.now() < probeDeadline) {
+            if (await isEndpointReady(socketPath)) {
+              return {
+                socketPath,
+                rayuHome: effectiveRayuHome,
+                shutdown: async () => {},
+              };
+            }
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+          // Otherwise an orphaned bridge holds `rayu-api.lock` while its socket
+          // file is gone/unreachable. Reclaim it once and retry spawning.
+          if (attempt === 0 && (await reclaimOrphanedBridgeLock(socketPath))) {
+            retryAfterOrphanReclaim = true;
+            break;
+          }
+          throw new HarnessError(
+            "startup_failed",
+            `rayu exited during startup (code ${exited.code}, signal ${exited.signal})` +
+              (stderr ? `:\n${stderr.trim()}` : ""),
+          );
+        }
+        await shutdown();
+        throw new HarnessError(
+          "startup_failed",
+          `rayu exited during startup (code ${exited.code}, signal ${exited.signal})` +
+            (stderr ? `:\n${stderr.trim()}` : ""),
+        );
+      }
+      if (await isEndpointReady(socketPath)) {
+        return {
+          socketPath,
+          rayuHome: effectiveRayuHome,
+          process: child,
+          shutdown,
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    if (retryAfterOrphanReclaim) {
+      continue;
+    }
+
+    await shutdown();
+    throw new HarnessError(
+      "startup_timeout",
+      `rayu did not create its API socket at ${socketPath} within the startup timeout` +
+        (stderr ? `:\n${stderr.trim()}` : ""),
+    );
+  }
+
   throw new HarnessError(
-    "startup_timeout",
-    `rayu did not create its API socket at ${socketPath} within the startup timeout` +
-      (stderr ? `:\n${stderr.trim()}` : ""),
+    "startup_failed",
+    `rayu could not acquire the API bridge lock for ${socketPath}`,
   );
 }
 
@@ -856,13 +1114,16 @@ function hasActiveOvernightRun(rayuHome: string): boolean {
 }
 
 async function isEndpointReady(socketPath: string): Promise<boolean> {
-  if (process.platform !== "win32") {
-    return fs.existsSync(socketPath);
+  if (process.platform !== "win32" && !fs.existsSync(socketPath)) {
+    return false;
   }
   const endpoint = transportEndpoint(socketPath);
   return await new Promise<boolean>((resolve) => {
     const sock = net.createConnection(endpoint);
+    let settled = false;
     const done = (ready: boolean) => {
+      if (settled) return;
+      settled = true;
       sock.destroy();
       resolve(ready);
     };

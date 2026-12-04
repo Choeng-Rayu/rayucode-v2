@@ -1618,7 +1618,12 @@ async fn spawn_server_with_lifetime(
 
     #[cfg(unix)]
     {
-        let _child = server::spawn_server_notify(&mut cmd).await?;
+        let mut child = server::spawn_server_notify(&mut cmd).await?;
+        // Reap the spawned daemon child asynchronously so long-lived callers
+        // such as `api-bridge` never leave `[rayu] <defunct>` zombie processes.
+        tokio::task::spawn_blocking(move || {
+            let _ = child.wait();
+        });
         startup_profile::mark("server_ready");
     }
     #[cfg(not(unix))]

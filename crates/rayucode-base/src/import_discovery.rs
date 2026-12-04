@@ -21,13 +21,12 @@ use crate::session::Session;
 use chrono::{DateTime, Utc};
 use rayucode_import_core::{
     ClaudeCodeSessionInfo, SessionsIndex, claude_code_session_info_from_index,
-    codex_title_candidate, collect_files_recursive, collect_recent_files_recursive,
-    cursor_cwd_from_transcript_path, cursor_session_id_from_path, extract_external_text_from_json,
-    extract_text_from_json_value, imported_antigravity_session_id, imported_claude_code_session_id,
-    imported_codex_session_id,
-    imported_cursor_session_id, imported_opencode_session_id, imported_pi_session_id,
-    is_cursor_subagent_transcript, parse_rfc3339_json, resolve_claude_session_path,
-    truncate_title_text,
+    codex_title_candidate, collect_files_recursive, collect_recent_codex_files_recursive,
+    collect_recent_files_recursive, cursor_cwd_from_transcript_path, cursor_session_id_from_path,
+    extract_external_text_from_json, extract_text_from_json_value, imported_antigravity_session_id,
+    imported_claude_code_session_id, imported_codex_session_id, imported_cursor_session_id,
+    imported_opencode_session_id, imported_pi_session_id, is_cursor_subagent_transcript,
+    parse_rfc3339_json, resolve_claude_session_path, truncate_title_text,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -159,7 +158,7 @@ pub fn default_claude_desktop_sessions_dir() -> Option<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        if std::env::var_os("RAYU_HOME").is_some() {
+        if crate::storage::running_with_sandboxed_home() {
             return crate::storage::user_home_path(
                 "AppData/Roaming/Claude/claude-code-sessions",
             )
@@ -173,7 +172,7 @@ pub fn default_claude_desktop_sessions_dir() -> Option<PathBuf> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        if std::env::var_os("RAYU_HOME").is_some() {
+        if crate::storage::running_with_sandboxed_home() {
             return crate::storage::user_home_path(".config/Claude/claude-code-sessions").ok();
         }
         dirs::config_dir()
@@ -499,17 +498,27 @@ fn list_external_projects_for_sources_with_roots(
 
     let mut groups: BTreeMap<(String, String), ExternalProjectSummary> = BTreeMap::new();
     for session in sessions {
-        let project_name = session
-            .external_project_name
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-            .or_else(|| {
-                session
-                    .working_dir
-                    .as_deref()
-                    .and_then(path_basename_string)
-            })
-            .unwrap_or_else(|| "Ungrouped".to_string());
+        let working_dir_name = session
+            .working_dir
+            .as_deref()
+            .and_then(path_basename_string);
+        let project_name = if session.source == "antigravity" {
+            working_dir_name
+                .or_else(|| {
+                    session
+                        .external_project_name
+                        .clone()
+                        .filter(|name| !name.trim().is_empty())
+                })
+                .unwrap_or_else(|| "Ungrouped".to_string())
+        } else {
+            session
+                .external_project_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .or(working_dir_name)
+                .unwrap_or_else(|| "Ungrouped".to_string())
+        };
 
         let key_path = session
             .working_dir
@@ -690,9 +699,8 @@ pub fn import_external_sessions_with_roots(
         return result;
     }
 
-    // Lazily populate discovered external index only if an item lacks an explicit
-    // path or we want project-name enrichment.
-    let mut discovered_cache: Option<Vec<ExternalSessionSummary>> = None;
+    // Lazily populate per-source external index only if an item lacks a usable explicit path.
+    let mut discovered_cache: HashMap<String, Vec<ExternalSessionSummary>> = HashMap::new();
 
     for item in items {
         let normalized_source = normalize_import_source(&item.source);
@@ -1003,11 +1011,72 @@ fn resolve_item_summary(
     canonical_source: &str,
     external_session_id: &str,
     explicit_path: Option<&str>,
-    discovered_cache: &mut Option<Vec<ExternalSessionSummary>>,
+    discovered_cache: &mut HashMap<String, Vec<ExternalSessionSummary>>,
 ) -> Option<ExternalSessionSummary> {
-    let sessions = discovered_cache.get_or_insert_with(|| {
-        list_external_sessions_with_roots(roots, DEFAULT_EXTERNAL_SCAN_LIMIT, None)
-    });
+    // Fast path: when the caller already provided a valid transcript path on disk,
+    // resolve single-file metadata directly instead of scanning every external tool.
+    if let Some(raw_path) = explicit_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let path = Path::new(raw_path);
+        if path.is_file() {
+            match canonical_source {
+                "codex" | "codex_desktop" => {
+                    let desktop_state =
+                        CodexDesktopState::load(roots.codex_global_state_path.as_deref());
+                    if let Some(summary) = read_codex_session_summary(path, &desktop_state) {
+                        return Some(summary);
+                    }
+                }
+                "cursor" => {
+                    if let Some(summary) = read_cursor_session_summary(path) {
+                        return Some(summary);
+                    }
+                }
+                "antigravity" => {
+                    let meta = antigravity_meta_for(&roots.antigravity_dirs, path, external_session_id);
+                    let updated_at_ms = meta
+                        .updated_at
+                        .map(|dt| dt.timestamp_millis())
+                        .or_else(|| file_modified_ms(path))
+                        .unwrap_or_else(|| Utc::now().timestamp_millis());
+                    return Some(ExternalSessionSummary {
+                        source: "antigravity".to_string(),
+                        imported_session_id: imported_antigravity_session_id(external_session_id),
+                        external_session_id: external_session_id.to_string(),
+                        external_path: raw_path.to_string(),
+                        title: meta.title.unwrap_or_else(|| {
+                            rayucode_import_core::antigravity_default_title(external_session_id)
+                        }),
+                        working_dir: meta.working_dir,
+                        external_project_name: path
+                            .ancestors()
+                            .nth(5)
+                            .and_then(|p| path_basename_string(&p.to_string_lossy())),
+                        created_at_ms: updated_at_ms,
+                        updated_at_ms,
+                        transcript_bytes: file_len_opt(path),
+                    });
+                }
+                _ => {
+                    // Explicit path already exists for Claude/OpenCode/Pi; skip expensive
+                    // full-machine discovery and let the importer read the file directly.
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Fallback when no usable explicit path was given: scan ONLY the target source group.
+    let scope_key = match canonical_source {
+        "claude_code" | "claude_desktop" => "claude",
+        "codex" | "codex_desktop" => "codex",
+        other => other,
+    };
+    let sessions = discovered_cache
+        .entry(scope_key.to_string())
+        .or_insert_with(|| {
+            let filter = vec![scope_key.to_string()];
+            list_external_sessions_with_roots(roots, DEFAULT_EXTERNAL_SCAN_LIMIT, Some(&filter))
+        });
     if let Some(found) = sessions.iter().find(|s| {
         s.external_session_id == external_session_id
             && sources_compatible(&s.source, canonical_source)
@@ -1491,6 +1560,38 @@ impl CodexDesktopState {
             }
         }
 
+        if let Some(local_projects) = value.get("local-projects").and_then(|v| v.as_object()) {
+            for project_val in local_projects.values() {
+                let Some(obj) = project_val.as_object() else {
+                    continue;
+                };
+                let project_label = obj
+                    .get("name")
+                    .or_else(|| obj.get("label"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(roots_arr) = obj.get("rootPaths").and_then(|v| v.as_array()) {
+                    for root_item in roots_arr {
+                        if let Some(raw) = root_item
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let norm = normalize_path_key(raw);
+                            if seen_roots.insert(norm.clone()) {
+                                let label = project_label
+                                    .clone()
+                                    .or_else(|| labels.get(&norm).cloned());
+                                state.workspace_roots.push((raw.to_string(), norm, label));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(titles_val) = value.get("thread-titles") {
             let titles_obj = titles_val
                 .get("titles")
@@ -1554,7 +1655,7 @@ fn discover_codex_sessions(
     };
 
     let desktop_state = CodexDesktopState::load(roots.codex_global_state_path.as_deref());
-    let paths = collect_recent_files_recursive(sessions_root, "jsonl", scan_limit);
+    let paths = collect_recent_codex_files_recursive(sessions_root, scan_limit);
 
     let mut out = Vec::new();
     for path in paths {
@@ -1575,8 +1676,8 @@ fn read_codex_session_summary(
     path: &Path,
     desktop_state: &CodexDesktopState,
 ) -> Option<ExternalSessionSummary> {
-    let file = File::open(path).ok()?;
-    let mut lines = BufReader::new(file).lines();
+    let reader = crate::import::open_codex_rollout_reader(path).ok()?;
+    let mut lines = reader.lines();
     let first_line = lines.next()?.ok()?;
     let header: serde_json::Value = serde_json::from_str(first_line.trim()).ok()?;
     let meta = if header.get("type").and_then(|v| v.as_str()) == Some("session_meta") {
@@ -2492,5 +2593,59 @@ mod tests {
             .join("\n");
         assert!(all_text.contains("Newer codex turn"));
         assert!(!all_text.contains("Local Rayu follow-up"));
+    }
+
+    #[test]
+    fn codex_discovers_and_imports_zstd_rollouts_and_local_projects() {
+        let _env_lock = crate::storage::lock_test_env();
+        let temp = tempfile::TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_path("RAYU_HOME", temp.path());
+
+        let codex_dir = temp.path().join("codex-sessions/2026/09/29");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let zst_path = codex_dir.join("rollout-zst.jsonl.zst");
+        let raw_jsonl = concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-zst-7\",\"timestamp\":\"2026-09-29T11:17:20Z\",\"cwd\":\"/repo/zst-app\",\"originator\":\"Codex Desktop\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Recover compressed codex session\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Recovered cleanly\"}]}}\n"
+        );
+        let compressed = zstd::bulk::compress(raw_jsonl.as_bytes(), 1).unwrap();
+        std::fs::write(&zst_path, compressed).unwrap();
+
+        let global_state = temp.path().join(".codex-global-state.json");
+        write_file(
+            &global_state,
+            r#"{"local-projects":{"p1":{"id":"p1","name":"Zst Workspace","rootPaths":["/repo/zst-app"]}}}"#,
+        );
+
+        let roots = DiscoveryRoots {
+            codex_sessions_dir: Some(temp.path().join("codex-sessions")),
+            codex_global_state_path: Some(global_state),
+            ..DiscoveryRoots::default()
+        };
+
+        let found = list_external_sessions_with_roots(&roots, 20, Some(&["codex".to_string()]));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].source, "codex_desktop");
+        assert_eq!(found[0].external_session_id, "codex-zst-7");
+        assert_eq!(
+            found[0].external_project_name.as_deref(),
+            Some("Zst Workspace")
+        );
+        assert_eq!(found[0].title, "Recover compressed codex session");
+
+        let imported = import_external_sessions_with_roots(
+            &roots,
+            &[ImportExternalItem {
+                source: "codex_desktop".to_string(),
+                external_session_id: "codex-zst-7".to_string(),
+                external_path: Some(zst_path.to_string_lossy().to_string()),
+            }],
+            false,
+            false,
+        );
+        assert_eq!(imported.sessions.len(), 1);
+        assert!(imported.skipped.is_empty());
+        assert_eq!(imported.sessions[0].session.id, "imported_codex_codex-zst-7");
     }
 }

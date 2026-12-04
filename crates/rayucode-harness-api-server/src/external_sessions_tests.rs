@@ -408,3 +408,84 @@ async fn external_sessions_rpc_discovery_dedup_projects_and_conflict_import() {
     drop(listener);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_sessions_limit_does_not_starve_external_sessions_and_filters_external_only() {
+    let _lock = translate::rayu_home_test_lock();
+    let root = std::env::temp_dir().join(format!(
+        "rayu-ext-budget-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let _home = EnvGuard::set_path("RAYU_HOME", &root);
+
+    // Seed 5 newer native Rayu sessions that would crowd out an older Codex session under a global limit=2.
+    for i in 0..5 {
+        let mut s = Session::create_with_id(format!("session_native_{i}"), None, Some(format!("Native {i}")));
+        s.working_dir = Some("/repo/app".to_string());
+        s.save().unwrap();
+    }
+
+    let codex_transcript = root.join("external/.codex/sessions/2026/01/01/rollout-old.jsonl");
+    write_file(
+        &codex_transcript,
+        concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-old-1\",\"timestamp\":\"2026-01-01T10:00:00Z\",\"cwd\":\"/repo/app\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Older codex task\"}]}}\n"
+        ),
+    );
+    // Backdate mtime so all 5 native sessions sort ahead of codex-old-1.
+    let daemon_sock = root.join("daemon.sock");
+    let listener = UnixListener::bind(&daemon_sock).unwrap();
+    let (client, bridge) = tokio::io::duplex(256 * 1024);
+    let (bridge_read, bridge_write) = tokio::io::split(bridge);
+    let bridge_task = tokio::spawn(run_bridge_stream(bridge_read, bridge_write, daemon_sock.clone()));
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut replies = BufReader::new(client_read).lines();
+
+    write_json_line(
+        &mut client_write,
+        &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"client":"ext-budget"}),
+    )
+    .await
+    .unwrap();
+    let (_daemon_stream, _) = listener.accept().await.unwrap();
+    let _hello: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+
+    // Even with limit=2 and 5 native sessions, codex gets its own source budget and is not starved.
+    write_json_line(
+        &mut client_write,
+        &json!({"v":1,"id":2,"req":"list_sessions","include_external":true,"limit":2}),
+    )
+    .await
+    .unwrap();
+    let resp: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    let sessions = resp["sessions"].as_array().unwrap();
+    let native_count = sessions.iter().filter(|s| s["source"] == "rayu").count();
+    let codex_count = sessions.iter().filter(|s| s["external_session_id"] == "codex-old-1").count();
+    assert_eq!(native_count, 2);
+    assert_eq!(codex_count, 1, "external codex session must not be starved by native limit");
+
+    // External-only source filter skips native Rayu rows completely.
+    write_json_line(
+        &mut client_write,
+        &json!({"v":1,"id":3,"req":"list_sessions","include_external":true,"sources":["codex"],"limit":20}),
+    )
+    .await
+    .unwrap();
+    let codex_only: Value =
+        serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+    let codex_rows = codex_only["sessions"].as_array().unwrap();
+    assert_eq!(codex_rows.len(), 1);
+    assert_eq!(codex_rows[0]["external_session_id"], "codex-old-1");
+
+    drop(client_write);
+    drop(replies);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), bridge_task).await;
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -2244,7 +2244,7 @@ fn load_external_codex_sessions(scan_limit: usize) -> Vec<SessionInfo> {
         return Vec::new();
     }
 
-    let paths = collect_recent_files_recursive(&root, "jsonl", scan_limit);
+    let paths = crate::import::collect_recent_codex_files_recursive(&root, scan_limit);
     parallel_map(paths, |path| load_codex_session_stub(&path).ok().flatten())
         .into_iter()
         .flatten()
@@ -2252,8 +2252,8 @@ fn load_external_codex_sessions(scan_limit: usize) -> Vec<SessionInfo> {
 }
 
 fn load_codex_session_stub(path: &Path) -> Result<Option<SessionInfo>> {
-    let file = File::open(path)?;
-    let mut lines = BufReader::new(file).lines();
+    let reader = crate::import::open_codex_rollout_reader(path)?;
+    let mut lines = reader.lines();
     let Some(first_line) = lines.next() else {
         return Ok(None);
     };
@@ -2343,11 +2343,11 @@ fn find_codex_session_file(session_id: &str) -> Option<PathBuf> {
         return None;
     }
 
-    for path in collect_files_recursive(&root, "jsonl") {
-        let Ok(file) = File::open(&path) else {
+    for path in crate::import::collect_codex_files_recursive(&root) {
+        let Ok(reader) = crate::import::open_codex_rollout_reader(&path) else {
             continue;
         };
-        let mut lines = BufReader::new(file).lines();
+        let mut lines = reader.lines();
         let Some(Ok(first_line)) = lines.next() else {
             continue;
         };

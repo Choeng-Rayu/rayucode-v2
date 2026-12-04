@@ -243,11 +243,19 @@ impl Drop for InstanceLock {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn read_lock_pid(api_socket: &std::path::Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(api_socket.with_extension("lock")).ok()?;
+    let pid = raw.trim().parse::<u32>().ok()?;
+    (pid > 1).then_some(pid)
+}
+
 /// Take the exclusive bridge lock beside the API socket, or report that a live
 /// bridge already holds it. `flock` is released by the kernel when the holder
 /// dies, so a crashed bridge never wedges the next one out.
 #[cfg(unix)]
 pub(crate) fn single_instance_lock(api_socket: &std::path::Path) -> Result<Option<InstanceLock>> {
+    use std::io::{Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
@@ -256,7 +264,7 @@ pub(crate) fn single_instance_lock(api_socket: &std::path::Path) -> Result<Optio
         std::fs::create_dir_all(parent).ok();
     }
     for _ in 0..16 {
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
@@ -273,6 +281,10 @@ pub(crate) fn single_instance_lock(api_socket: &std::path::Path) -> Result<Optio
                 if path_meta.dev() == locked_meta.dev()
                     && path_meta.ino() == locked_meta.ino() =>
             {
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
                 return Ok(Some(InstanceLock { _file: file, path }));
             }
             Ok(_) => continue,
@@ -283,7 +295,30 @@ pub(crate) fn single_instance_lock(api_socket: &std::path::Path) -> Result<Optio
     Ok(None)
 }
 
+#[cfg(unix)]
+async fn socket_is_connectable(api_socket: &std::path::Path) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        tokio::net::UnixStream::connect(api_socket),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
 pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<()> {
+    run_bridge_with_watchdog(
+        api_socket,
+        legacy_socket,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+}
+
+async fn run_bridge_with_watchdog(
+    api_socket: PathBuf,
+    legacy_socket: PathBuf,
+    watchdog_interval: std::time::Duration,
+) -> Result<()> {
     // Only one bridge may own the socket.
     //
     // This is the fix for clients seeing "disconnected: harness API stream
@@ -298,11 +333,36 @@ pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<(
     let _lock = match single_instance_lock(&api_socket)? {
         Some(lock) => lock,
         None => {
-            eprintln!(
-                "harness API bridge: another bridge already owns {}; exiting",
+            // Confirm another bridge is genuinely accepting connections on
+            // `api_socket` (briefly waiting in case it is between flock and
+            // bind). If the lock is held by an orphaned bridge whose socket
+            // file was unlinked, report an explicit error instead of exiting
+            // silently with code 0.
+            let mut reachable = false;
+            for attempt in 0..5 {
+                if socket_is_connectable(&api_socket).await {
+                    reachable = true;
+                    break;
+                }
+                if attempt < 4 {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                }
+            }
+            if reachable {
+                eprintln!(
+                    "harness API bridge: another bridge already owns {}; exiting",
+                    api_socket.display()
+                );
+                return Ok(());
+            }
+            let holder = read_lock_pid(&api_socket)
+                .map(|pid| format!(" by pid {pid}"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "harness API bridge: lock {} is held{holder} but socket {} is unreachable",
+                api_socket.with_extension("lock").display(),
                 api_socket.display()
             );
-            return Ok(());
         }
     };
     // A stale socket file blocks bind on Unix. On Windows there is no file to
@@ -335,11 +395,23 @@ pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<(
     // Unix only: a Windows named pipe carries an ACL rather than a file mode,
     // and the transport applies it when publishing the pipe.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    let bound_socket_id = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         std::fs::set_permissions(&api_socket, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("restrict API socket {}", api_socket.display()))?;
-    }
+        std::fs::metadata(&api_socket)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    };
+    #[cfg(unix)]
+    let mut socket_watchdog = {
+        let mut interval = tokio::time::interval(watchdog_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        interval
+    };
+    #[cfg(not(unix))]
+    let _ = watchdog_interval;
     eprintln!(
         "harness API bridge: listening on {} -> {}",
         api_socket.display(),
@@ -347,7 +419,29 @@ pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<(
     );
     let (config_tx, _) = tokio::sync::broadcast::channel::<ServerFrame>(64);
     loop {
-        let (stream, _) = match listener.accept().await {
+        #[cfg(unix)]
+        let accept_res = tokio::select! {
+            res = listener.accept() => res,
+            _ = socket_watchdog.tick() => {
+                if let Some((expected_dev, expected_ino)) = bound_socket_id {
+                    use std::os::unix::fs::MetadataExt;
+                    let still_ours = std::fs::metadata(&api_socket)
+                        .ok()
+                        .is_some_and(|meta| meta.dev() == expected_dev && meta.ino() == expected_ino);
+                    if !still_ours {
+                        eprintln!(
+                            "harness API bridge: socket {} was removed or replaced; exiting",
+                            api_socket.display()
+                        );
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+        };
+        #[cfg(not(unix))]
+        let accept_res = listener.accept().await;
+        let (stream, _) = match accept_res {
             Ok(accepted) => accepted,
             Err(error) => {
                 // Transient accept errors (EMFILE/ENFILE/ECONNABORTED/EINTR)
@@ -1219,6 +1313,11 @@ mod single_instance_tests {
 
         let first = super::single_instance_lock(&socket).unwrap();
         assert!(first.is_some(), "the first bridge must take the lock");
+        assert_eq!(
+            super::read_lock_pid(&socket),
+            Some(std::process::id()),
+            "lock file must record owner PID for orphan-lock diagnostics/recovery"
+        );
         assert!(
             super::single_instance_lock(&socket).unwrap().is_none(),
             "a second bridge must be refused while the first is alive"
@@ -1228,6 +1327,94 @@ mod single_instance_tests {
         // bridge never wedges its replacement out.
         drop(first);
         assert!(super::single_instance_lock(&socket).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bridge_exits_and_releases_lock_when_its_socket_is_unlinked() {
+        let dir = std::env::temp_dir().join(format!(
+            "rayu-bridge-watchdog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api_socket = dir.join("rayu-api.sock");
+        let legacy_socket = dir.join("rayu.sock");
+
+        let bridge = tokio::spawn(super::run_bridge_with_watchdog(
+            api_socket.clone(),
+            legacy_socket.clone(),
+            std::time::Duration::from_millis(50),
+        ));
+
+        for _ in 0..100 {
+            if api_socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(api_socket.exists(), "bridge should bind api_socket");
+
+        // While the live bridge owns api_socket, a competing bridge exits Ok(()) cleanly.
+        let competing = super::run_bridge_with_watchdog(
+            api_socket.clone(),
+            legacy_socket.clone(),
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        assert!(
+            competing.is_ok(),
+            "competing bridge should exit cleanly when live socket is reachable"
+        );
+
+        // Unlinking the bound socket triggers the watchdog so the orphaned bridge exits
+        // and drops its flock instead of wedging future launches forever.
+        std::fs::remove_file(&api_socket).unwrap();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), bridge)
+            .await
+            .expect("watchdog should exit promptly when socket is unlinked")
+            .expect("bridge task should not panic");
+        assert!(res.is_ok());
+
+        // Lock must now be free.
+        assert!(super::single_instance_lock(&api_socket).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn second_bridge_reports_error_when_lock_held_with_missing_socket() {
+        let dir = std::env::temp_dir().join(format!(
+            "rayu-bridge-stale-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let api_socket = dir.join("rayu-api.sock");
+        let legacy_socket = dir.join("rayu.sock");
+
+        // Hold lock without creating api_socket (simulates orphaned dead-socket bridge).
+        let _held = super::single_instance_lock(&api_socket)
+            .unwrap()
+            .expect("should acquire lock");
+        let err = super::run_bridge_with_watchdog(
+            api_socket.clone(),
+            legacy_socket,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect_err("must report explicit error when lock is held with missing socket");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unreachable"), "unexpected error: {msg}");
+        assert!(
+            msg.contains(&format!("pid {}", std::process::id())),
+            "error should identify lock holder pid: {msg}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -309,6 +309,8 @@ export class RayucodeClient extends EventEmitter {
 
   /** Set when this client owns a private instance, so `close()` stops it. */
   private instance?: LaunchedInstance;
+  /** Shared shutdown promise so repeated/concurrent `close()` calls all await completion. */
+  private closePromise?: Promise<void>;
 
   /** State directory of the instance this client launched, if any. */
   get instanceHome(): string | undefined {
@@ -1844,11 +1846,15 @@ export class RayucodeClient extends EventEmitter {
    * plain `connect()` client it resolves immediately and can be ignored.
    */
   close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
     this.toolCallbacks.close();
     this.transport.close();
     const instance = this.instance;
     this.instance = undefined;
-    return instance ? instance.shutdown() : Promise.resolve();
+    this.closePromise = instance ? instance.shutdown() : Promise.resolve();
+    return this.closePromise;
   }
 }
 
