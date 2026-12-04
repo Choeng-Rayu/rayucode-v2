@@ -228,21 +228,25 @@ pub(super) async fn create_headless_session(
         )
     };
 
-    let swarm_id = if swarm_enabled {
-        // A spawned worker belongs to its parent's swarm. A standalone
-        // headless session is an independent root and gets its own swarm.
-        let parent_swarm_id = if let Some(parent_id) = report_back_to_session_id.as_deref() {
-            let members = swarm_members.read().await;
-            members
-                .get(parent_id)
-                .and_then(|member| member.swarm_id.clone())
-        } else {
-            None
-        };
-        parent_swarm_id.or_else(|| swarm_id_for_session(&client_session_id))
+    // A spawned worker whose parent already belongs to a swarm (e.g. an explicit
+    // UI `/swarm spawn`) must join that swarm even when `features.swarm` is
+    // disabled in config; standalone headless sessions still respect the flag.
+    let parent_swarm_id = if let Some(parent_id) = report_back_to_session_id.as_deref() {
+        let members = swarm_members.read().await;
+        members
+            .get(parent_id)
+            .and_then(|member| member.swarm_id.clone())
     } else {
         None
     };
+    let swarm_id = if let Some(parent_sid) = parent_swarm_id {
+        Some(parent_sid)
+    } else if swarm_enabled {
+        swarm_id_for_session(&client_session_id)
+    } else {
+        None
+    };
+    let effective_swarm_enabled = swarm_enabled || swarm_id.is_some();
     let friendly_name = crate::id::extract_session_name(&client_session_id)
         .map(|s| s.to_string())
         .unwrap_or_else(|| client_session_id[..8.min(client_session_id.len())].to_string());
@@ -265,7 +269,7 @@ pub(super) async fn create_headless_session(
                 event_txs: HashMap::new(),
                 working_dir: working_dir.clone(),
                 swarm_id: swarm_id.clone(),
-                swarm_enabled,
+                swarm_enabled: effective_swarm_enabled,
                 status: "ready".to_string(),
                 detail: None,
                 task_label: None,

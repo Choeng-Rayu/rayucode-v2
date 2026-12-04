@@ -976,18 +976,75 @@ async fn a_429_before_output_is_retried() {
 async fn http_status_errors_are_not_transport_retried() {
     let test = test_env();
     let (address, server) = spawn_mock(vec![(
-        "504 Gateway Timeout",
-        r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
+        "400 Bad Request",
+        r#"{"error":{"message":"invalid timeout option"}}"#.to_string(),
     )]);
     let provider = api_key_provider(&test, address);
     let error = match provider.complete(&user_message("hi"), &[], "", None).await {
         Err(error) => error,
-        Ok(_) => panic!("a 504 must surface"),
+        Ok(_) => panic!("a 400 must surface"),
+    };
+    let shown = format!("{error:#}");
+    assert!(shown.contains("request_id: rv2_"), "{shown}");
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn transient_502_bad_gateway_retries_and_succeeds() {
+    let test = test_env();
+    let (address, server) = spawn_mock(vec![
+        ("502 Bad Gateway", "error code: 502".to_string()),
+        ("200 OK", complete_sse("recovered after 502")),
+    ]);
+    let provider = api_key_provider(&test, address);
+    let stream = provider
+        .complete(&user_message("hi"), &[], "", None)
+        .await
+        .unwrap();
+    let items: Vec<_> = stream.collect().await;
+    let events: Vec<StreamEvent> = items.into_iter().map(|item| item.unwrap()).collect();
+    assert_eq!(text_after_rollback(&events), "recovered after 502");
+    let captured = server.join().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        captured[0].header("x-rayu-logical-request-id"),
+        captured[1].header("x-rayu-logical-request-id"),
+        "502 retry reuses logical request id"
+    );
+}
+
+#[tokio::test]
+async fn transient_504_exhausts_bounded_attempts_and_preserves_gateway_error() {
+    let test = test_env();
+    let (address, server) = spawn_mock(vec![
+        (
+            "504 Gateway Timeout",
+            r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
+        ),
+        (
+            "504 Gateway Timeout",
+            r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
+        ),
+        (
+            "504 Gateway Timeout",
+            r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
+        ),
+    ]);
+    let provider = api_key_provider(&test, address);
+    let error = match provider.complete(&user_message("hi"), &[], "", None).await {
+        Err(error) => error,
+        Ok(_) => panic!("exhausted 504 must surface"),
     };
     let shown = format!("{error:#}");
     assert!(shown.contains("HTTP 504"), "{shown}");
     assert!(shown.contains("request_id: rv2_"), "{shown}");
-    assert_eq!(server.join().unwrap().len(), 1);
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<rayucode_base::rayu::RayuGatewayError>()),
+        "RayuGatewayError must remain downcastable on the error chain"
+    );
+    assert_eq!(server.join().unwrap().len(), retry::MAX_ATTEMPTS as usize);
 }
 
 #[tokio::test]

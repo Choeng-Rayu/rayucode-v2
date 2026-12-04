@@ -400,14 +400,74 @@ pub(super) async fn spawn_swarm_agent(
     soft_interrupt_queues: &SessionInterruptQueues,
     client_connections: &ClientConnections,
 ) -> anyhow::Result<String> {
+    spawn_swarm_agent_with_policy(
+        req_session_id,
+        swarm_id,
+        lane_id,
+        reassign,
+        working_dir,
+        initial_message,
+        spawn_mode,
+        requested_model,
+        requested_effort,
+        label,
+        true,
+        sessions,
+        global_session_id,
+        provider_template,
+        swarm_members,
+        swarms_by_id,
+        swarm_coordinators,
+        swarm_plans,
+        event_history,
+        event_counter,
+        swarm_event_tx,
+        mcp_pool,
+        soft_interrupt_queues,
+        client_connections,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "server-side swarm spawning needs session, swarm state, provider, and event sinks together"
+)]
+async fn spawn_swarm_agent_with_policy(
+    req_session_id: &str,
+    swarm_id: &str,
+    lane_id: Option<String>,
+    reassign: bool,
+    working_dir: Option<String>,
+    initial_message: Option<String>,
+    spawn_mode: Option<SwarmSpawnMode>,
+    requested_model: Option<String>,
+    requested_effort: Option<String>,
+    label: Option<String>,
+    enforce_agent_model_policy: bool,
+    sessions: &SessionAgents,
+    global_session_id: &Arc<RwLock<String>>,
+    provider_template: &Arc<dyn Provider>,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
+    event_counter: &Arc<std::sync::atomic::AtomicU64>,
+    swarm_event_tx: &broadcast::Sender<SwarmEvent>,
+    mcp_pool: &Arc<crate::mcp::SharedMcpPool>,
+    soft_interrupt_queues: &SessionInterruptQueues,
+    client_connections: &ClientConnections,
+) -> anyhow::Result<String> {
     let agents_config = &crate::config::config().agents;
     // A profile reference (`profile:<name>` or a bare profile name) is a
     // user-approved choice: map it to the profile's model and effort before
     // the raw-model policy check, which only governs agent-invented models.
+    // Explicit human UI `/swarm spawn` requests set `enforce_agent_model_policy = false`.
     let profiles = crate::session::effective_agent_profiles_for(req_session_id);
     let (requested_model, profile_effort, profile_name) =
         resolve_requested_profile(requested_model, &profiles)?;
-    if profile_name.is_none() {
+    if enforce_agent_model_policy && profile_name.is_none() {
         agents_config
             .validate_swarm_model_request(requested_model.as_deref())
             .map_err(anyhow::Error::msg)?;
@@ -746,6 +806,140 @@ pub(super) async fn handle_comm_spawn(
     swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
     swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    channel_subscriptions: &ChannelSubscriptions,
+    channel_subscriptions_by_session: &ChannelSubscriptions,
+    event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
+    event_counter: &Arc<std::sync::atomic::AtomicU64>,
+    swarm_event_tx: &broadcast::Sender<SwarmEvent>,
+    mcp_pool: &Arc<crate::mcp::SharedMcpPool>,
+    soft_interrupt_queues: &SessionInterruptQueues,
+    swarm_mutation_runtime: &SwarmMutationRuntime,
+    client_connections: &ClientConnections,
+) {
+    handle_comm_spawn_with_policy(
+        id,
+        req_session_id,
+        lane_id,
+        reassign,
+        working_dir,
+        initial_message,
+        request_nonce,
+        spawn_mode,
+        model,
+        effort,
+        label,
+        true,
+        client_event_tx,
+        sessions,
+        global_session_id,
+        provider_template,
+        swarm_members,
+        swarms_by_id,
+        swarm_coordinators,
+        swarm_plans,
+        channel_subscriptions,
+        channel_subscriptions_by_session,
+        event_history,
+        event_counter,
+        swarm_event_tx,
+        mcp_pool,
+        soft_interrupt_queues,
+        swarm_mutation_runtime,
+        client_connections,
+    )
+    .await;
+}
+
+/// User-initiated `/swarm spawn` from Desktop/VS Code/TUI bypasses the
+/// agent-invented raw-model allowlist while preserving all admission, capacity,
+/// and runtime validation guards.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_user_swarm_spawn(
+    id: u64,
+    req_session_id: String,
+    lane_id: Option<String>,
+    reassign: bool,
+    working_dir: Option<String>,
+    initial_message: Option<String>,
+    request_nonce: Option<String>,
+    spawn_mode: Option<SwarmSpawnMode>,
+    model: Option<String>,
+    effort: Option<String>,
+    label: Option<String>,
+    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    sessions: &SessionAgents,
+    global_session_id: &Arc<RwLock<String>>,
+    provider_template: &Arc<dyn Provider>,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    channel_subscriptions: &ChannelSubscriptions,
+    channel_subscriptions_by_session: &ChannelSubscriptions,
+    event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
+    event_counter: &Arc<std::sync::atomic::AtomicU64>,
+    swarm_event_tx: &broadcast::Sender<SwarmEvent>,
+    mcp_pool: &Arc<crate::mcp::SharedMcpPool>,
+    soft_interrupt_queues: &SessionInterruptQueues,
+    swarm_mutation_runtime: &SwarmMutationRuntime,
+    client_connections: &ClientConnections,
+) {
+    handle_comm_spawn_with_policy(
+        id,
+        req_session_id,
+        lane_id,
+        reassign,
+        working_dir,
+        initial_message,
+        request_nonce,
+        spawn_mode,
+        model,
+        effort,
+        label,
+        false,
+        client_event_tx,
+        sessions,
+        global_session_id,
+        provider_template,
+        swarm_members,
+        swarms_by_id,
+        swarm_coordinators,
+        swarm_plans,
+        channel_subscriptions,
+        channel_subscriptions_by_session,
+        event_history,
+        event_counter,
+        swarm_event_tx,
+        mcp_pool,
+        soft_interrupt_queues,
+        swarm_mutation_runtime,
+        client_connections,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_comm_spawn_with_policy(
+    id: u64,
+    req_session_id: String,
+    lane_id: Option<String>,
+    reassign: bool,
+    working_dir: Option<String>,
+    initial_message: Option<String>,
+    request_nonce: Option<String>,
+    spawn_mode: Option<SwarmSpawnMode>,
+    model: Option<String>,
+    effort: Option<String>,
+    label: Option<String>,
+    enforce_agent_model_policy: bool,
+    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    sessions: &SessionAgents,
+    global_session_id: &Arc<RwLock<String>>,
+    provider_template: &Arc<dyn Provider>,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
     _channel_subscriptions: &ChannelSubscriptions,
     _channel_subscriptions_by_session: &ChannelSubscriptions,
     event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
@@ -814,7 +1008,7 @@ pub(super) async fn handle_comm_spawn(
         return;
     };
 
-    let response = match spawn_swarm_agent(
+    let response = match spawn_swarm_agent_with_policy(
         &req_session_id,
         &swarm_id,
         lane_id,
@@ -825,6 +1019,7 @@ pub(super) async fn handle_comm_spawn(
         model,
         effort,
         label,
+        enforce_agent_model_policy,
         sessions,
         global_session_id,
         provider_template,

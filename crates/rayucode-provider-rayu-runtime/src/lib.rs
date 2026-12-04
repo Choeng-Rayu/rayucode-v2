@@ -270,6 +270,11 @@ impl RayuProvider {
             {
                 return Err(retry::CapacityError::new(gateway_error.to_string(), retry_after).into());
             }
+            if should_retry
+                && retry::is_transient_gateway_status(status.as_u16(), &gateway_error.parsed)
+            {
+                return Err(retry::TransientGatewayError(gateway_error).into());
+            }
             return Err(gateway_error.into());
         }
         let trace = sse::ResponseTrace::from_response(&response, request_id);

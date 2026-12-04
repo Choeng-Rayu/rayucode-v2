@@ -58,8 +58,30 @@ fn release_large_frame(buffer: &mut Vec<u8>) {
     }
 }
 
+/// Last successful capability snapshot per legacy daemon socket path.
+///
+/// When the daemon is momentarily saturated during a long turn, a fresh
+/// per-session `hello` probe may time out. Falling back to the last observed
+/// capabilities for the same socket prevents `swarm_mutations_v1`,
+/// `runtime_commands`, and `session_tools` from disappearing mid-session.
+static DAEMON_CAPS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<String>>>,
+> = std::sync::OnceLock::new();
+
+fn cache_daemon_capabilities(socket: &std::path::Path, caps: &[String]) {
+    let cache = DAEMON_CAPS_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(socket.to_path_buf(), caps.to_vec());
+    }
+}
+
+fn cached_daemon_capabilities(socket: &std::path::Path) -> Option<Vec<String>> {
+    let cache = DAEMON_CAPS_CACHE.get()?;
+    cache.lock().ok()?.get(socket).cloned()
+}
+
 /// Capabilities the native daemon advertises in its ping reply. `None` means
-/// the probe failed, not that the daemon advertised no capabilities.
+/// the live probe failed (does not consult the cache).
 ///
 /// Probe only an old, universally supported control request on a disposable
 /// connection. Older daemons close that connection after ping, and may close
@@ -83,15 +105,28 @@ async fn daemon_capabilities(socket: &std::path::Path) -> Option<Vec<String>> {
                 .map(|caps| {
                     caps.iter()
                         .filter_map(|cap| cap.as_str().map(str::to_string))
-                        .collect()
+                        .collect::<Vec<String>>()
                 })
                 .unwrap_or_default(),
         )
     };
-    tokio::time::timeout(std::time::Duration::from_millis(500), probe)
+    let result = tokio::time::timeout(std::time::Duration::from_millis(1500), probe)
         .await
         .ok()
-        .flatten()
+        .flatten();
+    if let Some(ref caps) = result {
+        cache_daemon_capabilities(socket, caps);
+    }
+    result
+}
+
+/// Probe capabilities for `hello`, falling back to the last observed snapshot
+/// for the same socket if the daemon is momentarily saturated.
+async fn daemon_capabilities_for_hello(socket: &std::path::Path) -> Vec<String> {
+    daemon_capabilities(socket)
+        .await
+        .or_else(|| cached_daemon_capabilities(socket))
+        .unwrap_or_default()
 }
 
 /// Fresh source-daemon connections. A disposable Ping never subscribes,
@@ -441,9 +476,7 @@ where
         .await
         .with_context(|| format!("connect legacy socket {}", legacy_socket.display()))?;
     let daemon_connected = hello_at.elapsed();
-    let daemon_caps = daemon_capabilities(&legacy_socket)
-        .await
-        .unwrap_or_default();
+    let daemon_caps = daemon_capabilities_for_hello(&legacy_socket).await;
     timing::log(&format!(
         "hello client={client_name} first_frame={:.1}ms daemon_connect={:.1}ms daemon_caps={:.1}ms",
         timing::ms(pending.connection_age() - hello_at.elapsed()),
@@ -777,7 +810,21 @@ where
                 }
             }
             n = read_frame_bytes(&mut legacy_reader, &mut legacy_frame) => {
-                if n? == 0 {
+                let n = match n {
+                    Ok(n) => n,
+                    Err(error) => {
+                        let frame = ServerFrame::event(ApiEvent::Error {
+                            code: ErrorCode::Internal,
+                            message: format!("daemon stream read error: {error}"),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
+                        });
+                        let _ = write_json_line(&mut write_half, &frame).await;
+                        return Err(error.into());
+                    }
+                };
+                if n == 0 {
                     let frame = ServerFrame::event(ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: "daemon connection closed".into(),
@@ -1440,5 +1487,53 @@ mod fragmented_reply_tests {
         })
         .await
         .expect("unattached lightweight control must not close persistent bridge");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hello_reuses_cached_daemon_capabilities_when_probe_times_out() {
+        let path = std::env::temp_dir().join(format!(
+            "rayu-caps-cache-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+
+        // First probe succeeds and populates the per-socket capability cache.
+        let server_task = tokio::spawn({
+            let listener = listener;
+            async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut sock);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                write_json_line(
+                    reader.get_mut(),
+                    &json!({
+                        "type": "pong",
+                        "id": 0,
+                        "capabilities": ["runtime_commands", "global_runtime_commands", "session_tools"]
+                    }),
+                )
+                .await
+                .unwrap();
+                // Keep the second probe connection silent so it times out.
+                let (_stalled_sock, _) = listener.accept().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        });
+
+        let first = daemon_capabilities(&path).await.expect("first probe");
+        assert!(first.iter().any(|c| c == "runtime_commands"));
+        assert!(first.iter().any(|c| c == "global_runtime_commands"));
+
+        // Direct probe reports None on timeout while hello reuses the cached snapshot.
+        let second = daemon_capabilities_for_hello(&path).await;
+        assert_eq!(second, first);
+
+        server_task.abort();
+        let _ = std::fs::remove_file(path);
     }
 }

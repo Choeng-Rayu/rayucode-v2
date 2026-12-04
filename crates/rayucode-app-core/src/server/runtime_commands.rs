@@ -604,6 +604,8 @@ struct ParsedSwarmSpawn {
     model: Option<String>,
     effort: Option<String>,
     working_dir: Option<String>,
+    coordinator_working_dir: Option<String>,
+    swarm_id: Option<String>,
     spawn_mode: Option<crate::config::SwarmSpawnMode>,
     task: Option<String>,
 }
@@ -646,6 +648,17 @@ fn parse_swarm_spawn_args(args: &[String]) -> Result<ParsedSwarmSpawn> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let coordinator_working_dir = parsed["coordinator_working_dir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let swarm_id = parsed["swarm_id"]
+            .as_str()
+            .or_else(|| parsed["swarmId"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let spawn_mode = match parsed["spawn_mode"]
             .as_str()
             .or_else(|| parsed["mode"].as_str())
@@ -670,6 +683,8 @@ fn parse_swarm_spawn_args(args: &[String]) -> Result<ParsedSwarmSpawn> {
             model,
             effort,
             working_dir,
+            coordinator_working_dir,
+            swarm_id,
             spawn_mode,
             task,
         });
@@ -872,7 +887,17 @@ async fn ensure_coordinator_for_swarm_spawn(
     ctx: &SwarmControlContext<'_>,
     caller_session_id: Option<&str>,
     working_dir: Option<&str>,
+    explicit_swarm_id: Option<&str>,
 ) -> Result<String> {
+    fn is_live_root_coordinator(m: &super::SwarmMember) -> bool {
+        m.swarm_id.is_some()
+            && m.report_back_to_session_id.is_none()
+            && !matches!(
+                m.status.as_str(),
+                "crashed" | "failed" | "stopped" | "closed" | "disconnected"
+            )
+    }
+
     if let Some(caller) = caller_session_id
         && !caller.is_empty()
     {
@@ -914,32 +939,37 @@ async fn ensure_coordinator_for_swarm_spawn(
         }
     }
 
-    // Global scope (or unattached caller): prefer an existing live coordinator
-    // matching working_dir (if given), otherwise any live coordinator.
+    // Global scope (or unattached caller): honor explicit `swarm_id` first,
+    // then prefer a live root coordinator matching `working_dir`. Never attach
+    // to a failed/stopped/closed coordinator or hijack an unrelated workspace.
     {
         let members = ctx.swarm_members.read().await;
         let coords = ctx.swarm_coordinators.read().await;
+        if let Some(target_swarm) = explicit_swarm_id
+            && let Some(coord_id) = coords.get(target_swarm)
+            && members.get(coord_id).is_some_and(is_live_root_coordinator)
+        {
+            return Ok(coord_id.clone());
+        }
         let desired_dir = working_dir.map(std::path::Path::new);
-        if let Some(dir) = desired_dir
-            && let Some(coord_id) = coords.values().find(|cid| {
+        if let Some(dir) = desired_dir {
+            if let Some(coord_id) = coords.values().find(|cid| {
                 members.get(*cid).is_some_and(|m| {
-                    m.swarm_id.is_some() && m.working_dir.as_deref() == Some(dir)
+                    is_live_root_coordinator(m) && m.working_dir.as_deref() == Some(dir)
                 })
-            })
-        {
-            return Ok(coord_id.clone());
-        }
-        if let Some(coord_id) = coords
-            .values()
-            .find(|cid| members.get(*cid).is_some_and(|m| m.swarm_id.is_some()))
-        {
-            return Ok(coord_id.clone());
-        }
-        if let Some(member) = members
-            .values()
-            .find(|m| m.swarm_id.is_some() && m.report_back_to_session_id.is_none())
-        {
-            return Ok(member.session_id.clone());
+            }) {
+                return Ok(coord_id.clone());
+            }
+        } else {
+            if let Some(coord_id) = coords
+                .values()
+                .find(|cid| members.get(*cid).is_some_and(is_live_root_coordinator))
+            {
+                return Ok(coord_id.clone());
+            }
+            if let Some(member) = members.values().find(|m| is_live_root_coordinator(m)) {
+                return Ok(member.session_id.clone());
+            }
         }
     }
 
@@ -1034,10 +1064,15 @@ pub(super) async fn execute_swarm_command(
         }
         "spawn" => {
             let parsed = parse_swarm_spawn_args(&args[1..])?;
+            let coord_dir = parsed
+                .coordinator_working_dir
+                .as_deref()
+                .or(parsed.working_dir.as_deref());
             let coord_id = ensure_coordinator_for_swarm_spawn(
                 ctx,
                 caller_session_id,
-                parsed.working_dir.as_deref(),
+                coord_dir,
+                parsed.swarm_id.as_deref(),
             )
             .await?;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1050,7 +1085,7 @@ pub(super) async fn execute_swarm_command(
                     .spawn_mode
                     .unwrap_or(crate::config::SwarmSpawnMode::Headless),
             );
-            super::comm_session::handle_comm_spawn(
+            super::comm_session::handle_user_swarm_spawn(
                 0,
                 coord_id.clone(),
                 None,
