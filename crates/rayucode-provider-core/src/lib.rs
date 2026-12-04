@@ -969,6 +969,7 @@ impl ModelAccessMetadata {
                     | "request_pending"
                     | "request_rejected"
                     | "policy_acceptance_required"
+                    | "identity_verification_required"
                     | "permission_required"
                     | "denied"
             )

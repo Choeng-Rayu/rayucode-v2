@@ -908,6 +908,7 @@ fn classify_and_format_http(
                 "model_access_request_required"
                     | "model_access_request_pending"
                     | "model_policy_acceptance_required"
+                    | "model_identity_verification_required"
                     | "model_permission_required"
             ) || lower_msg.contains("/dashboard/models/request/")
             {

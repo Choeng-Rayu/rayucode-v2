@@ -211,6 +211,7 @@ fn access_status_blocks_use(access_status: Option<&str>) -> bool {
                 | "request_rejected"
                 | "request_pending"
                 | "policy_acceptance_required"
+                | "identity_verification_required"
                 | "permission_required"
                 | "denied"
         )
