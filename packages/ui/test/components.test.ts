@@ -270,6 +270,19 @@ test("TaskChecklistCard renders empty state, ordered tasks, activeForm, blockers
   assert.match(doneHtml, /data-testid="task-checklist-progress"[^>]*>2\/2</);
   assert.match(doneHtml, /data-testid="task-checklist-dismiss"/);
 
+  // All-cancelled checklist settles collapsed with a dismiss button instead of locking open at 0/0
+  const allCancelledHtml = renderToStaticMarkup(
+    createElement(TaskChecklistCard, {
+      sessionId: "sess-cancelled",
+      todos: [
+        { id: "1", content: "Dropped item", status: "cancelled", group: "docs" },
+      ],
+    }),
+  );
+  assert.match(allCancelledHtml, /data-expanded="false"/);
+  assert.match(allCancelledHtml, /Cancelled 1 task/);
+  assert.match(allCancelledHtml, /data-testid="task-checklist-dismiss"/);
+
   // TodoListCard delegates cleanly to TaskChecklistCard
   const wrappedHtml = renderToStaticMarkup(
     createElement(TodoListCard, {

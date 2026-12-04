@@ -79,6 +79,13 @@ const SAMPLE_COMMANDS: SlashCommandDescriptor[] = [
     requires_session: true,
     dispatch: { kind: "runtime_command", command: "session_search" },
   },
+  {
+    name: "swarm",
+    description: "Inspect or control swarm workers",
+    category: "runtime",
+    requires_session: false,
+    dispatch: { kind: "runtime_command", command: "swarm" },
+  },
 ];
 
 const SAMPLE_SKILLS: SlashSkillDescriptor[] = [
@@ -209,6 +216,28 @@ describe("parseSlashInvocation", () => {
       kind: "skill_prompt",
       skill: "issue-triage",
       prompt: "#42",
+    });
+  });
+
+  it("routes /swarm subcommands to runtime_command and free-text /swarm goals to plain_prompt", () => {
+    expect(parseSlashInvocation("/swarm", SAMPLE_COMMANDS, SAMPLE_SKILLS)).toEqual({
+      kind: "runtime_command",
+      command: "swarm",
+      slashName: "swarm",
+      args: [],
+      rawArgs: "",
+    });
+    expect(parseSlashInvocation("/swarm status", SAMPLE_COMMANDS, SAMPLE_SKILLS)).toEqual({
+      kind: "runtime_command",
+      command: "swarm",
+      slashName: "swarm",
+      args: ["status"],
+      rawArgs: "status",
+    });
+    const goal = "/swarm Coordinate parallel workers to implement, verify, and test the next milestone.";
+    expect(parseSlashInvocation(goal, SAMPLE_COMMANDS, SAMPLE_SKILLS)).toEqual({
+      kind: "plain_prompt",
+      text: goal,
     });
   });
 

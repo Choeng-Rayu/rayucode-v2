@@ -28,6 +28,25 @@ test("ndjson decoder reassembles frames split across chunks", () => {
   ]);
 });
 
+test("ndjson decoder preserves multi-byte UTF-8 split across Buffer chunks and recovers after malformed lines", () => {
+  const decoder = new NdjsonDecoder();
+  const payload = { v: 1, ev: "text", text: "你好 ──→ 🚀 café" };
+  const raw = Buffer.from(`${JSON.stringify(payload)}\n`, "utf8");
+  const frames: unknown[] = [];
+  // Feed 1 byte at a time so every multi-byte UTF-8 sequence is split across chunks.
+  for (let i = 0; i < raw.length; i += 1) {
+    frames.push(...decoder.push(raw.subarray(i, i + 1)));
+  }
+  assert.deepEqual(frames, [payload]);
+
+  // A malformed line must advance past itself while preserving subsequent valid frames.
+  assert.throws(() => decoder.push('{"broken"\n{"v":1,"ev":"after"}\n'));
+  assert.deepEqual(decoder.push('{"v":1,"ev":"ok"}\n'), [
+    { v: 1, ev: "after" },
+    { v: 1, ev: "ok" },
+  ]);
+});
+
 test("handshake records server identity and capabilities", async () => {
   const server = await startMockHarness();
   const client = await RayucodeClient.connect({ socketPath: server.socketPath });

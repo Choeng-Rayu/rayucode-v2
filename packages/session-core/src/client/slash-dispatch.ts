@@ -62,6 +62,22 @@ export type SlashInvocation =
       text: string;
     };
 
+const SWARM_RUNTIME_SUBCOMMANDS = new Set([
+  "status",
+  "show",
+  "stats",
+  "list",
+  "board",
+  "on",
+  "off",
+  "toggle",
+  "spawn",
+  "stop",
+  "resume",
+  "dm",
+  "broadcast",
+]);
+
 function normalizeCanonicalName(name: string): string {
   return name.trim().replace(/^[/\$]+/, "").toLowerCase();
 }
@@ -197,11 +213,21 @@ export function parseSlashInvocation(
         };
       }
       if (dispatch.kind === "runtime_command") {
+        const args = rawArgs ? splitSlashArgs(rawArgs) : [];
+        // `/swarm <free-text goal>` (including the "Launch Swarm" quick-action chip)
+        // is a coordination prompt for the agent, not a control subcommand.
+        if (
+          dispatch.command === "swarm" &&
+          args.length > 0 &&
+          !SWARM_RUNTIME_SUBCOMMANDS.has(args[0]!.toLowerCase())
+        ) {
+          return plain;
+        }
         return {
           kind: "runtime_command",
           command: dispatch.command,
           slashName: matchedCommand.name,
-          args: rawArgs ? splitSlashArgs(rawArgs) : [],
+          args,
           rawArgs,
         };
       }
