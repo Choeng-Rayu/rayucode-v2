@@ -432,6 +432,48 @@ pub fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::p
     cmd.spawn()
 }
 
+/// True when this process has no console of its own, so any console-subsystem
+/// child it spawns would allocate a brand-new (visible) console window.
+///
+/// GUI hosts launch the engine hidden: VS Code spawns `rayu api-bridge` with
+/// `windowsHide` (CREATE_NO_WINDOW gives a windowless console) and Desktop
+/// spawns it DETACHED_PROCESS (no console at all). A plain child spawn from
+/// such a process pops a Windows Terminal tab titled with the daemon's
+/// `rayu:s:<name>` process title. Interactive terminals always have a console.
+pub fn process_has_no_console() -> bool {
+    #[cfg(windows)]
+    {
+        unsafe { windows_sys::Win32::System::Console::GetConsoleWindow().is_null() }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Spawn a child that keeps sharing our console when we have one, but never
+/// allocates a new visible console when we do not.
+///
+/// GUI hosts launch the engine hidden (VS Code `windowsHide`, Desktop
+/// `DETACHED_PROCESS`), so a plain spawn from such a process pops a Windows
+/// Terminal tab titled with the daemon's `rayu:s:<name>` process title — on
+/// every launch and on every reload exec into a freshly downloaded binary.
+/// `CREATE_NO_WINDOW` gives the child a hidden console its own children
+/// inherit; an interactive caller keeps the plain spawn so its replacement
+/// inherits the same console and stdio.
+pub fn spawn_without_new_console_window(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    if process_has_no_console() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+}
+
 /// Spawn a fire-and-forget child that must never flash a console window.
 ///
 /// Why not [`spawn_detached`]: `DETACHED_PROCESS` leaves the child with no console at
@@ -486,7 +528,7 @@ pub fn reap_detached(child: std::process::Child) {
 fn spawn_replacement_process(
     cmd: &mut std::process::Command,
 ) -> std::io::Result<std::process::Child> {
-    cmd.spawn()
+    spawn_without_new_console_window(cmd)
 }
 
 /// Replace the current process with a new command (exec on Unix).

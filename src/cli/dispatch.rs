@@ -1625,7 +1625,7 @@ async fn spawn_server_with_lifetime(
     {
         use std::io::Read;
 
-        let mut child = cmd.spawn()?;
+        let mut child = crate::platform::spawn_without_new_console_window(&mut cmd)?;
         let start = std::time::Instant::now();
         // Windows server bootstrap can legitimately take tens of seconds on
         // slow hosts (auth preflights + provider init were observed at 15-60s
