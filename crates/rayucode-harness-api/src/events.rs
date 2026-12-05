@@ -742,8 +742,6 @@ pub struct ModelAccessInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_policy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub record_prompts: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_title: Option<String>,

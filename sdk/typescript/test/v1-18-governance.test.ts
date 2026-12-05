@@ -26,7 +26,6 @@ describe("v1.18 model access governance contract", () => {
         access_mode: "restricted",
         access_status: "policy_acceptance_required",
         requires_policy: true,
-        record_prompts: true,
         policy_version: 1,
         policy_title: "Uncensored Terms",
         request_url: "https://rayucode.com/dashboard/models/request/deepseek-4.1-flash-1017-special",
@@ -40,7 +39,7 @@ describe("v1.18 model access governance contract", () => {
       model_code: "deepseek-4.1-flash-1017-special",
       request_url: "https://rayucode.com/dashboard/models/request/deepseek-4.1-flash-1017-special",
     };
-    assert.equal(route.access?.record_prompts, true);
+    assert.equal(route.access?.requires_policy, true);
     assert.equal(ev.ev, "error");
     assert.equal(ev.detail_code, "model_access_request_required");
   });

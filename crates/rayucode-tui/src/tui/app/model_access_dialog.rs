@@ -59,15 +59,10 @@ pub(super) enum ModelAccessDialogMode {
         risk_level: Option<String>,
         summary: Option<String>,
         terms_content: Option<String>,
-        recording_disclosure: Option<String>,
-        record_prompts: bool,
-        prompt_retention_days: Option<u32>,
         loading: bool,
         submitting: bool,
         api_key_only: bool,
         checked_responsibility: bool,
-        checked_recording: bool,
-        focused_checkbox: usize,
     },
 }
 
@@ -117,15 +112,10 @@ impl ModelAccessDialog {
                     risk_level: None,
                     summary: None,
                     terms_content: None,
-                    recording_disclosure: None,
-                    record_prompts: access.record_prompts.unwrap_or(false),
-                    prompt_retention_days: None,
                     loading: !api_key_only,
                     submitting: false,
                     api_key_only,
                     checked_responsibility: false,
-                    checked_recording: false,
-                    focused_checkbox: 0,
                 },
                 error: None,
                 notice: None,
@@ -238,7 +228,7 @@ impl ModelAccessDialog {
         });
     }
 
-    fn spawn_accept_policy(&mut self, version: u32, acknowledge_recording: bool) {
+    fn spawn_accept_policy(&mut self, version: u32) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             self.error = Some("No async runtime available to accept terms.".to_string());
             return;
@@ -252,7 +242,7 @@ impl ModelAccessDialog {
             *submitting = true;
         }
         handle.spawn(async move {
-            let res = accept_model_policy(&model_code, version, acknowledge_recording)
+            let res = accept_model_policy(&model_code, version)
                 .await
                 .map_err(|err| {
                     let msg = err.to_string();
@@ -377,24 +367,16 @@ impl ModelAccessDialog {
         let status = detail.access_status.to_ascii_lowercase();
         if status == "policy_acceptance_required" {
             let policy = detail.policy;
-            let record_prompts = policy.as_ref().is_some_and(|p| p.record_prompts);
             self.mode = ModelAccessDialogMode::PolicyAcceptance {
                 policy_title: policy.as_ref().map(|p| p.title.clone()),
                 policy_version: policy.as_ref().map(|p| p.version),
                 risk_level: policy.as_ref().map(|p| p.risk_level.clone()),
                 summary: policy.as_ref().map(|p| p.summary.clone()),
                 terms_content: policy.as_ref().map(|p| p.content.clone()),
-                recording_disclosure: policy
-                    .as_ref()
-                    .and_then(|p| p.recording_disclosure.clone()),
-                record_prompts,
-                prompt_retention_days: policy.as_ref().and_then(|p| p.prompt_retention_days),
                 loading: false,
                 submitting: false,
                 api_key_only: false,
                 checked_responsibility: false,
-                checked_recording: false,
-                focused_checkbox: 0,
             };
             self.scroll = 0;
         } else if status == "allowed" {
@@ -428,14 +410,12 @@ impl ModelAccessDialog {
         if let ModelAccessDialogMode::PolicyAcceptance {
             submitting,
             checked_responsibility,
-            checked_recording,
             ..
         } = &mut self.mode
         {
             *submitting = false;
             if err.version_mismatch {
                 *checked_responsibility = false;
-                *checked_recording = false;
                 self.notice = None;
                 self.error = Some(
                     "Policy was updated to a newer version. Reloading latest terms—please review and accept again."
@@ -456,9 +436,7 @@ impl ModelAccessDialog {
                 submitting,
                 api_key_only,
                 policy_version,
-                record_prompts,
                 checked_responsibility,
-                checked_recording,
                 ..
             } => {
                 !*loading
@@ -466,7 +444,6 @@ impl ModelAccessDialog {
                     && !*api_key_only
                     && policy_version.is_some()
                     && *checked_responsibility
-                    && (!*record_prompts || *checked_recording)
             }
             ModelAccessDialogMode::NoPermission { .. } => false,
         }
@@ -529,87 +506,54 @@ impl ModelAccessDialog {
             },
             ModelAccessDialogMode::PolicyAcceptance {
                 policy_version,
-                record_prompts,
                 loading,
                 submitting,
                 api_key_only,
                 checked_responsibility,
-                checked_recording,
-                focused_checkbox,
                 ..
-            } => {
-                let checkbox_count = if *record_prompts { 2 } else { 1 };
-                match code {
-                    KeyCode::Char('w' | 'W') => {
+            } => match code {
+                KeyCode::Char('w' | 'W') => {
+                    if let Some(url) = self.request_url.clone() {
+                        return Some(ModelAccessDialogAction::OpenUrl(url));
+                    }
+                    None
+                }
+                KeyCode::Char('1' | ' ') => {
+                    if !*loading && !*submitting && !*api_key_only {
+                        *checked_responsibility = !*checked_responsibility;
+                        self.error = None;
+                    }
+                    None
+                }
+                KeyCode::Enter => {
+                    if *api_key_only {
                         if let Some(url) = self.request_url.clone() {
                             return Some(ModelAccessDialogAction::OpenUrl(url));
                         }
-                        None
+                        return None;
                     }
-                    KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                        if checkbox_count > 1 {
-                            *focused_checkbox = (*focused_checkbox + 1) % checkbox_count;
-                        }
-                        None
+                    if *loading || *submitting {
+                        return None;
                     }
-                    KeyCode::Char('1') => {
-                        if !*loading && !*submitting && !*api_key_only {
-                            *focused_checkbox = 0;
-                            *checked_responsibility = !*checked_responsibility;
-                            self.error = None;
-                        }
-                        None
+                    if !*checked_responsibility {
+                        self.error = Some(
+                            "Press [Space] to check the responsibility acknowledgement before accepting."
+                                .to_string(),
+                        );
+                        return None;
                     }
-                    KeyCode::Char('2') if *record_prompts => {
-                        if !*loading && !*submitting && !*api_key_only {
-                            *focused_checkbox = 1;
-                            *checked_recording = !*checked_recording;
-                            self.error = None;
-                        }
-                        None
-                    }
-                    KeyCode::Char(' ') => {
-                        if !*loading && !*submitting && !*api_key_only {
-                            if *focused_checkbox == 0 {
-                                *checked_responsibility = !*checked_responsibility;
-                            } else if *record_prompts {
-                                *checked_recording = !*checked_recording;
-                            }
-                            self.error = None;
-                        }
-                        None
-                    }
-                    KeyCode::Enter => {
-                        if *api_key_only {
-                            if let Some(url) = self.request_url.clone() {
-                                return Some(ModelAccessDialogAction::OpenUrl(url));
-                            }
-                            return None;
-                        }
-                        if *loading || *submitting {
-                            return None;
-                        }
-                        if !*checked_responsibility || (*record_prompts && !*checked_recording) {
-                            self.error = Some(
-                                "Press [Space] (or [1]/[2]) to check all required acknowledgements before accepting."
-                                    .to_string(),
-                            );
-                            return None;
-                        }
-                        let Some(version) = *policy_version else {
-                            self.error = Some(
-                                "Policy version not loaded yet. Press [W] to accept on the web."
-                                    .to_string(),
-                            );
-                            return None;
-                        };
-                        let ack_recording = *record_prompts && *checked_recording;
-                        self.spawn_accept_policy(version, ack_recording);
-                        None
-                    }
-                    _ => None,
+                    let Some(version) = *policy_version else {
+                        self.error = Some(
+                            "Policy version not loaded yet. Press [W] to accept on the web."
+                                .to_string(),
+                        );
+                        return None;
+                    };
+                    self.spawn_accept_policy(version);
+                    None
                 }
-            }
+                _ => None,
+            },
         }
     }
 
@@ -726,9 +670,6 @@ impl ModelAccessDialog {
             ModelAccessDialogMode::PolicyAcceptance {
                 summary,
                 terms_content,
-                recording_disclosure,
-                record_prompts,
-                prompt_retention_days,
                 loading,
                 api_key_only,
                 ..
@@ -767,23 +708,6 @@ impl ModelAccessDialog {
                     return lines;
                 }
 
-                if *record_prompts {
-                    let retention = prompt_retention_days
-                        .map(|d| format!(" (retained {d} days)"))
-                        .unwrap_or_default();
-                    let disclosure = recording_disclosure
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| {
-                            format!(
-                                "Prompt Recording Active: Prompts and input context sent to this model are stored for administrator safety & compliance review{retention}."
-                            )
-                        });
-                    lines.extend(wrapped_lines(&disclosure, bold.fg(warning_color()), w));
-                    lines.push(Line::default());
-                }
-
                 if let Some(sum) = summary.as_deref().filter(|s| !s.trim().is_empty()) {
                     lines.extend(wrapped_lines(sum, bold, w));
                     lines.push(Line::default());
@@ -813,12 +737,9 @@ impl ModelAccessDialog {
 
     fn build_checkbox_lines(&self, width: usize) -> Vec<Line<'static>> {
         let ModelAccessDialogMode::PolicyAcceptance {
-            record_prompts,
             loading,
             api_key_only,
             checked_responsibility,
-            checked_recording,
-            focused_checkbox,
             ..
         } = &self.mode
         else {
@@ -827,48 +748,33 @@ impl ModelAccessDialog {
         if *loading || *api_key_only {
             return Vec::new();
         }
-        let make_row = |idx: usize, checked: bool, label: &str| {
-            let focused = *focused_checkbox == idx;
-            let pointer = if focused { "› " } else { "  " };
-            let box_str = if checked { "[✓] " } else { "[ ] " };
-            let box_style = if checked {
-                Style::default()
-                    .fg(success_color())
-                    .add_modifier(Modifier::BOLD)
-            } else if focused {
-                Style::default().fg(accent_color())
-            } else {
-                Style::default().fg(dim_color())
-            };
-            let text_style = if focused {
-                Style::default()
-                    .fg(accent_color())
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            truncate_line_with_ellipsis_to_width(
-                &Line::from(vec![
-                    Span::styled(pointer, Style::default().fg(accent_color())),
-                    Span::styled(box_str, box_style),
-                    Span::styled(label.to_string(), text_style),
-                ]),
-                width,
-            )
+        let box_str = if *checked_responsibility {
+            "[✓] "
+        } else {
+            "[ ] "
         };
-        let mut rows = vec![make_row(
-            0,
-            *checked_responsibility,
-            "1. I accept sole responsibility for all prompts and outputs from this model.",
-        )];
-        if *record_prompts {
-            rows.push(make_row(
-                1,
-                *checked_recording,
-                "2. I acknowledge my prompts are recorded and stored for admin review.",
-            ));
-        }
-        rows
+        let box_style = if *checked_responsibility {
+            Style::default()
+                .fg(success_color())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(accent_color())
+        };
+        let text_style = Style::default()
+            .fg(accent_color())
+            .add_modifier(Modifier::BOLD);
+        vec![truncate_line_with_ellipsis_to_width(
+            &Line::from(vec![
+                Span::styled("› ", Style::default().fg(accent_color())),
+                Span::styled(box_str, box_style),
+                Span::styled(
+                    "I accept sole responsibility for all prompts and outputs from this model."
+                        .to_string(),
+                    text_style,
+                ),
+            ]),
+            width,
+        )]
     }
 
     fn build_footer_line(&self, width: usize) -> Line<'static> {
@@ -1091,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_acceptance_requires_both_checkboxes_when_recording_enabled_and_resets_on_409() {
+    fn policy_acceptance_requires_responsibility_checkbox_and_resets_on_409() {
         let mut dialog = ModelAccessDialog::new_for_test(
             "uncensored-pro",
             Some("https://rayucode.com/dashboard/models/request/uncensored-pro".to_string()),
@@ -1101,33 +1007,23 @@ mod tests {
                 risk_level: Some("high".to_string()),
                 summary: Some("Sole user responsibility applies.".to_string()),
                 terms_content: Some("Line 1\nLine 2\nLine 3\nLine 4\nLine 5".to_string()),
-                recording_disclosure: None,
-                record_prompts: true,
-                prompt_retention_days: Some(90),
                 loading: false,
                 submitting: false,
                 api_key_only: false,
                 checked_responsibility: false,
-                checked_recording: false,
-                focused_checkbox: 0,
             },
         );
 
         assert!(!dialog.can_submit_acceptance());
-        // Pressing Enter before checking boxes sets an error instead of submitting.
+        // Pressing Enter before checking the box sets an error instead of submitting.
         assert_eq!(dialog.handle_key(key(KeyCode::Enter)), None);
         assert!(dialog.error.is_some());
 
-        // Toggle checkbox 1 via Space, still missing checkbox 2.
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(!dialog.can_submit_acceptance());
-
-        // Move to checkbox 2 via Tab and toggle via Space.
-        dialog.handle_key(key(KeyCode::Tab));
+        // Toggle responsibility checkbox via Space -> now ready to submit.
         dialog.handle_key(key(KeyCode::Char(' ')));
         assert!(dialog.can_submit_acceptance());
 
-        // Simulate 409 policy version mismatch: both checkboxes must reset!
+        // Simulate 409 policy version mismatch: checkbox must reset!
         dialog.apply_policy_accept_error(PolicyAcceptError {
             version_mismatch: true,
             message: "HTTP 409: Policy version mismatch".to_string(),

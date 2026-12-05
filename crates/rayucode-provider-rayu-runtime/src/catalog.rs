@@ -70,8 +70,6 @@ pub struct RayuCatalogModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_policy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub record_prompts: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_title: Option<String>,
@@ -185,7 +183,6 @@ fn model_from_entry(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         requires_policy: entry.requires_policy,
-        record_prompts: entry.record_prompts,
         policy_version: entry.policy_version.filter(|v| *v > 0),
         policy_title: entry
             .policy_title
@@ -301,7 +298,6 @@ pub(crate) fn parse_gateway_models(
             access_mode: optional_trimmed(item.get("accessMode")),
             access_status,
             requires_policy: optional_bool(item.get("requiresPolicy")),
-            record_prompts: optional_bool(item.get("recordPrompts")),
             policy_version: optional_positive_u32(item.get("policyVersion")),
             policy_title: optional_trimmed(item.get("policyTitle")),
             request_url: optional_trimmed(item.get("requestUrl")),
@@ -827,7 +823,6 @@ mod tests {
             access_mode: None,
             access_status: None,
             requires_policy: None,
-            record_prompts: None,
             policy_version: None,
             policy_title: None,
             request_url: None,
@@ -928,7 +923,6 @@ mod tests {
             access_mode: None,
             access_status: None,
             requires_policy: None,
-            record_prompts: None,
             policy_version: None,
             policy_title: None,
             request_url: None,
@@ -1020,7 +1014,6 @@ mod tests {
                 access_mode: None,
                 access_status: None,
                 requires_policy: None,
-                record_prompts: None,
                 policy_version: None,
                 policy_title: None,
                 request_url: None,

@@ -1490,7 +1490,6 @@ fn v1_18_model_access_governance_contract_is_stable() {
             access_mode: Some("restricted".into()),
             access_status: Some("policy_acceptance_required".into()),
             requires_policy: Some(true),
-            record_prompts: Some(true),
             policy_version: Some(1),
             policy_title: Some("Uncensored Terms".into()),
             request_url: Some(

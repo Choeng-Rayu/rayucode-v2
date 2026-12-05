@@ -3039,33 +3039,6 @@ impl App {
         None
     }
 
-    pub(super) fn active_model_prompts_recorded_impl(&self) -> bool {
-        let current_model = if self.is_remote {
-            self.remote_provider_model
-                .clone()
-                .unwrap_or_else(|| self.provider.model().to_string())
-        } else {
-            self.provider.model().to_string()
-        };
-        let needle_trimmed = current_model.trim();
-        let needle_bare = strip_rayu_model_prefix(needle_trimmed);
-        let routes = if !self.remote_model_options.is_empty() {
-            self.remote_model_options.clone()
-        } else {
-            self.provider.model_routes()
-        };
-        routes.iter().any(|route| {
-            let route_bare = strip_rayu_model_prefix(&route.model);
-            (route.model.eq_ignore_ascii_case(needle_trimmed)
-                || route_bare.eq_ignore_ascii_case(needle_bare))
-                && route
-                    .access
-                    .as_ref()
-                    .and_then(|a| a.record_prompts)
-                    .unwrap_or(false)
-        })
-    }
-
     pub(super) fn open_model_access_url(&mut self, url: &str) {
         let trimmed = url.trim();
         if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {

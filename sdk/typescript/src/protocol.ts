@@ -343,7 +343,6 @@ export interface ModelAccessInfo {
   access_mode?: string;
   access_status?: string;
   requires_policy?: boolean;
-  record_prompts?: boolean;
   policy_version?: number;
   policy_title?: string;
   request_url?: string;

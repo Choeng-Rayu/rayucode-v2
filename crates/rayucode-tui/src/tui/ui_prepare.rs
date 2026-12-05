@@ -1081,7 +1081,6 @@ fn header_prep_signature(app: &dyn TuiState, width: u16, compact_header: bool) -
     width.hash(&mut hasher);
     compact_header.hash(&mut hasher);
     app.provider_model().hash(&mut hasher);
-    app.active_model_prompts_recorded().hash(&mut hasher);
     app.provider_name().hash(&mut hasher);
     app.session_display_name().hash(&mut hasher);
     app.server_display_name().hash(&mut hasher);

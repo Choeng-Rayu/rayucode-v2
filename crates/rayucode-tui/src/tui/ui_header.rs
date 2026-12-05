@@ -745,9 +745,6 @@ fn build_persistent_header_with_auth(
     if let Some(badge) = crate::perf::profile().tier.badge() {
         status_items.push(badge);
     }
-    if app.active_model_prompts_recorded() {
-        status_items.push("recorded");
-    }
 
     let server_version_full = app.server_display_version();
     let client_version_full = server_name

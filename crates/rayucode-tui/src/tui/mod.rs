@@ -878,11 +878,6 @@ pub trait TuiState {
 
     fn draw_question_panel(&self, _frame: &mut ratatui::Frame<'_>, _area: ratatui::layout::Rect) {}
 
-    /// Whether the active Rayu model enforces prompt recording for admin compliance review.
-    fn active_model_prompts_recorded(&self) -> bool {
-        false
-    }
-
     /// Bounded last frame while derived caches are released. Source transcripts
     /// remain resident, but the renderer must not re-materialize them at idle.
     fn hibernation_frame(&self) -> Option<&ratatui::buffer::Buffer> {

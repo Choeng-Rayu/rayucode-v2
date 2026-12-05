@@ -2545,8 +2545,7 @@ pub(super) fn draw_composer_rules(frame: &mut Frame, app: &dyn TuiState, area: R
     let border = Style::default().fg(border);
     let width = usize::from(area.width);
     let model = app.provider_model();
-    let top =
-        composer_top_rule_with_recording(&model, app.active_model_prompts_recorded(), width, border);
+    let top = composer_top_rule(&model, width, border);
     let model_shown = top.spans.len() > 1;
     frame.render_widget(top, Rect::new(area.x, area.y, area.width, 1));
     frame.render_widget(
@@ -2556,17 +2555,7 @@ pub(super) fn draw_composer_rules(frame: &mut Frame, app: &dyn TuiState, area: R
     model_shown
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn composer_top_rule(model: &str, width: usize, border: Style) -> Line<'static> {
-    composer_top_rule_with_recording(model, false, width, border)
-}
-
-fn composer_top_rule_with_recording(
-    model: &str,
-    _prompts_recorded: bool,
-    width: usize,
-    border: Style,
-) -> Line<'static> {
     let model = model.trim();
     if width < 8 || model.is_empty() || overscroll_is_placeholder(model) {
         return Line::from(Span::styled("─".repeat(width), border));

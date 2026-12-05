@@ -939,8 +939,7 @@ pub struct NativeCompactionResult {
 }
 
 /// Governance & access metadata attached to a hosted model route (e.g. Rayu
-/// restricted/uncensored models requiring team approval, policy acceptance, or
-/// fail-closed prompt audit logging).
+/// restricted/uncensored models requiring team approval or policy acceptance).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelAccessMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -949,8 +948,6 @@ pub struct ModelAccessMetadata {
     pub access_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_policy: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub record_prompts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -980,7 +977,6 @@ impl ModelAccessMetadata {
         self.access_mode.is_none()
             && self.access_status.is_none()
             && self.requires_policy.is_none()
-            && self.record_prompts.is_none()
             && self.policy_version.is_none()
             && self.policy_title.is_none()
             && self.request_url.is_none()

@@ -153,8 +153,6 @@ pub struct RayuModelEntry {
     #[serde(default)]
     pub requires_policy: Option<bool>,
     #[serde(default)]
-    pub record_prompts: Option<bool>,
-    #[serde(default)]
     pub policy_version: Option<u32>,
     #[serde(default)]
     pub policy_title: Option<String>,
@@ -201,17 +199,11 @@ pub struct RayuModelPolicyDetail {
     pub summary: String,
     pub content: String,
     #[serde(default)]
-    pub recording_disclosure: Option<String>,
-    #[serde(default)]
     pub requires_admin_approval: bool,
     #[serde(default)]
     pub requires_identity_verification: bool,
     #[serde(default)]
     pub requires_policy_acceptance: bool,
-    #[serde(default)]
-    pub record_prompts: bool,
-    #[serde(default)]
-    pub prompt_retention_days: Option<u32>,
 }
 
 /// Latest user policy acceptance summary returned by `GET {api}/me/model-access/{code}`.
@@ -220,8 +212,6 @@ pub struct RayuModelPolicyDetail {
 pub struct RayuModelAcceptanceDetail {
     pub accepted_version: u32,
     pub accepted_at: String,
-    #[serde(default)]
-    pub acknowledged_recording: bool,
     #[serde(default)]
     pub source: String,
 }
@@ -487,7 +477,6 @@ pub async fn fetch_model_access_detail(model_code: &str) -> anyhow::Result<RayuM
 pub async fn accept_model_policy(
     model_code: &str,
     accepted_policy_version: u32,
-    acknowledge_recording: bool,
 ) -> anyhow::Result<RayuModelAccessDetail> {
     let token = bearer_jwt().await?;
     let encoded = encode_model_code_segment(model_code);
@@ -495,7 +484,6 @@ pub async fn accept_model_policy(
     let payload = serde_json::json!({
         "acceptedPolicyVersion": accepted_policy_version,
         "agreeToPolicy": true,
-        "acknowledgeRecording": acknowledge_recording,
         "source": "in_app_acceptance",
     });
     post_json_with_jwt_refresh(

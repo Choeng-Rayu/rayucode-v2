@@ -756,10 +756,6 @@ impl crate::tui::TuiState for App {
         }
     }
 
-    fn active_model_prompts_recorded(&self) -> bool {
-        self.active_model_prompts_recorded_impl()
-    }
-
     fn hibernation_frame(&self) -> Option<&ratatui::buffer::Buffer> {
         self.idle_hibernation.frame.as_ref()
     }

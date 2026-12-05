@@ -608,9 +608,6 @@ fn format_rayu_route_detail(model: &catalog::RayuCatalogModel) -> String {
     if model.supports_tools == Some(false) {
         parts.push("no tools".to_string());
     }
-    if model.record_prompts == Some(true) {
-        parts.push("prompts recorded".to_string());
-    }
     let mut detail = parts.join(" · ");
     if !model.usable {
         match model.access_status.as_deref() {
@@ -927,7 +924,6 @@ impl Provider for RayuProvider {
                     access_mode: model.access_mode,
                     access_status: model.access_status,
                     requires_policy: model.requires_policy,
-                    record_prompts: model.record_prompts,
                     policy_version: model.policy_version,
                     policy_title: model.policy_title,
                     request_url: model.request_url,
