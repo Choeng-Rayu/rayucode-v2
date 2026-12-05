@@ -839,3 +839,69 @@ fn provider_allowlist_keeps_only_exact_active_route_when_model_and_provider_over
         ]
     );
 }
+
+#[test]
+fn model_picker_refresh_preserves_selected_model_and_account_route() {
+    let mut app = crate::tui::app::tests::create_test_app();
+    let entry = |name: &str, methods: &[&str]| crate::tui::PickerEntry {
+        name: name.into(),
+        options: methods
+            .iter()
+            .map(|method| crate::tui::PickerOption {
+                provider: "Claude".into(),
+                api_method: (*method).into(),
+                available: true,
+                presentation: None,
+                detail: String::new(),
+                estimated_reference_cost_micros: None,
+                access: None,
+            })
+            .collect(),
+        action: crate::tui::PickerAction::Model,
+        selected_option: 0,
+        is_current: false,
+        is_default: false,
+        is_favorite: false,
+        recommended: false,
+        recommendation_rank: usize::MAX,
+        usage_score: 0,
+        old: false,
+        created_date: None,
+        effort: None,
+    };
+    app.install_model_picker_entries(
+        vec![
+            entry("model-a", &["claude-oauth@work"]),
+            entry("model-b", &["claude-oauth@personal", "claude-oauth@work"]),
+        ],
+        true,
+    );
+    let picker = app.inline_interactive_state.as_mut().unwrap();
+    picker.selected = 1;
+    picker.selected_entry_mut().unwrap().selected_option = 1;
+    picker.preview = true;
+
+    app.install_model_picker_entries(
+        vec![
+            entry(
+                "model-b",
+                &[
+                    "claude-oauth@new",
+                    "claude-oauth@personal",
+                    "claude-oauth@work",
+                ],
+            ),
+            entry("model-a", &["claude-oauth@work"]),
+        ],
+        true,
+    );
+
+    let picker = app.inline_interactive_state.as_ref().unwrap();
+    let selected = picker.selected_entry().unwrap();
+    assert!(picker.preview);
+    assert_eq!(selected.name, "model-b");
+    assert_eq!(
+        selected.active_option().unwrap().api_method,
+        "claude-oauth@work"
+    );
+}

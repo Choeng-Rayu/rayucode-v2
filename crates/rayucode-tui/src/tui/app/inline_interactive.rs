@@ -2223,21 +2223,10 @@ impl App {
     }
 
     fn install_model_picker_entries(&mut self, entries: Vec<PickerEntry>, preserve_input: bool) {
-        let previous_picker = self.inline_interactive_state.as_ref().and_then(|picker| {
-            if picker.kind == PickerKind::Model {
-                Some((
-                    picker.preview,
-                    picker.filter.clone(),
-                    picker.selected,
-                    picker.column,
-                    picker.entries.iter().any(|entry| {
-                        matches!(entry.action, PickerAction::SubagentModelChoice { .. })
-                    }),
-                ))
-            } else {
-                None
-            }
-        });
+        let previous_picker = self
+            .inline_interactive_state
+            .take()
+            .filter(|picker| picker.kind == PickerKind::Model);
 
         self.inline_view_state = None;
         self.inline_interactive_state = Some(InlineInteractiveState {
@@ -2250,20 +2239,52 @@ impl App {
             preview: false,
         });
 
-        if let Some((preview, filter, selected, column, subagent_model)) = previous_picker
+        if let Some(previous) = previous_picker
             && let Some(ref mut picker) = self.inline_interactive_state
         {
-            if subagent_model {
+            if previous
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.action, PickerAction::SubagentModelChoice { .. }))
+            {
                 Self::configure_subagent_model_picker(
                     picker,
                     self.session.subagent_model.as_deref(),
                 );
             }
-            picker.preview = preview;
-            picker.filter = filter;
-            picker.selected = selected.min(picker.filtered.len().saturating_sub(1));
-            picker.column = column.min(picker.max_navigable_column());
+            // Catalog order can change while the picker is open. Restore the
+            // original model and route before filtering on the active option.
+            let selected_entry_index = previous.selected_entry().and_then(|selected| {
+                let previous_route = selected.active_option();
+                let mut matching_model = None;
+                let matching_route = picker
+                    .entries
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        entry.name == selected.name && entry.effort == selected.effort
+                    })
+                    .find_map(|(index, entry)| {
+                        matching_model.get_or_insert(index);
+                        let previous_route = previous_route?;
+                        entry.selected_option = entry.options.iter().position(|route| {
+                            route.provider == previous_route.provider
+                                && route.api_method == previous_route.api_method
+                        })?;
+                        Some(index)
+                    });
+                matching_route.or(matching_model)
+            });
+            picker.preview = previous.preview;
+            picker.filter = previous.filter;
+            picker.selected = previous.selected;
+            picker.column = previous.column.min(picker.max_navigable_column());
             Self::apply_inline_interactive_filter(picker);
+            if let Some(index) = selected_entry_index
+                && let Some(row) = picker.filtered.iter().position(|&entry| entry == index)
+            {
+                picker.selected = row;
+            }
         }
 
         if !preserve_input {
