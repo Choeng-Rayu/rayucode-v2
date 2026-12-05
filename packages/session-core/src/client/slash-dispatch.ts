@@ -125,14 +125,24 @@ function splitSlashArgs(rawArgs: string): string[] {
   return args;
 }
 
-function buildApiRequestParams(req: string, rawArgs: string): Record<string, unknown> {
+function buildApiRequestParams(
+  req: string,
+  rawArgs: string,
+  slashName?: string,
+): Record<string, unknown> {
   switch (req) {
     case "set_model":
       return rawArgs ? { model: rawArgs } : {};
     case "set_reasoning_effort":
       return rawArgs ? { effort: rawArgs } : {};
-    case "set_permission_mode":
+    case "set_permission_mode": {
+      if (slashName && normalizeCanonicalName(slashName) === "orchestrator") {
+        return rawArgs
+          ? { mode: "orchestrator", prompt: rawArgs }
+          : { mode: "orchestrator" };
+      }
       return rawArgs ? { mode: rawArgs } : {};
+    }
     case "rename_session":
       return rawArgs ? { title: rawArgs } : {};
     case "set_session_saved":
@@ -209,7 +219,7 @@ export function parseSlashInvocation(
           req: dispatch.req,
           slashName: matchedCommand.name,
           rawArgs,
-          params: buildApiRequestParams(dispatch.req, rawArgs),
+          params: buildApiRequestParams(dispatch.req, rawArgs, matchedCommand.name),
         };
       }
       if (dispatch.kind === "runtime_command") {

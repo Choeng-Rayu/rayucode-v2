@@ -235,13 +235,9 @@ pub(crate) fn take_mode_notice(session_id: &str) -> Option<String> {
     }
     Some(
         match mode {
-            // Track entry for the exit notice. Plan guidance rides in the system prompt.
-            PermissionMode::Plan => return None,
-            PermissionMode::Orchestrator => {
-                "Permission mode is now Orchestrator. You cannot edit files or run commands \
-                 yourself. Break the work down and delegate changes to swarm workers, which \
-                 run with full access, then review and integrate their results."
-            }
+            // Track entry for the exit notice. Plan and Orchestrator guidance
+            // ride in the system prompt on every round and survive compaction.
+            PermissionMode::Plan | PermissionMode::Orchestrator => return None,
             PermissionMode::Default => {
                 "Permission mode is now Ask. Edit and command tools are available again; the \
                  user approves each file edit and command."
@@ -275,6 +271,13 @@ pub(crate) fn apply_mode_change(
     true
 }
 
+const ORCHESTRATOR_SWARM_TOOL_OVERRIDE: &str = "\
+Orchestrator Mode is active: direct file edit and shell/command tools are disabled on this \
+coordinator session. You MUST use this `swarm` tool (`action: \"spawn\"`, with a clear `label` \
+and self-contained brief) to delegate all workspace edits, file creation, shell commands, builds, \
+tests, and mutating skill steps to swarm workers (which run with Full Manage access). Ignore any \
+inline-edit or avoid-verifiers guidance below while Orchestrator Mode is active.\n\n";
+
 /// Remove tools hidden by the session's active mode and return the mode used.
 pub(crate) fn filter_tool_definitions(
     session_id: &str,
@@ -282,6 +285,14 @@ pub(crate) fn filter_tool_definitions(
 ) -> Option<PermissionMode> {
     let mode = current_mode(session_id)?;
     tools.retain(|tool| !is_tool_hidden_for_mode(mode, &tool.name));
+    if mode == PermissionMode::Orchestrator {
+        for tool in tools.iter_mut() {
+            if tool.name == "swarm" && !tool.description.starts_with(ORCHESTRATOR_SWARM_TOOL_OVERRIDE)
+            {
+                tool.description = format!("{ORCHESTRATOR_SWARM_TOOL_OVERRIDE}{}", tool.description);
+            }
+        }
+    }
     Some(mode)
 }
 
@@ -347,7 +358,7 @@ fn check_mode_policy(mode: PermissionMode, tool_name: &str) -> Result<()> {
             ToolPermissionClass::Edit | ToolPermissionClass::Command,
         ) => {
             bail!(
-                "Blocked by Orchestrator mode: delegate workspace changes to a worker (tool '{tool_name}' is blocked)"
+                "Blocked by Orchestrator mode: delegate workspace changes and commands to a swarm worker using the `swarm` tool (action: \"spawn\") (tool '{tool_name}' is blocked)"
             )
         }
         _ => Ok(()),
@@ -1352,6 +1363,32 @@ mod tests {
             conn.set_mode(PermissionMode::Default);
             let notice = take_mode_notice(&session).expect("leaving Plan emits an exit notice");
             assert!(notice.contains("Permission mode is now Ask"));
+            assert!(take_mode_notice(&session).is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn orchestrator_mode_notice_records_entry_for_exit_and_blocks_point_to_swarm_spawn() {
+        let session = sid("gate-orch-notice");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let conn = Arc::new(PermissionConnection::new(tx));
+        conn.set_mode(PermissionMode::Orchestrator);
+
+        scope(&session, Some(conn.clone()), async {
+            assert!(
+                take_mode_notice(&session).is_none(),
+                "Orchestrator guidance belongs in the provider system prompt"
+            );
+            let err = authorize(&session, "edit", &json!({})).await.unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("Blocked by Orchestrator mode"), "{msg}");
+            assert!(msg.contains("swarm") && msg.contains("spawn"), "{msg}");
+
+            conn.set_mode(PermissionMode::FullManage);
+            let notice =
+                take_mode_notice(&session).expect("leaving Orchestrator emits an exit notice");
+            assert!(notice.contains("Permission mode is now Full Manage"));
             assert!(take_mode_notice(&session).is_none());
         })
         .await;

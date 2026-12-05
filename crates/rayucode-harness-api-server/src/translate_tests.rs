@@ -4691,6 +4691,35 @@ fn permission_request_and_response_roundtrip() {
     }));
     assert!(other_mode.is_empty());
 
+    // During target-aware attach_session, Subscribe emits permission_mode_changed
+    // for the target before State establishes self.session_id; it must be forwarded.
+    let mut attaching = BridgeState::default();
+    attaching.supports_permissions = true;
+    let _ = attaching.api_request_to_legacy(&json!({
+        "v": 1, "id": 77, "req": "attach_session", "session_id": "s_orch_attach"
+    }));
+    assert_eq!(attaching.session_id, None);
+    let attach_mode = attaching.legacy_event_to_api(&json!({
+        "type": "permission_mode_changed",
+        "session_id": "s_orch_attach",
+        "mode": "orchestrator",
+    }));
+    assert_eq!(attach_mode.len(), 1);
+    assert_eq!(
+        attach_mode[0].event,
+        ApiEvent::PermissionModeChanged {
+            session_id: "s_orch_attach".into(),
+            mode: rayucode_harness_api::PermissionMode::Orchestrator,
+        }
+    );
+    // Unrelated session's mode change during pending attach stays filtered out.
+    let unrelated_during_attach = attaching.legacy_event_to_api(&json!({
+        "type": "permission_mode_changed",
+        "session_id": "s_other",
+        "mode": "plan",
+    }));
+    assert!(unrelated_during_attach.is_empty());
+
     // Hardened fallback risk_tier classifier covers catastrophic, command substitution,
     // destructive find flags, newlines/backgrounding, and strict word boundaries.
     for (cmd, expected) in [

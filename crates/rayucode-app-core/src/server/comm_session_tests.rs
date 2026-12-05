@@ -1351,5 +1351,63 @@ async fn spawn_admission_lock_serializes_per_swarm_only() {
     );
 }
 
+#[tokio::test]
+async fn orchestrator_mode_auto_enrolls_coordinator_into_swarm_when_swarm_disabled() {
+    let coordinator_id = format!("orch-auto-enroll-{}", std::process::id());
+    let (mut coord, _coord_rx) = member(&coordinator_id, None, "agent");
+    coord.swarm_enabled = false;
+    coord.swarm_id = None;
+
+    let swarm_members = Arc::new(RwLock::new(HashMap::from([(
+        coordinator_id.clone(),
+        coord,
+    )])));
+    let swarms_by_id = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_coordinators = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_plans = Arc::new(RwLock::new(HashMap::new()));
+    let (client_event_tx, mut client_event_rx) = mpsc::unbounded_channel();
+
+    // Without Orchestrator mode, a session not in a swarm is refused.
+    let refused = ensure_spawn_coordinator_swarm(
+        1,
+        &coordinator_id,
+        &client_event_tx,
+        &swarm_members,
+        &swarms_by_id,
+        &swarm_coordinators,
+        &swarm_plans,
+        4,
+    )
+    .await;
+    assert!(refused.is_none());
+    assert!(matches!(
+        client_event_rx.recv().await,
+        Some(ServerEvent::Error { message, .. }) if message == "Not in a swarm."
+    ));
+
+    // In Orchestrator mode, the coordinator is auto-enrolled so it can always spawn workers.
+    crate::tool::permission_modes::set_mode(
+        &coordinator_id,
+        crate::protocol::PermissionMode::Orchestrator,
+    );
+    let enrolled = ensure_spawn_coordinator_swarm(
+        2,
+        &coordinator_id,
+        &client_event_tx,
+        &swarm_members,
+        &swarms_by_id,
+        &swarm_coordinators,
+        &swarm_plans,
+        4,
+    )
+    .await;
+    let swarm_id = enrolled.expect("Orchestrator coordinator must auto-enroll into a swarm");
+    assert!(!swarm_id.is_empty());
+    let members = swarm_members.read().await;
+    let updated = members.get(&coordinator_id).expect("coordinator member");
+    assert!(updated.swarm_enabled);
+    assert_eq!(updated.swarm_id.as_deref(), Some(swarm_id.as_str()));
+}
+
 #[path = "comm_session_effort_tests.rs"]
 mod effort;

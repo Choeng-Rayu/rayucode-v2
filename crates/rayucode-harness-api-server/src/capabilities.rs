@@ -109,7 +109,17 @@ fn curated_commands() -> Vec<CommandDescriptor> {
             description: "Change the local tool approval permission mode".into(),
             category: CommandCategory::Tools,
             arg_hint: Some("default|accept_edits|plan|full_manage|orchestrator".into()),
-            requires_session: true,
+            requires_session: false,
+            dispatch: CommandDispatch::ApiRequest {
+                req: "set_permission_mode".into(),
+            },
+        },
+        CommandDescriptor {
+            name: "orchestrator".into(),
+            description: "Enter Orchestrator mode so the main agent delegates edits and commands to swarm workers".into(),
+            category: CommandCategory::Tools,
+            arg_hint: Some("[task]".into()),
+            requires_session: false,
             dispatch: CommandDispatch::ApiRequest {
                 req: "set_permission_mode".into(),
             },

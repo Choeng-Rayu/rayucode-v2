@@ -38,7 +38,9 @@ use super::comm_control::{
 use super::comm_plan::{
     handle_comm_approve_plan, handle_comm_propose_plan, handle_comm_reject_plan,
 };
-use super::comm_session::{handle_comm_spawn, handle_comm_stop};
+use super::comm_session::{
+    ensure_orchestrator_swarm_enrollment, handle_comm_spawn, handle_comm_stop,
+};
 use super::comm_sync::{
     CommResyncPlanContext, handle_comm_plan_status, handle_comm_read_context,
     handle_comm_resync_plan, handle_comm_status, handle_comm_summary,
@@ -1695,6 +1697,20 @@ pub(super) async fn handle_client(
                         &client_session_id,
                         mode,
                     );
+                    if mode == crate::protocol::PermissionMode::Orchestrator {
+                        // Orchestrator mode blocks direct edits and commands on the
+                        // coordinator, so ensure this session is enrolled in a swarm
+                        // and cannot deadlock with "Not in a swarm." when spawning.
+                        swarm_enabled = true;
+                        let _ = ensure_orchestrator_swarm_enrollment(
+                            &client_session_id,
+                            &swarm_members,
+                            &swarms_by_id,
+                            &swarm_coordinators,
+                            &swarm_plans,
+                        )
+                        .await;
+                    }
                     if let Ok(mut locked) = agent.try_lock() {
                         locked.invalidate_sdk_tools();
                         permission_client.clear_tools_invalidated();
@@ -2187,6 +2203,27 @@ pub(super) async fn handle_client(
                 *connection_session_id_slot
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = client_session_id.clone();
+                crate::tool::permission_modes::register_prompter(
+                    &client_session_id,
+                    &permission_client,
+                );
+                let carried_mode = permission_client.mode_for(&client_session_id);
+                if permission_client.follows_session_mode()
+                    && carried_mode != crate::protocol::PermissionMode::Default
+                {
+                    crate::tool::permission_modes::set_mode(&client_session_id, carried_mode);
+                }
+                if carried_mode == crate::protocol::PermissionMode::Orchestrator {
+                    swarm_enabled = true;
+                    let _ = ensure_orchestrator_swarm_enrollment(
+                        &client_session_id,
+                        &swarm_members,
+                        &swarms_by_id,
+                        &swarm_coordinators,
+                        &swarm_plans,
+                    )
+                    .await;
+                }
                 stdin_active.store(false, Ordering::Release);
                 stdin_forwarder.abort();
                 stdin_responses.lock().await.clear();
@@ -2669,6 +2706,10 @@ pub(super) async fn handle_client(
                         .await;
                         if client_session_id == target_session_id {
                             if client_session_id != pre_resume_session_id {
+                                crate::tool::permission_modes::register_prompter(
+                                    &client_session_id,
+                                    &permission_client,
+                                );
                                 stdin_active.store(false, Ordering::Release);
                                 stdin_forwarder.abort();
                                 stdin_responses.lock().await.clear();
@@ -2711,6 +2752,26 @@ pub(super) async fn handle_client(
                                 &soft_interrupt_queues,
                             )
                             .await;
+                            if supports_permissions
+                                && let Some(recorded_mode) =
+                                    crate::tool::permission_modes::mode(&client_session_id)
+                            {
+                                if recorded_mode == crate::protocol::PermissionMode::Orchestrator {
+                                    swarm_enabled = true;
+                                    let _ = ensure_orchestrator_swarm_enrollment(
+                                        &client_session_id,
+                                        &swarm_members,
+                                        &swarms_by_id,
+                                        &swarm_coordinators,
+                                        &swarm_plans,
+                                    )
+                                    .await;
+                                }
+                                let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                                    session_id: client_session_id.clone(),
+                                    mode: recorded_mode,
+                                });
+                            }
                             if let Some(snapshot) = try_available_models_snapshot(&agent).await {
                                 last_available_models_snapshot = Some(snapshot);
                             }
@@ -3102,6 +3163,26 @@ pub(super) async fn handle_client(
                         &client_session_id,
                         &permission_client,
                     );
+                    if supports_permissions
+                        && let Some(recorded_mode) =
+                            crate::tool::permission_modes::mode(&client_session_id)
+                    {
+                        if recorded_mode == crate::protocol::PermissionMode::Orchestrator {
+                            swarm_enabled = true;
+                            let _ = ensure_orchestrator_swarm_enrollment(
+                                &client_session_id,
+                                &swarm_members,
+                                &swarms_by_id,
+                                &swarm_coordinators,
+                                &swarm_plans,
+                            )
+                            .await;
+                        }
+                        let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                            session_id: client_session_id.clone(),
+                            mode: recorded_mode,
+                        });
+                    }
 
                     question_client.detach();
                     question_client = Arc::new(

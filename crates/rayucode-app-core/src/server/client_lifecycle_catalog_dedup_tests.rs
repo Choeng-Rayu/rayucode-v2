@@ -32,6 +32,7 @@ fn catalog_dedup_key_ignores_age_drift_but_keeps_real_changes() {
         detail: detail.to_string(),
         usage: None,
         cheapness: None,
+        access: None,
     };
     let event = |detail: &str| ServerEvent::AvailableModelsUpdated {
         provider_name: Some("OpenRouter".to_string()),

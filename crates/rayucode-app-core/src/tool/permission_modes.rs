@@ -180,7 +180,7 @@ pub(crate) fn parse_lenient(value: &str) -> Option<PermissionMode> {
         "fullmanage" | "fullaccess" | "bypasspermissions" | "auto" | "yolo" => {
             Some(PermissionMode::FullManage)
         }
-        "orchestrator" => Some(PermissionMode::Orchestrator),
+        "orchestrator" | "orchestrate" | "orchestratormode" => Some(PermissionMode::Orchestrator),
         _ => None,
     }
 }

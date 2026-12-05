@@ -144,6 +144,17 @@ async fn hello_advertises_v1_16_capabilities_and_get_capabilities_is_curated() {
     );
     assert!(permission_modes.iter().any(|m| m.id == "accept_edits"));
     assert!(permission_modes.iter().any(|m| m.id == "plan"));
+    assert!(permission_modes.iter().any(|m| m.id == "orchestrator"));
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.name == "mode" && !c.requires_session)
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|c| c.name == "orchestrator" && !c.requires_session)
+    );
     assert!(features.iter().any(|f| f.key == "features.memory"));
 
     drop(client_w);

@@ -1349,6 +1349,63 @@ fn swarm_member_status_is_stale_for_coordination(status: &str) -> bool {
     )
 }
 
+/// Ensure a session running in `Orchestrator` mode belongs to a swarm so the
+/// coordinator can always spawn workers even if `[features] swarm = false` or
+/// `/swarm off` previously disabled swarm membership. Returns the enrolled
+/// `swarm_id` when the session is present in `swarm_members`.
+pub(super) async fn ensure_orchestrator_swarm_enrollment(
+    session_id: &str,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+) -> Option<String> {
+    let existing = {
+        let members = swarm_members.read().await;
+        match members.get(session_id) {
+            Some(member) => Some(member.swarm_id.clone()),
+            None => None,
+        }
+    }?;
+    if let Some(swarm_id) = existing {
+        let mut members = swarm_members.write().await;
+        if let Some(member) = members.get_mut(session_id) {
+            member.swarm_enabled = true;
+        }
+        return Some(swarm_id);
+    }
+
+    let new_swarm_id = super::swarm_id_for_session(session_id)?;
+    {
+        let mut swarms = swarms_by_id.write().await;
+        swarms
+            .entry(new_swarm_id.clone())
+            .or_insert_with(HashSet::new)
+            .insert(session_id.to_string());
+    }
+    {
+        let mut members = swarm_members.write().await;
+        if let Some(member) = members.get_mut(session_id) {
+            member.swarm_enabled = true;
+            member.swarm_id = Some(new_swarm_id.clone());
+            if member.role.is_empty() {
+                member.role = "agent".to_string();
+            }
+        } else {
+            return None;
+        }
+    }
+    broadcast_swarm_status(&new_swarm_id, swarm_members, swarms_by_id).await;
+    let swarm_state = SwarmState {
+        members: Arc::clone(swarm_members),
+        swarms_by_id: Arc::clone(swarms_by_id),
+        plans: Arc::clone(swarm_plans),
+        coordinators: Arc::clone(swarm_coordinators),
+    };
+    persist_swarm_state_for(&new_swarm_id, &swarm_state).await;
+    Some(new_swarm_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ensure_spawn_coordinator_swarm(
     id: u64,
@@ -1435,6 +1492,23 @@ async fn ensure_spawn_coordinator_swarm(
             live_member_count,
             live_spawned_agent_count,
         )
+    };
+
+    let swarm_id = match swarm_id {
+        Some(swarm_id) => Some(swarm_id),
+        None if crate::tool::permission_modes::effective_mode(req_session_id)
+            == Some(crate::protocol::PermissionMode::Orchestrator) =>
+        {
+            ensure_orchestrator_swarm_enrollment(
+                req_session_id,
+                swarm_members,
+                swarms_by_id,
+                swarm_coordinators,
+                swarm_plans,
+            )
+            .await
+        }
+        None => None,
     };
 
     let Some(swarm_id) = swarm_id else {

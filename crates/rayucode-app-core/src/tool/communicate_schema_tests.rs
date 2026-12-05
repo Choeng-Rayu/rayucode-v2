@@ -449,6 +449,7 @@ fn format_swarm_model_list_caps_huge_catalogs_and_filters() {
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     };
     let mut routes: Vec<_> = (0..3000)
         .map(|i| route(format!("vendor/model-{i}"), i % 2 == 0))

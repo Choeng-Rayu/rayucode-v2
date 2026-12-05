@@ -2559,8 +2559,12 @@ impl BridgeState {
                     .as_str()
                     .map(str::to_string)
                     .unwrap_or_else(|| session(self));
-                if session_id.is_empty() || self.session_id.as_deref() != Some(session_id.as_str())
-                {
+                let matches_current = self.session_id.as_deref() == Some(session_id.as_str());
+                let matches_pending_attach = matches!(
+                    &self.pending_attach_id,
+                    Some((_, _, Some(target))) if target == &session_id
+                );
+                if session_id.is_empty() || (!matches_current && !matches_pending_attach) {
                     return vec![];
                 }
                 self.permission_mode_frame(session_id, mode)

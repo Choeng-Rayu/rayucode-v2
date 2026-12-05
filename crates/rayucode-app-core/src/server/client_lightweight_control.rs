@@ -136,7 +136,10 @@ async fn ensure_lightweight_swarm_member(
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
     swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
 ) {
-    if !crate::config::config().features.swarm {
+    if !crate::config::config().features.swarm
+        && crate::tool::permission_modes::effective_mode(session_id)
+            != Some(crate::protocol::PermissionMode::Orchestrator)
+    {
         return;
     }
 

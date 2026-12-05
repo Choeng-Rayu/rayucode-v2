@@ -6,6 +6,7 @@ use crate::protocol::PermissionMode;
 use crate::tool::permission_gate;
 
 const PLAN_MODE_PROMPT: &str = include_str!("plan_mode_prompt.md");
+const ORCHESTRATOR_MODE_PROMPT: &str = include_str!("orchestrator_mode_prompt.md");
 
 impl Agent {
     pub(crate) fn active_skill(&self) -> Option<&str> {
@@ -243,6 +244,7 @@ impl Agent {
             // message. Keep permission guidance in the provider's system field.
             let mut system = match mode {
                 PermissionMode::Plan => PLAN_MODE_PROMPT.trim().to_owned(),
+                PermissionMode::Orchestrator => ORCHESTRATOR_MODE_PROMPT.trim().to_owned(),
                 other => format!(
                     "## Active permission mode\n\nThe engine reports {} for this request. Follow the current mode and tool permissions.",
                     permission_gate::mode_label(other),

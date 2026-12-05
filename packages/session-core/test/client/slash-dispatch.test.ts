@@ -33,7 +33,15 @@ const SAMPLE_COMMANDS: SlashCommandDescriptor[] = [
     name: "mode",
     description: "Switch permission mode",
     category: "tools",
-    requires_session: true,
+    requires_session: false,
+    dispatch: { kind: "api_request", req: "set_permission_mode" },
+  },
+  {
+    name: "orchestrator",
+    description: "Switch to Orchestrator mode so the main agent delegates to swarm workers",
+    category: "tools",
+    arg_hint: "[task]",
+    requires_session: false,
     dispatch: { kind: "api_request", req: "set_permission_mode" },
   },
   {
@@ -128,6 +136,24 @@ describe("parseSlashInvocation", () => {
       slashName: "mode",
       rawArgs: "accept_edits",
       params: { mode: "accept_edits" },
+    });
+
+    expect(parseSlashInvocation("/orchestrator", SAMPLE_COMMANDS, SAMPLE_SKILLS)).toEqual({
+      kind: "api_request",
+      req: "set_permission_mode",
+      slashName: "orchestrator",
+      rawArgs: "",
+      params: { mode: "orchestrator" },
+    });
+
+    expect(
+      parseSlashInvocation("/orchestrator Refactor auth flow", SAMPLE_COMMANDS, SAMPLE_SKILLS),
+    ).toEqual({
+      kind: "api_request",
+      req: "set_permission_mode",
+      slashName: "orchestrator",
+      rawArgs: "Refactor auth flow",
+      params: { mode: "orchestrator", prompt: "Refactor auth flow" },
     });
 
     expect(parseSlashInvocation("/rewind 4", SAMPLE_COMMANDS, SAMPLE_SKILLS)).toEqual({

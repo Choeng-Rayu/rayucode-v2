@@ -4,6 +4,7 @@ struct CapturedSystemPromptRequest {
     system: String,
     messages: Vec<Message>,
     tools: Vec<String>,
+    swarm_description: Option<String>,
 }
 
 type CapturedSystemPromptRequests = Arc<std::sync::Mutex<Vec<CapturedSystemPromptRequest>>>;
@@ -29,6 +30,10 @@ impl Provider for SystemPromptCaptureProvider {
                 system: system.to_string(),
                 messages: messages.to_vec(),
                 tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+                swarm_description: tools
+                    .iter()
+                    .find(|tool| tool.name == "swarm")
+                    .map(|tool| tool.description.clone()),
             });
         let (tx, rx) = tokio_mpsc::channel::<Result<StreamEvent>>(4);
         tokio::spawn(async move {
@@ -255,5 +260,140 @@ async fn plan_mode_guidance_survives_compacted_history() {
         !requests[1]
             .system
             .contains("permission mode has changed to Ask")
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_mode_guidance_is_in_system_field_and_rewrites_swarm_tool_description() {
+    use crate::protocol::PermissionMode;
+    use crate::tool::permission_gate::{self, PermissionConnection};
+
+    let _guard = crate::storage::lock_test_env();
+    let capture = SystemPromptCaptureProvider::default();
+    let requests = capture.requests.clone();
+    let provider: Arc<dyn Provider> = Arc::new(capture);
+    let registry = Registry::new(provider.clone()).await;
+    let mut agent = Agent::new(provider, registry);
+    let session_id = agent.session_id().to_owned();
+    agent.set_system_prompt("Follow repo conventions.");
+
+    let (tx, _rx) = tokio_mpsc::unbounded_channel();
+    let connection = Arc::new(PermissionConnection::new(tx.clone()));
+    connection.set_mode(PermissionMode::Orchestrator);
+    permission_gate::scope(&session_id, Some(connection.clone()), async {
+        agent
+            .run_once_streaming_mpsc(
+                "Implement the requested feature across backend and UI.",
+                Vec::new(),
+                None,
+                tx.clone(),
+            )
+            .await
+            .expect("streaming Orchestrator turn");
+        agent
+            .run_once_capture("Follow the active skill to refactor auth.")
+            .await
+            .expect("capture Orchestrator turn");
+
+        connection.set_mode(PermissionMode::Default);
+        agent
+            .run_once_streaming_mpsc("Summarize remaining follow-ups.", Vec::new(), None, tx)
+            .await
+            .expect("turn after leaving Orchestrator");
+    })
+    .await;
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[..2] {
+        assert_eq!(
+            request
+                .system
+                .matches("## Orchestrator Mode is active")
+                .count(),
+            1
+        );
+        assert!(request.system.ends_with("Follow repo conventions."));
+        assert!(request.system.contains("swarm coordinator"));
+        assert!(request.system.contains("action: \"spawn\""));
+        assert!(request.system.contains("active skill"));
+        assert!(request.tools.iter().any(|name| name == "swarm"));
+        assert!(request.tools.iter().any(|name| name == "read"));
+        assert!(!request.tools.iter().any(|name| name == "edit"));
+        assert!(!request.tools.iter().any(|name| name == "write"));
+        assert!(!request.tools.iter().any(|name| name == "bash"));
+        let swarm_desc = request
+            .swarm_description
+            .as_deref()
+            .expect("swarm tool must remain visible in Orchestrator mode");
+        assert!(
+            swarm_desc.starts_with("Orchestrator Mode is active:"),
+            "swarm tool description must override inline-edit guidance in Orchestrator mode: {swarm_desc}"
+        );
+        assert!(
+            !request.messages.iter().any(|message| {
+                let text = message_text(message);
+                text.contains("Permission mode is now Orchestrator")
+            }),
+            "Orchestrator guidance belongs in the system field, not duplicated as a one-time notice"
+        );
+    }
+    assert_eq!(requests[0].system, requests[1].system);
+    assert_eq!(requests[0].swarm_description, requests[1].swarm_description);
+
+    assert!(
+        requests[2]
+            .system
+            .contains("The engine reports Ask for this request.")
+    );
+    assert!(!requests[2].system.contains("## Orchestrator Mode is active"));
+    assert!(requests[2].tools.iter().any(|name| name == "bash"));
+    let normal_swarm_desc = requests[2]
+        .swarm_description
+        .as_deref()
+        .expect("swarm tool remains available in Ask mode");
+    assert!(!normal_swarm_desc.starts_with("Orchestrator Mode is active:"));
+}
+
+#[tokio::test]
+async fn orchestrator_mode_guidance_survives_compacted_history() {
+    use crate::protocol::PermissionMode;
+    use crate::tool::permission_gate::{self, PermissionConnection};
+
+    let _guard = crate::storage::lock_test_env();
+    let capture = SystemPromptCaptureProvider::default();
+    let requests = capture.requests.clone();
+    let provider: Arc<dyn Provider> = Arc::new(capture);
+    let registry = Registry::new(provider.clone()).await;
+    let mut agent = Agent::new(provider, registry);
+    let session_id = agent.session_id().to_owned();
+
+    let (tx, _rx) = tokio_mpsc::unbounded_channel();
+    let connection = Arc::new(PermissionConnection::new(tx.clone()));
+    connection.set_mode(PermissionMode::Orchestrator);
+    permission_gate::scope(&session_id, Some(connection), async {
+        agent
+            .run_once_capture("Delegate the refactor.")
+            .await
+            .unwrap();
+        agent
+            .apply_openai_native_compaction("compacted-orch-fixture".to_owned(), 1)
+            .unwrap();
+        agent
+            .run_once_streaming_mpsc("Continue coordinating workers.", Vec::new(), None, tx)
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].system, requests[1].system);
+    assert!(requests[1].system.contains("## Orchestrator Mode is active"));
+    assert!(
+        requests[1]
+            .swarm_description
+            .as_deref()
+            .is_some_and(|desc| desc.starts_with("Orchestrator Mode is active:"))
     );
 }
