@@ -1061,20 +1061,10 @@ impl App {
         let entry_count = entries.len();
         let route_count = cache.route_count;
         let model_count = cache.model_count;
-        self.inline_view_state = None;
-        self.inline_interactive_state = Some(InlineInteractiveState {
-            kind: PickerKind::Model,
-            filtered: (0..entry_count).collect(),
-            entries,
-            selected: 0,
-            column: 0,
-            filter: String::new(),
-            preview: false,
-        });
         if !preserve_input {
-            self.input.clear();
-            self.cursor_pos = 0;
+            self.inline_interactive_state = None;
         }
+        self.install_model_picker_entries(entries, preserve_input);
 
         if std::env::var("RAYU_LOG_MODEL_PICKER_TIMING").is_ok() {
             crate::logging::info(&format!(
@@ -2218,6 +2208,21 @@ impl App {
             } => (entries, model_count, routes),
         };
 
+        if cache_entries && Self::should_cache_model_picker_entries(model_count, routes.len()) {
+            self.model_picker_cache = Some(ModelPickerCache {
+                signature: cache_signature,
+                entries: entries.clone(),
+                route_count: routes.len(),
+                model_count,
+            });
+        } else {
+            self.model_picker_cache = None;
+        }
+        self.install_model_picker_entries(entries, preserve_input);
+        routes
+    }
+
+    fn install_model_picker_entries(&mut self, entries: Vec<PickerEntry>, preserve_input: bool) {
         let previous_picker = self.inline_interactive_state.as_ref().and_then(|picker| {
             if picker.kind == PickerKind::Model {
                 Some((
@@ -2233,23 +2238,8 @@ impl App {
                 None
             }
         });
-        let saved_input = if preserve_input {
-            Some((self.input.clone(), self.cursor_pos))
-        } else {
-            None
-        };
 
         self.inline_view_state = None;
-        if cache_entries && Self::should_cache_model_picker_entries(model_count, routes.len()) {
-            self.model_picker_cache = Some(ModelPickerCache {
-                signature: cache_signature,
-                entries: entries.clone(),
-                route_count: routes.len(),
-                model_count,
-            });
-        } else {
-            self.model_picker_cache = None;
-        }
         self.inline_interactive_state = Some(InlineInteractiveState {
             kind: PickerKind::Model,
             filtered: (0..entries.len()).collect(),
@@ -2276,14 +2266,10 @@ impl App {
             Self::apply_inline_interactive_filter(picker);
         }
 
-        if let Some((input, cursor_pos)) = saved_input {
-            self.input = input;
-            self.cursor_pos = cursor_pos;
-        } else {
+        if !preserve_input {
             self.input.clear();
             self.cursor_pos = 0;
         }
-        routes
     }
 
     pub(in crate::tui::app) fn debug_model_picker_live_json(

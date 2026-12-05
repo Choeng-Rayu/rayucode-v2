@@ -582,6 +582,17 @@ fn test_model_picker_reuses_cached_entries_until_invalidated() {
         "second open should reuse cached picker entries"
     );
 
+    app.inline_interactive_state = None;
+    app.set_input_for_test("/model counting-b");
+    app.sync_model_picker_preview_from_input();
+    assert!(app.inline_interactive_state.as_ref().unwrap().preview);
+    app.refresh_open_model_picker_after_catalog_update();
+    let picker = app.inline_interactive_state.as_ref().unwrap();
+    assert!(picker.preview, "a cached refresh must preserve preview mode");
+    assert_eq!(picker.filter, "counting-b");
+    assert_eq!(app.input(), "/model counting-b");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
     app.invalidate_model_picker_cache();
     app.open_model_picker();
     wait_for_model_picker_load(&mut app);
