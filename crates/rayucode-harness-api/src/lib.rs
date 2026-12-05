@@ -71,7 +71,8 @@ pub const API_VERSION_MAJOR: u32 = 1;
 ///   `external_sessions_antigravity`; session-scoped permission modes.
 /// - 18: `model_access_governance` capability; optional `ModelRouteInfo.access`
 ///   governance metadata and structured `ApiEvent::Error.{detail_code, model_code, request_url}`.
-pub const API_VERSION_MINOR: u32 = 18;
+/// - 19: `model_route_presentation` capability and optional model picker label/detail.
+pub const API_VERSION_MINOR: u32 = 19;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

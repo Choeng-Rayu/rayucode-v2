@@ -8,12 +8,13 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 18;
+export const API_VERSION_MINOR = 19;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
 export const FRAME_FIDELITY_CAPABILITY = "frame_fidelity_v1";
 export const MODEL_ACCESS_GOVERNANCE_CAPABILITY = "model_access_governance";
+export const MODEL_ROUTE_PRESENTATION_CAPABILITY = "model_route_presentation";
 /**
  * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
  * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
@@ -348,12 +349,19 @@ export interface ModelAccessInfo {
   request_url?: string;
 }
 
+export interface ModelRoutePresentation {
+  label: string;
+  detail: string;
+}
+
 export interface ModelRouteInfo {
   model: string;
   provider: string;
   api_method: string;
   available: boolean;
   detail: string;
+  /** Display-only metadata. Use model and route fields to select the model. */
+  presentation?: ModelRoutePresentation;
   usage?: ModelUsage;
   /** Reasoning effort stops supported by this route (excluding TUI-only `swarm*` sentinels). */
   supported_efforts?: string[];

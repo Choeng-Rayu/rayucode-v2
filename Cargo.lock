@@ -5768,6 +5768,7 @@ dependencies = [
  "rayucode-logging",
  "rayucode-message-types",
  "rayucode-schema-dialect",
+ "rayucode-session-types",
  "rayucode-usage-types",
  "reqwest",
  "serde",

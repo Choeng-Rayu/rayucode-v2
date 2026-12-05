@@ -76,6 +76,7 @@ fn new_login_account_entries() -> Vec<crate::tui::PickerEntry> {
                 provider: provider_id.to_string(),
                 api_method: "new account".to_string(),
                 available: true,
+                presentation: None,
                 detail: "Sign in with a new account label without replacing saved credentials"
                     .to_string(),
                 estimated_reference_cost_micros: None,
@@ -155,6 +156,7 @@ fn saved_login_entry(
             provider: provider_id.to_string(),
             api_method: "sign in again".to_string(),
             available: true,
+            presentation: None,
             detail: format!(
                 "Sign in again to {label} · {account_use} · {}{}",
                 if expired { "expired" } else { "valid" },

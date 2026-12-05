@@ -2992,6 +2992,31 @@ fn route_availability_changes_are_broadcast_without_polling() {
 }
 
 #[test]
+fn model_picker_presentation_reaches_runtime_info_with_the_original_identity() {
+    let mut state = state_with_session();
+    for label in ["Mini Max M4", "MiniMax M4"] {
+        let frames = state.legacy_event_to_api(&json!({
+            "type": "available_models_updated", "provider_model": "minimax-m4",
+            "available_models": ["minimax-m4"],
+            "available_model_routes": [{
+                "model": "minimax-m4", "provider": "Rayu", "api_method": "rayu",
+                "available": true, "detail": "legacy detail",
+                "presentation": {"label": label, "detail": "Credits x3 · 1M ctx"}
+            }]
+        }));
+        let ApiEvent::RuntimeInfo { routes, .. } = &frames[1].event else {
+            panic!("expected a runtime catalog update");
+        };
+        assert_eq!(routes[0].model, "minimax-m4");
+        assert_eq!(routes[0].api_method, "rayu");
+        assert_eq!(routes[0].detail, "legacy detail");
+        let presentation = routes[0].presentation.as_ref().unwrap();
+        assert_eq!(presentation.label, label);
+        assert_eq!(presentation.detail, "Credits x3 · 1M ctx");
+    }
+}
+
+#[test]
 fn reattaching_does_not_reuse_the_previous_sessions_catalog() {
     let mut state = state_with_session();
     state.legacy_event_to_api(&json!({

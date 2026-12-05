@@ -119,32 +119,45 @@ fn picker_entry_display_name(entry: &crate::tui::PickerEntry) -> String {
 fn picker_entry_pretty_name(entry: &crate::tui::PickerEntry) -> String {
     if !matches!(
         entry.action,
-        crate::tui::PickerAction::Model | crate::tui::PickerAction::AgentModelChoice { .. }
+        crate::tui::PickerAction::Model
+            | crate::tui::PickerAction::AgentModelChoice { .. }
+            | crate::tui::PickerAction::SubagentModelChoice { inherit: false }
     ) {
         return entry.name.clone();
     }
-    if entry.active_option().is_some_and(|option| {
-        option
-            .api_method
-            .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
-    }) {
-        return entry
-            .name
-            .strip_prefix("rayu:")
-            .unwrap_or(&entry.name)
-            .to_string();
+    let (base, suffix) = entry.model_name_and_effort_suffix();
+    if let Some(presentation) = entry.hosted_model_presentation() {
+        return format!("{}{suffix}", presentation.label);
     }
-    let (base, suffix) = match entry.effort.as_deref() {
-        Some(_) => match entry.name.rsplit_once(" (") {
-            Some((base, rest)) => (base, format!(" ({rest}")),
-            None => (entry.name.as_str(), String::new()),
-        },
-        None => (entry.name.as_str(), String::new()),
-    };
     match crate::tui::app::helpers::model_names::pretty_known_model_family(base) {
         Some(pretty) => format!("{pretty}{suffix}"),
         None => entry.name.clone(),
     }
+}
+
+fn hosted_model_row(
+    entry: &crate::tui::PickerEntry,
+    title_style: Style,
+    detail_style: Style,
+) -> Option<Vec<Span<'static>>> {
+    let presentation = entry.hosted_model_presentation()?;
+    let mut spans = vec![Span::styled(picker_entry_display_name(entry), title_style)];
+    if entry.is_current {
+        spans.push(Span::styled(" current", detail_style));
+    }
+    if entry.option_count() > 1 {
+        spans.push(Span::styled(
+            format!(" · Hosted ({} routes)", entry.option_count()),
+            detail_style,
+        ));
+    }
+    if let Some(detail) = route_detail_display_text(
+        &presentation.detail,
+        entry.active_option().is_some_and(|route| !route.available),
+    ) {
+        spans.push(Span::styled(format!(" · {detail}"), detail_style));
+    }
+    Some(spans)
 }
 
 fn picker_row_marker(is_row_selected: bool, unavailable: bool, limited: bool) -> &'static str {
@@ -186,14 +199,18 @@ fn route_detail_is_limited(detail: &str) -> bool {
 
 fn selected_route_notice_text(
     picker: &crate::tui::InlineInteractiveState,
-    route: Option<&crate::tui::PickerOption>,
+    entry: &crate::tui::PickerEntry,
 ) -> Option<(String, bool)> {
     if picker.kind != crate::tui::PickerKind::Model {
         return None;
     }
-    let route = route?;
+    let route = entry.active_option()?;
     let unavailable = !route.available;
-    let detail = route_detail_display_text(&route.detail, unavailable)?;
+    let hosted = entry.hosted_model_presentation();
+    let detail = hosted
+        .as_ref()
+        .map_or(route.detail.as_str(), |p| p.detail.as_str());
+    let detail = route_detail_display_text(detail, unavailable)?;
     if unavailable {
         return Some((format!("× {}", detail), true));
     }
@@ -395,9 +412,17 @@ fn picker_render_width(picker: &crate::tui::InlineInteractiveState, max_width: u
     let mut max_provider_len = display_width(picker.secondary_label(is_preview));
     let mut max_via_len = display_width(picker.tertiary_label());
     let mut max_detail_len = 0usize;
+    let mut max_hosted_width = 0;
+    let mut has_other_rows = false;
 
     for &fi in picker.filtered.iter().take(WIDTH_SCAN_LIMIT) {
         let entry = &picker.entries[fi];
+        if let Some(spans) = hosted_model_row(entry, Style::default(), Style::default()) {
+            max_hosted_width = max_hosted_width
+                .max(marker_width + spans.iter().map(|span| span.width()).sum::<usize>());
+            continue;
+        }
+        has_other_rows = true;
         max_model_len = max_model_len.max(display_width(picker_entry_display_name(entry).as_str()));
         if let Some(route) = entry.active_option() {
             let provider_label = route_provider_display(&route.provider, &route.api_method);
@@ -412,6 +437,9 @@ fn picker_render_width(picker: &crate::tui::InlineInteractiveState, max_width: u
                 max_detail_len = max_detail_len.max(display_width(detail_text.as_str()));
             }
         }
+    }
+    if max_hosted_width > 0 && !has_other_rows {
+        return max_hosted_width.max(28).min(max_width);
     }
 
     let mut provider_width = max_provider_len + 1;
@@ -451,9 +479,12 @@ fn picker_render_width(picker: &crate::tui::InlineInteractiveState, max_width: u
         // Reserve room for `  <detail>` (including the minimum column floors
         // used by `draw_inline_interactive` for provider/via) up to `max_width`.
         let draw_base = marker_width + provider_width.max(8) + via_width.max(6) + model_width;
-        draw_base.saturating_add(2 + max_detail_len).min(max_width)
+        draw_base
+            .saturating_add(2 + max_detail_len)
+            .max(max_hosted_width)
+            .min(max_width)
     } else {
-        base
+        base.max(max_hosted_width).min(max_width)
     }
 }
 
@@ -495,7 +526,7 @@ pub(super) fn model_suggestion_lines(
     }
     let selected = picker.selected.min(picker.filtered.len() - 1);
     let selected_entry = &picker.entries[picker.filtered[selected]];
-    let notice = selected_route_notice_text(picker, selected_entry.active_option());
+    let notice = selected_route_notice_text(picker, selected_entry);
     let hint = model_picker_top_hint(picker);
     let hint_rows = usize::from(available_rows > 1);
     let notice_rows = usize::from(notice.is_some() && available_rows > hint_rows + 1);
@@ -509,6 +540,9 @@ pub(super) fn model_suggestion_lines(
     let mut provider_width = 0;
     for &index in &picker.filtered[start..start + visible] {
         let entry = &picker.entries[index];
+        if entry.is_hosted_model() {
+            continue;
+        }
         model_width = model_width.max(
             display_width(&picker_entry_display_name(entry))
                 + if entry.is_current {
@@ -535,52 +569,51 @@ pub(super) fn model_suggestion_lines(
         } else {
             Style::default().fg(dim_color())
         };
-        let mut spans = vec![Span::styled(
-            format!(
-                "{} {}",
-                picker_row_marker(row == selected, unavailable, limited),
-                picker_entry_display_name(entry)
-            ),
-            style,
-        )];
-        if entry.is_current {
-            spans.push(Span::styled(" current", dim));
-        }
-        if let Some(route) = route {
-            let route_style = if row == selected { style } else { dim };
-            let name_width = display_width(&picker_entry_display_name(entry))
-                + if entry.is_current {
-                    " current".len()
-                } else {
-                    0
-                };
-            spans.push(Span::raw(" ".repeat(model_width - name_width)));
-            spans.push(Span::styled(
-                format!(
-                    "  {}",
-                    pad_left_display(
-                        &route_provider_display(&route.provider, &route.api_method),
-                        provider_width,
-                    )
-                ),
-                if row == selected && !picker.preview && picker.column == 1 {
-                    route_style.bold().underlined()
-                } else {
-                    route_style
-                },
-            ));
-            spans.push(Span::styled(" · ", dim));
-            spans.push(Span::styled(
-                route_method_display(route),
-                if row == selected && !picker.preview && picker.column == 2 {
-                    route_style.bold().underlined()
-                } else {
-                    route_style
-                },
-            ));
-            if let Some(detail_text) = route_detail_display_text(&route.detail, unavailable) {
+        let marker = picker_row_marker(row == selected, unavailable, limited);
+        let mut spans = vec![Span::styled(format!("{marker} "), style)];
+        if let Some(hosted) = hosted_model_row(entry, style, dim) {
+            spans.extend(hosted);
+        } else {
+            spans.push(Span::styled(picker_entry_display_name(entry), style));
+            if entry.is_current {
+                spans.push(Span::styled(" current", dim));
+            }
+            if let Some(route) = route {
+                let route_style = if row == selected { style } else { dim };
+                let name_width = display_width(&picker_entry_display_name(entry))
+                    + if entry.is_current {
+                        " current".len()
+                    } else {
+                        0
+                    };
+                spans.push(Span::raw(" ".repeat(model_width - name_width)));
+                spans.push(Span::styled(
+                    format!(
+                        "  {}",
+                        pad_left_display(
+                            &route_provider_display(&route.provider, &route.api_method),
+                            provider_width,
+                        )
+                    ),
+                    if row == selected && !picker.preview && picker.column == 1 {
+                        route_style.bold().underlined()
+                    } else {
+                        route_style
+                    },
+                ));
                 spans.push(Span::styled(" · ", dim));
-                spans.push(Span::styled(detail_text, dim));
+                spans.push(Span::styled(
+                    route_method_display(route),
+                    if row == selected && !picker.preview && picker.column == 2 {
+                        route_style.bold().underlined()
+                    } else {
+                        route_style
+                    },
+                ));
+                if let Some(detail_text) = route_detail_display_text(&route.detail, unavailable) {
+                    spans.push(Span::styled(" · ", dim));
+                    spans.push(Span::styled(detail_text, dim));
+                }
             }
         }
         if row == start && start > 0 {
@@ -665,6 +698,11 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
     let is_preview = picker.preview;
     let is_account_picker = picker.uses_compact_navigation();
     let is_usage_picker = picker.kind == crate::tui::PickerKind::Usage;
+    let hosted_only = !picker.filtered.is_empty()
+        && picker
+            .filtered
+            .iter()
+            .all(|&index| picker.entries[index].is_hosted_model());
 
     let col_focus_style = Style::default().fg(accent_color()).bold();
     let col_dim_style = Style::default().fg(dim_color());
@@ -788,7 +826,9 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
     };
 
     let (col_labels, col_logical) = picker.header_layout(is_preview);
-    let col_widths: [usize; 3] = if is_account_picker {
+    let col_widths: [usize; 3] = if hosted_only {
+        [display_width(picker.primary_label()) + 1, 0, 0]
+    } else if is_account_picker {
         [account_title_width, account_state_width, 0]
     } else if is_preview {
         [provider_width, model_width, via_width]
@@ -798,7 +838,11 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
 
     let mut header_spans: Vec<Span> = Vec::new();
 
-    let first_label = col_labels[0];
+    let first_label = if hosted_only {
+        picker.primary_label()
+    } else {
+        col_labels[0]
+    };
     let first_w = marker_width + col_widths[0];
     let first_style = if col_logical[0] == col {
         col_focus_style
@@ -817,23 +861,25 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
     } else {
         col_dim_style
     };
-    header_spans.push(Span::styled(
-        if is_preview {
-            format!(" {:<w$}", second_label, w = second_w.saturating_sub(1))
-        } else {
-            format!("{:<w$}", second_label, w = second_w)
-        },
-        second_style,
-    ));
+    if !hosted_only {
+        header_spans.push(Span::styled(
+            if is_preview {
+                format!(" {:<w$}", second_label, w = second_w.saturating_sub(1))
+            } else {
+                format!("{:<w$}", second_label, w = second_w)
+            },
+            second_style,
+        ));
 
-    if !is_account_picker {
-        let third_label = col_labels[2];
-        let third_style = if col_logical[2] == col {
-            col_focus_style
-        } else {
-            col_dim_style
-        };
-        header_spans.push(Span::styled(format!(" {}", third_label), third_style));
+        if !is_account_picker {
+            let third_label = col_labels[2];
+            let third_style = if col_logical[2] == col {
+                col_focus_style
+            } else {
+                col_dim_style
+            };
+            header_spans.push(Span::styled(format!(" {}", third_label), third_style));
+        }
     }
 
     let mut meta_parts = String::new();
@@ -877,7 +923,7 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         .filtered
         .get(selected)
         .and_then(|entry_idx| picker.entries.get(*entry_idx))
-        .and_then(|entry| selected_route_notice_text(picker, entry.active_option()));
+        .and_then(|entry| selected_route_notice_text(picker, entry));
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(header_spans));
@@ -1061,6 +1107,15 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
             }
 
             lines.push(Line::from(spans));
+            continue;
+        }
+
+        if let Some(hosted) = hosted_model_row(entry, primary_style, col_dim_style) {
+            spans.extend(hosted);
+            lines.push(rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+                &Line::from(spans),
+                width,
+            ));
             continue;
         }
 

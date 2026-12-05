@@ -983,6 +983,8 @@ impl ModelAccessMetadata {
     }
 }
 
+pub use rayucode_session_types::ModelRoutePresentation;
+
 /// A single route to access a model: model + provider + API method
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelRoute {
@@ -991,6 +993,8 @@ pub struct ModelRoute {
     pub api_method: String,
     pub available: bool,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<ModelRoutePresentation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cheapness: Option<RouteCheapnessEstimate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

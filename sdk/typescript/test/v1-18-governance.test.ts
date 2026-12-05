@@ -4,14 +4,15 @@ import {
   API_VERSION_MAJOR,
   API_VERSION_MINOR,
   MODEL_ACCESS_GOVERNANCE_CAPABILITY,
+  MODEL_ROUTE_PRESENTATION_CAPABILITY,
   type ApiEvent,
   type ModelRouteInfo,
 } from "../dist/index.js";
 
 describe("v1.18 model access governance contract", () => {
-  it("exports API_VERSION_MINOR = 18 and capability constant", () => {
+  it("keeps the v1.18 capability after newer API minor releases", () => {
     assert.equal(API_VERSION_MAJOR, 1);
-    assert.equal(API_VERSION_MINOR, 18);
+    assert.ok(API_VERSION_MINOR >= 18);
     assert.equal(MODEL_ACCESS_GOVERNANCE_CAPABILITY, "model_access_governance");
   });
 
@@ -42,5 +43,22 @@ describe("v1.18 model access governance contract", () => {
     assert.equal(route.access?.requires_policy, true);
     assert.equal(ev.ev, "error");
     assert.equal(ev.detail_code, "model_access_request_required");
+  });
+});
+
+describe("v1.19 model picker presentation contract", () => {
+  it("exposes display metadata alongside the original model identity", () => {
+    assert.equal(API_VERSION_MINOR, 19);
+    assert.equal(MODEL_ROUTE_PRESENTATION_CAPABILITY, "model_route_presentation");
+    const route: ModelRouteInfo = {
+      model: "minimax-m4",
+      provider: "Rayu",
+      api_method: "rayu",
+      available: true,
+      detail: "Credits x3 · rayu-hosted · Mini Max M4 · 1M ctx",
+      presentation: { label: "Mini Max M4", detail: "Credits x3 · 1M ctx" },
+    };
+    assert.equal(route.model, "minimax-m4");
+    assert.equal(route.presentation?.label, "Mini Max M4");
   });
 });

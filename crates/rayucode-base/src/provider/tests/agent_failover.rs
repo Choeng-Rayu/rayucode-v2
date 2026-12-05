@@ -457,6 +457,7 @@ fn agent_failover_pool_order_beats_global_model_quality_and_configured_identity(
                     provider: "Anthropic".into(),
                     api_method: "anthropic-api-key".into(),
                     available: true,
+                    presentation: None,
                     detail: String::new(),
                     usage: None,
                     cheapness: None,

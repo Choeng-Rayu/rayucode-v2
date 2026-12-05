@@ -45,6 +45,7 @@ pub(super) async fn connection_presence_pong(
             "permission_modes".into(),
             "global_runtime_commands".into(),
             "exact_session_fork".into(),
+            rayucode_session_types::MODEL_ROUTE_PRESENTATION_CAPABILITY.into(),
             crate::telegram_remote::DAEMON_CAPABILITY.into(),
         ],
         user_connected_session_ids: Some(user_connected_session_ids),

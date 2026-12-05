@@ -3928,6 +3928,8 @@ impl BridgeState {
                         provider: route["provider"].as_str()?.to_string(),
                         api_method: route["api_method"].as_str()?.to_string(),
                         available: route["available"].as_bool().unwrap_or(false),
+                        presentation: serde_json::from_value(route["presentation"].clone())
+                            .unwrap_or(None),
                         detail: route["detail"].as_str().unwrap_or("").to_string(),
                         usage: serde_json::from_value(route["usage"].clone()).unwrap_or(None),
                         supported_efforts: Vec::new(),

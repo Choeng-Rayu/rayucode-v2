@@ -562,6 +562,7 @@ fn test_guardrail_reroute_prefers_native_anthropic_route() {
             provider: "OpenRouter".to_string(),
             api_method: "openrouter".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,

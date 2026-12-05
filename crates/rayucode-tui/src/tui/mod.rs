@@ -1963,9 +1963,15 @@ impl PickerKind {
                 let detail = route.map(|option| option.detail.as_str()).unwrap_or("");
                 // Include the pretty name so a query like "opus 4.8" matches
                 // the row even though the underlying id is `claude-opus-4-8`.
-                let pretty =
-                    crate::tui::app::helpers::model_names::pretty_known_model_family(&entry.name)
-                        .unwrap_or_default();
+                let pretty = entry.hosted_model_presentation().map_or_else(
+                    || {
+                        crate::tui::app::helpers::model_names::pretty_known_model_family(
+                            &entry.name,
+                        )
+                        .unwrap_or_default()
+                    },
+                    |presentation| presentation.label.clone(),
+                );
                 format!(
                     "{} {} {} {} {}",
                     entry.name, pretty, provider, method, detail
@@ -2299,6 +2305,45 @@ pub struct PickerEntry {
 }
 
 impl PickerEntry {
+    fn model_name_and_effort_suffix(&self) -> (&str, &str) {
+        let suffix_start = self
+            .effort
+            .as_ref()
+            .and_then(|_| self.name.rfind(" ("))
+            .unwrap_or(self.name.len());
+        self.name.split_at(suffix_start)
+    }
+
+    pub fn is_hosted_model(&self) -> bool {
+        matches!(
+            self.action,
+            PickerAction::Model
+                | PickerAction::AgentModelChoice { .. }
+                | PickerAction::SubagentModelChoice { inherit: false }
+        ) && self.active_option().is_some_and(|route| {
+            route
+                .api_method
+                .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+        })
+    }
+
+    pub fn hosted_model_presentation(
+        &self,
+    ) -> Option<std::borrow::Cow<'_, rayucode_session_types::ModelRoutePresentation>> {
+        use std::borrow::Cow;
+        if !self.is_hosted_model() {
+            return None;
+        }
+        let route = self.active_option()?;
+        if let Some(presentation) = &route.presentation {
+            return Some(Cow::Borrowed(presentation));
+        }
+        let (id, _) = self.model_name_and_effort_suffix();
+        Some(Cow::Owned(
+            rayucode_session_types::ModelRoutePresentation::from_legacy_rayu(id, &route.detail),
+        ))
+    }
+
     pub fn account_pool_key(&self) -> Option<String> {
         match &self.action {
             PickerAction::Account(AccountPickerAction::Switch { provider_id, label }) => Some(
@@ -2355,6 +2400,7 @@ pub struct PickerOption {
     pub api_method: String,
     pub available: bool,
     pub detail: String,
+    pub presentation: Option<rayucode_session_types::ModelRoutePresentation>,
     pub estimated_reference_cost_micros: Option<u64>,
     pub access: Option<rayucode_provider_core::ModelAccessMetadata>,
 }

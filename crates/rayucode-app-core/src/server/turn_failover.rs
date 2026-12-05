@@ -418,6 +418,7 @@ mod tests {
                 provider: "OpenAI".into(),
                 api_method: "openai-api".into(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 cheapness: None,
                 usage: None,

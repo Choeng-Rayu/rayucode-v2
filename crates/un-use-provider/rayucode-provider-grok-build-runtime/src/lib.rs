@@ -226,6 +226,7 @@ impl Provider for GrokBuildProvider {
                 provider: "Grok Build".to_string(),
                 api_method: ROUTE_API_METHOD.to_string(),
                 available: true,
+                presentation: None,
                 detail: "Grok Build subscription via the Grok CLI chat proxy (HTTPS)".to_string(),
                 usage: None,
                 cheapness: None,

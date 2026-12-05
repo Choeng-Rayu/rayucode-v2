@@ -892,6 +892,7 @@ impl Provider for StubExternalRuntime {
                 provider: self.provider_label.to_string(),
                 api_method: self.api_method.to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,

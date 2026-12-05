@@ -29,6 +29,7 @@ fn catalog_dedup_key_ignores_age_drift_but_keeps_real_changes() {
         provider: "OpenRouter".to_string(),
         api_method: "openrouter".to_string(),
         available: true,
+        presentation: None,
         detail: detail.to_string(),
         usage: None,
         cheapness: None,
@@ -66,6 +67,35 @@ fn age_normalization_handles_trailing_digits_and_unicode() {
 }
 
 #[test]
+fn catalog_update_is_sent_when_only_the_model_label_changes() {
+    let mut event = ServerEvent::AvailableModelsUpdated {
+        provider_name: Some("Rayu".into()),
+        provider_model: Some("minimax-m4".into()),
+        available_models: vec!["minimax-m4".into()],
+        available_model_routes: vec![crate::provider::ModelRoute {
+            model: "minimax-m4".into(),
+            provider: "Rayu".into(),
+            api_method: "rayu".into(),
+            available: true,
+            detail: "rayu-hosted".into(),
+            presentation: Some(rayucode_session_types::ModelRoutePresentation {
+                label: "Mini Max M4".into(),
+                detail: "1M ctx".into(),
+            }),
+            usage: None,
+            cheapness: None,
+            access: None,
+        }],
+    };
+    let baseline = available_models_dedup_key(&event);
+    let ServerEvent::AvailableModelsUpdated { available_model_routes, .. } = &mut event else {
+        unreachable!();
+    };
+    available_model_routes[0].presentation.as_mut().unwrap().label = "MiniMax M4".into();
+    assert_ne!(baseline, available_models_dedup_key(&event));
+}
+
+#[test]
 fn age_normalization_handles_long_non_age_digit_runs() {
     let digits = "1234567890".repeat(10_000);
     assert_eq!(strip_relative_age_text(&digits), digits);
@@ -87,6 +117,7 @@ fn catalog_dedup_keeps_model_and_auth_route_changes() {
             provider: "test 12m ago".into(),
             api_method: "oauth".into(),
             available: true,
+            presentation: None,
             detail: "cached 12m ago".into(),
             usage: None,
             cheapness: None,

@@ -14,6 +14,7 @@ fn remote_model_picker_preview_state() -> crate::tui::InlineInteractiveState {
                 provider: "OpenAI".to_string(),
                 api_method: "openai-api".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 estimated_reference_cost_micros: None,
                 access: None,

@@ -1023,6 +1023,7 @@ impl Provider for GeminiProvider {
                 provider: "Gemini".to_string(),
                 api_method: "code-assist-oauth".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,

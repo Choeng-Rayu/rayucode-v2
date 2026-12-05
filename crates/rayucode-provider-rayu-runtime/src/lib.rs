@@ -268,7 +268,9 @@ impl RayuProvider {
                     retry_after.map(|r| r.remaining()),
                 )
             {
-                return Err(retry::CapacityError::new(gateway_error.to_string(), retry_after).into());
+                return Err(
+                    retry::CapacityError::new(gateway_error.to_string(), retry_after).into(),
+                );
             }
             if should_retry
                 && retry::is_transient_gateway_status(status.as_u16(), &gateway_error.parsed)
@@ -279,7 +281,12 @@ impl RayuProvider {
         }
         let trace = sse::ResponseTrace::from_response(&response, request_id);
         rayucode_base::logging::debug(&format!("Rayu gateway stream opened: {}", trace.describe()));
-        Ok(sse::stream_events(response, trace, idle_timeout, Some(model)))
+        Ok(sse::stream_events(
+            response,
+            trace,
+            idle_timeout,
+            Some(model),
+        ))
     }
 
     /// One full attempt: send, and on a 401 before output refresh the JWT and
@@ -292,9 +299,9 @@ impl RayuProvider {
         system_dynamic: Arc<String>,
         logical_request_id: Arc<String>,
     ) -> Result<EventStream> {
-        let credential = rayucode_base::rayu::gateway_credential()
-            .await
-            .context("No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY")?;
+        let credential = rayucode_base::rayu::gateway_credential().await.context(
+            "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY",
+        )?;
         let auth_kind = rayucode_base::rayu::RayuAuthKind::from_credential(&credential);
         let first = self
             .complete_once(
@@ -581,9 +588,10 @@ fn format_context_tokens(ctx: u64) -> String {
     }
 }
 
-/// Formats Rayu hosted model metadata to match `rayu-cli`
-/// (e.g. `Credits x0.5(discount 30%) · rayu-hosted · DeepSeek-V4.1-flash:lastest · 1M ctx`).
-fn format_rayu_route_detail(model: &catalog::RayuCatalogModel) -> String {
+/// Build the legacy detail and the picker copy from the same catalog fields.
+fn format_rayu_route_details(
+    model: &catalog::RayuCatalogModel,
+) -> (String, rayucode_provider_core::ModelRoutePresentation) {
     let mut parts = Vec::new();
     if let Some(desc) = model
         .description
@@ -591,44 +599,58 @@ fn format_rayu_route_detail(model: &catalog::RayuCatalogModel) -> String {
         .filter(|s| !s.trim().is_empty())
     {
         parts.push(desc.trim().to_string());
-    } else if let Some(mult) = model.credit_multiplier.filter(|m| m.is_finite() && *m > 0.0) {
+    } else if let Some(mult) = model
+        .credit_multiplier
+        .filter(|m| m.is_finite() && *m > 0.0)
+    {
         parts.push(format!("Credits x{}", format_credit_multiplier(mult)));
     }
-    parts.push("rayu-hosted".to_string());
-    if let Some(label) = model.label.as_deref().filter(|s| !s.trim().is_empty()) {
-        parts.push(label.trim().to_string());
-    }
+    let label = model
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut legacy = parts.clone();
+    legacy.push("rayu-hosted".to_string());
+    legacy.extend(label.map(str::to_string));
     if let Some(ctx) = model
         .context_window
         .or(model.max_input_tokens)
         .filter(|w| *w > 0)
     {
-        parts.push(format_context_tokens(ctx));
+        let context = format_context_tokens(ctx);
+        legacy.push(context.clone());
+        parts.push(context);
     }
     if model.supports_tools == Some(false) {
+        legacy.push("no tools".to_string());
         parts.push("no tools".to_string());
     }
     let mut detail = parts.join(" · ");
+    let mut legacy = legacy.join(" · ");
     if !model.usable {
-        match model.access_status.as_deref() {
+        let status = match model.access_status.as_deref() {
             Some("request_required") | Some("request_rejected") => {
-                detail.push_str(" (no permission — request RayuCode team)");
+                "(no permission — request RayuCode team)"
             }
-            Some("request_pending") => {
-                detail.push_str(" (access request pending RayuCode team review)");
-            }
-            Some("policy_acceptance_required") => {
-                detail.push_str(" (accept Terms & Conditions before first use)");
-            }
+            Some("request_pending") => "(access request pending RayuCode team review)",
+            Some("policy_acceptance_required") => "(accept Terms & Conditions before first use)",
             Some("permission_required") | Some("denied") => {
-                detail.push_str(" (no permission — contact RayuCode team)");
+                "(no permission — contact RayuCode team)"
             }
-            _ => {
-                detail.push_str(" (visible, not included in your plan)");
+            _ => "(visible, not included in your plan)",
+        };
+        for text in [&mut legacy, &mut detail] {
+            if !text.is_empty() {
+                text.push(' ');
             }
+            text.push_str(status);
         }
     }
-    detail
+    (
+        legacy,
+        rayucode_provider_core::ModelRoutePresentation::rayu(&model.id, label, &detail),
+    )
 }
 
 impl Default for RayuProvider {
@@ -717,13 +739,10 @@ fn is_unauthorized_text(text: &str) -> bool {
 }
 
 fn is_unauthorized_error(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|e| {
-            e.downcast_ref::<rayucode_base::rayu::RayuGatewayError>()
-                .is_some_and(rayucode_base::rayu::RayuGatewayError::is_unauthorized)
-        })
-        || is_unauthorized_text(&format!("{error:#}"))
+    error.chain().any(|e| {
+        e.downcast_ref::<rayucode_base::rayu::RayuGatewayError>()
+            .is_some_and(rayucode_base::rayu::RayuGatewayError::is_unauthorized)
+    }) || is_unauthorized_text(&format!("{error:#}"))
 }
 
 fn is_unauthorized_item(item: &Result<StreamEvent>) -> bool {
@@ -919,7 +938,7 @@ impl Provider for RayuProvider {
             .models
             .into_iter()
             .map(|model| {
-                let detail = format_rayu_route_detail(&model);
+                let (detail, presentation) = format_rayu_route_details(&model);
                 let access = rayucode_provider_core::ModelAccessMetadata {
                     access_mode: model.access_mode,
                     access_status: model.access_status,
@@ -929,6 +948,7 @@ impl Provider for RayuProvider {
                     request_url: model.request_url,
                 };
                 ModelRoute {
+                    presentation: Some(presentation),
                     detail,
                     model: model.id,
                     provider: rayucode_base::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),

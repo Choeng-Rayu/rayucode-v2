@@ -668,6 +668,7 @@ mod tests {
             provider: provider.to_string(),
             api_method: api_method.to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             supported_efforts: Vec::new(),

@@ -518,6 +518,7 @@ fn model_switch_preserves_identity_and_catalog_events_around_the_reply() {
                     provider: "openai-api".into(),
                     api_method: "responses".into(),
                     available: true,
+                    presentation: None,
                     detail: "ready".into(),
                     supported_efforts: Vec::new(),
                     default_effort: None,

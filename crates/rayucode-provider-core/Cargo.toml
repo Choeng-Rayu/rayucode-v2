@@ -19,6 +19,7 @@ futures = "0.3"
 httpdate = "1"
 rayucode-logging = { path = "../rayucode-logging" }
 rayucode-schema-dialect = { path = "../rayucode-schema-dialect" }
+rayucode-session-types = { path = "../rayucode-session-types" }
 rayucode-message-types = { path = "../rayucode-message-types" }
 rayucode-usage-types = { path = "../rayucode-usage-types" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "charset", "http2", "system-proxy", "rustls-tls", "rustls-tls-native-roots"] }

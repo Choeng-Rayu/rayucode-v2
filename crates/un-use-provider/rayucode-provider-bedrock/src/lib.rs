@@ -1453,6 +1453,7 @@ impl Provider for BedrockProvider {
                     provider: "AWS Bedrock".to_string(),
                     api_method: "bedrock".to_string(),
                     available: !is_legacy && !missing_required_profile,
+                    presentation: None,
                     detail: if is_legacy {
                         "legacy Bedrock model; choose an active model or inference profile"
                             .to_string()

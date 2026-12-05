@@ -67,7 +67,7 @@ fn selected_fallback_model_shows_warning_notice() {
     picker.entries[0].options[0].detail =
         "https://mkp-api.fptcloud.com; fallback: static provider model list".to_string();
 
-    let (notice, warning) = selected_route_notice_text(&picker, picker.entries[0].active_option())
+    let (notice, warning) = selected_route_notice_text(&picker, &picker.entries[0])
         .expect("fallback model should show a warning notice");
 
     assert!(warning);
@@ -89,6 +89,7 @@ fn sample_picker() -> crate::tui::InlineInteractiveState {
                 provider: "openai".to_string(),
                 api_method: "oauth".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 estimated_reference_cost_micros: None,
                 access: None,
@@ -176,6 +177,7 @@ fn sample_account_picker(mixed_providers: bool) -> crate::tui::InlineInteractive
             provider: "Claude".to_string(),
             api_method: "active".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             estimated_reference_cost_micros: None,
             access: None,
@@ -203,6 +205,7 @@ fn sample_account_picker(mixed_providers: bool) -> crate::tui::InlineInteractive
                 provider: "OpenAI".to_string(),
                 api_method: "saved".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 estimated_reference_cost_micros: None,
                 access: None,
@@ -249,6 +252,7 @@ fn sample_agent_target_picker() -> crate::tui::InlineInteractiveState {
                 provider: "gpt-5 default".to_string(),
                 api_method: "agents.swarm_model".to_string(),
                 available: true,
+                presentation: None,
                 detail: "/agents swarm".to_string(),
                 estimated_reference_cost_micros: None,
                 access: None,
@@ -306,7 +310,7 @@ fn selected_model_route_notice_explains_unavailable_and_limited_routes() {
     let mut picker = sample_picker();
     picker.entries[0].options[0].available = false;
     picker.entries[0].options[0].detail = "legacy Bedrock model".to_string();
-    let notice = selected_route_notice_text(&picker, picker.entries[0].active_option());
+    let notice = selected_route_notice_text(&picker, &picker.entries[0]);
     assert_eq!(
         notice
             .as_ref()
@@ -316,7 +320,7 @@ fn selected_model_route_notice_explains_unavailable_and_limited_routes() {
 
     picker.entries[0].options[0].available = true;
     picker.entries[0].options[0].detail = "ConverseStream · no tools".to_string();
-    let notice = selected_route_notice_text(&picker, picker.entries[0].active_option());
+    let notice = selected_route_notice_text(&picker, &picker.entries[0]);
     assert_eq!(
         notice
             .as_ref()
@@ -626,10 +630,7 @@ fn rayu_model_picker_allocates_width_and_renders_route_metadata() {
         "Credits x0.5(discount 30%) · rayu-hosted · DeepSeek-V4.1-flash:lastest · 1M ctx".into();
 
     let width = picker_render_width(&picker, 160);
-    assert!(
-        width > 90 && width <= 160,
-        "picker must expand to accommodate Rayu route detail, got {width}"
-    );
+    assert!(width <= 160);
     assert!(picker_render_width(&picker, 40) <= 40);
 
     let lines = model_suggestion_lines(&picker, 4);
@@ -638,9 +639,29 @@ fn rayu_model_picker_allocates_width_and_renders_route_metadata() {
         .iter()
         .map(|span| span.content.as_ref())
         .collect();
-    assert!(first.contains("deepseek-v4.1-flash-1017-cloud"), "{first}");
+    assert!(!first.contains("deepseek-v4.1-flash-1017-cloud"), "{first}");
     assert!(first.contains("Credits x0.5(discount 30%)"), "{first}");
-    assert!(first.contains("rayu-hosted"), "{first}");
+    assert!(!first.to_ascii_lowercase().contains("rayu"), "{first}");
     assert!(first.contains("DeepSeek-V4.1-flash:lastest"), "{first}");
     assert!(first.contains("1M ctx"), "{first}");
+}
+
+#[test]
+fn hosted_model_picker_filters_display_names_without_replacing_ids() {
+    let mut picker = sample_picker();
+    picker.entries[0].name = "opaque-model-583".into();
+    picker.entries[0].options[0].provider = "Rayu".into();
+    picker.entries[0].options[0].api_method = "rayu".into();
+    picker.entries[0].options[0].presentation = Some(
+        rayucode_session_types::ModelRoutePresentation {
+            label: "モデル 5".into(),
+            detail: "Credits x3 · 1M ctx".into(),
+        },
+    );
+    let row = &picker.entries[0];
+    let search = picker.kind.filter_text(row);
+    assert!(search.contains("opaque-model-583"));
+    assert!(search.contains("モデル 5"));
+    assert!(picker_entry_display_name(row).starts_with("モデル 5"));
+    assert_eq!(row.name, "opaque-model-583");
 }

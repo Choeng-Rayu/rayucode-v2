@@ -671,6 +671,7 @@ impl Provider for OpenRouterProvider {
                     provider: provider_label.clone(),
                     api_method: api_method.clone(),
                     available: true,
+                    presentation: None,
                     detail: route_detail,
                     usage: None,
                     cheapness: None,

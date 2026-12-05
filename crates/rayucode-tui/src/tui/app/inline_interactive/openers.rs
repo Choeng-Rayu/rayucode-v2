@@ -51,6 +51,7 @@ impl App {
                     provider: summary,
                     api_method: agent_model_target_config_path(target).to_string(),
                     available: true,
+                    presentation: None,
                     detail: if target == AgentModelTarget::Swarm {
                         "/agents swarm · routing: /swarm-prompt".to_string()
                     } else if target == AgentModelTarget::Memory {
@@ -143,6 +144,7 @@ impl App {
                                 api_method: if any_rayu { "logout" } else { "signed out" }
                                     .to_string(),
                                 available: true,
+                                presentation: None,
                                 detail: "Clear Rayu account session, saved API key, and cached catalogs"
                                     .to_string(),
                                 estimated_reference_cost_micros: None,
@@ -168,6 +170,7 @@ impl App {
                                 api_method: if has_rayu_session { "active" } else { "setup" }
                                     .to_string(),
                                 available: true,
+                                presentation: None,
                                 detail: if has_rayu_session {
                                     format!(
                                         "Rayu account session (`{}`) · Sign in or switch Rayu account in browser",
@@ -215,6 +218,7 @@ impl App {
                         provider: provider.auth_kind.label().to_string(),
                         api_method: state_label.to_string(),
                         available: true,
+                        presentation: None,
                         detail: format!("{} · {}", assessment.method_detail, provider.menu_detail),
                         estimated_reference_cost_micros: None,
                         access: None,
@@ -261,6 +265,7 @@ impl App {
                         }
                         .to_string(),
                         available: true,
+                        presentation: None,
                         detail: "rayu-api · Enter or replace RAYU_API_KEY (rayu_sk_live_…)"
                             .to_string(),
                         estimated_reference_cost_micros: None,
@@ -291,6 +296,7 @@ impl App {
                     }
                     .to_string(),
                     available: true,
+                    presentation: None,
                     detail: "rayu-api · Clear saved RAYU_API_KEY from rayu.env".to_string(),
                     estimated_reference_cost_micros: None,
                     access: None,
@@ -319,6 +325,7 @@ impl App {
                         provider: "all".to_string(),
                         api_method: "logout".to_string(),
                         available: true,
+                        presentation: None,
                         detail: "Log out of every provider with a saved session".to_string(),
                         estimated_reference_cost_micros: None,
                         access: None,
@@ -417,6 +424,7 @@ impl App {
                                 provider: "saved override".to_string(),
                                 api_method: agent_model_target_config_path(target).to_string(),
                                 available: true,
+                                presentation: None,
                                 detail: "not in current picker catalog".to_string(),
                                 estimated_reference_cost_micros: None,
                                 access: None,
@@ -452,6 +460,7 @@ impl App {
                         provider: "default".to_string(),
                         api_method: agent_model_target_config_path(target).to_string(),
                         available: true,
+                        presentation: None,
                         detail: if global_scope {
                             "clear global default".to_string()
                         } else {

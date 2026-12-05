@@ -124,6 +124,7 @@ impl AuthUxStateSpaceProvider {
                 provider: self.provider_label.to_string(),
                 api_method: "openai-compatible:other-provider".to_string(),
                 available: authed,
+                presentation: None,
                 detail: if authed {
                     "fresh wrong-profile catalog route".to_string()
                 } else {
@@ -140,6 +141,7 @@ impl AuthUxStateSpaceProvider {
                 provider: self.provider_label.to_string(),
                 api_method: format!("openai-compatible:{}", self.provider_id),
                 available: authed,
+                presentation: None,
                 detail: if authed {
                     "fresh catalog route".to_string()
                 } else {
@@ -155,6 +157,7 @@ impl AuthUxStateSpaceProvider {
                     provider: self.provider_label.to_string(),
                     api_method: "openai-compatible".to_string(),
                     available: authed,
+                    presentation: None,
                     detail: if authed {
                         "duplicate generic direct route".to_string()
                     } else {
@@ -178,6 +181,7 @@ impl MixedModelRoutesProvider {
                 provider: "OpenAI".to_string(),
                 api_method: "openai-oauth".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
@@ -188,6 +192,7 @@ impl MixedModelRoutesProvider {
                 provider: "Anthropic".to_string(),
                 api_method: "claude-oauth".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
@@ -198,6 +203,7 @@ impl MixedModelRoutesProvider {
                 provider: "Chutes".to_string(),
                 api_method: "openai-compatible:chutes".to_string(),
                 available: true,
+                presentation: None,
                 detail: "https://llm.chutes.ai/v1".to_string(),
                 usage: None,
                 cheapness: None,
@@ -208,6 +214,7 @@ impl MixedModelRoutesProvider {
                 provider: "auto".to_string(),
                 api_method: "openrouter".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
@@ -464,6 +471,7 @@ impl Provider for CountingModelRoutesProvider {
                 provider: "Counting".to_string(),
                 api_method: "test".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
@@ -1607,6 +1615,7 @@ impl Provider for AzureLoginMockProvider {
             provider: "Azure OpenAI".to_string(),
             api_method: "openai-compatible".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
@@ -2049,6 +2058,7 @@ fn test_model_picker_filter_text_includes_provider_and_method() {
             provider: "Comtegra GPU Cloud".to_string(),
             api_method: "openai-compatible:comtegra".to_string(),
             available: true,
+            presentation: None,
             detail: "https://llm.comtegra.cloud/v1".to_string(),
             estimated_reference_cost_micros: None,
             access: None,

@@ -308,6 +308,7 @@ impl Provider for StubOpenRouterRuntime {
                 provider: self.provider_label.clone(),
                 api_method: self.api_method.clone(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,

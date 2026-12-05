@@ -415,6 +415,7 @@ fn pending_ts_sdk_v1_16_mirror(sdk: &str, variant: &str, field: Option<&str>) ->
     if sdk.contains("API_VERSION_MINOR = 16")
         || sdk.contains("API_VERSION_MINOR = 17")
         || sdk.contains("API_VERSION_MINOR = 18")
+        || sdk.contains("API_VERSION_MINOR = 19")
     {
         return false;
     }
@@ -1365,6 +1366,7 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
         provider: "anthropic".into(),
         api_method: "messages".into(),
         available: true,
+        presentation: None,
         detail: "ready".into(),
         usage: None,
         supported_efforts: vec![
@@ -1438,7 +1440,7 @@ fn v1_17_product_isolation_capabilities_are_stable() {
 #[test]
 fn v1_18_model_access_governance_contract_is_stable() {
     assert_eq!(API_VERSION_MAJOR, 1);
-    assert_eq!(API_VERSION_MINOR, 18);
+    assert!(API_VERSION_MINOR >= 18);
     assert_eq!(
         crate::MODEL_ACCESS_GOVERNANCE_CAPABILITY,
         "model_access_governance"
@@ -1481,6 +1483,7 @@ fn v1_18_model_access_governance_contract_is_stable() {
         provider: "Rayu".into(),
         api_method: "rayu".into(),
         available: false,
+        presentation: None,
         detail: "rayu-hosted".into(),
         usage: None,
         supported_efforts: vec![],
@@ -1498,7 +1501,35 @@ fn v1_18_model_access_governance_contract_is_stable() {
             ),
         }),
     };
-    let rt: ModelRouteInfo =
-        serde_json::from_str(&serde_json::to_string(&route).unwrap()).unwrap();
+    let rt: ModelRouteInfo = serde_json::from_str(&serde_json::to_string(&route).unwrap()).unwrap();
     assert_eq!(rt, route);
+}
+
+#[test]
+fn v1_19_model_route_picker_presentation_is_additive() {
+    assert_eq!(API_VERSION_MINOR, 19);
+    assert_eq!(
+        crate::MODEL_ROUTE_PRESENTATION_CAPABILITY,
+        "model_route_presentation"
+    );
+    let old = serde_json::json!({
+        "model": "minimax-m4",
+        "provider": "Rayu",
+        "api_method": "rayu",
+        "available": true,
+        "detail": "Credits x3 · rayu-hosted · Mini Max M4 · 1M ctx"
+    });
+    let mut route: ModelRouteInfo = serde_json::from_value(old.clone()).unwrap();
+    assert!(route.presentation.is_none());
+    assert_eq!(serde_json::to_value(&route).unwrap(), old);
+    route.presentation = Some(ModelRoutePresentation {
+        label: "Mini Max M4".into(),
+        detail: "Credits x3 · 1M ctx".into(),
+    });
+    let mut expected = old;
+    expected["presentation"] = serde_json::json!({
+        "label": "Mini Max M4",
+        "detail": "Credits x3 · 1M ctx"
+    });
+    assert_eq!(serde_json::to_value(route).unwrap(), expected);
 }

@@ -1304,6 +1304,7 @@ fn run_wiring_checks_for_contract(
             provider: contract.route_provider.clone(),
             api_method: api_method.clone(),
             available: true,
+            presentation: None,
             detail: "live-catalog route".to_string(),
             usage: None,
             cheapness: None,

@@ -3042,6 +3042,27 @@ fn handle_server_event_inner(
                 app.remote_reasoning_effort = reasoning_effort;
                 app.invalidate_model_picker_cache();
                 app.persist_remote_header_hint();
+                let display_model = if model_actually_changed
+                    && app.remote_provider_name.as_deref().is_some_and(|provider| {
+                        provider.eq_ignore_ascii_case(crate::rayu::RAYU_PROVIDER_DISPLAY_NAME)
+                    })
+                {
+                    let route = app.remote_model_options.iter().find(|route| {
+                        route.model == model && route.api_method == crate::rayu::RAYU_ROUTE_API_METHOD
+                    });
+                    route.and_then(|route| route.presentation.as_ref()).map_or_else(
+                        || {
+                            rayucode_session_types::ModelRoutePresentation::from_legacy_rayu(
+                                &model,
+                                route.map_or("", |route| route.detail.as_str()),
+                            )
+                            .label
+                        },
+                        |presentation| presentation.label.clone(),
+                    )
+                } else {
+                    model.clone()
+                };
                 if model_actually_changed && !app.auth_catalog_refresh_pending {
                     let is_oauth = app.remote_resolved_credential
                         == Some(rayucode_provider_core::ResolvedCredential::Oauth);
@@ -3063,11 +3084,11 @@ fn handle_server_event_inner(
                     };
                     app.push_display_message(DisplayMessage::system(format!(
                         "✓ Switched to model: {}{}{}",
-                        model, suffix, retrying
+                        display_model, suffix, retrying
                     )));
                 }
                 if model_actually_changed {
-                    app.set_status_notice(format!("Model → {}", model));
+                    app.set_status_notice(format!("Model → {}", display_model));
                 } else if account_actually_changed || account_switch_acknowledged {
                     let label = crate::tui::TuiState::startup_oauth_account_label(app);
                     app.set_status_notice(match label {

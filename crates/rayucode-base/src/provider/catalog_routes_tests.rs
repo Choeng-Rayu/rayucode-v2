@@ -41,6 +41,7 @@ fn saved_account_catalogs_keep_work_personal_and_named_accounts_separate() {
             provider: "Anthropic".into(),
             api_method: "claude-api".into(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,

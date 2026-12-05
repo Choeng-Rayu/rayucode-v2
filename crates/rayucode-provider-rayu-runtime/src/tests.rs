@@ -1225,6 +1225,9 @@ async fn rayu_reasoning_effort_session_id_split_system_and_model_detail_end_to_e
         ds.detail,
         "Credits x0.5(discount 30%) · rayu-hosted · DeepSeek-V4.1-flash:lastest · 1M ctx"
     );
+    let presentation = ds.presentation.as_ref().unwrap();
+    assert_eq!(presentation.label, "DeepSeek-V4.1-flash:lastest");
+    assert_eq!(presentation.detail, "Credits x0.5(discount 30%) · 1M ctx");
 
     // Reasoning effort works end-to-end on reasoning-capable models.
     assert!(provider.available_efforts().contains(&"high"));

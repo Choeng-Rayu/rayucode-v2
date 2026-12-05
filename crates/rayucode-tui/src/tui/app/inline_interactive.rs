@@ -707,6 +707,7 @@ impl App {
                     provider: "session".to_string(),
                     api_method: "subagent_model".to_string(),
                     available: true,
+                    presentation: None,
                     detail: "use the current active model".to_string(),
                     estimated_reference_cost_micros: None,
                     access: None,
@@ -1411,6 +1412,7 @@ impl App {
                     },
                     api_method: "current".to_string(),
                     available: true,
+                    presentation: None,
                     detail: "updating model list…".to_string(),
                     estimated_reference_cost_micros: None,
                     access: None,
@@ -1741,6 +1743,7 @@ impl App {
                 provider: fallback_provider,
                 api_method: "current".to_string(),
                 available: true,
+                presentation: None,
                 detail: "catalog still loading".to_string(),
                 usage: None,
                 cheapness: None,
@@ -1794,6 +1797,7 @@ impl App {
                     provider: r.provider.clone(),
                     api_method: r.api_method.clone(),
                     available: r.available,
+                    presentation: r.presentation.clone(),
                     detail: r.detail.clone(),
                     estimated_reference_cost_micros: r.estimated_reference_cost_micros(),
                     access: r.access.clone(),
@@ -4141,18 +4145,24 @@ impl App {
                         // confirmation. Show just the model in that case.
                         let placeholder_route =
                             placeholder_routes::is_placeholder_route_method(&route.api_method);
-                        let notice = if placeholder_route {
-                            format!("Model → {}", entry.name)
-                        } else {
-                            format!(
-                                "Model → {} via {} ({})",
-                                entry.name, route.provider, method_label
+                        let (notice, route_detail) = if let Some(presentation) =
+                            entry.hosted_model_presentation()
+                        {
+                            let (_, suffix) = entry.model_name_and_effort_suffix();
+                            (
+                                format!("Model → {}{suffix}", presentation.label),
+                                presentation.detail.clone(),
                             )
-                        };
-                        let route_detail = if placeholder_route {
-                            String::new()
+                        } else if placeholder_route {
+                            (format!("Model → {}", entry.name), String::new())
                         } else {
-                            route.detail.trim().to_string()
+                            (
+                                format!(
+                                    "Model → {} via {} ({})",
+                                    entry.name, route.provider, method_label
+                                ),
+                                route.detail.trim().to_string(),
+                            )
                         };
 
                         // Record exactly which model spec + route the user chose

@@ -1002,6 +1002,7 @@ pub fn choose_default_model(available_models: &[CopilotModelInfo]) -> String {
             provider: "Copilot".to_string(),
             api_method: "copilot".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,

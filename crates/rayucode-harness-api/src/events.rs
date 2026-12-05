@@ -1,6 +1,7 @@
 //! Server-to-client events: replies and streaming.
 
 use serde::{Deserialize, Serialize};
+pub use rayucode_session_types::{MODEL_ROUTE_PRESENTATION_CAPABILITY, ModelRoutePresentation};
 
 /// Curated event surface. Internally-tagged on `"ev"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -756,6 +757,9 @@ pub struct ModelRouteInfo {
     pub api_method: String,
     pub available: bool,
     pub detail: String,
+    /// Picker copy. Selection still uses the model, provider, and API method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<ModelRoutePresentation>,
     /// Tracked turns and prior picker selections, when supplied by the runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::ModelUsage>,

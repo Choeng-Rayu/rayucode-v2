@@ -589,6 +589,7 @@ where
         .any(|cap| cap == rayucode_harness_api::QUESTION_CAPABILITY);
     let soft_interrupt_ids_supported = daemon_caps.iter().any(|cap| cap == "soft_interrupt_ids");
     let telegram_remote_supported = daemon_caps.iter().any(|cap| cap == "telegram_remote");
+    let model_route_presentation = rayucode_harness_api::MODEL_ROUTE_PRESENTATION_CAPABILITY;
     let hello_ok = ServerFrame::reply(
         reply_to,
         ApiEvent::HelloOk {
@@ -629,6 +630,12 @@ where
             .chain(user_connections_supported.then(|| "session_connections".to_string()))
             .chain(global_runtime_commands_supported.then(|| "global_runtime_commands".to_string()))
             .chain(exact_session_fork_supported.then(|| "exact_session_fork".to_string()))
+            .chain(
+                daemon_caps
+                    .iter()
+                    .any(|cap| cap == model_route_presentation)
+                    .then(|| model_route_presentation.to_string()),
+            )
             .chain(
                 [
                     "runtime_commands",

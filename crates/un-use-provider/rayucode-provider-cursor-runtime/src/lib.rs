@@ -654,6 +654,7 @@ impl Provider for CursorCliProvider {
                 provider: "Cursor".to_string(),
                 api_method: "cursor".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,

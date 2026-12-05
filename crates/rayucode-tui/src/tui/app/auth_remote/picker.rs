@@ -33,6 +33,7 @@ fn provider_entry(provider: LoginProviderDescriptor, host: &str) -> PickerEntry 
             provider: provider.auth_kind.label().into(),
             api_method: "checking remote".into(),
             available: true,
+            presentation: None,
             detail: format!(
                 "Destination: {host}. Checking remote login status. {} · {}",
                 provider.menu_detail,
@@ -56,6 +57,7 @@ fn import_entry(provider: &'static str, label: &str, host: &str) -> PickerEntry 
             provider: "Local → SSH".into(),
             api_method: "confirm copy".into(),
             available: true,
+            presentation: None,
             detail: format!(
                 "Destination: {host}. One-time copy of your selected CLI-managed {provider} account. Confirmation required. No local credentials read yet. Existing remote logins are never overwritten."
             ),

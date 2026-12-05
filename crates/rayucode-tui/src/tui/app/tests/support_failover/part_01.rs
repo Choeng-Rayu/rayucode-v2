@@ -140,6 +140,7 @@ impl Provider for OpenRouterSpecCaptureProvider {
             provider: "OpenAI".to_string(),
             api_method: "openrouter".to_string(),
             available: true,
+            presentation: None,
             detail: "cached route".to_string(),
             usage: None,
             cheapness: None,
