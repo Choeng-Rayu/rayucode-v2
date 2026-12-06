@@ -142,6 +142,7 @@ impl Agent {
         let mut stuck_loop_nudge_pending = false;
         let mut consecutive_malformed_tool_rounds = 0u32;
         let mut turn_rayu_credits = rayucode_message_types::RayuCreditsAccumulator::new();
+        let mut turn_model_fallback_announced: Option<(String, String)> = None;
         self.last_turn_rayu_credits = None;
 
         loop {
@@ -783,6 +784,29 @@ impl Agent {
                             eprintln!("[trace] upstream_provider={}", provider);
                         }
                         self.last_upstream_provider = Some(provider);
+                    }
+                    StreamEvent::ModelFallback {
+                        requested_model,
+                        served_model,
+                        served_model_label,
+                        reason,
+                    } => {
+                        let key = (requested_model.clone(), served_model.clone());
+                        if turn_model_fallback_announced.as_ref() != Some(&key) {
+                            turn_model_fallback_announced = Some(key);
+                            let message = rayucode_message_types::format_model_fallback_notice(
+                                &requested_model,
+                                &served_model,
+                                served_model_label.as_deref(),
+                            );
+                            logging::info(&format!(
+                                "Rayu model fallback: requested={} served={} reason={}",
+                                requested_model,
+                                served_model,
+                                reason.as_deref().unwrap_or("provider_error")
+                            ));
+                            eprintln!("[rayu] {message}");
+                        }
                     }
                     StreamEvent::OpenAIReasoning {
                         id,

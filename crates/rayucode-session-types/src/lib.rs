@@ -12,6 +12,7 @@ pub use file_changes::{
     FileChangeEntrySummary, FileChangeHunk, FileChangeKind, FileChangeStatus, FileChangesSnapshot,
 };
 pub use model_presentation::{MODEL_ROUTE_PRESENTATION_CAPABILITY, ModelRoutePresentation};
+pub use rayucode_message_types::format_model_fallback_notice;
 pub use rayucode_message_types::rayu_credits::{
     self, MICRO_CREDITS_PER_CREDIT, RayuCreditsAccumulator, RayuRequestCharge, format_rayu_credits,
     format_rayu_credits_exact, rayu_credits_label, rayu_credits_tooltip,

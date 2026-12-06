@@ -3033,6 +3033,51 @@ impl BridgeState {
                     tokens_per_credit: event["tokens_per_credit"].as_u64(),
                 })]
             }
+            "model_fallback" => {
+                let requested_model = event["requested_model"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let served_model = event["served_model"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if requested_model.is_empty() || served_model.is_empty() {
+                    return vec![];
+                }
+                let served_model_label = event["served_model_label"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let reason = event["reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let message = event["message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        rayucode_harness_api::format_model_fallback_notice(
+                            &requested_model,
+                            &served_model,
+                            served_model_label.as_deref(),
+                        )
+                    });
+                vec![ServerFrame::event(ApiEvent::ModelFallback {
+                    session_id: session(self),
+                    requested_model,
+                    served_model,
+                    served_model_label,
+                    reason,
+                    message,
+                })]
+            }
             "kv_cache_miss" => vec![ServerFrame::event(ApiEvent::KvCacheMiss {
                 session_id: session(self),
                 reason: event["reason"].as_str().unwrap_or("unknown").to_string(),

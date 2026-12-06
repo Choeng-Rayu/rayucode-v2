@@ -1985,6 +1985,7 @@ fn event_session(event: &ApiEvent) -> Option<&str> {
         | FileChangeActionResult { session_id, .. }
         | TokenUsage { session_id, .. }
         | RayuCredits { session_id, .. }
+        | ModelFallback { session_id, .. }
         | ContextCapChanged { session_id, .. }
         | KvCacheMiss { session_id, .. }
         | TurnDone { session_id, .. }

@@ -817,6 +817,15 @@ export type ApiEvent =
       billable_tokens?: number;
       tokens_per_credit?: number;
     }
+  | {
+      ev: "model_fallback";
+      session_id: string;
+      requested_model: string;
+      served_model: string;
+      served_model_label?: string;
+      reason?: string;
+      message: string;
+    }
   | { ev: "context_cap_changed"; session_id: string; max_context_tokens: number | null; effective_budget: number }
   | {
       ev: "kv_cache_miss";
@@ -1038,6 +1047,7 @@ export const KNOWN_EVENT_KINDS = [
   "tool_done",
   "token_usage",
   "rayu_credits",
+  "model_fallback",
   "context_cap_changed",
   "kv_cache_miss",
   "turn_done",

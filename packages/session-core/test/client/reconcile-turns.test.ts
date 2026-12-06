@@ -359,4 +359,34 @@ describe("reconcileChatTurns", () => {
     );
     expect(result[0]?.credits).toBe("");
   });
+
+  it("preserves modelFallbackNotice when durable history refetches after a fallback turn settles", () => {
+    const notice =
+      'Model "claude-opus-4-6" is temporarily unavailable — Rayu automatically switched to "Claude Sonnet 4.6" (equivalent capability) for this response.';
+    const result = reconcileChatTurns({
+      historyTurns: [
+        {
+          id: "hist_fb",
+          userPrompt: "Summarize the diff",
+          answerMarkdown: "Here is the summary.",
+          workedDuration: "4s",
+          isLive: false,
+        },
+      ],
+      liveTurn: null,
+      completedLiveTurns: [
+        {
+          id: "live_fb",
+          userPrompt: "Summarize the diff",
+          answerMarkdown: "Here is the summary.",
+          workedDuration: "4s",
+          modelFallbackNotice: notice,
+          baseHistoryTurnCount: 0,
+          isLive: false,
+        },
+      ],
+    });
+    expect(result).toHaveLength(1);
+    expect(result[0]?.modelFallbackNotice).toBe(notice);
+  });
 });

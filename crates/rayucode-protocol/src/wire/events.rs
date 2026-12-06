@@ -301,6 +301,20 @@ pub enum ServerEvent {
         tokens_per_credit: Option<u64>,
     },
 
+    /// The Rayu gateway automatically switched to an equivalent-capability fallback
+    /// model because the requested model was temporarily unavailable.
+    #[serde(rename = "model_fallback")]
+    ModelFallback {
+        requested_model: String,
+        served_model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        served_model_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Ready-to-display user notification.
+        message: String,
+    },
+
     /// Prompt-shape signature for the API request that will later report token
     /// usage. Remote clients use this to diagnose KV-cache misses.
     #[serde(rename = "kv_cache_request")]

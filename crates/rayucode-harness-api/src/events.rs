@@ -256,6 +256,21 @@ pub enum ApiEvent {
         tokens_per_credit: Option<u64>,
     },
 
+    /// The Rayu gateway automatically fell back to an equivalent-capability model
+    /// because the requested model was temporarily unavailable. Informational only;
+    /// does not mutate the user's selected default model.
+    ModelFallback {
+        session_id: String,
+        requested_model: String,
+        served_model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        served_model_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Ready-to-display user notification.
+        message: String,
+    },
+
     /// A session context override changed, including its resolved budget.
     ContextCapChanged {
         session_id: String,

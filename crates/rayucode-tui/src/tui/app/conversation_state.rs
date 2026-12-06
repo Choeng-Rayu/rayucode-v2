@@ -364,6 +364,27 @@ impl App {
         self.status_notice = Some((text.into(), Instant::now()));
     }
 
+    /// Surfaces a non-blocking, per-turn-deduplicated notice when the Rayu gateway
+    /// automatically fell back to an equivalent-capability model. Never mutates the
+    /// user's selected default model.
+    pub(crate) fn show_model_fallback_notice(
+        &mut self,
+        requested_model: &str,
+        served_model: &str,
+        message: String,
+    ) -> bool {
+        let key = (requested_model.to_string(), served_model.to_string());
+        if self.streaming.model_fallback_notice.as_ref() == Some(&key) {
+            return false;
+        }
+        self.streaming.model_fallback_notice = Some(key);
+        self.set_status_notice(message.clone());
+        self.push_display_message(
+            DisplayMessage::system(message).with_title("Auto Model Fallback"),
+        );
+        true
+    }
+
     /// Drop a status notice whose display window has passed and report whether
     /// that changed the screen.
     ///

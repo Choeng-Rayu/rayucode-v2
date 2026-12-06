@@ -872,6 +872,9 @@ struct StreamingProgress {
     streaming_cache_creation_tokens: Option<u64>,
     /// Accumulated Rayu gateway credits charged for the active turn, if any.
     streaming_rayu_credits: rayucode_session_types::RayuCreditsAccumulator,
+    /// Per-turn deduplication key `(requested_model, served_model)` for automatic
+    /// Tier 3 model-fallback notices so multi-step tool loops notify only once.
+    model_fallback_notice: Option<(String, String)>,
     /// Set at the start of each API call; cleared when the call's first usage
     /// report (with input tokens) arrives. The first report of a call replaces
     /// the cache counters wholesale (even with `None`) instead of merging, so

@@ -8,6 +8,7 @@ export interface ReconcilableTurnLike {
   creditsExact?: string;
   kvCachePct?: number;
   kvCacheMissReason?: string;
+  modelFallbackNotice?: string;
   baseHistoryTurnCount?: number;
   isLive?: boolean;
   steps?: readonly unknown[];
@@ -234,13 +235,16 @@ function mergeSettledMetadata<TTurn extends ReconcilableTurnLike>(
     settled.kvCachePct > 0;
   const needsKvCacheMissReason =
     !historyEntry.kvCacheMissReason && Boolean(settled.kvCacheMissReason);
+  const needsModelFallbackNotice =
+    !historyEntry.modelFallbackNotice && Boolean(settled.modelFallbackNotice);
   if (
     !needsDuration &&
     !needsRefFiles &&
     !needsCredits &&
     !needsCreditsExact &&
     !needsKvCache &&
-    !needsKvCacheMissReason
+    !needsKvCacheMissReason &&
+    !needsModelFallbackNotice
   ) {
     return historyEntry;
   }
@@ -253,6 +257,9 @@ function mergeSettledMetadata<TTurn extends ReconcilableTurnLike>(
     ...(needsKvCache ? { kvCachePct: settled.kvCachePct } : {}),
     ...(needsKvCacheMissReason
       ? { kvCacheMissReason: settled.kvCacheMissReason }
+      : {}),
+    ...(needsModelFallbackNotice
+      ? { modelFallbackNotice: settled.modelFallbackNotice }
       : {}),
   };
 }

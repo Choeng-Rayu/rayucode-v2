@@ -4483,6 +4483,53 @@ fn rayu_credits_translation_forwards_full_payload_and_serializes_to_api_wire() {
     }));
     let wire = serde_json::to_value(&minimal[0]).unwrap();
     assert!(
+        wire.get("billable_tokens").is_none() && wire.get("tokens_per_credit").is_none()
+    );
+}
+
+#[test]
+fn model_fallback_translation_forwards_payload_and_formats_default_message() {
+    let mut state = state_with_session();
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "model_fallback",
+        "requested_model": "claude-opus-4-6",
+        "served_model": "claude-sonnet-4-6",
+        "served_model_label": "Claude Sonnet 4.6",
+        "reason": "provider_error",
+    }));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        frames[0].event,
+        ApiEvent::ModelFallback {
+            session_id: "s1".into(),
+            requested_model: "claude-opus-4-6".into(),
+            served_model: "claude-sonnet-4-6".into(),
+            served_model_label: Some("Claude Sonnet 4.6".into()),
+            reason: Some("provider_error".into()),
+            message: "Model \"claude-opus-4-6\" is temporarily unavailable — Rayu automatically switched to \"Claude Sonnet 4.6\" (equivalent capability) for this response.".into(),
+        }
+    );
+    let wire = serde_json::to_value(&frames[0]).unwrap();
+    assert_eq!(wire["ev"], "model_fallback");
+    let decoded: rayucode_harness_api::ServerFrame = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.event, frames[0].event);
+
+    // Malformed event missing requested/served model is dropped safely.
+    assert!(state
+        .legacy_event_to_api(&json!({"type": "model_fallback", "requested_model": ""}))
+        .is_empty());
+}
+
+#[test]
+fn rayu_credits_minimal_fields_remain_omitted() {
+    let mut state = state_with_session();
+    let minimal = state.legacy_event_to_api(&json!({
+        "type": "rayu_credits",
+        "credits": 0.5,
+        "turn_credits": 0.5,
+    }));
+    let wire = serde_json::to_value(&minimal[0]).unwrap();
+    assert!(
         !wire.as_object().unwrap().contains_key("billable_tokens"),
         "absent billable_tokens must be omitted: {wire}"
     );

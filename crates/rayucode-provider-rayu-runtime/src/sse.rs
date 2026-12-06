@@ -36,6 +36,7 @@ pub(crate) struct SseParser {
     blocks: Vec<Option<BlockKind>>,
     has_input_from_start: bool,
     message_ended: bool,
+    fallback_emitted: bool,
     model: Option<String>,
 }
 
@@ -45,6 +46,11 @@ impl SseParser {
             model,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn push_initial_fallback(&mut self, event: StreamEvent) {
+        self.fallback_emitted = true;
+        self.queue.push_back(Ok(event));
     }
     pub(crate) fn push_bytes(&mut self, chunk: &[u8]) {
         let text = self.decoder.decode(chunk);
@@ -239,12 +245,18 @@ impl SseParser {
                     }
                     self.emit_usage(usage);
                 }
-                if let Some(charge) = parsed
-                    .rayu
-                    .as_ref()
-                    .and_then(rayucode_message_types::RayuRequestCharge::from_json_value)
-                {
-                    self.queue.push_back(Ok(StreamEvent::RayuCharge(charge)));
+                if let Some(rayu) = parsed.rayu.as_ref() {
+                    if !self.fallback_emitted
+                        && let Some(ev) = parse_model_fallback_from_rayu_json(rayu)
+                    {
+                        self.fallback_emitted = true;
+                        self.queue.push_back(Ok(ev));
+                    }
+                    if let Some(charge) =
+                        rayucode_message_types::RayuRequestCharge::from_json_value(rayu)
+                    {
+                        self.queue.push_back(Ok(StreamEvent::RayuCharge(charge)));
+                    }
                 }
                 if let Some(stop_reason) = parsed.delta.stop_reason {
                     self.message_ended = true;
@@ -432,6 +444,89 @@ pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
+/// Parses Tier 3 model-fallback headers stamped by the Rayu gateway onto a 200
+/// response when an automatic cross-model fallback occurred.
+pub(crate) fn parse_model_fallback_headers(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<StreamEvent> {
+    let flag = headers
+        .get("x-rayu-model-fallback")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    if !flag.eq_ignore_ascii_case("true") {
+        return None;
+    }
+    let requested_model = headers
+        .get("x-rayu-requested-model")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let served_model = headers
+        .get("x-rayu-served-model")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    if requested_model == served_model {
+        return None;
+    }
+    let served_model_label = headers
+        .get("x-rayu-served-model-label")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let reason = headers
+        .get("x-rayu-fallback-reason")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(StreamEvent::ModelFallback {
+        requested_model,
+        served_model,
+        served_model_label,
+        reason,
+    })
+}
+
+fn parse_model_fallback_from_rayu_json(rayu: &serde_json::Value) -> Option<StreamEvent> {
+    let requested_model = rayu
+        .get("requestedModel")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let served_model = rayu
+        .get("servedModel")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    if requested_model == served_model {
+        return None;
+    }
+    let served_model_label = rayu
+        .get("servedModelLabel")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let reason = rayu
+        .get("fallbackReason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(StreamEvent::ModelFallback {
+        requested_model,
+        served_model,
+        served_model_label,
+        reason,
+    })
+}
+
 /// Wrap a gateway HTTP response as a provider [`EventStream`], guarding reads
 /// against dead TCP connections with `idle_timeout`.
 pub(crate) fn stream_events(
@@ -440,8 +535,12 @@ pub(crate) fn stream_events(
     idle_timeout: std::time::Duration,
     model: Option<String>,
 ) -> EventStream {
+    let header_fallback = parse_model_fallback_headers(response.headers());
     let inner = response.bytes_stream();
-    let parser = SseParser::with_model(model);
+    let mut parser = SseParser::with_model(model);
+    if let Some(ev) = header_fallback {
+        parser.push_initial_fallback(ev);
+    }
     let started = std::time::Instant::now();
     let trace = std::sync::Arc::new(trace);
     Box::pin(futures::stream::unfold(
@@ -803,5 +902,64 @@ mod tests {
                 output_tokens: Some(55),
             }
         ));
+    }
+
+    #[test]
+    fn model_fallback_headers_and_sse_rayu_payload_emit_once_per_stream() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-rayu-model-fallback", "true".parse().unwrap());
+        headers.insert("x-rayu-requested-model", "claude-opus-4-6".parse().unwrap());
+        headers.insert("x-rayu-served-model", "claude-sonnet-4-6".parse().unwrap());
+        headers.insert(
+            "x-rayu-served-model-label",
+            "Claude Sonnet 4.6".parse().unwrap(),
+        );
+        headers.insert("x-rayu-fallback-reason", "provider_error".parse().unwrap());
+
+        let header_ev = parse_model_fallback_headers(&headers).expect("header fallback");
+        match &header_ev {
+            StreamEvent::ModelFallback {
+                requested_model,
+                served_model,
+                served_model_label,
+                reason,
+            } => {
+                assert_eq!(requested_model, "claude-opus-4-6");
+                assert_eq!(served_model, "claude-sonnet-4-6");
+                assert_eq!(served_model_label.as_deref(), Some("Claude Sonnet 4.6"));
+                assert_eq!(reason.as_deref(), Some("provider_error"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // When header fallback was already enqueued, message_delta.rayu fallback metadata
+        // does not emit a duplicate ModelFallback event.
+        let mut parser = SseParser::with_model(Some("claude-opus-4-6".into()));
+        parser.push_initial_fallback(header_ev);
+        let delta = concat!(
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10},\"rayu\":{\"billableTokens\":100,\"tokensPerCredit\":1000,\"credits\":0.1,\"requestedModel\":\"claude-opus-4-6\",\"servedModel\":\"claude-sonnet-4-6\",\"servedModelLabel\":\"Claude Sonnet 4.6\",\"fallbackReason\":\"provider_error\"}}\n\n"
+        );
+        parser.push_bytes(delta.as_bytes());
+        parser.finish();
+        let mut fallbacks = 0usize;
+        while let Some(ev) = parser.next_item() {
+            if matches!(ev.unwrap(), StreamEvent::ModelFallback { .. }) {
+                fallbacks += 1;
+            }
+        }
+        assert_eq!(fallbacks, 1);
+
+        // Without header fallback, message_delta.rayu still emits ModelFallback.
+        let mut parser2 = SseParser::with_model(Some("claude-opus-4-6".into()));
+        parser2.push_bytes(delta.as_bytes());
+        parser2.finish();
+        let mut saw_fallback = false;
+        while let Some(ev) = parser2.next_item() {
+            if matches!(ev.unwrap(), StreamEvent::ModelFallback { .. }) {
+                saw_fallback = true;
+            }
+        }
+        assert!(saw_fallback);
     }
 }

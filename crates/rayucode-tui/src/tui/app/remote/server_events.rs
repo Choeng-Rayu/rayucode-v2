@@ -703,6 +703,7 @@ fn handle_server_event_inner(
             | ServerEvent::BatchProgress { .. }
             | ServerEvent::TokenUsage { .. }
             | ServerEvent::RayuCredits { .. }
+            | ServerEvent::ModelFallback { .. }
             | ServerEvent::KvCacheRequest { .. }
             | ServerEvent::ConnectionType { .. }
             | ServerEvent::ConnectionPhase { .. }
@@ -944,6 +945,12 @@ fn handle_server_event_inner(
             .streaming
             .streaming_rayu_credits
             .sync_turn_total(turn_credits),
+        ServerEvent::ModelFallback {
+            requested_model,
+            served_model,
+            message,
+            ..
+        } => app.show_model_fallback_notice(&requested_model, &served_model, message),
         ServerEvent::TokenUsage {
             input,
             output,

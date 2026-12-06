@@ -1118,6 +1118,29 @@ impl App {
                                         // Store the upstream provider (e.g., Fireworks, Together)
                                         self.upstream_provider = Some(provider);
                                     }
+                                    StreamEvent::ModelFallback {
+                                        requested_model,
+                                        served_model,
+                                        served_model_label,
+                                        ..
+                                    } => {
+                                        let message = rayucode_session_types::format_model_fallback_notice(
+                                            &requested_model,
+                                            &served_model,
+                                            served_model_label.as_deref(),
+                                        );
+                                        if self.show_model_fallback_notice(
+                                            &requested_model,
+                                            &served_model,
+                                            message,
+                                        ) {
+                                            status_spinner_renderer.draw_full(self, terminal)?;
+                                            super::run_shell::reset_status_spinner_interval(
+                                                &mut status_spinner_interval,
+                                                self,
+                                            );
+                                        }
+                                    }
                                     StreamEvent::ToolResult { tool_use_id, content, is_error } => {
                                         // SDK already executed this tool
                                         self.tool_result_ids.insert(tool_use_id.clone());

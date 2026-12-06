@@ -3975,6 +3975,7 @@ impl App {
         self.streaming.streaming_cache_read_tokens = None;
         self.streaming.streaming_cache_creation_tokens = None;
         self.streaming.streaming_rayu_credits.reset();
+        self.streaming.model_fallback_notice = None;
         self.streaming.streaming_context_stale = false;
         self.streaming.streaming_usage_call_reset_pending = false;
         self.kv_cache.current_api_usage_recorded = false;
