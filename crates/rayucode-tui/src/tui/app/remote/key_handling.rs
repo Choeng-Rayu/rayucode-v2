@@ -1324,69 +1324,6 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
 
-        if trimmed == "/swarm status" {
-            let default_enabled = crate::config::config().features.swarm;
-            app.push_display_message(DisplayMessage::system(format!(
-                "Swarm feature: {} (config default: {})",
-                if app.swarm_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                if default_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            )));
-            return Ok(());
-        }
-
-        if trimmed == "/swarm on" {
-            if app.is_processing {
-                app.push_display_message(DisplayMessage::error(
-                    "Cannot toggle swarm while a turn is processing. Wait for the turn to finish or press Esc.".to_string(),
-                ));
-                app.set_status_notice("Turn in progress");
-                return Ok(());
-            }
-            remote
-                .set_feature(crate::protocol::FeatureToggle::Swarm, true)
-                .await?;
-            app.set_swarm_feature_enabled(true);
-            app.set_status_notice("Swarm: ON");
-            app.push_display_message(DisplayMessage::system(
-                "Swarm feature enabled for this session.".to_string(),
-            ));
-            return Ok(());
-        }
-
-        if trimmed == "/swarm off" {
-            if app.is_processing {
-                app.push_display_message(DisplayMessage::error(
-                    "Cannot toggle swarm while a turn is processing. Wait for the turn to finish or press Esc.".to_string(),
-                ));
-                app.set_status_notice("Turn in progress");
-                return Ok(());
-            }
-            remote
-                .set_feature(crate::protocol::FeatureToggle::Swarm, false)
-                .await?;
-            app.set_swarm_feature_enabled(false);
-            app.set_status_notice("Swarm: OFF");
-            app.push_display_message(DisplayMessage::system(
-                "Swarm feature disabled for this session.".to_string(),
-            ));
-            return Ok(());
-        }
-
-        if trimmed.starts_with("/swarm ") {
-            app.push_display_message(DisplayMessage::error(
-                "Usage: /swarm [on|off|status]".to_string(),
-            ));
-            return Ok(());
-        }
-
         if trimmed == "/resume" || trimmed == "/sessions" || trimmed == "/session" {
             app.open_session_picker();
             app.record_keybinding_slow(crate::tui::app::shortcut_hints::LearnableAction::Resume);

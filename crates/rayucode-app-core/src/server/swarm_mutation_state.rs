@@ -256,11 +256,17 @@ pub(super) async fn finish_request(
     state: &PersistedSwarmMutationState,
     response: PersistedSwarmMutationResponse,
 ) {
-    // Persist the final response BEFORE draining waiters/releasing the
-    // active claim: a duplicate request that misses the drain below must be
-    // able to observe the persisted final state and replay it instead of
-    // re-executing the mutation.
-    let persisted = persist_final_response(state, response.clone());
+    // Do not cache transient spawn failures for 30s — otherwise an immediate
+    // retry after fixing capacity/config/model errors replays the stale error
+    // instead of attempting a fresh spawn. In-flight waiters still receive the
+    // error from this attempt.
+    let cache_final = !(state.action == "spawn"
+        && matches!(response, PersistedSwarmMutationResponse::Error { .. }));
+    let persisted = if cache_final {
+        persist_final_response(state, response.clone())
+    } else {
+        state.clone()
+    };
     let waiters = {
         let mut sync = runtime.sync.write().await;
         let waiters = sync.waiters.remove(&persisted.key).unwrap_or_default();

@@ -68,6 +68,7 @@ fn subscribe_request(session: String) -> Request {
         supports_user_response: false,
         supports_user_questions: true,
         supports_permissions: false,
+        default_permission_mode: None,
         supports_server_failover: false,
         supports_turn_identity: false,
         supports_bash_progress: false,

@@ -204,3 +204,36 @@ async fn control_driven_begin_coalesces_in_flight_duplicates() {
         other => panic!("expected done, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn spawn_errors_are_not_cached_for_subsequent_retry() {
+    let (_env, _runtime_dir) = RuntimeEnvGuard::new();
+    let runtime = SwarmMutationRuntime::default();
+    let key = request_key("coord", "spawn", &["swarm-1".to_string(), "worker".to_string()]);
+
+    let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel();
+    let state = begin_or_replay(&runtime, &key, "spawn", "coord", 1, &first_tx)
+        .await
+        .expect("first spawn should execute");
+    finish_request(
+        &runtime,
+        &state,
+        PersistedSwarmMutationResponse::Error {
+            message: "transient limit reached".to_string(),
+            retry_after_secs: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        first_rx.recv().await,
+        Some(ServerEvent::Error { id: 1, .. })
+    ));
+
+    // Immediate retry must NOT replay the transient spawn error.
+    let (retry_tx, _retry_rx) = tokio::sync::mpsc::unbounded_channel();
+    let retry = begin_or_replay(&runtime, &key, "spawn", "coord", 2, &retry_tx).await;
+    assert!(
+        retry.is_some(),
+        "spawn retry after transient error must execute freshly instead of replaying cached error"
+    );
+}

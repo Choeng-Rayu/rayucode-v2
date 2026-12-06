@@ -411,6 +411,7 @@ pub(super) async fn spawn_swarm_agent(
         requested_model,
         requested_effort,
         label,
+        None,
         true,
         sessions,
         global_session_id,
@@ -444,6 +445,7 @@ async fn spawn_swarm_agent_with_policy(
     requested_model: Option<String>,
     requested_effort: Option<String>,
     label: Option<String>,
+    permission_mode_override: Option<crate::protocol::PermissionMode>,
     enforce_agent_model_policy: bool,
     sessions: &SessionAgents,
     global_session_id: &Arc<RwLock<String>>,
@@ -614,6 +616,7 @@ async fn spawn_swarm_agent_with_policy(
                 Some(Arc::clone(mcp_pool)),
                 Some(req_session_id.to_string()),
                 super::headless::HeadlessMemoryScope::RealProject,
+                Some(resolved_spawn_mode),
             )
             .await
             .and_then(|result_json| {
@@ -641,8 +644,21 @@ async fn spawn_swarm_agent_with_policy(
     }
     // Workers run under their coordinator's permission mode: a Plan or Ask
     // coordinator must not gain unrestricted edits by delegating. Recorded
-    // before the worker's first turn starts.
-    crate::tool::permission_modes::inherit_for_worker(req_session_id, &new_session_id);
+    // before the worker's first turn starts. Internal read-only commands
+    // (`/review`, `/judge`) may explicitly pin a stricter mode (e.g. `Plan`).
+    let inherited =
+        crate::tool::permission_modes::inherit_for_worker(req_session_id, &new_session_id);
+    if permission_mode_override == Some(crate::protocol::PermissionMode::Plan) {
+        crate::tool::permission_modes::seed_child(
+            req_session_id,
+            &new_session_id,
+            crate::protocol::PermissionMode::Plan,
+        );
+    } else if let Some(pinned) = permission_mode_override
+        && inherited.is_none()
+    {
+        crate::tool::permission_modes::seed_child(req_session_id, &new_session_id, pinned);
+    }
     {
         let mut plans = swarm_plans.write().await;
         if let Some(plan) = plans.get_mut(swarm_id)
@@ -710,6 +726,21 @@ async fn spawn_swarm_agent_with_policy(
             agent_sessions.get(&new_session_id).cloned()
         };
         if let Some(agent_arc) = agent_arc {
+            // Publish "running" BEFORE spawning the background task and returning
+            // `new_session_id` so an immediate `await_members` call never observes
+            // the stale initial "ready" status and resolves early.
+            update_member_status(
+                &new_session_id,
+                "running",
+                Some(truncate_detail(&initial_msg, 120)),
+                swarm_members,
+                swarms_by_id,
+                Some(event_history),
+                Some(event_counter),
+                Some(swarm_event_tx),
+            )
+            .await;
+
             let sid_clone = new_session_id.clone();
             let swarm_members2 = Arc::clone(swarm_members);
             let swarms_by_id2 = Arc::clone(swarms_by_id);
@@ -719,19 +750,19 @@ async fn spawn_swarm_agent_with_policy(
             crate::runtime_activity::spawn_session(&new_session_id, async move {
                 let mut agent = agent_arc.lock().await;
                 let Ok(lease) = agent.claim_server_turn() else {
+                    update_member_status(
+                        &sid_clone,
+                        "failed",
+                        Some("Could not claim initial worker turn".to_string()),
+                        &swarm_members2,
+                        &swarms_by_id2,
+                        Some(&event_history2),
+                        Some(&event_counter2),
+                        Some(&swarm_event_tx2),
+                    )
+                    .await;
                     return;
                 };
-                update_member_status(
-                    &sid_clone,
-                    "running",
-                    Some(truncate_detail(&initial_msg, 120)),
-                    &swarm_members2,
-                    &swarms_by_id2,
-                    Some(&event_history2),
-                    Some(&event_counter2),
-                    Some(&swarm_event_tx2),
-                )
-                .await;
                 let (fallback, _) = tokio::sync::mpsc::unbounded_channel();
                 let events = super::state::TurnEventChannel::new(
                     sid_clone.clone(),
@@ -740,14 +771,17 @@ async fn spawn_swarm_agent_with_policy(
                     &lease,
                 );
                 let start_message_index = agent.message_count();
-                let result = process_reserved_locked_message_with_server_failover(
-                    &mut agent,
-                    &lease,
-                    &initial_msg,
-                    vec![],
-                    None,
-                    events.sender(),
-                )
+                let (result, stop_reason) = super::live_turn::catch_live_turn_panic(async {
+                    process_reserved_locked_message_with_server_failover(
+                        &mut agent,
+                        &lease,
+                        &initial_msg,
+                        vec![],
+                        None,
+                        events.sender(),
+                    )
+                    .await
+                })
                 .await;
                 let completion_report =
                     agent.recent_assistant_output_tail_after(start_message_index);
@@ -767,15 +801,24 @@ async fn spawn_swarm_agent_with_policy(
                     Some(&swarm_event_tx2),
                 )
                 .await;
-                let terminal = match result {
-                    Ok(()) => ServerEvent::Done { id: 0 },
-                    Err(error) => ServerEvent::Error {
-                        id: 0,
-                        message: crate::util::format_error_chain(&error),
-                        retry_after_secs: None,
-                    },
-                };
-                let _ = events.sender().send(terminal);
+                match result {
+                    Ok(()) => {
+                        let _ = events.sender().send(ServerEvent::Done { id: 0 });
+                    }
+                    Err(error) => {
+                        let message = crate::util::format_error_chain(&error);
+                        let _ = events.sender().send(ServerEvent::TurnStopped {
+                            reason: stop_reason,
+                            message: message.clone(),
+                            provider_stop_reason: None,
+                        });
+                        let _ = events.sender().send(ServerEvent::Error {
+                            id: 0,
+                            message,
+                            retry_after_secs: None,
+                        });
+                    }
+                }
                 drop(agent);
                 events.finish().await;
             });
@@ -798,6 +841,7 @@ pub(super) async fn handle_comm_spawn(
     model: Option<String>,
     effort: Option<String>,
     label: Option<String>,
+    permission_mode_override: Option<crate::protocol::PermissionMode>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
     sessions: &SessionAgents,
     global_session_id: &Arc<RwLock<String>>,
@@ -828,6 +872,7 @@ pub(super) async fn handle_comm_spawn(
         model,
         effort,
         label,
+        permission_mode_override,
         true,
         client_event_tx,
         sessions,
@@ -896,6 +941,7 @@ pub(super) async fn handle_user_swarm_spawn(
         model,
         effort,
         label,
+        None,
         false,
         client_event_tx,
         sessions,
@@ -931,6 +977,7 @@ async fn handle_comm_spawn_with_policy(
     model: Option<String>,
     effort: Option<String>,
     label: Option<String>,
+    permission_mode_override: Option<crate::protocol::PermissionMode>,
     enforce_agent_model_policy: bool,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
     sessions: &SessionAgents,
@@ -1019,6 +1066,7 @@ async fn handle_comm_spawn_with_policy(
         model,
         effort,
         label,
+        permission_mode_override,
         enforce_agent_model_policy,
         sessions,
         global_session_id,
@@ -1165,6 +1213,26 @@ pub(super) async fn handle_comm_stop(
             retry_after_secs: None,
         });
         return;
+    }
+
+    // Cancel any active in-flight turn on the stopped session immediately so
+    // headless workers stop burning tokens/running tools rather than continuing
+    // after `SessionCloseRequested` is drained.
+    let active_signals = crate::turn_cancel_registry::active_turn_signals(&target_session);
+    if !active_signals.is_empty() {
+        for signal in &active_signals {
+            signal.fire_user_cancel();
+        }
+        let _ = fanout_session_event(
+            swarm_members,
+            &target_session,
+            ServerEvent::TurnStopped {
+                reason: crate::protocol::TurnStopReason::Interrupted,
+                message: format!("Stopped by coordinator {req_session_id}"),
+                provider_stop_reason: None,
+            },
+        )
+        .await;
     }
 
     let _ = fanout_session_event(

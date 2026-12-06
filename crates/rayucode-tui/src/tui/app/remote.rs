@@ -777,6 +777,51 @@ async fn apply_terminal_event<B: Backend>(
             _ => {}
         }
     }
+    if app.permission_dialog.is_some() {
+        match &event {
+            Some(Ok(Event::Key(key)))
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('c') =>
+            {
+                // Keep the normal interrupt and copy-selection behavior.
+            }
+            Some(Ok(Event::Key(key))) => {
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    crate::tui::ui::note_key_event_read();
+                    app.note_client_interaction();
+                    if key.modifiers.contains(KeyModifiers::SHIFT)
+                        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                    {
+                        if key.code == KeyCode::PageUp {
+                            app.scroll_up(10);
+                        } else {
+                            app.scroll_down(10);
+                        }
+                        dispatch_compacted_history_load(app, remote).await;
+                    } else if !app.handle_jump_to_latest_key(key.code, key.modifiers)
+                        && !(key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
+                        && let Some(dialog) = &mut app.permission_dialog
+                        && let Some(decision) =
+                            dialog.key(rayucode_tui_core::korean_input::normalize_key_event(*key))
+                    {
+                        let session_id = dialog.active.session_id.clone();
+                        let request_id = dialog.active.request_id.clone();
+                        match remote
+                            .send_permission_response(&session_id, &request_id, decision)
+                            .await
+                        {
+                            Ok(id) => dialog.submitted = Some(id),
+                            Err(error) => {
+                                dialog.error = Some(format!("Could not send decision: {error}"))
+                            }
+                        }
+                    }
+                }
+                return Ok(key.kind != KeyEventKind::Release);
+            }
+            _ => {}
+        }
+    }
     if app.question_dialog.is_some() {
         match &event {
             Some(Ok(Event::Key(key)))
@@ -1445,6 +1490,7 @@ pub(super) fn handle_disconnect(
     reason: Option<RemoteDisconnectReason>,
 ) {
     app.question_dialog = None;
+    app.permission_dialog = None;
     app.model_access_dialog = None;
     app.reset_activity_dashboard_on_disconnect();
     app.remote_model_switch_in_flight = false;
@@ -2234,6 +2280,7 @@ fn format_stall_duration(timeout: Duration) -> String {
 
 fn stream_watchdog_active(app: &App) -> bool {
     app.is_processing
+        && app.permission_dialog.is_none()
         && app.question_dialog.is_none()
         && !matches!(app.status, ProcessingStatus::RunningTool(_))
 }

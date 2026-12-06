@@ -14,7 +14,6 @@ use super::App;
 /// display preferences intentionally stay on the client, never on the VM.
 pub(super) fn ssh_presentation_command(input: &str) -> bool {
     super::transcript_inspection::is_transcript_view_command(input)
-        || input.trim() == "/swarm"
         || matches!(
             input.split_whitespace().next().unwrap_or(""),
             "/cancel"
@@ -540,7 +539,6 @@ mod tests {
             "/support",
             "/activity",
             "/bg",
-            "/swarm",
         ] {
             assert!(super::ssh_presentation_command(command), "{command}");
             assert!(!super::ssh_unsupported_command(command), "{command}");
@@ -555,6 +553,7 @@ mod tests {
             "/model",
             "/compact",
             "/git",
+            "/swarm",
             "/swarm on",
             "/swarm off",
             "/swarm status",

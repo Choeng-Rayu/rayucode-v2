@@ -3397,7 +3397,7 @@ impl App {
         self.observe_known_hotkey(code, modifiers, false);
 
         if code == KeyCode::BackTab {
-            self.cycle_model_favorite_hotkey();
+            self.cycle_permission_mode_local();
             return Ok(());
         }
 

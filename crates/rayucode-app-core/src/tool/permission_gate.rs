@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -87,6 +88,7 @@ fn classify_exact(name: &str) -> Option<ToolPermissionClass> {
         | "task"
         | "ask_user_question"
         | "ask_user"
+        | "exit_plan_mode"
         | "propose_plan"
         // Wrappers whose every subcall is authorized individually by
         // `Registry::execute`, so gating the wrapper itself would double-prompt
@@ -114,10 +116,25 @@ fn canonical_tool_key(session_id: &str, name: &str) -> String {
     super::Registry::resolve_tool_name_for_session(session_id, name).to_string()
 }
 
+fn is_plan_blocked_delegation_tool(name: &str) -> bool {
+    let unqualified = name.strip_prefix("functions.").unwrap_or(name);
+    let resolved = super::Registry::resolve_tool_name(unqualified);
+    matches!(
+        unqualified,
+        "swarm" | "communicate" | "subagent" | "task"
+    ) || matches!(resolved, "swarm" | "communicate" | "subagent" | "task")
+}
+
 /// Whether `name` should be hidden from the model's tool definitions under `mode`.
 pub(crate) fn is_tool_hidden_for_mode(mode: PermissionMode, name: &str) -> bool {
     match mode {
-        PermissionMode::Plan | PermissionMode::Orchestrator => matches!(
+        PermissionMode::Plan => {
+            matches!(
+                classify_tool(name),
+                ToolPermissionClass::Edit | ToolPermissionClass::Command
+            ) || is_plan_blocked_delegation_tool(name)
+        }
+        PermissionMode::Orchestrator => matches!(
             classify_tool(name),
             ToolPermissionClass::Edit | ToolPermissionClass::Command
         ),
@@ -126,7 +143,7 @@ pub(crate) fn is_tool_hidden_for_mode(mode: PermissionMode, name: &str) -> bool 
 }
 
 /// Bind a connection-scoped `PermissionConnection` to a turn or tool-listing future.
-pub(crate) fn scope<T>(
+pub fn scope<T>(
     session_id: &str,
     connection: Option<Arc<PermissionConnection>>,
     turn: impl Future<Output = T>,
@@ -272,11 +289,47 @@ pub(crate) fn apply_mode_change(
 }
 
 const ORCHESTRATOR_SWARM_TOOL_OVERRIDE: &str = "\
-Orchestrator Mode is active: direct file edit and shell/command tools are disabled on this \
-coordinator session. You MUST use this `swarm` tool (`action: \"spawn\"`, with a clear `label` \
-and self-contained brief) to delegate all workspace edits, file creation, shell commands, builds, \
-tests, and mutating skill steps to swarm workers (which run with Full Manage access). Ignore any \
-inline-edit or avoid-verifiers guidance below while Orchestrator Mode is active.\n\n";
+Orchestrator Mode is active: you are strictly a Swarm Orchestrator and direct file edit and \
+shell/command tools are disabled on this session. You MUST use this `swarm` tool \
+(`action: \"spawn\"`, with a clear `label` and self-contained brief) to delegate ALL actionable \
+work — workspace edits, file creation/deletion, shell commands, builds, tests, git operations, \
+active skill execution, debugging, refactoring, and multi-file investigations — to swarm workers \
+(which run with Full Manage access). Ignore any inline-edit, single-file-shortcut, or \
+avoid-verifiers guidance below while Orchestrator Mode is active.\n\n";
+
+/// Async hook invoked after a tool (such as `exit_plan_mode`) transitions the
+/// active session's permission mode mid-turn, allowing the server to auto-enroll
+/// Orchestrator swarms and fan out `PermissionModeChanged` to peer clients.
+pub(crate) type ModeTransitionHook = Arc<
+    dyn Fn(String, PermissionMode) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+/// Transition the active session's permission mode from inside a tool call
+/// (e.g. `exit_plan_mode` after user approval). Updates the connection and
+/// session mode registry, marks tools invalidated for the next provider round,
+/// emits `ServerEvent::PermissionModeChanged`, and runs any server transition hook.
+pub(crate) async fn transition_mode_from_tool(
+    session_id: &str,
+    mode: PermissionMode,
+) -> Result<()> {
+    let hook = if let Some(connection) = client(session_id) {
+        let _ = apply_mode_change(&connection, session_id, mode);
+        let _ = connection.events.send(ServerEvent::PermissionModeChanged {
+            session_id: session_id.to_string(),
+            mode,
+        });
+        connection.mode_transition_hook()
+    } else {
+        if !session_id.is_empty() {
+            super::permission_modes::set_mode(session_id, mode);
+        }
+        None
+    };
+    if let Some(hook) = hook {
+        hook(session_id.to_string(), mode).await;
+    }
+    Ok(())
+}
 
 /// Remove tools hidden by the session's active mode and return the mode used.
 pub(crate) fn filter_tool_definitions(
@@ -284,6 +337,11 @@ pub(crate) fn filter_tool_definitions(
     tools: &mut Vec<ToolDefinition>,
 ) -> Option<PermissionMode> {
     let mode = current_mode(session_id)?;
+    filter_tool_definitions_for_mode(mode, tools);
+    Some(mode)
+}
+
+fn filter_tool_definitions_for_mode(mode: PermissionMode, tools: &mut Vec<ToolDefinition>) {
     tools.retain(|tool| !is_tool_hidden_for_mode(mode, &tool.name));
     if mode == PermissionMode::Orchestrator {
         for tool in tools.iter_mut() {
@@ -293,7 +351,26 @@ pub(crate) fn filter_tool_definitions(
             }
         }
     }
-    Some(mode)
+}
+
+/// Apply permission-mode tool filtering and inject interactive question /
+/// `exit_plan_mode` definitions for a local (non-daemon) CLI turn.
+pub fn prepare_local_tools_for_mode(mode: PermissionMode, tools: &mut Vec<ToolDefinition>) {
+    tools.retain(|tool| tool.name != "ask_user");
+    if !tools
+        .iter()
+        .any(|tool| tool.name == rayucode_tool_types::questions::ASK_USER_QUESTION)
+    {
+        tools.push(super::ask_user_question::definition());
+    }
+    filter_tool_definitions_for_mode(mode, tools);
+    if mode == PermissionMode::Plan
+        && !tools
+            .iter()
+            .any(|tool| tool.name == super::exit_plan_mode::EXIT_PLAN_MODE)
+    {
+        tools.push(super::exit_plan_mode::definition());
+    }
 }
 
 /// Synchronous policy check for non-interactive modes (`Plan` and `Orchestrator`).
@@ -348,6 +425,11 @@ fn detached_connection(
 }
 
 fn check_mode_policy(mode: PermissionMode, tool_name: &str) -> Result<()> {
+    if mode == PermissionMode::Plan && is_plan_blocked_delegation_tool(tool_name) {
+        bail!(
+            "Blocked by Plan mode (read-only): delegation tool '{tool_name}' is not allowed while planning. Finish the plan and call `exit_plan_mode` to request approval and switch into an execution mode."
+        );
+    }
     let class = classify_tool(tool_name);
     match (mode, class) {
         (PermissionMode::Plan, ToolPermissionClass::Edit | ToolPermissionClass::Command) => {
@@ -428,15 +510,17 @@ struct PermissionState {
     /// recovery). Approvals route to an attached client or fail closed.
     detached: bool,
     mode: PermissionMode,
+    default_mode: PermissionMode,
     mode_explicitly_set: bool,
     tools_invalidated: bool,
     session_allowed_tools: HashSet<(String, String)>,
     pending: HashMap<String, PendingPermission>,
+    on_tool_mode_transition: Option<ModeTransitionHook>,
 }
 
 /// Per-connection permission gate supporting all 5 local permission modes and
 /// non-blocking interactive `PermissionRequest` / `PermissionResponse` exchanges.
-pub(crate) struct PermissionConnection {
+pub struct PermissionConnection {
     events: mpsc::UnboundedSender<ServerEvent>,
     state: Mutex<PermissionState>,
 }
@@ -445,8 +529,17 @@ impl PermissionConnection {
     /// Create a permission gate for a client that opted into interactive prompts
     /// (`supports_permissions: true`), defaulting to `PermissionMode::Default` (Ask).
     #[allow(dead_code)]
-    pub(crate) fn new(events: mpsc::UnboundedSender<ServerEvent>) -> Self {
+    pub fn new(events: mpsc::UnboundedSender<ServerEvent>) -> Self {
         Self::new_with_options(events, PermissionMode::Default, true)
+    }
+
+    /// Create an interactive permission gate starting in an explicit initial mode
+    /// (used by local CLI TUI turns starting in `FullManage`).
+    pub fn new_interactive_with_mode(
+        events: mpsc::UnboundedSender<ServerEvent>,
+        mode: PermissionMode,
+    ) -> Self {
+        Self::new_with_options(events, mode, true)
     }
 
     /// Create a backward-compatible non-blocking gate for clients that have not
@@ -469,28 +562,52 @@ impl PermissionConnection {
                 session_scoped: interactive_prompts,
                 detached: false,
                 mode,
+                default_mode: mode,
                 mode_explicitly_set: false,
                 tools_invalidated: false,
                 session_allowed_tools: HashSet::new(),
                 pending: HashMap::new(),
+                on_tool_mode_transition: None,
             }),
         }
     }
 
+    /// Register a post-transition async hook invoked when a tool transitions the
+    /// session permission mode mid-turn.
+    pub(crate) fn set_mode_transition_hook(&self, hook: ModeTransitionHook) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_tool_mode_transition = Some(hook);
+    }
+
+    fn mode_transition_hook(&self) -> Option<ModeTransitionHook> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_tool_mode_transition
+            .clone()
+    }
+
     /// Update whether this connection can answer interactive permission prompts
     /// (called on `Subscribe`). If the user has not explicitly chosen a mode yet,
-    /// interactive clients default to `Default` (Ask) and non-interactive clients
-    /// default to `FullManage`.
-    pub(crate) fn configure_interactive(&self, enabled: bool) {
+    /// interactive clients use `default_mode.unwrap_or(PermissionMode::Default)`
+    /// and non-interactive clients default to `FullManage`.
+    pub(crate) fn configure_interactive(
+        &self,
+        enabled: bool,
+        default_mode: Option<PermissionMode>,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.interactive_prompts = enabled;
         state.session_scoped = enabled;
+        state.default_mode = if enabled {
+            default_mode.unwrap_or(PermissionMode::Default)
+        } else {
+            PermissionMode::FullManage
+        };
         if !state.mode_explicitly_set {
-            state.mode = if enabled {
-                PermissionMode::Default
-            } else {
-                PermissionMode::FullManage
-            };
+            state.mode = state.default_mode;
         }
     }
 
@@ -542,7 +659,7 @@ impl PermissionConnection {
         state.interactive_prompts && !state.closed && !self.events.is_closed()
     }
 
-    pub(crate) fn set_mode(&self, mode: PermissionMode) {
+    pub fn set_mode(&self, mode: PermissionMode) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.mode = mode;
         state.mode_explicitly_set = true;
@@ -560,9 +677,9 @@ impl PermissionConnection {
     }
 
     /// Create a fresh permission gate for a newly attached session on the same
-    /// connection, preserving negotiated interactive capability, permission
-    /// mode, and per-session `AllowAlways` rules while isolating pending
-    /// prompts from the previously attached session.
+    /// connection, preserving negotiated interactive capability, connection default
+    /// mode, and per-session `AllowAlways` rules while resetting session-specific
+    /// overrides so Session A's mode never leaks onto Session B.
     pub(crate) fn fork_for_new_session(&self, events: mpsc::UnboundedSender<ServerEvent>) -> Self {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self {
@@ -572,17 +689,19 @@ impl PermissionConnection {
                 interactive_prompts: state.interactive_prompts,
                 session_scoped: state.session_scoped,
                 detached: state.detached,
-                mode: state.mode,
-                mode_explicitly_set: state.mode_explicitly_set,
+                mode: state.default_mode,
+                default_mode: state.default_mode,
+                mode_explicitly_set: false,
                 tools_invalidated: false,
                 session_allowed_tools: state.session_allowed_tools.clone(),
                 pending: HashMap::new(),
+                on_tool_mode_transition: state.on_tool_mode_transition.clone(),
             }),
         }
     }
 
     /// Deny and release every pending permission prompt immediately on disconnect.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         for (_, pending) in state.pending.drain() {
@@ -592,7 +711,7 @@ impl PermissionConnection {
 
     /// Resolve a pending `PermissionRequest` from the client fast path without
     /// acquiring the `Agent` mutex.
-    pub(crate) fn respond(
+    pub fn respond(
         &self,
         session_id: &str,
         request_id: &str,
@@ -897,7 +1016,13 @@ mod tests {
 
         assert!(!is_tool_hidden_for_mode(PermissionMode::Plan, "read"));
         assert!(!is_tool_hidden_for_mode(PermissionMode::Plan, "read_excel"));
-        assert!(!is_tool_hidden_for_mode(PermissionMode::Plan, "swarm"));
+        assert!(!is_tool_hidden_for_mode(
+            PermissionMode::Plan,
+            "exit_plan_mode"
+        ));
+        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "swarm"));
+        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "subagent"));
+        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "task"));
         assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "edit"));
         assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "write"));
         assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "write_excel"));
@@ -922,7 +1047,21 @@ mod tests {
                     .await
                     .is_ok()
             );
-            for blocked in ["edit", "write", "bash", "write_excel", "create_powerpoint"] {
+            assert!(
+                authorize("s1", "exit_plan_mode", &json!({"plan": "steps"}))
+                    .await
+                    .is_ok()
+            );
+            for blocked in [
+                "edit",
+                "write",
+                "bash",
+                "write_excel",
+                "create_powerpoint",
+                "swarm",
+                "subagent",
+                "task",
+            ] {
                 let err = authorize("s1", blocked, &json!({})).await.unwrap_err();
                 assert!(
                     err.to_string().contains("Blocked by Plan mode (read-only)"),
@@ -1392,5 +1531,86 @@ mod tests {
             assert!(take_mode_notice(&session).is_none());
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn configure_interactive_honors_optional_default_mode_and_tool_transition_emits_event() {
+        let session = sid("gate-cli-default-and-transition");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn = Arc::new(PermissionConnection::new_non_interactive(tx));
+        conn.configure_interactive(true, Some(PermissionMode::FullManage));
+        assert_eq!(conn.mode_for(&session), PermissionMode::FullManage);
+
+        // Omitting default_mode still defaults interactive connections to Default (Ask).
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let desktop_conn = Arc::new(PermissionConnection::new_non_interactive(tx2));
+        desktop_conn.configure_interactive(true, None);
+        assert_eq!(desktop_conn.mode_for(&session), PermissionMode::Default);
+
+        // Verify transition_mode_from_tool updates mode, invalidates tools, emits event, and runs hook.
+        let hook_seen = Arc::new(Mutex::new(None::<(String, PermissionMode)>));
+        let hook_seen_clone = Arc::clone(&hook_seen);
+        conn.set_mode_transition_hook(Arc::new(move |sid, mode| {
+            let hook_seen = Arc::clone(&hook_seen_clone);
+            Box::pin(async move {
+                *hook_seen.lock().unwrap() = Some((sid, mode));
+            })
+        }));
+
+        conn.set_mode(PermissionMode::Plan);
+        let _ = take_tools_invalidated(&session);
+
+        scope(&session, Some(conn.clone()), async {
+            transition_mode_from_tool(&session, PermissionMode::Orchestrator)
+                .await
+                .unwrap();
+            assert_eq!(current_mode(&session), Some(PermissionMode::Orchestrator));
+            assert!(take_tools_invalidated(&session));
+        })
+        .await;
+
+        let event = rx.try_recv().expect("expected PermissionModeChanged event");
+        assert!(matches!(
+            event,
+            ServerEvent::PermissionModeChanged {
+                session_id,
+                mode: PermissionMode::Orchestrator,
+            } if session_id == session
+        ));
+        assert_eq!(
+            *hook_seen.lock().unwrap(),
+            Some((session, PermissionMode::Orchestrator))
+        );
+    }
+
+    #[test]
+    fn fork_for_new_session_resets_mode_to_connection_default_without_leaking_prior_session() {
+        let session_a = sid("gate-fork-session-a");
+        let session_b = sid("gate-fork-session-b");
+        let (tx_a, _rx_a) = mpsc::unbounded_channel();
+        let conn_a = PermissionConnection::new_non_interactive(tx_a);
+        conn_a.configure_interactive(true, Some(PermissionMode::FullManage));
+        conn_a.set_mode(PermissionMode::Plan);
+        assert_eq!(conn_a.mode_for(&session_a), PermissionMode::Plan);
+
+        let (tx_b, _rx_b) = mpsc::unbounded_channel();
+        let conn_b = conn_a.fork_for_new_session(tx_b);
+        assert_eq!(
+            conn_b.mode_for(&session_b),
+            PermissionMode::FullManage,
+            "forked CLI connection must reset to its FullManage default instead of leaking Session A's Plan mode"
+        );
+
+        let (tx_c, _rx_c) = mpsc::unbounded_channel();
+        let desktop_conn = PermissionConnection::new_non_interactive(tx_c);
+        desktop_conn.configure_interactive(true, None);
+        desktop_conn.set_mode(PermissionMode::Orchestrator);
+        let (tx_d, _rx_d) = mpsc::unbounded_channel();
+        let desktop_fork = desktop_conn.fork_for_new_session(tx_d);
+        assert_eq!(
+            desktop_fork.mode_for(&sid("gate-fork-desktop-b")),
+            PermissionMode::Default,
+            "forked desktop connection must reset to Default instead of leaking Orchestrator mode"
+        );
     }
 }

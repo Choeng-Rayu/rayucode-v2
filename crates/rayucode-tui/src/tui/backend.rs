@@ -533,7 +533,8 @@ impl RemoteConnection {
             supports_pdf_panels: false,
             supports_user_response: false,
             supports_user_questions: true,
-            supports_permissions: false,
+            supports_permissions: true,
+            default_permission_mode: Some(crate::protocol::PermissionMode::FullManage),
             supports_server_failover: false,
             supports_turn_identity: true,
             supports_bash_progress: true,
@@ -1575,6 +1576,34 @@ impl RemoteConnection {
         self.send_request(Request::QuestionResponse {
             id, session_id: session_id.into(), request_id: request_id.into(), response,
         }).await?;
+        Ok(id)
+    }
+
+    pub async fn set_permission_mode(
+        &mut self,
+        mode: crate::protocol::PermissionMode,
+    ) -> Result<u64> {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.send_request(Request::SetPermissionMode { id, mode }).await?;
+        Ok(id)
+    }
+
+    pub async fn send_permission_response(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        decision: crate::protocol::PermissionDecision,
+    ) -> Result<u64> {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.send_request(Request::PermissionResponse {
+            id,
+            session_id: session_id.into(),
+            request_id: request_id.into(),
+            decision,
+        })
+        .await?;
         Ok(id)
     }
 

@@ -21,6 +21,31 @@ fn repl_composer_rule_fits_the_model_in_display_cells() {
 }
 
 #[test]
+fn repl_composer_bottom_rule_shows_mode_pill_and_fits_width() {
+    use crate::protocol::PermissionMode;
+    for (mode, expected) in [
+        (PermissionMode::FullManage, "Full Manage"),
+        (PermissionMode::Plan, "Plan Mode"),
+        (PermissionMode::Default, "Ask"),
+        (PermissionMode::AcceptEdits, "Auto-edit"),
+        (PermissionMode::Orchestrator, "Orchestrator"),
+    ] {
+        let rule = composer_bottom_rule(mode, 60, Style::default());
+        assert_eq!(rule.width(), 60, "{rule}");
+        let rendered = rule.to_string();
+        assert!(
+            rendered.contains(expected),
+            "expected {expected:?} in bottom rule: {rendered:?}"
+        );
+        assert!(rendered.contains("Shift+Tab"), "{rendered:?}");
+    }
+    for width in 0..=40 {
+        let rule = composer_bottom_rule(PermissionMode::Orchestrator, width, Style::default());
+        assert_eq!(rule.width(), width, "width={width}: {rule}");
+    }
+}
+
+#[test]
 fn repl_composer_draws_the_draft_bang_once() {
     let (lines, cursor_row, cursor_col) =
         wrap_input_text("!pwd", 4, 12, "9", SHELL_PROMPT_INDENT, Color::Magenta, 2);

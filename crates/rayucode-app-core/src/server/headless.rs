@@ -52,6 +52,7 @@ pub(super) async fn create_headless_session(
     mcp_pool: Option<Arc<crate::mcp::SharedMcpPool>>,
     report_back_to_session_id: Option<String>,
     memory_scope: HeadlessMemoryScope,
+    spawn_mode: Option<crate::config::SwarmSpawnMode>,
 ) -> Result<String> {
     let _runtime_activity = crate::runtime_activity::global().try_enter()?;
     let memory_enabled = crate::config::config().features.memory;
@@ -99,12 +100,11 @@ pub(super) async fn create_headless_session(
     );
     new_agent.set_memory_enabled(memory_enabled);
     // Inline swarm mode renders a live gallery of worker viewports in the
-    // coordinator TUI; enable the per-agent output tap so this worker streams a
-    // throttled output tail onto the bus.
-    if matches!(
-        crate::config::config().agents.swarm_spawn_mode,
-        crate::config::SwarmSpawnMode::Inline
-    ) {
+    // coordinator TUI; enable the per-agent output tap whenever the resolved
+    // per-spawn mode (or fallback global config) is Inline.
+    let effective_spawn_mode =
+        spawn_mode.unwrap_or(crate::config::config().agents.swarm_spawn_mode);
+    if matches!(effective_spawn_mode, crate::config::SwarmSpawnMode::Inline) {
         new_agent.set_inline_output_tap(true);
     }
     if provider_key_override.is_some() {

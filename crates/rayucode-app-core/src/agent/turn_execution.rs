@@ -526,6 +526,7 @@ impl Agent {
         self.add_question_definition(&mut tools);
         let mode =
             crate::tool::permission_gate::filter_tool_definitions(self.session_id(), &mut tools);
+        self.add_plan_exit_definition(&mut tools, mode);
         (tools, mode)
     }
 
@@ -536,6 +537,21 @@ impl Agent {
         {
             tools.retain(|tool| tool.name != "ask_user");
             tools.push(crate::tool::ask_user_question::definition());
+        }
+    }
+
+    fn add_plan_exit_definition(
+        &self,
+        tools: &mut Vec<ToolDefinition>,
+        mode: Option<PermissionMode>,
+    ) {
+        if mode == Some(PermissionMode::Plan)
+            && crate::tool::ask_user_question::available(self.session_id())
+            && self
+                .validate_tool_allowed(crate::tool::exit_plan_mode::EXIT_PLAN_MODE)
+                .is_ok()
+        {
+            tools.push(crate::tool::exit_plan_mode::definition());
         }
     }
 
@@ -1013,7 +1029,9 @@ impl Agent {
         }
         let mut tools = self.build_filtered_tool_definitions().await;
         self.add_question_definition(&mut tools);
-        crate::tool::permission_gate::filter_tool_definitions(self.session_id(), &mut tools);
+        let mode =
+            crate::tool::permission_gate::filter_tool_definitions(self.session_id(), &mut tools);
+        self.add_plan_exit_definition(&mut tools, mode);
         tools
     }
 

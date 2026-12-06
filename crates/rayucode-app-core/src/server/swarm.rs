@@ -2174,7 +2174,15 @@ pub(super) async fn run_swarm_task(
     );
 
     let mut allowed: HashSet<String> = registry.tool_names().await.into_iter().collect();
-    for blocked in ["subagent", "task", "todo", "todowrite", "todoread"] {
+    for blocked in [
+        "swarm",
+        "communicate",
+        "subagent",
+        "task",
+        "todo",
+        "todowrite",
+        "todoread",
+    ] {
         allowed.remove(blocked);
     }
     crate::config::config()
@@ -2183,8 +2191,14 @@ pub(super) async fn run_swarm_task(
 
     let mut worker = Agent::new_with_session(provider, registry, session, Some(allowed));
     crate::session_env::inherit_session_env(&parent_session_id, &child_session_id);
+    crate::tool::permission_modes::inherit_for_worker(&parent_session_id, &child_session_id);
     let _environment_cleanup = InlineWorkerEnv(child_session_id.clone());
-    match worker.run_once_capture(prompt).await {
+    match crate::tool::permission_gate::scope_detached(
+        &child_session_id,
+        worker.run_once_capture(prompt),
+    )
+    .await
+    {
         Ok(output) => {
             log_swarm_lifecycle(
                 "task_done",

@@ -97,6 +97,7 @@ mod input_help;
 mod local;
 mod misc_ui;
 mod model_access_dialog;
+mod permission_dialog;
 mod model_context;
 mod navigation;
 mod observe;
@@ -1220,6 +1221,8 @@ pub struct App {
     // Pending pasted images (media_type, base64_data) attached to next message
     pending_images: Vec<(String, String)>,
     question_dialog: Option<question::QuestionDialog>,
+    permission_dialog: Option<permission_dialog::PermissionDialog>,
+    pub(super) permission_mode: crate::protocol::PermissionMode,
     model_access_dialog: Option<model_access_dialog::ModelAccessDialog>,
     pending_model_access_select: Option<(String, bool)>,
     // One-shot flag: the next submitted prompt is routed to a new headed session.

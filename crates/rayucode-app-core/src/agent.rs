@@ -12,6 +12,7 @@ mod messages;
 #[cfg(test)]
 mod model_usage_tests;
 mod prompting;
+pub use prompting::apply_permission_mode_to_split_prompt;
 mod provider;
 mod response_recovery;
 mod runtime_recovery;
@@ -65,7 +66,7 @@ pub use rayucode_agent_runtime::{
     SoftInterruptQueue, SoftInterruptSource, StreamError,
 };
 
-const RAYU_NATIVE_TOOLS: &[&str] = &["selfdev", "desktop_selfdev", "communicate"];
+const RAYU_NATIVE_TOOLS: &[&str] = &["selfdev", "desktop_selfdev", "swarm", "communicate"];
 static RAYU_REPO_SOURCE_STATE: LazyLock<(Option<String>, Option<bool>)> = LazyLock::new(|| {
     crate::build::get_repo_dir()
         .map(|repo_dir| {

@@ -444,11 +444,14 @@ impl QuestionDialog {
             );
         }
         if let Some(preview) = preview {
-            let lines = std::iter::once(Line::from(Span::styled("Preview", bold))).chain(wrapped(
-                preview,
-                Style::default(),
-                preview_width,
-            ));
+            let preview_heading = if question.header == "Plan Approval" {
+                "Plan"
+            } else {
+                "Preview"
+            };
+            let lines = std::iter::once(Line::from(Span::styled(preview_heading, bold))).chain(
+                wrapped(preview, Style::default(), preview_width),
+            );
             if preview_width < width {
                 layout.preview.extend(lines);
             } else {
@@ -615,6 +618,14 @@ impl QuestionDialog {
         } else if self.editor.is_some() {
             "Enter save · Esc back".into()
         } else if let Some(question) = self.form.questions.get(self.form.index) {
+            if question.header == "Plan Approval" {
+                let mut text = "↑↓ · Enter approve · PgUp/PgDn scroll plan".to_owned();
+                if width >= 54 {
+                    text.push_str(" · N note");
+                }
+                text.push_str(" · Esc stay in Plan");
+                return text;
+            }
             let mut text = if question.multi_select {
                 "↑↓ · Space toggle · Enter next"
             } else {

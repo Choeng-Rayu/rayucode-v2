@@ -48,11 +48,13 @@ pub(super) async fn live_or_revived_agent(
     if let Some(agent) = sessions.read().await.get(session_id).cloned() {
         return Some(agent);
     }
-    let is_headless_member = swarm_members
-        .read()
-        .await
-        .get(session_id)
-        .is_some_and(|member| member.is_headless);
+    let (is_headless_member, parent_session_id) = {
+        let members = swarm_members.read().await;
+        match members.get(session_id) {
+            Some(member) => (member.is_headless, member.report_back_to_session_id.clone()),
+            None => (false, None),
+        }
+    };
     if !is_headless_member {
         return None;
     }
@@ -87,7 +89,11 @@ pub(super) async fn live_or_revived_agent(
                 )
                 .await;
             let mut agent = Agent::new_with_session(provider, registry, session, None);
+            agent.set_memory_enabled(crate::config::config().features.memory);
             agent.set_debug(true);
+            if let Some(parent_id) = parent_session_id.as_deref() {
+                crate::session_env::inherit_session_env(parent_id, session_id);
+            }
             if matches!(
                 crate::config::config().agents.swarm_spawn_mode,
                 crate::config::SwarmSpawnMode::Inline

@@ -3,7 +3,7 @@ pub(crate) const BACKGROUND_WAIT_GUIDANCE: &str = "While this task runs, try to 
 mod agentgrep;
 pub mod ambient;
 mod apply_patch;
-pub(crate) mod ask_user_question;
+pub mod ask_user_question;
 mod bash;
 pub mod bash_progress;
 mod batch;
@@ -24,12 +24,13 @@ mod discover;
 mod discover_secrets;
 mod edit;
 mod edit_stats;
+pub(crate) mod exit_plan_mode;
 mod feedback;
 mod file_changes;
 mod file_diff;
 pub(crate) mod file_lock;
 mod gmail;
-pub(crate) mod permission_gate;
+pub mod permission_gate;
 pub(crate) mod permission_modes;
 // The initiative tool is intentionally unregistered (4928a1c92) but kept for re-enable.
 pub mod applet;
@@ -633,6 +634,12 @@ impl Registry {
                 &mut timings,
                 rayucode_tool_types::questions::ASK_USER_QUESTION,
                 || ask_user_question::AskUserQuestionTool,
+            );
+            Self::insert_tool_timed(
+                &mut m,
+                &mut timings,
+                exit_plan_mode::EXIT_PLAN_MODE,
+                || exit_plan_mode::ExitPlanModeTool,
             );
             Self::insert_tool_timed(&mut m, &mut timings, "todo", todo::TodoTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "bg", bg::BgTool::new);
@@ -1331,9 +1338,7 @@ impl Registry {
             .working_dir
             .as_ref()
             .map(|dir| dir.display().to_string());
-        let approved_input = if telegram
-            && resolved_name != rayucode_tool_types::questions::ASK_USER_QUESTION
-        {
+        let approved_input = if telegram && !ask_user_question::is_question(resolved_name) {
             crate::telegram_remote::authorize_tool(resolved_name, &input, &ctx.session_id).await?;
             Some(input.clone())
         } else {
@@ -2302,13 +2307,13 @@ mod permission_mode_registry_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let conn = Arc::new(permission_gate::PermissionConnection::new(tx));
 
-        // Plan mode hides and blocks write/bash even via Registry::execute.
+        // Plan mode hides and blocks write/bash/swarm even via Registry::execute.
         conn.set_mode(PermissionMode::Plan);
         permission_gate::scope("s-plan", Some(conn.clone()), async {
             let defs = registry.definitions_for_session("s-plan").await;
             let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
             assert!(names.contains(&"read"));
-            assert!(names.contains(&"swarm"));
+            assert!(!names.contains(&"swarm"));
             assert!(!names.contains(&"write"));
             assert!(!names.contains(&"bash"));
 
@@ -2322,10 +2327,16 @@ mod permission_mode_registry_tests {
                 execution_mode: ToolExecutionMode::AgentTurn,
             };
             let err = registry
-                .execute("bash", json!({"command": "echo hi", "intent": "test"}), ctx)
+                .execute("bash", json!({"command": "echo hi", "intent": "test"}), ctx.clone())
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("Blocked by Plan mode"));
+
+            let swarm_err = registry
+                .execute("swarm", json!({"action": "spawn", "prompt": "hi"}), ctx)
+                .await
+                .unwrap_err();
+            assert!(swarm_err.to_string().contains("Blocked by Plan mode"));
         })
         .await;
 

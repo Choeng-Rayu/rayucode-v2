@@ -165,6 +165,94 @@ pub(in crate::tui::app) fn handle_server_event(
     remote: &mut impl RemoteEventState,
 ) -> bool {
     match &event {
+        ServerEvent::PermissionModeChanged { session_id, mode } => {
+            let matches_current = session_id.is_empty()
+                || app.remote_session_id.is_none()
+                || app
+                    .remote_session_id
+                    .as_deref()
+                    .is_some_and(|sid| sid == session_id)
+                || app.session.id == *session_id;
+            if matches_current {
+                let changed = app.permission_mode != *mode;
+                app.permission_mode = *mode;
+                if *mode == crate::protocol::PermissionMode::Orchestrator {
+                    app.set_swarm_feature_enabled(true);
+                }
+                if changed {
+                    app.set_status_notice(App::permission_mode_status_notice(*mode));
+                }
+            }
+            return true;
+        }
+        ServerEvent::PermissionRequest {
+            session_id,
+            request_id,
+            tool_name,
+            description,
+            risk_tier,
+            input,
+            ..
+        } => {
+            app.wake_idle_hibernation_for("permission");
+            let prompt = super::super::permission_dialog::PendingPermissionPrompt {
+                session_id: session_id.clone(),
+                request_id: request_id.clone(),
+                tool_name: tool_name.clone(),
+                description: description.clone(),
+                risk_tier: risk_tier.clone(),
+                input_preview:
+                    super::super::permission_dialog::PendingPermissionPrompt::format_input_preview(
+                        input,
+                    ),
+            };
+            if let Some(dialog) = &mut app.permission_dialog {
+                dialog.enqueue(prompt);
+            } else {
+                app.permission_dialog =
+                    Some(super::super::permission_dialog::PermissionDialog::new(prompt));
+            }
+            return true;
+        }
+        ServerEvent::Ack { id }
+            if app
+                .permission_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.submitted == Some(*id)) =>
+        {
+            app.last_stream_activity = Some(Instant::now());
+            let keep_open = app
+                .permission_dialog
+                .as_mut()
+                .is_some_and(|dialog| dialog.advance());
+            if !keep_open {
+                app.permission_dialog = None;
+            }
+            return true;
+        }
+        ServerEvent::Error { id, message, .. }
+            if app
+                .permission_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.submitted == Some(*id)) =>
+        {
+            let stale_or_closed = message.contains("Unknown or closed permission request")
+                || message.contains("Permission request was cancelled")
+                || message.contains("Permission request belongs to another session");
+            if stale_or_closed {
+                let keep_open = app
+                    .permission_dialog
+                    .as_mut()
+                    .is_some_and(|dialog| dialog.advance());
+                if !keep_open {
+                    app.permission_dialog = None;
+                }
+            } else if let Some(dialog) = &mut app.permission_dialog {
+                dialog.submitted = None;
+                dialog.error = Some(message.clone());
+            }
+            return true;
+        }
         ServerEvent::QuestionRequest { session_id, request_id, questions, .. } if !questions.is_empty() => {
             app.wake_idle_hibernation_for("question");
             app.question_dialog = Some(super::super::question::QuestionDialog::new(
@@ -1202,6 +1290,7 @@ fn handle_server_event_inner(
             not_queued,
         } => app.finish_soft_interrupt_recovery(id, &cancelled, &not_queued),
         ServerEvent::Interrupted => {
+            app.permission_dialog = None;
             if app.is_processing {
                 app.finish_turn_footer(crate::tui::TurnFooterOutcome::Interrupted);
             }
@@ -1338,6 +1427,7 @@ fn handle_server_event_inner(
                     return true;
                 }
                 app.deferred_stream_done_id = None;
+                app.permission_dialog = None;
                 let turn_duration_secs = app.display_turn_duration_secs();
                 app.remember_terminal_title_work();
                 if completes_resumed_turn {
@@ -1957,6 +2047,13 @@ fn handle_server_event_inner(
             file_changes,
             ..
         } => {
+            if app
+                .remote_session_id
+                .as_deref()
+                .is_some_and(|existing| existing != session_id.as_str())
+            {
+                app.permission_dialog = None;
+            }
             if let Some(base_count) = messages_base_count {
                 // Delta History: the server verified our advertised prefix and
                 // sent only the messages after it. Rebuild the full list so the

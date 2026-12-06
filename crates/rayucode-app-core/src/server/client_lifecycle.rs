@@ -1016,7 +1016,8 @@ pub(super) async fn handle_client(
     let registry = Registry::new(provider.clone()).await;
     let registry_ms = t0.elapsed().as_millis();
 
-    let mut swarm_enabled = crate::config::config().features.swarm;
+    let swarm_enabled_atomic = Arc::new(AtomicBool::new(crate::config::config().features.swarm));
+    let mut swarm_enabled = swarm_enabled_atomic.load(Ordering::Acquire);
     let mut last_available_models_snapshot: Option<Arc<str>> = None;
 
     // Create a new session for this client
@@ -1213,11 +1214,51 @@ pub(super) async fn handle_client(
     let mut question_client = Arc::new(crate::tool::ask_user_question::QuestionConnection::new(
         client_event_tx.clone(),
     ));
+    let mode_transition_hook: crate::tool::permission_gate::ModeTransitionHook = {
+        let swarm_members = Arc::clone(&swarm_members);
+        let swarms_by_id = Arc::clone(&swarms_by_id);
+        let swarm_coordinators = Arc::clone(&swarm_coordinators);
+        let swarm_plans = Arc::clone(&swarm_plans);
+        let swarm_enabled_atomic = Arc::clone(&swarm_enabled_atomic);
+        let client_connection_id = client_connection_id.clone();
+        Arc::new(move |session_id: String, mode: crate::protocol::PermissionMode| {
+            let swarm_members = Arc::clone(&swarm_members);
+            let swarms_by_id = Arc::clone(&swarms_by_id);
+            let swarm_coordinators = Arc::clone(&swarm_coordinators);
+            let swarm_plans = Arc::clone(&swarm_plans);
+            let swarm_enabled_atomic = Arc::clone(&swarm_enabled_atomic);
+            let client_connection_id = client_connection_id.clone();
+            Box::pin(async move {
+                if mode == crate::protocol::PermissionMode::Orchestrator {
+                    swarm_enabled_atomic.store(true, Ordering::Release);
+                    let _ = ensure_orchestrator_swarm_enrollment(
+                        &session_id,
+                        &swarm_members,
+                        &swarms_by_id,
+                        &swarm_coordinators,
+                        &swarm_plans,
+                    )
+                    .await;
+                }
+                super::state::fanout_peer_client_event(
+                    &swarm_members,
+                    &session_id,
+                    &client_connection_id,
+                    ServerEvent::PermissionModeChanged {
+                        session_id: session_id.clone(),
+                        mode,
+                    },
+                )
+                .await;
+            })
+        })
+    };
     let mut permission_client = Arc::new(
         crate::tool::permission_gate::PermissionConnection::new_non_interactive(
             client_event_tx.clone(),
         ),
     );
+    permission_client.set_mode_transition_hook(Arc::clone(&mode_transition_hook));
     let stdin_responses: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let stdin_attention_guards: Arc<
@@ -2215,6 +2256,7 @@ pub(super) async fn handle_client(
                 }
                 if carried_mode == crate::protocol::PermissionMode::Orchestrator {
                     swarm_enabled = true;
+                    swarm_enabled_atomic.store(true, Ordering::Release);
                     let _ = ensure_orchestrator_swarm_enrollment(
                         &client_session_id,
                         &swarm_members,
@@ -2223,6 +2265,12 @@ pub(super) async fn handle_client(
                         &swarm_plans,
                     )
                     .await;
+                }
+                if supports_permissions {
+                    let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                        session_id: client_session_id.clone(),
+                        mode: carried_mode,
+                    });
                 }
                 stdin_active.store(false, Ordering::Release);
                 stdin_forwarder.abort();
@@ -2422,6 +2470,7 @@ pub(super) async fn handle_client(
                         client_event_tx.clone(),
                     ),
                 );
+                permission_client.set_mode_transition_hook(Arc::clone(&mode_transition_hook));
                 drop(crate::tool::sdk::ConnectionGuard(client_connection_id.clone()));
                 let json = encode_event(&ServerEvent::Done { id });
                 let mut w = writer.lock().await;
@@ -2582,6 +2631,7 @@ pub(super) async fn handle_client(
                 supports_user_response: requested_user_response,
                 supports_user_questions: requested_user_questions,
                 supports_permissions: requested_permissions,
+                default_permission_mode: requested_default_permission_mode,
                 supports_server_failover: requested_server_failover,
                 supports_turn_identity: _,
                 supports_bash_progress: _,
@@ -2627,7 +2677,10 @@ pub(super) async fn handle_client(
                 supports_user_response = requested_user_response;
                 supports_user_questions = requested_user_questions;
                 supports_permissions = requested_permissions;
-                permission_client.configure_interactive(supports_permissions);
+                permission_client.configure_interactive(
+                    supports_permissions,
+                    requested_default_permission_mode,
+                );
                 permission_events_enabled.store(supports_permissions, Ordering::Release);
                 crate::tool::permission_modes::register_prompter(
                     &client_session_id,
@@ -2850,6 +2903,28 @@ pub(super) async fn handle_client(
                         &soft_interrupt_queues,
                     )
                     .await;
+                    if supports_permissions {
+                        let effective_mode = permission_client.mode_for(&client_session_id);
+                        if effective_mode == crate::protocol::PermissionMode::Orchestrator {
+                            swarm_enabled = true;
+                            let _ = ensure_orchestrator_swarm_enrollment(
+                                &client_session_id,
+                                &swarm_members,
+                                &swarms_by_id,
+                                &swarm_coordinators,
+                                &swarm_plans,
+                            )
+                            .await;
+                        }
+                        if requested_default_permission_mode.is_some()
+                            || crate::tool::permission_modes::mode(&client_session_id).is_some()
+                        {
+                            let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                                session_id: client_session_id.clone(),
+                                mode: effective_mode,
+                            });
+                        }
+                    }
                     // No catalog dedup baseline here. A fresh subscribe sends
                     // no catalog to the client (History does, and GetHistory
                     // records the baseline right after). Building the snapshot
@@ -3163,12 +3238,11 @@ pub(super) async fn handle_client(
                         &client_session_id,
                         &permission_client,
                     );
-                    if supports_permissions
-                        && let Some(recorded_mode) =
-                            crate::tool::permission_modes::mode(&client_session_id)
-                    {
-                        if recorded_mode == crate::protocol::PermissionMode::Orchestrator {
+                    if supports_permissions {
+                        let effective_mode = permission_client.mode_for(&client_session_id);
+                        if effective_mode == crate::protocol::PermissionMode::Orchestrator {
                             swarm_enabled = true;
+                            swarm_enabled_atomic.store(true, Ordering::Release);
                             let _ = ensure_orchestrator_swarm_enrollment(
                                 &client_session_id,
                                 &swarm_members,
@@ -3180,7 +3254,7 @@ pub(super) async fn handle_client(
                         }
                         let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
                             session_id: client_session_id.clone(),
-                            mode: recorded_mode,
+                            mode: effective_mode,
                         });
                     }
 
@@ -3345,6 +3419,18 @@ pub(super) async fn handle_client(
                 model,
                 session_id,
             } => {
+                // Ensure the parent session is enrolled in a swarm so `/subagent`
+                // can spawn or message workers cleanly regardless of whether
+                // Orchestrator mode was toggled first.
+                swarm_enabled = true;
+                let _ = ensure_orchestrator_swarm_enrollment(
+                    &client_session_id,
+                    &swarm_members,
+                    &swarms_by_id,
+                    &swarm_coordinators,
+                    &swarm_plans,
+                )
+                .await;
                 handle_run_subagent(
                     id,
                     prompt,
@@ -3917,8 +4003,26 @@ pub(super) async fn handle_client(
                             &args,
                         );
                     }
+                    if matches!(
+                        parsed,
+                        rayucode_harness_api::RuntimeCommand::Review
+                            | rayucode_harness_api::RuntimeCommand::Judge
+                            | rayucode_harness_api::RuntimeCommand::Subagent
+                    ) {
+                        swarm_enabled = true;
+                        let _ = ensure_orchestrator_swarm_enrollment(
+                            &client_session_id,
+                            &swarm_members,
+                            &swarms_by_id,
+                            &swarm_coordinators,
+                            &swarm_plans,
+                        )
+                        .await;
+                    }
                     let mut guard = agent.try_lock().map_err(|_| anyhow::anyhow!("Session is busy. Retry this runtime command after the current turn."))?;
-                    super::runtime_commands::execute(&mut guard, parsed, &args, swarm_enabled, serde_json::Value::Null).await
+                    let effective_swarm_enabled =
+                        swarm_enabled || swarm_enabled_atomic.load(Ordering::Acquire);
+                    super::runtime_commands::execute(&mut guard, parsed, &args, effective_swarm_enabled, serde_json::Value::Null).await
                 }.await;
                 match result {
                     Ok((mut data, message)) if !data.is_null() => {
@@ -4358,6 +4462,7 @@ pub(super) async fn handle_client(
                 effort,
                 label,
                 reassign,
+                permission_mode,
             } => {
                 let spawn_mode = match parse_swarm_spawn_mode(id, spawn_mode, &client_event_tx) {
                     Some(spawn_mode) => spawn_mode,
@@ -4375,6 +4480,7 @@ pub(super) async fn handle_client(
                     model,
                     effort,
                     label,
+                    permission_mode,
                     &client_event_tx,
                     &sessions,
                     &global_session_id,
@@ -6066,11 +6172,17 @@ mod v1_14_socket_tests {
         assert_eq!(std::str::from_utf8(&frame).unwrap(), full);
 
         // Oversized unterminated frame must fail cleanly with InvalidData.
+        // Spawn the write concurrently so writing > 64 bytes into the duplex(64)
+        // pipe does not deadlock waiting for this task to start reading.
         frame.clear();
-        writer.write_all(&vec![b'x'; 200]).await.unwrap();
+        let writer_task = tokio::spawn(async move {
+            let _ = writer.write_all(&vec![b'x'; 200]).await;
+        });
         let err = read_client_frame_bytes(&mut reader, &mut frame, 128)
             .await
             .expect_err("oversized frame must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        drop(reader);
+        let _ = writer_task.await;
     }
 }

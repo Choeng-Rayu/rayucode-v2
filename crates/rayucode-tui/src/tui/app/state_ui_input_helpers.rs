@@ -158,7 +158,6 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/goals", "Legacy alias for /initiatives"),
     RegisteredCommand::public("/activity", "Open Project Activity Dashboard (Alt+N)"),
     RegisteredCommand::public("/bg", "Open Background Tasks & Watchers dashboard"),
-    RegisteredCommand::public("/swarm", "Open My Swarm dashboard (/swarm on|off|status)"),
     RegisteredCommand::public("/overnight", "Run a supervised overnight coordinator"),
     RegisteredCommand::public("/context", "Show the full session context snapshot"),
     RegisteredCommand::public(
@@ -1165,17 +1164,6 @@ impl App {
             );
         }
 
-        if prefix.starts_with("/swarm ") {
-            return self.rank_suggestions(
-                input,
-                vec![
-                    ("/swarm on".into(), "Enable swarm for this session"),
-                    ("/swarm off".into(), "Disable swarm for this session"),
-                    ("/swarm status".into(), "Show swarm feature status"),
-                ],
-            );
-        }
-
         if prefix.starts_with("/overnight ") {
             return self.rank_suggestions(
                 input,
@@ -1987,7 +1975,6 @@ impl App {
                 | "/initiatives show"
                 | "/goals"
                 | "/goals show"
-                | "/swarm"
                 | "/plan"
                 | "/improve"
                 | "/refactor"

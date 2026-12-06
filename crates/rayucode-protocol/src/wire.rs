@@ -35,6 +35,18 @@ impl PermissionMode {
             Self::Orchestrator => "orchestrator",
         }
     }
+
+    /// Canonical CLI `Shift+Tab` mode cycle order:
+    /// `FullManage (default) -> Plan -> Default (Ask) -> AcceptEdits (Auto-edit) -> Orchestrator -> FullManage`.
+    pub const fn next_cli_mode(self) -> Self {
+        match self {
+            Self::FullManage => Self::Plan,
+            Self::Plan => Self::Default,
+            Self::Default => Self::AcceptEdits,
+            Self::AcceptEdits => Self::Orchestrator,
+            Self::Orchestrator => Self::FullManage,
+        }
+    }
 }
 
 /// Interactive permission decision returned by a client.
@@ -215,6 +227,11 @@ pub enum Request {
         /// This connection can render interactive permission prompts and reply with decisions.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_permissions: bool,
+        /// Optional initial permission mode when `supports_permissions` is enabled
+        /// and the session has no persisted mode yet (e.g. CLI defaults to `FullManage`
+        /// while Desktop/VS Code omit it to retain `Default` / Ask).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_permission_mode: Option<PermissionMode>,
         /// The client has no account-router countdown of its own (Desktop,
         /// SDK). On a usage/rate-limit failure the server switches to the next
         /// pool-approved account and retries the turn itself.
@@ -835,6 +852,10 @@ pub enum Request {
         /// owned by another live worker revokes the previous worker's lane link.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reassign: Option<bool>,
+        /// Optional internal permission mode pin (e.g. `Plan` for `/review` and
+        /// `/judge` workers). Never widens beyond the coordinator's worker ceiling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<PermissionMode>,
     },
 
     /// List models/routes available for spawning swarm agents

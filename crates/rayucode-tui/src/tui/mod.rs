@@ -868,7 +868,15 @@ impl TurnFooterSnapshot {
 }
 
 pub trait TuiState {
+    fn permission_mode(&self) -> crate::protocol::PermissionMode {
+        crate::protocol::PermissionMode::FullManage
+    }
+
     fn question_active(&self) -> bool {
+        false
+    }
+
+    fn permission_prompt_active(&self) -> bool {
         false
     }
 

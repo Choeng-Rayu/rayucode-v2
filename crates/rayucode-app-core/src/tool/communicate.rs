@@ -241,6 +241,7 @@ async fn spawn_assignment_session(ctx: &ToolContext, params: &CommunicateInput) 
         label: None,
         lane_id: None,
         reassign: None,
+        permission_mode: None,
     };
 
     match send_request(spawn_request).await {
@@ -672,6 +673,10 @@ struct CommunicateInput {
     /// Explicitly reassign a lane already owned by another live worker.
     #[serde(default)]
     reassign: Option<bool>,
+    /// Internal-only worker permission mode pin (honored only under
+    /// `ToolExecutionMode::Direct`, e.g. `/review` and `/judge` read-only workers).
+    #[serde(default)]
+    permission_mode: Option<crate::protocol::PermissionMode>,
 }
 
 impl CommunicateInput {
@@ -1413,7 +1418,7 @@ impl Tool for CommunicateTool {
                     session_id: ctx.session_id.clone(),
                     working_dir: params.working_dir.clone(),
                     initial_message: params.spawn_initial_message(),
-                    request_nonce: None,
+                    request_nonce: Some(fresh_spawn_request_nonce(&ctx)),
                     spawn_mode: params.spawn_mode.clone(),
                     model: params.spawn_model(),
                     // Worker effort is not agent-controlled: the server applies
@@ -1422,6 +1427,9 @@ impl Tool for CommunicateTool {
                     label: Some(label),
                     lane_id: Some(lane_id.clone()),
                     reassign: params.reassign,
+                    permission_mode: (ctx.execution_mode == super::ToolExecutionMode::Direct)
+                        .then_some(params.permission_mode)
+                        .flatten(),
                 };
 
                 match send_request(request).await {

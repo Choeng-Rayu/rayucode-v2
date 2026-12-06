@@ -608,6 +608,43 @@ impl App {
         }
     }
 
+    pub(super) fn permission_mode_status_notice(
+        mode: crate::protocol::PermissionMode,
+    ) -> &'static str {
+        match mode {
+            crate::protocol::PermissionMode::FullManage => {
+                "Mode: Full Manage (no permission prompts)"
+            }
+            crate::protocol::PermissionMode::Plan => {
+                "Mode: Plan (read-only · exit_plan_mode to approve)"
+            }
+            crate::protocol::PermissionMode::Default => {
+                "Mode: Ask (confirm edits and commands)"
+            }
+            crate::protocol::PermissionMode::AcceptEdits => {
+                "Mode: Auto-edit (confirm commands only)"
+            }
+            crate::protocol::PermissionMode::Orchestrator => {
+                "Mode: Orchestrator (forced swarm delegation)"
+            }
+        }
+    }
+
+    pub(super) fn cycle_permission_mode_local(&mut self) {
+        let next = self.permission_mode.next_cli_mode();
+        self.permission_mode = next;
+        if next == crate::protocol::PermissionMode::Orchestrator {
+            self.set_swarm_feature_enabled(true);
+            if !crate::server::socket_path().exists() {
+                self.set_status_notice(
+                    "Mode: Orchestrator (start rayu server or run without --local for swarm workers)",
+                );
+                return;
+            }
+        }
+        self.set_status_notice(Self::permission_mode_status_notice(next));
+    }
+
     pub(super) fn extract_thought_line(text: &str) -> Option<String> {
         let trimmed = text.trim();
         if trimmed.starts_with("Thought for ") && trimmed.ends_with('s') {

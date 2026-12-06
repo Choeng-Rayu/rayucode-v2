@@ -297,7 +297,9 @@ pub(super) async fn run_live_system_turn_with_reminder_if_idle(
 }
 
 /// Catch only unwind panics. A killed process cannot emit a trustworthy event.
-async fn catch_live_turn_panic<F>(turn: F) -> (anyhow::Result<()>, crate::protocol::TurnStopReason)
+pub(super) async fn catch_live_turn_panic<F>(
+    turn: F,
+) -> (anyhow::Result<()>, crate::protocol::TurnStopReason)
 where
     F: std::future::Future<Output = anyhow::Result<()>>,
 {

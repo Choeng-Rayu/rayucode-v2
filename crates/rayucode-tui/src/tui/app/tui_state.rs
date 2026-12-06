@@ -734,12 +734,24 @@ impl App {
 }
 
 impl crate::tui::TuiState for App {
+    fn permission_mode(&self) -> crate::protocol::PermissionMode {
+        self.permission_mode
+    }
+
     fn question_active(&self) -> bool {
-        self.question_dialog.is_some() || self.model_access_dialog.is_some()
+        self.permission_dialog.is_some()
+            || self.question_dialog.is_some()
+            || self.model_access_dialog.is_some()
+    }
+
+    fn permission_prompt_active(&self) -> bool {
+        self.permission_dialog.is_some()
     }
 
     fn question_panel_height(&self, width: u16, budget: u16) -> u16 {
-        if let Some(dialog) = &self.question_dialog {
+        if let Some(dialog) = &self.permission_dialog {
+            dialog.height(width, budget)
+        } else if let Some(dialog) = &self.question_dialog {
             dialog.height(width, budget)
         } else if let Some(dialog) = &self.model_access_dialog {
             dialog.height(width, budget)
@@ -749,7 +761,9 @@ impl crate::tui::TuiState for App {
     }
 
     fn draw_question_panel(&self, frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect) {
-        if let Some(dialog) = &self.question_dialog {
+        if let Some(dialog) = &self.permission_dialog {
+            dialog.draw(frame, area);
+        } else if let Some(dialog) = &self.question_dialog {
             dialog.draw(frame, area);
         } else if let Some(dialog) = &self.model_access_dialog {
             dialog.draw(frame, area);

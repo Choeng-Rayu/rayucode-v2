@@ -60,6 +60,78 @@ impl PendingStreamingTools {
 }
 
 impl App {
+    fn apply_local_gate_event(&mut self, event: crate::protocol::ServerEvent) -> bool {
+        match event {
+            crate::protocol::ServerEvent::PermissionModeChanged { mode, .. } => {
+                let changed = self.permission_mode != mode;
+                self.permission_mode = mode;
+                if mode == crate::protocol::PermissionMode::Orchestrator {
+                    self.set_swarm_feature_enabled(true);
+                }
+                if changed {
+                    self.set_status_notice(Self::permission_mode_status_notice(mode));
+                }
+                true
+            }
+            crate::protocol::ServerEvent::PermissionRequest {
+                session_id,
+                request_id,
+                tool_name,
+                description,
+                risk_tier,
+                input,
+                ..
+            } => {
+                let prompt = super::permission_dialog::PendingPermissionPrompt {
+                    session_id,
+                    request_id,
+                    tool_name,
+                    description,
+                    risk_tier,
+                    input_preview:
+                        super::permission_dialog::PendingPermissionPrompt::format_input_preview(
+                            &input,
+                        ),
+                };
+                if let Some(dialog) = &mut self.permission_dialog {
+                    dialog.enqueue(prompt);
+                } else {
+                    self.permission_dialog =
+                        Some(super::permission_dialog::PermissionDialog::new(prompt));
+                }
+                true
+            }
+            crate::protocol::ServerEvent::QuestionRequest {
+                session_id,
+                request_id,
+                questions,
+                ..
+            } if !questions.is_empty() => {
+                self.question_dialog = Some(super::question::QuestionDialog::new(
+                    session_id, request_id, questions,
+                ));
+                true
+            }
+            crate::protocol::ServerEvent::QuestionClosed {
+                session_id,
+                request_id,
+                reason,
+            } => {
+                if self
+                    .question_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.session_id == session_id && d.request_id == request_id)
+                    && let Some(dialog) = self.question_dialog.take()
+                    && reason == rayucode_tool_types::questions::QuestionCloseReason::Answered
+                {
+                    self.push_display_message(DisplayMessage::system(dialog.summary()));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Run turn with interactive input handling (redraws UI, accepts input during streaming)
     pub(super) async fn run_turn_interactive(
         &mut self,
@@ -73,6 +145,21 @@ impl App {
         let mut status_spinner_interval = super::run_shell::status_spinner_interval();
         let mut status_spinner_renderer = super::run_shell::StatusSpinnerRenderer::default();
         crate::file_changes::begin_turn(&self.session.id);
+
+        // Connection-local permission and question gates so non-daemon CLI
+        // sessions enforce Plan, Ask, Auto-edit, Full Manage, Orchestrator,
+        // and `exit_plan_mode` identically to daemon-backed sessions.
+        let (local_event_tx, mut local_event_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::protocol::ServerEvent>();
+        let local_perm = Arc::new(
+            crate::tool::permission_gate::PermissionConnection::new_interactive_with_mode(
+                local_event_tx.clone(),
+                self.permission_mode,
+            ),
+        );
+        let local_qconn = Arc::new(crate::tool::ask_user_question::QuestionConnection::new(
+            local_event_tx,
+        ));
 
         'turn_loop: loop {
             self.streaming.response_output.reset();
@@ -115,13 +202,24 @@ impl App {
                 self.handle_compaction_event(event);
             }
 
-            let tools = self.registry.definitions(None).await;
+            let mut tools = self.registry.definitions(None).await;
+            local_perm.set_mode(self.permission_mode);
+            crate::tool::permission_gate::prepare_local_tools_for_mode(
+                self.permission_mode,
+                &mut tools,
+            );
             // Non-blocking memory: uses pending result from last turn, spawns check for next turn
             let memory_pending = self.build_memory_prompt_nonblocking(&provider_messages);
             // Use split prompt for better caching - static content cached, dynamic not.
             // Memory rides as an ephemeral tail message, never in the system
             // prompt, so recalled memories cannot invalidate the cached history.
-            let split_prompt = self.build_system_prompt_split(None);
+            let mut split_prompt = self.build_system_prompt_split(None);
+            if self.permission_mode != crate::protocol::PermissionMode::FullManage {
+                crate::agent::apply_permission_mode_to_split_prompt(
+                    self.permission_mode,
+                    &mut split_prompt,
+                );
+            }
             self.context_info.tool_defs_count = tools.len();
             self.context_info.tool_defs_chars = ToolDefinition::aggregate_prompt_chars(&tools);
             if let Some(pending) = &memory_pending {
@@ -1508,11 +1606,22 @@ impl App {
                 let _tool_work = crate::logging::watchdog::begin_work("turn.tool");
                 crate::logging::watchdog::set_detail(format!("tool={tool_name}"));
                 let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
-                let mut tool_future =
-                    std::pin::pin!(crate::tool::bash_progress::with_bash_progress(
-                        progress_tx,
-                        registry.execute(&tool_name, tool_input, ctx),
-                    ));
+                local_perm.set_mode(self.permission_mode);
+                let tool_session_id = self.session.id.clone();
+                let tool_perm = Arc::clone(&local_perm);
+                let tool_qconn = Arc::clone(&local_qconn);
+                let mut tool_future = std::pin::pin!(crate::tool::permission_gate::scope(
+                    &tool_session_id,
+                    Some(tool_perm),
+                    crate::tool::ask_user_question::scope(
+                        &tool_session_id,
+                        Some(tool_qconn),
+                        crate::tool::bash_progress::with_bash_progress(
+                            progress_tx,
+                            registry.execute(&tool_name, tool_input, ctx),
+                        ),
+                    ),
+                ));
 
                 // Subscribe to bus for subagent status updates
                 let mut bus_receiver = Bus::global().subscribe();
@@ -1522,6 +1631,12 @@ impl App {
                 let result = loop {
                     tokio::select! {
                         biased;
+                        // Deliver local PermissionRequest / QuestionRequest / PermissionModeChanged events
+                        Some(local_ev) = local_event_rx.recv() => {
+                            if self.apply_local_gate_event(local_ev) {
+                                status_spinner_renderer.draw_full(self, terminal)?;
+                            }
+                        }
                         // Handle keyboard input while tool executes
                         event = event_stream.next() => {
                             match event {
@@ -1529,11 +1644,65 @@ impl App {
                                     let key = rayucode_tui_core::korean_input::normalize_key_event(key);
                                     self.update_copy_badge_key_event(key);
                                     self.observe_voice_key_release(&key);
+                                    if self.permission_dialog.is_some()
+                                        && !(key.modifiers.contains(KeyModifiers::CONTROL)
+                                            && key.code == KeyCode::Char('c'))
+                                    {
+                                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                                            && !(key.kind == KeyEventKind::Repeat
+                                                && key.code == KeyCode::Enter)
+                                            && let Some(dialog) = &mut self.permission_dialog
+                                            && let Some(decision) = dialog.key(key)
+                                        {
+                                            let sid = dialog.active.session_id.clone();
+                                            let req_id = dialog.active.request_id.clone();
+                                            match local_perm.respond(&sid, &req_id, decision) {
+                                                Ok(()) => {
+                                                    if !dialog.advance() {
+                                                        self.permission_dialog = None;
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    dialog.error = Some(err.to_string());
+                                                }
+                                            }
+                                            status_spinner_renderer.draw_full(self, terminal)?;
+                                        }
+                                        continue;
+                                    }
+                                    if self.question_dialog.is_some()
+                                        && !(key.modifiers.contains(KeyModifiers::CONTROL)
+                                            && key.code == KeyCode::Char('c'))
+                                    {
+                                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                                            && !(key.kind == KeyEventKind::Repeat
+                                                && key.code == KeyCode::Enter)
+                                            && let Some(dialog) = &mut self.question_dialog
+                                            && let Some(response) = dialog.key(key)
+                                        {
+                                            dialog.remember_response(response.clone());
+                                            let sid = dialog.session_id.clone();
+                                            let req_id = dialog.request_id.clone();
+                                            if let Err(err) = local_qconn.respond(&sid, &req_id, response) {
+                                                dialog.error = Some(err.to_string());
+                                            }
+                                            status_spinner_renderer.draw_full(self, terminal)?;
+                                        }
+                                        continue;
+                                    }
                                     if !self.handle_voice_key_event(&key) && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                                         let scroll_only = super::input::is_scroll_only_key(self, key.code, key.modifiers);
+                                        let mode_before = self.permission_mode;
                                         let _ = self.handle_key_press_event(key);
+                                        if self.permission_mode != mode_before {
+                                            local_perm.set_mode(self.permission_mode);
+                                        }
                                         if self.cancel_requested {
                                             self.cancel_requested = false;
+                                            self.permission_dialog = None;
+                                            self.question_dialog = None;
+                                            local_perm.close();
+                                            local_qconn.close();
                                             self.interleave_message = None;
                                             self.pending_soft_interrupts.clear();
                                             self.pending_soft_interrupt_requests.clear();
@@ -1572,7 +1741,11 @@ impl App {
                                     }
                                 }
                                 Some(Ok(Event::Paste(text))) => {
-                                    self.handle_paste(text);
+                                    if let Some(dialog) = &mut self.question_dialog {
+                                        dialog.paste(&text);
+                                    } else if self.permission_dialog.is_none() {
+                                        self.handle_paste(text);
+                                    }
                                     status_spinner_renderer.draw_full(self, terminal)?;
                                 }
                                 Some(Ok(Event::FocusGained)) => {
@@ -1670,6 +1843,17 @@ impl App {
                         }
                     }
                 };
+
+                // Drain any PermissionModeChanged / QuestionClosed events emitted
+                // right as `tool_future` resolved (e.g. `exit_plan_mode` approval)
+                // so the mode transition is never overwritten on the next round.
+                let mut drained_ui = false;
+                while let Ok(local_ev) = local_event_rx.try_recv() {
+                    drained_ui |= self.apply_local_gate_event(local_ev);
+                }
+                if drained_ui {
+                    status_spinner_renderer.draw_full(self, terminal)?;
+                }
 
                 self.subagent_status = None; // Clear status after tool completes
                 self.batch_progress = None; // Clear batch progress after tool completes

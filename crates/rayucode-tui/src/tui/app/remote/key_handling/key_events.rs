@@ -38,7 +38,9 @@ pub(super) async fn handle_remote_key_internal(
     // Never intercept Enter when the full-screen Activity Dashboard owns input.
     if code == KeyCode::Enter
         && crate::tui::is_ssh_remote()
-        && !(app.activity_dashboard.open && app.question_dialog.is_none())
+        && !(app.activity_dashboard.open
+            && app.question_dialog.is_none()
+            && app.permission_dialog.is_none())
     {
         let input = app.input.clone();
         if app.handle_ssh_login_command(input.trim()) {
@@ -583,7 +585,13 @@ pub(super) async fn handle_remote_key_internal(
     }
 
     if code == KeyCode::BackTab {
-        app.cycle_model_favorite_hotkey();
+        let next = app.permission_mode.next_cli_mode();
+        app.permission_mode = next;
+        if next == crate::protocol::PermissionMode::Orchestrator {
+            app.swarm_enabled = true;
+        }
+        remote.set_permission_mode(next).await?;
+        app.set_status_notice(App::permission_mode_status_notice(next));
         return Ok(());
     }
 

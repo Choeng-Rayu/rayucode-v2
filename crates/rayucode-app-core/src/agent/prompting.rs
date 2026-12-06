@@ -7,6 +7,35 @@ use crate::tool::permission_gate;
 
 const PLAN_MODE_PROMPT: &str = include_str!("plan_mode_prompt.md");
 const ORCHESTRATOR_MODE_PROMPT: &str = include_str!("orchestrator_mode_prompt.md");
+const ORCHESTRATOR_TURN_REINFORCEMENT: &str = "<system-reminder>\nOrchestrator Mode is active: you MUST delegate all edits, commands, tests, skills, and multi-file investigations to swarm workers via `swarm` (`action: \"spawn\"`). Do not return manual DIY steps to the user.\n</system-reminder>";
+
+/// Apply permission-mode instructions (Plan / Orchestrator / Ask / Auto-edit /
+/// Full Manage) to a `SplitSystemPrompt`, keeping static and dynamic segments
+/// cache-stable. Shared by daemon `Agent` turns and local CLI turns.
+pub fn apply_permission_mode_to_split_prompt(
+    mode: PermissionMode,
+    prompt: &mut SplitSystemPrompt,
+) {
+    let mut system = match mode {
+        PermissionMode::Plan => PLAN_MODE_PROMPT.trim().to_owned(),
+        PermissionMode::Orchestrator => ORCHESTRATOR_MODE_PROMPT.trim().to_owned(),
+        other => format!(
+            "## Active permission mode\n\nThe engine reports {} for this request. Follow the current mode and tool permissions.",
+            permission_gate::mode_label(other),
+        ),
+    };
+    if !prompt.static_part.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(&prompt.static_part);
+    }
+    prompt.static_part = system;
+    if mode == PermissionMode::Orchestrator {
+        if !prompt.dynamic_part.is_empty() {
+            prompt.dynamic_part.push_str("\n\n");
+        }
+        prompt.dynamic_part.push_str(ORCHESTRATOR_TURN_REINFORCEMENT);
+    }
+}
 
 impl Agent {
     pub(crate) fn active_skill(&self) -> Option<&str> {
@@ -242,19 +271,7 @@ impl Agent {
         {
             // The split prompt fallback sends dynamic context as a conversation
             // message. Keep permission guidance in the provider's system field.
-            let mut system = match mode {
-                PermissionMode::Plan => PLAN_MODE_PROMPT.trim().to_owned(),
-                PermissionMode::Orchestrator => ORCHESTRATOR_MODE_PROMPT.trim().to_owned(),
-                other => format!(
-                    "## Active permission mode\n\nThe engine reports {} for this request. Follow the current mode and tool permissions.",
-                    permission_gate::mode_label(other),
-                ),
-            };
-            if !prompt.static_part.is_empty() {
-                system.push_str("\n\n");
-                system.push_str(&prompt.static_part);
-            }
-            prompt.static_part = system;
+            apply_permission_mode_to_split_prompt(mode, &mut prompt);
         }
         (tools, prompt, mode)
     }

@@ -171,8 +171,10 @@ async fn plan_mode_guidance_is_in_the_system_field_in_both_turn_loops() {
                 .system
                 .contains("wait for the user to select an execution mode")
         );
+        assert!(request.system.contains("exit_plan_mode"));
         assert!(request.tools.iter().any(|name| name == "read"));
         assert!(!request.tools.iter().any(|name| name == "bash"));
+        assert!(!request.tools.iter().any(|name| name == "swarm"));
         assert!(!request.messages.iter().any(|message| {
             let text = message_text(message);
             text.contains("## Plan Mode is active") || text.contains("4-step workflow")

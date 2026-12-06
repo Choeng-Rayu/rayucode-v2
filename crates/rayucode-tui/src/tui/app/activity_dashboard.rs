@@ -1583,6 +1583,7 @@ impl App {
     /// composer.
     pub(crate) fn handle_activity_dashboard_paste(&mut self, text: &str) -> bool {
         if !self.activity_dashboard.open
+            || self.permission_dialog.is_some()
             || self.question_dialog.is_some()
             || self.model_access_dialog.is_some()
         {
@@ -1611,6 +1612,7 @@ impl App {
     /// transcript/composer controls underneath are never activated.
     pub(crate) fn handle_activity_dashboard_mouse(&mut self, mouse: MouseEvent) -> bool {
         if !self.activity_dashboard.open
+            || self.permission_dialog.is_some()
             || self.question_dialog.is_some()
             || self.model_access_dialog.is_some()
         {
@@ -1656,6 +1658,7 @@ impl App {
         modifiers: KeyModifiers,
     ) -> bool {
         if !self.activity_dashboard.open
+            || self.permission_dialog.is_some()
             || self.question_dialog.is_some()
             || self.model_access_dialog.is_some()
         {
@@ -2580,9 +2583,7 @@ impl App {
     }
 }
 
-/// Handle `/activity`, `/bg`, and bare `/swarm` slash commands in both local
-/// and remote TUI paths. `/swarm on`, `/swarm off`, and `/swarm status` are
-/// deliberately left untouched so existing handlers keep exact compatibility.
+/// Handle `/activity` and `/bg` slash commands in both local and remote TUI paths.
 pub(super) fn handle_activity_dashboard_command(app: &mut App, trimmed: &str) -> bool {
     match trimmed {
         "/activity" => {
@@ -2591,10 +2592,6 @@ pub(super) fn handle_activity_dashboard_command(app: &mut App, trimmed: &str) ->
         }
         "/bg" => {
             app.open_activity_dashboard(ActivityTab::BgTasks);
-            true
-        }
-        "/swarm" => {
-            app.open_activity_dashboard(ActivityTab::MySwarm);
             true
         }
         _ if trimmed.starts_with("/activity ") => {
@@ -2643,13 +2640,9 @@ mod tests {
         assert!(app.activity_dashboard.open);
         assert_eq!(app.activity_dashboard.active_tab, ActivityTab::BgTasks);
 
+        // /swarm is removed as a slash command (use Shift+Tab -> Orchestrator mode and /activity).
         app.close_activity_dashboard();
-        assert!(handle_activity_dashboard_command(&mut app, "/swarm"));
-        assert!(app.activity_dashboard.open);
-        assert_eq!(app.activity_dashboard.active_tab, ActivityTab::MySwarm);
-
-        // /swarm on|off|status must NOT be claimed by dashboard launcher.
-        app.close_activity_dashboard();
+        assert!(!handle_activity_dashboard_command(&mut app, "/swarm"));
         assert!(!handle_activity_dashboard_command(&mut app, "/swarm on"));
         assert!(!handle_activity_dashboard_command(&mut app, "/swarm off"));
         assert!(!handle_activity_dashboard_command(&mut app, "/swarm status"));

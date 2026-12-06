@@ -474,7 +474,6 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         "/initiatives",
         "Open initiatives overview / resume an initiative",
     ));
-    lines.push(help_entry("/swarm [on|off]", "Toggle swarm features"));
 
     lines.push(Line::from(""));
     lines.push(separator());
@@ -642,7 +641,10 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         "Open interactive file changes review overlay",
     ));
     lines.push(key_entry(&alt("G"), "Show the project's git commit log"));
-    lines.push(key_entry("Shift+Tab", "Cycle favorited models"));
+    lines.push(key_entry(
+        "Shift+Tab",
+        "Cycle mode (Full Manage / Plan / Ask / Auto-edit / Orchestrator)",
+    ));
     lines.push(key_entry("Ctrl+O", "Set default model (in /model picker)"));
     if let Some(key) = crate::tui::keybind::transcript_toggle_key_label() {
         lines.push(key_entry(&key, "Toggle transcript details"));

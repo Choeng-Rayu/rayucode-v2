@@ -721,6 +721,36 @@ fn launch_manual_subagent(app: &mut App, spec: ManualSubagentSpec) {
     let registry = app.registry.clone();
     let session_id = app.session.id.clone();
     let working_dir = app.session.working_dir.clone();
+    let resolved_model = spec
+        .model
+        .clone()
+        .or_else(|| app.session.subagent_model.clone())
+        .or_else(|| crate::config::config().agents.swarm_model.clone());
+    let swarm_input = if let Some(target_sid) = spec
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        serde_json::json!({
+            "action": "message",
+            "to_session": target_sid,
+            "message": spec.prompt,
+            "wake": true,
+        })
+    } else {
+        let label = if spec.subagent_type.trim().is_empty() {
+            "subagent"
+        } else {
+            spec.subagent_type.trim()
+        };
+        serde_json::json!({
+            "action": "spawn",
+            "label": label,
+            "prompt": spec.prompt,
+            "model": resolved_model,
+        })
+    };
     let tool_call_for_task = tool_call.clone();
     tokio::spawn(async move {
         Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
@@ -744,13 +774,7 @@ fn launch_manual_subagent(app: &mut App, spec: ManualSubagentSpec) {
         };
 
         let start = Instant::now();
-        let result = registry
-            .execute(
-                &tool_call_for_task.name,
-                tool_call_for_task.input.clone(),
-                ctx,
-            )
-            .await;
+        let result = registry.execute("swarm", swarm_input, ctx).await;
         let duration_ms = start.elapsed().as_millis() as u64;
 
         let (output, is_error, title, status) = match result {
@@ -1975,49 +1999,6 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
     }
 
     if handle_goals_command(app, trimmed) {
-        return true;
-    }
-
-    if trimmed == "/swarm status" {
-        let default_enabled = crate::config::config().features.swarm;
-        app.push_display_message(DisplayMessage::system(format!(
-            "Swarm feature: {} (config default: {})",
-            if app.swarm_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            },
-            if default_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        )));
-        return true;
-    }
-
-    if trimmed == "/swarm on" {
-        app.set_swarm_feature_enabled(true);
-        app.set_status_notice("Swarm: ON");
-        app.push_display_message(DisplayMessage::system(
-            "Swarm feature enabled for this session.".to_string(),
-        ));
-        return true;
-    }
-
-    if trimmed == "/swarm off" {
-        app.set_swarm_feature_enabled(false);
-        app.set_status_notice("Swarm: OFF");
-        app.push_display_message(DisplayMessage::system(
-            "Swarm feature disabled for this session.".to_string(),
-        ));
-        return true;
-    }
-
-    if trimmed.starts_with("/swarm ") {
-        app.push_display_message(DisplayMessage::error(
-            "Usage: /swarm [on|off|status]".to_string(),
-        ));
         return true;
     }
 

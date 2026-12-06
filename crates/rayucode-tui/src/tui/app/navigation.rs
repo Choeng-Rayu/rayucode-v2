@@ -1353,8 +1353,10 @@ impl App {
             finish_mouse_event!(false, "question_panel");
         }
 
-        // An active question or model-access modal hides full-screen overlays and replaces the composer.
-        let question_active = self.question_dialog.is_some() || self.model_access_dialog.is_some();
+        // An active permission, question, or model-access modal hides full-screen overlays and replaces the composer.
+        let question_active = self.permission_dialog.is_some()
+            || self.question_dialog.is_some()
+            || self.model_access_dialog.is_some();
         if !question_active && self.panel_image_preview.is_some() {
             if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
                 self.close_panel_image_preview();
@@ -1998,6 +2000,7 @@ impl App {
         self.scroll_offset = self.scroll_offset.saturating_add(amount);
         let changed = if self.scroll_offset >= bottom_threshold
             && (self.transcript_view.is_none()
+                || self.permission_dialog.is_some()
                 || self.question_dialog.is_some()
                 || self.model_access_dialog.is_some())
         {

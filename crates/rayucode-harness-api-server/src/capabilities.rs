@@ -206,16 +206,6 @@ fn curated_commands() -> Vec<CommandDescriptor> {
             },
         },
         CommandDescriptor {
-            name: "swarm".into(),
-            description: "Inspect and orchestrate multi-agent swarm workers".into(),
-            category: CommandCategory::Runtime,
-            arg_hint: Some("[status|spawn|stop|resume|dm|broadcast]".into()),
-            requires_session: false,
-            dispatch: CommandDispatch::RuntimeCommand {
-                command: "swarm".into(),
-            },
-        },
-        CommandDescriptor {
             name: "agents".into(),
             description: "Inspect or configure agent profiles and worker defaults".into(),
             category: CommandCategory::Runtime,

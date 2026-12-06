@@ -138,11 +138,23 @@ pub(super) async fn execute(
                     .session_for_split()
                     .effective_agent_model(role, global)
             });
+            let permission_mode = match command {
+                RuntimeCommand::Review | RuntimeCommand::Judge => {
+                    Some(crate::protocol::PermissionMode::Plan)
+                }
+                _ => None,
+            };
             let output = agent
                 .registry()
                 .execute(
                     "swarm",
-                    json!({"action": "spawn", "label": label, "prompt": prompt, "model": model}),
+                    json!({
+                        "action": "spawn",
+                        "label": label,
+                        "prompt": prompt,
+                        "model": model,
+                        "permission_mode": permission_mode,
+                    }),
                     crate::tool::ToolContext {
                         session_id: agent.session_id().into(),
                         message_id: crate::id::new_id("msg"),
@@ -996,6 +1008,7 @@ async fn ensure_coordinator_for_swarm_spawn(
         Some(Arc::clone(ctx.mcp_pool)),
         None,
         super::headless::HeadlessMemoryScope::RealProject,
+        None,
     )
     .await?;
     let coord_id = serde_json::from_str::<Value>(&result_json)
@@ -2239,9 +2252,10 @@ fn role_args(args: &[String], default_label: &str) -> Result<(Option<String>, St
     let mut index = 0;
     if let Some(first) = args.first()
         && let Some((provider, _)) = first.split_once(':')
-        && matches!(
+        && (matches!(
             provider,
-            "openai"
+            "rayu"
+                | "openai"
                 | "openai-api"
                 | "claude"
                 | "anthropic"
@@ -2252,7 +2266,8 @@ fn role_args(args: &[String], default_label: &str) -> Result<(Option<String>, St
                 | "bedrock"
                 | "azure"
                 | "grok"
-        )
+        ) || crate::provider::provider_from_model_key(provider).is_some()
+            || crate::config::config().providers.contains_key(provider))
     {
         model = Some(first.clone());
         index = 1;
@@ -2672,6 +2687,15 @@ mod tests {
         assert_eq!(
             role_args(&args, "review").unwrap().0.as_deref(),
             Some("openai:gpt-5")
+        );
+        let rayu_args = ["rayu:claude-sonnet-4-5", "audit", "auth"].map(str::to_string);
+        assert_eq!(
+            role_args(&rayu_args, "review").unwrap(),
+            (
+                Some("rayu:claude-sonnet-4-5".into()),
+                "review".into(),
+                "audit auth".into()
+            )
         );
         assert!(role_args(&["--model".into()], "swarm").is_err());
         assert!(role_args(&["--continue".into(), "session".into()], "swarm").is_err());

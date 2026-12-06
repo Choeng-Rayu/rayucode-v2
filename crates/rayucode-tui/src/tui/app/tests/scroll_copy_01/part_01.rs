@@ -1360,7 +1360,13 @@ fn composer_model_and_status_line_stay_pinned_while_scrolling() {
             assert!(!frame.contains("(overscroll"), "w={width}: {frame}");
             let rule = rows[25].trim();
             assert!(rule.starts_with('─') && rule.ends_with(" ──"), "{frame}");
-            assert!(rows[27].trim().chars().all(|cell| cell == '─'), "{frame}");
+            let bottom_rule = rows[27].trim();
+            assert!(
+                bottom_rule.starts_with("── ")
+                    && bottom_rule.contains("Shift+Tab")
+                    && bottom_rule.ends_with('─'),
+                "{frame}"
+            );
             assert!(
                 !rows[29].trim().is_empty(),
                 "footer should stay visible: {frame}"

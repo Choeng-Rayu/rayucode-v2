@@ -403,6 +403,7 @@ fn test_subscribe_request_roundtrip_preserves_session_takeover_flags() -> Result
         supports_user_response: true,
         supports_user_questions: false,
         supports_permissions: false,
+        default_permission_mode: None,
         supports_server_failover: false,
         supports_turn_identity: false,
         supports_bash_progress: false,
@@ -428,6 +429,7 @@ fn test_subscribe_request_roundtrip_preserves_session_takeover_flags() -> Result
         supports_user_response,
         supports_user_questions: _,
         supports_permissions: _,
+        default_permission_mode: _,
         supports_server_failover: _,
         supports_turn_identity: _,
         supports_bash_progress: _,
@@ -475,6 +477,7 @@ fn test_subscribe_request_defaults_optional_flags() -> Result<()> {
         supports_user_response,
         supports_user_questions: _,
         supports_permissions: _,
+        default_permission_mode: _,
         supports_server_failover: _,
         supports_turn_identity: _,
         supports_bash_progress: _,
@@ -796,4 +799,38 @@ fn subscribe_and_resume_client_name_is_optional_and_compatible() {
     ));
     let json = serde_json::to_string(&old).unwrap();
     assert!(!json.contains("client_name"));
+    assert!(!json.contains("default_permission_mode"));
+}
+
+#[test]
+fn subscribe_default_permission_mode_and_cli_cycle_order() {
+    let legacy: Request = serde_json::from_str(r#"{"type":"subscribe","id":1}"#).unwrap();
+    assert!(matches!(
+        legacy,
+        Request::Subscribe {
+            default_permission_mode: None,
+            ..
+        }
+    ));
+
+    let cli: Request = serde_json::from_str(
+        r#"{"type":"subscribe","id":2,"supports_permissions":true,"default_permission_mode":"full_manage"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        cli,
+        Request::Subscribe {
+            supports_permissions: true,
+            default_permission_mode: Some(PermissionMode::FullManage),
+            ..
+        }
+    ));
+    let wire = serde_json::to_string(&cli).unwrap();
+    assert!(wire.contains("\"default_permission_mode\":\"full_manage\""));
+
+    assert_eq!(PermissionMode::FullManage.next_cli_mode(), PermissionMode::Plan);
+    assert_eq!(PermissionMode::Plan.next_cli_mode(), PermissionMode::Default);
+    assert_eq!(PermissionMode::Default.next_cli_mode(), PermissionMode::AcceptEdits);
+    assert_eq!(PermissionMode::AcceptEdits.next_cli_mode(), PermissionMode::Orchestrator);
+    assert_eq!(PermissionMode::Orchestrator.next_cli_mode(), PermissionMode::FullManage);
 }

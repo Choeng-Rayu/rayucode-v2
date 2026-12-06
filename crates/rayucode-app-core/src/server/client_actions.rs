@@ -323,16 +323,29 @@ pub(super) fn handle_run_subagent(
         let description = derive_subagent_description(&prompt);
         let tool_call_id = crate::id::new_id("call");
         let tool_name = "subagent".to_string();
+        let continue_session_id = session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let tool_input = serde_json::json!({
             "description": description,
             "prompt": prompt,
             "subagent_type": subagent_type,
             "model": model,
-            "session_id": session_id,
+            "session_id": continue_session_id,
             "command": "/subagent",
         });
 
-        let (turn_lease, message_id, registry, session_id, working_dir, shutdown_signal) = {
+        let (
+            turn_lease,
+            message_id,
+            registry,
+            session_id,
+            working_dir,
+            shutdown_signal,
+            resolved_model,
+        ) = {
             let mut agent_guard = match tokio::time::timeout(
                 std::time::Duration::from_millis(250),
                 agent.lock(),
@@ -378,6 +391,10 @@ pub(super) fn handle_run_subagent(
                     return;
                 }
             };
+            let resolved_model = model
+                .clone()
+                .or_else(|| agent_guard.subagent_model())
+                .or_else(|| crate::config::config().agents.swarm_model.clone());
             (
                 turn_lease,
                 message_id,
@@ -385,11 +402,33 @@ pub(super) fn handle_run_subagent(
                 agent_guard.session_id().to_string(),
                 agent_guard.working_dir().map(std::path::PathBuf::from),
                 agent_guard.graceful_shutdown_signal(),
+                resolved_model,
             )
         };
         // Drop the strong reference before executing the potentially long-running
         // subagent so disconnecting during execution does not pin the retired Agent.
         drop(agent);
+
+        let swarm_input = if let Some(target_sid) = continue_session_id {
+            serde_json::json!({
+                "action": "message",
+                "to_session": target_sid,
+                "message": prompt,
+                "wake": true,
+            })
+        } else {
+            let label = if subagent_type.trim().is_empty() {
+                "subagent"
+            } else {
+                subagent_type.trim()
+            };
+            serde_json::json!({
+                "action": "spawn",
+                "label": label,
+                "prompt": prompt,
+                "model": resolved_model,
+            })
+        };
 
         shutdown_signal.reset_user_cancel();
         let _turn_cancel_guard =
@@ -434,9 +473,8 @@ pub(super) fn handle_run_subagent(
         );
 
         let started = Instant::now();
-        let tool_name_for_exec = tool_name.clone();
         let result = match crate::runtime_activity::spawn(async move {
-            registry.execute(&tool_name_for_exec, tool_input, ctx).await
+            registry.execute("swarm", swarm_input, ctx).await
         }) {
             Some(handle) => match handle.await {
                 Ok(result) => result,

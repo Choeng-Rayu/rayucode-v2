@@ -1008,10 +1008,12 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         return;
     }
     if app.question_active() {
-        let line = Line::styled(
-            "Waiting for your answer",
-            Style::default().fg(accent_color()),
-        );
+        let prompt_label = if app.permission_prompt_active() {
+            "Waiting for permission approval"
+        } else {
+            "Waiting for your answer"
+        };
+        let line = Line::styled(prompt_label, Style::default().fg(accent_color()));
         frame.render_widget(
             Paragraph::new(super::truncate_line_with_ellipsis_to_width(
                 &line,
@@ -2537,22 +2539,80 @@ pub(super) fn composer_input_area(area: Rect, show_rules: bool) -> Rect {
 /// Draw the REPL composer rules outside the editable and selection area.
 /// Returns whether the active model was rendered in the top rule.
 pub(super) fn draw_composer_rules(frame: &mut Frame, app: &dyn TuiState, area: Rect) -> bool {
-    let border = if composer_mode(app.input(), app.is_remote_mode()).is_shell() {
+    let mode = app.permission_mode();
+    let border_color = if composer_mode(app.input(), app.is_remote_mode()).is_shell() {
         shell_mode_color()
     } else {
-        rayucode_tui_style::theme::prompt_border_color()
+        permission_mode_border_color(mode)
     };
-    let border = Style::default().fg(border);
+    let border = Style::default().fg(border_color);
     let width = usize::from(area.width);
     let model = app.provider_model();
     let top = composer_top_rule(&model, width, border);
     let model_shown = top.spans.len() > 1;
     frame.render_widget(top, Rect::new(area.x, area.y, area.width, 1));
-    frame.render_widget(
-        Line::from(Span::styled("─".repeat(width), border)),
-        Rect::new(area.x, area.bottom() - 1, area.width, 1),
-    );
+    let bottom = composer_bottom_rule(mode, width, border);
+    frame.render_widget(bottom, Rect::new(area.x, area.bottom() - 1, area.width, 1));
     model_shown
+}
+
+fn permission_mode_border_color(mode: crate::protocol::PermissionMode) -> Color {
+    match mode {
+        crate::protocol::PermissionMode::Plan => rgb(90, 195, 220),
+        crate::protocol::PermissionMode::Orchestrator => rgb(186, 130, 255),
+        crate::protocol::PermissionMode::AcceptEdits => rgb(110, 210, 140),
+        crate::protocol::PermissionMode::Default | crate::protocol::PermissionMode::FullManage => {
+            rayucode_tui_style::theme::prompt_border_color()
+        }
+    }
+}
+
+fn permission_mode_pill(mode: crate::protocol::PermissionMode) -> (&'static str, Style) {
+    match mode {
+        crate::protocol::PermissionMode::FullManage => (
+            "⏩ Full Manage · Shift+Tab",
+            Style::default().fg(dim_color()),
+        ),
+        crate::protocol::PermissionMode::Plan => (
+            "⏸ Plan Mode · Shift+Tab",
+            Style::default().fg(rgb(90, 195, 220)).bold(),
+        ),
+        crate::protocol::PermissionMode::Default => (
+            "Ask · Shift+Tab",
+            Style::default().fg(rgb(255, 193, 7)).bold(),
+        ),
+        crate::protocol::PermissionMode::AcceptEdits => (
+            "⏵⏵ Auto-edit · Shift+Tab",
+            Style::default().fg(rgb(110, 210, 140)).bold(),
+        ),
+        crate::protocol::PermissionMode::Orchestrator => (
+            "⚡ Orchestrator · Shift+Tab",
+            Style::default().fg(rgb(186, 130, 255)).bold(),
+        ),
+    }
+}
+
+fn composer_bottom_rule(
+    mode: crate::protocol::PermissionMode,
+    width: usize,
+    border: Style,
+) -> Line<'static> {
+    if width < 12 {
+        return Line::from(Span::styled("─".repeat(width), border));
+    }
+    let (pill_text, pill_style) = permission_mode_pill(mode);
+    let label = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+        &Line::from(Span::styled(pill_text, pill_style)),
+        width.saturating_sub(6),
+    );
+    if label.width() == 0 {
+        return Line::from(Span::styled("─".repeat(width), border));
+    }
+    let trailing = width.saturating_sub(label.width() + 4);
+    let mut rule = vec![Span::styled("── ", border)];
+    rule.extend(label.spans);
+    rule.push(Span::styled(format!(" {}", "─".repeat(trailing)), border));
+    Line::from(rule)
 }
 
 fn composer_top_rule(model: &str, width: usize, border: Style) -> Line<'static> {
