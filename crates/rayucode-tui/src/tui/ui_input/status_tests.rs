@@ -5,19 +5,58 @@ use ratatui::style::Modifier;
 fn repl_composer_rule_fits_the_model_in_display_cells() {
     let model = "local/模型名稱很長";
     for width in 0..=40 {
-        let rule = composer_top_rule(model, width, Style::default());
+        let (rule, _) = composer_top_rule(model, None, width, Style::default());
         assert_eq!(rule.width(), width, "{rule}");
         assert!(!rule.to_string().contains('\n'));
     }
     assert!(
-        composer_top_rule(model, 12, Style::default())
+        composer_top_rule(model, None, 12, Style::default())
+            .0
             .to_string()
             .contains('…')
     );
     assert_eq!(
-        composer_top_rule("connecting…", 12, Style::default()).to_string(),
+        composer_top_rule("connecting…", None, 12, Style::default())
+            .0
+            .to_string(),
         "─".repeat(12)
     );
+}
+
+#[test]
+fn repl_composer_top_rule_displays_renamed_session_beside_model_and_fits_all_widths() {
+    let model = "claude-sonnet-4-5";
+    let title = "Release planning";
+    let (rule, model_shown) = composer_top_rule(model, Some(title), 72, Style::default());
+    assert!(model_shown);
+    assert_eq!(rule.width(), 72, "{rule}");
+    let rendered = rule.to_string();
+    assert!(rendered.starts_with('─'), "{rendered:?}");
+    assert!(rendered.contains("Sonnet 4.5"), "{rendered:?}");
+    assert!(rendered.contains(" Release planning "), "{rendered:?}");
+    assert!(rendered.ends_with(" ──"), "{rendered:?}");
+    assert!(
+        rule.spans
+            .iter()
+            .any(|s| s.content.contains("Release planning")
+                && s.style.add_modifier.contains(Modifier::REVERSED)),
+        "renamed session badge should stand out with reversed highlight"
+    );
+
+    // Placeholder model still shows the renamed session badge without claiming model_shown.
+    let (connecting_rule, connecting_model_shown) =
+        composer_top_rule("connecting…", Some(title), 40, Style::default());
+    assert!(!connecting_model_shown);
+    assert_eq!(connecting_rule.width(), 40);
+    assert!(connecting_rule.to_string().contains(" Release planning "));
+
+    // Unicode + control chars fit every terminal width without panicking or overflowing.
+    let cjk_title = "修復\n認證\t流程很長的名字";
+    for width in 0..=80 {
+        let (rule, _) = composer_top_rule("local/模型名稱", Some(cjk_title), width, Style::default());
+        assert_eq!(rule.width(), width, "width={width}: {rule}");
+        assert!(!rule.to_string().contains('\n'));
+    }
 }
 
 #[test]

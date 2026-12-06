@@ -166,11 +166,115 @@ fn test_handle_server_event_session_renamed_updates_remote_title() {
         Some("Release planning")
     );
     assert_eq!(app.session.display_title(), Some("Release planning"));
+    assert_eq!(
+        crate::tui::TuiState::custom_session_title(&app).as_deref(),
+        Some("Release planning")
+    );
     assert!(app.display_messages().iter().any(|message| {
         message
             .content
             .contains("Renamed session to Release planning")
     }));
+
+    // Verify the rendered top input bar displays the renamed session beside the model.
+    app.remote_provider_model = Some("claude-sonnet-4-5".to_string());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
+    let render_lines = |app: &App, terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
+        terminal
+            .draw(|frame| crate::tui::ui::draw(frame, app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = render_lines(&app, &mut terminal);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Sonnet 4.5") && row.contains("Release planning")),
+        "expected top input bar to show model and renamed session name:\n{}",
+        rows.join("\n")
+    );
+
+    // Clearing the rename removes the badge from the top input bar.
+    app.handle_server_event(
+        crate::protocol::ServerEvent::SessionRenamed {
+            session_id: "session_remote_rename".to_string(),
+            title: None,
+            display_title: "Generated title".to_string(),
+        },
+        &mut remote,
+    );
+    assert!(crate::tui::TuiState::custom_session_title(&app).is_none());
+    let cleared_rows = render_lines(&app, &mut terminal);
+    assert!(
+        cleared_rows
+            .iter()
+            .any(|row| row.contains("Sonnet 4.5") && !row.contains("Release planning")),
+        "expected top input bar to drop cleared session name:\n{}",
+        cleared_rows.join("\n")
+    );
+
+    // Switching to another session via History clears the prior session's custom title.
+    app.session.rename_title(Some("Old session".to_string()));
+    assert_eq!(
+        crate::tui::TuiState::custom_session_title(&app).as_deref(),
+        Some("Old session")
+    );
+    app.handle_server_event(
+        crate::protocol::ServerEvent::History {
+            id: 2,
+            session_id: "session_other_unrenamed".to_string(),
+            messages: vec![],
+            messages_base_count: None,
+            images_unchanged: false,
+            images: vec![],
+            provider_name: None,
+            provider_model: None,
+            subagent_model: None,
+            agent_model_overrides: Default::default(),
+            autoreview_enabled: None,
+            autojudge_enabled: None,
+            available_models: vec![],
+            available_model_routes: vec![],
+            mcp_servers: vec![],
+            skills: vec![],
+            total_tokens: None,
+            all_sessions: vec![],
+            client_count: None,
+            is_canary: None,
+            server_version: None,
+            server_name: None,
+            server_icon: None,
+            server_has_update: None,
+            was_interrupted: None,
+            reload_recovery: None,
+            connection_type: None,
+            status_detail: None,
+            upstream_provider: None,
+            resolved_credential: None,
+            provider_oauth_email: None,
+            provider_oauth_account_label: None,
+            reasoning_effort: None,
+            service_tier: None,
+            available_service_tiers: None,
+            compaction_mode: crate::config::CompactionMode::default(),
+            activity: None,
+            token_usage_totals: None,
+            side_panel: Default::default(),
+            file_changes: None,
+            applets: Default::default(),
+        },
+        &mut remote,
+    );
+    assert!(
+        crate::tui::TuiState::custom_session_title(&app).is_none(),
+        "switching sessions must not leak the previous session's custom title"
+    );
 }
 
 #[test]

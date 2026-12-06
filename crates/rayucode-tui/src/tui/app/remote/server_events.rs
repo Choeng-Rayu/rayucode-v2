@@ -2217,6 +2217,17 @@ fn handle_server_event_inner(
                 app.pinned_todos_checked_at = None;
                 app.remote_available_service_tiers = None;
                 app.usage_reset.openai_quota_rejected = false;
+                if prev_session_id.is_some() || app.session.id != session_id {
+                    if !crate::tui::is_ssh_remote()
+                        && let Ok(stub) = crate::session::Session::load_startup_stub(&session_id)
+                    {
+                        app.session.custom_title = stub.custom_title;
+                        app.session.title = stub.title;
+                    } else {
+                        app.session.custom_title = None;
+                        app.session.title = None;
+                    }
+                }
             }
             // The initial history snapshot predates an early Message sent on
             // the same ordered connection, including hidden reload continuations

@@ -1221,6 +1221,15 @@ impl crate::tui::TuiState for App {
         }
     }
 
+    fn custom_session_title(&self) -> Option<String> {
+        self.session
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string)
+    }
+
     fn server_display_name(&self) -> Option<String> {
         if let Some(host) = crate::tui::ssh_remote_host() {
             return Some(format!("SSH {host}"));

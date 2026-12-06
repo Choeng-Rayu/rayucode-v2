@@ -2548,8 +2548,8 @@ pub(super) fn draw_composer_rules(frame: &mut Frame, app: &dyn TuiState, area: R
     let border = Style::default().fg(border_color);
     let width = usize::from(area.width);
     let model = app.provider_model();
-    let top = composer_top_rule(&model, width, border);
-    let model_shown = top.spans.len() > 1;
+    let session_title = app.custom_session_title();
+    let (top, model_shown) = composer_top_rule(&model, session_title.as_deref(), width, border);
     frame.render_widget(top, Rect::new(area.x, area.y, area.width, 1));
     let bottom = composer_bottom_rule(mode, width, border);
     frame.render_widget(bottom, Rect::new(area.x, area.bottom() - 1, area.width, 1));
@@ -2615,30 +2615,144 @@ fn composer_bottom_rule(
     Line::from(rule)
 }
 
-fn composer_top_rule(model: &str, width: usize, border: Style) -> Line<'static> {
-    let model = model.trim();
-    if width < 8 || model.is_empty() || overscroll_is_placeholder(model) {
-        return Line::from(Span::styled("─".repeat(width), border));
+fn sanitize_rule_text(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn composer_session_badge_style() -> Style {
+    Style::default()
+        .fg(accent_color())
+        .add_modifier(Modifier::REVERSED)
+}
+
+/// Build a `" {title} "` pill span fitting within `max_cells` display cells
+/// (including the 1-cell padding on each side). Returns `None` if `max_cells < 3`.
+fn fit_session_badge_span(title: &str, max_cells: usize) -> Option<Span<'static>> {
+    if max_cells < 3 {
+        return None;
     }
-    let model = session_facts::pretty_model(model)
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .collect::<String>();
-    let raw_spans = vec![Span::styled(model, Style::default().fg(dim_color()))];
-    let label = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
-        &Line::from(raw_spans),
-        width - 5,
+    let inner_budget = max_cells - 2;
+    let fitted = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+        &Line::from(title.to_string()),
+        inner_budget,
     );
-    if label.width() == 0 {
-        return Line::from(Span::styled("─".repeat(width), border));
+    let inner: String = fitted
+        .spans
+        .into_iter()
+        .map(|s| s.content.into_owned())
+        .collect();
+    if inner.trim().is_empty() {
+        return None;
     }
-    let mut rule = vec![Span::styled(
-        format!("{} ", "─".repeat(width - label.width() - 4)),
-        border,
-    )];
-    rule.extend(label.spans);
-    rule.push(Span::styled(" ──", border));
-    Line::from(rule)
+    Some(Span::styled(
+        format!(" {inner} "),
+        composer_session_badge_style(),
+    ))
+}
+
+fn composer_top_rule(
+    model: &str,
+    session_title: Option<&str>,
+    width: usize,
+    border: Style,
+) -> (Line<'static>, bool) {
+    if width < 8 {
+        return (Line::from(Span::styled("─".repeat(width), border)), false);
+    }
+
+    let model_trimmed = model.trim();
+    let model_clean = if model_trimmed.is_empty() || overscroll_is_placeholder(model_trimmed) {
+        None
+    } else {
+        let cleaned = session_facts::pretty_model(model_trimmed)
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+
+    let title_clean = session_title
+        .map(sanitize_rule_text)
+        .filter(|s| !s.is_empty());
+
+    match (model_clean, title_clean) {
+        (None, None) => (Line::from(Span::styled("─".repeat(width), border)), false),
+        (Some(model_text), None) => {
+            let raw_spans = vec![Span::styled(model_text, Style::default().fg(dim_color()))];
+            let label = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+                &Line::from(raw_spans),
+                width - 5,
+            );
+            if label.width() == 0 {
+                return (Line::from(Span::styled("─".repeat(width), border)), false);
+            }
+            let mut rule = vec![Span::styled(
+                format!("{} ", "─".repeat(width - label.width() - 4)),
+                border,
+            )];
+            rule.extend(label.spans);
+            rule.push(Span::styled(" ──", border));
+            (Line::from(rule), true)
+        }
+        (None, Some(title_text)) => {
+            let max_badge = width.saturating_sub(4);
+            let Some(badge) = fit_session_badge_span(&title_text, max_badge) else {
+                return (Line::from(Span::styled("─".repeat(width), border)), false);
+            };
+            let leading = width.saturating_sub(badge.width() + 3);
+            let mut rule = vec![Span::styled(format!("{} ", "─".repeat(leading)), border)];
+            rule.push(badge);
+            rule.push(Span::styled("──", border));
+            (Line::from(rule), false)
+        }
+        (Some(model_text), Some(title_text)) => {
+            // Mirror the Node CLI top input bar:
+            // `─...─ <dim model> <reversed-badge session-title>──`
+            let max_pair = width.saturating_sub(5);
+            if max_pair < 6 {
+                return composer_top_rule(model, None, width, border);
+            }
+            let model_full = Line::from(Span::styled(model_text, Style::default().fg(dim_color())));
+            let model_full_w = model_full.width();
+            let badge_full_w = Line::from(title_text.as_str()).width() + 2;
+
+            let (model_budget, badge_budget) = if model_full_w + badge_full_w <= max_pair {
+                (model_full_w, badge_full_w)
+            } else {
+                let half = max_pair / 2;
+                let m_budget = model_full_w
+                    .min(half.max(max_pair.saturating_sub(badge_full_w)))
+                    .max(1);
+                let b_budget = max_pair.saturating_sub(m_budget);
+                if b_budget < 3 {
+                    return composer_top_rule(model, None, width, border);
+                }
+                (m_budget, b_budget)
+            };
+
+            let model_label =
+                rayucode_tui_render::truncate_line_with_ellipsis_to_width(&model_full, model_budget);
+            let Some(badge) = fit_session_badge_span(&title_text, badge_budget) else {
+                return composer_top_rule(model, None, width, border);
+            };
+            if model_label.width() == 0 {
+                return composer_top_rule("", Some(&title_text), width, border);
+            }
+            let used = 1 + model_label.width() + 1 + badge.width() + 2;
+            let leading = width.saturating_sub(used);
+            let mut rule = vec![Span::styled(format!("{} ", "─".repeat(leading)), border)];
+            rule.extend(model_label.spans);
+            rule.push(Span::raw(" "));
+            rule.push(badge);
+            rule.push(Span::styled("──", border));
+            (Line::from(rule), true)
+        }
+    }
 }
 
 pub(super) fn draw_input(

@@ -1132,6 +1132,10 @@ pub trait TuiState {
     fn current_session_id(&self) -> Option<String>;
     /// Session display name (memorable short name like "fox" or "oak")
     fn session_display_name(&self) -> Option<String>;
+    /// User-set custom session title (via `/rename`), if any.
+    fn custom_session_title(&self) -> Option<String> {
+        None
+    }
     /// Server display name (modifier like "running" or "blazing") - only set in remote mode
     fn server_display_name(&self) -> Option<String>;
     /// Server icon (e.g., "🔥", "🌫️") - only set in remote mode
