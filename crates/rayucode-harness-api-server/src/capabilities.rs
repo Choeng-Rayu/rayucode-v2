@@ -216,6 +216,16 @@ fn curated_commands() -> Vec<CommandDescriptor> {
             },
         },
         CommandDescriptor {
+            name: "swarm".into(),
+            description: "Inspect or control active multi-agent swarm workers".into(),
+            category: CommandCategory::Runtime,
+            arg_hint: Some("[status|list|board|spawn|stop|resume|dm|broadcast]".into()),
+            requires_session: false,
+            dispatch: CommandDispatch::RuntimeCommand {
+                command: "swarm".into(),
+            },
+        },
+        CommandDescriptor {
             name: "subagent".into(),
             description: "Spawn a focused subagent worker for a delegated task".into(),
             category: CommandCategory::Runtime,
@@ -260,7 +270,7 @@ fn curated_commands() -> Vec<CommandDescriptor> {
             description: "Inspect running or recently finished background tasks".into(),
             category: CommandCategory::Runtime,
             arg_hint: None,
-            requires_session: true,
+            requires_session: false,
             dispatch: CommandDispatch::RuntimeCommand {
                 command: "background".into(),
             },

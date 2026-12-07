@@ -1149,3 +1149,61 @@ fn load_project_locals_parent_closer_to_cwd_overrides_farther_parent() {
     }
     result.expect("closer parent .mcp.json precedence");
 }
+
+#[test]
+fn load_for_dir_with_sources_tracks_winning_layer_and_path() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("HOME");
+    let prev_rayu_home = std::env::var_os("RAYU_HOME");
+    let prev_disable = std::env::var_os("RAYU_DISABLE_CLAUDE_MCP");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let rayu_home = temp.path().join("rayu-home");
+    let project = temp.path().join("workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&rayu_home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+
+    crate::env::set_var("HOME", &home);
+    crate::env::set_var("RAYU_HOME", &rayu_home);
+    crate::env::set_var("RAYU_DISABLE_CLAUDE_MCP", "1");
+
+    let global_path = rayu_home.join("mcp.json");
+    let project_path = project.join(".mcp.json");
+    std::fs::write(
+        &global_path,
+        r#"{"mcpServers":{"global-only":{"command":"gcmd"},"override-me":{"command":"gover"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        r#"{"mcpServers":{"proj-only":{"command":"pcmd"},"override-me":{"command":"pover"}}}"#,
+    )
+    .unwrap();
+
+    let result = std::panic::catch_unwind(|| {
+        let (cfg, sources) = McpConfig::load_for_dir_with_sources(Some(&project));
+        assert_eq!(cfg.servers.len(), 3);
+        assert_eq!(sources.get("global-only").unwrap().layer, "user");
+        assert_eq!(sources.get("global-only").unwrap().config_path, global_path);
+        assert_eq!(sources.get("proj-only").unwrap().layer, "workspace");
+        assert_eq!(sources.get("proj-only").unwrap().config_path, project_path);
+        assert_eq!(sources.get("override-me").unwrap().layer, "workspace");
+        assert_eq!(sources.get("override-me").unwrap().config_path, project_path);
+    });
+
+    match prev_home {
+        Some(v) => crate::env::set_var("HOME", v),
+        None => crate::env::remove_var("HOME"),
+    }
+    match prev_rayu_home {
+        Some(v) => crate::env::set_var("RAYU_HOME", v),
+        None => crate::env::remove_var("RAYU_HOME"),
+    }
+    match prev_disable {
+        Some(v) => crate::env::set_var("RAYU_DISABLE_CLAUDE_MCP", v),
+        None => crate::env::remove_var("RAYU_DISABLE_CLAUDE_MCP"),
+    }
+    result.expect("load_for_dir_with_sources layer and path tracking");
+}

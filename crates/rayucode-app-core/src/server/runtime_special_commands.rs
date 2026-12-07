@@ -1101,7 +1101,8 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
                 }
             }
             tokio::task::spawn_blocking(move || {
-                let config = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
+                let (config, sources) =
+                    crate::mcp::McpConfig::load_for_dir_with_sources(working_dir_owned.as_deref());
                 let schema_cache = crate::mcp::McpSchemaCache::load();
                 let mut names: Vec<String> = config.servers.keys().cloned().collect();
                 names.sort();
@@ -1160,12 +1161,15 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
                     } else {
                         None
                     };
+                    let source = sources.get(name);
                     servers.push(json!({
                         "id": name,
                         "status": status,
                         "enabled": enabled,
                         "connected": connected,
                         "transport": transport,
+                        "layer": source.map(|s| s.layer).unwrap_or("user"),
+                        "config_path": source.map(|s| s.config_path.display().to_string()),
                         "shared": cfg.shared,
                         "command": if cfg.command.is_empty() { Value::Null } else { json!(cfg.command) },
                         "args": cfg.args,

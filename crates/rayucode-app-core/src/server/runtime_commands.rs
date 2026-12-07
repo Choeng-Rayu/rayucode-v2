@@ -1303,7 +1303,7 @@ pub(super) async fn execute_swarm_command(
         "resume" | "wake" => {
             let rest = &args[1..];
             let Some(target_arg) = rest.first().map(String::as_str) else {
-                bail!("Usage: /swarm resume <session_id|name> [message...]");
+                bail!("Usage: /swarm resume <session_id|name|all> [message...]");
             };
             let note = if rest.len() > 1 {
                 let joined = rest[1..].join(" ").trim().to_string();
@@ -1311,6 +1311,92 @@ pub(super) async fn execute_swarm_command(
             } else {
                 None
             };
+            if target_arg.eq_ignore_ascii_case("all") {
+                let targets: Vec<(String, Option<String>, Option<String>)> = {
+                    let members = ctx.swarm_members.read().await;
+                    let live_sessions = ctx.sessions.read().await;
+                    members
+                        .values()
+                        .filter(|m| {
+                            m.role != "coordinator"
+                                && m.swarm_id.is_some()
+                                && live_sessions.contains_key(&m.session_id)
+                                && matches!(
+                                    m.status.to_ascii_lowercase().as_str(),
+                                    "paused" | "waiting" | "idle" | "ready" | "failed" | "crashed"
+                                )
+                        })
+                        .map(|m| {
+                            (
+                                m.session_id.clone(),
+                                m.swarm_id.clone(),
+                                m.report_back_to_session_id.clone(),
+                            )
+                        })
+                        .collect()
+                };
+                let mut resumed = Vec::new();
+                for (target_sid, swarm_id, owner) in targets {
+                    let Some(driver) = resolve_swarm_driver_session(
+                        ctx,
+                        caller_session_id,
+                        swarm_id.as_deref(),
+                        owner.as_deref(),
+                        Some(&target_sid),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    super::comm_control::handle_comm_task_control(
+                        0,
+                        driver,
+                        "resume".to_string(),
+                        String::new(),
+                        Some(target_sid.clone()),
+                        note.clone(),
+                        &tx,
+                        ctx.sessions,
+                        ctx.soft_interrupt_queues,
+                        ctx.client_connections,
+                        ctx.swarm_members,
+                        ctx.swarms_by_id,
+                        ctx.swarm_plans,
+                        ctx.swarm_coordinators,
+                        ctx.event_history,
+                        ctx.event_counter,
+                        ctx.swarm_event_tx,
+                        ctx.swarm_mutation_runtime,
+                    )
+                    .await;
+                    let mut had_err = false;
+                    while let Ok(ev) = rx.try_recv() {
+                        if matches!(ev, crate::protocol::ServerEvent::Error { .. }) {
+                            had_err = true;
+                        }
+                    }
+                    if !had_err {
+                        resumed.push(target_sid);
+                    }
+                }
+                let mut data = super::client_lifecycle::build_live_swarm_snapshot(
+                    "resume",
+                    caller_session_id.unwrap_or(""),
+                    swarm_enabled,
+                    ctx.swarm_members,
+                    ctx.swarms_by_id,
+                    ctx.swarm_coordinators,
+                    ctx.swarm_plans,
+                    ctx.event_history,
+                )
+                .await;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("resumed_session_ids".into(), json!(resumed));
+                }
+                let message = format!("Resumed {} swarm worker(s).", resumed.len());
+                return Ok((data, message));
+            }
             let (target_sid, swarm_id, owner) =
                 resolve_swarm_member_target(target_arg, ctx.swarm_members).await?;
             let driver = resolve_swarm_driver_session(
