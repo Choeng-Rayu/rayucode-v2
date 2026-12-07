@@ -69,6 +69,7 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
   private readonly sessionClients = new Map<string, TClient>();
   private readonly clientToSessions = new Map<TClient, Set<string>>();
   private readonly boundClients = new WeakSet<TClient>();
+  private readonly claimingClients = new WeakSet<TClient>();
   private readonly activeTurnSessions = new Set<string>();
   private readonly pendingPermissionSessions = new Set<string>();
   private pinnedClients = new Set<TClient>();
@@ -273,6 +274,7 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
     client.once("close", () => {
       const boundSessions = this.getBoundSessionIds(client);
       this.clientToSessions.delete(client);
+      this.claimingClients.delete(client);
       this.pinnedClients.delete(client);
       if (this.primaryControlClient === client) {
         this.primaryControlClient = null;
@@ -370,6 +372,7 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
 
   register(sessionId: string, client: TClient): void {
     if (!sessionId) return;
+    this.claimingClients.delete(client);
     this.bindListeners(client);
 
     const prevClient = this.sessionClients.get(sessionId);
@@ -407,7 +410,12 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
       return { client: pooled, reused: true };
     }
 
-    if (reuseCandidate && !this.isClientBound(reuseCandidate)) {
+    if (
+      reuseCandidate &&
+      !this.isClientBound(reuseCandidate) &&
+      !this.claimingClients.has(reuseCandidate)
+    ) {
+      this.claimingClients.add(reuseCandidate);
       this.bindListeners(reuseCandidate);
       return { client: reuseCandidate, reused: false };
     }

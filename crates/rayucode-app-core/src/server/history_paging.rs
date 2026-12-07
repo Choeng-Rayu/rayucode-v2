@@ -122,14 +122,16 @@ pub(in crate::server) fn slice_history_page(
     let is_prompt = |message: &HistoryMessage| {
         message.role == "user" && !crate::session::is_attached_image_label_text(&message.content)
     };
+    let is_turn_start = |message: &HistoryMessage| is_prompt(message) && !message.is_engine_internal;
 
     // Prefer aligning page start to a visible user turn boundary so a page never
-    // splits an assistant response from its prompt, bounded to at most 2x `limit`.
-    let start = if raw_start > 0 && raw_start < end && !is_prompt(&messages[raw_start]) {
+    // splits an assistant response from its prompt (or lands on an internal
+    // system reminder), bounded to at most 2x `limit`.
+    let start = if raw_start > 0 && raw_start < end && !is_turn_start(&messages[raw_start]) {
         let min_snap = raw_start.saturating_sub(effective_limit);
         (min_snap..raw_start)
             .rev()
-            .find(|&idx| is_prompt(&messages[idx]))
+            .find(|&idx| is_turn_start(&messages[idx]))
             .unwrap_or(raw_start)
     } else {
         raw_start
@@ -186,6 +188,7 @@ pub(in crate::server) async fn handle_get_history_page(
     session_id: &str,
     client_is_processing: bool,
     agent: &Arc<Mutex<Agent>>,
+    sessions: &SessionAgents,
     client_connections: &Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
     writer: &Arc<Mutex<WriteHalf>>,
     limit: usize,
@@ -200,14 +203,33 @@ pub(in crate::server) async fn handle_get_history_page(
             (messages, images, "live")
         }
         Err(_) => {
-            let loaded = crate::session::Session::load_for_remote_startup(session_id)
-                .or_else(|_| crate::session::Session::load_startup_stub(session_id))?;
-            let (rendered_messages, images) = crate::session::render_messages_and_images(&loaded);
-            let messages = rendered_messages
-                .into_iter()
-                .map(rendered_to_history_message)
-                .collect();
-            (messages, images, "persisted")
+            let loaded = crate::server::run_blocking_io(|| {
+                crate::session::Session::load_for_remote_startup(session_id)
+                    .or_else(|_| crate::session::Session::load_startup_stub(session_id))
+            });
+            match loaded {
+                Ok(session) => {
+                    let (rendered_messages, images) =
+                        crate::session::render_messages_and_images(&session);
+                    let messages = rendered_messages
+                        .into_iter()
+                        .map(rendered_to_history_message)
+                        .collect();
+                    (messages, images, "persisted")
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                        && sessions.read().await.contains_key(session_id) =>
+                {
+                    // Fresh in-memory sessions have no transcript on disk until
+                    // their first persisted message; return an empty page rather
+                    // than disconnecting the client while a turn holds `agent`.
+                    (Vec::new(), Vec::new(), "live_empty")
+                }
+                Err(error) => return Err(error),
+            }
         }
     };
 
@@ -349,5 +371,26 @@ mod tests {
             Some(crate::session::RenderedImageAnchor::UserPrompt { ordinal: 0 })
         );
         assert_eq!(imgs2[0].history_message_index, Some(0));
+    }
+
+    #[test]
+    fn slice_history_page_skips_engine_internal_user_reminders_when_snapping() {
+        let mut reminder = msg("user", "<system-reminder>hidden context</system-reminder>");
+        reminder.is_engine_internal = true;
+        let messages = vec![
+            msg("user", "real prompt 0"),
+            msg("assistant", "reply 0"),
+            msg("user", "real prompt 1"),
+            reminder,
+            msg("assistant", "reply 1"),
+        ];
+
+        // Tail limit=2 lands on index 3 (internal reminder), so snap must back up to index 2 ("real prompt 1").
+        let (page, _, has_more, next, total) = slice_history_page(messages, Vec::new(), 2, None);
+        assert_eq!(total, 5);
+        assert!(has_more);
+        assert_eq!(next, Some(2));
+        assert_eq!(page.len(), 3);
+        assert_eq!(page[0].content, "real prompt 1");
     }
 }

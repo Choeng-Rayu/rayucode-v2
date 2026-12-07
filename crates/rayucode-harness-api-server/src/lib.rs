@@ -204,29 +204,35 @@ async fn daemon_user_connections_cached(
     force_refresh: bool,
 ) -> std::collections::HashSet<String> {
     let current_id = socket_identity(socket);
+    let cached = USER_CONNECTIONS_CACHE
+        .get()
+        .and_then(|cache| cache.lock().ok())
+        .and_then(|guard| guard.get(socket).cloned())
+        .filter(|entry| entry.identity.is_some() && entry.identity == current_id);
     if !force_refresh
-        && let Some(cache) = USER_CONNECTIONS_CACHE.get()
-        && let Ok(guard) = cache.lock()
-        && let Some(entry) = guard.get(socket)
-        && entry.identity.is_some()
-        && entry.identity == current_id
+        && let Some(ref entry) = cached
         && entry.fetched_at.elapsed() < USER_CONNECTIONS_TTL
     {
         return entry.ids.clone();
     }
-    let ids = daemon_user_connections(socket).await;
-    let cache = USER_CONNECTIONS_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(
-            socket.to_path_buf(),
-            CachedUserConnections {
-                ids: ids.clone(),
-                fetched_at: std::time::Instant::now(),
-                identity: current_id,
-            },
-        );
+    match daemon_user_connections_live(socket).await {
+        Some(ids) => {
+            let cache =
+                USER_CONNECTIONS_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(
+                    socket.to_path_buf(),
+                    CachedUserConnections {
+                        ids: ids.clone(),
+                        fetched_at: std::time::Instant::now(),
+                        identity: current_id,
+                    },
+                );
+            }
+            ids
+        }
+        None => cached.map(|entry| entry.ids).unwrap_or_default(),
     }
-    ids
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -343,8 +349,11 @@ async fn list_external_sessions_cached(
 }
 
 /// Fresh source-daemon connections. A disposable Ping never subscribes,
-/// resumes, or creates a session. Failed snapshots clear connection presence.
-async fn daemon_user_connections(socket: &std::path::Path) -> std::collections::HashSet<String> {
+/// resumes, or creates a session. Returns `None` on transient connect/timeout
+/// failure so callers avoid caching an empty presence snapshot over a good one.
+async fn daemon_user_connections_live(
+    socket: &std::path::Path,
+) -> Option<std::collections::HashSet<String>> {
     let probe = async {
         let mut stream = Stream::connect(socket)
             .await
@@ -366,16 +375,23 @@ async fn daemon_user_connections(socket: &std::path::Path) -> std::collections::
         Ok::<_, anyhow::Error>(ids.into_iter().filter(|id| !id.is_empty()).collect())
     };
     match tokio::time::timeout(std::time::Duration::from_millis(500), probe).await {
-        Ok(Ok(ids)) => ids,
+        Ok(Ok(ids)) => Some(ids),
         Ok(Err(error)) => {
             eprintln!("Harness presence snapshot unavailable: {error:#}");
-            std::collections::HashSet::new()
+            None
         }
         Err(_) => {
-            eprintln!("Harness presence probe timed out, clearing connection presence");
-            std::collections::HashSet::new()
+            eprintln!("Harness presence probe timed out, preserving last presence snapshot");
+            None
         }
     }
+}
+
+#[cfg(test)]
+async fn daemon_user_connections(socket: &std::path::Path) -> std::collections::HashSet<String> {
+    daemon_user_connections_live(socket)
+        .await
+        .unwrap_or_default()
 }
 
 /// Largest single request frame accepted from an API client, in bytes.

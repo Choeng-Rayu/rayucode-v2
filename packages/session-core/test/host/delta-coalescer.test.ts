@@ -74,4 +74,29 @@ describe("HostDeltaCoalescer", () => {
     coalescer.dispose();
     vi.useRealTimers();
   });
+
+  it("caps sustained token streams to at most one emit per window instead of double-emitting", () => {
+    vi.useFakeTimers();
+    const emitted: HarnessFrameLike[] = [];
+    const coalescer = new HostDeltaCoalescer((f) => emitted.push(f), { windowMs: 16 });
+
+    // 10 tokens spaced 4ms apart (0..36ms): leading at t=0, trailing at t=16, trailing at t=32, trailing at t=48.
+    for (let i = 0; i < 10; i += 1) {
+      coalescer.push({ v: 1, ev: "text_delta", session_id: "s1", text: String(i) });
+      vi.advanceTimersByTime(4);
+    }
+    vi.advanceTimersByTime(32);
+
+    expect(emitted.map((f) => f.text).join("")).toBe("0123456789");
+    expect(emitted.length).toBeLessThanOrEqual(4);
+
+    // After a quiet window elapses, the next token emits immediately at 0ms again.
+    const countBefore = emitted.length;
+    coalescer.push({ v: 1, ev: "text_delta", session_id: "s1", text: "!" });
+    expect(emitted.length).toBe(countBefore + 1);
+    expect(emitted.at(-1)?.text).toBe("!");
+
+    coalescer.dispose();
+    vi.useRealTimers();
+  });
 });

@@ -273,4 +273,21 @@ describe("SessionSocketPool", () => {
     await Promise.all([opA1, opA2]);
     expect(order).toEqual(["a1:start", "b1:run", "a1:end", "a2:start"]);
   });
+
+  it("never hands the same unbound reuseCandidate to two concurrent acquireForSession calls", async () => {
+    let counter = 0;
+    const pool = new SessionSocketPool<MockSessionClient>({
+      dialClient: async () => new MockSessionClient(`fresh-${++counter}`),
+    });
+    const sharedCandidate = new MockSessionClient("shared-control");
+
+    const [a, b] = await Promise.all([
+      pool.acquireForSession("sess-a", sharedCandidate),
+      pool.acquireForSession("sess-b", sharedCandidate),
+    ]);
+
+    expect(a.client).toBe(sharedCandidate);
+    expect(b.client).not.toBe(sharedCandidate);
+    expect(b.client.id).toBe("fresh-1");
+  });
 });

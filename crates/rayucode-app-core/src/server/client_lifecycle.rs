@@ -3049,6 +3049,7 @@ pub(super) async fn handle_client(
                     &client_session_id,
                     client_is_processing,
                     &agent,
+                    &sessions,
                     &client_connections,
                     &writer,
                     limit,
