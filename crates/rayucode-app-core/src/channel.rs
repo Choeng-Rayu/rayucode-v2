@@ -215,7 +215,16 @@ impl MessageChannel for TelegramChannel {
                             None => continue,
                         };
 
-                        if msg.chat.id.to_string() != self.chat_id {
+                        // Only admit 1:1 private messages from the configured user
+                        // (never bots, groups, supergroups, or channels).
+                        if msg.chat.kind.as_deref() != Some("private")
+                            || msg.chat.id <= 0
+                            || msg.chat.id.to_string() != self.chat_id
+                            || !msg
+                                .from
+                                .as_ref()
+                                .is_some_and(|u| !u.is_bot && u.id == msg.chat.id)
+                        {
                             continue;
                         }
 
@@ -230,6 +239,16 @@ impl MessageChannel for TelegramChannel {
                         }
 
                         if let Some(req_id) = crate::notifications::extract_permission_id(trimmed) {
+                            // Never allow the ambient channel loop to resolve
+                            // interactive Telegram remote approval cards (which
+                            // require link-generation matching).
+                            if crate::safety::telegram::manages(&req_id) {
+                                logging::warn(&format!(
+                                    "Ignored ambient Telegram reply targeting interactive approval {}",
+                                    req_id
+                                ));
+                                continue;
+                            }
                             let (approved, message) =
                                 crate::notifications::parse_permission_reply(trimmed);
                             if let Err(e) = crate::safety::record_permission_via_file(

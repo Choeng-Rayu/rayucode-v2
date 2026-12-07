@@ -2603,6 +2603,7 @@ pub(super) async fn execute_global(
                 working_dir: None,
                 registry: None,
                 mcp_pool: mcp_pool.cloned(),
+                sessions: Some(Arc::clone(ctx.sessions)),
                 provider_name: provider_template.name().to_string(),
                 provider_model: provider_template.model(),
                 provider_context_window: provider_template.context_window(),

@@ -1339,7 +1339,13 @@ impl Registry {
             .as_ref()
             .map(|dir| dir.display().to_string());
         let approved_input = if telegram && !ask_user_question::is_question(resolved_name) {
-            crate::telegram_remote::authorize_tool(resolved_name, &input, &ctx.session_id).await?;
+            crate::telegram_remote::authorize_tool(
+                resolved_name,
+                &input,
+                &ctx.session_id,
+                ctx.working_dir.as_deref(),
+            )
+            .await?;
             Some(input.clone())
         } else {
             None
@@ -1389,7 +1395,13 @@ impl Registry {
             .as_ref()
             .is_some_and(|approved| approved != &input)
         {
-            crate::telegram_remote::authorize_tool(resolved_name, &input, &ctx.session_id).await?;
+            crate::telegram_remote::authorize_tool(
+                resolved_name,
+                &input,
+                &ctx.session_id,
+                ctx.working_dir.as_deref(),
+            )
+            .await?;
         }
 
         crate::logging::event_info(

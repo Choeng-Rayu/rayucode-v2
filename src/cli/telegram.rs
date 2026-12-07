@@ -16,8 +16,8 @@ pub(crate) enum TelegramCommand {
         #[arg(long)]
         botfather: bool,
 
-        /// Disconnect an existing hosted Telegram link before pairing this host.
-        #[arg(long, conflicts_with = "botfather")]
+        /// Disconnect an existing Telegram link before pairing this host.
+        #[arg(long)]
         replace_existing: bool,
     },
     /// Control whether a linked chat may uninstall this managed CLI.
@@ -72,9 +72,29 @@ pub(crate) async fn run(
                     Mode::Hosted { .. } => "Rayu account",
                     Mode::BotFather { .. } => "BotFather",
                 };
-                let online = super::dispatch::server_is_running().await;
+                let cli_online = super::dispatch::server_is_running().await;
+                let other_product = [
+                    crate::product::Product::Desktop,
+                    crate::product::Product::Vscode,
+                ]
+                .into_iter()
+                .find(|product| crate::storage::product_socket_for(*product).is_some());
+                let daemon_label = if cli_online {
+                    "running (CLI)"
+                } else if let Some(product) = other_product {
+                    match product {
+                        crate::product::Product::Desktop => "running (Desktop)",
+                        crate::product::Product::Vscode => "running (VS Code)",
+                        crate::product::Product::Cli => "running (CLI)",
+                    }
+                } else {
+                    "offline"
+                };
                 println!("{} · @{bot} · {mode}", link.status(), bot = link.username);
-                println!("Daemon {}", if online { "running" } else { "offline" });
+                if let Some(selected) = link.selected.as_deref() {
+                    println!("Driving session: {selected}");
+                }
+                println!("Daemon {daemon_label}");
             }
             None => println!("Telegram is disconnected. Run rayu telegram link to pair."),
         },
@@ -97,8 +117,8 @@ pub(crate) async fn run(
                 "Telegram remote runs on the profile's shared daemon socket."
             );
             ensure!(
-                link.is_none(),
-                "Run rayu telegram disconnect before pairing another bot."
+                replace_existing || link.is_none(),
+                "Run rayu telegram disconnect before pairing another bot, or pass --replace-existing."
             );
             if !super::dispatch::server_is_running().await {
                 super::dispatch::spawn_server_with_executable(
@@ -119,7 +139,7 @@ pub(crate) async fn run(
                     .trim()
                     .to_owned();
                 let (link, pairing) =
-                    telegram_remote::botfather_pairing(&token, None, false).await?;
+                    telegram_remote::botfather_pairing(&token, None, replace_existing).await?;
                 let (url, _code) = pairing.context("Missing BotFather pairing link")?;
                 (link, url)
             } else {

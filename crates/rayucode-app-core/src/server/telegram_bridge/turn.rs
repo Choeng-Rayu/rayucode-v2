@@ -86,15 +86,37 @@ fn subscribe_request(session: String) -> Request {
     }
 }
 
-fn contains_telegram_bot_token_path(lower: &str) -> bool {
-    let mut rest = lower;
-    while let Some(pos) = rest.find("/bot") {
-        let after = &rest[pos + 4..];
-        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digits >= 5 && after.as_bytes().get(digits) == Some(&b':') {
+fn contains_telegram_bot_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b':' {
+            continue;
+        }
+        // Look backwards for >= 5 ASCII digits (Telegram bot user ID) bounded
+        // by start-of-string, non-alphanumeric, or `/bot`.
+        let mut digit_start = idx;
+        while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+            digit_start -= 1;
+        }
+        let digit_len = idx - digit_start;
+        if digit_len < 5 {
+            continue;
+        }
+        let valid_prefix = digit_start == 0
+            || !bytes[digit_start - 1].is_ascii_alphanumeric()
+            || (digit_start >= 4
+                && text[digit_start - 4..digit_start].eq_ignore_ascii_case("/bot"));
+        if !valid_prefix {
+            continue;
+        }
+        // Look forwards for >= 20 BotFather secret characters (`[A-Za-z0-9_-]`).
+        let secret_len = bytes[idx + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            .count();
+        if secret_len >= 20 {
             return true;
         }
-        rest = after;
     }
     false
 }
@@ -119,7 +141,7 @@ pub(super) fn sanitize_error_for_telegram(raw: &str) -> String {
         || lower.contains("github_pat_")
         || lower.contains("x-api-key")
         || lower.contains("authorization:")
-        || contains_telegram_bot_token_path(&lower)
+        || contains_telegram_bot_token(&trimmed)
     {
         return "Authentication error on the local Rayu host. Check local sign-in status.".into();
     }
@@ -154,6 +176,9 @@ pub(super) async fn fetch_remote_session_info(
                         available_model_routes,
                     });
                 }
+                ServerEvent::SessionId { session_id } if session_id != session => {
+                    bail!("Selected session is no longer available on this daemon.");
+                }
                 ServerEvent::Error { id: 1, message, .. } => {
                     bail!("{}", sanitize_error_for_telegram(&message));
                 }
@@ -162,6 +187,42 @@ pub(super) async fn fetch_remote_session_info(
         }
     })
     .await?
+}
+
+/// Send `Request::Cancel` to an active turn running on `session` (whether
+/// started from CLI, Desktop, VS Code, or Telegram).
+pub(super) async fn cancel_remote_turn(socket: &Path, session: &str) -> Result<()> {
+    let mut client = Socket::connect(socket).await?;
+    client.call(subscribe_request(session.to_owned())).await?;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match client.event().await? {
+                ServerEvent::SessionId { session_id } if session_id == session => return Ok(()),
+                ServerEvent::SessionId { .. } => {
+                    bail!("Selected session is no longer available on this daemon.");
+                }
+                ServerEvent::Error { id: 1, message, .. } => {
+                    bail!("{}", sanitize_error_for_telegram(&message));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await??;
+    client.call(Request::Cancel { id: 2 }).await?;
+    let _ = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match client.event().await {
+                Ok(ServerEvent::Ack { id: 2 })
+                | Ok(ServerEvent::Interrupted)
+                | Ok(ServerEvent::Error { id: 2, .. })
+                | Err(_) => return,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    Ok(())
 }
 
 /// Apply a structured route switch to a session live in another product daemon.
@@ -176,6 +237,9 @@ pub(super) async fn set_remote_route(
         loop {
             match client.event().await? {
                 ServerEvent::SessionId { session_id } if session_id == session => return Ok(()),
+                ServerEvent::SessionId { .. } => {
+                    bail!("Selected session is no longer available on this daemon.");
+                }
                 ServerEvent::Error { id: 1, message, .. } => {
                     bail!("{}", sanitize_error_for_telegram(&message));
                 }
@@ -233,6 +297,9 @@ pub(super) async fn run(
         loop {
             match client.event().await? {
                 ServerEvent::SessionId { session_id } if session_id == session => return Ok(()),
+                ServerEvent::SessionId { .. } => {
+                    bail!("Selected session is no longer available on this daemon.");
+                }
                 ServerEvent::Error { id: 1, message, .. } => {
                     bail!("{}", sanitize_error_for_telegram(&message))
                 }
@@ -254,8 +321,14 @@ pub(super) async fn run(
     let mut cancel_requested = false;
     let mut timer = tokio::time::interval(Duration::from_millis(1400));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut typing_timer = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(4),
+        Duration::from_secs(4),
+    );
+    typing_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = tokio::time::sleep(TURN_TIMEOUT);
     tokio::pin!(deadline);
+    let _ = transport.typing(chat).await;
     client
         .call(Request::Message {
             id: 2,
@@ -298,6 +371,11 @@ pub(super) async fn run(
                     crate::logging::warn(&format!("Telegram stream update delayed: {error}"));
                 }
             }
+            _ = typing_timer.tick(), if accepted => {
+                if !output.changed {
+                    let _ = transport.typing(chat).await;
+                }
+            }
             event = client.event() => {
                 match event? {
                     ServerEvent::RuntimeCommandResult { id: 2, command, .. } if command == "telegram_turn_accepted" => {
@@ -315,6 +393,11 @@ pub(super) async fn run(
                         output.flush(transport, chat).await?;
                         bail!("{}", sanitize_error_for_telegram(&message));
                     }
+                    ServerEvent::Reloading { .. } => {
+                        let _ = output.flush(transport, chat).await;
+                        transport.send(chat, "Rayu daemon is reloading. Send your message again once it restarts.", None).await?;
+                        return Ok(());
+                    }
                     _ if !accepted => {},
                     ServerEvent::TextDelta { text } => {
                         output.text.push_str(&text);
@@ -325,9 +408,16 @@ pub(super) async fn run(
                             }
                         }
                     }
-                    ServerEvent::TurnStopped { reason: crate::protocol::TurnStopReason::Interrupted, .. } => {
+                    ServerEvent::TurnStopped { reason, .. } => {
                         output.flush(transport, chat).await?;
-                        transport.send(chat, "Turn interrupted.", None).await?;
+                        let notice = match reason {
+                            crate::protocol::TurnStopReason::Interrupted => "Turn interrupted.",
+                            crate::protocol::TurnStopReason::LimitReached => "Turn stopped: usage or turn limit reached.",
+                            crate::protocol::TurnStopReason::ProviderGuardrail => "Turn stopped by provider safety guardrail.",
+                            crate::protocol::TurnStopReason::Crash => "Turn stopped unexpectedly on the host.",
+                            crate::protocol::TurnStopReason::Failure | crate::protocol::TurnStopReason::Unknown => "Turn stopped due to an error. Check the local session for details.",
+                        };
+                        transport.send(chat, notice, None).await?;
                         return Ok(());
                     }
                     ServerEvent::Done { id: 2 } => {
@@ -444,13 +534,14 @@ impl Output {
             if !chunk.trim().is_empty() {
                 if let Some(message) = self.message {
                     if let Err(error) = transport.edit(chat, message, chunk).await {
-                        if !error
-                            .downcast_ref::<PollFailure>()
-                            .is_some_and(|failure| failure.status == 400)
-                        {
+                        let poll_failure = error.downcast_ref::<PollFailure>();
+                        if poll_failure.is_some_and(PollFailure::is_message_not_modified) {
+                            // Content already matches Telegram's message; do not duplicate.
+                        } else if poll_failure.is_some_and(|failure| failure.status == 400) {
+                            self.message = Some(transport.send(chat, chunk, None).await?);
+                        } else {
                             return Err(error);
                         }
-                        self.message = Some(transport.send(chat, chunk, None).await?);
                     }
                 } else {
                     self.message = Some(transport.send(chat, chunk, None).await?);
@@ -503,7 +594,11 @@ mod tests {
                 .contains("Authentication error")
         );
         assert!(
-            sanitize_error_for_telegram("Failed https://api.telegram.org/bot123456:ABCDEF/getUpdates")
+            sanitize_error_for_telegram("Failed https://api.telegram.org/bot123456:ABCDEF1234567890abcdef1234/getUpdates")
+                .contains("Authentication error")
+        );
+        assert!(
+            sanitize_error_for_telegram("invalid token 123456:ABCDEF1234567890abcdef1234")
                 .contains("Authentication error")
         );
         assert_eq!(

@@ -1411,3 +1411,383 @@ async fn permission_socket_round_trip_enforces_modes_and_fast_path_response() {
         .unwrap()
         .unwrap();
 }
+
+#[derive(Clone)]
+struct TelegramSocketProvider {
+    model: Arc<std::sync::Mutex<String>>,
+}
+
+impl Default for TelegramSocketProvider {
+    fn default() -> Self {
+        Self {
+            model: Arc::new(std::sync::Mutex::new("model-a".into())),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for TelegramSocketProvider {
+    async fn complete(
+        &self,
+        _: &[Message],
+        _: &[ToolDefinition],
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<EventStream> {
+        Ok(Box::pin(stream::iter(vec![
+            Ok(StreamEvent::TextDelta("telegram ok".into())),
+            Ok(StreamEvent::MessageEnd {
+                stop_reason: Some("end_turn".into()),
+            }),
+        ])))
+    }
+
+    fn name(&self) -> &str {
+        "telegram-socket-test"
+    }
+
+    fn model(&self) -> String {
+        self.model.lock().unwrap().clone()
+    }
+
+    fn set_model(&self, model: &str) -> Result<()> {
+        *self.model.lock().unwrap() = model.to_string();
+        Ok(())
+    }
+
+    fn fork(&self) -> Arc<dyn Provider> {
+        Arc::new(Self {
+            model: Arc::new(std::sync::Mutex::new(self.model())),
+        })
+    }
+}
+
+#[tokio::test]
+async fn telegram_socket_rejects_missing_session_fans_out_set_route_and_restores_peer_stdin() {
+    use serde_json::json;
+
+    let _lock = crate::storage::lock_test_env();
+    let home = IsolatedReloadRecoveryEnv::new();
+    let provider_template: Arc<dyn Provider> = Arc::new(TelegramSocketProvider::default());
+    let sessions: SessionAgents =
+        Arc::new(crate::server::SessionManager::from_agents(HashMap::new()));
+    let global_session_id = Arc::new(RwLock::new(String::new()));
+    let client_count = Arc::new(RwLock::new(0usize));
+    let client_connections = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_members = Arc::new(RwLock::new(HashMap::new()));
+    let swarms_by_id = Arc::new(RwLock::new(HashMap::new()));
+    let shared_context = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_plans = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_coordinators = Arc::new(RwLock::new(HashMap::new()));
+    let file_touch = FileTouchService::new();
+    let channel_subscriptions = Arc::new(RwLock::new(HashMap::new()));
+    let channel_subscriptions_by_session = Arc::new(RwLock::new(HashMap::new()));
+    let client_debug_state = Arc::new(RwLock::new(ClientDebugState::default()));
+    let event_history = Arc::new(RwLock::new(std::collections::VecDeque::new()));
+    let event_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (swarm_event_tx, _) = broadcast::channel(16);
+    let mcp_pool = Arc::new(crate::mcp::SharedMcpPool::from_default_config());
+    let shutdown_signals = Arc::new(RwLock::new(HashMap::new()));
+    let soft_interrupt_queues = Arc::new(RwLock::new(HashMap::new()));
+
+    let spawn_conn = |stream: crate::transport::Stream| {
+        tokio::spawn(handle_client(
+            stream,
+            Arc::clone(&sessions),
+            broadcast::channel(8).0,
+            Arc::clone(&provider_template),
+            Arc::new(RwLock::new(false)),
+            Arc::clone(&global_session_id),
+            Arc::clone(&client_count),
+            Arc::clone(&client_connections),
+            Arc::clone(&swarm_members),
+            Arc::clone(&swarms_by_id),
+            Arc::clone(&shared_context),
+            Arc::clone(&swarm_plans),
+            Arc::clone(&swarm_coordinators),
+            file_touch.clone(),
+            Arc::clone(&channel_subscriptions),
+            Arc::clone(&channel_subscriptions_by_session),
+            Arc::clone(&client_debug_state),
+            broadcast::channel(8).0,
+            Arc::clone(&event_history),
+            Arc::clone(&event_counter),
+            swarm_event_tx.clone(),
+            "rayu-test".to_string(),
+            "T".to_string(),
+            Arc::clone(&mcp_pool),
+            Arc::clone(&shutdown_signals),
+            Arc::clone(&soft_interrupt_queues),
+            AwaitMembersRuntime::default(),
+            SwarmMutationRuntime::default(),
+        ))
+    };
+
+    async fn send(writer: &mut crate::transport::WriteHalf, value: serde_json::Value) {
+        writer
+            .write_all(format!("{value}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    async fn until(
+        reader: &mut BufReader<crate::transport::ReadHalf>,
+        predicate: impl Fn(&ServerEvent) -> bool,
+    ) -> ServerEvent {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                assert!(n > 0, "unexpected EOF before expected daemon event");
+                let event: ServerEvent = serde_json::from_str(&line).unwrap();
+                if predicate(&event) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("daemon event timeout")
+    }
+
+    // 1a. Missing target without working_dir is rejected immediately before provisional setup.
+    {
+        let (srv, cli) = crate::transport::Stream::pair().expect("socket pair");
+        let task = spawn_conn(srv);
+        let (r, mut w) = cli.into_split();
+        let mut r = BufReader::new(r);
+        send(
+            &mut w,
+            json!({
+                "type": "subscribe",
+                "id": 1,
+                "target_session_id": "session_missing_on_daemon",
+                "client_name": "rayu-telegram",
+            }),
+        )
+        .await;
+        let ServerEvent::Error { id, message, .. } =
+            until(&mut r, |e| matches!(e, ServerEvent::Error { id: 1, .. })).await
+        else {
+            unreachable!();
+        };
+        assert_eq!(id, 1);
+        assert!(
+            message.contains("Unknown session") || message.contains("no longer available"),
+            "unexpected rejection error: {message}"
+        );
+        drop(w);
+        drop(r);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("missing-session telegram task shutdown")
+            .unwrap()
+            .unwrap();
+        assert!(
+            sessions.read().await.is_empty(),
+            "rejected telegram subscribe must not leak a provisional session"
+        );
+    }
+
+    // 1b. DC-2: Missing target WITH working_dir hits the `else if is_telegram_client` branch
+    //     and flushes ServerEvent::Error directly before teardown (never raw EOF), cleaning up
+    //     the temporary placeholder session immediately.
+    {
+        let (srv, cli) = crate::transport::Stream::pair().expect("socket pair");
+        let task = spawn_conn(srv);
+        let (r, mut w) = cli.into_split();
+        let mut r = BufReader::new(r);
+        send(
+            &mut w,
+            json!({
+                "type": "subscribe",
+                "id": 1,
+                "working_dir": home._home.path(),
+                "target_session_id": "session_missing_with_dir",
+                "client_name": "rayu-telegram",
+            }),
+        )
+        .await;
+        let ServerEvent::Error { id, message, .. } =
+            until(&mut r, |e| matches!(e, ServerEvent::Error { id: 1, .. })).await
+        else {
+            unreachable!();
+        };
+        assert_eq!(id, 1);
+        assert!(
+            message.contains("no longer available"),
+            "unexpected DC-2 rejection error: {message}"
+        );
+        drop(w);
+        drop(r);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("missing-session-with-dir telegram task shutdown")
+            .unwrap()
+            .unwrap();
+        assert!(
+            sessions.read().await.is_empty(),
+            "rejected telegram subscribe with working_dir must not leak a provisional session"
+        );
+    }
+
+    // 2. Open an interactive session on client 1 and record its stdin_request_tx.
+    let (srv1, cli1) = crate::transport::Stream::pair().expect("socket pair");
+    let task1 = spawn_conn(srv1);
+    let (r1, mut w1) = cli1.into_split();
+    let mut r1 = BufReader::new(r1);
+    send(
+        &mut w1,
+        json!({
+            "type": "subscribe",
+            "id": 1,
+            "working_dir": home._home.path(),
+        }),
+    )
+    .await;
+    let ServerEvent::SessionId { session_id } =
+        until(&mut r1, |e| matches!(e, ServerEvent::SessionId { .. })).await
+    else {
+        unreachable!();
+    };
+    until(&mut r1, |e| matches!(e, ServerEvent::Done { id: 1 })).await;
+
+    let agent = sessions
+        .read()
+        .await
+        .get(&session_id)
+        .cloned()
+        .expect("interactive session registered");
+    let interactive_stdin = agent
+        .lock()
+        .await
+        .stdin_request_tx_for_tests()
+        .expect("interactive stdin_request_tx set");
+
+    // Configure an active local Telegram link so ticket validation succeeds.
+    let mut link = crate::telegram_remote::Link::new(
+        "test_bot".into(),
+        rayucode_base::telegram::remote::Mode::BotFather {
+            token: "123:abc".into(),
+            bot_id: 123,
+        },
+    );
+    link.owner = Some(42);
+    assert!(crate::telegram_remote::replace(None, Some(&link)).unwrap());
+
+    // 3. Attach rayu-telegram to the live interactive session.
+    let (srv2, cli2) = crate::transport::Stream::pair().expect("socket pair");
+    let task2 = spawn_conn(srv2);
+    let (r2, mut w2) = cli2.into_split();
+    let mut r2 = BufReader::new(r2);
+    send(
+        &mut w2,
+        json!({
+            "type": "subscribe",
+            "id": 1,
+            "target_session_id": session_id,
+            "client_name": "rayu-telegram",
+        }),
+    )
+    .await;
+    let ServerEvent::SessionId {
+        session_id: attached_id,
+    } = until(&mut r2, |e| matches!(e, ServerEvent::SessionId { .. })).await
+    else {
+        unreachable!();
+    };
+    assert_eq!(attached_id, session_id);
+
+    // Subscribe must NOT hijack the interactive client's stdin forwarder.
+    let after_subscribe_stdin = agent
+        .lock()
+        .await
+        .stdin_request_tx_for_tests()
+        .expect("stdin_request_tx still present");
+    assert!(
+        after_subscribe_stdin.same_channel(&interactive_stdin),
+        "rayu-telegram Subscribe must not hijack interactive stdin_request_tx"
+    );
+
+    // 4. DC-6: Request::SetRoute from rayu-telegram fans out ModelChanged (id=0) to client 1.
+    send(
+        &mut w2,
+        serde_json::to_value(Request::SetRoute {
+            id: 2,
+            selection: crate::provider::RouteSelection {
+                model: "model-b".into(),
+                runtime_key: rayucode_provider_core::RuntimeKey::Current,
+                api_method: "current".into(),
+                provider_label: "Telegram Socket Test".into(),
+                detail: String::new(),
+            },
+            automatic_failover: false,
+        })
+        .unwrap(),
+    )
+    .await;
+    let ServerEvent::ModelChanged {
+        id: tg_id,
+        model: tg_model,
+        error: tg_err,
+        ..
+    } = until(&mut r2, |e| matches!(e, ServerEvent::ModelChanged { id: 2, .. })).await
+    else {
+        unreachable!();
+    };
+    assert_eq!(tg_id, 2);
+    assert_eq!(tg_model, "model-b");
+    assert!(tg_err.is_none());
+
+    let ServerEvent::ModelChanged {
+        id: peer_id,
+        model: peer_model,
+        error: peer_err,
+        ..
+    } = until(&mut r1, |e| matches!(e, ServerEvent::ModelChanged { .. })).await
+    else {
+        unreachable!();
+    };
+    assert_eq!(peer_id, 0);
+    assert_eq!(peer_model, "model-b");
+    assert!(peer_err.is_none());
+
+    // 5. DC-7: Run a Telegram turn (borrowing stdin) and disconnect; interactive
+    //    client's stdin_request_tx must be restored afterward.
+    let ticket = crate::telegram_remote::ticket(&session_id, link.generation);
+    send(
+        &mut w2,
+        json!({
+            "type": "message",
+            "id": 3,
+            "content": "hello from telegram",
+            "system_reminder": ticket,
+        }),
+    )
+    .await;
+    until(&mut r2, |e| matches!(e, ServerEvent::Done { id: 3 })).await;
+
+    drop(w2);
+    drop(r2);
+    tokio::time::timeout(Duration::from_secs(5), task2)
+        .await
+        .expect("telegram client task shutdown")
+        .unwrap()
+        .unwrap();
+
+    let after_turn_stdin = agent
+        .lock()
+        .await
+        .stdin_request_tx_for_tests()
+        .expect("interactive stdin_request_tx restored after Telegram turn");
+    assert!(
+        after_turn_stdin.same_channel(&interactive_stdin),
+        "interactive stdin_request_tx must be restored after Telegram turn finishes"
+    );
+
+    drop(w1);
+    drop(r1);
+    tokio::time::timeout(Duration::from_secs(5), task1)
+        .await
+        .expect("interactive client task shutdown")
+        .unwrap()
+        .unwrap();
+}

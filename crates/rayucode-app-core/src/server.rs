@@ -1202,8 +1202,13 @@ impl Server {
 
         // Spawn WebSocket gateway for iOS/web clients (if enabled)
         self.spawn_gateway(runtime.clone()).await;
-        if telegram_bridge::enabled(&self.socket_path) {
+        // Register this daemon's socket for cross-product discovery (Telegram
+        // routing across CLI / Desktop / VS Code) for every non-temporary daemon,
+        // even when launched with a product-specific socket path.
+        if lifecycle::temporary_server_policy_from_env().is_none() {
             crate::storage::register_product_socket(&self.socket_path);
+        }
+        if telegram_bridge::enabled(&self.socket_path) {
             let _ = runtime
                 .spawn_background_task(telegram_bridge::run(
                     self.socket_path.clone(),

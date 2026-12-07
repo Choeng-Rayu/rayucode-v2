@@ -139,11 +139,26 @@ impl Chat {
 pub struct PollFailure {
     pub status: u16,
     pub retry_after: Option<u64>,
+    pub description: Option<String>,
+}
+
+impl PollFailure {
+    pub fn is_message_not_modified(&self) -> bool {
+        self.status == 400
+            && self
+                .description
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains("message is not modified"))
+    }
 }
 
 impl std::fmt::Display for PollFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Telegram request failed (HTTP {})", self.status)
+        if let Some(desc) = self.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            write!(f, "Telegram request failed (HTTP {}): {}", self.status, desc)
+        } else {
+            write!(f, "Telegram request failed (HTTP {})", self.status)
+        }
     }
 }
 
@@ -152,13 +167,41 @@ impl std::error::Error for PollFailure {}
 #[derive(Deserialize)]
 struct Envelope<T> {
     result: Option<T>,
+    #[serde(default)]
     ok: bool,
+    #[serde(default)]
+    parameters: Option<RetryParameters>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(rename = "retryAfter", default)]
+    retry_after: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(rename = "retryAfter", default)]
+    retry_after: Option<u64>,
+    #[serde(default)]
     parameters: Option<RetryParameters>,
 }
 
 #[derive(Deserialize)]
 struct RetryParameters {
     retry_after: Option<u64>,
+}
+
+fn header_retry_after(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 pub fn bot_id(token: &str) -> Option<i64> {
@@ -279,13 +322,20 @@ impl Transport {
 
     async fn plain<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
         if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let retry_header = header_retry_after(&response);
+            let parsed = Self::read_json::<ErrorBody>(response).await.ok();
+            let retry_after = retry_header.or_else(|| {
+                parsed.as_ref().and_then(|body| {
+                    body.retry_after
+                        .or_else(|| body.parameters.as_ref().and_then(|p| p.retry_after))
+                })
+            });
+            let description = parsed.and_then(|body| body.description.or(body.message));
             return Err(PollFailure {
-                status: response.status().as_u16(),
-                retry_after: response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse().ok()),
+                status,
+                retry_after,
+                description,
             }
             .into());
         }
@@ -298,9 +348,11 @@ impl Transport {
 
     async fn decode_envelope<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
         let status = response.status().as_u16();
+        let retry_header = header_retry_after(&response);
         let data: Envelope<T> = Self::read_json(response).await.map_err(|_| PollFailure {
             status,
-            retry_after: None,
+            retry_after: retry_header,
+            description: None,
         })?;
         if (200..300).contains(&status)
             && data.ok
@@ -310,7 +362,10 @@ impl Transport {
         }
         Err(PollFailure {
             status,
-            retry_after: data.parameters.and_then(|p| p.retry_after),
+            retry_after: retry_header
+                .or(data.retry_after)
+                .or_else(|| data.parameters.and_then(|p| p.retry_after)),
+            description: data.description.or(data.message),
         }
         .into())
     }
@@ -462,6 +517,15 @@ impl Transport {
     pub async fn answer(&self, id: &str) -> Result<()> {
         self.relay("answerCallbackQuery", json!({"callback_query_id": id}))
             .await?;
+        Ok(())
+    }
+
+    pub async fn typing(&self, chat: i64) -> Result<()> {
+        self.relay(
+            "sendChatAction",
+            json!({"chat_id": chat.to_string(), "action": "typing"}),
+        )
+        .await?;
         Ok(())
     }
 
@@ -718,5 +782,22 @@ mod tests {
         assert_eq!(error.downcast_ref::<PollFailure>().unwrap().status, 409);
         assert!(!error.to_string().contains("abcdefghijklmnopqrstuvwxyz"));
         server.join().unwrap()
+    }
+
+    #[test]
+    fn poll_failure_detects_message_not_modified() {
+        let not_modified = PollFailure {
+            status: 400,
+            retry_after: None,
+            description: Some("Bad Request: message is not modified".into()),
+        };
+        assert!(not_modified.is_message_not_modified());
+
+        let other_400 = PollFailure {
+            status: 400,
+            retry_after: None,
+            description: Some("Bad Request: message to edit not found".into()),
+        };
+        assert!(!other_400.is_message_not_modified());
     }
 }

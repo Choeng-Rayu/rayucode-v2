@@ -83,6 +83,7 @@ pub(super) struct LockFreeCommandContext {
     pub working_dir: Option<std::path::PathBuf>,
     pub registry: Option<crate::tool::Registry>,
     pub mcp_pool: Option<std::sync::Arc<crate::mcp::SharedMcpPool>>,
+    pub sessions: Option<super::SessionAgents>,
     pub provider_name: String,
     pub provider_model: String,
     pub provider_context_window: usize,
@@ -99,6 +100,7 @@ impl LockFreeCommandContext {
             working_dir: agent.working_dir().map(std::path::PathBuf::from),
             registry: Some(agent.registry()),
             mcp_pool: crate::mcp::get_shared_pool(),
+            sessions: None,
             provider_name: agent.provider_name(),
             provider_model: agent.provider_model(),
             provider_context_window: agent.provider_context_window(),
@@ -169,7 +171,7 @@ pub(super) async fn try_execute_lock_free(
         RuntimeCommand::Overnight => overnight_lock_free(&ctx.session_id, args).await,
         RuntimeCommand::Background => background(&ctx.session_id, args).await,
         RuntimeCommand::Mcp => mcp(ctx, args).await,
-        RuntimeCommand::Telegram => telegram(args).await,
+        RuntimeCommand::Telegram => telegram(args, ctx.sessions.as_ref()).await,
         RuntimeCommand::Features => features(args).await,
         RuntimeCommand::Doctor => doctor(ctx, args).await,
         RuntimeCommand::SessionSearch => session_search(ctx, args).await,
@@ -1362,7 +1364,10 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
     }
 }
 
-async fn telegram(args: &[String]) -> Result<(Value, String)> {
+async fn telegram(
+    args: &[String],
+    sessions: Option<&super::SessionAgents>,
+) -> Result<(Value, String)> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
         "status" => {
@@ -1401,6 +1406,19 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                         } else {
                             None
                         };
+                        let (pairing_url, pairing_code, qr_size, qr_path) =
+                            if link.owner.is_none() && !expired {
+                                if let Some(url) = link.pairing_url.clone() {
+                                    let (size, path) = crate::telegram_remote::qr_svg_path(&url)
+                                        .map(|(s, p)| (Some(s), Some(p)))
+                                        .unwrap_or((None, None));
+                                    (Some(url), link.pairing_code.clone(), size, path)
+                                } else {
+                                    (None, None, None, None)
+                                }
+                            } else {
+                                (None, None, None, None)
+                            };
                         json!({
                             "generation": link.generation.to_string(),
                             "linked": link.owner.is_some(),
@@ -1413,6 +1431,10 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                             "owner_chat_id": link.owner,
                             "selected_session": link.selected,
                             "pending_until": link.pending_until,
+                            "pairing_url": pairing_url,
+                            "pairing_code": pairing_code,
+                            "qr_size": qr_size,
+                            "qr_path": qr_path,
                             "auth_path": auth_path,
                             "uninstall_enabled": uninstall_enabled,
                             "pending_approvals_count": pending_count,
@@ -1432,6 +1454,10 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                         "owner_chat_id": null,
                         "selected_session": null,
                         "pending_until": null,
+                        "pairing_url": null,
+                        "pairing_code": null,
+                        "qr_size": null,
+                        "qr_path": null,
                         "auth_path": auth_path,
                         "uninstall_enabled": uninstall_enabled,
                         "pending_approvals_count": pending_count,
@@ -1448,6 +1474,31 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                 Ok((data, message))
             })
             .await?
+        }
+        "sessions" => {
+            let rows = super::telegram_bridge::eligible_sessions(sessions).await?;
+            let entries: Vec<Value> = rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "id": row.id,
+                        "title": row.title,
+                        "cwd": row.cwd,
+                        "attached": row.attached,
+                        "status": row.status,
+                        "product": row.product,
+                        "started_at": row.started_at,
+                        "updated_at": row.updated_at,
+                    })
+                })
+                .collect();
+            let count = entries.len();
+            let data = json!({
+                "sessions": entries,
+                "count": count,
+            });
+            let message = format!("{count} eligible Telegram session(s).");
+            Ok((data, message))
         }
         "approvals" => {
             tokio::task::spawn_blocking(|| {
@@ -1490,7 +1541,10 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
             };
             let id = id.clone();
             tokio::task::spawn_blocking(move || {
-                crate::safety::telegram::decide(&id, approved, "harness_api", None, None)?;
+                let generation = crate::telegram_remote::load()?
+                    .map(|link| link.generation)
+                    .ok_or_else(|| anyhow::anyhow!("Telegram is not currently linked on this host."))?;
+                crate::safety::telegram::decide(&id, approved, "harness_api", None, Some(generation))?;
                 let data = json!({
                     "id": id,
                     "approved": approved,
@@ -1674,7 +1728,7 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
             Ok((data, message))
         }
         other => bail!(
-            "Unknown telegram subcommand `{other}`. Usage: telegram [status|approvals|decide <id> <allow|deny>|uninstall <status|enable|disable>|disconnect [local_only]|link_hosted [replace]|link_botfather <token> [chat_id] [replace]|select_session <session_id>|ping]"
+            "Unknown telegram subcommand `{other}`. Usage: telegram [status|sessions|approvals|decide <id> <allow|deny>|uninstall <status|enable|disable>|disconnect [local_only]|link_hosted [replace]|link_botfather <token> [chat_id] [replace]|select_session <session_id>|ping]"
         ),
     }
 }
@@ -2908,6 +2962,7 @@ endpoint = \"https://example.invalid\"
             working_dir: Some(home.path().to_path_buf()),
             registry: None,
             mcp_pool: None,
+            sessions: None,
             provider_name: "test".into(),
             provider_model: "test-model".into(),
             provider_context_window: 128_000,
@@ -2953,6 +3008,7 @@ endpoint = \"https://example.invalid\"
             working_dir: Some(home.path().to_path_buf()),
             registry: None,
             mcp_pool: None,
+            sessions: None,
             provider_name: "test".into(),
             provider_model: "test-model".into(),
             provider_context_window: 128_000,
@@ -2982,7 +3038,7 @@ endpoint = \"https://example.invalid\"
             .unwrap();
         assert_eq!(triggered["triggered"], true);
         assert_eq!(triggered["schedule"]["enabled"], true);
-        let (tg_status, _) = telegram(&["status".into()]).await.unwrap();
+        let (tg_status, _) = telegram(&["status".into()], None).await.unwrap();
         assert!(tg_status.get("bridge_running").is_some());
         let _ = schedules(&global_ctx, &["cancel".into(), cron_id]).await.unwrap();
 
@@ -3086,6 +3142,7 @@ endpoint = \"https://example.invalid\"
             working_dir: Some(temp.path().to_path_buf()),
             registry: None,
             mcp_pool: None,
+            sessions: None,
             provider_name: "rayu".into(),
             provider_model: "test-model".into(),
             provider_context_window: 128_000,
@@ -3184,7 +3241,7 @@ endpoint = \"https://example.invalid\"
         assert!(qr_path.contains("v1h-"));
 
         // 2. Unconfigured status reports configured=false and auth_path.
-        let (unlinked, _) = telegram(&["status".into()]).await.unwrap();
+        let (unlinked, _) = telegram(&["status".into()], None).await.unwrap();
         assert_eq!(unlinked["linked"], false);
         assert_eq!(unlinked["configured"], false);
         assert!(unlinked["auth_path"].as_str().is_some());
@@ -3201,7 +3258,7 @@ endpoint = \"https://example.invalid\"
         link.pending_until = None;
         assert!(crate::telegram_remote::replace(None, Some(&link)).unwrap());
 
-        let (linked_status, _) = telegram(&["status".into()]).await.unwrap();
+        let (linked_status, _) = telegram(&["status".into()], None).await.unwrap();
         assert_eq!(linked_status["linked"], true);
         assert_eq!(linked_status["configured"], true);
         assert_eq!(linked_status["mode"], "botfather");
@@ -3209,29 +3266,32 @@ endpoint = \"https://example.invalid\"
         assert_eq!(linked_status["owner_chat_id"], 987654321);
         assert_eq!(linked_status["generation"], link.generation.to_string());
 
-        let (selected, _) = telegram(&["select_session".into(), "ses_alpha_42".into()])
+        let (sessions_data, _) = telegram(&["sessions".into()], None).await.unwrap();
+        assert!(sessions_data["sessions"].is_array());
+
+        let (selected, _) = telegram(&["select_session".into(), "ses_alpha_42".into()], None)
             .await
             .unwrap();
         assert_eq!(selected["ok"], true);
         assert_eq!(selected["selected_session"], "ses_alpha_42");
 
-        let (after_select, _) = telegram(&["status".into()]).await.unwrap();
+        let (after_select, _) = telegram(&["status".into()], None).await.unwrap();
         assert_eq!(after_select["selected_session"], "ses_alpha_42");
 
         // Reject invalid session id traversal.
         assert!(
-            telegram(&["select_session".into(), "../bad".into()])
+            telegram(&["select_session".into(), "../bad".into()], None)
                 .await
                 .is_err()
         );
 
         // Local-only disconnect removes local file cleanly without network calls.
-        let (disc, _) = telegram(&["disconnect".into(), "local_only".into()])
+        let (disc, _) = telegram(&["disconnect".into(), "local_only".into()], None)
             .await
             .unwrap();
         assert_eq!(disc["disconnected"], true);
         assert_eq!(disc["local_only"], true);
-        let (final_status, _) = telegram(&["status".into()]).await.unwrap();
+        let (final_status, _) = telegram(&["status".into()], None).await.unwrap();
         assert_eq!(final_status["configured"], false);
         assert_eq!(final_status["linked"], false);
     }

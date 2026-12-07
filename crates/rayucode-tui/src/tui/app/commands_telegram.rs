@@ -7,6 +7,7 @@ use crate::tui::ui::telegram_pairing_message;
 pub(super) enum Completion {
     Pairing { generation: u128, url: String },
     Disconnected,
+    Pinged { username: String, chat_id: i64 },
 }
 
 pub(super) struct PairingWatch {
@@ -51,15 +52,24 @@ pub(super) fn handle(app: &mut App, input: &str) -> bool {
     let status = match input {
         "/telegram-bot" | "/telegram-bot status" => match telegram_remote::load() {
             Ok(Some(link)) => format!("{} · @{}\nUse /telegram-bot disconnect to disconnect this host.", link.status(), link.username),
-            Ok(None) if input == "/telegram-bot" => return start_operation(app, link(), "Starting Telegram pairing"),
+            Ok(None) if input == "/telegram-bot" => return start_operation(app, link(false), "Starting Telegram pairing"),
             Ok(None) => "Telegram is disconnected. Use /telegram-bot to pair the hosted Rayu bot.".into(),
             Err(error) => format!("Could not read Telegram settings: {error}"),
         },
-        "/telegram-bot link" => return start_operation(app, link(), "Starting Telegram pairing"),
-        "/telegram-bot disconnect" => {
-            return start_operation(app, disconnect_link(), "Disconnecting Telegram");
+        "/telegram-bot link" => return start_operation(app, link(false), "Starting Telegram pairing"),
+        "/telegram-bot link --replace" | "/telegram-bot link --replace-existing" | "/telegram-bot replace" => {
+            return start_operation(app, link(true), "Replacing Telegram pairing");
         }
-        _ => "Use /telegram-bot [link|status|disconnect]. For BotFather tokens run rayu telegram link --botfather.".into(),
+        "/telegram-bot disconnect" => {
+            return start_operation(app, disconnect_link(false), "Disconnecting Telegram");
+        }
+        "/telegram-bot disconnect --local-only" | "/telegram-bot disconnect local" => {
+            return start_operation(app, disconnect_link(true), "Clearing local Telegram link");
+        }
+        "/telegram-bot ping" => {
+            return start_operation(app, ping_link(), "Sending Telegram ping");
+        }
+        _ => "Use /telegram-bot [link [--replace]|status|ping|disconnect [--local-only]]. For BotFather tokens run rayu telegram link --botfather.".into(),
     };
     app.push_display_message(DisplayMessage::system(status));
     true
@@ -83,20 +93,29 @@ fn start_operation(
     true
 }
 
-async fn link() -> anyhow::Result<Completion> {
+async fn link(replace_existing: bool) -> anyhow::Result<Completion> {
     telegram_remote::require_daemon().await?;
-    let (link, url) = telegram_remote::hosted_pairing(false).await?;
+    let (link, url) = telegram_remote::hosted_pairing(replace_existing).await?;
     Ok(Completion::Pairing {
         generation: link.generation.as_u128(),
         url,
     })
 }
 
-async fn disconnect_link() -> anyhow::Result<Completion> {
+async fn disconnect_link(local_only: bool) -> anyhow::Result<Completion> {
     if let Some(link) = telegram_remote::load()? {
-        telegram_remote::disconnect(&link).await?;
+        if local_only {
+            telegram_remote::disconnect_local(&link)?;
+        } else {
+            telegram_remote::disconnect(&link).await?;
+        }
     }
     Ok(Completion::Disconnected)
+}
+
+async fn ping_link() -> anyhow::Result<Completion> {
+    let (username, chat_id, _) = telegram_remote::send_ping().await?;
+    Ok(Completion::Pinged { username, chat_id })
 }
 
 pub(super) fn poll(app: &mut App) -> bool {
@@ -119,6 +138,9 @@ fn poll_operation(app: &mut App) -> bool {
         Ok(Ok(Completion::Disconnected)) => {
             app.telegram_pairing = None;
             DisplayMessage::system("Telegram disconnected on this host.")
+        }
+        Ok(Ok(Completion::Pinged { username, chat_id })) => {
+            DisplayMessage::system(format!("Sent Telegram ping to @{username} (chat {chat_id})."))
         }
         Ok(Err(error)) => DisplayMessage::error(error.to_string()),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,

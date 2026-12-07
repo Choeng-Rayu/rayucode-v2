@@ -1311,6 +1311,8 @@ pub(super) async fn handle_client(
         Arc::clone(&stdin_responses),
         Arc::clone(&stdin_attention_guards),
     );
+    let mut saved_peer_stdin_tx: Option<mpsc::UnboundedSender<crate::tool::StdinInputRequest>> =
+        None;
     {
         let mut agent_guard = agent.lock().await;
         agent_guard.set_stdin_request_tx(stdin_req_tx.clone());
@@ -1387,6 +1389,12 @@ pub(super) async fn handle_client(
                             event_tx: &swarm_event_tx,
                         },
                     ).await;
+                    if !client_is_processing
+                        && let Some(previous) = saved_peer_stdin_tx.take()
+                        && let Ok(mut guard) = agent.try_lock()
+                    {
+                        guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+                    }
                 } else {
                     break;
                 }
@@ -1685,6 +1693,11 @@ pub(super) async fn handle_client(
                 request_decoded_at.elapsed().as_millis()
             ));
             if !client_is_processing {
+                if let Some(previous) = saved_peer_stdin_tx.take()
+                    && let Ok(mut guard) = agent.try_lock()
+                {
+                    guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+                }
                 let mut connections = client_connections.write().await;
                 if let Some(info) = connections.get_mut(&client_connection_id) {
                     info.is_processing = false;
@@ -1982,17 +1995,32 @@ pub(super) async fn handle_client(
                     .await;
                     continue;
                 }
+                let is_telegram_turn = crate::telegram_remote::is_ticket(&system_reminder);
                 if !client_is_processing {
                     // A live resume cannot replace stdin routing while the old
                     // turn owns the agent. Restore it when this client starts a
                     // later turn, without reviving any disconnected prompt.
-                    let terminal_input = if crate::telegram_remote::is_ticket(&system_reminder) {
+                    // For transient Telegram turns, remember the previous
+                    // interactive client's stdin forwarder so we restore it
+                    // once the Telegram turn finishes or disconnects.
+                    let terminal_input = if is_telegram_turn {
                         tokio::time::timeout(Duration::from_millis(250), agent.lock()).await.ok()
                     } else {
                         agent.try_lock().ok()
                     };
                     if let Some(mut agent) = terminal_input {
-                        agent.set_stdin_request_tx(stdin_req_tx.clone());
+                        if is_telegram_turn {
+                            let previous =
+                                agent.replace_stdin_request_tx(Some(stdin_req_tx.clone()));
+                            if saved_peer_stdin_tx.is_none()
+                                && let Some(prev) = previous
+                                && !prev.same_channel(&stdin_req_tx)
+                            {
+                                saved_peer_stdin_tx = Some(prev);
+                            }
+                        } else {
+                            agent.set_stdin_request_tx(stdin_req_tx.clone());
+                        }
                     }
                     let mut connections = client_connections.write().await;
                     if let Some(info) = connections.get_mut(&client_connection_id) {
@@ -2036,6 +2064,12 @@ pub(super) async fn handle_client(
                     processing_fallback = Some(fallback);
                 }
                 if !client_is_processing {
+                    if is_telegram_turn
+                        && let Some(previous) = saved_peer_stdin_tx.take()
+                        && let Ok(mut guard) = agent.try_lock()
+                    {
+                        guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+                    }
                     let mut connections = client_connections.write().await;
                     if let Some(info) = connections.get_mut(&client_connection_id) {
                         info.is_processing = false;
@@ -2081,6 +2115,11 @@ pub(super) async fn handle_client(
                 )
                 .await;
                 if !client_is_processing {
+                    if let Some(previous) = saved_peer_stdin_tx.take()
+                        && let Ok(mut guard) = agent.try_lock()
+                    {
+                        guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+                    }
                     let mut connections = client_connections.write().await;
                     if let Some(info) = connections.get_mut(&client_connection_id) {
                         info.is_processing = false;
@@ -2655,8 +2694,9 @@ pub(super) async fn handle_client(
                 crash_on_disconnect: _,
                 continue_on_disconnect: requested_continuation,
                 terminal_env,
-                client_name: _,
+                client_name,
             } => {
+                let is_telegram_client = client_name.as_deref() == Some("rayu-telegram");
                 if let Err(message) =
                     validated_subscribe_working_dir(
                         subscribe_working_dir.as_deref(), requested_continuation,
@@ -2784,7 +2824,13 @@ pub(super) async fn handle_client(
                                         Arc::clone(&stdin_responses),
                                         Arc::clone(&stdin_attention_guards),
                                     );
-                                if let Ok(mut guard) = agent.try_lock() {
+                                // Telegram bridge attachments (`/status`, `/model`, or turn
+                                // attachment) must not hijack an open interactive window's
+                                // stdin forwarder on Subscribe; actual Telegram turns claim
+                                // stdin on `Request::Message` when the turn begins.
+                                if !is_telegram_client
+                                    && let Ok(mut guard) = agent.try_lock()
+                                {
                                     guard.set_stdin_request_tx(stdin_req_tx.clone());
                                 }
                             }
@@ -2850,6 +2896,20 @@ pub(super) async fn handle_client(
                             skip_idle_reconnect_grace = true;
                             break;
                         }
+                    } else if is_telegram_client {
+                        let _ = write_direct_event(
+                            &writer,
+                            &ServerEvent::Error {
+                                id,
+                                message: format!(
+                                    "Session `{target_session_id}` is no longer available on this daemon."
+                                ),
+                                retry_after_secs: None,
+                            },
+                        )
+                        .await;
+                        skip_idle_reconnect_grace = true;
+                        break;
                     } else {
                         if provisional_session {
                             agent.lock().await.activate_concurrency_tracking();
@@ -3410,7 +3470,69 @@ pub(super) async fn handle_client(
             }
 
             Request::SetRoute { id, selection, automatic_failover } => {
-                handle_set_route(id, selection, automatic_failover, &agent, &client_event_tx).await;
+                let (route_tx, mut route_rx) = mpsc::unbounded_channel();
+                handle_set_route(id, selection, automatic_failover, &agent, &route_tx).await;
+                drop(route_tx);
+                let forward_one = |event: ServerEvent| {
+                    let peer_event = match &event {
+                        ServerEvent::ModelChanged { error: None, .. } => {
+                            let mut cloned = event.clone();
+                            if let ServerEvent::ModelChanged { id: peer_id, .. } = &mut cloned {
+                                *peer_id = 0;
+                            }
+                            Some(cloned)
+                        }
+                        _ => None,
+                    };
+                    let _ = client_event_tx.send(event);
+                    peer_event
+                };
+                loop {
+                    match route_rx.try_recv() {
+                        Ok(event) => {
+                            if let Some(peer_event) = forward_one(event) {
+                                super::state::fanout_peer_client_event(
+                                    &swarm_members,
+                                    &client_session_id,
+                                    &client_connection_id,
+                                    peer_event,
+                                )
+                                .await;
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            let forward_tx = client_event_tx.clone();
+                            let members = Arc::clone(&swarm_members);
+                            let sess_id = client_session_id.clone();
+                            let conn_id = client_connection_id.clone();
+                            tokio::spawn(async move {
+                                while let Some(event) = route_rx.recv().await {
+                                    let peer_event = match &event {
+                                        ServerEvent::ModelChanged { error: None, .. } => {
+                                            let mut cloned = event.clone();
+                                            if let ServerEvent::ModelChanged { id: peer_id, .. } =
+                                                &mut cloned
+                                            {
+                                                *peer_id = 0;
+                                            }
+                                            Some(cloned)
+                                        }
+                                        _ => None,
+                                    };
+                                    let _ = forward_tx.send(event);
+                                    if let Some(peer_event) = peer_event {
+                                        super::state::fanout_peer_client_event(
+                                            &members, &sess_id, &conn_id, peer_event,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            });
+                            break;
+                        }
+                    }
+                }
             }
 
             Request::SetAgentModel { id, target, model, global } => {
@@ -3987,6 +4109,7 @@ pub(super) async fn handle_client(
                         let lock_free_ctx = if let Ok(guard) = agent.try_lock() {
                             let mut ctx = super::runtime_special_commands::LockFreeCommandContext::from_agent(&guard);
                             ctx.mcp_pool = Some(Arc::clone(&mcp_pool));
+                            ctx.sessions = Some(Arc::clone(&sessions));
                             ctx
                         } else {
                             let cached_dir = swarm_members
@@ -4003,6 +4126,7 @@ pub(super) async fn handle_client(
                                 working_dir: cached_dir,
                                 registry: Some(registry.clone()),
                                 mcp_pool: Some(Arc::clone(&mcp_pool)),
+                                sessions: Some(Arc::clone(&sessions)),
                                 provider_name: active_provider.name().to_string(),
                                 provider_model: active_provider.model(),
                                 provider_context_window: active_provider.context_window(),
@@ -5014,6 +5138,15 @@ pub(super) async fn handle_client(
         &client_connections,
     )
     .await;
+
+    // Restore any interactive peer's stdin forwarder that a transient Telegram
+    // turn borrowed before releasing this connection's strong Agent reference.
+    if let Some(previous) = saved_peer_stdin_tx.take()
+        && let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(250), agent.lock()).await
+    {
+        guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+    }
 
     // Release this lifecycle's local strong Arc<Mutex<Agent>> BEFORE
     // cleanup_client_connection acquires and later drops `client_connections`.

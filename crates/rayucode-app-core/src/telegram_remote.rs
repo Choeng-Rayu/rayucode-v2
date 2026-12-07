@@ -49,12 +49,20 @@ pub struct Link {
     pub selected: Option<String>,
     #[serde(default)]
     pub pending_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
 }
+
+pub const MAX_PAIRING_ATTEMPTS: u8 = 5;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Pending {
     code: String,
     expires: i64,
+    #[serde(default)]
+    attempts: u8,
 }
 
 impl Link {
@@ -67,6 +75,8 @@ impl Link {
             pending: None,
             selected: None,
             pending_until: Some(chrono::Utc::now().timestamp() + 600),
+            pairing_url: None,
+            pairing_code: None,
         }
     }
 
@@ -77,6 +87,7 @@ impl Link {
         self.pending = Some(Pending {
             code: code.clone(),
             expires: chrono::Utc::now().timestamp() + 600,
+            attempts: 0,
         });
         (self, code)
     }
@@ -84,6 +95,7 @@ impl Link {
     pub fn accepts_code(&self, code: &str) -> bool {
         self.pending.as_ref().is_some_and(|pending| {
             pending.expires >= chrono::Utc::now().timestamp()
+                && pending.attempts < MAX_PAIRING_ATTEMPTS
                 && pending.code.len() == code.len()
                 && pending
                     .code
@@ -92,6 +104,30 @@ impl Link {
                     .fold(0, |diff, (a, b)| diff | (a ^ b))
                     == 0
         })
+    }
+
+    /// Record an invalid pairing code attempt in BotFather mode. Returns `true`
+    /// when the attempt limit was reached and the pending code was invalidated.
+    pub fn record_failed_code_attempt(&mut self) -> bool {
+        let Some(pending) = self.pending.as_mut() else {
+            return false;
+        };
+        pending.attempts = pending.attempts.saturating_add(1);
+        if pending.attempts >= MAX_PAIRING_ATTEMPTS {
+            self.pending = None;
+            self.pairing_url = None;
+            self.pairing_code = None;
+            self.pending_until = Some(chrono::Utc::now().timestamp() - 1);
+            return true;
+        }
+        false
+    }
+
+    pub fn clear_pending_pairing(&mut self) {
+        self.pending = None;
+        self.pending_until = None;
+        self.pairing_url = None;
+        self.pairing_code = None;
     }
 
     pub(crate) fn expired(&self) -> bool {
@@ -306,11 +342,21 @@ pub async fn hosted_pairing_with_code(replace_existing: bool) -> Result<(Link, S
     if existing_local.is_some() && !replace_existing {
         bail!("Run rayu telegram disconnect before pairing another bot.");
     }
-    let account = crate::rayu::read_session()
-        .context("Sign in locally with rayu login rayu before pairing the hosted bot.")?
-        .user
-        .id;
-    let auth_product = Some(rayucode_core::product::Product::current().as_str().to_string());
+    let (auth_product_enum, session) = [
+        rayucode_core::product::Product::current(),
+        rayucode_core::product::Product::Desktop,
+        rayucode_core::product::Product::Vscode,
+        rayucode_core::product::Product::Cli,
+    ]
+    .into_iter()
+    .find_map(|product| {
+        crate::rayu::read_session_for(product)
+            .filter(|session| !session.access_token.is_empty())
+            .map(|session| (product, session))
+    })
+    .context("Sign in locally with rayu login rayu before pairing the hosted bot.")?;
+    let account = session.user.id;
+    let auth_product = Some(auth_product_enum.as_str().to_string());
     let transport = Transport::new(Mode::Hosted {
         account,
         auth_product,
@@ -327,8 +373,10 @@ pub async fn hosted_pairing_with_code(replace_existing: bool) -> Result<(Link, S
     let username = pairing
         .bot_username
         .context("The hosted Telegram bot is unavailable")?;
-    let link = Link::new(username, transport.mode);
+    let mut link = Link::new(username, transport.mode);
     let url = rayucode_base::telegram::remote::pairing_url(&link.username, &pairing.code)?;
+    link.pairing_url = Some(url.clone());
+    link.pairing_code = Some(pairing.code.clone());
     let expected = existing_local.map(|current| current.generation);
     if !replace(expected, Some(&link))? {
         bail!("Another Telegram setup is active");
@@ -399,8 +447,10 @@ pub async fn botfather_pairing(
         }
         Ok((link, None))
     } else {
-        let (link, code) = Link::new(bot.username, transport.mode).pending_bot();
+        let (mut link, code) = Link::new(bot.username, transport.mode).pending_bot();
         let url = rayucode_base::telegram::remote::pairing_url(&link.username, &code)?;
+        link.pairing_url = Some(url.clone());
+        link.pairing_code = Some(code.clone());
         if !replace(expected, Some(&link))? {
             bail!("Another Telegram setup is active");
         }
@@ -421,6 +471,10 @@ pub fn select_session(session_id: &str) -> Result<Link> {
     anyhow::ensure!(
         rayucode_base::telegram::remote::is_valid_session_id(trimmed),
         "Invalid session ID `{trimmed}`"
+    );
+    anyhow::ensure!(
+        !crate::storage::session_is_internal(trimmed),
+        "Internal sessions cannot be driven from Telegram"
     );
     let _setup = claim_setup()?;
     let mut link = load()?.context("Telegram is not currently configured on this host.")?;
@@ -551,6 +605,183 @@ mod tests {
         // Path traversal in ticket string is rejected before hitting disk.
         let mut evil = Some(format!("{}../../etc/passwd", approvals::TICKET_PREFIX));
         assert!(take_ticket(&mut evil, &long_session).is_err());
+
+        crate::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn botfather_pairing_code_burns_after_max_failed_attempts() {
+        let (mut link, code) = Link::new(
+            "test_bot".into(),
+            Mode::BotFather {
+                token: "123:abc".into(),
+                bot_id: 123,
+            },
+        )
+        .pending_bot();
+        assert!(link.accepts_code(&code));
+        for _ in 0..(MAX_PAIRING_ATTEMPTS - 1) {
+            assert!(!link.record_failed_code_attempt());
+            assert!(link.accepts_code(&code));
+        }
+        assert!(link.record_failed_code_attempt());
+        assert!(!link.accepts_code(&code));
+        assert!(link.expired());
+    }
+
+    #[tokio::test]
+    async fn read_only_tools_enforce_workspace_and_sensitive_file_boundaries() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(workspace.join(".ssh")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(workspace.join("README.md"), "# demo").unwrap();
+        std::fs::write(workspace.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(workspace.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(workspace.join(".env.example"), "SECRET=").unwrap();
+        std::fs::write(workspace.join("server.pem"), "PRIVATE").unwrap();
+        std::fs::write(workspace.join(".ssh/id_rsa"), "KEY").unwrap();
+        std::fs::write(outside.join("secret.txt"), "OUTSIDE").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("secret.txt"), workspace.join("escape.txt"))
+            .unwrap();
+
+        assert!(remote_tool_allowed("ask_user_question"));
+        assert!(approvals::is_read_only_tool("read"));
+        assert!(approvals::is_read_only_tool("glob"));
+        assert!(approvals::is_read_only_tool("grep"));
+        assert!(approvals::is_read_only_tool("agentgrep"));
+        assert!(!approvals::is_read_only_tool("bash"));
+        assert!(!approvals::is_read_only_tool("write"));
+        assert!(!approvals::is_read_only_tool("edit"));
+        assert!(!approvals::is_read_only_tool("send_media"));
+
+        // Safe in-workspace source & template files auto-allow.
+        assert!(approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": "README.md"}),
+            Some(&workspace),
+        ));
+        assert!(approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": "src/main.rs"}),
+            Some(&workspace),
+        ));
+        assert!(approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": ".env.example"}),
+            Some(&workspace),
+        ));
+        assert!(approvals::can_auto_allow_read_only(
+            "agentgrep",
+            &serde_json::json!({"query": "main", "path": "src"}),
+            Some(&workspace),
+        ));
+        assert!(approvals::can_auto_allow_read_only(
+            "agentgrep",
+            &serde_json::json!({"query": "main"}),
+            Some(&workspace),
+        ));
+
+        // Out-of-workspace, traversal, tilde, missing working_dir, symlink escape, and
+        // sensitive credential files MUST NOT auto-allow (must fall through to approval).
+        assert!(!approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": "README.md"}),
+            None,
+        ));
+        assert!(!approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": "../outside/secret.txt"}),
+            Some(&workspace),
+        ));
+        assert!(!approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": outside.join("secret.txt")}),
+            Some(&workspace),
+        ));
+        assert!(!approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": "~/.ssh/id_rsa"}),
+            Some(&workspace),
+        ));
+        assert!(!approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": ".env"}),
+            Some(&workspace),
+        ));
+        assert!(!approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": "server.pem"}),
+            Some(&workspace),
+        ));
+        assert!(!approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": ".ssh/id_rsa"}),
+            Some(&workspace),
+        ));
+        assert!(!approvals::can_auto_allow_read_only(
+            "agentgrep",
+            &serde_json::json!({"query": "KEY", "glob": "../outside/*"}),
+            Some(&workspace),
+        ));
+        #[cfg(unix)]
+        assert!(!approvals::can_auto_allow_read_only(
+            "read",
+            &serde_json::json!({"file_path": "escape.txt"}),
+            Some(&workspace),
+        ));
+
+        let mut link = Link::new(
+            "test_bot".into(),
+            Mode::BotFather {
+                token: "123:abc".into(),
+                bot_id: 123,
+            },
+        );
+        link.owner = Some(42);
+        assert!(replace(None, Some(&link)).unwrap());
+
+        scope("sess_ro_test".into(), Some(link.generation), async {
+            assert!(
+                authorize_tool(
+                    "read",
+                    &serde_json::json!({"file_path": "README.md"}),
+                    "sess_ro_test",
+                    Some(&workspace),
+                )
+                .await
+                .is_ok()
+            );
+            assert!(
+                authorize_tool(
+                    "agentgrep",
+                    &serde_json::json!({"query": "main", "path": "src"}),
+                    "sess_ro_test",
+                    Some(&workspace),
+                )
+                .await
+                .is_ok()
+            );
+            // Disconnecting invalidates even read-only tool authorization (fail-closed).
+            assert!(replace(Some(link.generation), None).unwrap());
+            assert!(
+                authorize_tool(
+                    "read",
+                    &serde_json::json!({"file_path": "README.md"}),
+                    "sess_ro_test",
+                    Some(&workspace),
+                )
+                .await
+                .is_err()
+            );
+        })
+        .await;
 
         crate::env::remove_var("RAYU_HOME");
     }

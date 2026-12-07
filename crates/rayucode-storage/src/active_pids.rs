@@ -208,23 +208,89 @@ pub fn unregister_product_socket(expected_pid: u32) {
     }
 }
 
-/// Resolve the live daemon socket path for `product`, if its registered PID is
-/// still alive and its socket path is reachable.
-pub fn product_socket_for(product: rayucode_core::product::Product) -> Option<PathBuf> {
-    let path = product_sockets_dir()?.join(format!("{}.json", product.as_str()));
-    let raw = std::fs::read_to_string(path).ok()?;
-    let record: ProductSocketRecord = serde_json::from_str(&raw).ok()?;
-    if rayucode_core::product::Product::parse(&record.product) != Some(product) {
-        return None;
-    }
-    if !process_is_running(record.pid) {
-        return None;
-    }
+/// Verify that `socket_path` is a real local socket owned by the current user
+/// (and not a symlink or another user's socket).
+fn is_trusted_socket_path(socket_path: &std::path::Path) -> bool {
     #[cfg(unix)]
-    if !record.socket_path.exists() {
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let Ok(meta) = std::fs::symlink_metadata(socket_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+        meta.file_type().is_socket()
+    }
+    #[cfg(not(unix))]
+    {
+        socket_path.exists()
+    }
+}
+
+/// Candidate default socket locations for `product` when a live session exists
+/// for that product but its `product_sockets/<product>.json` record is absent
+/// or stale.
+fn fallback_socket_candidates(product: rayucode_core::product::Product) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(rayu_home) = rayu_dir()
+        && product == rayucode_core::product::Product::Desktop
+    {
+        candidates.push(rayu_home.join("desktop-instance").join("run").join("rayu.sock"));
+    }
+    let base = crate::base_runtime_dir();
+    let default_dir = match product.runtime_subdir() {
+        Some(subdir) => base.join(subdir),
+        None => base,
+    };
+    candidates.push(default_dir.join("rayu.sock"));
+    candidates
+}
+
+#[cfg(unix)]
+fn socket_accepts_connection(socket_path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+}
+
+#[cfg(not(unix))]
+fn socket_accepts_connection(socket_path: &std::path::Path) -> bool {
+    socket_path.exists()
+}
+
+/// Resolve the live daemon socket path for `product`, if its registered PID is
+/// still alive and its socket path is reachable (or if a live session for that
+/// product exists and its canonical default socket accepts connections).
+pub fn product_socket_for(product: rayucode_core::product::Product) -> Option<PathBuf> {
+    if let Some(dir) = product_sockets_dir()
+        && let Ok(raw) = std::fs::read_to_string(dir.join(format!("{}.json", product.as_str())))
+        && let Ok(record) = serde_json::from_str::<ProductSocketRecord>(&raw)
+        && rayucode_core::product::Product::parse(&record.product) == Some(product)
+        && process_is_running(record.pid)
+        && is_trusted_socket_path(&record.socket_path)
+        && socket_accepts_connection(&record.socket_path)
+    {
+        return Some(record.socket_path);
+    }
+
+    // Fallback: only probe canonical product sockets when this RAYU_HOME has a
+    // live session recorded for `product` (prevents probing unrelated host
+    // sockets in sandboxed tests or when the product isn't running here).
+    let has_live_session = live_product_sessions()
+        .into_iter()
+        .any(|(_, owner)| owner == product);
+    if !has_live_session {
         return None;
     }
-    Some(record.socket_path)
+
+    for candidate in fallback_socket_candidates(product) {
+        if is_trusted_socket_path(&candidate) && socket_accepts_connection(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Remove every active-PID marker owned by `pid`, returning
@@ -742,6 +808,9 @@ mod tests {
 
         let desktop_sock = temp.path().join("desktop with spaces").join("rayu.sock");
         std::fs::create_dir_all(desktop_sock.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        let _listener = std::os::unix::net::UnixListener::bind(&desktop_sock).unwrap();
+        #[cfg(not(unix))]
         std::fs::write(&desktop_sock, "").unwrap();
 
         rayucode_core::env::set_var(RAYU_PRODUCT_ENV, "desktop");
@@ -761,6 +830,42 @@ mod tests {
         // Matching PID removes it cleanly.
         unregister_product_socket(std::process::id());
         assert_eq!(product_socket_for(Product::Desktop), None);
+
+        // Regular files (non-sockets) are rejected on Unix.
+        #[cfg(unix)]
+        {
+            let fake_file = temp.path().join("fake.sock");
+            std::fs::write(&fake_file, "").unwrap();
+            register_product_socket(&fake_file);
+            assert_eq!(product_socket_for(Product::Desktop), None);
+            unregister_product_socket(std::process::id());
+        }
+
+        // Canonical Desktop fallback under RAYU_HOME/desktop-instance/run/rayu.sock
+        // resolves when a live Desktop session exists even without product_sockets/*.json,
+        // or when the primary record points to an unresponsive/stale socket.
+        #[cfg(unix)]
+        {
+            let fallback_sock = temp
+                .path()
+                .join("desktop-instance")
+                .join("run")
+                .join("rayu.sock");
+            std::fs::create_dir_all(fallback_sock.parent().unwrap()).unwrap();
+            let _fallback_listener = std::os::unix::net::UnixListener::bind(&fallback_sock).unwrap();
+            register_active_pid("session_desktop_fallback", std::process::id());
+            assert_eq!(product_socket_for(Product::Desktop), Some(fallback_sock.clone()));
+
+            // A dead primary socket (listener dropped) falls through to the live fallback.
+            let dead_primary = temp.path().join("dead-primary.sock");
+            {
+                let _dead_listener = std::os::unix::net::UnixListener::bind(&dead_primary).unwrap();
+            }
+            register_product_socket(&dead_primary);
+            assert_eq!(product_socket_for(Product::Desktop), Some(fallback_sock));
+            unregister_product_socket(std::process::id());
+            unregister_active_pid("session_desktop_fallback");
+        }
 
         rayucode_core::env::remove_var(RAYU_PRODUCT_ENV);
         rayucode_core::env::remove_var("RAYU_HOME");

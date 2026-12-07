@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -23,9 +23,178 @@ const TOOLS: &[&str] = &[
     "apply_patch",
     "patch",
     "ask_user",
+    "ask_user_question",
     "propose_plan",
     "send_media",
 ];
+
+/// Strictly read-only workspace inspection tools that can execute during a
+/// Telegram turn without blocking for an explicit tap, PROVIDED every target
+/// path stays strictly inside the session's `working_dir` and does not reference
+/// sensitive credential/secret files. Out-of-workspace reads, symlink escapes,
+/// sensitive files, and all mutating/execution/egress tools ALWAYS require
+/// explicit Telegram approval.
+const READ_ONLY_TOOLS: &[&str] = &["read", "glob", "grep", "agentgrep"];
+
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
+    READ_ONLY_TOOLS.contains(&name)
+}
+
+fn is_sensitive_dir_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        ".ssh" | ".aws" | ".gnupg" | ".rayu" | ".kube" | ".docker" | ".claude" | ".codex"
+    )
+}
+
+fn is_sensitive_file_name(lower: &str) -> bool {
+    if lower == ".env" {
+        return true;
+    }
+    if lower.starts_with(".env.")
+        && !matches!(
+            lower,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.schema"
+        )
+    {
+        return true;
+    }
+    if matches!(
+        lower,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | ".npmrc"
+            | ".pypirc"
+            | ".netrc"
+            | ".git-credentials"
+            | "credentials"
+            | "credentials.json"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "master.key"
+            | "service-account.json"
+            | "rayu-auth.json"
+            | "telegram-remote.json"
+            | "auth.json"
+    ) || lower.ends_with("_oauth.json")
+    {
+        return true;
+    }
+    matches!(
+        Path::new(lower).extension().and_then(|e| e.to_str()),
+        Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx")
+    )
+}
+
+fn is_sensitive_path(path: &Path) -> bool {
+    for component in path.components() {
+        if let Component::Normal(segment) = component {
+            let lower = segment.to_string_lossy().to_ascii_lowercase();
+            if is_sensitive_dir_name(&lower) {
+                return true;
+            }
+        }
+    }
+    path.file_name()
+        .map(|name| is_sensitive_file_name(&name.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or(false)
+}
+
+/// Resolve `candidate` into a canonical path without permitting symlink escapes
+/// or `..` traversal. For non-existent targets, canonicalizes the deepest
+/// existing ancestor and appends remaining normal components only.
+fn resolve_contained_path(canonical_root: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('~') {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        canonical_root.join(raw_path)
+    };
+    if let Ok(canonical) = candidate.canonicalize() {
+        return canonical.starts_with(canonical_root).then_some(canonical);
+    }
+    // Non-existent path: walk up to the nearest existing ancestor, canonicalize
+    // it, and require every remaining segment to be a plain `Normal` component.
+    let mut tail = Vec::new();
+    let mut cursor = candidate.as_path();
+    while !cursor.exists() {
+        // Reject dangling symlinks (symlink_metadata succeeds even when target is missing).
+        if cursor.symlink_metadata().is_ok() {
+            return None;
+        }
+        let name = cursor.file_name()?;
+        let parent = cursor.parent()?;
+        tail.push(name.to_os_string());
+        cursor = parent;
+    }
+    let mut resolved = cursor.canonicalize().ok()?;
+    for segment in tail.into_iter().rev() {
+        let seg_path = Path::new(&segment);
+        let mut comps = seg_path.components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) => resolved.push(segment),
+            _ => return None,
+        }
+    }
+    resolved.starts_with(canonical_root).then_some(resolved)
+}
+
+pub(crate) fn can_auto_allow_read_only(
+    name: &str,
+    input: &Value,
+    working_dir: Option<&Path>,
+) -> bool {
+    if !is_read_only_tool(name) {
+        return false;
+    }
+    let Some(canonical_root) = working_dir.and_then(|dir| dir.canonicalize().ok()) else {
+        return false;
+    };
+    if is_sensitive_path(&canonical_root) {
+        return false;
+    }
+    if let Some(glob_pat) = input.get("glob").and_then(Value::as_str) {
+        let trimmed = glob_pat.trim();
+        if trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.starts_with('~')
+            || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return false;
+        }
+    }
+    let mut saw_path = false;
+    for key in ["file_path", "path", "file"] {
+        if let Some(raw) = input.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                if name == "read" {
+                    return false;
+                }
+                continue;
+            }
+            saw_path = true;
+            let Some(resolved) = resolve_contained_path(&canonical_root, trimmed) else {
+                return false;
+            };
+            if is_sensitive_path(&resolved) {
+                return false;
+            }
+        }
+    }
+    if name == "read" && !saw_path {
+        return false;
+    }
+    true
+}
 
 fn active() -> &'static Mutex<HashMap<String, Uuid>> {
     static ACTIVE: OnceLock<Mutex<HashMap<String, Uuid>>> = OnceLock::new();
@@ -247,11 +416,27 @@ pub(crate) async fn interact(
     Ok(crate::tool::ToolOutput::new(result))
 }
 
-pub(crate) async fn authorize_tool(name: &str, input: &Value, session: &str) -> Result<()> {
+pub(crate) async fn authorize_tool(
+    name: &str,
+    input: &Value,
+    session: &str,
+    working_dir: Option<&Path>,
+) -> Result<()> {
     ensure!(
         remote_tool_allowed(name),
         "This tool is unavailable on Telegram"
     );
+    let generation =
+        remote_generation(session).ok_or_else(|| anyhow::anyhow!("Telegram turn has closed"))?;
+    let link_active = super::load().is_ok_and(|link| {
+        link.is_some_and(|link| {
+            link.generation == generation && link.owner.is_some() && link.active_account()
+        })
+    });
+    ensure!(link_active, "Telegram link has closed");
+    if can_auto_allow_read_only(name, input, working_dir) {
+        return Ok(());
+    }
     let decision = wait_for_decision(
         name,
         serde_json::to_string_pretty(input)?,

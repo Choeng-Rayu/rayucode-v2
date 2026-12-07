@@ -492,6 +492,32 @@ impl Agent {
         self.stdin_request_tx = Some(tx);
     }
 
+    /// Replace the stdin request channel, returning the previous sender so
+    /// transient attachments (such as Telegram turns) can restore an open
+    /// interactive window's stdin forwarder once their turn ends.
+    pub fn replace_stdin_request_tx(
+        &mut self,
+        tx: Option<tokio::sync::mpsc::UnboundedSender<crate::tool::StdinInputRequest>>,
+    ) -> Option<tokio::sync::mpsc::UnboundedSender<crate::tool::StdinInputRequest>> {
+        std::mem::replace(&mut self.stdin_request_tx, tx)
+    }
+
+    /// Restore `previous` as the stdin request channel only if the agent still
+    /// points at `expected` (so a newer interactive client is never clobbered).
+    pub fn restore_stdin_request_tx_if_same(
+        &mut self,
+        expected: &tokio::sync::mpsc::UnboundedSender<crate::tool::StdinInputRequest>,
+        previous: Option<tokio::sync::mpsc::UnboundedSender<crate::tool::StdinInputRequest>>,
+    ) {
+        if self
+            .stdin_request_tx
+            .as_ref()
+            .is_some_and(|current| current.same_channel(expected))
+        {
+            self.stdin_request_tx = previous;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn stdin_request_tx_for_tests(
         &self,

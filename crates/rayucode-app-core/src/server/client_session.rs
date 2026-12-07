@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(clippy::await_holding_lock))]
 
 use super::client_state::{handle_get_history, send_resume_todos, spawn_model_prefetch_update};
+use super::client_writer::write_direct_event;
 use super::swarm::notify_owner_of_unrestored_idle_workers;
 use super::{
     ClientConnectionInfo, ClientDebugState, FileTouchService, SessionInterruptQueues, SwarmEvent,
@@ -1679,13 +1680,17 @@ pub(super) async fn handle_resume_session_with_switch_hook(
     // soon as that product closes it or exits.
     if let Some(owner) = crate::storage::session_owned_by_other_product(&session_id) {
         drop(resume_guard);
-        let _ = client_event_tx.send(ServerEvent::Error {
-            id,
-            message: format!(
-                "Session '{session_id}' is open in RayuCode {owner}. Close it there to continue it here."
-            ),
-            retry_after_secs: None,
-        });
+        let _ = write_direct_event(
+            writer,
+            &ServerEvent::Error {
+                id,
+                message: format!(
+                    "Session '{session_id}' is open in RayuCode {owner}. Close it there to continue it here."
+                ),
+                retry_after_secs: None,
+            },
+        )
+        .await;
         crate::logging::event_warn(
             "SESSION_LIFECYCLE",
             vec![
