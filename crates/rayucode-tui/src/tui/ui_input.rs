@@ -1761,6 +1761,28 @@ pub(super) fn draw_overscroll_status(
     let mut facts_area = area;
     let centered = app.centered_mode();
     let mode = app.permission_mode();
+    let activity_summary = app.project_activity_summary();
+    let has_return_session = app.has_session_return_target();
+    let activity_badge_width: u16 =
+        rayucode_tui_render::agent_activity::render_activity_footer_badge_tiers(
+            &activity_summary,
+            has_return_session,
+            usize::from(area.width),
+        )
+        .first()
+        .map(|spans| {
+            spans
+                .iter()
+                .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+                .sum::<usize>()
+                .saturating_add(3)
+        })
+        .unwrap_or(0) as u16;
+    let extra_facts_reserve: u16 = if activity_badge_width > 0 {
+        activity_badge_width.saturating_add(if has_return_session { 32 } else { 0 })
+    } else {
+        0
+    };
     let hint = if !app.display_messages().is_empty() {
         crate::tui::keybind::transcript_toggle_key_label().map(|key| format!("{key} details"))
     } else if app.input().is_empty() && !app.is_processing() {
@@ -1774,7 +1796,11 @@ pub(super) fn draw_overscroll_status(
         && app.login_input_hint().is_none()
         && app.inline_ui_state().is_none()
         && (hint.is_some() || mode != crate::protocol::PermissionMode::FullManage)
-        && let Some((left_line, left_width)) = footer_left_line(mode, hint.as_deref(), area.width)
+        && let Some((left_line, left_width)) = footer_left_line(
+            mode,
+            hint.as_deref(),
+            area.width.saturating_sub(extra_facts_reserve),
+        )
     {
         frame.render_widget(
             Paragraph::new(left_line),
@@ -1783,8 +1809,6 @@ pub(super) fn draw_overscroll_status(
         facts_area.x += left_width + 2;
         facts_area.width = facts_area.width.saturating_sub(left_width + 2);
     }
-    let activity_summary = app.project_activity_summary();
-    let has_return_session = app.has_session_return_target();
     let spans = overscroll_fit_facts_with_activity(
         &facts,
         &activity_summary,
