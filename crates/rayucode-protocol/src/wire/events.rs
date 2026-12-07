@@ -793,6 +793,29 @@ pub enum ServerEvent {
         compacted_hidden_prompts: usize,
     },
 
+    /// Bounded page of rendered conversation history (response to GetHistoryPage).
+    #[serde(rename = "history_page")]
+    HistoryPage {
+        id: u64,
+        session_id: String,
+        messages: Vec<HistoryMessage>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<rayucode_session_types::RenderedImage>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_more: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_before_index: Option<usize>,
+        total_messages: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<SessionActivitySnapshot>,
+        #[serde(default, skip_serializing_if = "snapshot_is_empty")]
+        side_panel: SidePanelSnapshot,
+        #[serde(default, skip_serializing_if = "applets_is_empty")]
+        applets: rayucode_applet_types::AgentApplets,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_changes: Option<rayucode_session_types::FileChangesSnapshot>,
+    },
+
     /// Side panel state changed for the active session
     #[serde(rename = "side_panel_state")]
     SidePanelState { snapshot: SidePanelSnapshot },

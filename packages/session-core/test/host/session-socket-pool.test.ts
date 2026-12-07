@@ -243,4 +243,34 @@ describe("SessionSocketPool", () => {
 
     expect(evicted).toEqual(["sess-idle", "sess-pinned"]);
   });
+
+  it("serializes operations within the same session while running distinct sessions concurrently", async () => {
+    const pool = new SessionSocketPool<MockSessionClient>({
+      dialClient: async () => new MockSessionClient("sock"),
+    });
+    const order: string[] = [];
+    let releaseA1!: () => void;
+    const gateA1 = new Promise<void>((resolve) => {
+      releaseA1 = resolve;
+    });
+
+    const opA1 = pool.runSerializedForSession("sess-a", async () => {
+      order.push("a1:start");
+      await gateA1;
+      order.push("a1:end");
+    });
+    const opA2 = pool.runSerializedForSession("sess-a", async () => {
+      order.push("a2:start");
+    });
+    const opB1 = pool.runSerializedForSession("sess-b", async () => {
+      order.push("b1:run");
+    });
+
+    await opB1;
+    // Session B must finish without waiting for Session A's gate, while A2 waits behind A1.
+    expect(order).toEqual(["a1:start", "b1:run"]);
+    releaseA1();
+    await Promise.all([opA1, opA2]);
+    expect(order).toEqual(["a1:start", "b1:run", "a1:end", "a2:start"]);
+  });
 });

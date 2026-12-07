@@ -469,7 +469,7 @@ pub(super) async fn handle_get_model_catalog(
 
 #[path = "history_paging.rs"]
 mod history_paging;
-pub(super) use history_paging::handle_get_compacted_history;
+pub(super) use history_paging::{handle_get_compacted_history, handle_get_history_page};
 
 /// Window canonical rendered entries, not raw provider messages. Images follow
 /// their rendered entry and the synthetic marker occupies its own index.

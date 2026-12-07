@@ -72,7 +72,10 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// - 18: `model_access_governance` capability; optional `ModelRouteInfo.access`
 ///   governance metadata and structured `ApiEvent::Error.{detail_code, model_code, request_url}`.
 /// - 19: `model_route_presentation` capability and optional model picker label/detail.
-pub const API_VERSION_MINOR: u32 = 19;
+/// - 20: `persistent_control_stream` and `history_pagination` capabilities; optional
+///   `ListSessions.force_refresh`, `GetHistory.{limit, before_index}`, and
+///   `History.{has_more, next_before_index, total_messages}`.
+pub const API_VERSION_MINOR: u32 = 20;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

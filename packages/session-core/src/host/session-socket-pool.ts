@@ -75,6 +75,7 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
   private primaryControlClient: TClient | null = null;
   private focusedSessionId: string | null = null;
   private operationTail: Promise<unknown> = Promise.resolve();
+  private readonly sessionOperationTails = new Map<string, Promise<unknown>>();
 
   constructor(options: SessionSocketPoolOptions<TClient>) {
     this.maxIdleClients = Math.max(1, options.maxIdleClients ?? 6);
@@ -94,6 +95,30 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
   runSerialized<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.operationTail.then(fn, fn);
     this.operationTail = next.catch(() => {});
+    return next;
+  }
+
+  /**
+   * Serialize operations scoped to a single session without head-of-line
+   * blocking independent sessions that use their own pooled sockets.
+   */
+  runSerializedForSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const key = sessionId.trim();
+    if (!key) {
+      return this.runSerialized(fn);
+    }
+    const prev = this.sessionOperationTails.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionOperationTails.set(key, settled);
+    void settled.finally(() => {
+      if (this.sessionOperationTails.get(key) === settled) {
+        this.sessionOperationTails.delete(key);
+      }
+    });
     return next;
   }
 

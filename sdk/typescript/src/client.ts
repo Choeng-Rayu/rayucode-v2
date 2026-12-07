@@ -511,6 +511,7 @@ export class RayucodeClient extends EventEmitter {
       limit?: number;
       includeExternal?: boolean;
       sources?: string[];
+      forceRefresh?: boolean;
     } = {},
   ): Promise<SessionInfo[]> {
     const frame = await this.expectReply(
@@ -520,6 +521,7 @@ export class RayucodeClient extends EventEmitter {
         limit: options.limit,
         include_external: options.includeExternal,
         sources: options.sources,
+        ...(options.forceRefresh ? { force_refresh: true } : {}),
       },
       "sessions",
     );
@@ -862,11 +864,40 @@ export class RayucodeClient extends EventEmitter {
   async getHistoryWithImages(
     sessionId: string,
   ): Promise<{ messages: HistoryMessage[]; images: RenderedImage[] }> {
+    const page = await this.getHistoryPage(sessionId);
+    return { messages: page.messages, images: page.images };
+  }
+
+  /**
+   * Fetch conversation history, optionally bounded to a tail-first or older page
+   * (`limit`, `beforeIndex`) when the bridge advertises `history_pagination`.
+   */
+  async getHistoryPage(
+    sessionId: string,
+    options: { limit?: number; beforeIndex?: number } = {},
+  ): Promise<{
+    messages: HistoryMessage[];
+    images: RenderedImage[];
+    hasMore: boolean;
+    nextBeforeIndex?: number;
+    totalMessages?: number;
+  }> {
     const frame = await this.expectReply(
-      { req: "get_history", session_id: sessionId },
+      {
+        req: "get_history",
+        session_id: sessionId,
+        ...(options.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options.beforeIndex !== undefined ? { before_index: options.beforeIndex } : {}),
+      },
       "history",
     );
-    return { messages: frame.messages ?? [], images: frame.images ?? [] };
+    return {
+      messages: frame.messages ?? [],
+      images: frame.images ?? [],
+      hasMore: Boolean(frame.has_more),
+      nextBeforeIndex: frame.next_before_index,
+      totalMessages: frame.total_messages,
+    };
   }
 
   async peekSession(sessionId: string, limit?: number): Promise<HistoryMessage[]> {

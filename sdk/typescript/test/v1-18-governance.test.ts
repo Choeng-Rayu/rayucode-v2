@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import {
   API_VERSION_MAJOR,
   API_VERSION_MINOR,
+  HISTORY_PAGINATION_CAPABILITY,
   MODEL_ACCESS_GOVERNANCE_CAPABILITY,
   MODEL_ROUTE_PRESENTATION_CAPABILITY,
+  PERSISTENT_CONTROL_STREAM_CAPABILITY,
   type ApiEvent,
+  type ApiRequest,
   type ModelRouteInfo,
 } from "../dist/index.js";
 
@@ -48,7 +51,7 @@ describe("v1.18 model access governance contract", () => {
 
 describe("v1.19 model picker presentation contract", () => {
   it("exposes display metadata alongside the original model identity", () => {
-    assert.equal(API_VERSION_MINOR, 19);
+    assert.ok(API_VERSION_MINOR >= 19);
     assert.equal(MODEL_ROUTE_PRESENTATION_CAPABILITY, "model_route_presentation");
     const route: ModelRouteInfo = {
       model: "minimax-m4",
@@ -60,5 +63,37 @@ describe("v1.19 model picker presentation contract", () => {
     };
     assert.equal(route.model, "minimax-m4");
     assert.equal(route.presentation?.label, "Mini Max M4");
+  });
+});
+
+describe("v1.20 persistent control stream and history pagination contract", () => {
+  it("exposes v1.20 capabilities and additive paging/refresh fields", () => {
+    assert.equal(API_VERSION_MINOR, 20);
+    assert.equal(PERSISTENT_CONTROL_STREAM_CAPABILITY, "persistent_control_stream");
+    assert.equal(HISTORY_PAGINATION_CAPABILITY, "history_pagination");
+    const listReq: ApiRequest = {
+      req: "list_sessions",
+      include_external: true,
+      force_refresh: true,
+    };
+    const histReq: ApiRequest = {
+      req: "get_history",
+      session_id: "s1",
+      limit: 60,
+      before_index: 120,
+    };
+    const histEv: ApiEvent = {
+      ev: "history",
+      session_id: "s1",
+      messages: [],
+      has_more: true,
+      next_before_index: 60,
+      total_messages: 200,
+    };
+    assert.equal(listReq.force_refresh, true);
+    assert.equal(histReq.limit, 60);
+    assert.equal(histEv.has_more, true);
+    assert.equal(histEv.next_before_index, 60);
+    assert.equal(histEv.total_messages, 200);
   });
 });

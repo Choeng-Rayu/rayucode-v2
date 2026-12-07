@@ -153,6 +153,12 @@ impl ServerRuntime {
     }
 
     pub(super) fn spawn_main_accept_loop(&self, listener: Listener) -> tokio::task::JoinHandle<()> {
+        // Pre-warm the process-wide skills registry off the accept loop so the
+        // first cold session attach/create does not pay a ~170 ms disk scan.
+        #[cfg(not(test))]
+        tokio::task::spawn_blocking(|| {
+            let _ = crate::skill::SkillRegistry::shared_registry();
+        });
         let runtime = self.clone();
         let cancellation = self.tasks.cancellation.child_token();
         tokio::spawn(async move {

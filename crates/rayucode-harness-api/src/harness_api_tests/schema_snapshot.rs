@@ -270,6 +270,7 @@ fn request_roundtrip() {
             limit: None,
             include_external: false,
             sources: None,
+            force_refresh: false,
         },
         ApiRequest::ListExternalProjects {
             source: Some("codex_desktop".into()),
@@ -416,6 +417,7 @@ fn pending_ts_sdk_v1_16_mirror(sdk: &str, variant: &str, field: Option<&str>) ->
         || sdk.contains("API_VERSION_MINOR = 17")
         || sdk.contains("API_VERSION_MINOR = 18")
         || sdk.contains("API_VERSION_MINOR = 19")
+        || sdk.contains("API_VERSION_MINOR = 20")
     {
         return false;
     }
@@ -1096,11 +1098,13 @@ fn external_sessions_wire_shapes_and_legacy_defaults() {
             limit: None,
             include_external: false,
             sources: None,
+            force_refresh: false,
         }
     );
     let legacy_wire = serde_json::to_value(&legacy_list).unwrap();
     assert!(legacy_wire.get("include_external").is_none());
     assert!(legacy_wire.get("sources").is_none());
+    assert!(legacy_wire.get("force_refresh").is_none());
 
     // Extended ListSessions roundtrips include_external + sources.
     let ext_list = ClientFrame::new(
@@ -1110,6 +1114,7 @@ fn external_sessions_wire_shapes_and_legacy_defaults() {
             limit: Some(50),
             include_external: true,
             sources: Some(vec!["rayu".into(), "claude".into(), "codex".into()]),
+            force_refresh: false,
         },
     );
     let ext_list_wire = serde_json::to_value(&ext_list).unwrap();
@@ -1507,7 +1512,7 @@ fn v1_18_model_access_governance_contract_is_stable() {
 
 #[test]
 fn v1_19_model_route_picker_presentation_is_additive() {
-    assert_eq!(API_VERSION_MINOR, 19);
+    assert!(API_VERSION_MINOR >= 19);
     assert_eq!(
         crate::MODEL_ROUTE_PRESENTATION_CAPABILITY,
         "model_route_presentation"
@@ -1532,4 +1537,107 @@ fn v1_19_model_route_picker_presentation_is_additive() {
         "detail": "Credits x3 · 1M ctx"
     });
     assert_eq!(serde_json::to_value(route).unwrap(), expected);
+}
+
+#[test]
+fn v1_20_history_pagination_and_force_refresh_are_additive() {
+    assert_eq!(API_VERSION_MINOR, 20);
+    assert_eq!(crate::HISTORY_PAGINATION_CAPABILITY, "history_pagination");
+    assert_eq!(
+        crate::PERSISTENT_CONTROL_STREAM_CAPABILITY,
+        "persistent_control_stream"
+    );
+
+    // Legacy get_history frame without limit/before_index decodes and omits optional fields.
+    let legacy_req: ClientFrame = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "id": 100,
+        "req": "get_history",
+        "session_id": "s1"
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_req.request,
+        ApiRequest::GetHistory {
+            session_id: "s1".into(),
+            limit: None,
+            before_index: None,
+        }
+    );
+    let legacy_req_wire = serde_json::to_value(&legacy_req).unwrap();
+    assert!(legacy_req_wire.get("limit").is_none());
+    assert!(legacy_req_wire.get("before_index").is_none());
+
+    // Paged get_history roundtrips cleanly.
+    let paged_req = ClientFrame::new(
+        101,
+        ApiRequest::GetHistory {
+            session_id: "s1".into(),
+            limit: Some(60),
+            before_index: Some(120),
+        },
+    );
+    let paged_req_wire = serde_json::to_value(&paged_req).unwrap();
+    assert_eq!(paged_req_wire["limit"], 60);
+    assert_eq!(paged_req_wire["before_index"], 120);
+    assert_eq!(
+        serde_json::from_value::<ClientFrame>(paged_req_wire).unwrap(),
+        paged_req
+    );
+
+    // Legacy history event omits has_more / next_before_index / total_messages.
+    let legacy_ev = ServerFrame::reply(
+        100,
+        ApiEvent::History {
+            session_id: "s1".into(),
+            messages: vec![],
+            images: vec![],
+            has_more: false,
+            next_before_index: None,
+            total_messages: None,
+        },
+    );
+    let legacy_ev_wire = serde_json::to_value(&legacy_ev).unwrap();
+    assert!(legacy_ev_wire.get("has_more").is_none());
+    assert!(legacy_ev_wire.get("next_before_index").is_none());
+    assert!(legacy_ev_wire.get("total_messages").is_none());
+
+    // Paged history event roundtrips metadata.
+    let paged_ev = ServerFrame::reply(
+        101,
+        ApiEvent::History {
+            session_id: "s1".into(),
+            messages: vec![],
+            images: vec![],
+            has_more: true,
+            next_before_index: Some(60),
+            total_messages: Some(240),
+        },
+    );
+    let paged_ev_wire = serde_json::to_value(&paged_ev).unwrap();
+    assert_eq!(paged_ev_wire["has_more"], true);
+    assert_eq!(paged_ev_wire["next_before_index"], 60);
+    assert_eq!(paged_ev_wire["total_messages"], 240);
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(paged_ev_wire).unwrap(),
+        paged_ev
+    );
+
+    // ListSessions force_refresh roundtrips cleanly.
+    let force_list = ClientFrame::new(
+        102,
+        ApiRequest::ListSessions {
+            include_archived: false,
+            limit: Some(50),
+            include_external: true,
+            sources: None,
+            force_refresh: true,
+        },
+    );
+    let force_wire = serde_json::to_value(&force_list).unwrap();
+    assert_eq!(force_wire["force_refresh"], true);
+    assert_eq!(
+        serde_json::from_value::<ClientFrame>(force_wire).unwrap(),
+        force_list
+    );
 }

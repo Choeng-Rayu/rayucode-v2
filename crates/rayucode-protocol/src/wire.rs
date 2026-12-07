@@ -294,6 +294,15 @@ pub enum Request {
     #[serde(rename = "get_history")]
     GetHistory { id: u64 },
 
+    /// Get a tail-first or bounded older page of rendered conversation history.
+    #[serde(rename = "get_history_page")]
+    GetHistoryPage {
+        id: u64,
+        limit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_index: Option<usize>,
+    },
+
     /// Get only provider/model metadata and available models.
     #[serde(rename = "get_model_catalog")]
     GetModelCatalog {

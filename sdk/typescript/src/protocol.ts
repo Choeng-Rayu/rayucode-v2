@@ -8,13 +8,15 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 19;
+export const API_VERSION_MINOR = 20;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
 export const FRAME_FIDELITY_CAPABILITY = "frame_fidelity_v1";
 export const MODEL_ACCESS_GOVERNANCE_CAPABILITY = "model_access_governance";
 export const MODEL_ROUTE_PRESENTATION_CAPABILITY = "model_route_presentation";
+export const PERSISTENT_CONTROL_STREAM_CAPABILITY = "persistent_control_stream";
+export const HISTORY_PAGINATION_CAPABILITY = "history_pagination";
 /**
  * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
  * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
@@ -569,6 +571,7 @@ export type ApiRequest =
       limit?: number;
       include_external?: boolean;
       sources?: string[];
+      force_refresh?: boolean;
     }
   | { req: "list_external_projects"; source?: string }
   | {
@@ -611,7 +614,7 @@ export type ApiRequest =
       /** Opaque id echoed in `soft_interrupt_injected` and accepted by a filtered cancel. */
       client_id?: string;
     }
-  | { req: "get_history"; session_id: string }
+  | { req: "get_history"; session_id: string; limit?: number; before_index?: number }
   | { req: "peek_session"; session_id: string; limit?: number }
   | { req: "clear"; session_id: string }
   | { req: "rewind"; session_id: string; message_index: number }
@@ -754,7 +757,15 @@ export type ApiEvent =
     }
   | { ev: "attached"; session: SessionInfo }
   | { ev: "session_forked"; session: SessionInfo }
-  | { ev: "history"; session_id: string; messages: HistoryMessage[]; images?: RenderedImage[] }
+  | {
+      ev: "history";
+      session_id: string;
+      messages: HistoryMessage[];
+      images?: RenderedImage[];
+      has_more?: boolean;
+      next_before_index?: number;
+      total_messages?: number;
+    }
   | {
       ev: "capabilities";
       commands: CommandDescriptor[];

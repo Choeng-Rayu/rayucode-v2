@@ -35,7 +35,7 @@ use anyhow::{Context, Result};
 use rayucode_harness_api::{API_VERSION_MAJOR, ApiEvent, ErrorCode, ServerFrame};
 use serde_json::Value;
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 // Unix sockets on Unix, named pipes on Windows, one API. Without this the
 // bridge simply did not compile for Windows, so the SDK could not run there at
 // all.
@@ -58,24 +58,72 @@ fn release_large_frame(buffer: &mut Vec<u8>) {
     }
 }
 
+/// Freshness TTL for cached daemon capabilities on the same socket identity.
+const DAEMON_CAPS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Freshness TTL for cached `daemon_user_connections` presence snapshots.
+const USER_CONNECTIONS_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Freshness TTL for cached external session disk scans in `list_sessions`.
+const EXTERNAL_SESSIONS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Cap cached external-session entries to bound memory across varied filters.
+const EXTERNAL_SESSIONS_CACHE_MAX: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SocketIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn socket_identity(socket: &std::path::Path) -> Option<SocketIdentity> {
+    let meta = std::fs::metadata(socket).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(SocketIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            modified: meta.modified().ok(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(SocketIdentity {
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CachedDaemonCaps {
+    caps: Vec<String>,
+    fetched_at: std::time::Instant,
+    identity: Option<SocketIdentity>,
+}
+
 /// Last successful capability snapshot per legacy daemon socket path.
 ///
-/// When the daemon is momentarily saturated during a long turn, a fresh
-/// per-session `hello` probe may time out. Falling back to the last observed
-/// capabilities for the same socket prevents `swarm_mutations_v1`,
-/// `runtime_commands`, and `session_tools` from disappearing mid-session.
+/// Serving fresh snapshots avoids dialing a second disposable socket on every
+/// `hello` (eliminating 1.5 s timeout stalls when the daemon is busy), while
+/// socket identity checks invalidate immediately after a daemon restart.
 static DAEMON_CAPS_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<String>>>,
+    std::sync::Mutex<std::collections::HashMap<PathBuf, CachedDaemonCaps>>,
 > = std::sync::OnceLock::new();
 
 fn cache_daemon_capabilities(socket: &std::path::Path, caps: &[String]) {
     let cache = DAEMON_CAPS_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let entry = CachedDaemonCaps {
+        caps: caps.to_vec(),
+        fetched_at: std::time::Instant::now(),
+        identity: socket_identity(socket),
+    };
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(socket.to_path_buf(), caps.to_vec());
+        guard.insert(socket.to_path_buf(), entry);
     }
 }
 
-fn cached_daemon_capabilities(socket: &std::path::Path) -> Option<Vec<String>> {
+fn cached_daemon_capabilities_entry(socket: &std::path::Path) -> Option<CachedDaemonCaps> {
     let cache = DAEMON_CAPS_CACHE.get()?;
     cache.lock().ok()?.get(socket).cloned()
 }
@@ -120,13 +168,178 @@ async fn daemon_capabilities(socket: &std::path::Path) -> Option<Vec<String>> {
     result
 }
 
-/// Probe capabilities for `hello`, falling back to the last observed snapshot
-/// for the same socket if the daemon is momentarily saturated.
+/// Resolve daemon capabilities for `hello`.
+///
+/// Reuses a fresh cached snapshot for the same socket identity without dialing
+/// a redundant disposable connection. Falls back to a stale snapshot for the
+/// same socket identity if a refresh probe times out while the daemon is busy.
 async fn daemon_capabilities_for_hello(socket: &std::path::Path) -> Vec<String> {
+    let current_id = socket_identity(socket);
+    let cached = cached_daemon_capabilities_entry(socket)
+        .filter(|entry| entry.identity.is_some() && entry.identity == current_id);
+    if let Some(ref entry) = cached
+        && entry.fetched_at.elapsed() < DAEMON_CAPS_TTL
+    {
+        return entry.caps.clone();
+    }
     daemon_capabilities(socket)
         .await
-        .or_else(|| cached_daemon_capabilities(socket))
+        .or_else(|| cached.map(|entry| entry.caps))
         .unwrap_or_default()
+}
+
+#[derive(Clone)]
+struct CachedUserConnections {
+    ids: std::collections::HashSet<String>,
+    fetched_at: std::time::Instant,
+    identity: Option<SocketIdentity>,
+}
+
+static USER_CONNECTIONS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, CachedUserConnections>>,
+> = std::sync::OnceLock::new();
+
+async fn daemon_user_connections_cached(
+    socket: &std::path::Path,
+    force_refresh: bool,
+) -> std::collections::HashSet<String> {
+    let current_id = socket_identity(socket);
+    if !force_refresh
+        && let Some(cache) = USER_CONNECTIONS_CACHE.get()
+        && let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(socket)
+        && entry.identity.is_some()
+        && entry.identity == current_id
+        && entry.fetched_at.elapsed() < USER_CONNECTIONS_TTL
+    {
+        return entry.ids.clone();
+    }
+    let ids = daemon_user_connections(socket).await;
+    let cache = USER_CONNECTIONS_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            socket.to_path_buf(),
+            CachedUserConnections {
+                ids: ids.clone(),
+                fetched_at: std::time::Instant::now(),
+                identity: current_id,
+            },
+        );
+    }
+    ids
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExternalSessionsCacheKey {
+    roots_signature: Vec<Option<PathBuf>>,
+    antigravity_dirs: Vec<PathBuf>,
+    scan_limit: usize,
+    sources: Vec<String>,
+}
+
+#[derive(Clone)]
+struct CachedExternalSessions {
+    sessions: Vec<rayucode_base::import::discovery::ExternalSessionSummary>,
+    fetched_at: std::time::Instant,
+    dir_mtimes: Vec<Option<std::time::SystemTime>>,
+}
+
+static EXTERNAL_SESSIONS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<ExternalSessionsCacheKey, CachedExternalSessions>>,
+> = std::sync::OnceLock::new();
+
+fn invalidate_external_sessions_cache() {
+    if let Some(cache) = EXTERNAL_SESSIONS_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.clear();
+    }
+}
+
+fn external_roots_key_and_mtimes(
+    roots: &rayucode_base::import::discovery::DiscoveryRoots,
+    scan_limit: usize,
+    sources: &[String],
+) -> (ExternalSessionsCacheKey, Vec<Option<std::time::SystemTime>>) {
+    let mut normalized_sources = sources.to_vec();
+    normalized_sources.sort();
+    normalized_sources.dedup();
+    let root_paths = vec![
+        roots.claude_projects_dir.clone(),
+        roots.claude_desktop_sessions_dir.clone(),
+        roots.codex_sessions_dir.clone(),
+        roots.codex_global_state_path.clone(),
+        roots.cursor_projects_dir.clone(),
+        roots.opencode_sessions_dir.clone(),
+        roots.pi_sessions_dir.clone(),
+    ];
+    let mut mtimes = Vec::with_capacity(root_paths.len() + roots.antigravity_dirs.len());
+    for p in &root_paths {
+        mtimes.push(
+            p.as_ref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .and_then(|m| m.modified().ok()),
+        );
+    }
+    for p in &roots.antigravity_dirs {
+        mtimes.push(std::fs::metadata(p).ok().and_then(|m| m.modified().ok()));
+    }
+    let key = ExternalSessionsCacheKey {
+        roots_signature: root_paths,
+        antigravity_dirs: roots.antigravity_dirs.clone(),
+        scan_limit,
+        sources: normalized_sources,
+    };
+    (key, mtimes)
+}
+
+async fn list_external_sessions_cached(
+    scan_limit: usize,
+    sources: Vec<String>,
+    force_refresh: bool,
+) -> Vec<rayucode_base::import::discovery::ExternalSessionSummary> {
+    tokio::task::spawn_blocking(move || {
+        let roots = rayucode_base::import::discovery::DiscoveryRoots::default_from_env();
+        let (key, dir_mtimes) = external_roots_key_and_mtimes(&roots, scan_limit, &sources);
+        if !force_refresh
+            && let Some(cache) = EXTERNAL_SESSIONS_CACHE.get()
+            && let Ok(guard) = cache.lock()
+            && let Some(entry) = guard.get(&key)
+            && entry.fetched_at.elapsed() < EXTERNAL_SESSIONS_TTL
+            && entry.dir_mtimes == dir_mtimes
+        {
+            return entry.sessions.clone();
+        }
+        let scanned = rayucode_base::import::discovery::list_external_sessions_with_roots(
+            &roots,
+            scan_limit,
+            Some(sources.as_slice()),
+        );
+        let cache =
+            EXTERNAL_SESSIONS_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= EXTERNAL_SESSIONS_CACHE_MAX && !guard.contains_key(&key) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.fetched_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(
+                key,
+                CachedExternalSessions {
+                    sessions: scanned.clone(),
+                    fetched_at: std::time::Instant::now(),
+                    dir_mtimes,
+                },
+            );
+        }
+        scanned
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Fresh source-daemon connections. A disposable Ping never subscribes,
@@ -509,7 +722,7 @@ where
 /// Serve one stable API connection sharing a `ConfigChanged` broadcast bus with peer clients.
 pub async fn run_bridge_stream_with_config_bus<R, W>(
     read_half: R,
-    mut write_half: W,
+    write_half: W,
     legacy_socket: PathBuf,
     config_tx: tokio::sync::broadcast::Sender<ServerFrame>,
 ) -> Result<()>
@@ -519,6 +732,7 @@ where
 {
     let mut config_rx = config_tx.subscribe();
     let mut reader = BufReader::new(read_half);
+    let mut write_half = BufWriter::new(write_half);
     let mut line = String::new();
     let mut pending = timing::Pending::default();
 
@@ -589,6 +803,12 @@ where
         .any(|cap| cap == rayucode_harness_api::QUESTION_CAPABILITY);
     let soft_interrupt_ids_supported = daemon_caps.iter().any(|cap| cap == "soft_interrupt_ids");
     let telegram_remote_supported = daemon_caps.iter().any(|cap| cap == "telegram_remote");
+    let persistent_control_stream_supported = daemon_caps
+        .iter()
+        .any(|cap| cap == rayucode_harness_api::PERSISTENT_CONTROL_STREAM_CAPABILITY);
+    let history_pagination_supported = daemon_caps
+        .iter()
+        .any(|cap| cap == rayucode_harness_api::HISTORY_PAGINATION_CAPABILITY);
     let model_route_presentation = rayucode_harness_api::MODEL_ROUTE_PRESENTATION_CAPABILITY;
     let hello_ok = ServerFrame::reply(
         reply_to,
@@ -666,6 +886,14 @@ where
                     .filter(|_| soft_interrupt_ids_supported)
                     .map(str::to_string),
             )
+            .chain(
+                persistent_control_stream_supported
+                    .then(|| rayucode_harness_api::PERSISTENT_CONTROL_STREAM_CAPABILITY.to_string()),
+            )
+            .chain(
+                history_pagination_supported
+                    .then(|| rayucode_harness_api::HISTORY_PAGINATION_CAPABILITY.to_string()),
+            )
             .collect(),
         },
     );
@@ -688,6 +916,7 @@ where
     state.global_runtime_commands_supported = global_runtime_commands_supported;
     state.exact_session_fork_supported = exact_session_fork_supported;
     state.soft_interrupt_ids_supported = soft_interrupt_ids_supported;
+    state.history_pagination_supported = history_pagination_supported;
 
     // 3. Pump both directions in one select loop so translation state stays
     //    single-threaded.
@@ -785,7 +1014,10 @@ where
                         if req_clone["req"] == "list_external_projects" {
                             translate::list_external_projects_reply(api_id, &req_clone)
                         } else {
-                            translate::import_external_sessions_reply(api_id, &req_clone)
+                            let reply =
+                                translate::import_external_sessions_reply(api_id, &req_clone);
+                            invalidate_external_sessions_cache();
+                            reply
                         }
                     })
                     .await
@@ -811,8 +1043,9 @@ where
                     continue;
                 }
                 if request["req"] == "list_sessions" {
+                    let force_refresh = request["force_refresh"].as_bool().unwrap_or(false);
                     state.user_connected_sessions = if user_connections_supported {
-                        daemon_user_connections(&legacy_socket).await
+                        daemon_user_connections_cached(&legacy_socket, force_refresh).await
                     } else { Default::default() };
                     if request["include_external"].as_bool().unwrap_or(false) {
                         let scan_limit = request["limit"]
@@ -822,25 +1055,18 @@ where
                         let sources: Option<Vec<String>> = request
                             .get("sources")
                             .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        let sources = Some(
-                            rayucode_base::import::discovery::api_default_source_filter(
-                                sources.as_deref(),
-                            ),
+                        let sources = rayucode_base::import::discovery::api_default_source_filter(
+                            sources.as_deref(),
                         );
-                        let scanned = tokio::task::spawn_blocking(move || {
-                            rayucode_base::import::discovery::list_external_sessions(
-                                scan_limit,
-                                sources.as_deref(),
-                            )
-                        })
-                        .await
-                        .unwrap_or_default();
+                        let scanned =
+                            list_external_sessions_cached(scan_limit, sources, force_refresh).await;
                         state.prefetched_external_sessions = Some(scanned);
                     } else {
                         state.prefetched_external_sessions = None;
                     }
                 }
                 let unattached_lightweight_control = !state.is_attached()
+                    && !persistent_control_stream_supported
                     && matches!(
                         request["req"].as_str(),
                         Some(
@@ -885,10 +1111,8 @@ where
                                 api_req_id,
                             )
                             .await;
-                            for frame in frames {
-                                write_frame_timed(&mut write_half, &frame, &mut pending, "bridge")
-                                    .await?;
-                            }
+                            write_frames_timed(&mut write_half, &frames, &mut pending, "bridge")
+                                .await?;
                         }
                         translate::Outbound::Legacy(value) => {
                             write_json_line(&mut legacy_write, &value).await?;
@@ -943,7 +1167,7 @@ where
                 let parsed = serde_json::from_slice(&legacy_frame);
                 let large = legacy_frame.capacity() > LARGE_FRAME_BYTES;
                 legacy_frame.clear();
-                let event: Value = match parsed {
+                let mut event: Value = match parsed {
                     Ok(value) => value,
                     Err(_) => {
                         release_large_frame(&mut legacy_frame);
@@ -957,9 +1181,9 @@ where
                 // threads, each pinning its own allocator arena.
                 let translate_started = std::time::Instant::now();
                 let frames = if translate::legacy_event_may_block(&event) {
-                    tokio::task::block_in_place(|| state.legacy_event_to_api(&event))
+                    tokio::task::block_in_place(|| state.legacy_event_to_api_mut(&mut event))
                 } else {
-                    state.legacy_event_to_api(&event)
+                    state.legacy_event_to_api_mut(&mut event)
                 };
                 let translated = translate_started.elapsed();
                 if translated > timing::SLOW_TRANSLATE {
@@ -970,9 +1194,7 @@ where
                     ));
                 }
                 drop(event);
-                for frame in frames {
-                    write_frame_timed(&mut write_half, &frame, &mut pending, "daemon").await?;
-                }
+                write_frames_timed(&mut write_half, &frames, &mut pending, "daemon").await?;
                 if large {
                     release_large_frame(&mut legacy_frame);
                 }
@@ -1054,8 +1276,8 @@ async fn send_unattached_lightweight_control(
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Ok(event) = serde_json::from_str::<Value>(line.trim()) {
-                    let frames = state.legacy_event_to_api(&event);
+                if let Ok(mut event) = serde_json::from_str::<Value>(line.trim()) {
+                    let frames = state.legacy_event_to_api_mut(&mut event);
                     if !frames.is_empty() {
                         return frames;
                     }
@@ -1077,8 +1299,8 @@ async fn send_unattached_lightweight_control(
     )]
 }
 
-/// Write a frame and, if it answers a timed request, log that request.
-async fn write_frame_timed<W>(
+/// Write one frame into `writer` without flushing, recording timing metadata.
+async fn write_frame_timed_unflushed<W>(
     writer: &mut W,
     frame: &ServerFrame,
     pending: &mut timing::Pending,
@@ -1090,7 +1312,6 @@ where
     let mut line = serde_json::to_string(frame)?;
     line.push('\n');
     writer.write_all(line.as_bytes()).await?;
-    writer.flush().await?;
     if let Some(reply_to) = frame.reply_to {
         // Avoid a second serialization of large replies just for the name.
         // Missing event names remain empty timing labels, not request failures.
@@ -1100,6 +1321,41 @@ where
             .unwrap_or("");
         pending.finish(reply_to, event, line.len(), source);
     }
+    Ok(())
+}
+
+/// Write a frame and, if it answers a timed request, log that request.
+async fn write_frame_timed<W>(
+    writer: &mut W,
+    frame: &ServerFrame,
+    pending: &mut timing::Pending,
+    source: &str,
+) -> Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    write_frame_timed_unflushed(writer, frame, pending, source).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Write a batch of frames into a buffered writer and issue a single flush.
+async fn write_frames_timed<W>(
+    writer: &mut W,
+    frames: &[ServerFrame],
+    pending: &mut timing::Pending,
+    source: &str,
+) -> Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    if frames.is_empty() {
+        return Ok(());
+    }
+    for frame in frames {
+        write_frame_timed_unflushed(writer, frame, pending, source).await?;
+    }
+    writer.flush().await?;
     Ok(())
 }
 
@@ -1729,5 +1985,252 @@ mod fragmented_reply_tests {
 
         server_task.abort();
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hello_serves_fresh_cached_capabilities_without_redialing_and_invalidates_on_socket_replace()
+    {
+        let path = std::env::temp_dir().join(format!(
+            "rayu-caps-fast-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_clone = std::sync::Arc::clone(&accepts);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = BufReader::new(&mut sock);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_err() {
+                    continue;
+                }
+                let _ = write_json_line(
+                    reader.get_mut(),
+                    &json!({
+                        "type": "pong",
+                        "id": 0,
+                        "capabilities": ["runtime_commands", "persistent_control_stream", "history_pagination"]
+                    }),
+                )
+                .await;
+            }
+        });
+
+        let first = daemon_capabilities_for_hello(&path).await;
+        assert!(first.iter().any(|c| c == "persistent_control_stream"));
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Fresh cache hit must NOT dial a second connection and must be sub-50ms.
+        let t0 = std::time::Instant::now();
+        let second = daemon_capabilities_for_hello(&path).await;
+        assert_eq!(second, first);
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "fresh daemon_capabilities_for_hello must hit cache without redialing"
+        );
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+
+        // Replacing the socket file simulates a daemon restart with a new inode and
+        // must immediately invalidate the cached capabilities.
+        server_task.abort();
+        let _ = std::fs::remove_file(&path);
+        let listener2 = UnixListener::bind(&path).unwrap();
+        let server_task2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            write_json_line(
+                reader.get_mut(),
+                &json!({
+                    "type": "pong",
+                    "id": 0,
+                    "capabilities": ["runtime_commands"]
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let third = daemon_capabilities_for_hello(&path).await;
+        assert_eq!(third, vec!["runtime_commands".to_string()]);
+        server_task2.await.unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unattached_lightweight_control_reuses_persistent_socket_and_pages_history() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let path = std::env::temp_dir().join(format!(
+                "rayu-persistent-ctrl-{}-{}.sock",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let listener = UnixListener::bind(&path).unwrap();
+            let (client, bridge) = tokio::io::duplex(64 * 1024);
+            let (bridge_read, bridge_write) = tokio::io::split(bridge);
+            let task = tokio::spawn(run_bridge_stream(bridge_read, bridge_write, path.clone()));
+            let (client_read, mut client_write) = tokio::io::split(client);
+            let mut replies = BufReader::new(client_read).lines();
+
+            write_json_line(
+                &mut client_write,
+                &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1}),
+            )
+            .await
+            .unwrap();
+            let (primary_daemon, _) = listener.accept().await.unwrap();
+            let (primary_read, mut primary_write) = primary_daemon.into_split();
+            let mut primary_reqs = BufReader::new(primary_read).lines();
+
+            // Answer initial capability probe with v1.20 capabilities.
+            let (probe_daemon, _) = listener.accept().await.unwrap();
+            let (probe_read, mut probe_write) = probe_daemon.into_split();
+            let mut probe_reqs = BufReader::new(probe_read).lines();
+            let probe_req: Value =
+                serde_json::from_str(&probe_reqs.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(probe_req["type"], "ping");
+            write_json_line(
+                &mut probe_write,
+                &json!({
+                    "type": "pong",
+                    "id": probe_req["id"],
+                    "capabilities": [
+                        "runtime_commands",
+                        "global_runtime_commands",
+                        "persistent_control_stream",
+                        "history_pagination"
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+            drop(probe_write);
+            drop(probe_reqs);
+
+            let hello_ok: Value =
+                serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(hello_ok["ev"], "hello_ok");
+            let caps = hello_ok["capabilities"].as_array().unwrap();
+            assert!(caps.iter().any(|c| c == "persistent_control_stream"));
+            assert!(caps.iter().any(|c| c == "history_pagination"));
+
+            // Send TWO unattached lightweight control requests: BOTH must flow over the
+            // primary persistent socket (ZERO extra listener.accept() calls!).
+            for req_id in [2u64, 3u64] {
+                write_json_line(
+                    &mut client_write,
+                    &json!({"v":1,"id":req_id,"req":"global_runtime_command","command":"swarm","args":["status"]}),
+                )
+                .await
+                .unwrap();
+                let req: Value =
+                    serde_json::from_str(&primary_reqs.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(req["type"], "global_runtime_command");
+                write_json_line(
+                    &mut primary_write,
+                    &json!({
+                        "type": "runtime_command_result",
+                        "id": req["id"],
+                        "command": "swarm",
+                        "data": {"ok": true},
+                        "message": "ok"
+                    }),
+                )
+                .await
+                .unwrap();
+                let reply: Value =
+                    serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(reply["reply_to"], req_id);
+                assert_eq!(reply["ev"], "runtime_command_result");
+            }
+
+            // Attach and issue a paged get_history request -> must translate to get_history_page.
+            write_json_line(
+                &mut client_write,
+                &json!({"v":1,"id":4,"req":"attach_session","session_id":"s_page"}),
+            )
+            .await
+            .unwrap();
+            for _ in 0..3 {
+                let req: Value =
+                    serde_json::from_str(&primary_reqs.next_line().await.unwrap().unwrap()).unwrap();
+                if req["type"] == "state" {
+                    write_json_line(
+                        &mut primary_write,
+                        &json!({"type":"state","id":req["id"],"session_id":"s_page"}),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            loop {
+                let frame: Value =
+                    serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+                if frame["ev"] == "attached" {
+                    break;
+                }
+            }
+
+            write_json_line(
+                &mut client_write,
+                &json!({"v":1,"id":5,"req":"get_history","session_id":"s_page","limit":60,"before_index":120}),
+            )
+            .await
+            .unwrap();
+            let page_req: Value =
+                serde_json::from_str(&primary_reqs.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(page_req["type"], "get_history_page");
+            assert_eq!(page_req["limit"], 60);
+            assert_eq!(page_req["before_index"], 120);
+            write_json_line(
+                &mut primary_write,
+                &json!({
+                    "type": "history_page",
+                    "id": page_req["id"],
+                    "session_id": "s_page",
+                    "messages": [{"role":"user","content":"hello"}],
+                    "has_more": true,
+                    "next_before_index": 60,
+                    "total_messages": 200
+                }),
+            )
+            .await
+            .unwrap();
+            let page_reply = loop {
+                let frame: Value =
+                    serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+                if frame["reply_to"] == 5 {
+                    break frame;
+                }
+            };
+            assert_eq!(page_reply["ev"], "history");
+            assert_eq!(page_reply["has_more"], true);
+            assert_eq!(page_reply["next_before_index"], 60);
+            assert_eq!(page_reply["total_messages"], 200);
+            assert_eq!(page_reply["messages"].as_array().unwrap().len(), 1);
+
+            client_write.shutdown().await.unwrap();
+            while let Ok(Some(_)) = replies.next_line().await {}
+            drop(client_write);
+            drop(replies);
+            task.await.unwrap().unwrap();
+            drop(listener);
+            std::fs::remove_file(path).unwrap();
+        })
+        .await
+        .expect("persistent control stream and history pagination must succeed");
     }
 }

@@ -14,6 +14,12 @@ pub const PRODUCT_CAPABILITY_PREFIX: &str = "product:";
 /// Bridge surfaces per-model access/policy governance metadata on `ModelRouteInfo`
 /// and structured `detail_code`/`model_code`/`request_url` fields on `ApiEvent::Error`.
 pub const MODEL_ACCESS_GOVERNANCE_CAPABILITY: &str = "model_access_governance";
+/// Daemon keeps unattached control connections alive across lightweight control requests
+/// (eliminating disposable socket churn for `global_runtime_command`, auth notifications, etc.).
+pub const PERSISTENT_CONTROL_STREAM_CAPABILITY: &str = "persistent_control_stream";
+/// Daemon and bridge support tail-first / paged `get_history` (`limit`, `before_index`)
+/// returning `has_more`, `next_before_index`, and `total_messages`.
+pub const HISTORY_PAGINATION_CAPABILITY: &str = "history_pagination";
 
 /// Capability string naming `product` (`cli`, `vscode` or `desktop`).
 pub fn product_capability(product: &str) -> String {

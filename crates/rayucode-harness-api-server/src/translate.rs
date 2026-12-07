@@ -156,6 +156,8 @@ pub struct BridgeState {
     /// The daemon accepts soft interrupt ids and per-id cancellation, and
     /// replies to `background_tool` with a result.
     pub soft_interrupt_ids_supported: bool,
+    /// The daemon supports tail-first / paged `get_history_page`.
+    pub history_pagination_supported: bool,
     /// Leftover queue size reported just before the current turn's `done`.
     pending_soft_interrupts_at_done: Option<u32>,
     /// Whether an unannounced transport loss should crash the attached session.
@@ -911,7 +913,23 @@ impl BridgeState {
             "get_history" => {
                 let id = self.legacy_id();
                 self.pending_simple.push((id, api_id, SimpleKind::History));
-                vec![Outbound::Legacy(json!({"type": "get_history", "id": id}))]
+                let limit = request["limit"].as_u64().and_then(|v| usize::try_from(v).ok());
+                let before_index = request["before_index"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok());
+                if self.history_pagination_supported && (limit.is_some() || before_index.is_some()) {
+                    let mut payload = json!({
+                        "type": "get_history_page",
+                        "id": id,
+                        "limit": limit.unwrap_or(60),
+                    });
+                    if let Some(before) = before_index {
+                        payload["before_index"] = json!(before);
+                    }
+                    vec![Outbound::Legacy(payload)]
+                } else {
+                    vec![Outbound::Legacy(json!({"type": "get_history", "id": id}))]
+                }
             }
             // Answered from the stored record rather than the daemon: the
             // legacy protocol can only speak about the attached session, and
@@ -926,6 +944,9 @@ impl BridgeState {
                         session_id: session_id.to_string(),
                         messages: Self::stored_tail(session_id, limit),
                         images: Vec::new(),
+                        has_more: false,
+                        next_before_index: None,
+                        total_messages: None,
                     },
                 ))]
             }
@@ -2272,6 +2293,53 @@ impl BridgeState {
     }
 
     /// Translate one legacy server event (raw JSON) into API frames.
+    /// Translate a legacy daemon event while taking ownership of large opaque
+    /// fields (such as `runtime_command_result.data`) instead of deep-cloning
+    /// megabyte `serde_json::Value` trees.
+    pub fn legacy_event_to_api_mut(&mut self, event: &mut Value) -> Vec<ServerFrame> {
+        if event.get("type").and_then(Value::as_str) == Some("runtime_command_result") {
+            let legacy_id = event["id"].as_u64().unwrap_or(0);
+            let (api_id, is_global) =
+                if let Some(api_id) = self.take_simple(legacy_id, SimpleKind::RuntimeCommand) {
+                    (api_id, false)
+                } else if let Some(api_id) =
+                    self.take_simple(legacy_id, SimpleKind::GlobalRuntimeCommand)
+                {
+                    (api_id, true)
+                } else {
+                    return vec![];
+                };
+            let Ok(command) = serde_json::from_value(event["command"].take()) else {
+                return vec![ServerFrame::reply(
+                    api_id,
+                    ApiEvent::Error {
+                        code: ErrorCode::Internal,
+                        message: "Invalid runtime command response".into(),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
+                    },
+                )];
+            };
+            let data = event["data"].take();
+            let message = event["message"].as_str().unwrap_or("").into();
+            return vec![ServerFrame::reply(
+                api_id,
+                ApiEvent::RuntimeCommandResult {
+                    session_id: if is_global {
+                        String::new()
+                    } else {
+                        self.session_id.clone().unwrap_or_default()
+                    },
+                    command,
+                    data,
+                    message,
+                },
+            )];
+        }
+        self.legacy_event_to_api(event)
+    }
+
     pub fn legacy_event_to_api(&mut self, event: &Value) -> Vec<ServerFrame> {
         let mut active_turn_id = self.turn_fence.active_turn_id();
         let mut frames = match event["type"].as_str().unwrap_or("") {
@@ -3392,6 +3460,9 @@ impl BridgeState {
                         session_id: session(self),
                         messages,
                         images,
+                        has_more: false,
+                        next_before_index: None,
+                        total_messages: None,
                     },
                 )];
                 // A snapshot requested before newer stream/terminal events must
@@ -3408,6 +3479,102 @@ impl BridgeState {
                 }
                 // Correlation establishes ownership, but reject a conflicting
                 // explicit session id rather than hydrating the wrong panel.
+                if event["session_id"]
+                    .as_str()
+                    .is_none_or(|sid| Some(sid) == self.session_id.as_deref())
+                {
+                    frames.extend(Self::side_panel_frame(&session(self), &event["side_panel"]));
+                    frames.extend(Self::applet_frame(&session(self), &event["applets"]));
+                    frames.extend(Self::file_changes_frame(
+                        &session(self),
+                        &event["file_changes"],
+                    ));
+                }
+                frames
+            }
+            "history_page" => {
+                let id = event["id"].as_u64().unwrap_or(0);
+                let Some(api_id) = self.take_simple(id, SimpleKind::History) else {
+                    return vec![];
+                };
+                let mut messages: Vec<HistoryMessage> = event["messages"]
+                    .as_array()
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .map(|m| {
+                                let role = m["role"].as_str().unwrap_or("").to_string();
+                                let content = m["content"].as_str().unwrap_or("").to_string();
+                                let trimmed = content.trim_start();
+                                let is_internal = m["is_engine_internal"].as_bool() == Some(true)
+                                    || (role == "system"
+                                        && !trimmed.starts_with("Earlier conversation compacted"))
+                                    || (role == "user"
+                                        && (trimmed.starts_with("[System reminder:")
+                                            || trimmed.starts_with("<system-reminder>")));
+                                let (origin, visibility) = if is_internal {
+                                    (
+                                        Some(MessageOrigin::EngineInternal),
+                                        Some(MessageVisibility::Hidden),
+                                    )
+                                } else if role == "user" {
+                                    (
+                                        Some(MessageOrigin::UserTyped),
+                                        Some(MessageVisibility::Visible),
+                                    )
+                                } else {
+                                    (None, Some(MessageVisibility::Visible))
+                                };
+                                HistoryMessage {
+                                    response_stats: serde_json::from_value(
+                                        m["response_stats"].clone(),
+                                    )
+                                    .unwrap_or(None),
+                                    role,
+                                    content,
+                                    tool: Self::history_tool(m),
+                                    origin,
+                                    visibility,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if history_activity == Some(true) {
+                    let start = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
+                    for message in &mut messages[start..] {
+                        message.response_stats = None;
+                    }
+                }
+                let images = serde_json::from_value(event["images"].clone()).unwrap_or_default();
+                let has_more = event["has_more"].as_bool().unwrap_or(false);
+                let next_before_index = event["next_before_index"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok());
+                let total_messages = event["total_messages"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok());
+                let mut frames = vec![ServerFrame::reply(
+                    api_id,
+                    ApiEvent::History {
+                        session_id: session(self),
+                        messages,
+                        images,
+                        has_more,
+                        next_before_index,
+                        total_messages,
+                    },
+                )];
+                let fresh_activity =
+                    self.pending_activity_snapshots.remove(&id) == Some(self.activity_version);
+                if fresh_activity && let Some(active) = history_activity {
+                    self.observed_turn_active = active;
+                    frames.push(ServerFrame::event(ApiEvent::SessionStatus {
+                        session_id: session(self),
+                        status: if active { "running" } else { "idle" }.into(),
+                        pending_soft_interrupts: None,
+                    }));
+                }
                 if event["session_id"]
                     .as_str()
                     .is_none_or(|sid| Some(sid) == self.session_id.as_deref())

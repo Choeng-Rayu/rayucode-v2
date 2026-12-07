@@ -27,7 +27,8 @@ use super::client_session::{
     handle_resume_session_with_switch_hook, handle_subscribe,
 };
 use super::client_state::{
-    handle_get_compacted_history, handle_get_history, handle_get_model_catalog, handle_get_state,
+    handle_get_compacted_history, handle_get_history, handle_get_history_page,
+    handle_get_model_catalog, handle_get_state,
 };
 use super::client_writer::write_direct_event;
 use super::comm_await::{CommAwaitMembersContext, handle_comm_await_members};
@@ -885,7 +886,16 @@ pub(super) async fn handle_client(
                     ));
                 }
                 if request.is_lightweight_control_request() {
-                    let keep_connection_open = matches!(request, Request::Ping { .. });
+                    let keep_connection_open = matches!(
+                        request,
+                        Request::Ping { .. }
+                            | Request::GlobalRuntimeCommand { .. }
+                            | Request::NotifyAuthChanged { .. }
+                            | Request::InvalidateOpenAiUsage { .. }
+                            | Request::InvalidateAnthropicUsage { .. }
+                            | Request::AppletAction { .. }
+                            | Request::CloseApplet { .. }
+                    );
                     handle_lightweight_control_request(
                         request,
                         Arc::clone(&writer),
@@ -3021,6 +3031,29 @@ pub(super) async fn handle_client(
                     &writer,
                     visible_messages,
                     recent_history,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+
+            Request::GetHistoryPage {
+                id,
+                limit,
+                before_index,
+            } => {
+                if handle_get_history_page(
+                    id,
+                    &client_session_id,
+                    client_is_processing,
+                    &agent,
+                    &client_connections,
+                    &writer,
+                    limit,
+                    before_index,
+                    supports_pdf_panels,
                 )
                 .await
                 .is_err()

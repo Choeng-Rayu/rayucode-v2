@@ -28,6 +28,16 @@ use std::sync::mpsc::{
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+/// One page of conversation history returned by [`RayucodeClient::get_history_page`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryPage {
+    pub messages: Vec<HistoryMessage>,
+    pub images: Vec<rayucode_harness_api::RenderedImage>,
+    pub has_more: bool,
+    pub next_before_index: Option<usize>,
+    pub total_messages: Option<usize>,
+}
+
 /// How a client reaches the harness.
 pub struct ConnectOptions {
     /// Defaults to the resolved harness API socket path.
@@ -749,6 +759,7 @@ impl RayucodeClient {
                 limit: None,
                 include_external: false,
                 sources: None,
+                force_refresh: false,
             })?
             .event
         {
@@ -765,6 +776,7 @@ impl RayucodeClient {
                 limit: Some(limit),
                 include_external: false,
                 sources: None,
+                force_refresh: false,
             })?
             .event
         {
@@ -1005,15 +1017,38 @@ impl RayucodeClient {
         Vec<HistoryMessage>,
         Vec<rayucode_harness_api::RenderedImage>,
     )> {
+        let page = self.get_history_page(session_id, None, None)?;
+        Ok((page.messages, page.images))
+    }
+
+    pub fn get_history_page(
+        &self,
+        session_id: &str,
+        limit: Option<u32>,
+        before_index: Option<usize>,
+    ) -> Result<HistoryPage> {
         match self
             .request_ok(ApiRequest::GetHistory {
                 session_id: session_id.to_string(),
+                limit,
+                before_index,
             })?
             .event
         {
             ApiEvent::History {
-                messages, images, ..
-            } => Ok((messages, images)),
+                messages,
+                images,
+                has_more,
+                next_before_index,
+                total_messages,
+                ..
+            } => Ok(HistoryPage {
+                messages,
+                images,
+                has_more,
+                next_before_index,
+                total_messages,
+            }),
             other => Err(unexpected("history", &other)),
         }
     }

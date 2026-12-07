@@ -47,6 +47,7 @@ const CAPABILITIES: &[Capability] = &[
     cap("soft_interrupt_with_images", "softInterruptWithImages"),
     cap("get_history", "getHistory"),
     cap("get_history_with_images", "getHistoryWithImages"),
+    cap("get_history_page", "getHistoryPage"),
     cap("peek_session", "peekSession"),
     cap("clear", "clear"),
     cap("rewind", "rewind"),

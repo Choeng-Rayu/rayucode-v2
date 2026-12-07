@@ -15,6 +15,7 @@ pub(super) fn discover_global_sessions(
                 limit: None,
                 include_external: false,
                 sources: None,
+                force_refresh: false,
             })
             .and_then(|frame| match frame.event {
                 ApiEvent::Sessions { sessions } => Ok(sessions),

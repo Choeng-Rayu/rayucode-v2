@@ -71,6 +71,16 @@ pub enum ApiEvent {
         /// Images anchored to user prompts or tool calls in this transcript.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<RenderedImage>,
+        /// True when older messages exist before this slice.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_more: bool,
+        /// Exclusive 0-based index to pass as `before_index` to load the next older page
+        /// (also equals the 0-based start offset of `messages[0]` in the full transcript).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_before_index: Option<usize>,
+        /// Total rendered messages in the full session transcript, when paged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_messages: Option<usize>,
     },
 
     /// Reply to `GetCapabilities`: live engine commands, permission modes, and feature flags.

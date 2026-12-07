@@ -72,6 +72,9 @@ pub enum ApiRequest {
         /// Optional source filter (e.g. `["rayu", "claude", "codex"]`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sources: Option<Vec<String>>,
+        /// Bypass cached external discovery and presence snapshots and rescan immediately.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force_refresh: bool,
     },
 
     /// List discovered external coding-agent projects grouped by workspace/project.
@@ -185,8 +188,16 @@ pub enum ApiRequest {
         client_id: Option<String>,
     },
 
-    /// Fetch conversation history.
-    GetHistory { session_id: String },
+    /// Fetch conversation history (full transcript by default, or tail-first page when `limit`/`before_index` is set).
+    GetHistory {
+        session_id: String,
+        /// Optional maximum number of rendered messages to return.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        /// Optional exclusive 0-based message index for loading an older page (`0..before_index`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_index: Option<usize>,
+    },
 
     /// Fetch the tail of *any* session's conversation, attached or not.
     ///
