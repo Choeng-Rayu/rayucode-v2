@@ -1620,11 +1620,12 @@ impl App {
         }
         let layout = self.activity_dashboard.layout_metrics.get();
         let in_peek = point_in_rect(mouse.column, mouse.row, layout.peek_area);
+        let peek_step = Self::configured_mouse_scroll_base() as usize;
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 let (rows, _) = self.activity_dashboard_rows();
                 if in_peek {
-                    self.scroll_peek_up(&rows, 3);
+                    self.scroll_peek_up(&rows, peek_step);
                 } else if self.activity_dashboard.inline_action.is_none()
                     && !rows.is_empty()
                     && self.activity_dashboard.selected_index > 0
@@ -1636,7 +1637,7 @@ impl App {
             MouseEventKind::ScrollDown => {
                 let (rows, _) = self.activity_dashboard_rows();
                 if in_peek {
-                    self.scroll_peek_down(&rows, 3);
+                    self.scroll_peek_down(&rows, peek_step);
                 } else if self.activity_dashboard.inline_action.is_none()
                     && !rows.is_empty()
                     && self.activity_dashboard.selected_index + 1 < rows.len()

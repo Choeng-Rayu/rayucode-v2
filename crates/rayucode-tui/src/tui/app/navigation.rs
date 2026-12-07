@@ -775,7 +775,7 @@ impl App {
         stored != next
     }
 
-    pub(super) fn configured_mouse_scroll_base() -> i16 {
+    pub(crate) fn configured_mouse_scroll_base() -> i16 {
         std::env::var("RAYU_SCROLL_SPEED")
             .ok()
             .and_then(|v| v.trim().parse::<i16>().ok())
@@ -792,9 +792,12 @@ impl App {
         let trace_scroll = tui_mouse_scroll_trace_enabled();
         let before_queue = self.mouse_scroll_queue;
         let before_target = self.mouse_scroll_target;
-        let target_changed = self.mouse_scroll_target != Some(target);
+        let queue_target_changed = self.mouse_scroll_target != Some(target);
+        let accel_target_changed = self
+            .last_mouse_scroll_target
+            .is_some_and(|prev| prev != target);
         let reversed = self.mouse_scroll_direction != 0 && self.mouse_scroll_direction != dir;
-        if target_changed || reversed {
+        if queue_target_changed || reversed {
             self.mouse_scroll_target = Some(target);
             self.mouse_scroll_queue = 0;
         }
@@ -808,11 +811,16 @@ impl App {
             .last_mouse_scroll
             .map(|last| now.saturating_duration_since(last));
         self.last_mouse_scroll = Some(now);
+        self.last_mouse_scroll_target = Some(target);
         self.mouse_scroll_direction = dir;
 
         let base = Self::configured_mouse_scroll_base();
-        let (next_accel, intent) =
-            Self::next_mouse_scroll_intent(self.mouse_scroll_accel, base, gap, target_changed || reversed);
+        let (next_accel, intent) = Self::next_mouse_scroll_intent(
+            self.mouse_scroll_accel,
+            base,
+            gap,
+            accel_target_changed || reversed,
+        );
         self.mouse_scroll_accel = next_accel;
 
         let delta = dir * intent;

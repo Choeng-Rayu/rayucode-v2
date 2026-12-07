@@ -1854,6 +1854,8 @@ pub struct App {
     force_full_repaint: bool,
     /// Last mouse scroll event timestamp (for trackpad velocity detection)
     last_mouse_scroll: Option<Instant>,
+    /// Last mouse scroll target (persisted across queue drains for velocity ramp continuity).
+    last_mouse_scroll_target: Option<MouseScrollTarget>,
     /// Active smooth-scroll target for queued mouse-wheel motion.
     mouse_scroll_target: Option<MouseScrollTarget>,
     /// Remaining queued mouse-wheel lines. Positive = down, negative = up.

@@ -1809,12 +1809,75 @@ pub(super) fn draw_overscroll_status(
         facts_area.x += left_width + 2;
         facts_area.width = facts_area.width.saturating_sub(left_width + 2);
     }
-    let spans = overscroll_fit_facts_with_activity(
-        &facts,
-        &activity_summary,
-        has_return_session,
-        usize::from(facts_area.width),
-    );
+    let show_centered_mode = centered
+        && !app.is_replay()
+        && !super::secondary_render_active()
+        && app.login_input_hint().is_none()
+        && app.inline_ui_state().is_none()
+        && (hint.is_some() || mode != crate::protocol::PermissionMode::FullManage);
+    let spans = if show_centered_mode {
+        let (mode_label, mode_style) = permission_mode_footer_label(mode);
+        let dim = Style::default().fg(dim_color());
+        let total = usize::from(facts_area.width);
+        let min_facts_reserve = usize::from(extra_facts_reserve).saturating_add(27);
+        let span_width = |list: &[Span<'_>]| -> usize {
+            list.iter()
+                .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+                .sum()
+        };
+        let full_prefix = vec![
+            Span::styled(mode_label, mode_style),
+            Span::styled(" · Shift+Tab", dim),
+        ];
+        let short_prefix = vec![Span::styled(mode_label, mode_style)];
+        if let Some((mut prefix, pw)) = [full_prefix, short_prefix]
+            .into_iter()
+            .map(|prefix| {
+                let width = span_width(&prefix);
+                (prefix, width)
+            })
+            .find(|(_, pw)| pw + 3 + min_facts_reserve <= total)
+        {
+            let fitted = overscroll_fit_facts_with_activity(
+                &facts,
+                &activity_summary,
+                has_return_session,
+                total.saturating_sub(pw + 3),
+            );
+            if !fitted.is_empty() {
+                prefix.push(Span::styled(" · ", dim));
+                prefix.extend(fitted);
+            }
+            prefix
+        } else {
+            let fitted = overscroll_fit_facts_with_activity(
+                &facts,
+                &activity_summary,
+                has_return_session,
+                total,
+            );
+            let facts_width = span_width(&fitted);
+            let sep_w = if facts_width > 0 { 3 } else { 0 };
+            let short = vec![Span::styled(mode_label, mode_style)];
+            if span_width(&short) + sep_w + facts_width <= total {
+                let mut out = short;
+                if !fitted.is_empty() {
+                    out.push(Span::styled(" · ", dim));
+                    out.extend(fitted);
+                }
+                out
+            } else {
+                fitted
+            }
+        }
+    } else {
+        overscroll_fit_facts_with_activity(
+            &facts,
+            &activity_summary,
+            has_return_session,
+            usize::from(facts_area.width),
+        )
+    };
     let alignment = if centered {
         Alignment::Center
     } else {

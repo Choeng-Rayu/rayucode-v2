@@ -1251,6 +1251,9 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             app.swarm_plan_swarm_id = None;
             super::super::commands_review::clear_side_panel_for_new_session(app);
             app.clear_file_changes_state();
+            app.session.custom_title = None;
+            app.session.title = None;
+            app.update_terminal_title();
             app.is_processing = false;
             app.status = ProcessingStatus::Idle;
             app.set_status_notice("Session cleared");

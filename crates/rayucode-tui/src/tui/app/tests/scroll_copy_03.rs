@@ -609,6 +609,48 @@ fn test_scroll_acceleration_ramps_gently_like_claude_code() {
 }
 
 #[test]
+fn test_enqueue_mouse_scroll_ramps_across_rapid_events_and_resets_on_reverse() {
+    // Regression: draining the 1-line queue clears `mouse_scroll_target = None`,
+    // which must NOT reset `mouse_scroll_accel` on rapid same-target flicks.
+    let _render_lock = scroll_render_test_lock();
+    let (mut app, mut terminal) = create_scroll_test_app(80, 20, 0, 80);
+    app.auto_scroll_paused = true;
+    app.scroll_offset = 60;
+    let _ = render_and_snap(&app, &mut terminal);
+
+    // 3 rapid same-direction wheel events (1 mouse detent) move exactly 3 rows.
+    for _ in 0..3 {
+        app.enqueue_mouse_scroll(super::MouseScrollTarget::Chat, -1);
+    }
+    assert_eq!(app.scroll_offset, 57, "3-event detent must move 3 rows");
+    assert_eq!(app.mouse_scroll_queue, 0);
+    assert!(
+        app.mouse_scroll_accel > 1.25,
+        "accel should persist across 1-line queue drains, got {}",
+        app.mouse_scroll_accel
+    );
+
+    // Continuing a rapid flick ramps above 1 line/event (queuing smooth excess).
+    for _ in 0..5 {
+        app.enqueue_mouse_scroll(super::MouseScrollTarget::Chat, -1);
+    }
+    assert!(
+        app.mouse_scroll_accel >= 2.5,
+        "rapid sustained flick must ramp accel, got {}",
+        app.mouse_scroll_accel
+    );
+    assert!(
+        app.mouse_scroll_queue < 0,
+        "ramped events should queue excess lines for smooth drain"
+    );
+
+    // Reversing direction immediately clears queued upward momentum and resets accel.
+    app.enqueue_mouse_scroll(super::MouseScrollTarget::Chat, 1);
+    assert_eq!(app.mouse_scroll_accel, 1.0);
+    assert_eq!(app.mouse_scroll_queue, 0);
+}
+
+#[test]
 fn test_fast_flick_enqueues_more_lines_than_a_slow_notch() {
     use std::time::Duration;
     // Sustained rapid flicks (<= 40ms gap) ramp smoothly from 1 -> 2 -> 3 rows/event

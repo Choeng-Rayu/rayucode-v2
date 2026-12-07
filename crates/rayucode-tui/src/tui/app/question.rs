@@ -191,9 +191,10 @@ impl QuestionDialog {
         if !self.viewport.get_mut().area.contains(point) {
             return false;
         }
+        let step = super::App::configured_mouse_scroll_base() as isize;
         match event.kind {
-            MouseEventKind::ScrollUp => self.scroll_by(-1),
-            MouseEventKind::ScrollDown => self.scroll_by(1),
+            MouseEventKind::ScrollUp => self.scroll_by(-step),
+            MouseEventKind::ScrollDown => self.scroll_by(step),
             MouseEventKind::Down(MouseButton::Left)
                 if self.submitted.is_none() && self.editor.is_none() =>
             {

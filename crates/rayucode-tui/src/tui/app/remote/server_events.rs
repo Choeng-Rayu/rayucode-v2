@@ -1912,8 +1912,22 @@ fn handle_server_event_inner(
             true
         }
         ServerEvent::SessionId { session_id } => {
-            if app.remote_session_id.as_deref() != Some(session_id.as_str()) {
+            let prev_session_id = app.remote_session_id.clone();
+            let prev_custom_title = app.session.custom_title.clone();
+            let session_changed = prev_session_id.as_deref() != Some(session_id.as_str());
+            if session_changed {
                 app.remote_available_service_tiers = None;
+                if prev_session_id.is_some() || app.session.id != session_id {
+                    if !crate::tui::is_ssh_remote()
+                        && let Ok(stub) = crate::session::Session::load_startup_stub(&session_id)
+                    {
+                        app.session.custom_title = stub.custom_title;
+                        app.session.title = stub.title;
+                    } else {
+                        app.session.custom_title = None;
+                        app.session.title = None;
+                    }
+                }
             }
             remote.set_session_id(session_id.clone());
             app.cloud_environment_session_changed(&session_id);
@@ -1921,7 +1935,7 @@ fn handle_server_event_inner(
             crate::set_current_session(&session_id);
             app.note_client_focus(true);
             app.update_terminal_title();
-            false
+            app.session.custom_title != prev_custom_title
         }
         ServerEvent::SessionCloseRequested { reason } => {
             app.push_display_message(DisplayMessage::system(format!(

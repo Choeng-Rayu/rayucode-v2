@@ -275,6 +275,54 @@ fn test_handle_server_event_session_renamed_updates_remote_title() {
         crate::tui::TuiState::custom_session_title(&app).is_none(),
         "switching sessions must not leak the previous session's custom title"
     );
+
+    // Remote /clear sends ServerEvent::SessionId (not History); it must also clear
+    // the previous session's renamed title and request a redraw.
+    app.session.rename_title(Some("Before clear".to_string()));
+    assert_eq!(
+        crate::tui::TuiState::custom_session_title(&app).as_deref(),
+        Some("Before clear")
+    );
+    let cleared_redraw = app.handle_server_event(
+        crate::protocol::ServerEvent::SessionId {
+            session_id: "session_after_clear".to_string(),
+        },
+        &mut remote,
+    );
+    assert!(cleared_redraw, "clearing a custom title on SessionId must trigger redraw");
+    assert!(
+        crate::tui::TuiState::custom_session_title(&app).is_none(),
+        "ServerEvent::SessionId on /clear must not leak the previous session's custom title"
+    );
+}
+
+#[test]
+fn test_centered_mode_footer_displays_permission_mode_pill() {
+    let mut app = create_test_app();
+    app.centered = true;
+    app.permission_mode = crate::protocol::PermissionMode::Plan;
+    app.push_display_message(DisplayMessage::assistant("Hello"));
+
+    for width in [60u16, 80, 100] {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 14)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::ui::draw(frame, &app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Plan Mode"),
+            "centered mode footer must display active permission mode at width {width}:\n{rendered}"
+        );
+    }
 }
 
 #[test]
