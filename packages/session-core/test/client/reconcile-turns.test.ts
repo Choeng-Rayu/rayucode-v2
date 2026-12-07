@@ -643,4 +643,27 @@ describe("reconcileChatTurns", () => {
     expect(result.map((t) => t.id)).toEqual(["hist_1", "hist_2"]);
     expect(result.map((t) => t.workedDuration)).toEqual(["5s", "6s"]);
   });
+
+  it("never lets a fresh streaming Turn 2 overwrite an already-completed trailing Turn 1 with the same prompt when watermark is stale", () => {
+    const result = reconcileChatTurns({
+      historyTurns: [
+        {
+          id: "hist_1",
+          userPrompt: "status check",
+          answerMarkdown: "First status reply.",
+          workedDuration: "2s",
+          isLive: false,
+        },
+      ],
+      liveTurn: {
+        id: "live_2",
+        userPrompt: "status check",
+        answerMarkdown: "Second status streaming...",
+        isLive: true,
+      },
+      baseHistoryTurnCount: 0,
+    });
+
+    expect(result.map((t) => t.id)).toEqual(["hist_1", "live_2"]);
+  });
 });

@@ -265,15 +265,32 @@ function findMatchingHistoryIndex<TTurn extends ReconcilableTurnLike>(
   }
 
   // 3. Active streaming turn: in the Rust engine a running turn is always at the tail
-  //    of the transcript and must never overwrite an earlier non-trailing turn.
+  //    of the transcript and must never overwrite an earlier non-trailing turn or an
+  //    already-completed trailing turn whose response conflicts with the live stream.
   if (candidate.isLive) {
     const lastIdx = historyTurns.length - 1;
-    if (
-      lastIdx >= minIndex &&
-      !claimedIndices?.has(lastIdx) &&
-      promptsMatchForDedup(historyTurns[lastIdx].userPrompt, candidatePrompt)
-    ) {
-      return lastIdx;
+    if (lastIdx >= minIndex && !claimedIndices?.has(lastIdx)) {
+      const lastTurn = historyTurns[lastIdx];
+      const lastAnswer = normalizeAnswerForDedup(lastTurn.answerMarkdown);
+      const lastLooksCompleted =
+        lastAnswer.length > 0 &&
+        (Boolean(lastTurn.workedDuration) ||
+          (candidateAnswer.length > 0 &&
+            !answersMatchForDedup(
+              lastTurn.answerMarkdown,
+              candidate.answerMarkdown
+            )));
+      if (
+        promptsMatchForDedup(lastTurn.userPrompt, candidatePrompt) &&
+        (!lastLooksCompleted ||
+          (candidateAnswer.length > 0 &&
+            answersMatchForDedup(
+              lastTurn.answerMarkdown,
+              candidate.answerMarkdown
+            )))
+      ) {
+        return lastIdx;
+      }
     }
     return -1;
   }
