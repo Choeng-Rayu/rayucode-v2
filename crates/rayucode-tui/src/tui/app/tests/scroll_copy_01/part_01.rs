@@ -1362,10 +1362,12 @@ fn composer_model_and_status_line_stay_pinned_while_scrolling() {
             assert!(rule.starts_with('─') && rule.ends_with(" ──"), "{frame}");
             let bottom_rule = rows[27].trim();
             assert!(
-                bottom_rule.starts_with("── ")
-                    && bottom_rule.contains("Shift+Tab")
-                    && bottom_rule.ends_with('─'),
-                "{frame}"
+                !bottom_rule.is_empty() && bottom_rule.chars().all(|ch| ch == '─'),
+                "bottom input rule should stay clean without embedded mode text:\n{frame}"
+            );
+            assert!(
+                rows[28].contains("Full Manage"),
+                "footer row should display active permission mode:\n{frame}"
             );
             assert!(
                 !rows[29].trim().is_empty(),

@@ -1760,6 +1760,7 @@ pub(super) fn draw_overscroll_status(
 
     let mut facts_area = area;
     let centered = app.centered_mode();
+    let mode = app.permission_mode();
     let hint = if !app.display_messages().is_empty() {
         crate::tui::keybind::transcript_toggle_key_label().map(|key| format!("{key} details"))
     } else if app.input().is_empty() && !app.is_processing() {
@@ -1772,17 +1773,15 @@ pub(super) fn draw_overscroll_status(
         && !super::secondary_render_active()
         && app.login_input_hint().is_none()
         && app.inline_ui_state().is_none()
-        && let Some(hint) = hint
+        && (hint.is_some() || mode != crate::protocol::PermissionMode::FullManage)
+        && let Some((left_line, left_width)) = footer_left_line(mode, hint.as_deref(), area.width)
     {
-        let hint_width = unicode_width::UnicodeWidthStr::width(hint.as_str()) as u16;
-        if area.width >= hint_width + 40 {
-            frame.render_widget(
-                Paragraph::new(hint).style(Style::default().fg(dim_color())),
-                Rect::new(area.x, area.y, hint_width, 1),
-            );
-            facts_area.x += hint_width + 2;
-            facts_area.width -= hint_width + 2;
-        }
+        frame.render_widget(
+            Paragraph::new(left_line),
+            Rect::new(area.x, area.y, left_width, 1),
+        );
+        facts_area.x += left_width + 2;
+        facts_area.width = facts_area.width.saturating_sub(left_width + 2);
     }
     let activity_summary = app.project_activity_summary();
     let has_return_session = app.has_session_return_target();
@@ -2551,8 +2550,10 @@ pub(super) fn draw_composer_rules(frame: &mut Frame, app: &dyn TuiState, area: R
     let session_title = app.custom_session_title();
     let (top, model_shown) = composer_top_rule(&model, session_title.as_deref(), width, border);
     frame.render_widget(top, Rect::new(area.x, area.y, area.width, 1));
-    let bottom = composer_bottom_rule(mode, width, border);
-    frame.render_widget(bottom, Rect::new(area.x, area.bottom() - 1, area.width, 1));
+    frame.render_widget(
+        Span::styled("─".repeat(width), border),
+        Rect::new(area.x, area.bottom() - 1, area.width, 1),
+    );
     model_shown
 }
 
@@ -2567,52 +2568,74 @@ fn permission_mode_border_color(mode: crate::protocol::PermissionMode) -> Color 
     }
 }
 
-fn permission_mode_pill(mode: crate::protocol::PermissionMode) -> (&'static str, Style) {
+fn permission_mode_footer_label(mode: crate::protocol::PermissionMode) -> (&'static str, Style) {
     match mode {
         crate::protocol::PermissionMode::FullManage => (
-            "⏩ Full Manage · Shift+Tab",
+            "» Full Manage",
             Style::default().fg(dim_color()),
         ),
         crate::protocol::PermissionMode::Plan => (
-            "⏸ Plan Mode · Shift+Tab",
+            "⏸ Plan Mode",
             Style::default().fg(rgb(90, 195, 220)).bold(),
         ),
         crate::protocol::PermissionMode::Default => (
-            "Ask · Shift+Tab",
+            "Ask",
             Style::default().fg(rgb(255, 193, 7)).bold(),
         ),
         crate::protocol::PermissionMode::AcceptEdits => (
-            "⏵⏵ Auto-edit · Shift+Tab",
+            "⏵⏵ Auto-edit",
             Style::default().fg(rgb(110, 210, 140)).bold(),
         ),
         crate::protocol::PermissionMode::Orchestrator => (
-            "⚡ Orchestrator · Shift+Tab",
+            "✦ Orchestrator",
             Style::default().fg(rgb(186, 130, 255)).bold(),
         ),
     }
 }
 
-fn composer_bottom_rule(
+/// Build the left-aligned footer spans (`<mode> · Shift+Tab · <hint>`) displayed
+/// in the pinned footer row alongside right-aligned session facts.
+fn footer_left_line(
     mode: crate::protocol::PermissionMode,
-    width: usize,
-    border: Style,
-) -> Line<'static> {
-    if width < 12 {
-        return Line::from(Span::styled("─".repeat(width), border));
+    hint: Option<&str>,
+    total_width: u16,
+) -> Option<(Line<'static>, u16)> {
+    let (mode_label, mode_style) = permission_mode_footer_label(mode);
+    let dim = Style::default().fg(dim_color());
+
+    let mut candidates: Vec<(Line<'static>, u16)> = Vec::with_capacity(4);
+    if let Some(hint_text) = hint {
+        candidates.push((
+            Line::from(vec![
+                Span::styled(mode_label, mode_style),
+                Span::styled(format!(" · Shift+Tab · {hint_text}"), dim),
+            ]),
+            30,
+        ));
+        candidates.push((
+            Line::from(vec![
+                Span::styled(mode_label, mode_style),
+                Span::styled(format!(" · {hint_text}"), dim),
+            ]),
+            30,
+        ));
     }
-    let (pill_text, pill_style) = permission_mode_pill(mode);
-    let label = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
-        &Line::from(Span::styled(pill_text, pill_style)),
-        width.saturating_sub(6),
-    );
-    if label.width() == 0 {
-        return Line::from(Span::styled("─".repeat(width), border));
+    candidates.push((
+        Line::from(vec![
+            Span::styled(mode_label, mode_style),
+            Span::styled(" · Shift+Tab", dim),
+        ]),
+        28,
+    ));
+    candidates.push((Line::from(Span::styled(mode_label, mode_style)), 27));
+
+    for (line, min_facts_width) in candidates {
+        let line_width = line.width() as u16;
+        if line_width > 0 && total_width >= line_width.saturating_add(min_facts_width) {
+            return Some((line, line_width));
+        }
     }
-    let trailing = width.saturating_sub(label.width() + 4);
-    let mut rule = vec![Span::styled("── ", border)];
-    rule.extend(label.spans);
-    rule.push(Span::styled(format!(" {}", "─".repeat(trailing)), border));
-    Line::from(rule)
+    None
 }
 
 fn sanitize_rule_text(raw: &str) -> String {

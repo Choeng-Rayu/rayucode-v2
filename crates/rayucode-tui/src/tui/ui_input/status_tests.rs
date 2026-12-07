@@ -60,7 +60,7 @@ fn repl_composer_top_rule_displays_renamed_session_beside_model_and_fits_all_wid
 }
 
 #[test]
-fn repl_composer_bottom_rule_shows_mode_pill_and_fits_width() {
+fn footer_left_line_shows_mode_shift_tab_and_details_hint_and_compacts_cleanly() {
     use crate::protocol::PermissionMode;
     for (mode, expected) in [
         (PermissionMode::FullManage, "Full Manage"),
@@ -69,19 +69,39 @@ fn repl_composer_bottom_rule_shows_mode_pill_and_fits_width() {
         (PermissionMode::AcceptEdits, "Auto-edit"),
         (PermissionMode::Orchestrator, "Orchestrator"),
     ] {
-        let rule = composer_bottom_rule(mode, 60, Style::default());
-        assert_eq!(rule.width(), 60, "{rule}");
-        let rendered = rule.to_string();
+        let (line, line_width) =
+            footer_left_line(mode, Some("Ctrl+O details"), 100).expect("wide footer fits full line");
+        assert_eq!(line.width(), usize::from(line_width));
+        let rendered = line.to_string();
         assert!(
-            rendered.contains(expected),
-            "expected {expected:?} in bottom rule: {rendered:?}"
+            rendered.chars().all(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) <= 1),
+            "footer mode label should use single-cell glyphs without wide emoji gaps: {rendered:?}"
         );
-        assert!(rendered.contains("Shift+Tab"), "{rendered:?}");
+        assert!(
+            rendered.contains(expected)
+                && rendered.contains("Shift+Tab")
+                && rendered.contains("Ctrl+O details"),
+            "expected {expected:?}, Shift+Tab, and Ctrl+O details in footer: {rendered:?}"
+        );
     }
-    for width in 0..=40 {
-        let rule = composer_bottom_rule(PermissionMode::Orchestrator, width, Style::default());
-        assert_eq!(rule.width(), width, "width={width}: {rule}");
+
+    // Medium width compacts gracefully while still showing mode and hint.
+    let (medium, _) =
+        footer_left_line(PermissionMode::FullManage, Some("Ctrl+O details"), 60).unwrap();
+    let medium_text = medium.to_string();
+    assert!(medium_text.contains("Full Manage"), "{medium_text:?}");
+    assert!(medium_text.contains("Ctrl+O details"), "{medium_text:?}");
+
+    // Every width leaves room for right-aligned facts or returns None when ultra-narrow.
+    for width in 0..=120u16 {
+        if let Some((line, line_width)) =
+            footer_left_line(PermissionMode::Orchestrator, Some("Ctrl+O details"), width)
+        {
+            assert_eq!(line.width(), usize::from(line_width));
+            assert!(line_width + 27 <= width, "width={width}, left={line_width}");
+        }
     }
+    assert!(footer_left_line(PermissionMode::Orchestrator, Some("Ctrl+O details"), 12).is_none());
 }
 
 #[test]
