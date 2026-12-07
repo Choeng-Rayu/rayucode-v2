@@ -3797,6 +3797,7 @@ pub(super) async fn handle_client(
                     swarms_by_id: &swarms_by_id,
                     swarm_coordinators: &swarm_coordinators,
                     swarm_plans: &swarm_plans,
+                    shared_context: &shared_context,
                     channel_subscriptions: &channel_subscriptions,
                     channel_subscriptions_by_session: &channel_subscriptions_by_session,
                     event_history: &event_history,
@@ -3940,6 +3941,7 @@ pub(super) async fn handle_client(
                                 &swarms_by_id,
                                 &swarm_coordinators,
                                 &swarm_plans,
+                                &shared_context,
                                 &event_history,
                             )
                             .await;
@@ -3954,6 +3956,7 @@ pub(super) async fn handle_client(
                             swarms_by_id: &swarms_by_id,
                             swarm_coordinators: &swarm_coordinators,
                             swarm_plans: &swarm_plans,
+                            shared_context: &shared_context,
                             channel_subscriptions: &channel_subscriptions,
                             channel_subscriptions_by_session: &channel_subscriptions_by_session,
                             event_history: &event_history,
@@ -4714,6 +4717,7 @@ pub(super) async fn handle_client(
                     target_session,
                     &sessions,
                     &swarm_members,
+                    &swarm_coordinators,
                     &client_event_tx,
                 )
                 .await;
@@ -5283,6 +5287,7 @@ pub(super) async fn build_live_swarm_snapshot(
     swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
     swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    shared_context: &Arc<RwLock<HashMap<String, HashMap<String, SharedContext>>>>,
     event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
 ) -> serde_json::Value {
     let snapshots = super::runtime_commands::load_durable_swarm_snapshots_async().await;
@@ -5346,25 +5351,121 @@ pub(super) async fn build_live_swarm_snapshot(
     };
 
     let coordinators = swarm_coordinators.read().await.clone();
-    let live_plans_map: HashMap<String, serde_json::Value> = {
+    let (live_plans_map, plan_versions_by_swarm): (
+        HashMap<String, serde_json::Value>,
+        HashMap<String, u64>,
+    ) = {
         let plans = swarm_plans.read().await;
-        plans
-            .iter()
-            .map(|(swarm_id, plan)| {
-                let mut participants: Vec<&String> = plan.participants.iter().collect();
-                participants.sort();
-                (
-                    swarm_id.clone(),
+        let mut by_swarm = HashMap::with_capacity(plans.len());
+        let mut versions = HashMap::with_capacity(plans.len());
+        for (swarm_id, plan) in plans.iter() {
+            let mut participants: Vec<&String> = plan.participants.iter().collect();
+            participants.sort();
+            versions.insert(swarm_id.clone(), plan.version);
+            by_swarm.insert(
+                swarm_id.clone(),
+                serde_json::json!({
+                    "swarm_id": swarm_id,
+                    "version": plan.version,
+                    "items": plan.items,
+                    "participants": participants,
+                    "task_progress": plan.task_progress,
+                }),
+            );
+        }
+        (by_swarm, versions)
+    };
+
+    // Extract pending plan proposals from `shared_context` (`plan_proposal:<proposer_session>`)
+    // so Desktop/VS Code/CLI clients can inspect and approve/reject live proposals.
+    let pending_proposals_by_swarm: HashMap<String, Vec<serde_json::Value>> = {
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let ctx_map = shared_context.read().await;
+        let mut out: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        for (swarm_id, entries) in ctx_map.iter() {
+            let next_version = plan_versions_by_swarm
+                .get(swarm_id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let mut proposals: Vec<(String, serde_json::Value)> = Vec::new();
+            for (key, entry) in entries {
+                let Some(proposer_sid) = key.strip_prefix("plan_proposal:") else {
+                    continue;
+                };
+                if proposer_sid.trim().is_empty() {
+                    continue;
+                }
+                let parsed_items = serde_json::from_str::<Vec<crate::plan::PlanItem>>(&entry.value)
+                    .unwrap_or_default();
+                let summary = if parsed_items.is_empty() {
+                    format!("Proposed plan update from {}", entry.from_name.as_deref().unwrap_or(proposer_sid))
+                } else {
+                    let preview: Vec<String> = parsed_items
+                        .iter()
+                        .take(3)
+                        .map(|item| item.content.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if preview.is_empty() {
+                        format!("{} proposed plan item(s)", parsed_items.len())
+                    } else if parsed_items.len() > preview.len() {
+                        format!(
+                            "{} item(s): {} (+{} more)",
+                            parsed_items.len(),
+                            preview.join("; "),
+                            parsed_items.len() - preview.len()
+                        )
+                    } else {
+                        format!("{} item(s): {}", parsed_items.len(), preview.join("; "))
+                    }
+                };
+                let diff_summary = if parsed_items.is_empty() {
+                    None
+                } else {
+                    Some(
+                        parsed_items
+                            .iter()
+                            .take(6)
+                            .map(|item| format!("{}: {}", item.id, item.content))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                };
+                let age_ms = entry.updated_at.elapsed().as_millis() as u64;
+                let created_at_ms = now_unix_ms.saturating_sub(age_ms);
+                let author = entry
+                    .from_name
+                    .clone()
+                    .unwrap_or_else(|| rayucode_swarm_core::short_session_id(proposer_sid));
+                proposals.push((
+                    proposer_sid.to_string(),
                     serde_json::json!({
+                        "proposal_id": proposer_sid,
                         "swarm_id": swarm_id,
-                        "version": plan.version,
-                        "items": plan.items,
-                        "participants": participants,
-                        "task_progress": plan.task_progress,
+                        "version": next_version,
+                        "author": author,
+                        "proposer_session": proposer_sid,
+                        "summary": summary,
+                        "diff_summary": diff_summary,
+                        "item_count": parsed_items.len(),
+                        "status": "pending",
+                        "created_at_ms": created_at_ms,
                     }),
-                )
-            })
-            .collect()
+                ));
+            }
+            if !proposals.is_empty() {
+                proposals.sort_by(|a, b| a.0.cmp(&b.0));
+                out.insert(
+                    swarm_id.clone(),
+                    proposals.into_iter().map(|(_, v)| v).collect(),
+                );
+            }
+        }
+        out
     };
 
     // Merge live swarms with durable snapshots keyed by swarm_id.
@@ -5425,11 +5526,18 @@ pub(super) async fn build_live_swarm_snapshot(
             s.get("updated_at_unix_ms")
                 .and_then(serde_json::Value::as_u64)
         });
+        let swarm_label = super::swarm_labels::swarm_label(sid);
+        let swarm_pending_proposals = pending_proposals_by_swarm
+            .get(sid)
+            .cloned()
+            .unwrap_or_default();
         merged_swarms.push(serde_json::json!({
             "swarm_id": sid,
+            "label": swarm_label,
             "coordinator_session_id": coordinator_session_id,
             "members": members_val,
             "plan": plan_val,
+            "pending_proposals": swarm_pending_proposals,
             "updated_at_unix_ms": updated_at_unix_ms,
             "live": is_live,
         }));
@@ -5506,18 +5614,38 @@ pub(super) async fn build_live_swarm_snapshot(
         super::subagent_registry::list_for_parents(&subagent_parents)
     };
 
+    let current_swarm_label = current_swarm_id
+        .as_deref()
+        .and_then(super::swarm_labels::swarm_label);
+    let top_level_pending_proposals: Vec<serde_json::Value> =
+        if let Some(ref sid) = current_swarm_id {
+            pending_proposals_by_swarm
+                .get(sid)
+                .cloned()
+                .unwrap_or_default()
+        } else if swarm_ids.len() == 1 {
+            pending_proposals_by_swarm
+                .get(&swarm_ids[0])
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
     serde_json::json!({
         "view": view,
         "enabled": swarm_enabled,
         "config_default": config_default,
         "default_enabled": config_default,
         "swarm_id": current_swarm_id,
+        "label": current_swarm_label,
         "role": current_role,
         "members": members_payload,
         "subagents": subagents_payload,
         "swarms": merged_swarms,
         "board": board_events,
         "plans": plans_list,
+        "pending_proposals": top_level_pending_proposals,
     })
 }
 

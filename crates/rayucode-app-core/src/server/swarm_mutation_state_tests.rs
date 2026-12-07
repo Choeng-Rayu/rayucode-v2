@@ -237,3 +237,38 @@ async fn spawn_errors_are_not_cached_for_subsequent_retry() {
         "spawn retry after transient error must execute freshly instead of replaying cached error"
     );
 }
+
+#[tokio::test]
+async fn dropped_mutation_guard_unblocks_waiters_and_releases_active_key() {
+    let (_env, _runtime_dir) = RuntimeEnvGuard::new();
+    let runtime = SwarmMutationRuntime::default();
+    let key = request_key("coord", "spawn", &["swarm-drop".to_string(), "worker".to_string()]);
+
+    let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (dup_tx, mut dup_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let _guard = begin_or_replay(&runtime, &key, "spawn", "coord", 1, &first_tx)
+            .await
+            .expect("first request claims active key");
+        let dup = begin_or_replay(&runtime, &key, "spawn", "coord", 2, &dup_tx).await;
+        assert!(dup.is_none(), "duplicate coalesces onto in-flight guard");
+        // Drop `_guard` without calling `finish_request` (simulates cancelled future / panic).
+    }
+
+    assert!(matches!(
+        first_rx.recv().await,
+        Some(ServerEvent::Error { id: 1, .. })
+    ));
+    assert!(matches!(
+        dup_rx.recv().await,
+        Some(ServerEvent::Error { id: 2, .. })
+    ));
+
+    // Subsequent retry must be able to claim the key cleanly (not wedged forever).
+    let (retry_tx, _retry_rx) = tokio::sync::mpsc::unbounded_channel();
+    let retry_guard = begin_or_replay(&runtime, &key, "spawn", "coord", 3, &retry_tx).await;
+    assert!(
+        retry_guard.is_some(),
+        "key must be released after guard drop"
+    );
+}

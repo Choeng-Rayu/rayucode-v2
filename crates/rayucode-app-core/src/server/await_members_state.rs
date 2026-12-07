@@ -72,21 +72,65 @@ struct AwaitMembersWaiter {
     client_event_tx: mpsc::UnboundedSender<ServerEvent>,
 }
 
+#[derive(Default)]
+struct AwaitSyncState {
+    active_keys: HashSet<String>,
+    active_session_by_key: HashMap<String, String>,
+    waiters: HashMap<String, Vec<AwaitMembersWaiter>>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct AwaitMembersRuntime {
-    active_keys: Arc<RwLock<HashSet<String>>>,
-    waiters: Arc<RwLock<HashMap<String, Vec<AwaitMembersWaiter>>>>,
+    sync: Arc<RwLock<AwaitSyncState>>,
 }
 
 impl AwaitMembersRuntime {
+    pub(super) async fn active_count_for_session(&self, session_id: &str) -> usize {
+        let sync = self.sync.read().await;
+        sync.active_session_by_key
+            .values()
+            .filter(|owner| owner.as_str() == session_id)
+            .count()
+    }
+
+    pub(super) async fn is_active(&self, key: &str) -> bool {
+        self.sync.read().await.active_keys.contains(key)
+    }
+
+    /// Atomically register a blocking waiter and claim watcher ownership so a
+    /// completing watcher cannot drain waiters before ownership is observed or
+    /// orphan the new waiter.
+    pub(super) async fn register_waiter_and_claim_active(
+        &self,
+        key: &str,
+        session_id: &str,
+        request_id: u64,
+        client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    ) -> bool {
+        let mut sync = self.sync.write().await;
+        sync.waiters
+            .entry(key.to_string())
+            .or_default()
+            .push(AwaitMembersWaiter {
+                request_id,
+                client_event_tx: client_event_tx.clone(),
+            });
+        let inserted = sync.active_keys.insert(key.to_string());
+        if inserted {
+            sync.active_session_by_key
+                .insert(key.to_string(), session_id.to_string());
+        }
+        inserted
+    }
+
     pub(super) async fn add_waiter(
         &self,
         key: &str,
         request_id: u64,
         client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
     ) {
-        let mut waiters = self.waiters.write().await;
-        waiters
+        let mut sync = self.sync.write().await;
+        sync.waiters
             .entry(key.to_string())
             .or_default()
             .push(AwaitMembersWaiter {
@@ -96,34 +140,60 @@ impl AwaitMembersRuntime {
     }
 
     pub(super) async fn mark_active_if_new(&self, key: &str) -> bool {
-        let mut active = self.active_keys.write().await;
-        active.insert(key.to_string())
+        let mut sync = self.sync.write().await;
+        sync.active_keys.insert(key.to_string())
+    }
+
+    pub(super) async fn mark_active_for_session_if_new(
+        &self,
+        key: &str,
+        session_id: &str,
+    ) -> bool {
+        let mut sync = self.sync.write().await;
+        let inserted = sync.active_keys.insert(key.to_string());
+        if inserted {
+            sync.active_session_by_key
+                .insert(key.to_string(), session_id.to_string());
+        }
+        inserted
     }
 
     pub(super) async fn clear_active(&self, key: &str) {
-        self.active_keys.write().await.remove(key);
+        let mut sync = self.sync.write().await;
+        sync.active_keys.remove(key);
+        sync.active_session_by_key.remove(key);
     }
 
-    pub(super) async fn retain_open_waiters(&self, key: &str) -> usize {
-        let mut waiters = self.waiters.write().await;
-        let Some(entries) = waiters.get_mut(key) else {
-            return 0;
+    /// Atomically prune closed waiters and, if none remain, clear the active
+    /// key under the same write lock so a concurrent waiter cannot be orphaned.
+    pub(super) async fn clear_active_if_no_open_waiters(&self, key: &str) -> bool {
+        let mut sync = self.sync.write().await;
+        let remaining = match sync.waiters.get_mut(key) {
+            Some(entries) => {
+                entries.retain(|waiter| !waiter.client_event_tx.is_closed());
+                let remaining = entries.len();
+                if remaining == 0 {
+                    sync.waiters.remove(key);
+                }
+                remaining
+            }
+            None => 0,
         };
-        entries.retain(|waiter| !waiter.client_event_tx.is_closed());
-        let remaining = entries.len();
         if remaining == 0 {
-            waiters.remove(key);
+            sync.active_keys.remove(key);
+            sync.active_session_by_key.remove(key);
+            true
+        } else {
+            false
         }
-        remaining
     }
 
     pub(super) async fn take_waiters(
         &self,
         key: &str,
     ) -> Vec<(u64, mpsc::UnboundedSender<ServerEvent>)> {
-        self.waiters
-            .write()
-            .await
+        let mut sync = self.sync.write().await;
+        sync.waiters
             .remove(key)
             .unwrap_or_default()
             .into_iter()

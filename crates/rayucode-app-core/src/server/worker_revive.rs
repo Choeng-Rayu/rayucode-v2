@@ -93,6 +93,9 @@ pub(super) async fn live_or_revived_agent(
             agent.set_debug(true);
             if let Some(parent_id) = parent_session_id.as_deref() {
                 crate::session_env::inherit_session_env(parent_id, session_id);
+                if crate::tool::permission_modes::mode(session_id).is_none() {
+                    crate::tool::permission_modes::inherit_for_worker(parent_id, session_id);
+                }
             }
             if matches!(
                 crate::config::config().agents.swarm_spawn_mode,

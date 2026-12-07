@@ -3,10 +3,30 @@ use super::{
     unsubscribe_session_from_channel,
 };
 use crate::protocol::{AgentInfo, ServerEvent, SwarmChannelInfo};
-use rayucode_swarm_core::ChannelIndex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast, mpsc};
+
+const MAX_CHANNEL_NAME_BYTES: usize = 64;
+const MAX_CHANNELS_PER_SWARM: usize = 64;
+const MAX_CHANNELS_PER_SESSION: usize = 32;
+
+fn validate_channel_name(channel: &str) -> Result<(), String> {
+    if channel.is_empty() || channel.len() > MAX_CHANNEL_NAME_BYTES {
+        return Err(format!(
+            "Channel name must be between 1 and {MAX_CHANNEL_NAME_BYTES} characters."
+        ));
+    }
+    if !channel
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "Invalid channel name '{channel}': only ASCII letters, digits, '.', '_', and '-' are allowed."
+        ));
+    }
+    Ok(())
+}
 
 type ChannelSubscriptions = Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>;
 
@@ -30,19 +50,18 @@ pub(super) async fn handle_comm_list_channels(
     if let Some(swarm_id) = swarm_id {
         let channels = {
             let subs = channel_subscriptions.read().await;
-            let index = ChannelIndex {
-                by_swarm_channel: subs.clone(),
-                by_session: HashMap::new(),
-            };
-            let mut channels: Vec<SwarmChannelInfo> = Vec::new();
-            if let Some(swarm_channels) = index.by_swarm_channel.get(&swarm_id) {
-                for (channel, members) in swarm_channels {
-                    channels.push(SwarmChannelInfo {
-                        channel: channel.clone(),
-                        member_count: members.len(),
-                    });
-                }
-            }
+            let mut channels: Vec<SwarmChannelInfo> = subs
+                .get(&swarm_id)
+                .map(|swarm_channels| {
+                    swarm_channels
+                        .iter()
+                        .map(|(channel, members)| SwarmChannelInfo {
+                            channel: channel.clone(),
+                            member_count: members.len(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             channels.sort_by(|left, right| left.channel.cmp(&right.channel));
             channels
         };
@@ -70,18 +89,23 @@ pub(super) async fn handle_comm_channel_members(
     if let Some(swarm_id) = swarm_id {
         let member_ids: Vec<String> = {
             let subs = channel_subscriptions.read().await;
-            let index = ChannelIndex {
-                by_swarm_channel: subs.clone(),
-                by_session: HashMap::new(),
-            };
-            index.members(&swarm_id, &channel)
+            let mut ids: Vec<String> = subs
+                .get(&swarm_id)
+                .and_then(|swarm_channels| swarm_channels.get(&channel))
+                .map(|members| members.iter().cloned().collect())
+                .unwrap_or_default();
+            ids.sort();
+            ids
         };
 
         let members = swarm_members.read().await;
         let entries: Vec<AgentInfo> = member_ids
             .iter()
             .filter_map(|sid: &String| {
-                members.get(sid).map(|member| AgentInfo {
+                members
+                    .get(sid)
+                    .filter(|member| member.swarm_id.as_deref() == Some(swarm_id.as_str()))
+                    .map(|member| AgentInfo {
                     session_id: sid.clone(),
                     friendly_name: member.friendly_name.clone(),
                     files_touched: Vec::new(),
@@ -129,10 +153,55 @@ pub(super) async fn handle_comm_subscribe_channel(
     event_counter: &Arc<std::sync::atomic::AtomicU64>,
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
 ) {
+    if let Err(message) = validate_channel_name(&channel) {
+        let _ = client_event_tx.send(ServerEvent::Error {
+            id,
+            message,
+            retry_after_secs: None,
+        });
+        return;
+    }
+
     let started = std::time::Instant::now();
     let swarm_id = swarm_id_for_session(&req_session_id, swarm_members).await;
 
     if let Some(swarm_id) = swarm_id {
+        let limit_error: Option<String> = {
+            let subs = channel_subscriptions.read().await;
+            let reverse = channel_subscriptions_by_session.read().await;
+            let swarm_channel_count = subs.get(&swarm_id).map(HashMap::len).unwrap_or(0);
+            let channel_exists = subs
+                .get(&swarm_id)
+                .is_some_and(|channels| channels.contains_key(&channel));
+            let session_channel_count = reverse
+                .get(&req_session_id)
+                .and_then(|swarms| swarms.get(&swarm_id))
+                .map(HashSet::len)
+                .unwrap_or(0);
+            let already_subscribed = reverse
+                .get(&req_session_id)
+                .and_then(|swarms| swarms.get(&swarm_id))
+                .is_some_and(|channels| channels.contains(&channel));
+            if !channel_exists && swarm_channel_count >= MAX_CHANNELS_PER_SWARM {
+                Some(format!(
+                    "Swarm channel limit reached ({MAX_CHANNELS_PER_SWARM} channels per swarm)."
+                ))
+            } else if !already_subscribed && session_channel_count >= MAX_CHANNELS_PER_SESSION {
+                Some(format!(
+                    "Session channel subscription limit reached ({MAX_CHANNELS_PER_SESSION} channels per session)."
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(message) = limit_error {
+            let _ = client_event_tx.send(ServerEvent::Error {
+                id,
+                message,
+                retry_after_secs: None,
+            });
+            return;
+        }
         crate::logging::event_info(
             "COMM_LIFECYCLE",
             vec![
@@ -218,10 +287,55 @@ pub(super) async fn handle_comm_unsubscribe_channel(
     event_counter: &Arc<std::sync::atomic::AtomicU64>,
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
 ) {
+    if let Err(message) = validate_channel_name(&channel) {
+        let _ = client_event_tx.send(ServerEvent::Error {
+            id,
+            message,
+            retry_after_secs: None,
+        });
+        return;
+    }
+
     let started = std::time::Instant::now();
     let swarm_id = swarm_id_for_session(&req_session_id, swarm_members).await;
 
     if let Some(swarm_id) = swarm_id {
+        let limit_error: Option<String> = {
+            let subs = channel_subscriptions.read().await;
+            let reverse = channel_subscriptions_by_session.read().await;
+            let swarm_channel_count = subs.get(&swarm_id).map(HashMap::len).unwrap_or(0);
+            let channel_exists = subs
+                .get(&swarm_id)
+                .is_some_and(|channels| channels.contains_key(&channel));
+            let session_channel_count = reverse
+                .get(&req_session_id)
+                .and_then(|swarms| swarms.get(&swarm_id))
+                .map(HashSet::len)
+                .unwrap_or(0);
+            let already_subscribed = reverse
+                .get(&req_session_id)
+                .and_then(|swarms| swarms.get(&swarm_id))
+                .is_some_and(|channels| channels.contains(&channel));
+            if !channel_exists && swarm_channel_count >= MAX_CHANNELS_PER_SWARM {
+                Some(format!(
+                    "Swarm channel limit reached ({MAX_CHANNELS_PER_SWARM} channels per swarm)."
+                ))
+            } else if !already_subscribed && session_channel_count >= MAX_CHANNELS_PER_SESSION {
+                Some(format!(
+                    "Session channel subscription limit reached ({MAX_CHANNELS_PER_SESSION} channels per session)."
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(message) = limit_error {
+            let _ = client_event_tx.send(ServerEvent::Error {
+                id,
+                message,
+                retry_after_secs: None,
+            });
+            return;
+        }
         crate::logging::event_info(
             "COMM_LIFECYCLE",
             vec![

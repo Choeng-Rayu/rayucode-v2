@@ -118,6 +118,33 @@ pub(super) struct ServerRuntime {
     tasks: Arc<RuntimeTaskScope>,
 }
 
+#[cfg(unix)]
+fn verify_peer_uid_matches_owner(stream: &Stream, socket_kind: &str) -> bool {
+    let expected_uid = unsafe { libc::geteuid() };
+    match stream.peer_cred() {
+        Ok(cred) if cred.uid() == expected_uid => true,
+        Ok(cred) => {
+            crate::logging::warn(&format!(
+                "Rejected {socket_kind} socket connection from peer uid {} (expected {})",
+                cred.uid(),
+                expected_uid
+            ));
+            false
+        }
+        Err(err) => {
+            crate::logging::warn(&format!(
+                "Rejected {socket_kind} socket connection because peer_cred() failed: {err}"
+            ));
+            false
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn verify_peer_uid_matches_owner(_stream: &Stream, _socket_kind: &str) -> bool {
+    true
+}
+
 impl ServerRuntime {
     pub(super) fn from_server(server: &super::Server) -> Self {
         Self {
@@ -172,6 +199,9 @@ impl ServerRuntime {
                 };
                 match accepted {
                     Ok((stream, _)) => {
+                        if !verify_peer_uid_matches_owner(&stream, "main") {
+                            continue;
+                        }
                         crate::logging::info("[TIMING] main accept: connection accepted");
                         runtime.increment_client_count().await;
                         if !runtime
@@ -208,6 +238,9 @@ impl ServerRuntime {
                 };
                 match accepted {
                     Ok((stream, _)) => {
+                        if !verify_peer_uid_matches_owner(&stream, "debug") {
+                            continue;
+                        }
                         // Debug clients do not participate in idle-timeout accounting.
                         if !runtime
                             .spawn_debug_client_task(stream, server_start_time)

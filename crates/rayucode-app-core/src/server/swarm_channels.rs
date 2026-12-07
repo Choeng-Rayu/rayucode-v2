@@ -69,12 +69,7 @@ pub(super) async fn list_channels_for_swarm(
     channel_subscriptions: &ChannelSubscriptions,
 ) -> Vec<(String, usize)> {
     let subs = channel_subscriptions.read().await;
-    let index = ChannelIndex {
-        by_swarm_channel: subs.clone(),
-        by_session: HashMap::new(),
-    };
-    let mut channels = index
-        .by_swarm_channel
+    let mut channels = subs
         .get(swarm_id)
         .map(|swarm_channels| {
             swarm_channels

@@ -575,6 +575,8 @@ pub(super) async fn handle_debug_client(
                                     &swarms_by_id,
                                     &swarm_coordinators,
                                     &swarm_plans,
+                                    &channel_subscriptions,
+                                    &channel_subscriptions_by_session,
                                     &event_history,
                                     &event_counter,
                                     &swarm_event_tx,

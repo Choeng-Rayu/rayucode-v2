@@ -297,19 +297,38 @@ fn worker_mode(parent: PermissionMode) -> PermissionMode {
     }
 }
 
+fn resolve_parent_worker_mode(parent: &str) -> Option<PermissionMode> {
+    let (direct, prompter) = with_state(|state| {
+        let direct = state
+            .entries
+            .get(parent)
+            .map(|entry| entry.mode)
+            .or_else(|| state.observed.get(parent).copied());
+        let prompter = if direct.is_none() {
+            state
+                .prompters
+                .get(parent)
+                .and_then(Weak::upgrade)
+                .filter(|connection| connection.can_prompt())
+        } else {
+            None
+        };
+        (direct, prompter)
+    });
+    // Call `connection.mode_for` strictly outside `with_state` because
+    // `mode_for` reads `permission_modes::mode` under the same mutex.
+    let parent_mode = direct.or_else(|| prompter.map(|connection| connection.mode_for(parent)))?;
+    Some(worker_mode(parent_mode))
+}
+
 /// Give a newly spawned worker its coordinator's mode and link it to the
 /// coordinator for approval routing. Returns the inherited mode.
 pub(crate) fn inherit_for_worker(parent: &str, child: &str) -> Option<PermissionMode> {
     if parent == child {
         return None;
     }
+    let mode = resolve_parent_worker_mode(parent)?;
     with_state(|state| {
-        let parent_mode = state
-            .entries
-            .get(parent)
-            .map(|entry| entry.mode)
-            .or_else(|| state.observed.get(parent).copied())?;
-        let mode = worker_mode(parent_mode);
         state.entries.insert(
             child.to_string(),
             Entry {
@@ -323,6 +342,41 @@ pub(crate) fn inherit_for_worker(parent: &str, child: &str) -> Option<Permission
         persist(&state.entries);
         Some(mode)
     })
+}
+
+/// Same as [`inherit_for_worker`], without writing `permission_modes.json`,
+/// for short-lived in-process inline swarm tasks cleaned up via [`forget`].
+pub(crate) fn inherit_ephemeral_for_worker(parent: &str, child: &str) -> Option<PermissionMode> {
+    if parent == child {
+        return None;
+    }
+    let mode = resolve_parent_worker_mode(parent)?;
+    with_state(|state| {
+        state.entries.insert(
+            child.to_string(),
+            Entry {
+                mode,
+                parent: Some(parent.to_string()),
+                updated: now_secs(),
+            },
+        );
+        state.invalidated.insert(child.to_string());
+        Some(mode)
+    })
+}
+
+/// Remove in-memory permission-mode state for a closed or ephemeral session.
+pub(crate) fn forget(session_id: &str) {
+    if session_id.is_empty() {
+        return;
+    }
+    with_state(|state| {
+        state.entries.remove(session_id);
+        state.invalidated.remove(session_id);
+        state.observed.remove(session_id);
+        state.announced.remove(session_id);
+        state.prompters.remove(session_id);
+    });
 }
 
 /// Whether `session_id` is a swarm worker linked to a coordinating session.
@@ -340,11 +394,18 @@ pub(crate) fn register_prompter(session_id: &str, connection: &Arc<PermissionCon
     if session_id.is_empty() || !connection.is_interactive() {
         return;
     }
+    // Compute the connection's effective mode before taking the state mutex
+    // because `mode_for` queries `permission_modes::mode` under the same lock.
+    let initial_mode = connection.mode_for(session_id);
     with_state(|state| {
         state.prompters.retain(|_, weak| weak.strong_count() > 0);
         state
             .prompters
             .insert(session_id.to_string(), Arc::downgrade(connection));
+        state
+            .observed
+            .entry(session_id.to_string())
+            .or_insert(initial_mode);
     });
 }
 
@@ -440,6 +501,31 @@ mod tests {
             approver_for(&leaf).is_none(),
             "closed clients cannot approve"
         );
+    }
+
+    #[test]
+    fn worker_inherits_from_registered_interactive_prompter_before_first_turn() {
+        let coord = unique("pm-prompter-coord");
+        let worker = unique("pm-prompter-worker");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let connection = Arc::new(PermissionConnection::new(tx));
+        register_prompter(&coord, &connection);
+
+        assert_eq!(
+            inherit_for_worker(&coord, &worker),
+            Some(PermissionMode::Default)
+        );
+        assert_eq!(mode(&worker), Some(PermissionMode::Default));
+        assert!(is_worker(&worker));
+
+        let ephemeral = unique("pm-ephemeral");
+        assert_eq!(
+            inherit_ephemeral_for_worker(&coord, &ephemeral),
+            Some(PermissionMode::Default)
+        );
+        forget(&ephemeral);
+        assert_eq!(mode(&ephemeral), None);
+        assert!(!is_worker(&ephemeral));
     }
 
     #[test]

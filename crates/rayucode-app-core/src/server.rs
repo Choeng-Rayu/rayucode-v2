@@ -2422,6 +2422,10 @@ impl Server {
 
         let main_listener = Listener::bind(&self.socket_path)?;
         let debug_listener = Listener::bind(&self.debug_socket_path)?;
+        // Immediately lock down socket permissions right after bind so there is
+        // no window during startup GC/prewarm where other local users can connect.
+        let _ = crate::platform::set_permissions_owner_only(&self.socket_path);
+        let _ = crate::platform::set_permissions_owner_only(&self.debug_socket_path);
 
         #[cfg(unix)]
         {
@@ -2479,11 +2483,10 @@ impl Server {
             ));
         }
 
-        // Restrict socket files to owner-only so other local users cannot connect.
+        // Re-assert owner-only permissions and capture startup snapshot after
+        // startup housekeeping finishes (chmod ctime is part of the startup hint).
         let _ = crate::platform::set_permissions_owner_only(&self.socket_path);
         let _ = crate::platform::set_permissions_owner_only(&self.debug_socket_path);
-        // chmod changes the socket's ctime, which is part of the startup hint
-        // generation guard. Capture only after the listener is finalized.
         account_usage::initialize_startup_snapshot(&self.socket_path, &self.identity.id);
 
         // Set logging context for this server

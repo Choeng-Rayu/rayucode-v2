@@ -411,7 +411,7 @@ fn detached_connection(
 ) -> Option<Arc<PermissionConnection>> {
     let (mode, pinned) = match override_mode {
         Some(mode) => (mode, true),
-        None => (super::permission_modes::mode(session_id)?, false),
+        None => (super::permission_modes::effective_mode(session_id)?, false),
     };
     let (events, _) = mpsc::unbounded_channel();
     let connection = PermissionConnection::new_with_options(events, mode, false);
@@ -1483,6 +1483,22 @@ mod tests {
             .respond(&coordinator, &request_id, PermissionDecision::Allow)
             .unwrap();
         pending.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn observed_default_mode_detached_turn_fails_closed_without_client() {
+        let session = sid("gate-observed-default");
+        super::super::permission_modes::observe_effective_mode(&session, PermissionMode::Default);
+
+        let err = scope_detached(&session, async {
+            authorize(&session, "bash", &json!({"command": "echo hi"})).await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no attached client"),
+            "observed Default mode must not fail open in detached turns: {err}"
+        );
     }
 
     #[tokio::test]

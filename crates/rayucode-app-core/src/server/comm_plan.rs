@@ -4,8 +4,8 @@ use super::swarm_mutation_state::{
 };
 use super::{
     SessionInterruptQueues, SharedContext, SwarmEvent, SwarmEventType, SwarmMember, SwarmState,
-    VersionedPlan, broadcast_swarm_plan, persist_swarm_state_for, queue_soft_interrupt_for_session,
-    record_swarm_event, summarize_plan_items,
+    VersionedPlan, broadcast_swarm_plan, fanout_session_event, persist_swarm_state_for,
+    queue_soft_interrupt_for_session, record_swarm_event, summarize_plan_items,
 };
 use crate::plan::PlanItem;
 use crate::protocol::{NotificationType, ServerEvent};
@@ -22,6 +22,30 @@ use super::SessionAgents;
 /// so letting one into a live plan silently wedges all dependent work. Returns
 /// a user-facing error naming the
 /// cyclic item ids, or `None` when the graph is a valid DAG.
+fn validate_plan_items_basic(items: &[PlanItem]) -> Option<String> {
+    if items.len() > rayucode_plan::MAX_PLAN_ITEMS {
+        return Some(format!(
+            "Plan contains {} items, exceeding the per-swarm limit of {}.",
+            items.len(),
+            rayucode_plan::MAX_PLAN_ITEMS
+        ));
+    }
+    let mut seen_ids = HashSet::with_capacity(items.len());
+    for item in items {
+        let trimmed = item.id.trim();
+        if trimmed.is_empty() {
+            return Some("Plan rejected: every plan item must have a non-empty id.".to_string());
+        }
+        if !seen_ids.insert(trimmed.to_string()) {
+            return Some(format!(
+                "Plan rejected: duplicate plan item id '{}'. Each item id must be unique.",
+                item.id
+            ));
+        }
+    }
+    plan_cycle_error(items)
+}
+
 fn plan_cycle_error(items: &[PlanItem]) -> Option<String> {
     let cycle_ids = crate::plan::cycle_item_ids(items);
     if cycle_ids.is_empty() {
@@ -97,13 +121,7 @@ pub(super) async fn handle_comm_propose_plan(
     };
 
     if coordinator_id == req_session_id {
-        // Close the last entry path for dependency cycles into live plans: the
-        // dag seed/expand ops validate acyclicity, but this direct-update path
-        // used to write `plan.items` verbatim. A cyclic task can never become
-        // runnable (it lands in blocked_ids forever), silently wedging all
-        // dependent work, so reject for light plans too, matching `dag::seed`
-        // which rejects cycles in both modes.
-        if let Some(message) = plan_cycle_error(&items) {
+        if let Some(message) = validate_plan_items_basic(&items) {
             let _ = client_event_tx.send(ServerEvent::Error {
                 id,
                 message,
@@ -149,29 +167,36 @@ pub(super) async fn handle_comm_propose_plan(
             items.len(),
             version
         );
-        let recipients: Vec<String> = participant_ids
-            .into_iter()
-            .filter(|sid| *sid != req_session_id)
-            .collect();
-        // Never hold swarm_members across the awaits below: persist and
-        // broadcast re-read it, and a queued writer between the two reads
-        // deadlocks the server (tokio RwLock is fair).
-        {
+        let recipients: Vec<String> = {
             let members = swarm_members.read().await;
-            for sid in &recipients {
-                if let Some(member) = members.get(sid) {
-                    let _ = member.event_tx.send(ServerEvent::Notification {
-                        from_session: req_session_id.clone(),
-                        from_name: from_name.clone(),
-                        notification_type: NotificationType::Message {
-                            scope: Some("plan".to_string()),
-                            channel: None,
-                            tldr: None,
-                        },
-                        message: notification_msg.clone(),
-                    });
-                }
-            }
+            participant_ids
+                .into_iter()
+                .filter(|sid| {
+                    *sid != req_session_id
+                        && members
+                            .get(sid)
+                            .is_some_and(|m| m.swarm_id.as_deref() == Some(swarm_id.as_str()))
+                })
+                .collect()
+        };
+        // Never hold swarm_members across the awaits below: fanout, persist,
+        // and broadcast each manage their own lock scopes.
+        for sid in &recipients {
+            let _ = fanout_session_event(
+                swarm_members,
+                sid,
+                ServerEvent::Notification {
+                    from_session: req_session_id.clone(),
+                    from_name: from_name.clone(),
+                    notification_type: NotificationType::Message {
+                        scope: Some("plan".to_string()),
+                        channel: None,
+                        tldr: None,
+                    },
+                    message: notification_msg.clone(),
+                },
+            )
+            .await;
         }
         for sid in recipients {
             let _ = queue_soft_interrupt_for_session(
@@ -219,12 +244,9 @@ pub(super) async fn handle_comm_propose_plan(
         return;
     }
 
-    // Non-coordinator proposal path. A cycle among the proposed items alone is
-    // a cycle in any merged graph, so reject it here for immediate proposer
-    // feedback instead of storing a proposal that can only bounce at approval.
-    // (Cycles that only form against the *existing* plan are caught at
-    // approve-time, where the merge is authoritative.)
-    if let Some(message) = plan_cycle_error(&items) {
+    // Non-coordinator proposal path. Reject oversized plans, duplicate IDs,
+    // and internal cycles before storing.
+    if let Some(message) = validate_plan_items_basic(&items) {
         let _ = client_event_tx.send(ServerEvent::Error {
             id,
             message,
@@ -276,41 +298,49 @@ pub(super) async fn handle_comm_propose_plan(
     );
 
     let proposer_confirmation = "Plan proposal sent to coordinator (not yet applied).".to_string();
-    {
-        let members = swarm_members.read().await;
-        if let Some(member) = members.get(&coordinator_id) {
-            let _ = member.event_tx.send(ServerEvent::Notification {
-                from_session: req_session_id.clone(),
-                from_name: from_name.clone(),
-                notification_type: NotificationType::Message {
-                    scope: Some("plan_proposal".to_string()),
-                    channel: None,
-                    tldr: None,
-                },
-                message: notification_msg.clone(),
-            });
-            let _ = member.event_tx.send(ServerEvent::SwarmPlanProposal {
-                swarm_id: swarm_id.clone(),
-                proposer_session: req_session_id.clone(),
-                proposer_name: from_name.clone(),
-                items: items.clone(),
-                summary: summary.clone(),
-                proposal_key: proposal_key.clone(),
-            });
-        }
-        if let Some(member) = members.get(&req_session_id) {
-            let _ = member.event_tx.send(ServerEvent::Notification {
-                from_session: req_session_id.clone(),
-                from_name: from_name.clone(),
-                notification_type: NotificationType::Message {
-                    scope: Some("plan_proposal".to_string()),
-                    channel: None,
-                    tldr: None,
-                },
-                message: proposer_confirmation.clone(),
-            });
-        }
-    }
+    let _ = fanout_session_event(
+        swarm_members,
+        &coordinator_id,
+        ServerEvent::Notification {
+            from_session: req_session_id.clone(),
+            from_name: from_name.clone(),
+            notification_type: NotificationType::Message {
+                scope: Some("plan_proposal".to_string()),
+                channel: None,
+                tldr: None,
+            },
+            message: notification_msg.clone(),
+        },
+    )
+    .await;
+    let _ = fanout_session_event(
+        swarm_members,
+        &coordinator_id,
+        ServerEvent::SwarmPlanProposal {
+            swarm_id: swarm_id.clone(),
+            proposer_session: req_session_id.clone(),
+            proposer_name: from_name.clone(),
+            items: items.clone(),
+            summary: summary.clone(),
+            proposal_key: proposal_key.clone(),
+        },
+    )
+    .await;
+    let _ = fanout_session_event(
+        swarm_members,
+        &req_session_id,
+        ServerEvent::Notification {
+            from_session: req_session_id.clone(),
+            from_name: from_name.clone(),
+            notification_type: NotificationType::Message {
+                scope: Some("plan_proposal".to_string()),
+                channel: None,
+                tldr: None,
+            },
+            message: proposer_confirmation.clone(),
+        },
+    )
+    .await;
     let _ = queue_soft_interrupt_for_session(
         &coordinator_id,
         notification_msg.clone(),
@@ -387,16 +417,31 @@ pub(super) async fn handle_comm_approve_plan(
     };
 
     let proposal_key = format!("plan_proposal:{proposer_session}");
-    let proposal_value = {
+    let proposal_entry = {
         let context = shared_context.read().await;
         context
             .get(&swarm_id)
             .and_then(|swarm_context| swarm_context.get(&proposal_key))
-            .map(|context| context.value.clone())
+            .map(|entry| (entry.from_session.clone(), entry.value.clone()))
     };
 
-    let proposal = match proposal_value {
-        Some(proposal) => proposal,
+    let proposal = match proposal_entry {
+        Some((from_session, proposal)) if from_session == proposer_session => proposal,
+        Some((from_session, _)) => {
+            finish_request(
+                swarm_mutation_runtime,
+                &mutation_state,
+                PersistedSwarmMutationResponse::Error {
+                    message: format!(
+                        "Plan proposal '{}' author '{}' does not match proposer '{}'",
+                        proposal_key, from_session, proposer_session
+                    ),
+                    retry_after_secs: None,
+                },
+            )
+            .await;
+            return;
+        }
         None => {
             finish_request(
                 swarm_mutation_runtime,
@@ -411,22 +456,15 @@ pub(super) async fn handle_comm_approve_plan(
         }
     };
 
-    if let Ok(items) = serde_json::from_str::<Vec<PlanItem>>(&proposal) {
-        let existing_count = swarm_plans
-            .read()
-            .await
-            .get(&swarm_id)
-            .map(|plan| plan.items.len())
-            .unwrap_or_default();
-        let merged_count = existing_count.saturating_add(items.len());
-        if merged_count > rayucode_plan::MAX_PLAN_ITEMS {
+    let items = match serde_json::from_str::<Vec<PlanItem>>(&proposal) {
+        Ok(items) => items,
+        Err(error) => {
             finish_request(
                 swarm_mutation_runtime,
                 &mutation_state,
                 PersistedSwarmMutationResponse::Error {
                     message: format!(
-                        "Plan approval would contain {merged_count} items, exceeding the per-swarm limit of {}; finish or clear stale plan nodes first.",
-                        rayucode_plan::MAX_PLAN_ITEMS
+                        "Pending plan proposal from '{proposer_session}' is malformed JSON: {error}"
                     ),
                     retry_after_secs: None,
                 },
@@ -434,20 +472,49 @@ pub(super) async fn handle_comm_approve_plan(
             .await;
             return;
         }
-        // Validate the merged graph (existing plan + proposed items) for
-        // dependency cycles before committing. A cycle here permanently wedges
-        // every task that depends on it, so reject the approval and keep the
-        // proposal pending for the proposer to fix and re-propose.
-        let merged_cycle_error = {
-            let plans = swarm_plans.read().await;
-            let mut merged: Vec<PlanItem> = plans
-                .get(&swarm_id)
-                .map(|plan| plan.items.clone())
-                .unwrap_or_default();
+    };
+
+    // Validate item cap, duplicate IDs, and cycles atomically inside a single
+    // `swarm_plans.write()` critical section so concurrent approvals cannot race
+    // past the limit or introduce conflicting item IDs/cycles.
+    let merge_result: Result<HashSet<String>, String> = {
+        let mut plans = swarm_plans.write().await;
+        let existing_items = plans
+            .get(&swarm_id)
+            .map(|plan| plan.items.clone())
+            .unwrap_or_default();
+        let merged_count = existing_items.len().saturating_add(items.len());
+        if merged_count > rayucode_plan::MAX_PLAN_ITEMS {
+            Err(format!(
+                "Plan approval would contain {merged_count} items, exceeding the per-swarm limit of {}; finish or clear stale plan nodes first.",
+                rayucode_plan::MAX_PLAN_ITEMS
+            ))
+        } else {
+            let mut merged = existing_items;
             merged.extend(items.iter().cloned());
-            plan_cycle_error(&merged)
-        };
-        if let Some(message) = merged_cycle_error {
+            if let Some(message) = validate_plan_items_basic(&merged) {
+                Err(message)
+            } else {
+                let plan = plans
+                    .entry(swarm_id.clone())
+                    .or_insert_with(VersionedPlan::new);
+                plan.items.extend(items.clone());
+                plan.version += 1;
+                plan.participants.insert(req_session_id.clone());
+                plan.participants.insert(proposer_session.clone());
+                for item in &items {
+                    if let Some(owner) = &item.assigned_to {
+                        plan.participants.insert(owner.clone());
+                    }
+                }
+                Ok(plan.participants.clone())
+            }
+        }
+    };
+
+    let participant_ids = match merge_result {
+        Ok(participants) => participants,
+        Err(message) => {
             finish_request(
                 swarm_mutation_runtime,
                 &mutation_state,
@@ -459,106 +526,96 @@ pub(super) async fn handle_comm_approve_plan(
             .await;
             return;
         }
+    };
 
-        let participant_ids = {
-            let mut plans = swarm_plans.write().await;
-            let plan = plans
-                .entry(swarm_id.clone())
-                .or_insert_with(VersionedPlan::new);
-            plan.items.extend(items.clone());
-            plan.version += 1;
-            plan.participants.insert(req_session_id.clone());
-            plan.participants.insert(proposer_session.clone());
-            for item in &items {
-                if let Some(owner) = &item.assigned_to {
-                    plan.participants.insert(owner.clone());
-                }
-            }
-            plan.participants.clone()
-        };
-
-        {
-            let mut context = shared_context.write().await;
-            if let Some(swarm_context) = context.get_mut(&swarm_id) {
-                swarm_context.remove(&proposal_key);
-            }
+    {
+        let mut context = shared_context.write().await;
+        if let Some(swarm_context) = context.get_mut(&swarm_id) {
+            swarm_context.remove(&proposal_key);
         }
+    }
 
-        broadcast_swarm_plan(
-            &swarm_id,
-            Some("proposal_approved".to_string()),
-            swarm_plans,
+    broadcast_swarm_plan(
+        &swarm_id,
+        Some("proposal_approved".to_string()),
+        swarm_plans,
+        swarm_members,
+        swarms_by_id,
+    )
+    .await;
+    record_swarm_event(
+        event_history,
+        event_counter,
+        swarm_event_tx,
+        req_session_id.clone(),
+        None,
+        Some(swarm_id.clone()),
+        SwarmEventType::PlanUpdate {
+            swarm_id: swarm_id.clone(),
+            item_count: items.len(),
+        },
+    )
+    .await;
+
+    let coordinator_name = {
+        let members = swarm_members.read().await;
+        members
+            .get(&req_session_id)
+            .and_then(|member| member.friendly_name.clone())
+    };
+
+    let message = format!(
+        "Plan approved by coordinator: {} items added from {}",
+        items.len(),
+        proposer_session
+    );
+    let recipients: Vec<String> = {
+        let members = swarm_members.read().await;
+        participant_ids
+            .into_iter()
+            .filter(|sid| {
+                members
+                    .get(sid)
+                    .is_some_and(|m| m.swarm_id.as_deref() == Some(swarm_id.as_str()))
+            })
+            .collect()
+    };
+    for sid in &recipients {
+        let _ = fanout_session_event(
             swarm_members,
-            swarms_by_id,
-        )
-        .await;
-        record_swarm_event(
-            event_history,
-            event_counter,
-            swarm_event_tx,
-            req_session_id.clone(),
-            None,
-            Some(swarm_id.clone()),
-            SwarmEventType::PlanUpdate {
-                swarm_id: swarm_id.clone(),
-                item_count: items.len(),
+            sid,
+            ServerEvent::Notification {
+                from_session: req_session_id.clone(),
+                from_name: coordinator_name.clone(),
+                notification_type: NotificationType::Message {
+                    scope: Some("plan".to_string()),
+                    channel: None,
+                    tldr: None,
+                },
+                message: message.clone(),
             },
         )
         .await;
-
-        let coordinator_name = {
-            let members = swarm_members.read().await;
-            members
-                .get(&req_session_id)
-                .and_then(|member| member.friendly_name.clone())
-        };
-
-        let message = format!(
-            "Plan approved by coordinator: {} items added from {}",
-            items.len(),
-            proposer_session
-        );
-        // Release swarm_members before queueing interrupts and persisting
-        // (persist re-reads it); see the coordinator direct-update path.
-        let mut recipients = Vec::new();
-        {
-            let members = swarm_members.read().await;
-            for sid in participant_ids {
-                if let Some(member) = members.get(&sid) {
-                    let _ = member.event_tx.send(ServerEvent::Notification {
-                        from_session: req_session_id.clone(),
-                        from_name: coordinator_name.clone(),
-                        notification_type: NotificationType::Message {
-                            scope: Some("plan".to_string()),
-                            channel: None,
-                            tldr: None,
-                        },
-                        message: message.clone(),
-                    });
-                    recipients.push(sid);
-                }
-            }
-        }
-        for sid in recipients {
-            let _ = queue_soft_interrupt_for_session(
-                &sid,
-                message.clone(),
-                false,
-                SoftInterruptSource::System,
-                soft_interrupt_queues,
-                sessions,
-            )
-            .await;
-        }
-
-        let swarm_state = SwarmState {
-            members: Arc::clone(swarm_members),
-            swarms_by_id: Arc::clone(swarms_by_id),
-            plans: Arc::clone(swarm_plans),
-            coordinators: Arc::clone(swarm_coordinators),
-        };
-        persist_swarm_state_for(&swarm_id, &swarm_state).await;
     }
+    for sid in recipients {
+        let _ = queue_soft_interrupt_for_session(
+            &sid,
+            message.clone(),
+            false,
+            SoftInterruptSource::System,
+            soft_interrupt_queues,
+            sessions,
+        )
+        .await;
+    }
+
+    let swarm_state = SwarmState {
+        members: Arc::clone(swarm_members),
+        swarms_by_id: Arc::clone(swarms_by_id),
+        plans: Arc::clone(swarm_plans),
+        coordinators: Arc::clone(swarm_coordinators),
+    };
+    persist_swarm_state_for(&swarm_id, &swarm_state).await;
 
     finish_request(
         swarm_mutation_runtime,
@@ -660,27 +717,32 @@ pub(super) async fn handle_comm_reject_plan(
             .and_then(|member| member.friendly_name.clone())
     };
 
-    let proposer_tx = swarm_members
+    let proposer_exists = swarm_members
         .read()
         .await
         .get(&proposer_session)
-        .map(|member| member.event_tx.clone());
-    if let Some(proposer_tx) = proposer_tx {
+        .is_some_and(|m| m.swarm_id.as_deref() == Some(swarm_id.as_str()));
+    if proposer_exists {
         let reason_msg = reason
             .as_ref()
             .map(|reason| format!(": {reason}"))
             .unwrap_or_default();
         let message = format!("Your plan proposal was rejected by the coordinator{reason_msg}");
-        let _ = proposer_tx.send(ServerEvent::Notification {
-            from_session: req_session_id.clone(),
-            from_name: coordinator_name.clone(),
-            notification_type: NotificationType::Message {
-                scope: Some("dm".to_string()),
-                channel: None,
-                tldr: None,
+        let _ = fanout_session_event(
+            swarm_members,
+            &proposer_session,
+            ServerEvent::Notification {
+                from_session: req_session_id.clone(),
+                from_name: coordinator_name.clone(),
+                notification_type: NotificationType::Message {
+                    scope: Some("dm".to_string()),
+                    channel: None,
+                    tldr: None,
+                },
+                message: message.clone(),
             },
-            message: message.clone(),
-        });
+        )
+        .await;
 
         let _ = queue_soft_interrupt_for_session(
             &proposer_session,

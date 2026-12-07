@@ -40,11 +40,15 @@ pub(super) async fn handle_comm_set_swarm_label(
     event_counter: &Arc<std::sync::atomic::AtomicU64>,
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
 ) {
-    let (swarm_id, friendly_name) = {
+    let (swarm_id, friendly_name, is_root_interactive) = {
         let members = swarm_members.read().await;
         match members.get(&req_session_id) {
-            Some(member) => (member.swarm_id.clone(), member.friendly_name.clone()),
-            None => (None, None),
+            Some(member) => (
+                member.swarm_id.clone(),
+                member.friendly_name.clone(),
+                member.report_back_to_session_id.is_none() && !member.is_headless,
+            ),
+            None => (None, None, false),
         }
     };
     let Some(swarm_id) = swarm_id else {
@@ -55,6 +59,21 @@ pub(super) async fn handle_comm_set_swarm_label(
         });
         return;
     };
+    let authorized = {
+        let coordinators = swarm_coordinators.read().await;
+        match coordinators.get(&swarm_id) {
+            Some(coord) => coord == &req_session_id,
+            None => is_root_interactive,
+        }
+    };
+    if !authorized {
+        let _ = client_event_tx.send(ServerEvent::Error {
+            id,
+            message: "Only the swarm coordinator can set or clear the swarm label.".to_string(),
+            retry_after_secs: None,
+        });
+        return;
+    }
     let known: HashSet<String> = swarms_by_id.read().await.keys().cloned().collect();
     match super::swarm_labels::set_swarm_label(&swarm_id, &label, &known) {
         Ok(applied) => {

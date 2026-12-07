@@ -131,12 +131,20 @@ async fn resolve_spawn_working_dir(
         return Some(agent_dir);
     }
 
-    swarm_members
+    if let Some(member_dir) = swarm_members
         .read()
         .await
         .get(req_session_id)
         .and_then(|member| member.working_dir.as_ref())
         .map(|dir| dir.display().to_string())
+        .filter(|dir| !dir.trim().is_empty())
+    {
+        return Some(member_dir);
+    }
+
+    crate::session::Session::load(req_session_id)
+        .ok()
+        .and_then(|session| session.working_dir)
         .filter(|dir| !dir.trim().is_empty())
 }
 
@@ -211,8 +219,65 @@ fn clear_headed_startup_message(session_id: &str) {
     }
 }
 
+fn validate_agent_spawn_working_dir(
+    requested: &str,
+    coordinator_dir: Option<&str>,
+) -> anyhow::Result<String> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("working_dir must not be empty");
+    }
+    if trimmed.contains(['\0', '\r', '\n']) {
+        anyhow::bail!("working_dir contains invalid control characters");
+    }
+    let canonical_target = std::fs::canonicalize(trimmed).map_err(|error| {
+        anyhow::anyhow!(
+            "working_dir '{}' does not exist or cannot be resolved: {error}",
+            trimmed
+        )
+    })?;
+    if !canonical_target.is_dir() {
+        anyhow::bail!("working_dir '{}' is not a directory", trimmed);
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Some(coord) = coordinator_dir.map(str::trim).filter(|dir| !dir.is_empty())
+        && let Ok(coord_canon) = std::fs::canonicalize(coord)
+    {
+        if let Some(git_common) = super::git_common_dir_for(&coord_canon)
+            && let Some(repo_parent) = git_common.parent()
+            && let Ok(repo_canon) = std::fs::canonicalize(repo_parent)
+        {
+            allowed_roots.push(repo_canon);
+        }
+        allowed_roots.push(coord_canon);
+    }
+    if let Ok(rayu_dir) = crate::storage::rayu_dir() {
+        let worktrees_root = rayu_dir.join("worktrees");
+        if let Ok(worktrees_canon) = std::fs::canonicalize(&worktrees_root) {
+            allowed_roots.push(worktrees_canon);
+        } else if let Ok(rayu_canon) = std::fs::canonicalize(&rayu_dir) {
+            allowed_roots.push(rayu_canon.join("worktrees"));
+        }
+    }
+
+    if allowed_roots.is_empty()
+        || !allowed_roots
+            .iter()
+            .any(|root| canonical_target.starts_with(root))
+    {
+        anyhow::bail!(
+            "Refusing to spawn worker outside the coordinator workspace or ~/.rayu/worktrees: '{}'",
+            canonical_target.display()
+        );
+    }
+
+    Ok(canonical_target.display().to_string())
+}
+
 fn cleanup_prepared_visible_spawn_session(session_id: &str) {
     crate::session_env::remove_session_env(session_id);
+    crate::tool::permission_modes::forget(session_id);
     clear_headed_startup_message(session_id);
     if let Ok(path) = crate::session::session_path(session_id)
         && let Err(error) = std::fs::remove_file(&path)
@@ -375,6 +440,91 @@ pub(super) use spawn_policy::{
     clippy::too_many_arguments,
     reason = "server-side swarm spawning needs session, swarm state, provider, and event sinks together"
 )]
+pub(super) async fn admit_and_spawn_swarm_agent(
+    id: u64,
+    req_session_id: &str,
+    lane_id: Option<String>,
+    reassign: bool,
+    working_dir: Option<String>,
+    initial_message: Option<String>,
+    spawn_mode: Option<SwarmSpawnMode>,
+    requested_model: Option<String>,
+    requested_effort: Option<String>,
+    label: Option<String>,
+    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    sessions: &SessionAgents,
+    global_session_id: &Arc<RwLock<String>>,
+    provider_template: &Arc<dyn Provider>,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
+    event_counter: &Arc<std::sync::atomic::AtomicU64>,
+    swarm_event_tx: &broadcast::Sender<SwarmEvent>,
+    mcp_pool: &Arc<crate::mcp::SharedMcpPool>,
+    soft_interrupt_queues: &SessionInterruptQueues,
+    client_connections: &ClientConnections,
+) -> Result<String, Option<String>> {
+    let admission_key = swarm_members
+        .read()
+        .await
+        .get(req_session_id)
+        .and_then(|member| member.swarm_id.clone())
+        .unwrap_or_else(|| req_session_id.to_string());
+    let admission_lock = spawn_admission_lock(&admission_key);
+    let _admission_guard = admission_lock.lock().await;
+    let Some(swarm_id) = ensure_spawn_coordinator_swarm(
+        id,
+        req_session_id,
+        client_event_tx,
+        swarm_members,
+        swarms_by_id,
+        swarm_coordinators,
+        swarm_plans,
+        crate::config::config().agents.swarm_max_concurrent_agents,
+    )
+    .await
+    else {
+        return Err(None);
+    };
+    spawn_swarm_agent_with_policy(
+        req_session_id,
+        &swarm_id,
+        lane_id,
+        reassign,
+        working_dir,
+        initial_message,
+        spawn_mode,
+        requested_model,
+        requested_effort,
+        label,
+        None,
+        None,
+        true,
+        sessions,
+        global_session_id,
+        provider_template,
+        swarm_members,
+        swarms_by_id,
+        swarm_coordinators,
+        swarm_plans,
+        event_history,
+        event_counter,
+        swarm_event_tx,
+        mcp_pool,
+        soft_interrupt_queues,
+        client_connections,
+    )
+    .await
+    .map_err(|error| Some(error.to_string()))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "server-side swarm spawning needs session, swarm state, provider, and event sinks together"
+)]
+#[allow(dead_code)]
 pub(super) async fn spawn_swarm_agent(
     req_session_id: &str,
     swarm_id: &str,
@@ -412,6 +562,7 @@ pub(super) async fn spawn_swarm_agent(
         requested_effort,
         label,
         None,
+        None,
         true,
         sessions,
         global_session_id,
@@ -430,6 +581,26 @@ pub(super) async fn spawn_swarm_agent(
     .await
 }
 
+fn apply_child_permission_mode(
+    req_session_id: &str,
+    child_session_id: &str,
+    permission_mode_override: Option<crate::protocol::PermissionMode>,
+) {
+    let inherited =
+        crate::tool::permission_modes::inherit_for_worker(req_session_id, child_session_id);
+    if permission_mode_override == Some(crate::protocol::PermissionMode::Plan) {
+        crate::tool::permission_modes::seed_child(
+            req_session_id,
+            child_session_id,
+            crate::protocol::PermissionMode::Plan,
+        );
+    } else if let Some(pinned) = permission_mode_override
+        && inherited.is_none()
+    {
+        crate::tool::permission_modes::seed_child(req_session_id, child_session_id, pinned);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "server-side swarm spawning needs session, swarm state, provider, and event sinks together"
@@ -445,6 +616,7 @@ async fn spawn_swarm_agent_with_policy(
     requested_model: Option<String>,
     requested_effort: Option<String>,
     label: Option<String>,
+    friendly_name_override: Option<String>,
     permission_mode_override: Option<crate::protocol::PermissionMode>,
     enforce_agent_model_policy: bool,
     sessions: &SessionAgents,
@@ -475,8 +647,28 @@ async fn spawn_swarm_agent_with_policy(
             .map_err(anyhow::Error::msg)?;
     }
     let requested_effort = requested_effort.or(profile_effort);
-    let resolved_working_dir =
-        resolve_spawn_working_dir(working_dir, req_session_id, sessions, swarm_members).await;
+    let explicit_working_dir = working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_string);
+    let coordinator_working_dir =
+        resolve_spawn_working_dir(None, req_session_id, sessions, swarm_members).await;
+    let resolved_working_dir = if let Some(explicit_dir) = explicit_working_dir {
+        if enforce_agent_model_policy {
+            Some(validate_agent_spawn_working_dir(
+                &explicit_dir,
+                coordinator_working_dir.as_deref(),
+            )?)
+        } else {
+            if explicit_dir.contains(['\0', '\r', '\n']) {
+                anyhow::bail!("working_dir contains invalid control characters");
+            }
+            Some(explicit_dir)
+        }
+    } else {
+        coordinator_working_dir
+    };
     let coordinator = resolve_coordinator_spawn_identity(req_session_id, sessions).await;
     let coordinator_is_canary = coordinator.is_canary;
     // Capture the requesting client's terminal env so spawn hooks place the new
@@ -561,6 +753,9 @@ async fn spawn_swarm_agent_with_policy(
             startup_message.as_deref(),
             |session_id, cwd, selfdev_requested, provider_key| {
                 crate::session_env::inherit_session_env(req_session_id, session_id);
+                // Seed child permission mode BEFORE launching the external client
+                // process so its first turn cannot race ahead of mode inheritance.
+                apply_child_permission_mode(req_session_id, session_id, permission_mode_override);
                 if let Some(lane_id) = lane_id.as_deref() {
                     let brief = super::swarm_todo_link::seed_spawn_lane(
                         req_session_id,
@@ -646,19 +841,7 @@ async fn spawn_swarm_agent_with_policy(
     // coordinator must not gain unrestricted edits by delegating. Recorded
     // before the worker's first turn starts. Internal read-only commands
     // (`/review`, `/judge`) may explicitly pin a stricter mode (e.g. `Plan`).
-    let inherited =
-        crate::tool::permission_modes::inherit_for_worker(req_session_id, &new_session_id);
-    if permission_mode_override == Some(crate::protocol::PermissionMode::Plan) {
-        crate::tool::permission_modes::seed_child(
-            req_session_id,
-            &new_session_id,
-            crate::protocol::PermissionMode::Plan,
-        );
-    } else if let Some(pinned) = permission_mode_override
-        && inherited.is_none()
-    {
-        crate::tool::permission_modes::seed_child(req_session_id, &new_session_id, pinned);
-    }
+    apply_child_permission_mode(req_session_id, &new_session_id, permission_mode_override);
     {
         let mut plans = swarm_plans.write().await;
         if let Some(plan) = plans.get_mut(swarm_id)
@@ -692,6 +875,19 @@ async fn spawn_swarm_agent_with_policy(
         )
         .await;
     }
+    if let Some(explicit_name) = friendly_name_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let sanitized = rayucode_swarm_core::sanitize_untrusted_label_for_prompt(explicit_name, 64);
+        if !sanitized.is_empty() {
+            let mut members = swarm_members.write().await;
+            if let Some(member) = members.get_mut(&new_session_id) {
+                member.friendly_name = Some(sanitized);
+            }
+        }
+    }
     // Label the worker with what it was spawned for so the swarm strip and
     // member lists can show the task, not just the animal name. An explicit
     // spawn `label` wins; otherwise the label is derived from the initial prompt.
@@ -705,6 +901,9 @@ async fn spawn_swarm_agent_with_policy(
         coordinators: Arc::clone(swarm_coordinators),
     };
     persist_swarm_state_for(swarm_id, &swarm_state).await;
+    if friendly_name_override.is_some() {
+        broadcast_swarm_status(swarm_id, swarm_members, swarms_by_id).await;
+    }
 
     if let Some(initial_msg) = startup_message
         && is_headless_fallback
@@ -872,6 +1071,7 @@ pub(super) async fn handle_comm_spawn(
         model,
         effort,
         label,
+        None,
         permission_mode_override,
         true,
         client_event_tx,
@@ -911,6 +1111,7 @@ pub(super) async fn handle_user_swarm_spawn(
     model: Option<String>,
     effort: Option<String>,
     label: Option<String>,
+    friendly_name: Option<String>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
     sessions: &SessionAgents,
     global_session_id: &Arc<RwLock<String>>,
@@ -941,6 +1142,7 @@ pub(super) async fn handle_user_swarm_spawn(
         model,
         effort,
         label,
+        friendly_name,
         None,
         false,
         client_event_tx,
@@ -977,6 +1179,7 @@ async fn handle_comm_spawn_with_policy(
     model: Option<String>,
     effort: Option<String>,
     label: Option<String>,
+    friendly_name: Option<String>,
     permission_mode_override: Option<crate::protocol::PermissionMode>,
     enforce_agent_model_policy: bool,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
@@ -997,15 +1200,32 @@ async fn handle_comm_spawn_with_policy(
     swarm_mutation_runtime: &SwarmMutationRuntime,
     client_connections: &ClientConnections,
 ) {
-    // Hold this swarm's admission through member registration so concurrent
-    // recursive requests cannot all pass the population check against stale
-    // state. Unrelated swarms retain independent spawn throughput.
-    let admission_key = swarm_members
-        .read()
-        .await
-        .get(&req_session_id)
-        .and_then(|member| member.swarm_id.clone())
-        .unwrap_or_else(|| req_session_id.clone());
+    // Ensure Orchestrator sessions enroll BEFORE picking the admission lock key
+    // so concurrent first spawns serialize on the enrolled swarm_id.
+    let pre_swarm_id = {
+        let existing = swarm_members
+            .read()
+            .await
+            .get(&req_session_id)
+            .and_then(|member| member.swarm_id.clone());
+        match existing {
+            Some(sid) => Some(sid),
+            None if crate::tool::permission_modes::effective_mode(&req_session_id)
+                == Some(crate::protocol::PermissionMode::Orchestrator) =>
+            {
+                ensure_orchestrator_swarm_enrollment(
+                    &req_session_id,
+                    swarm_members,
+                    swarms_by_id,
+                    swarm_coordinators,
+                    swarm_plans,
+                )
+                .await
+            }
+            None => None,
+        }
+    };
+    let admission_key = pre_swarm_id.unwrap_or_else(|| req_session_id.clone());
     let admission_lock = spawn_admission_lock(&admission_key);
     let admission_guard = admission_lock.lock().await;
     let swarm_id = match ensure_spawn_coordinator_swarm(
@@ -1039,6 +1259,11 @@ async fn handle_comm_spawn_with_policy(
             effort.clone().unwrap_or_default(),
             model.clone().unwrap_or_default(),
             label.clone().unwrap_or_default(),
+            friendly_name.clone().unwrap_or_default(),
+            permission_mode_override
+                .map(|mode| format!("{mode:?}"))
+                .unwrap_or_default(),
+            enforce_agent_model_policy.to_string(),
             reassign.to_string(),
         ],
     );
@@ -1066,6 +1291,7 @@ async fn handle_comm_spawn_with_policy(
         model,
         effort,
         label,
+        friendly_name,
         permission_mode_override,
         enforce_agent_model_policy,
         sessions,
@@ -1189,31 +1415,69 @@ pub(super) async fn handle_comm_stop(
             }
         };
 
+    let requester_is_root_coordinator = {
+        let req_is_root = swarm_members
+            .read()
+            .await
+            .get(&req_session_id)
+            .is_some_and(|member| member.report_back_to_session_id.is_none());
+        let coord = swarm_coordinators.read().await.get(&swarm_id).cloned();
+        req_is_root
+            && match coord.as_deref() {
+                Some(coordinator_id) => coordinator_id == req_session_id,
+                None => true,
+            }
+    };
+
     let stop_allowed = {
         let members = swarm_members.read().await;
         members
             .get(&target_session)
             .map(|member| {
-                swarm_stop_allowed_by_owner(&req_session_id, member, force)
-                    || (!force
-                        && super::swarm_is_self_or_ancestor(
-                            &members,
-                            &req_session_id,
-                            &target_session,
-                        ))
+                swarm_stop_allowed_by_owner(
+                    &req_session_id,
+                    member,
+                    force,
+                    requester_is_root_coordinator,
+                ) || super::swarm_is_self_or_ancestor(
+                    &members,
+                    &req_session_id,
+                    &target_session,
+                )
             })
             .unwrap_or(false)
     };
     if !stop_allowed {
+        let message = if force && !requester_is_root_coordinator {
+            format!(
+                "Refusing to force-stop session '{target_session}': only the swarm's root coordinator may force-stop non-owned sessions."
+            )
+        } else {
+            format!(
+                "Refusing to stop session '{target_session}' because it was not spawned by this coordinator. Pass force=true from the root coordinator to stop a non-owned/user-created swarm session explicitly."
+            )
+        };
         let _ = client_event_tx.send(ServerEvent::Error {
             id,
-            message: format!(
-                "Refusing to stop session '{target_session}' because it was not spawned by this coordinator. Pass force=true to stop a non-owned/user-created swarm session explicitly."
-            ),
+            message,
             retry_after_secs: None,
         });
         return;
     }
+
+    let mutation_key = request_key(&req_session_id, "stop", &[swarm_id, target_session.clone()]);
+    let Some(mutation_state) = begin_or_replay(
+        swarm_mutation_runtime,
+        &mutation_key,
+        "stop",
+        &req_session_id,
+        id,
+        client_event_tx,
+    )
+    .await
+    else {
+        return;
+    };
 
     // Cancel any active in-flight turn on the stopped session immediately so
     // headless workers stop burning tokens/running tools rather than continuing
@@ -1243,20 +1507,6 @@ pub(super) async fn handle_comm_stop(
         },
     )
     .await;
-
-    let mutation_key = request_key(&req_session_id, "stop", &[swarm_id, target_session.clone()]);
-    let Some(mutation_state) = begin_or_replay(
-        swarm_mutation_runtime,
-        &mutation_key,
-        "stop",
-        &req_session_id,
-        id,
-        client_event_tx,
-    )
-    .await
-    else {
-        return;
-    };
 
     let removed_agent = super::remove_session_entry(sessions, &target_session).await;
     let removed_live_agent = removed_agent.is_some();
@@ -1335,6 +1585,10 @@ pub(super) async fn handle_comm_stop(
         channel_subscriptions_by_session,
     )
     .await;
+    crate::tool::permission_modes::forget(&target_session);
+    crate::session_metrics::forget(&target_session);
+    super::live_status::forget(&target_session);
+    crate::session_effort::forget_session_effort(&target_session);
 
     let response = if removed_live_agent || removed_swarm_id.is_some() {
         PersistedSwarmMutationResponse::Done
@@ -1351,8 +1605,10 @@ fn swarm_stop_allowed_by_owner(
     req_session_id: &str,
     target_member: &SwarmMember,
     force: bool,
+    requester_is_root_coordinator: bool,
 ) -> bool {
-    force || target_member.report_back_to_session_id.as_deref() == Some(req_session_id)
+    (force && requester_is_root_coordinator)
+        || target_member.report_back_to_session_id.as_deref() == Some(req_session_id)
 }
 
 async fn resolve_stop_target_session(
@@ -1373,13 +1629,14 @@ async fn resolve_stop_target_session(
         return Ok(target.to_string());
     }
 
+    let allow_partial_id = target.chars().count() >= 4;
     let mut matches = members
         .iter()
         .filter(|(_, member)| member.swarm_id.as_deref() == Some(swarm_id))
         .filter(|(session_id, member)| {
             member.friendly_name.as_deref() == Some(target)
-                || session_id.starts_with(target)
-                || session_id.ends_with(target)
+                || (allow_partial_id
+                    && (session_id.starts_with(target) || session_id.ends_with(target)))
         })
         .map(|(session_id, member)| {
             (

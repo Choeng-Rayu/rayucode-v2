@@ -1908,8 +1908,8 @@ impl Tool for CommunicateTool {
                 {
                     session_ids.push(target_session);
                 }
-                let timeout_minutes = params.timeout_minutes.unwrap_or(60);
-                let timeout_secs = timeout_minutes * 60;
+                let timeout_minutes = params.timeout_minutes.unwrap_or(60).clamp(1, 24 * 60);
+                let timeout_secs = timeout_minutes.saturating_mul(60);
                 // Public member waits are always asynchronous. The blocking
                 // CommAwaitMembers protocol remains available internally, but agents must not park an entire
                 // turn waiting on a worker or a long-lived socket.

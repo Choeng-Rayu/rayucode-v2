@@ -101,11 +101,14 @@ pub(super) async fn awaited_member_statuses(
         .collect()
 }
 
+const MAX_AWAIT_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+const MAX_ACTIVE_AWAITS_PER_SESSION: usize = 32;
+
 fn short_member_name(member: &AwaitedMemberStatus) -> String {
     member
         .friendly_name
         .clone()
-        .unwrap_or_else(|| member.session_id[..8.min(member.session_id.len())].to_string())
+        .unwrap_or_else(|| rayucode_swarm_core::short_session_id(&member.session_id))
 }
 
 pub(super) fn timeout_summary(member_statuses: &[AwaitedMemberStatus]) -> String {
@@ -326,8 +329,11 @@ pub(super) async fn spawn_or_resume_await_members(
             let is_background = refresh_pending_state(&state)
                 .map(|latest| latest.background)
                 .unwrap_or(state.background);
-            if !is_background && await_members_runtime.retain_open_waiters(&key).await == 0 {
-                await_members_runtime.clear_active(&key).await;
+            if !is_background
+                && await_members_runtime
+                    .clear_active_if_no_open_waiters(&key)
+                    .await
+            {
                 return;
             }
 
@@ -490,11 +496,12 @@ pub(super) async fn handle_comm_await_members(
             return;
         }
 
-        let requested_deadline = SystemTime::now()
+        let clamped_timeout_secs = timeout_secs.unwrap_or(3600).clamp(1, MAX_AWAIT_TIMEOUT_SECS);
+        let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis() as u64
-            + Duration::from_secs(timeout_secs.unwrap_or(3600)).as_millis() as u64;
+            .as_millis() as u64;
+        let requested_deadline = now_ms.saturating_add(clamped_timeout_secs.saturating_mul(1000));
         let mut state = persisted.unwrap_or_else(|| {
             ensure_pending_state(
                 &key,
@@ -521,14 +528,28 @@ pub(super) async fn handle_comm_await_members(
             save_state(&state);
         }
 
-        let already_expired = state.deadline_unix_ms
-            <= SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
+        let already_expired = state.deadline_unix_ms <= now_ms;
         // A completed generation may still be draining socket waiters while
         // this new one starts. Never share runtime ownership between them.
         let runtime_key = state.dependency_id();
+
+        if !already_expired
+            && !ctx.await_members_runtime.is_active(&runtime_key).await
+            && ctx
+                .await_members_runtime
+                .active_count_for_session(&req_session_id)
+                .await
+                >= MAX_ACTIVE_AWAITS_PER_SESSION
+        {
+            let _ = ctx.client_event_tx.send(ServerEvent::Error {
+                id,
+                message: format!(
+                    "Too many concurrent await_members watchers for session (limit {MAX_ACTIVE_AWAITS_PER_SESSION}). Wait for existing watches to resolve."
+                ),
+                retry_after_secs: Some(5),
+            });
+            return;
+        }
 
         // Background mode: hand off to a detached watcher and answer the tool
         // immediately so the requesting turn stays responsive. Completion is
@@ -563,7 +584,7 @@ pub(super) async fn handle_comm_await_members(
 
             if ctx
                 .await_members_runtime
-                .mark_active_if_new(&runtime_key)
+                .mark_active_for_session_if_new(&runtime_key, &req_session_id)
                 .await
             {
                 publish_await_started_card(&state, &initial_statuses);
@@ -594,12 +615,12 @@ pub(super) async fn handle_comm_await_members(
             return;
         }
 
-        // Blocking mode: register a socket waiter that the watcher resolves.
-        ctx.await_members_runtime
-            .add_waiter(&runtime_key, id, ctx.client_event_tx)
-            .await;
-
+        // Blocking mode: register a socket waiter and claim watcher ownership
+        // atomically under one lock so an exiting watcher cannot orphan it.
         if already_expired {
+            ctx.await_members_runtime
+                .add_waiter(&runtime_key, id, ctx.client_event_tx)
+                .await;
             let summary = timeout_summary(&initial_statuses);
             let _ =
                 persist_final_response(&state, false, initial_statuses.clone(), summary.clone());
@@ -616,7 +637,12 @@ pub(super) async fn handle_comm_await_members(
 
         if ctx
             .await_members_runtime
-            .mark_active_if_new(&runtime_key)
+            .register_waiter_and_claim_active(
+                &runtime_key,
+                &req_session_id,
+                id,
+                ctx.client_event_tx,
+            )
             .await
         {
             spawn_or_resume_await_members(

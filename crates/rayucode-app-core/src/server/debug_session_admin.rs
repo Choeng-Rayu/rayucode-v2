@@ -1,7 +1,9 @@
 use super::{
-    SessionInterruptQueues, SwarmEvent, SwarmEventType, SwarmMember, SwarmState, VersionedPlan,
-    broadcast_swarm_status, create_headless_session, persist_swarm_state_for, record_swarm_event,
-    remove_background_tool_signal, remove_session_interrupt_queue,
+    ChannelSubscriptions, SessionInterruptQueues, SwarmEvent, SwarmEventType, SwarmMember,
+    SwarmState, VersionedPlan, broadcast_swarm_status, create_headless_session,
+    persist_swarm_state_for, record_swarm_event, remove_background_tool_signal,
+    remove_session_channel_subscriptions, remove_session_from_swarm,
+    remove_session_interrupt_queue,
 };
 use crate::provider::Provider;
 use anyhow::Result;
@@ -60,6 +62,8 @@ pub(super) async fn maybe_handle_session_admin_command(
     swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
     swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    channel_subscriptions: &ChannelSubscriptions,
+    channel_subscriptions_by_session: &ChannelSubscriptions,
     event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
     event_counter: &Arc<std::sync::atomic::AtomicU64>,
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
@@ -141,12 +145,35 @@ pub(super) async fn maybe_handle_session_admin_command(
         }
 
         let (swarm_id, friendly_name) = {
-            let mut members = swarm_members.write().await;
+            let members = swarm_members.read().await;
             members
-                .remove(target_id)
-                .map(|member| (member.swarm_id, member.friendly_name))
+                .get(target_id)
+                .map(|member| (member.swarm_id.clone(), member.friendly_name.clone()))
                 .unwrap_or((None, None))
         };
+
+        if let Some(ref swarm_id) = swarm_id {
+            remove_session_from_swarm(
+                target_id,
+                swarm_id,
+                swarm_members,
+                swarms_by_id,
+                swarm_coordinators,
+                swarm_plans,
+            )
+            .await;
+            remove_session_channel_subscriptions(
+                target_id,
+                channel_subscriptions,
+                channel_subscriptions_by_session,
+            )
+            .await;
+        }
+        swarm_members.write().await.remove(target_id);
+        crate::tool::permission_modes::forget(target_id);
+        crate::session_metrics::forget(target_id);
+        super::live_status::forget(target_id);
+        crate::session_effort::forget_session_effort(target_id);
 
         if let Some(ref swarm_id) = swarm_id {
             record_swarm_event(
@@ -175,36 +202,6 @@ pub(super) async fn maybe_handle_session_admin_command(
             )
             .await;
 
-            {
-                let mut swarms = swarms_by_id.write().await;
-                if let Some(swarm) = swarms.get_mut(swarm_id) {
-                    swarm.remove(target_id);
-                    if swarm.is_empty() {
-                        swarms.remove(swarm_id);
-                    }
-                }
-            }
-
-            let was_coordinator = {
-                let coordinators = swarm_coordinators.read().await;
-                coordinators
-                    .get(swarm_id)
-                    .map(|coordinator| coordinator == target_id)
-                    .unwrap_or(false)
-            };
-            if was_coordinator {
-                let new_coordinator = {
-                    let swarms = swarms_by_id.read().await;
-                    swarms
-                        .get(swarm_id)
-                        .and_then(|members| members.iter().min().cloned())
-                };
-                let mut coordinators = swarm_coordinators.write().await;
-                coordinators.remove(swarm_id);
-                if let Some(new_id) = new_coordinator {
-                    coordinators.insert(swarm_id.clone(), new_id);
-                }
-            }
             let swarm_state = SwarmState {
                 members: Arc::clone(swarm_members),
                 swarms_by_id: Arc::clone(swarms_by_id),

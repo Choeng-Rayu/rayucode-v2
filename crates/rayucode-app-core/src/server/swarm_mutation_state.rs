@@ -4,9 +4,11 @@ use crate::server::durable_state::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{RwLock, mpsc};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 const SWARM_MUTATION_DIR: &str = "rayu-swarm-mutations";
 const FINAL_STATE_TTL: Duration = Duration::from_secs(30);
@@ -68,6 +70,56 @@ pub(crate) struct PersistedSwarmMutationState {
     pub final_response: Option<PersistedSwarmMutationResponse>,
 }
 
+/// RAII handle for an active swarm mutation execution. If the owning async task
+/// is cancelled or panics before calling [`finish_request`], `Drop` releases the
+/// active claim and notifies all coalesced waiters with an abort error so the
+/// key is never wedged permanently.
+pub(crate) struct SwarmMutationGuard {
+    state: PersistedSwarmMutationState,
+    runtime: SwarmMutationRuntime,
+    finished: AtomicBool,
+}
+
+impl Deref for SwarmMutationGuard {
+    type Target = PersistedSwarmMutationState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl Drop for SwarmMutationGuard {
+    fn drop(&mut self) {
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let waiters = {
+            let mut sync = self
+                .runtime
+                .sync
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let waiters = sync.waiters.remove(&self.state.key).unwrap_or_default();
+            sync.active_keys.remove(&self.state.key);
+            waiters
+        };
+        let abort_response = PersistedSwarmMutationResponse::Error {
+            message: format!(
+                "Swarm mutation '{}' was interrupted before completion; retry if needed.",
+                self.state.action
+            ),
+            retry_after_secs: Some(1),
+        };
+        for waiter in waiters {
+            let _ = waiter.client_event_tx.send(
+                abort_response
+                    .clone()
+                    .into_server_event(waiter.request_id, &self.state.session_id),
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SwarmMutationWaiter {
     request_id: u64,
@@ -76,24 +128,21 @@ struct SwarmMutationWaiter {
 
 /// In-memory coordination for in-flight swarm mutations.
 ///
-/// A single lock guards both the active-key set and the waiter map so the
-/// persisted-final check, waiter registration, and active-claim in
-/// [`begin_or_replay`] form one atomic step with respect to
-/// [`finish_request`] draining waiters and releasing the claim. Splitting
-/// these across separate locks allowed a TOCTOU where a duplicate request
-/// could observe "no final state" before the original finished, then
-/// register itself after the finisher had already drained waiters and
-/// cleared the active claim, re-executing the whole mutation (double
-/// assign/spawn).
+/// A single synchronous mutex guards the active-key set, waiter map, and
+/// short-lived completed cache so the final check, waiter registration, and
+/// active-claim in [`begin_or_replay`] form one atomic step with respect to
+/// [`finish_request`] draining waiters and releasing the claim — and so
+/// [`SwarmMutationGuard::drop`] can synchronously release claims on task abort.
 #[derive(Default)]
 struct SwarmMutationSync {
     active_keys: HashSet<String>,
     waiters: HashMap<String, Vec<SwarmMutationWaiter>>,
+    completed: HashMap<String, (Instant, PersistedSwarmMutationResponse)>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct SwarmMutationRuntime {
-    sync: Arc<RwLock<SwarmMutationSync>>,
+    sync: Arc<StdMutex<SwarmMutationSync>>,
 }
 
 fn is_stale(state: &PersistedSwarmMutationState) -> bool {
@@ -158,7 +207,7 @@ pub(super) async fn begin_or_replay(
     session_id: &str,
     request_id: u64,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
-) -> Option<PersistedSwarmMutationState> {
+) -> Option<SwarmMutationGuard> {
     begin_with_mode(
         runtime,
         key,
@@ -185,7 +234,7 @@ pub(super) async fn begin_or_join_in_flight(
     session_id: &str,
     request_id: u64,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
-) -> Option<PersistedSwarmMutationState> {
+) -> Option<SwarmMutationGuard> {
     begin_with_mode(
         runtime,
         key,
@@ -206,21 +255,43 @@ async fn begin_with_mode(
     request_id: u64,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
     replay_final: bool,
-) -> Option<PersistedSwarmMutationState> {
+) -> Option<SwarmMutationGuard> {
+    // Perform any cross-restart disk lookup outside the mutex so filesystem I/O
+    // never blocks other mutation keys.
+    let disk_final = if replay_final {
+        let key_owned = key.to_string();
+        tokio::task::spawn_blocking(move || {
+            load_state(&key_owned).and_then(|state| state.final_response)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
     {
-        // Hold the sync lock across the persisted-final check, waiter
-        // registration, and active-claim. If the original executor finishes
-        // concurrently it either persisted the final response before we
-        // loaded (we replay it here) or still holds the active claim (we
-        // become a waiter that its finish drains). It can never slip fully
-        // between the check and the claim, because finish drains/clears
-        // under this same lock only after persisting the final state.
-        let mut sync = runtime.sync.write().await;
-        if replay_final
-            && let Some(final_response) = load_state(key).and_then(|state| state.final_response)
-        {
-            let _ = client_event_tx.send(final_response.into_server_event(request_id, session_id));
-            return None;
+        let mut sync = runtime
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        sync.completed
+            .retain(|_, (completed_at, _)| now.saturating_duration_since(*completed_at) <= FINAL_STATE_TTL);
+
+        if replay_final {
+            if let Some((_, final_response)) = sync.completed.get(key).cloned() {
+                let _ =
+                    client_event_tx.send(final_response.into_server_event(request_id, session_id));
+                return None;
+            }
+            if !sync.active_keys.contains(key)
+                && let Some(final_response) = disk_final
+            {
+                let _ =
+                    client_event_tx.send(final_response.into_server_event(request_id, session_id));
+                return None;
+            }
         }
         sync.waiters
             .entry(key.to_string())
@@ -234,8 +305,8 @@ async fn begin_with_mode(
         }
     }
 
-    if replay_final {
-        Some(ensure_pending_state(key, action, session_id))
+    let state = if replay_final {
+        ensure_pending_state(key, action, session_id)
     } else {
         // A control-driven mutation is a fresh attempt: never resurrect a
         // stale persisted final response as this attempt's state.
@@ -247,15 +318,23 @@ async fn begin_with_mode(
             final_response: None,
         };
         save_state(&state);
-        Some(state)
-    }
+        state
+    };
+
+    Some(SwarmMutationGuard {
+        state,
+        runtime: runtime.clone(),
+        finished: AtomicBool::new(false),
+    })
 }
 
 pub(super) async fn finish_request(
     runtime: &SwarmMutationRuntime,
-    state: &PersistedSwarmMutationState,
+    guard: &SwarmMutationGuard,
     response: PersistedSwarmMutationResponse,
 ) {
+    guard.finished.store(true, Ordering::Release);
+    let state = &guard.state;
     // Do not cache transient spawn failures for 30s — otherwise an immediate
     // retry after fixing capacity/config/model errors replays the stale error
     // instead of attempting a fresh spawn. In-flight waiters still receive the
@@ -268,7 +347,14 @@ pub(super) async fn finish_request(
         state.clone()
     };
     let waiters = {
-        let mut sync = runtime.sync.write().await;
+        let mut sync = runtime
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache_final {
+            sync.completed
+                .insert(persisted.key.clone(), (Instant::now(), response.clone()));
+        }
         let waiters = sync.waiters.remove(&persisted.key).unwrap_or_default();
         sync.active_keys.remove(&persisted.key);
         waiters

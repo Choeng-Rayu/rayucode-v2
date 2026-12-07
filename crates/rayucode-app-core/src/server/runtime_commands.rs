@@ -591,6 +591,14 @@ pub(super) struct SwarmControlContext<'a> {
         &'a Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>,
     pub(super) swarm_plans:
         &'a Arc<tokio::sync::RwLock<std::collections::HashMap<String, super::VersionedPlan>>>,
+    pub(super) shared_context: &'a Arc<
+        tokio::sync::RwLock<
+            std::collections::HashMap<
+                String,
+                std::collections::HashMap<String, super::SharedContext>,
+            >,
+        >,
+    >,
     pub(super) channel_subscriptions: &'a super::ChannelSubscriptions,
     pub(super) channel_subscriptions_by_session: &'a super::ChannelSubscriptions,
     pub(super) event_history:
@@ -613,6 +621,7 @@ fn is_subagent_clear_sentinel(value: &str) -> bool {
 #[derive(Debug, Default)]
 struct ParsedSwarmSpawn {
     name: Option<String>,
+    role: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     working_dir: Option<String>,
@@ -632,6 +641,11 @@ fn parse_swarm_spawn_args(args: &[String]) -> Result<ParsedSwarmSpawn> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let role = parsed["role"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| r.to_ascii_lowercase());
         let profile = parsed["profile"]
             .as_str()
             .map(str::trim)
@@ -692,6 +706,7 @@ fn parse_swarm_spawn_args(args: &[String]) -> Result<ParsedSwarmSpawn> {
             .map(str::to_string);
         return Ok(ParsedSwarmSpawn {
             name,
+            role,
             model,
             effort,
             working_dir,
@@ -737,6 +752,24 @@ fn parse_swarm_spawn_args(args: &[String]) -> Result<ParsedSwarmSpawn> {
                     .ok_or_else(|| anyhow::anyhow!("Missing value for --effort"))?;
                 if !val.trim().is_empty() {
                     out.effort = Some(val.trim().to_string());
+                }
+                i += 2;
+            }
+            "--role" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value for --role"))?;
+                if !val.trim().is_empty() {
+                    out.role = Some(val.trim().to_ascii_lowercase());
+                }
+                i += 2;
+            }
+            "--swarm" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value for --swarm"))?;
+                if !val.trim().is_empty() {
+                    out.swarm_id = Some(val.trim().to_string());
                 }
                 i += 2;
             }
@@ -802,8 +835,95 @@ fn parse_swarm_spawn_args(args: &[String]) -> Result<ParsedSwarmSpawn> {
     Ok(out)
 }
 
+fn extract_swarm_scope_flags(args: &[String]) -> Result<(Option<String>, bool, Vec<String>)> {
+    let mut swarm_id: Option<String> = None;
+    let mut all_swarms = false;
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                remaining.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            "--swarm" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value for --swarm"))?;
+                if !val.trim().is_empty() {
+                    swarm_id = Some(val.trim().to_string());
+                }
+                i += 2;
+            }
+            "--all-swarms" => {
+                all_swarms = true;
+                i += 1;
+            }
+            other => {
+                remaining.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    Ok((swarm_id, all_swarms, remaining))
+}
+
+/// Extract scope flags only from the leading options before positional text so
+/// free-form messages, labels, or rejection reasons containing `--swarm` or
+/// `--all-swarms` are preserved verbatim instead of being misinterpreted as flags.
+fn extract_leading_swarm_scope_flags(
+    args: &[String],
+) -> Result<(Option<String>, bool, Vec<String>)> {
+    let mut swarm_id: Option<String> = None;
+    let mut all_swarms = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "--swarm" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value for --swarm"))?;
+                if !val.trim().is_empty() {
+                    swarm_id = Some(val.trim().to_string());
+                }
+                i += 2;
+            }
+            "--all-swarms" => {
+                all_swarms = true;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    Ok((swarm_id, all_swarms, args[i..].to_vec()))
+}
+
+async fn resolve_default_swarm_scope(
+    explicit_swarm_id: Option<String>,
+    caller_session_id: Option<&str>,
+    swarm_members: &Arc<tokio::sync::RwLock<std::collections::HashMap<String, super::SwarmMember>>>,
+) -> Option<String> {
+    if explicit_swarm_id.is_some() {
+        return explicit_swarm_id;
+    }
+    let caller = caller_session_id?.trim();
+    if caller.is_empty() {
+        return None;
+    }
+    swarm_members
+        .read()
+        .await
+        .get(caller)
+        .and_then(|member| member.swarm_id.clone())
+}
+
 async fn resolve_swarm_member_target(
     target: &str,
+    target_swarm_id: Option<&str>,
     swarm_members: &Arc<tokio::sync::RwLock<std::collections::HashMap<String, super::SwarmMember>>>,
 ) -> Result<(String, Option<String>, Option<String>)> {
     let target = target.trim();
@@ -812,6 +932,11 @@ async fn resolve_swarm_member_target(
     }
     let members = swarm_members.read().await;
     if let Some(m) = members.get(target) {
+        if let Some(scope) = target_swarm_id
+            && m.swarm_id.as_deref() != Some(scope)
+        {
+            bail!("Swarm member `{target}` is not in swarm `{scope}`.");
+        }
         return Ok((
             m.session_id.clone(),
             m.swarm_id.clone(),
@@ -819,14 +944,18 @@ async fn resolve_swarm_member_target(
         ));
     }
     let lower = target.to_ascii_lowercase();
+    let allow_partial_id = target.chars().count() >= 4;
     let mut matches: Vec<&super::SwarmMember> = members
         .values()
+        .filter(|m| {
+            target_swarm_id.is_none_or(|scope| m.swarm_id.as_deref() == Some(scope))
+        })
         .filter(|m| {
             m.friendly_name
                 .as_deref()
                 .is_some_and(|n| n.eq_ignore_ascii_case(&lower))
-                || m.session_id.starts_with(target)
-                || m.session_id.ends_with(target)
+                || (allow_partial_id
+                    && (m.session_id.starts_with(target) || m.session_id.ends_with(target)))
         })
         .collect();
     matches.sort_by(|a, b| a.session_id.cmp(&b.session_id));
@@ -1069,6 +1198,7 @@ pub(super) async fn execute_swarm_command(
                 ctx.swarms_by_id,
                 ctx.swarm_coordinators,
                 ctx.swarm_plans,
+                ctx.shared_context,
                 ctx.event_history,
             )
             .await;
@@ -1090,7 +1220,7 @@ pub(super) async fn execute_swarm_command(
             .await?;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let nonce = Some(crate::id::new_id("swarm_spawn"));
-            let label = parsed.name.clone().or_else(|| parsed.task.clone());
+            let label = parsed.task.clone().or_else(|| parsed.name.clone());
             // Default API/Desktop spawns to headless so workers stream inside the daemon
             // instead of popping external terminal windows unless `--mode` overrides it.
             let spawn_mode = Some(
@@ -1110,6 +1240,7 @@ pub(super) async fn execute_swarm_command(
                 parsed.model.clone(),
                 parsed.effort.clone(),
                 label,
+                parsed.name.clone(),
                 &tx,
                 ctx.sessions,
                 ctx.global_session_id,
@@ -1143,10 +1274,34 @@ pub(super) async fn execute_swarm_command(
             }
             let spawned_id = spawned_id
                 .ok_or_else(|| anyhow::anyhow!("Swarm spawn completed without returning a session id"))?;
-            if let Some(ref explicit_name) = parsed.name {
-                let mut members = ctx.swarm_members.write().await;
-                if let Some(member) = members.get_mut(&spawned_id) {
-                    member.friendly_name = Some(explicit_name.clone());
+            if let Some(ref requested_role) = parsed.role {
+                let normalized_role = requested_role
+                    .trim()
+                    .to_ascii_lowercase()
+                    .replace([' ', '-'], "_");
+                if matches!(
+                    normalized_role.as_str(),
+                    "agent" | "worker" | "verifier" | "reviewer" | "researcher" | "worktree_manager"
+                ) {
+                    let spawned_swarm_id = {
+                        let mut members = ctx.swarm_members.write().await;
+                        if let Some(member) = members.get_mut(&spawned_id) {
+                            member.role = normalized_role;
+                            member.swarm_id.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(sid) = spawned_swarm_id {
+                        let swarm_state = super::SwarmState {
+                            members: Arc::clone(ctx.swarm_members),
+                            swarms_by_id: Arc::clone(ctx.swarms_by_id),
+                            plans: Arc::clone(ctx.swarm_plans),
+                            coordinators: Arc::clone(ctx.swarm_coordinators),
+                        };
+                        super::persist_swarm_state_for(&sid, &swarm_state).await;
+                        super::broadcast_swarm_status(&sid, ctx.swarm_members, ctx.swarms_by_id).await;
+                    }
                 }
             }
             let mut data = super::client_lifecycle::build_live_swarm_snapshot(
@@ -1157,6 +1312,7 @@ pub(super) async fn execute_swarm_command(
                 ctx.swarms_by_id,
                 ctx.swarm_coordinators,
                 ctx.swarm_plans,
+                ctx.shared_context,
                 ctx.event_history,
             )
             .await;
@@ -1168,17 +1324,38 @@ pub(super) async fn execute_swarm_command(
             Ok((data, message))
         }
         "stop" => {
-            let rest = &args[1..];
-            let Some(target_arg) = rest.first().map(String::as_str) else {
-                bail!("Usage: /swarm stop <session_id|name|all> [--force]");
+            let (explicit_swarm_id, all_swarms, rest) = extract_swarm_scope_flags(&args[1..])?;
+            let scope_swarm_id = if all_swarms {
+                None
+            } else {
+                resolve_default_swarm_scope(
+                    explicit_swarm_id,
+                    caller_session_id,
+                    ctx.swarm_members,
+                )
+                .await
             };
             let force = rest.iter().any(|a| a == "--force") || caller_session_id.is_none();
+            let positional: Vec<&str> = rest
+                .iter()
+                .map(String::as_str)
+                .filter(|arg| *arg != "--force")
+                .collect();
+            let Some(target_arg) = positional.first().copied() else {
+                bail!("Usage: /swarm stop <session_id|name|all> [--swarm <id>] [--all-swarms] [--force]");
+            };
             if target_arg.eq_ignore_ascii_case("all") {
                 let targets: Vec<(String, Option<String>, Option<String>)> = {
                     let members = ctx.swarm_members.read().await;
                     members
                         .values()
-                        .filter(|m| m.role != "coordinator" && m.swarm_id.is_some())
+                        .filter(|m| {
+                            m.role != "coordinator"
+                                && m.swarm_id.is_some()
+                                && scope_swarm_id
+                                    .as_deref()
+                                    .is_none_or(|scope| m.swarm_id.as_deref() == Some(scope))
+                        })
                         .map(|m| {
                             (
                                 m.session_id.clone(),
@@ -1238,6 +1415,7 @@ pub(super) async fn execute_swarm_command(
                     ctx.swarms_by_id,
                     ctx.swarm_coordinators,
                     ctx.swarm_plans,
+                    ctx.shared_context,
                     ctx.event_history,
                 )
                 .await;
@@ -1247,8 +1425,12 @@ pub(super) async fn execute_swarm_command(
                 let message = format!("Stopped {} swarm worker(s).", stopped.len());
                 return Ok((data, message));
             }
-            let (target_sid, swarm_id, owner) =
-                resolve_swarm_member_target(target_arg, ctx.swarm_members).await?;
+            let (target_sid, swarm_id, owner) = resolve_swarm_member_target(
+                target_arg,
+                scope_swarm_id.as_deref(),
+                ctx.swarm_members,
+            )
+            .await?;
             let driver = resolve_swarm_driver_session(
                 ctx,
                 caller_session_id,
@@ -1292,6 +1474,7 @@ pub(super) async fn execute_swarm_command(
                 ctx.swarms_by_id,
                 ctx.swarm_coordinators,
                 ctx.swarm_plans,
+                ctx.shared_context,
                 ctx.event_history,
             )
             .await;
@@ -1301,9 +1484,20 @@ pub(super) async fn execute_swarm_command(
             Ok((data, format!("Stopped swarm worker `{target_sid}`.")))
         }
         "resume" | "wake" => {
-            let rest = &args[1..];
+            let (explicit_swarm_id, all_swarms, rest) =
+                extract_leading_swarm_scope_flags(&args[1..])?;
+            let scope_swarm_id = if all_swarms {
+                None
+            } else {
+                resolve_default_swarm_scope(
+                    explicit_swarm_id,
+                    caller_session_id,
+                    ctx.swarm_members,
+                )
+                .await
+            };
             let Some(target_arg) = rest.first().map(String::as_str) else {
-                bail!("Usage: /swarm resume <session_id|name|all> [message...]");
+                bail!("Usage: /swarm resume [--swarm <id>] [--all-swarms] <session_id|name|all> [message...]");
             };
             let note = if rest.len() > 1 {
                 let joined = rest[1..].join(" ").trim().to_string();
@@ -1312,15 +1506,21 @@ pub(super) async fn execute_swarm_command(
                 None
             };
             if target_arg.eq_ignore_ascii_case("all") {
+                let live_session_ids: std::collections::HashSet<String> = {
+                    let live_sessions = ctx.sessions.read().await;
+                    live_sessions.keys().cloned().collect()
+                };
                 let targets: Vec<(String, Option<String>, Option<String>)> = {
                     let members = ctx.swarm_members.read().await;
-                    let live_sessions = ctx.sessions.read().await;
                     members
                         .values()
                         .filter(|m| {
                             m.role != "coordinator"
                                 && m.swarm_id.is_some()
-                                && live_sessions.contains_key(&m.session_id)
+                                && scope_swarm_id
+                                    .as_deref()
+                                    .is_none_or(|scope| m.swarm_id.as_deref() == Some(scope))
+                                && live_session_ids.contains(&m.session_id)
                                 && matches!(
                                     m.status.to_ascii_lowercase().as_str(),
                                     "paused" | "waiting" | "idle" | "ready" | "failed" | "crashed"
@@ -1388,6 +1588,7 @@ pub(super) async fn execute_swarm_command(
                     ctx.swarms_by_id,
                     ctx.swarm_coordinators,
                     ctx.swarm_plans,
+                    ctx.shared_context,
                     ctx.event_history,
                 )
                 .await;
@@ -1397,8 +1598,12 @@ pub(super) async fn execute_swarm_command(
                 let message = format!("Resumed {} swarm worker(s).", resumed.len());
                 return Ok((data, message));
             }
-            let (target_sid, swarm_id, owner) =
-                resolve_swarm_member_target(target_arg, ctx.swarm_members).await?;
+            let (target_sid, swarm_id, owner) = resolve_swarm_member_target(
+                target_arg,
+                scope_swarm_id.as_deref(),
+                ctx.swarm_members,
+            )
+            .await?;
             let driver = resolve_swarm_driver_session(
                 ctx,
                 caller_session_id,
@@ -1443,6 +1648,7 @@ pub(super) async fn execute_swarm_command(
                 ctx.swarms_by_id,
                 ctx.swarm_coordinators,
                 ctx.swarm_plans,
+                ctx.shared_context,
                 ctx.event_history,
             )
             .await;
@@ -1452,17 +1658,28 @@ pub(super) async fn execute_swarm_command(
             Ok((data, format!("Resumed swarm worker `{target_sid}`.")))
         }
         "dm" => {
-            let rest = &args[1..];
+            let (explicit_swarm_id, _all_swarms, rest) =
+                extract_leading_swarm_scope_flags(&args[1..])?;
+            let scope_swarm_id = resolve_default_swarm_scope(
+                explicit_swarm_id,
+                caller_session_id,
+                ctx.swarm_members,
+            )
+            .await;
             if rest.len() < 2 {
-                bail!("Usage: /swarm dm <session_id|name> <message...>");
+                bail!("Usage: /swarm dm [--swarm <id>] <session_id|name> <message...>");
             }
             let target_arg = &rest[0];
             let message_text = rest[1..].join(" ").trim().to_string();
             if message_text.is_empty() {
                 bail!("DM message must not be empty.");
             }
-            let (target_sid, swarm_id, owner) =
-                resolve_swarm_member_target(target_arg, ctx.swarm_members).await?;
+            let (target_sid, swarm_id, owner) = resolve_swarm_member_target(
+                target_arg,
+                scope_swarm_id.as_deref(),
+                ctx.swarm_members,
+            )
+            .await?;
             let from_session = resolve_swarm_driver_session(
                 ctx,
                 caller_session_id,
@@ -1509,6 +1726,7 @@ pub(super) async fn execute_swarm_command(
                 ctx.swarms_by_id,
                 ctx.swarm_coordinators,
                 ctx.swarm_plans,
+                ctx.shared_context,
                 ctx.event_history,
             )
             .await;
@@ -1519,16 +1737,29 @@ pub(super) async fn execute_swarm_command(
             Ok((data, format!("Sent message to swarm worker `{target_sid}`.")))
         }
         "broadcast" => {
-            let message_text = args[1..].join(" ").trim().to_string();
+            let (explicit_swarm_id, _all_swarms, rest) =
+                extract_leading_swarm_scope_flags(&args[1..])?;
+            let scope_swarm_id = resolve_default_swarm_scope(
+                explicit_swarm_id,
+                caller_session_id,
+                ctx.swarm_members,
+            )
+            .await;
+            let message_text = rest.join(" ").trim().to_string();
             if message_text.is_empty() {
-                bail!("Usage: /swarm broadcast <message...>");
+                bail!("Usage: /swarm broadcast [--swarm <id>] <message...>");
             }
-            let from_session =
-                resolve_swarm_driver_session(ctx, caller_session_id, None, None, None)
-                    .await
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("No active swarm is running. Spawn a worker first.")
-                    })?;
+            let from_session = resolve_swarm_driver_session(
+                ctx,
+                caller_session_id,
+                scope_swarm_id.as_deref(),
+                None,
+                None,
+            )
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("No active swarm is running. Spawn a worker first.")
+            })?;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             super::client_comm::handle_comm_message(
                 0,
@@ -1566,6 +1797,7 @@ pub(super) async fn execute_swarm_command(
                 ctx.swarms_by_id,
                 ctx.swarm_coordinators,
                 ctx.swarm_plans,
+                ctx.shared_context,
                 ctx.event_history,
             )
             .await;
@@ -1574,8 +1806,362 @@ pub(super) async fn execute_swarm_command(
             }
             Ok((data, "Broadcasted message to active swarm.".into()))
         }
+        "label" | "set_label" => {
+            let (explicit_swarm_id, _all_swarms, rest) =
+                extract_leading_swarm_scope_flags(&args[1..])?;
+            let scope_swarm_id = resolve_default_swarm_scope(
+                explicit_swarm_id,
+                caller_session_id,
+                ctx.swarm_members,
+            )
+            .await;
+            let label_text = rest.join(" ").trim().to_string();
+            let driver = resolve_swarm_driver_session(
+                ctx,
+                caller_session_id,
+                scope_swarm_id.as_deref(),
+                None,
+                None,
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No active swarm found to label."))?;
+            let target_swarm_id = ctx
+                .swarm_members
+                .read()
+                .await
+                .get(&driver)
+                .and_then(|member| member.swarm_id.clone());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            super::client_comm_swarms::handle_comm_set_swarm_label(
+                0,
+                driver,
+                label_text,
+                &tx,
+                ctx.swarm_members,
+                ctx.swarms_by_id,
+                ctx.swarm_coordinators,
+                ctx.event_history,
+                ctx.event_counter,
+                ctx.swarm_event_tx,
+            )
+            .await;
+            while let Ok(event) = rx.try_recv() {
+                if let crate::protocol::ServerEvent::Error { message, .. } = event {
+                    bail!("{message}");
+                }
+            }
+            let applied_label = target_swarm_id
+                .as_deref()
+                .and_then(super::swarm_labels::swarm_label);
+            let mut data = super::client_lifecycle::build_live_swarm_snapshot(
+                "label",
+                caller_session_id.unwrap_or(""),
+                swarm_enabled,
+                ctx.swarm_members,
+                ctx.swarms_by_id,
+                ctx.swarm_coordinators,
+                ctx.swarm_plans,
+                ctx.shared_context,
+                ctx.event_history,
+            )
+            .await;
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("label".into(), json!(applied_label));
+            }
+            let msg = match applied_label {
+                Some(applied) => format!("Updated swarm label to `{applied}`."),
+                None => "Cleared swarm label.".to_string(),
+            };
+            Ok((data, msg))
+        }
+        "salvage" => {
+            let (explicit_swarm_id, _all_swarms, rest) =
+                extract_leading_swarm_scope_flags(&args[1..])?;
+            let scope_swarm_id = resolve_default_swarm_scope(
+                explicit_swarm_id,
+                caller_session_id,
+                ctx.swarm_members,
+            )
+            .await;
+            let Some(target_arg) = rest.first().map(String::as_str) else {
+                bail!("Usage: /swarm salvage [--swarm <id>] <session_id|name> [--target <replacement>] [message...]");
+            };
+            let mut replacement: Option<String> = None;
+            let mut note_parts: Vec<String> = Vec::new();
+            let mut idx = 1usize;
+            while idx < rest.len() {
+                if rest[idx] == "--target" {
+                    let val = rest
+                        .get(idx + 1)
+                        .ok_or_else(|| anyhow::anyhow!("Missing value for --target"))?;
+                    if !val.trim().is_empty() {
+                        replacement = Some(val.trim().to_string());
+                    }
+                    idx += 2;
+                } else {
+                    note_parts.push(rest[idx].clone());
+                    idx += 1;
+                }
+            }
+            let note = {
+                let joined = note_parts.join(" ").trim().to_string();
+                (!joined.is_empty()).then_some(joined)
+            };
+            let (source_sid, swarm_id, owner) = resolve_swarm_member_target(
+                target_arg,
+                scope_swarm_id.as_deref(),
+                ctx.swarm_members,
+            )
+            .await?;
+            let Some(swarm_id) = swarm_id else {
+                bail!("Member `{source_sid}` is not in a swarm.");
+            };
+
+            if let Some(replacement_arg) = replacement {
+                let (replacement_sid, _, _) = resolve_swarm_member_target(
+                    &replacement_arg,
+                    Some(&swarm_id),
+                    ctx.swarm_members,
+                )
+                .await?;
+                let task_id = {
+                    let plans = ctx.swarm_plans.read().await;
+                    plans.get(&swarm_id).and_then(|plan| {
+                        plan.items
+                            .iter()
+                            .find(|item| {
+                                item.assigned_to.as_deref() == Some(source_sid.as_str())
+                                    && !matches!(item.status.as_str(), "done" | "completed")
+                            })
+                            .map(|item| item.id.clone())
+                    })
+                }
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No unfinished task is currently assigned to `{source_sid}` to salvage."
+                    )
+                })?;
+                let driver = resolve_swarm_driver_session(
+                    ctx,
+                    caller_session_id,
+                    Some(&swarm_id),
+                    owner.as_deref(),
+                    Some(&source_sid),
+                )
+                .await
+                .ok_or_else(|| anyhow::anyhow!("No active swarm coordinator found for `{swarm_id}`."))?;
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                super::comm_control::handle_comm_task_control(
+                    0,
+                    driver,
+                    "salvage".to_string(),
+                    task_id.clone(),
+                    Some(replacement_sid.clone()),
+                    note,
+                    &tx,
+                    ctx.sessions,
+                    ctx.soft_interrupt_queues,
+                    ctx.client_connections,
+                    ctx.swarm_members,
+                    ctx.swarms_by_id,
+                    ctx.swarm_plans,
+                    ctx.swarm_coordinators,
+                    ctx.event_history,
+                    ctx.event_counter,
+                    ctx.swarm_event_tx,
+                    ctx.swarm_mutation_runtime,
+                )
+                .await;
+                while let Ok(event) = rx.try_recv() {
+                    if let crate::protocol::ServerEvent::Error { message, .. } = event {
+                        bail!("{message}");
+                    }
+                }
+                let mut data = super::client_lifecycle::build_live_swarm_snapshot(
+                    "salvage",
+                    caller_session_id.unwrap_or(""),
+                    swarm_enabled,
+                    ctx.swarm_members,
+                    ctx.swarms_by_id,
+                    ctx.swarm_coordinators,
+                    ctx.swarm_plans,
+                    ctx.shared_context,
+                    ctx.event_history,
+                )
+                .await;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("salvaged_session_id".into(), json!(source_sid));
+                    obj.insert("replacement_session_id".into(), json!(replacement_sid));
+                    obj.insert("task_id".into(), json!(task_id));
+                }
+                return Ok((
+                    data,
+                    format!(
+                        "Salvaged task `{task_id}` from `{source_sid}` to `{replacement_sid}`."
+                    ),
+                ));
+            }
+
+            // No explicit replacement: requeue unfinished assignments of a
+            // non-running/stale worker back to the swarm plan so another worker
+            // can claim them cleanly.
+            let source_status = ctx
+                .swarm_members
+                .read()
+                .await
+                .get(&source_sid)
+                .map(|m| m.status.clone())
+                .unwrap_or_default();
+            if rayucode_swarm_core::is_active_running_status(&source_status) {
+                bail!(
+                    "Worker `{source_sid}` is currently `{source_status}`. Stop it first or specify `--target <replacement>` once stopped."
+                );
+            }
+            let outcome = super::swarm::salvage_assignments_of_dead_member(
+                &source_sid,
+                &swarm_id,
+                ctx.swarm_members,
+                ctx.swarms_by_id,
+                ctx.swarm_plans,
+                ctx.swarm_coordinators,
+            )
+            .await;
+            let mut data = super::client_lifecycle::build_live_swarm_snapshot(
+                "salvage",
+                caller_session_id.unwrap_or(""),
+                swarm_enabled,
+                ctx.swarm_members,
+                ctx.swarms_by_id,
+                ctx.swarm_coordinators,
+                ctx.swarm_plans,
+                ctx.shared_context,
+                ctx.event_history,
+            )
+            .await;
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("salvaged_session_id".into(), json!(source_sid));
+                obj.insert("requeued_task_ids".into(), json!(outcome.requeued_task_ids));
+                obj.insert("failed_task_ids".into(), json!(outcome.failed_task_ids));
+            }
+            let msg = if outcome.is_empty() {
+                format!("No unfinished plan tasks were assigned to `{source_sid}`.")
+            } else {
+                format!(
+                    "Salvaged `{source_sid}`: requeued {} task(s), marked {} failed.",
+                    outcome.requeued_task_ids.len(),
+                    outcome.failed_task_ids.len()
+                )
+            };
+            Ok((data, msg))
+        }
+        "approve_plan" | "reject_plan" => {
+            let is_approve = sub == "approve_plan";
+            let (explicit_swarm_id, _all_swarms, rest) =
+                extract_leading_swarm_scope_flags(&args[1..])?;
+            let scope_swarm_id = resolve_default_swarm_scope(
+                explicit_swarm_id,
+                caller_session_id,
+                ctx.swarm_members,
+            )
+            .await;
+            let Some(raw_proposer) = rest.first().map(String::as_str) else {
+                bail!(
+                    "Usage: /swarm {} [--swarm <id>] <proposer_session> [reason...]",
+                    sub
+                );
+            };
+            let proposer_session = raw_proposer
+                .trim()
+                .strip_prefix("plan_proposal:")
+                .unwrap_or(raw_proposer.trim())
+                .to_string();
+            let reason = if !is_approve && rest.len() > 1 {
+                let joined = rest[1..].join(" ").trim().to_string();
+                (!joined.is_empty()).then_some(joined)
+            } else {
+                None
+            };
+            let driver = resolve_swarm_driver_session(
+                ctx,
+                caller_session_id,
+                scope_swarm_id.as_deref(),
+                None,
+                None,
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No active swarm coordinator found."))?;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            if is_approve {
+                super::comm_plan::handle_comm_approve_plan(
+                    0,
+                    driver,
+                    proposer_session.clone(),
+                    &tx,
+                    ctx.swarm_members,
+                    ctx.swarms_by_id,
+                    ctx.shared_context,
+                    ctx.swarm_plans,
+                    ctx.swarm_coordinators,
+                    ctx.sessions,
+                    ctx.soft_interrupt_queues,
+                    ctx.event_history,
+                    ctx.event_counter,
+                    ctx.swarm_event_tx,
+                    ctx.swarm_mutation_runtime,
+                )
+                .await;
+            } else {
+                super::comm_plan::handle_comm_reject_plan(
+                    0,
+                    driver,
+                    proposer_session.clone(),
+                    reason,
+                    &tx,
+                    ctx.swarm_members,
+                    ctx.shared_context,
+                    ctx.swarm_coordinators,
+                    ctx.sessions,
+                    ctx.soft_interrupt_queues,
+                    ctx.event_history,
+                    ctx.event_counter,
+                    ctx.swarm_event_tx,
+                    ctx.swarm_mutation_runtime,
+                )
+                .await;
+            }
+            while let Ok(event) = rx.try_recv() {
+                if let crate::protocol::ServerEvent::Error { message, .. } = event {
+                    bail!("{message}");
+                }
+            }
+            let mut data = super::client_lifecycle::build_live_swarm_snapshot(
+                sub.as_str(),
+                caller_session_id.unwrap_or(""),
+                swarm_enabled,
+                ctx.swarm_members,
+                ctx.swarms_by_id,
+                ctx.swarm_coordinators,
+                ctx.swarm_plans,
+                ctx.shared_context,
+                ctx.event_history,
+            )
+            .await;
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("proposer_session".into(), json!(proposer_session));
+                obj.insert(
+                    "decision".into(),
+                    json!(if is_approve { "approved" } else { "rejected" }),
+                );
+            }
+            let msg = if is_approve {
+                format!("Approved plan proposal from `{proposer_session}`.")
+            } else {
+                format!("Rejected plan proposal from `{proposer_session}`.")
+            };
+            Ok((data, msg))
+        }
         _ => bail!(
-            "Usage: /swarm [status|show|list|board|on|off|toggle|spawn|stop|resume|dm|broadcast]"
+            "Usage: /swarm [status|show|list|board|on|off|toggle|spawn|stop|resume|dm|broadcast|label|salvage|approve_plan|reject_plan]"
         ),
     }
 }
@@ -3279,5 +3865,39 @@ mod tests {
         assert!(tb.get("skills").is_some());
         assert!(tb.get("builtin_tools").is_some());
         assert!(tb.get("mcp_tools").is_some());
+    }
+
+    #[test]
+    fn leading_swarm_scope_flags_preserve_flags_inside_message_text() {
+        let args: Vec<String> = vec![
+            "--swarm".into(),
+            "swm_alpha".into(),
+            "worker-1".into(),
+            "please".into(),
+            "verify".into(),
+            "--swarm".into(),
+            "and".into(),
+            "--all-swarms".into(),
+        ];
+        let (swarm_id, all_swarms, rest) =
+            extract_leading_swarm_scope_flags(&args).expect("leading flags should parse");
+        assert_eq!(swarm_id.as_deref(), Some("swm_alpha"));
+        assert!(!all_swarms);
+        assert_eq!(
+            rest,
+            vec!["worker-1", "please", "verify", "--swarm", "and", "--all-swarms"]
+        );
+
+        let missing = extract_leading_swarm_scope_flags(&["--swarm".into()]);
+        assert!(missing.is_err());
+
+        let (_, _, after_sep) = extract_swarm_scope_flags(&[
+            "--swarm".into(),
+            "swm_beta".into(),
+            "--".into(),
+            "--all-swarms".into(),
+        ])
+        .expect("double-dash stops option parsing");
+        assert_eq!(after_sep, vec!["--all-swarms"]);
     }
 }

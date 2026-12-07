@@ -1,6 +1,7 @@
 use super::{
     ClientConnectionInfo, FileTouchService, SwarmEvent, SwarmEventType, SwarmMember, SwarmState,
-    VersionedPlan, broadcast_swarm_plan, persist_swarm_state_for, record_swarm_event,
+    VersionedPlan, broadcast_swarm_plan, fanout_session_event, persist_swarm_state_for,
+    record_swarm_event,
 };
 use crate::protocol::{
     AgentStatusSnapshot, NotificationType, PlanGraphStatus, ServerEvent, SessionActivitySnapshot,
@@ -257,20 +258,36 @@ async fn resolve_same_swarm_target(
     }
 }
 
+const MAX_COMM_SUMMARY_LIMIT: usize = 200;
+
 async fn can_read_full_context(
     req_session_id: &str,
     target_session: &str,
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
 ) -> bool {
     if req_session_id == target_session {
         return true;
     }
 
-    let members = swarm_members.read().await;
-    members
-        .get(req_session_id)
-        .map(|member| member.role == "coordinator")
-        .unwrap_or(false)
+    let (req_swarm_id, is_worktree_manager, is_ancestor) = {
+        let members = swarm_members.read().await;
+        let req_member = members.get(req_session_id);
+        let swarm_id = req_member.and_then(|member| member.swarm_id.clone());
+        let is_wm = req_member.is_some_and(|member| member.role == "worktree_manager");
+        let is_anc = super::swarm_is_self_or_ancestor(&members, req_session_id, target_session);
+        (swarm_id, is_wm, is_anc)
+    };
+    if is_worktree_manager || is_ancestor {
+        return true;
+    }
+    let Some(swarm_id) = req_swarm_id else {
+        return false;
+    };
+    let coordinators = swarm_coordinators.read().await;
+    coordinators
+        .get(&swarm_id)
+        .is_some_and(|coord| coord == req_session_id)
 }
 
 pub(super) async fn handle_comm_summary(
@@ -294,50 +311,64 @@ pub(super) async fn handle_comm_summary(
         return;
     };
 
-    let limit = limit.unwrap_or(10);
-    let agent_sessions = sessions.read().await;
-    if let Some(agent) = agent_sessions.get(&target_session) {
-        let tool_calls = if let Ok(agent) = agent.try_lock() {
-            agent.get_tool_call_summaries(limit)
-        } else if let Ok(session) = crate::session::Session::load(&target_session) {
-            // Self-summary and in-flight worker summaries always observe the
-            // Agent mutex as locked during an active turn; fall back to the
-            // persisted session history rather than failing with "busy".
-            crate::session::summarize_tool_calls(&session, limit)
-        } else if target_session == req_session_id {
-            // Fresh session not yet persisted to disk still has no prior tool
-            // calls; return empty rather than deadlocking on self.
-            Vec::new()
-        } else {
-            let _ = client_event_tx.send(ServerEvent::Error {
-                id,
-                message: format!(
-                    "Session '{}' is busy; try summary again shortly",
-                    target_session
-                ),
-                retry_after_secs: Some(1),
-            });
-            return;
-        };
-        let _ = client_event_tx.send(ServerEvent::CommSummaryResponse {
-            id,
-            session_id: target_session,
-            tool_calls,
-        });
-    } else if let Ok(session) = crate::session::Session::load(&target_session) {
-        let tool_calls = crate::session::summarize_tool_calls(&session, limit);
-        let _ = client_event_tx.send(ServerEvent::CommSummaryResponse {
-            id,
-            session_id: target_session,
-            tool_calls,
-        });
-    } else {
-        let _ = client_event_tx.send(ServerEvent::CommSummaryResponse {
-            id,
-            session_id: target_session,
-            tool_calls: Vec::new(),
-        });
-    }
+    let limit = limit.unwrap_or(10).min(MAX_COMM_SUMMARY_LIMIT);
+    let in_memory_result: Option<Option<Vec<crate::protocol::ToolCallSummary>>> = {
+        let agent_sessions = sessions.read().await;
+        agent_sessions
+            .get(&target_session)
+            .map(|agent| agent.try_lock().ok().map(|guard| guard.get_tool_call_summaries(limit)))
+    };
+
+    let tool_calls = match in_memory_result {
+        Some(Some(calls)) => calls,
+        Some(None) => {
+            // Self-summary and in-flight worker summaries observe the Agent mutex
+            // as locked during an active turn; fall back to persisted history off
+            // the async executor without holding `sessions.read()`.
+            let target_for_load = target_session.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::session::Session::load(&target_for_load)
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+            if let Some(session) = loaded {
+                crate::session::summarize_tool_calls(&session, limit)
+            } else if target_session == req_session_id {
+                Vec::new()
+            } else {
+                let _ = client_event_tx.send(ServerEvent::Error {
+                    id,
+                    message: format!(
+                        "Session '{}' is busy; try summary again shortly",
+                        target_session
+                    ),
+                    retry_after_secs: Some(1),
+                });
+                return;
+            }
+        }
+        None => {
+            let target_for_load = target_session.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::session::Session::load(&target_for_load)
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+            if let Some(session) = loaded {
+                crate::session::summarize_tool_calls(&session, limit)
+            } else {
+                Vec::new()
+            }
+        }
+    };
+
+    let _ = client_event_tx.send(ServerEvent::CommSummaryResponse {
+        id,
+        session_id: target_session,
+        tool_calls,
+    });
 }
 
 #[expect(
@@ -386,7 +417,11 @@ pub(super) async fn handle_comm_status(
 
         let activity = {
             let connections = client_connections.read().await;
-            live_activity_snapshot(&connections, &target_session, member.status == "running")
+            live_activity_snapshot(
+                &connections,
+                &target_session,
+                rayucode_swarm_core::is_active_running_status(&member.status),
+            )
         };
 
         let (provider_name, provider_model) = {
@@ -432,6 +467,7 @@ pub(super) async fn handle_comm_read_context(
     target_session: String,
     sessions: &SessionAgents,
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
     let Some(target_session) = resolve_same_swarm_target(
@@ -446,7 +482,14 @@ pub(super) async fn handle_comm_read_context(
         return;
     };
 
-    if !can_read_full_context(&req_session_id, &target_session, swarm_members).await {
+    if !can_read_full_context(
+        &req_session_id,
+        &target_session,
+        swarm_members,
+        swarm_coordinators,
+    )
+    .await
+    {
         let _ = client_event_tx.send(ServerEvent::Error {
             id,
             message: "Only the coordinator, worktree manager, or the target session may read full context. Use summary for lightweight access.".to_string(),
@@ -455,43 +498,76 @@ pub(super) async fn handle_comm_read_context(
         return;
     }
 
-    let agent_sessions = sessions.read().await;
-    if let Some(agent) = agent_sessions.get(&target_session) {
-        let messages = if let Ok(agent) = agent.try_lock() {
-            agent.get_history()
-        } else if let Ok(session) = crate::session::Session::load(&target_session) {
-            crate::agent::Agent::history_messages_from_session(&session)
-        } else if target_session == req_session_id {
-            Vec::new()
-        } else {
-            let _ = client_event_tx.send(ServerEvent::Error {
+    let in_memory_result: Option<Option<Vec<crate::protocol::HistoryMessage>>> = {
+        let agent_sessions = sessions.read().await;
+        agent_sessions
+            .get(&target_session)
+            .map(|agent| agent.try_lock().ok().map(|guard| guard.get_history()))
+    };
+
+    match in_memory_result {
+        Some(Some(messages)) => {
+            let _ = client_event_tx.send(ServerEvent::CommContextHistory {
                 id,
-                message: format!(
-                    "Session '{}' is busy; try read_context again shortly",
-                    target_session
-                ),
-                retry_after_secs: Some(1),
+                session_id: target_session,
+                messages,
             });
-            return;
-        };
-        let _ = client_event_tx.send(ServerEvent::CommContextHistory {
-            id,
-            session_id: target_session,
-            messages,
-        });
-    } else if let Ok(session) = crate::session::Session::load(&target_session) {
-        let messages = crate::agent::Agent::history_messages_from_session(&session);
-        let _ = client_event_tx.send(ServerEvent::CommContextHistory {
-            id,
-            session_id: target_session,
-            messages,
-        });
-    } else {
-        let _ = client_event_tx.send(ServerEvent::Error {
-            id,
-            message: format!("Unknown session '{target_session}'"),
-            retry_after_secs: None,
-        });
+        }
+        Some(None) => {
+            let target_for_load = target_session.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::session::Session::load(&target_for_load)
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+            if let Some(session) = loaded {
+                let messages = crate::agent::Agent::history_messages_from_session(&session);
+                let _ = client_event_tx.send(ServerEvent::CommContextHistory {
+                    id,
+                    session_id: target_session,
+                    messages,
+                });
+            } else if target_session == req_session_id {
+                let _ = client_event_tx.send(ServerEvent::CommContextHistory {
+                    id,
+                    session_id: target_session,
+                    messages: Vec::new(),
+                });
+            } else {
+                let _ = client_event_tx.send(ServerEvent::Error {
+                    id,
+                    message: format!(
+                        "Session '{}' is busy; try read_context again shortly",
+                        target_session
+                    ),
+                    retry_after_secs: Some(1),
+                });
+            }
+        }
+        None => {
+            let target_for_load = target_session.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                crate::session::Session::load(&target_for_load)
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+            if let Some(session) = loaded {
+                let messages = crate::agent::Agent::history_messages_from_session(&session);
+                let _ = client_event_tx.send(ServerEvent::CommContextHistory {
+                    id,
+                    session_id: target_session,
+                    messages,
+                });
+            } else {
+                let _ = client_event_tx.send(ServerEvent::Error {
+                    id,
+                    message: format!("Unknown session '{target_session}'"),
+                    retry_after_secs: None,
+                });
+            }
+        }
     }
 }
 
@@ -559,10 +635,19 @@ pub(super) async fn handle_comm_resync_plan(
                 coordinators: Arc::clone(ctx.swarm_coordinators),
             };
             persist_swarm_state_for(&swarm_id, &swarm_state).await;
-            if let Some(member) = ctx.swarm_members.read().await.get(&req_session_id) {
-                let _ = member.event_tx.send(ServerEvent::Notification {
+            let req_friendly_name = {
+                ctx.swarm_members
+                    .read()
+                    .await
+                    .get(&req_session_id)
+                    .and_then(|member| member.friendly_name.clone())
+            };
+            let _ = fanout_session_event(
+                ctx.swarm_members,
+                &req_session_id,
+                ServerEvent::Notification {
                     from_session: req_session_id.clone(),
-                    from_name: member.friendly_name.clone(),
+                    from_name: req_friendly_name,
                     notification_type: NotificationType::Message {
                         scope: Some("plan".to_string()),
                         channel: None,
@@ -572,8 +657,9 @@ pub(super) async fn handle_comm_resync_plan(
                         "Plan attached to this session (v{}, {} items).",
                         version, item_count
                     ),
-                });
-            }
+                },
+            )
+            .await;
             broadcast_swarm_plan(
                 &swarm_id,
                 Some("resync".to_string()),

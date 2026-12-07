@@ -143,9 +143,64 @@ async fn ensure_lightweight_swarm_member(
         return;
     }
 
-    // Fast path: already registered (the normal TUI/attached case).
-    if swarm_members.read().await.contains_key(session_id) {
+    // Fast path: check under a read lock first so normal comm requests never
+    // contend on a global write lock or nest `sessions` + `swarm_members` locks.
+    const LIGHTWEIGHT_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+    const LIGHTWEIGHT_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+    let (already_present, needs_refresh_or_reap) = {
+        let members = swarm_members.read().await;
+        let present = members.get(session_id);
+        let self_needs_refresh = present.is_some_and(|member| {
+            member.is_headless
+                && member.event_txs.is_empty()
+                && member.last_status_change.elapsed() >= LIGHTWEIGHT_REFRESH_INTERVAL
+        });
+        let any_expired = members.values().any(|member| {
+            member.session_id != session_id
+                && member.is_headless
+                && member.event_txs.is_empty()
+                && member.status == "ready"
+                && member.last_status_change.elapsed() >= LIGHTWEIGHT_IDLE_TTL
+        });
+        (present.is_some(), self_needs_refresh || any_expired)
+    };
+    if already_present && !needs_refresh_or_reap {
         return;
+    }
+
+    if needs_refresh_or_reap {
+        // Snapshot live session IDs before taking `swarm_members.write()` so
+        // `sessions` and `swarm_members` are acquired strictly sequentially.
+        let live_session_ids: HashSet<String> = {
+            let live_sessions = sessions.read().await;
+            live_sessions.keys().cloned().collect()
+        };
+        let now = std::time::Instant::now();
+        let mut members = swarm_members.write().await;
+        for member in members.values_mut() {
+            if member.session_id == session_id {
+                if member.is_headless
+                    && member.event_txs.is_empty()
+                    && !live_session_ids.contains(session_id)
+                {
+                    member.last_status_change = now;
+                }
+                continue;
+            }
+            if member.is_headless
+                && member.event_txs.is_empty()
+                && !live_session_ids.contains(&member.session_id)
+                && member.status == "ready"
+                && member.last_status_change.elapsed() >= LIGHTWEIGHT_IDLE_TTL
+            {
+                member.status = "stopped".to_string();
+                member.detail = Some("lightweight session expired after idle timeout".to_string());
+                member.last_status_change = now;
+            }
+        }
+        if members.contains_key(session_id) {
+            return;
+        }
     }
 
     // A session hosted by this server owns its membership through
@@ -882,6 +937,7 @@ pub(super) async fn handle_lightweight_control_request(
                 target_session,
                 sessions,
                 swarm_members,
+                swarm_coordinators,
                 &client_event_tx,
             )
             .await;
@@ -1140,6 +1196,7 @@ pub(super) async fn handle_lightweight_control_request(
                 swarms_by_id,
                 swarm_coordinators,
                 swarm_plans,
+                shared_context,
                 channel_subscriptions,
                 channel_subscriptions_by_session,
                 event_history,

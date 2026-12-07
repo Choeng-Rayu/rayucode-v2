@@ -37,10 +37,13 @@ pub(super) async fn maybe_handle_swarm_read_command(
     };
 
     if cmd == "swarm" || cmd == "swarm_status" || cmd == "swarm:members" {
-        let members = swarm_members.read().await;
+        let member_list: Vec<SwarmMember> = {
+            let members = swarm_members.read().await;
+            members.values().cloned().collect()
+        };
         let sessions_guard = sessions.read().await;
         let mut out: Vec<serde_json::Value> = Vec::new();
-        for member in members.values() {
+        for member in &member_list {
             let (provider, model) = if let Some(agent_arc) = sessions_guard.get(&member.session_id)
             {
                 if let Ok(agent) = agent_arc.try_lock() {
@@ -75,9 +78,9 @@ pub(super) async fn maybe_handle_swarm_read_command(
     }
 
     if cmd == "swarm:list" {
-        let swarms = swarms_by_id.read().await;
-        let coordinators = swarm_coordinators.read().await;
-        let members = swarm_members.read().await;
+        let swarms = swarms_by_id.read().await.clone();
+        let coordinators = swarm_coordinators.read().await.clone();
+        let members = swarm_members.read().await.clone();
         let mut out: Vec<serde_json::Value> = Vec::new();
         for (swarm_id, session_ids) in swarms.iter() {
             // Issue #1650: the swarm index can lag the member records. A member
@@ -150,7 +153,7 @@ pub(super) async fn maybe_handle_swarm_read_command(
     }
 
     if cmd == "swarm:coordinators" {
-        let coordinators = swarm_coordinators.read().await;
+        let coordinators = swarm_coordinators.read().await.clone();
         let members = swarm_members.read().await;
         let mut out: Vec<serde_json::Value> = Vec::new();
         for (swarm_id, session_id) in coordinators.iter() {
@@ -170,11 +173,12 @@ pub(super) async fn maybe_handle_swarm_read_command(
 
     if cmd.starts_with("swarm:coordinator:") {
         let swarm_id = cmd.strip_prefix("swarm:coordinator:").unwrap_or("").trim();
-        let coordinators = swarm_coordinators.read().await;
-        let members = swarm_members.read().await;
-        let output = if let Some(session_id) = coordinators.get(swarm_id) {
-            let name = members
-                .get(session_id)
+        let coord_session_id = swarm_coordinators.read().await.get(swarm_id).cloned();
+        let output = if let Some(session_id) = coord_session_id {
+            let name = swarm_members
+                .read()
+                .await
+                .get(&session_id)
                 .and_then(|m| m.friendly_name.clone());
             serde_json::json!({
                 "swarm_id": swarm_id,
@@ -189,7 +193,7 @@ pub(super) async fn maybe_handle_swarm_read_command(
     }
 
     if cmd == "swarm:roles" {
-        let members = swarm_members.read().await;
+        let members = swarm_members.read().await.clone();
         let coordinators = swarm_coordinators.read().await;
         let mut out: Vec<serde_json::Value> = Vec::new();
         for (sid, member) in members.iter() {
@@ -213,10 +217,17 @@ pub(super) async fn maybe_handle_swarm_read_command(
     }
 
     if cmd == "swarm:channels" {
-        let subs = channel_subscriptions.read().await;
+        // Release `channel_subscriptions.read()` before calling `list_channels_for_swarm`
+        // to prevent a fair Tokio RwLock re-entrant read deadlock when a writer queues.
+        let swarm_ids: Vec<String> = {
+            let subs = channel_subscriptions.read().await;
+            let mut ids: Vec<String> = subs.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
         let mut out: Vec<serde_json::Value> = Vec::new();
-        for swarm_id in subs.keys() {
-            let channels = list_channels_for_swarm(swarm_id, channel_subscriptions).await;
+        for swarm_id in swarm_ids {
+            let channels = list_channels_for_swarm(&swarm_id, channel_subscriptions).await;
             let mut channel_data: Vec<serde_json::Value> = Vec::new();
             for (channel, member_count) in channels {
                 channel_data.push(serde_json::json!({
@@ -276,10 +287,17 @@ pub(super) async fn maybe_handle_swarm_read_command(
     }
 
     if cmd == "swarm:plans" {
-        let plans = swarm_plans.read().await;
+        // Release `swarm_plans.read()` before calling `swarm_state.load_runtime`
+        // to avoid a re-entrant Tokio RwLock deadlock when a writer queues.
+        let swarm_ids: Vec<String> = {
+            let plans = swarm_plans.read().await;
+            let mut ids: Vec<String> = plans.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
         let mut out: Vec<serde_json::Value> = Vec::new();
-        for swarm_id in plans.keys() {
-            let runtime = swarm_state.load_runtime(swarm_id).await;
+        for swarm_id in swarm_ids {
+            let runtime = swarm_state.load_runtime(&swarm_id).await;
             let Some(vp) = runtime.plan.as_ref() else {
                 continue;
             };
@@ -630,18 +648,24 @@ pub(super) async fn maybe_handle_swarm_read_command(
 
     if cmd.starts_with("swarm:info:") {
         let swarm_id = cmd.strip_prefix("swarm:info:").unwrap_or("").trim();
-        let swarms = swarms_by_id.read().await;
-        let coordinators = swarm_coordinators.read().await;
-        let members = swarm_members.read().await;
-        let plans = swarm_plans.read().await;
-        let ctx = shared_context.read().await;
-        let touches = file_touch.snapshot().await;
-
-        let output = if let Some(session_ids) = swarms.get(swarm_id) {
-            let coordinator = coordinators.get(swarm_id);
-            let coordinator_name =
-                coordinator.and_then(|cid| members.get(cid).and_then(|m| m.friendly_name.clone()));
-
+        // Acquire each RwLock strictly one at a time to prevent AB-BA lock-order
+        // inversions against concurrent swarm writers.
+        let session_ids = {
+            let swarms = swarms_by_id.read().await;
+            swarms.get(swarm_id).cloned()
+        };
+        let Some(session_ids) = session_ids else {
+            return Err(anyhow::anyhow!("No swarm with id '{}'", swarm_id));
+        };
+        let coordinator = {
+            let coordinators = swarm_coordinators.read().await;
+            coordinators.get(swarm_id).cloned()
+        };
+        let (coordinator_name, member_details) = {
+            let members = swarm_members.read().await;
+            let coordinator_name = coordinator
+                .as_ref()
+                .and_then(|cid| members.get(cid).and_then(|m| m.friendly_name.clone()));
             let member_details: Vec<_> = session_ids
                 .iter()
                 .filter_map(|sid| {
@@ -659,8 +683,11 @@ pub(super) async fn maybe_handle_swarm_read_command(
                         })
                 })
                 .collect();
-
-            let plan = plans
+            (coordinator_name, member_details)
+        };
+        let plan = {
+            let plans = swarm_plans.read().await;
+            plans
                 .get(swarm_id)
                 .map(|vp| {
                     serde_json::json!({
@@ -675,43 +702,42 @@ pub(super) async fn maybe_handle_swarm_read_command(
                         "task_progress": {},
                         "version": 0,
                     })
-                });
-
-            let context_keys: Vec<_> = ctx
-                .get(swarm_id)
-                .map(|entries| entries.keys().cloned().collect())
-                .unwrap_or_default();
-
-            let conflicts: Vec<_> = touches
-                .iter()
-                .filter_map(|(path, accesses)| {
-                    let swarm_accesses: Vec<_> = accesses
-                        .iter()
-                        .filter(|a| session_ids.contains(&a.session_id))
-                        .collect();
-                    let unique: HashSet<_> = swarm_accesses.iter().map(|a| &a.session_id).collect();
-                    if unique.len() > 1 {
-                        Some(path.to_string_lossy().to_string())
-                    } else {
-                        None
-                    }
                 })
-                .collect();
-
-            serde_json::json!({
-                "swarm_id": swarm_id,
-                "member_count": session_ids.len(),
-                "members": member_details,
-                "coordinator": coordinator,
-                "coordinator_name": coordinator_name,
-                "plan": plan,
-                "context_keys": context_keys,
-                "conflict_files": conflicts,
-            })
-            .to_string()
-        } else {
-            return Err(anyhow::anyhow!("No swarm with id '{}'", swarm_id));
         };
+        let context_keys: Vec<_> = {
+            let ctx = shared_context.read().await;
+            ctx.get(swarm_id)
+                .map(|entries| entries.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let touches = file_touch.snapshot().await;
+        let conflicts: Vec<_> = touches
+            .iter()
+            .filter_map(|(path, accesses)| {
+                let swarm_accesses: Vec<_> = accesses
+                    .iter()
+                    .filter(|a| session_ids.contains(&a.session_id))
+                    .collect();
+                let unique: HashSet<_> = swarm_accesses.iter().map(|a| &a.session_id).collect();
+                if unique.len() > 1 {
+                    Some(path.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let output = serde_json::json!({
+            "swarm_id": swarm_id,
+            "member_count": session_ids.len(),
+            "members": member_details,
+            "coordinator": coordinator,
+            "coordinator_name": coordinator_name,
+            "plan": plan,
+            "context_keys": context_keys,
+            "conflict_files": conflicts,
+        })
+        .to_string();
         return Ok(Some(output));
     }
 
@@ -720,11 +746,10 @@ pub(super) async fn maybe_handle_swarm_read_command(
         if target_session.is_empty() {
             return Err(anyhow::anyhow!("swarm:session requires a session_id"));
         }
-        let sessions_guard = sessions.read().await;
-        let members = swarm_members.read().await;
+        let agent_arc = sessions.read().await.get(target_session).cloned();
+        let member_info = swarm_members.read().await.get(target_session).cloned();
 
-        let output = if let Some(agent_arc) = sessions_guard.get(target_session) {
-            let member_info = members.get(target_session);
+        let output = if let Some(agent_arc) = agent_arc {
             let agent_state = if let Ok(agent) = agent_arc.try_lock() {
                 Some(serde_json::json!({
                     "provider": agent.provider_name(),
@@ -742,17 +767,18 @@ pub(super) async fn maybe_handle_swarm_read_command(
             };
 
             let is_processing = member_info
-                .map(|m| m.status == "running")
+                .as_ref()
+                .map(|m| rayucode_swarm_core::is_active_running_status(&m.status))
                 .unwrap_or(agent_state.is_none());
 
             serde_json::json!({
                 "session_id": target_session,
-                "friendly_name": member_info.and_then(|m| m.friendly_name.clone()),
-                "swarm_id": member_info.and_then(|m| m.swarm_id.clone()),
-                "status": member_info.map(|m| m.status.clone()),
-                "detail": member_info.and_then(|m| m.detail.clone()),
-                "joined_secs_ago": member_info.map(|m| m.joined_at.elapsed().as_secs()),
-                "status_changed_secs_ago": member_info.map(|m| m.last_status_change.elapsed().as_secs()),
+                "friendly_name": member_info.as_ref().and_then(|m| m.friendly_name.clone()),
+                "swarm_id": member_info.as_ref().and_then(|m| m.swarm_id.clone()),
+                "status": member_info.as_ref().map(|m| m.status.clone()),
+                "detail": member_info.as_ref().and_then(|m| m.detail.clone()),
+                "joined_secs_ago": member_info.as_ref().map(|m| m.joined_at.elapsed().as_secs()),
+                "status_changed_secs_ago": member_info.as_ref().map(|m| m.last_status_change.elapsed().as_secs()),
                 "is_processing": is_processing,
                 "agent_state": agent_state,
             })

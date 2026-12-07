@@ -83,7 +83,10 @@ pub(super) struct StallInputs<'a> {
 /// Silence (in seconds) that makes this member stalled, or `None` if it is
 /// not stalled. Pure so it can be unit tested without timers.
 pub(super) fn evaluate_stall(inputs: StallInputs<'_>, stall_after: Duration) -> Option<u64> {
-    if inputs.status != "running" || inputs.role == "coordinator" || inputs.tool_running {
+    if !rayucode_swarm_core::is_active_running_status(inputs.status)
+        || inputs.role == "coordinator"
+        || inputs.tool_running
+    {
         return None;
     }
     // Entering `running` is itself activity: a stale activity clock from a
@@ -163,7 +166,7 @@ pub(super) fn update_stalls(
         let label = member
             .friendly_name
             .clone()
-            .unwrap_or_else(|| session_id[..8.min(session_id.len())].to_string());
+            .unwrap_or_else(|| rayucode_swarm_core::short_session_id(&session_id));
         fresh.push(NewStall {
             session_id,
             label,

@@ -1,4 +1,7 @@
-use super::{SharedContext, SwarmMember, SwarmState, VersionedPlan, persist_swarm_state_for};
+use super::{
+    SharedContext, SwarmMember, SwarmState, VersionedPlan, broadcast_swarm_plan,
+    fanout_session_event, persist_swarm_state_for,
+};
 use crate::plan::PlanItem;
 use crate::protocol::{NotificationType, ServerEvent};
 use anyhow::Result;
@@ -104,16 +107,8 @@ pub(super) async fn maybe_handle_swarm_write_command(
                 .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default()
         };
-        {
-            let members = ctx.swarm_members.read().await;
-            for sid in session_ids {
-                if let Some(member) = members.get(&sid) {
-                    let _ = member.event_tx.send(clear_event.clone());
-                    for tx in member.event_txs.values() {
-                        let _ = tx.send(clear_event.clone());
-                    }
-                }
-            }
+        for sid in session_ids {
+            let _ = fanout_session_event(ctx.swarm_members, &sid, clear_event.clone()).await;
         }
         return Ok(Some(
             serde_json::json!({
@@ -154,48 +149,56 @@ pub(super) async fn maybe_handle_swarm_write_command(
         };
 
         if let Some(swarm_id) = swarm_id {
-            let swarms = ctx.swarms_by_id.read().await;
-            let members = ctx.swarm_members.read().await;
-            let current_session = ctx.session_id.read().await;
-            let from_name = members
-                .get(&*current_session)
-                .and_then(|member| member.friendly_name.clone());
-
-            if let Some(member_ids) = swarms.get(&swarm_id) {
-                let mut sent_count = 0;
-                for member_id in member_ids {
-                    // Only deliver to sessions whose own record names this
-                    // swarm, never to a stale index entry (issue #1650).
-                    if let Some(member) = members
-                        .get(member_id)
-                        .filter(|member| member.swarm_id.as_deref() == Some(swarm_id.as_str()))
-                    {
-                        let notification = ServerEvent::Notification {
-                            from_session: current_session.clone(),
-                            from_name: from_name.clone(),
-                            notification_type: NotificationType::Message {
-                                scope: Some("broadcast".to_string()),
-                                channel: None,
-                                tldr: None,
-                            },
-                            message: message.clone(),
-                        };
-                        if member.event_tx.send(notification).is_ok() {
-                            sent_count += 1;
-                        }
-                    }
-                }
-                return Ok(Some(
-                    serde_json::json!({
-                        "swarm_id": swarm_id,
-                        "message": message,
-                        "sent_to": sent_count,
+            let current_session = ctx.session_id.read().await.clone();
+            let member_ids: Option<Vec<String>> = {
+                let swarms = ctx.swarms_by_id.read().await;
+                swarms
+                    .get(&swarm_id)
+                    .map(|ids| ids.iter().cloned().collect())
+            };
+            let Some(member_ids) = member_ids else {
+                return Err(anyhow::anyhow!("No members in swarm '{}'", swarm_id));
+            };
+            let (from_name, owned_member_ids) = {
+                let members = ctx.swarm_members.read().await;
+                let from_name = members
+                    .get(&current_session)
+                    .and_then(|member| member.friendly_name.clone());
+                let owned: Vec<String> = member_ids
+                    .into_iter()
+                    .filter(|mid| {
+                        members
+                            .get(mid)
+                            .is_some_and(|member| member.swarm_id.as_deref() == Some(swarm_id.as_str()))
                     })
-                    .to_string(),
-                ));
-            }
+                    .collect();
+                (from_name, owned)
+            };
 
-            return Err(anyhow::anyhow!("No members in swarm '{}'", swarm_id));
+            let mut sent_count = 0usize;
+            for member_id in owned_member_ids {
+                let notification = ServerEvent::Notification {
+                    from_session: current_session.clone(),
+                    from_name: from_name.clone(),
+                    notification_type: NotificationType::Message {
+                        scope: Some("broadcast".to_string()),
+                        channel: None,
+                        tldr: None,
+                    },
+                    message: message.clone(),
+                };
+                if fanout_session_event(ctx.swarm_members, &member_id, notification).await > 0 {
+                    sent_count += 1;
+                }
+            }
+            return Ok(Some(
+                serde_json::json!({
+                    "swarm_id": swarm_id,
+                    "message": message,
+                    "sent_to": sent_count,
+                })
+                .to_string(),
+            ));
         }
 
         return Err(anyhow::anyhow!(
@@ -213,37 +216,39 @@ pub(super) async fn maybe_handle_swarm_write_command(
                 return Err(anyhow::anyhow!("swarm:notify requires a message"));
             }
 
-            let members = ctx.swarm_members.read().await;
-            let current_session = ctx.session_id.read().await;
-            let from_name = members
-                .get(&*current_session)
-                .and_then(|member| member.friendly_name.clone());
-
-            if let Some(target) = members.get(target_session) {
-                let notification = ServerEvent::Notification {
-                    from_session: current_session.clone(),
-                    from_name: from_name.clone(),
-                    notification_type: NotificationType::Message {
-                        scope: Some("dm".to_string()),
-                        channel: None,
-                        tldr: None,
-                    },
-                    message: message.to_string(),
+            let current_session = ctx.session_id.read().await.clone();
+            let (from_name, target_name) = {
+                let members = ctx.swarm_members.read().await;
+                let from_name = members
+                    .get(&current_session)
+                    .and_then(|member| member.friendly_name.clone());
+                let Some(target) = members.get(target_session) else {
+                    return Err(anyhow::anyhow!("Unknown session '{}'", target_session));
                 };
-                if target.event_tx.send(notification).is_ok() {
-                    return Ok(Some(
-                        serde_json::json!({
-                            "sent_to": target_session,
-                            "sent_to_name": target.friendly_name.clone(),
-                            "message": message,
-                        })
-                        .to_string(),
-                    ));
-                }
-                return Err(anyhow::anyhow!("Failed to send notification"));
-            }
+                (from_name, target.friendly_name.clone())
+            };
 
-            return Err(anyhow::anyhow!("Unknown session '{}'", target_session));
+            let notification = ServerEvent::Notification {
+                from_session: current_session,
+                from_name,
+                notification_type: NotificationType::Message {
+                    scope: Some("dm".to_string()),
+                    channel: None,
+                    tldr: None,
+                },
+                message: message.to_string(),
+            };
+            if fanout_session_event(ctx.swarm_members, target_session, notification).await > 0 {
+                return Ok(Some(
+                    serde_json::json!({
+                        "sent_to": target_session,
+                        "sent_to_name": target_name,
+                        "message": message,
+                    })
+                    .to_string(),
+                ));
+            }
+            return Err(anyhow::anyhow!("Failed to send notification"));
         }
 
         return Err(anyhow::anyhow!(
@@ -263,6 +268,12 @@ pub(super) async fn maybe_handle_swarm_write_command(
         let acting_session = parts[0];
         let key = parts[1].to_string();
         let value = parts[2].to_string();
+        if key.starts_with("plan_proposal:") || key.starts_with("__internal:") {
+            return Err(anyhow::anyhow!(
+                "Shared context key '{}' uses a reserved internal prefix.",
+                key
+            ));
+        }
 
         let (swarm_id, friendly_name) = {
             let members = ctx.swarm_members.read().await;
@@ -306,12 +317,23 @@ pub(super) async fn maybe_handle_swarm_write_command(
                     .map(|sessions| sessions.iter().cloned().collect())
                     .unwrap_or_default()
             };
-            let members = ctx.swarm_members.read().await;
-            for sid in &swarm_session_ids {
-                if sid != acting_session
-                    && let Some(member) = members.get(sid)
-                {
-                    let _ = member.event_tx.send(ServerEvent::Notification {
+            let notify_targets: Vec<String> = {
+                let members = ctx.swarm_members.read().await;
+                swarm_session_ids
+                    .into_iter()
+                    .filter(|sid| sid != acting_session)
+                    .filter(|sid| {
+                        members
+                            .get(sid)
+                            .is_some_and(|m| m.swarm_id.as_deref() == Some(swarm_id.as_str()))
+                    })
+                    .collect()
+            };
+            for sid in &notify_targets {
+                let _ = fanout_session_event(
+                    ctx.swarm_members,
+                    sid,
+                    ServerEvent::Notification {
                         from_session: acting_session.to_string(),
                         from_name: friendly_name.clone(),
                         notification_type: NotificationType::SharedContext {
@@ -319,8 +341,9 @@ pub(super) async fn maybe_handle_swarm_write_command(
                             value: value.clone(),
                         },
                         message: format!("Shared context: {} = {}", key, value),
-                    });
-                }
+                    },
+                )
+                .await;
             }
 
             return Ok(Some(
@@ -377,67 +400,121 @@ pub(super) async fn maybe_handle_swarm_write_command(
 
         if let Some(swarm_id) = swarm_id {
             let proposal_key = format!("plan_proposal:{}", proposer_session);
-            let proposal_value = {
+            let proposal_entry = {
                 let shared_ctx = ctx.shared_context.read().await;
                 shared_ctx
                     .get(&swarm_id)
                     .and_then(|swarm_ctx| swarm_ctx.get(&proposal_key))
-                    .map(|context| context.value.clone())
+                    .map(|context| (context.from_session.clone(), context.value.clone()))
             };
 
-            return match proposal_value {
-                None => Err(anyhow::anyhow!(
-                    "No pending plan proposal from session '{}'",
-                    proposer_session
-                )),
-                Some(proposal) => {
-                    if let Ok(items) = serde_json::from_str::<Vec<PlanItem>>(&proposal) {
-                        let version = {
-                            let mut plans = ctx.swarm_plans.write().await;
-                            let versioned_plan = plans
-                                .entry(swarm_id.clone())
-                                .or_insert_with(VersionedPlan::new);
-                            let merged_count =
-                                versioned_plan.items.len().saturating_add(items.len());
-                            if merged_count > rayucode_plan::MAX_PLAN_ITEMS {
-                                return Err(anyhow::anyhow!(
-                                    "Plan approval would contain {} items, exceeding the per-swarm limit of {}",
-                                    merged_count,
-                                    rayucode_plan::MAX_PLAN_ITEMS
-                                ));
-                            }
-                            versioned_plan.items.extend(items.clone());
-                            versioned_plan.version += 1;
-                            versioned_plan
-                                .participants
-                                .insert(coord_session.to_string());
-                            versioned_plan
-                                .participants
-                                .insert(proposer_session.to_string());
-                            versioned_plan.version
-                        };
-                        {
-                            let mut shared_ctx = ctx.shared_context.write().await;
-                            if let Some(swarm_ctx) = shared_ctx.get_mut(&swarm_id) {
-                                swarm_ctx.remove(&proposal_key);
-                            }
-                        }
-                        Ok(Some(
-                            serde_json::json!({
-                                "approved": true,
-                                "items_added": items.len(),
-                                "plan_version": version,
-                                "swarm_id": swarm_id,
-                            })
-                            .to_string(),
-                        ))
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "Failed to parse plan proposal as Vec<PlanItem>"
-                        ))
+            let proposal = match proposal_entry {
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "No pending plan proposal from session '{}'",
+                        proposer_session
+                    ));
+                }
+                Some((from_session, _)) if from_session != proposer_session => {
+                    return Err(anyhow::anyhow!(
+                        "Plan proposal '{}' author '{}' does not match proposer '{}'",
+                        proposal_key,
+                        from_session,
+                        proposer_session
+                    ));
+                }
+                Some((_, value)) => value,
+            };
+
+            let items = serde_json::from_str::<Vec<PlanItem>>(&proposal)
+                .map_err(|_| anyhow::anyhow!("Failed to parse plan proposal as Vec<PlanItem>"))?;
+
+            let version = {
+                let mut plans = ctx.swarm_plans.write().await;
+                let existing_items = plans
+                    .get(&swarm_id)
+                    .map(|plan| plan.items.clone())
+                    .unwrap_or_default();
+                let merged_count = existing_items.len().saturating_add(items.len());
+                if merged_count > rayucode_plan::MAX_PLAN_ITEMS {
+                    return Err(anyhow::anyhow!(
+                        "Plan approval would contain {} items, exceeding the per-swarm limit of {}",
+                        merged_count,
+                        rayucode_plan::MAX_PLAN_ITEMS
+                    ));
+                }
+                let mut merged = existing_items;
+                merged.extend(items.iter().cloned());
+                let mut seen_ids = HashSet::with_capacity(merged.len());
+                for item in &merged {
+                    let trimmed = item.id.trim();
+                    if trimmed.is_empty() {
+                        return Err(anyhow::anyhow!(
+                            "Plan rejected: every plan item must have a non-empty id."
+                        ));
+                    }
+                    if !seen_ids.insert(trimmed.to_string()) {
+                        return Err(anyhow::anyhow!(
+                            "Plan rejected: duplicate plan item id '{}'.",
+                            item.id
+                        ));
                     }
                 }
+                let cycle_ids = crate::plan::cycle_item_ids(&merged);
+                if !cycle_ids.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "Plan rejected: dependency cycle among item(s): {}",
+                        cycle_ids.join(", ")
+                    ));
+                }
+                let versioned_plan = plans
+                    .entry(swarm_id.clone())
+                    .or_insert_with(VersionedPlan::new);
+                versioned_plan.items.extend(items.clone());
+                versioned_plan.version += 1;
+                versioned_plan
+                    .participants
+                    .insert(coord_session.to_string());
+                versioned_plan
+                    .participants
+                    .insert(proposer_session.to_string());
+                for item in &items {
+                    if let Some(owner) = &item.assigned_to {
+                        versioned_plan.participants.insert(owner.clone());
+                    }
+                }
+                versioned_plan.version
             };
+            {
+                let mut shared_ctx = ctx.shared_context.write().await;
+                if let Some(swarm_ctx) = shared_ctx.get_mut(&swarm_id) {
+                    swarm_ctx.remove(&proposal_key);
+                }
+            }
+            let swarm_state = SwarmState {
+                members: Arc::clone(ctx.swarm_members),
+                swarms_by_id: Arc::clone(ctx.swarms_by_id),
+                plans: Arc::clone(ctx.swarm_plans),
+                coordinators: Arc::clone(ctx.swarm_coordinators),
+            };
+            persist_swarm_state_for(&swarm_id, &swarm_state).await;
+            broadcast_swarm_plan(
+                &swarm_id,
+                Some("proposal_approved".to_string()),
+                ctx.swarm_plans,
+                ctx.swarm_members,
+                ctx.swarms_by_id,
+            )
+            .await;
+            return Ok(Some(
+                serde_json::json!({
+                    "approved": true,
+                    "items_added": items.len(),
+                    "plan_version": version,
+                    "swarm_id": swarm_id,
+                })
+                .to_string(),
+            ));
         }
 
         return Err(anyhow::anyhow!("Not in a swarm."));

@@ -387,7 +387,7 @@ fn observe_bus_subagent_status_at(
         .clone()
         .filter(|t| !t.trim().is_empty())
         .or_else(|| stub.short_name.clone())
-        .unwrap_or_else(|| event.session_id[..8.min(event.session_id.len())].to_string());
+        .unwrap_or_else(|| rayucode_swarm_core::short_session_id(&event.session_id));
     let lower_title = title.to_ascii_lowercase();
     let kind = if lower_title.contains("review") {
         "review"

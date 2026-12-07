@@ -27,6 +27,32 @@ async fn friendly_name_for_session(
         .and_then(|member| member.friendly_name.clone())
 }
 
+const MAX_SHARED_CONTEXT_KEYS_PER_SWARM: usize = 256;
+const MAX_SHARED_CONTEXT_KEY_BYTES: usize = 128;
+const MAX_SHARED_CONTEXT_VALUE_BYTES: usize = 256 * 1024;
+const RESERVED_SHARED_CONTEXT_PREFIXES: &[&str] = &["plan_proposal:", "__internal:"];
+
+fn validate_shared_context_key(key: &str) -> Result<(), String> {
+    if key.trim().is_empty() {
+        return Err("Shared context key must not be empty.".to_string());
+    }
+    if key.len() > MAX_SHARED_CONTEXT_KEY_BYTES {
+        return Err(format!(
+            "Shared context key exceeds maximum length of {MAX_SHARED_CONTEXT_KEY_BYTES} bytes."
+        ));
+    }
+    if RESERVED_SHARED_CONTEXT_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+    {
+        return Err(format!(
+            "Shared context key '{}' uses a reserved internal prefix.",
+            key
+        ));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "comm share coordinates delivery state, sessions, swarm membership, and event fanout"
@@ -45,41 +71,73 @@ pub(super) async fn handle_comm_share(
     event_counter: &Arc<std::sync::atomic::AtomicU64>,
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
 ) {
+    if let Err(message) = validate_shared_context_key(&key) {
+        let _ = client_event_tx.send(ServerEvent::Error {
+            id,
+            message,
+            retry_after_secs: None,
+        });
+        return;
+    }
+
     let swarm_id = swarm_id_for_session(&req_session_id, swarm_members).await;
 
     if let Some(swarm_id) = swarm_id {
         let friendly_name = friendly_name_for_session(&req_session_id, swarm_members).await;
 
-        {
+        let write_result: Result<(), String> = {
             let mut ctx = shared_context.write().await;
             let swarm_ctx = ctx.entry(swarm_id.clone()).or_insert_with(HashMap::new);
             let now = Instant::now();
-            let created_at = swarm_ctx.get(&key).map(|c| c.created_at).unwrap_or(now);
-            let stored_value = if append {
-                swarm_ctx
-                    .get(&key)
-                    .map(|existing| {
-                        if existing.value.is_empty() {
-                            value.clone()
-                        } else {
-                            format!("{}\n{}", existing.value, value)
-                        }
-                    })
-                    .unwrap_or_else(|| value.clone())
+            let is_new_key = !swarm_ctx.contains_key(&key);
+            if is_new_key && swarm_ctx.len() >= MAX_SHARED_CONTEXT_KEYS_PER_SWARM {
+                Err(format!(
+                    "Shared context limit reached ({MAX_SHARED_CONTEXT_KEYS_PER_SWARM} keys per swarm)."
+                ))
             } else {
-                value.clone()
-            };
-            swarm_ctx.insert(
-                key.clone(),
-                SharedContext {
-                    key: key.clone(),
-                    value: stored_value.clone(),
-                    from_session: req_session_id.clone(),
-                    from_name: friendly_name.clone(),
-                    created_at,
-                    updated_at: now,
-                },
-            );
+                let created_at = swarm_ctx.get(&key).map(|c| c.created_at).unwrap_or(now);
+                let stored_value = if append {
+                    swarm_ctx
+                        .get(&key)
+                        .map(|existing| {
+                            if existing.value.is_empty() {
+                                value.clone()
+                            } else {
+                                format!("{}\n{}", existing.value, value)
+                            }
+                        })
+                        .unwrap_or_else(|| value.clone())
+                } else {
+                    value.clone()
+                };
+                if stored_value.len() > MAX_SHARED_CONTEXT_VALUE_BYTES {
+                    Err(format!(
+                        "Shared context value for '{}' exceeds maximum size of {} bytes.",
+                        key, MAX_SHARED_CONTEXT_VALUE_BYTES
+                    ))
+                } else {
+                    swarm_ctx.insert(
+                        key.clone(),
+                        SharedContext {
+                            key: key.clone(),
+                            value: stored_value,
+                            from_session: req_session_id.clone(),
+                            from_name: friendly_name.clone(),
+                            created_at,
+                            updated_at: now,
+                        },
+                    );
+                    Ok(())
+                }
+            }
+        };
+        if let Err(message) = write_result {
+            let _ = client_event_tx.send(ServerEvent::Error {
+                id,
+                message,
+                retry_after_secs: None,
+            });
+            return;
         }
 
         let swarm_session_ids: Vec<String> = {
@@ -105,6 +163,11 @@ pub(super) async fn handle_comm_share(
             swarm_session_ids
                 .iter()
                 .filter(|sid| *sid != &req_session_id)
+                .filter(|sid| {
+                    members
+                        .get(*sid)
+                        .is_some_and(|m| m.swarm_id.as_deref() == Some(swarm_id.as_str()))
+                })
                 .filter(|sid| {
                     sender_is_coordinator
                         || super::swarm_is_self_or_ancestor(&members, &req_session_id, sid)
@@ -258,7 +321,10 @@ pub(super) async fn handle_comm_list(
             swarm_session_ids
                 .iter()
                 .filter_map(|sid| {
-                    members.get(sid).map(|member| {
+                    members
+                        .get(sid)
+                        .filter(|member| member.swarm_id.as_deref() == Some(swarm_id.as_str()))
+                        .map(|member| {
                         let mut files: Vec<String> = touches
                             .get(sid)
                             .into_iter()
@@ -289,7 +355,7 @@ pub(super) async fn handle_comm_list(
         for m in statics {
             let extras = super::comm_sync::member_runtime_extras(
                 &m.session_id,
-                m.status == "running",
+                rayucode_swarm_core::is_active_running_status(&m.status),
                 sessions,
                 client_connections,
             )

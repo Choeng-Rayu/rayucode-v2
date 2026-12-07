@@ -178,6 +178,9 @@ pub(super) async fn create_headless_session(
 
     if let Some(parent_id) = report_back_to_session_id.as_deref() {
         crate::session_env::inherit_session_env(parent_id, &client_session_id);
+        if crate::tool::permission_modes::mode(&client_session_id).is_none() {
+            crate::tool::permission_modes::inherit_for_worker(parent_id, &client_session_id);
+        }
     }
 
     if selfdev_requested {
@@ -249,7 +252,7 @@ pub(super) async fn create_headless_session(
     let effective_swarm_enabled = swarm_enabled || swarm_id.is_some();
     let friendly_name = crate::id::extract_session_name(&client_session_id)
         .map(|s| s.to_string())
-        .unwrap_or_else(|| client_session_id[..8.min(client_session_id.len())].to_string());
+        .unwrap_or_else(|| rayucode_swarm_core::short_session_id(&client_session_id));
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
     tokio::spawn(async move {

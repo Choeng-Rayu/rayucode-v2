@@ -2,6 +2,7 @@ use super::{SwarmMember, SwarmTaskProgress, VersionedPlan};
 use crate::protocol::ServerEvent;
 use crate::storage;
 use rayucode_swarm_core::{SwarmLifecycleStatus, SwarmMemberRecord};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
@@ -163,7 +164,7 @@ fn state_dir() -> PathBuf {
     }
 }
 
-pub(super) fn state_path(swarm_id: &str) -> PathBuf {
+fn legacy_state_path(swarm_id: &str) -> PathBuf {
     let sanitized: String = swarm_id
         .chars()
         .map(|ch| {
@@ -175,6 +176,38 @@ pub(super) fn state_path(swarm_id: &str) -> PathBuf {
         })
         .collect();
     state_dir().join(format!("{}.json", sanitized))
+}
+
+fn is_regular_non_symlink_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+pub(super) fn state_path(swarm_id: &str) -> PathBuf {
+    let sanitized_prefix: String = swarm_id
+        .chars()
+        .take(48)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let prefix = if sanitized_prefix.is_empty() {
+        "swarm".to_string()
+    } else {
+        sanitized_prefix
+    };
+    let digest = Sha256::digest(swarm_id.as_bytes());
+    let mut hash_hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hash_hex, "{:02x}", byte);
+    }
+    state_dir().join(format!("{}_{}.json", prefix, hash_hex))
 }
 
 fn read_primary_version(swarm_id: &str) -> SwarmStateFileVersion {
@@ -190,7 +223,29 @@ pub(super) fn capture_swarm_state_version(swarm_id: &str) -> SwarmStateFileVersi
 }
 
 fn remove_snapshot_files(swarm_id: &str) -> bool {
+    if swarm_id.trim().is_empty() {
+        return false;
+    }
     let path = state_path(swarm_id);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        if !is_regular_non_symlink_file(&path) {
+            crate::logging::warn(&format!(
+                "Refusing to remove non-regular swarm state path {}",
+                path.display()
+            ));
+            return false;
+        }
+        if let Ok(existing) = storage::read_json::<PersistedSwarmState>(&path)
+            && existing.swarm_id != swarm_id
+        {
+            crate::logging::warn(&format!(
+                "Refusing to remove swarm state {} owned by different swarm '{}'",
+                path.display(),
+                existing.swarm_id
+            ));
+            return false;
+        }
+    }
     // First atomically replace the primary with an empty tombstone. The write
     // may rotate the old primary to `.bak`, but load_runtime_state ignores that
     // backup while the tombstone exists. Thus every crash point is safe: before
@@ -224,6 +279,16 @@ fn remove_snapshot_files(swarm_id: &str) -> bool {
                 err
             ));
         }
+    }
+    // Also clean up any legacy pre-hash snapshot file only if it explicitly
+    // belongs to this exact swarm_id and is not a symlink.
+    let legacy = legacy_state_path(swarm_id);
+    if is_regular_non_symlink_file(&legacy)
+        && let Ok(existing) = storage::read_json::<PersistedSwarmState>(&legacy)
+        && existing.swarm_id == swarm_id
+    {
+        let _ = std::fs::remove_file(&legacy);
+        let _ = std::fs::remove_file(legacy.with_extension("bak"));
     }
     removed
 }
@@ -290,30 +355,53 @@ pub(super) fn transfer_snapshot(runtime: &super::state::SwarmRuntime) -> Persist
 }
 
 pub(super) fn write_transfer_snapshot(snapshot: &PersistedSwarmState) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !snapshot.swarm_id.trim().is_empty(),
+        "swarm_id must not be empty"
+    );
     let file_lock = swarm_file_lock(&snapshot.swarm_id);
     let _guard = file_lock.lock().unwrap_or_else(|p| p.into_inner());
+    let path = state_path(&snapshot.swarm_id);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        anyhow::ensure!(
+            is_regular_non_symlink_file(&path),
+            "refusing to write swarm state through non-regular file"
+        );
+    }
     if let Some(existing) = read_transfer_snapshot(&snapshot.swarm_id)? {
         anyhow::ensure!(
             existing.swarm_id == snapshot.swarm_id,
             "swarm persistence path collision"
         );
     }
-    storage::write_json_fast(&state_path(&snapshot.swarm_id), snapshot)
+    storage::write_json_fast(&path, snapshot)
 }
 
 pub(super) fn read_transfer_snapshot(
     swarm_id: &str,
 ) -> anyhow::Result<Option<PersistedSwarmState>> {
+    anyhow::ensure!(!swarm_id.trim().is_empty(), "swarm_id must not be empty");
     let path = state_path(swarm_id);
-    if !path.exists() {
-        return Ok(None);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        anyhow::ensure!(
+            is_regular_non_symlink_file(&path),
+            "refusing to read swarm state from non-regular file"
+        );
+        let snapshot: PersistedSwarmState = storage::read_json(&path)?;
+        anyhow::ensure!(
+            snapshot.swarm_id == swarm_id,
+            "swarm persistence path collision for {swarm_id}"
+        );
+        return Ok(Some(snapshot));
     }
-    let snapshot: PersistedSwarmState = storage::read_json(&path)?;
-    anyhow::ensure!(
-        snapshot.swarm_id == swarm_id,
-        "swarm persistence path collision for {swarm_id}"
-    );
-    Ok(Some(snapshot))
+    let legacy = legacy_state_path(swarm_id);
+    if is_regular_non_symlink_file(&legacy)
+        && let Ok(snapshot) = storage::read_json::<PersistedSwarmState>(&legacy)
+        && snapshot.swarm_id == swarm_id
+    {
+        return Ok(Some(snapshot));
+    }
+    Ok(None)
 }
 
 fn append_recovery_detail(detail: Option<String>, note: &str) -> Option<String> {
@@ -476,7 +564,8 @@ pub(super) fn load_runtime_state() -> LoadedSwarmRuntimeState {
     let mut superseded_member_swarms: HashSet<String> = HashSet::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        // Use symlink-aware file_type so symlinks dropped into the state dir are ignored.
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
             continue;
         }
         // `.bak` files are corruption-recovery fallbacks, not co-equal
@@ -488,7 +577,7 @@ pub(super) fn load_runtime_state() -> LoadedSwarmRuntimeState {
         // internally when the primary is corrupt, so skipping it here loses
         // nothing.
         if path.extension().and_then(|ext| ext.to_str()) == Some("bak")
-            && path.with_extension("json").is_file()
+            && is_regular_non_symlink_file(&path.with_extension("json"))
         {
             continue;
         }
@@ -618,6 +707,10 @@ pub(super) fn persist_swarm_state(
     coordinator_session_id: Option<&str>,
     swarm_members: &[SwarmMember],
 ) {
+    if swarm_id.trim().is_empty() {
+        crate::logging::warn("Refusing to persist swarm state with empty swarm_id");
+        return;
+    }
     let file_lock = swarm_file_lock(swarm_id);
     let _guard = file_lock
         .lock()
@@ -628,12 +721,22 @@ pub(super) fn persist_swarm_state(
         return;
     }
 
+    let path = state_path(swarm_id);
+    if std::fs::symlink_metadata(&path).is_ok() && !is_regular_non_symlink_file(&path) {
+        crate::logging::warn(&format!(
+            "Refusing to overwrite non-regular swarm state file {}",
+            path.display()
+        ));
+        return;
+    }
+
     // A snapshot can be captured before another task advances the plan and
     // reach disk afterwards. Never let that stale completion regress the
     // durable plan. Full member/coordinator ordering is provided by the
     // per-swarm operation lock around load_runtime + this write.
     if let Some(candidate_plan) = swarm_plan
-        && let Ok(current) = storage::read_json::<PersistedSwarmState>(&state_path(swarm_id))
+        && let Ok(current) = storage::read_json::<PersistedSwarmState>(&path)
+        && current.swarm_id == swarm_id
         && current
             .plan
             .as_ref()
@@ -657,7 +760,7 @@ pub(super) fn persist_swarm_state(
         updated_at_unix_ms: snapshot_unix_ms,
     };
 
-    if let Err(err) = storage::write_json_fast(&state_path(swarm_id), &state) {
+    if let Err(err) = storage::write_json_fast(&path, &state) {
         crate::logging::warn(&format!(
             "Failed to persist swarm state {}: {}",
             swarm_id, err
