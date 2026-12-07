@@ -500,3 +500,36 @@ test("RayucodeClient.close caches shutdown promise so repeated close calls await
   assert.equal(secondResolved, true);
   assert.equal(shutdownFinished, true);
 });
+
+test("hasActiveTelegramLink detects linked and unexpired pending links and ignores expired or missing ones", async () => {
+  const { hasActiveTelegramLink } = await import("../dist/launch.js");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "rayu-tg-keepalive-test-"));
+  const file = path.join(home, "telegram-remote.json");
+  try {
+    assert.equal(hasActiveTelegramLink(home), false);
+
+    // Linked to an owner chat -> keep daemon alive.
+    fs.writeFileSync(file, JSON.stringify({ owner: 842910443, pending_until: null }));
+    assert.equal(hasActiveTelegramLink(home), true);
+
+    // Unexpired pending pairing -> keep daemon alive.
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ owner: null, pending_until: Math.floor(Date.now() / 1000) + 300 }),
+    );
+    assert.equal(hasActiveTelegramLink(home), true);
+
+    // Expired pending pairing -> safe to stop daemon.
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ owner: null, pending_until: Math.floor(Date.now() / 1000) - 60 }),
+    );
+    assert.equal(hasActiveTelegramLink(home), false);
+
+    // Malformed JSON -> fail-safe false.
+    fs.writeFileSync(file, "{bad json");
+    assert.equal(hasActiveTelegramLink(home), false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

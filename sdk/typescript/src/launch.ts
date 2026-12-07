@@ -890,6 +890,11 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
     // instance per restart, each holding a temp directory and a model
     // connection. Node runs "exit" handlers on a normal exit and after an
     // uncaught exception, which covers everything short of SIGKILL.
+    const shouldPreserveDaemon = (): boolean =>
+      !ephemeral &&
+      (hasActiveOvernightRun(effectiveRayuHome) ||
+        hasActiveTelegramLink(effectiveRayuHome));
+
     const reapOnExit = () => {
       try {
         if (!processExited) child.kill("SIGTERM");
@@ -900,11 +905,12 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
       // aimed at the bridge can reach it. Killing the bridge alone is exactly
       // the leak this handler exists to prevent.
       const pid = readDaemonPidSync(effectiveRayuHome, runtimeDir);
-      if (pid !== undefined && !hasActiveOvernightRun(effectiveRayuHome)) {
+      if (pid !== undefined && !shouldPreserveDaemon()) {
         // SIGKILL, not SIGTERM: an exit handler cannot await, so there is no
         // chance to wait for a graceful shutdown, and a SIGTERM'd daemon would
         // still be flushing when this process is gone, recreating the very
-        // directory being removed below. Skip hard-kill when overnight jobs exist.
+        // directory being removed below. Skip hard-kill when overnight jobs or
+        // an active Telegram remote link exist on a persistent home.
         try {
           // Negative pid: the daemon leads a group, so its helpers go with it.
           process.kill(-pid, "SIGKILL");
@@ -973,7 +979,9 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
 
           const registryWaitMs = Date.now() - launchedAt < 5_000 ? 2000 : 150;
           await Promise.all([
-            stopInstanceDaemon(binary, effectiveRayuHome, runtimeDir, registryWaitMs),
+            shouldPreserveDaemon()
+              ? Promise.resolve()
+              : stopInstanceDaemon(binary, effectiveRayuHome, runtimeDir, registryWaitMs),
             stopBridge(),
           ]);
 
@@ -1111,6 +1119,35 @@ function hasActiveOvernightRun(rayuHome: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * True when `rayuHome/telegram-remote.json` describes an active Telegram link
+ * (either paired to an owner chat or within an unexpired pairing window).
+ * Mirrors Rust `telegram_bridge::keeps_daemon_alive()` so quitting Desktop
+ * keeps the background polling daemon alive when Telegram remote is active.
+ */
+export function hasActiveTelegramLink(rayuHome: string): boolean {
+  try {
+    const raw = fs.readFileSync(path.join(rayuHome, "telegram-remote.json"), "utf8");
+    const parsed = JSON.parse(raw) as {
+      owner?: unknown;
+      pending_until?: unknown;
+    };
+    if (typeof parsed.owner === "number" && Number.isFinite(parsed.owner) && parsed.owner > 0) {
+      return true;
+    }
+    if (
+      typeof parsed.pending_until === "number" &&
+      Number.isFinite(parsed.pending_until) &&
+      parsed.pending_until > Math.floor(Date.now() / 1000)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 async function isEndpointReady(socketPath: string): Promise<boolean> {
