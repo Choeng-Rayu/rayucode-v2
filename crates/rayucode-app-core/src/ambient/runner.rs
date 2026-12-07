@@ -317,6 +317,9 @@ impl AmbientRunnerHandle {
                                 ScheduleTarget::Spawn { parent_session_id } => {
                                     ("spawn", None, Some(parent_session_id.clone()))
                                 }
+                                ScheduleTarget::Standalone => {
+                                    ("standalone", item.last_session_id.clone(), None)
+                                }
                             };
                         let overdue_seconds =
                             (Utc::now() - item.scheduled_for).num_seconds().max(0);
@@ -546,16 +549,77 @@ impl AmbientRunnerHandle {
         Ok(child_session_id)
     }
 
+    async fn run_standalone_scheduled_item(
+        &self,
+        provider: &Arc<dyn Provider>,
+        item: &ScheduledItem,
+    ) -> anyhow::Result<String> {
+        let title = item
+            .task_description
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Scheduled task".to_string());
+        let mut session = Session::create(None, Some(title));
+        session.working_dir = item.working_dir.clone();
+        if let Some(model) = crate::config::Config::load()
+            .ambient
+            .model
+            .filter(|m| !m.trim().is_empty() && m != "inherit")
+        {
+            session.model = Some(model);
+        }
+        session.status = crate::session::SessionStatus::Closed;
+        session.save()?;
+
+        let session_id = session.id.clone();
+        let cycle_provider = provider.fork();
+        let registry = tool::Registry::new(cycle_provider.clone()).await;
+
+        let mut agent = Agent::new_with_session(cycle_provider, registry, session, None);
+        if item.working_dir.is_some() {
+            agent.set_working_dir_for_pending_context(item.working_dir.clone());
+        }
+
+        let reminder = ambient::format_scheduled_session_message(item);
+        let _ = crate::tool::permission_gate::scope_detached_with_mode(
+            &session_id,
+            scheduled_item_mode(item),
+            agent.run_once_capture_with_display_role(
+                &reminder,
+                Some(crate::session::StoredDisplayRole::System),
+            ),
+        )
+        .await?;
+        agent.mark_closed();
+        Ok(session_id)
+    }
+
     async fn deliver_scheduled_direct_item(
         &self,
         provider: &Arc<dyn Provider>,
         item: &ScheduledItem,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<String>> {
         if !ambient::scheduled_todo_review_is_current(item) {
-            return Ok(());
+            return Ok(None);
         }
         match &item.target {
-            ScheduleTarget::Ambient => Ok(()),
+            ScheduleTarget::Standalone => {
+                let session_id = self.run_standalone_scheduled_item(provider, item).await?;
+                logging::info(&format!(
+                    "Ambient runner: ran standalone scheduled task {} in session {}",
+                    item.id, session_id
+                ));
+                Ok(Some(session_id))
+            }
+            ScheduleTarget::Ambient if item.is_direct_dispatch() => {
+                let session_id = self.run_standalone_scheduled_item(provider, item).await?;
+                logging::info(&format!(
+                    "Ambient runner: ran legacy global scheduled task {} in session {}",
+                    item.id, session_id
+                ));
+                Ok(Some(session_id))
+            }
+            ScheduleTarget::Ambient => Ok(None),
             ScheduleTarget::Session { session_id }
             | ScheduleTarget::TodoReview { session_id, .. } => {
                 let reminder = ambient::format_scheduled_session_message(item);
@@ -571,7 +635,7 @@ impl AmbientRunnerHandle {
                             "Ambient runner: delivered scheduled task {} to live session {}",
                             item.id, session_id
                         ));
-                        Ok(())
+                        Ok(Some(session_id.clone()))
                     }
                     Err(err) => {
                         logging::info(&format!(
@@ -579,7 +643,8 @@ impl AmbientRunnerHandle {
                             session_id, err
                         ));
                         self.resume_dead_session_with_reminder(provider, item, session_id)
-                            .await
+                            .await?;
+                        Ok(Some(session_id.clone()))
                     }
                 }
             }
@@ -591,7 +656,7 @@ impl AmbientRunnerHandle {
                     "Ambient runner: spawned scheduled task {} into child session {} from {}",
                     item.id, spawned_session_id, parent_session_id
                 ));
-                Ok(())
+                Ok(Some(spawned_session_id))
             }
         }
     }
@@ -602,11 +667,24 @@ impl AmbientRunnerHandle {
         items: Vec<ScheduledItem>,
     ) {
         for item in items {
-            if let Err(e) = self.deliver_scheduled_direct_item(provider, &item).await {
-                logging::error(&format!(
-                    "Ambient runner: failed to deliver scheduled direct item {}: {}",
-                    item.id, e
-                ));
+            match self.deliver_scheduled_direct_item(provider, &item).await {
+                Ok(session_id) => {
+                    if let Ok(mut mgr) = AmbientManager::new() {
+                        let _ =
+                            mgr.record_schedule_outcome(&item.id, "completed", session_id, None);
+                    }
+                }
+                Err(e) => {
+                    let err_msg = format!("{e:#}");
+                    logging::error(&format!(
+                        "Ambient runner: failed to deliver scheduled direct item {}: {}",
+                        item.id, err_msg
+                    ));
+                    if let Ok(mut mgr) = AmbientManager::new() {
+                        let _ =
+                            mgr.record_schedule_outcome(&item.id, "failed", None, Some(err_msg));
+                    }
+                }
             }
         }
     }
@@ -659,12 +737,53 @@ impl AmbientRunnerHandle {
 
             let ambient_allowed = ambient_allowed(&state.status);
 
+            // Always process direct/standalone user schedules first so explicit
+            // automations and "Run now" triggers execute regardless of whether
+            // ambient reflection is enabled or user sessions are open.
+            let (should_run, ready_direct_items, next_direct_due) = match AmbientManager::new() {
+                Ok(mut mgr) => {
+                    let ready_direct_items = mgr.take_ready_direct_items();
+                    let next_direct_due = mgr
+                        .queue()
+                        .items()
+                        .iter()
+                        .filter(|item| item.enabled && item.is_direct_dispatch())
+                        .map(|item| item.scheduled_for)
+                        .min();
+                    // Update queue info for widget
+                    {
+                        let mut qc = self.inner.queue_count.write().await;
+                        *qc = mgr.queue().len();
+                    }
+                    {
+                        let mut qp = self.inner.next_queue_preview.write().await;
+                        *qp = mgr.queue().peek_next().map(|i| i.context.clone());
+                    }
+                    // Also run ambient cycle if enabled and due
+                    (
+                        ambient_allowed && (mgr.should_run() || ambient::has_pending_directives()),
+                        ready_direct_items,
+                        next_direct_due,
+                    )
+                }
+                Err(e) => {
+                    logging::error(&format!("Ambient runner: failed to load manager: {}", e));
+                    (false, Vec::new(), None)
+                }
+            };
+
+            if !ready_direct_items.is_empty() {
+                self.deliver_ready_direct_items(&provider, ready_direct_items)
+                    .await;
+            }
+
             if ambient_allowed {
                 // Update scheduler's user-active state
                 let active_sessions = *self.inner.active_user_sessions.read().await;
                 scheduler.set_user_active(active_sessions > 0);
 
-                // Check if we should pause
+                // Pause autonomous ambient reflection while user is active, but wake
+                // promptly when any direct/standalone schedule becomes due or nudged.
                 if scheduler.should_pause() {
                     let mut s = self.inner.state.write().await;
                     s.status = AmbientStatus::Paused {
@@ -672,10 +791,14 @@ impl AmbientRunnerHandle {
                     };
                     drop(s);
 
-                    // Sleep until nudged or 60s
+                    let pause_secs = next_direct_due
+                        .map(|next| (next - Utc::now()).num_seconds().max(1) as u64)
+                        .map(|secs| secs.min(60))
+                        .unwrap_or(60);
+
                     tokio::select! {
                         _ = self.inner.wake_notify.notified() => {},
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(pause_secs)) => {},
                     }
                     continue;
                 }
@@ -700,44 +823,6 @@ impl AmbientRunnerHandle {
                         ));
                     }
                 }
-            }
-
-            // Load manager to check should_run and update queue info
-            let (should_run, ready_direct_items, next_direct_due) = match AmbientManager::new() {
-                Ok(mut mgr) => {
-                    let ready_direct_items = mgr.take_ready_direct_items();
-                    let next_direct_due = mgr
-                        .queue()
-                        .items()
-                        .iter()
-                        .filter(|item| item.enabled && item.target.is_direct_delivery())
-                        .map(|item| item.scheduled_for)
-                        .min();
-                    // Update queue info for widget
-                    {
-                        let mut qc = self.inner.queue_count.write().await;
-                        *qc = mgr.queue().len();
-                    }
-                    {
-                        let mut qp = self.inner.next_queue_preview.write().await;
-                        *qp = mgr.queue().peek_next().map(|i| i.context.clone());
-                    }
-                    // Also run if there are pending email reply directives
-                    (
-                        ambient_allowed && (mgr.should_run() || ambient::has_pending_directives()),
-                        ready_direct_items,
-                        next_direct_due,
-                    )
-                }
-                Err(e) => {
-                    logging::error(&format!("Ambient runner: failed to load manager: {}", e));
-                    (false, Vec::new(), None)
-                }
-            };
-
-            if !ready_direct_items.is_empty() {
-                self.deliver_ready_direct_items(&provider, ready_direct_items)
-                    .await;
             }
 
             if !should_run {

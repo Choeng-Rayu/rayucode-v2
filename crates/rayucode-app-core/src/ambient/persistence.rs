@@ -173,6 +173,27 @@ impl ScheduledQueue {
         })
     }
 
+    pub fn record_run_outcome(
+        &mut self,
+        id: &str,
+        status: &str,
+        session_id: Option<String>,
+        error: Option<String>,
+    ) -> Result<Option<ScheduledItem>> {
+        self.transact(|items| {
+            let Some(item) = items.iter_mut().find(|item| item.id == id) else {
+                return Ok(None);
+            };
+            item.last_run_at = Some(Utc::now());
+            item.last_status = Some(status.to_string());
+            if let Some(sid) = session_id {
+                item.last_session_id = Some(sid);
+            }
+            item.last_error = error;
+            Ok(Some(item.clone()))
+        })
+    }
+
     fn take_ready(&mut self, direct_only: bool) -> Result<Vec<ScheduledItem>> {
         self.transact(|items| {
             let now = Utc::now();
@@ -181,13 +202,14 @@ impl ScheduledQueue {
             for mut item in std::mem::take(items) {
                 let is_due = item.enabled
                     && item.scheduled_for <= now
-                    && (!direct_only || item.target.is_direct_delivery())
+                    && (!direct_only || item.is_direct_dispatch())
                     && !target_live_in_other_product(&item.target);
                 if is_due {
                     let dispatched = item.clone();
                     if let Some(ref rec) = item.recurrence {
                         item.last_run_at = Some(now);
                         item.last_status = Some("dispatched".to_string());
+                        item.last_error = None;
                         if let Ok(next_time) = rec.next_after(now) {
                             item.scheduled_for = next_time;
                             remaining.push(item);
@@ -196,6 +218,14 @@ impl ScheduledQueue {
                             item.enabled = false;
                             remaining.push(item);
                         }
+                    } else if matches!(item.target, super::ScheduleTarget::Standalone) {
+                        // Keep completed one-shot standalone automations visible with
+                        // their run outcome and session link rather than vanishing.
+                        item.enabled = false;
+                        item.last_run_at = Some(now);
+                        item.last_status = Some("dispatched".to_string());
+                        item.last_error = None;
+                        remaining.push(item);
                     }
                     ready.push(dispatched);
                 } else {

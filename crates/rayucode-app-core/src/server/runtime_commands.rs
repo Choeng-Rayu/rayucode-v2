@@ -1829,8 +1829,14 @@ pub(super) async fn execute_global(
             match sub.as_str() {
                 "list" | "status" | "show" | "stats" => {
                     if clean_args.len() > 1 {
-                        bail!("Usage: /skills [list|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]");
+                        bail!("Usage: /skills [list|reload|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]");
                     }
+                }
+                "reload" => {
+                    let _ = crate::skill::SkillRegistry::shared_registry()
+                        .write()
+                        .await
+                        .reload_global();
                 }
                 "enable" | "disable" | "toggle" => {
                     let Some(name) = clean_args.get(1).filter(|s| !s.trim().is_empty()) else {
@@ -1853,7 +1859,7 @@ pub(super) async fn execute_global(
                         .reload_global();
                 }
                 _ => bail!(
-                    "Usage: /skills [list|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
+                    "Usage: /skills [list|reload|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
                 ),
             }
             let data = tokio::task::spawn_blocking(move || {
@@ -1876,6 +1882,92 @@ pub(super) async fn execute_global(
                 .await??;
                 let message = serde_json::to_string_pretty(&data)?;
                 return Ok((data, message));
+            }
+            if clean_args
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("add"))
+            {
+                let scope_raw = clean_args
+                    .get(1)
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let category_raw = clean_args
+                    .get(2)
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let content = clean_args
+                    .get(3..)
+                    .map(|slice| slice.join(" "))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if content.is_empty() {
+                    bail!(
+                        "Usage: /memory add <project|global> <fact|preference|correction|entity|learning> <content> [--working-dir <path>]"
+                    );
+                }
+                let category = match category_raw.as_str() {
+                    "fact" => crate::memory::MemoryCategory::Fact,
+                    "preference" => crate::memory::MemoryCategory::Preference,
+                    "correction" => crate::memory::MemoryCategory::Correction,
+                    "entity" => crate::memory::MemoryCategory::Entity,
+                    "" => crate::memory::MemoryCategory::Fact,
+                    other => crate::memory::MemoryCategory::Custom(other.to_string()),
+                };
+                let is_project = scope_raw == "project";
+                let enabled = crate::config::Config::load().features.memory;
+                let (created_id, mut data) = tokio::task::spawn_blocking(move || -> Result<(String, Value)> {
+                    let mut manager = crate::memory::MemoryManager::new();
+                    if let Some(ref dir) = working_dir {
+                        manager = manager.with_project_dir(dir);
+                    }
+                    let mut entry = crate::memory::MemoryEntry::new(category, content);
+                    entry.source = Some("desktop_manual".to_string());
+                    let id = if is_project && working_dir.is_some() {
+                        manager.remember_project(entry)?
+                    } else {
+                        manager.remember_global(entry)?
+                    };
+                    let snapshot =
+                        memory_list_snapshot(working_dir.as_deref(), enabled, "global")?;
+                    Ok((id, snapshot))
+                })
+                .await??;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("created_id".into(), json!(created_id));
+                }
+                return Ok((data, format!("Added memory entry `{created_id}`.")));
+            }
+            if clean_args.first().is_some_and(|s| {
+                s.eq_ignore_ascii_case("delete") || s.eq_ignore_ascii_case("forget")
+            }) {
+                let Some(id) = clean_args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    bail!("Usage: /memory delete <memory_id> [--working-dir <path>]");
+                };
+                let target_id = id.to_string();
+                let enabled = crate::config::Config::load().features.memory;
+                let (deleted, mut data) =
+                    tokio::task::spawn_blocking(move || -> Result<(bool, Value)> {
+                        let mut manager = crate::memory::MemoryManager::new();
+                        if let Some(ref dir) = working_dir {
+                            manager = manager.with_project_dir(dir);
+                        }
+                        let removed = manager.forget(&target_id)?;
+                        let snapshot =
+                            memory_list_snapshot(working_dir.as_deref(), enabled, "global")?;
+                        Ok((removed, snapshot))
+                    })
+                    .await??;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("deleted".into(), json!(deleted));
+                    obj.insert("deleted_id".into(), json!(id));
+                }
+                let msg = if deleted {
+                    format!("Deleted memory entry `{id}`.")
+                } else {
+                    format!("Memory entry `{id}` not found.")
+                };
+                return Ok((data, msg));
             }
             let cfg = crate::config::Config::load();
             if let Some(enabled) = boolean_action(&clean_args, cfg.features.memory, false)? {
@@ -2057,6 +2149,7 @@ fn memory_list_snapshot(
     if let Some(dir) = working_dir {
         for (rel, label) in [
             ("AGENTS.md", "AGENTS.md"),
+            ("CLAUDE.md", "CLAUDE.md"),
             ("RAYU.md", "RAYU.md"),
             (".rayu/RAYU.md", ".rayu/RAYU.md"),
             ("RAYU.local.md", "RAYU.local.md"),
@@ -3139,8 +3232,9 @@ mod tests {
                 .contains("demo-parity-skill")
         );
 
-        // Regression: memory list returns instruction_files and graph_entries, and context returns granular breakdown.
+        // Regression: memory list returns instruction_files (including CLAUDE.md) and graph_entries, and context returns granular breakdown.
         std::fs::write(home.path().join("AGENTS.md"), "# Test repo instructions\n").unwrap();
+        std::fs::write(home.path().join("CLAUDE.md"), "# Test Claude instructions\n").unwrap();
         let (mem_list, _) = execute(
             &mut agent,
             RuntimeCommand::Memory,
@@ -3160,6 +3254,13 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|f| f["name"] == "AGENTS.md")
+        );
+        assert!(
+            mem_list["instruction_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == "CLAUDE.md")
         );
         assert!(mem_list["graph_entries"].is_array());
 

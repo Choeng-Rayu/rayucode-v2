@@ -120,6 +120,8 @@ impl AmbientManager {
             permission_mode: request.permission_mode,
             last_run_at: None,
             last_status: None,
+            last_session_id: None,
+            last_error: None,
         }
     }
 
@@ -149,6 +151,17 @@ impl AmbientManager {
         patch: impl FnOnce(&mut ScheduledItem) -> Result<()>,
     ) -> Result<Option<ScheduledItem>> {
         self.queue.update_by_id(id, patch)
+    }
+
+    /// Record the outcome of executing a scheduled item.
+    pub fn record_schedule_outcome(
+        &mut self,
+        id: &str,
+        status: &str,
+        session_id: Option<String>,
+        error: Option<String>,
+    ) -> Result<Option<ScheduledItem>> {
+        self.queue.record_run_outcome(id, status, session_id, error)
     }
 
     pub fn state(&self) -> &AmbientState {

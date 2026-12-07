@@ -986,6 +986,7 @@ fn parse_priority(s: Option<&str>) -> Priority {
 fn parse_schedule_target(s: Option<&str>, session_id: &str) -> Result<ScheduleTarget> {
     Ok(match s {
         Some("ambient") => ScheduleTarget::Ambient,
+        Some("standalone") => ScheduleTarget::Standalone,
         Some("spawn") => ScheduleTarget::Spawn {
             parent_session_id: session_id.to_string(),
         },
@@ -993,7 +994,7 @@ fn parse_schedule_target(s: Option<&str>, session_id: &str) -> Result<ScheduleTa
             session_id: session_id.to_string(),
         },
         Some(other) => anyhow::bail!(
-            "Invalid target '{}'. Expected one of: resume, spawn, ambient",
+            "Invalid target '{}'. Expected one of: resume, spawn, ambient, standalone",
             other
         ),
     })
@@ -1011,6 +1012,7 @@ fn format_schedule_target(target: &ScheduleTarget) -> String {
         ScheduleTarget::Spawn { parent_session_id } => {
             format!("spawn one child session from {}", parent_session_id)
         }
+        ScheduleTarget::Standalone => "standalone session".to_string(),
     }
 }
 

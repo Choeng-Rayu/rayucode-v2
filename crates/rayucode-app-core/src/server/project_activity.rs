@@ -702,14 +702,14 @@ async fn load_ambient_and_reminder_runners(
     let mut reminder_items: Vec<_> = queue_items
         .into_iter()
         .filter(|item| {
-            if !item.target.is_direct_delivery() && !ambient_enabled {
+            if !item.is_direct_dispatch() && !ambient_enabled {
                 return false;
             }
             let target_session = match &item.target {
                 ScheduleTarget::Session { session_id }
                 | ScheduleTarget::TodoReview { session_id, .. } => Some(session_id.as_str()),
                 ScheduleTarget::Spawn { parent_session_id } => Some(parent_session_id.as_str()),
-                ScheduleTarget::Ambient => None,
+                ScheduleTarget::Ambient | ScheduleTarget::Standalone => None,
             };
             if target_session.is_some_and(|sid| project_session_ids.contains(sid))
                 || project_session_ids.contains(&item.created_by_session)
@@ -737,7 +737,9 @@ async fn load_ambient_and_reminder_runners(
             ScheduleTarget::Session { session_id }
             | ScheduleTarget::TodoReview { session_id, .. } => Some(session_id.clone()),
             ScheduleTarget::Spawn { parent_session_id } => Some(parent_session_id.clone()),
-            ScheduleTarget::Ambient => None,
+            ScheduleTarget::Ambient | ScheduleTarget::Standalone => {
+                item.last_session_id.clone()
+            }
         };
         items.push(AutonomousRunnerItem {
             id: item.id,

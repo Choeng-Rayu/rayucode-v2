@@ -2285,6 +2285,8 @@ fn schedule_item_json(item: &crate::ambient::ScheduledItem) -> Value {
         "enabled": item.enabled,
         "last_run_at": item.last_run_at,
         "last_status": item.last_status,
+        "last_session_id": item.last_session_id,
+        "last_error": item.last_error,
         "priority": item.priority,
         "target": item.target,
         "created_by_session": item.created_by_session,
@@ -2491,22 +2493,23 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                 .or_else(|| ctx.working_dir.as_ref().map(|p| p.display().to_string()));
             let target = match target_str.as_deref() {
                 Some("ambient") => ScheduleTarget::Ambient,
+                Some("standalone") => ScheduleTarget::Standalone,
                 Some("spawn") if !session_id.trim().is_empty() => ScheduleTarget::Spawn {
                     parent_session_id: session_id.clone(),
                 },
-                Some("spawn") => ScheduleTarget::Ambient,
+                Some("spawn") => ScheduleTarget::Standalone,
                 Some("resume") if !session_id.trim().is_empty() => ScheduleTarget::Session {
                     session_id: session_id.clone(),
                 },
-                None if session_id.trim().is_empty() => ScheduleTarget::Ambient,
+                None if session_id.trim().is_empty() => ScheduleTarget::Standalone,
                 None => ScheduleTarget::Session {
                     session_id: session_id.clone(),
                 },
                 Some("resume") => {
-                    bail!("`target: resume` requires an attached session; use `ambient` in global scope.")
+                    bail!("`target: resume` requires an attached session; use `standalone` or `ambient` in global scope.")
                 }
                 Some(other) => {
-                    bail!("Invalid schedule target `{other}`. Expected resume, spawn, or ambient.")
+                    bail!("Invalid schedule target `{other}`. Expected resume, spawn, standalone, or ambient.")
                 }
             };
             let request = ScheduleRequest {
@@ -2967,7 +2970,7 @@ endpoint = \"https://example.invalid\"
             .await
             .unwrap();
         let cron_id = cron_created["id"].as_str().unwrap().to_string();
-        assert_eq!(cron_created["schedule"]["target"]["kind"], "ambient");
+        assert_eq!(cron_created["schedule"]["target"]["kind"], "standalone");
         assert_eq!(cron_created["schedule"]["cron_summary"], "Weekdays at 09:00 UTC");
         assert_eq!(cron_created["schedule"]["permission_mode"], "auto-edit");
         let (toggled_off, _) = schedules(&global_ctx, &["toggle".into(), cron_id.clone(), "off".into()])

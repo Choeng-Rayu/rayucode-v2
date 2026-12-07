@@ -353,6 +353,9 @@ pub fn build_ambient_system_prompt(
                 ScheduleTarget::Spawn { parent_session_id } => {
                     prompt.push_str(&format!("  Spawn from session: {}\n", parent_session_id));
                 }
+                ScheduleTarget::Standalone => {
+                    prompt.push_str("  Standalone scheduled session\n");
+                }
             }
             if let Some(ref dir) = item.working_dir {
                 prompt.push_str(&format!("  Working dir: {}\n", dir));

@@ -42,6 +42,8 @@ fn test_scheduled_queue_push_and_pop() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     queue.push(ScheduledItem {
@@ -62,6 +64,8 @@ fn test_scheduled_queue_push_and_pop() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     assert_eq!(queue.len(), 2);
@@ -101,6 +105,8 @@ fn test_scheduled_queue_remove_by_id_persists_remaining_items() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
     queue.push(ScheduledItem {
         id: "cancel".into(),
@@ -120,6 +126,8 @@ fn test_scheduled_queue_remove_by_id_persists_remaining_items() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     let removed = queue.remove_by_id("cancel").unwrap().unwrap();
@@ -158,6 +166,8 @@ fn test_pop_ready_sorts_by_priority_then_time() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     queue.push(ScheduledItem {
@@ -178,6 +188,8 @@ fn test_pop_ready_sorts_by_priority_then_time() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     let ready = queue.pop_ready();
@@ -215,6 +227,8 @@ fn test_take_ready_direct_items_only_removes_direct_targets() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     queue.push(ScheduledItem {
@@ -237,6 +251,8 @@ fn test_take_ready_direct_items_only_removes_direct_targets() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     queue.push(ScheduledItem {
@@ -257,6 +273,8 @@ fn test_take_ready_direct_items_only_removes_direct_targets() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     let ready_direct = queue.take_ready_direct_items();
@@ -424,6 +442,8 @@ fn test_build_ambient_system_prompt_with_data() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     }];
 
     let health = MemoryGraphHealth {
@@ -507,6 +527,8 @@ fn test_scheduled_queue_items_accessor() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     let items = queue.items();
@@ -540,6 +562,8 @@ fn test_recurring_cron_and_disabled_schedules() {
         permission_mode: Some("default".into()),
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     // 2. Disabled item is ignored by pop_ready and peek_next.
@@ -563,6 +587,8 @@ fn test_recurring_cron_and_disabled_schedules() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     let ready = queue.pop_ready();
@@ -584,4 +610,120 @@ fn test_recurring_cron_and_disabled_schedules() {
     assert!(toggled.scheduled_for > Utc::now());
     let triggered = queue2.trigger_now_by_id("disabled_1").unwrap().unwrap();
     assert!(triggered.scheduled_for <= Utc::now() + Duration::seconds(2));
+}
+
+#[test]
+fn test_standalone_and_legacy_ui_schedules_are_direct_dispatch_and_record_outcomes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("queue.json");
+    let mut queue = ScheduledQueue::load(path.clone());
+    let past = Utc::now() - Duration::minutes(2);
+
+    // 1. One-shot standalone automation (created from Desktop/CLI without session)
+    queue.push(ScheduledItem {
+        id: "standalone_oneshot".into(),
+        scheduled_for: past,
+        context: "Summarize open PRs".into(),
+        priority: Priority::Normal,
+        target: ScheduleTarget::Standalone,
+        created_by_session: "".into(),
+        created_at: Utc::now(),
+        working_dir: Some("/tmp/workspace".into()),
+        task_description: Some("PR Digest".into()),
+        relevant_files: Vec::new(),
+        git_branch: None,
+        additional_context: None,
+        enabled: true,
+        recurrence: None,
+        permission_mode: Some("default".into()),
+        last_run_at: None,
+        last_status: None,
+        last_session_id: None,
+        last_error: None,
+    });
+
+    // 2. Legacy Desktop recurring schedule previously saved with target: Ambient
+    queue.push(ScheduledItem {
+        id: "legacy_ui_recurring".into(),
+        scheduled_for: past,
+        context: "Run nightly checks".into(),
+        priority: Priority::Normal,
+        target: ScheduleTarget::Ambient,
+        created_by_session: "".into(),
+        created_at: Utc::now(),
+        working_dir: Some("/tmp/workspace".into()),
+        task_description: Some("Nightly checks".into()),
+        relevant_files: Vec::new(),
+        git_branch: None,
+        additional_context: None,
+        enabled: true,
+        recurrence: Some(ScheduleRecurrence::Interval { every_minutes: 30 }),
+        permission_mode: None,
+        last_run_at: None,
+        last_status: None,
+        last_session_id: None,
+        last_error: None,
+    });
+
+    // 3. Internal ambient-agent item must stay excluded from direct dispatch
+    queue.push(ScheduledItem {
+        id: "internal_ambient".into(),
+        scheduled_for: past,
+        context: "Internal reflection".into(),
+        priority: Priority::Low,
+        target: ScheduleTarget::Ambient,
+        created_by_session: "ambient".into(),
+        created_at: Utc::now(),
+        working_dir: None,
+        task_description: None,
+        relevant_files: Vec::new(),
+        git_branch: None,
+        additional_context: None,
+        enabled: true,
+        recurrence: None,
+        permission_mode: None,
+        last_run_at: None,
+        last_status: None,
+        last_session_id: None,
+        last_error: None,
+    });
+
+    let ready = queue.take_ready_direct_items();
+    let ready_ids: Vec<&str> = ready.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ready_ids.len(), 2);
+    assert!(ready_ids.contains(&"standalone_oneshot"));
+    assert!(ready_ids.contains(&"legacy_ui_recurring"));
+
+    // Standalone one-shot stays retained (disabled) so outcome & session link remain visible.
+    let updated = queue
+        .record_run_outcome(
+            "standalone_oneshot",
+            "completed",
+            Some("session_sched_001".into()),
+            None,
+        )
+        .unwrap()
+        .expect("standalone item should remain in queue");
+    assert!(!updated.enabled);
+    assert_eq!(updated.last_status.as_deref(), Some("completed"));
+    assert_eq!(updated.last_session_id.as_deref(), Some("session_sched_001"));
+    assert!(updated.last_error.is_none());
+
+    // Record failure on recurring item
+    let failed = queue
+        .record_run_outcome(
+            "legacy_ui_recurring",
+            "failed",
+            None,
+            Some("provider offline".into()),
+        )
+        .unwrap()
+        .expect("recurring item should remain in queue");
+    assert!(failed.enabled);
+    assert_eq!(failed.last_status.as_deref(), Some("failed"));
+    assert_eq!(failed.last_error.as_deref(), Some("provider offline"));
+
+    // Reload from disk to verify persistence
+    let reloaded = ScheduledQueue::load(path);
+    assert_eq!(reloaded.len(), 3);
 }

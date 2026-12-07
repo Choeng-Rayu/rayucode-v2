@@ -112,13 +112,19 @@ pub enum ScheduleTarget {
     },
     /// Spawn a single new session derived from the originating session.
     Spawn { parent_session_id: String },
+    /// Run in a fresh standalone session (e.g. Desktop/CLI automations) without
+    /// requiring ambient reflection mode or pausing on active user sessions.
+    Standalone,
 }
 
 impl ScheduleTarget {
     pub fn is_direct_delivery(&self) -> bool {
         matches!(
             self,
-            Self::Session { .. } | Self::Spawn { .. } | Self::TodoReview { .. }
+            Self::Session { .. }
+                | Self::Spawn { .. }
+                | Self::TodoReview { .. }
+                | Self::Standalone
         )
     }
 }
@@ -197,6 +203,24 @@ pub struct ScheduledItem {
     pub last_run_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl ScheduledItem {
+    /// Whether this item should execute directly without requiring ambient mode
+    /// (`ambient.enabled = true`) or waiting for active user sessions to end.
+    /// Includes `Session`, `Spawn`, `TodoReview`, `Standalone`, and legacy
+    /// global UI schedules previously saved with `target: Ambient` and an
+    /// empty `created_by_session`.
+    pub fn is_direct_dispatch(&self) -> bool {
+        self.target.is_direct_delivery()
+            || (matches!(self.target, ScheduleTarget::Ambient)
+                && self.created_by_session.trim().is_empty()
+                && (self.recurrence.is_some() || self.task_description.is_some()))
+    }
 }
 
 /// Persistent ambient state
