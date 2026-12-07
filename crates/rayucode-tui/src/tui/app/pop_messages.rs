@@ -23,15 +23,28 @@ pub struct PopMessagesOverlayView<'a> {
     pub messages: &'a [RayuPopMessage],
     pub selected: usize,
     pub scroll: usize,
+    pub max_scroll_sink: &'a std::cell::Cell<usize>,
     pub refreshing: bool,
     pub notice: Option<&'a str>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PopMessagesOverlayState {
     selected: usize,
     scroll: usize,
+    max_scroll: std::cell::Cell<usize>,
     notice: Option<String>,
+}
+
+impl Default for PopMessagesOverlayState {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            scroll: 0,
+            max_scroll: std::cell::Cell::new(usize::MAX),
+            notice: None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -61,6 +74,7 @@ impl PopMessagesState {
                 .selected
                 .min(self.active.len().saturating_sub(1)),
             scroll: overlay.scroll,
+            max_scroll_sink: &overlay.max_scroll,
             refreshing: self.fetch_rx.is_some(),
             notice: overlay.notice.as_deref(),
         })
@@ -215,10 +229,12 @@ impl App {
         let Some(overlay) = &mut self.pop_messages.overlay else {
             return false;
         };
+        let max_scroll = overlay.max_scroll.get();
+        let clamped = overlay.scroll.min(max_scroll);
         overlay.scroll = if direction < 0 {
-            overlay.scroll.saturating_sub(1)
+            clamped.saturating_sub(1)
         } else {
-            overlay.scroll.saturating_add(1)
+            clamped.saturating_add(1).min(max_scroll)
         };
         true
     }
@@ -238,25 +254,28 @@ impl App {
             return;
         };
         let count = self.pop_messages.active.len();
+        let max_scroll = overlay.max_scroll.get();
+        let clamped_scroll = overlay.scroll.min(max_scroll);
         match code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.pop_messages.overlay = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                overlay.scroll = overlay.scroll.saturating_sub(1);
+                overlay.scroll = clamped_scroll.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                overlay.scroll = overlay.scroll.saturating_add(1);
+                overlay.scroll = clamped_scroll.saturating_add(1).min(max_scroll);
             }
             KeyCode::PageUp => {
-                overlay.scroll = overlay.scroll.saturating_sub(10);
+                overlay.scroll = clamped_scroll.saturating_sub(10);
             }
             KeyCode::PageDown => {
-                overlay.scroll = overlay.scroll.saturating_add(10);
+                overlay.scroll = clamped_scroll.saturating_add(10).min(max_scroll);
             }
             KeyCode::Right | KeyCode::Char('n') if count > 1 => {
                 overlay.selected = (overlay.selected + 1) % count;
                 overlay.scroll = 0;
+                overlay.max_scroll.set(usize::MAX);
                 overlay.notice = None;
             }
             KeyCode::Left | KeyCode::Char('p') if count > 1 => {
@@ -266,6 +285,7 @@ impl App {
                     overlay.selected - 1
                 };
                 overlay.scroll = 0;
+                overlay.max_scroll.set(usize::MAX);
                 overlay.notice = None;
             }
             KeyCode::Char('r') => {
@@ -289,9 +309,22 @@ impl App {
 
     fn open_pop_message_cta_url(&mut self, url: &str) {
         let trimmed = url.trim();
-        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        let allowed = url::Url::parse(trimmed).ok().is_some_and(|parsed| {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return false;
+            }
+            match parsed.scheme() {
+                "https" => parsed.host_str().is_some(),
+                "http" => parsed.host_str().is_some_and(|h| {
+                    let host = h.trim_start_matches('[').trim_end_matches(']');
+                    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+                }),
+                _ => false,
+            }
+        });
+        if !allowed {
             if let Some(overlay) = &mut self.pop_messages.overlay {
-                overlay.notice = Some("Refused to open non-HTTP(S) URL.".to_string());
+                overlay.notice = Some("Refused to open unsafe URL.".to_string());
             }
             return;
         }
@@ -488,5 +521,11 @@ mod tests {
         assert_eq!(app.pop_messages.overlay_view().unwrap().scroll, 2);
         assert!(app.scroll_pop_messages_overlay_by(-1));
         assert_eq!(app.pop_messages.overlay_view().unwrap().scroll, 1);
+
+        // Once rendered on a viewport taller than the short message, max_scroll
+        // becomes 0 and subsequent downward scrolls clamp instead of overshooting.
+        let _ = render_buffer(&app, 80, 20);
+        assert!(app.scroll_pop_messages_overlay_by(1));
+        assert_eq!(app.pop_messages.overlay_view().unwrap().scroll, 0);
     }
 }

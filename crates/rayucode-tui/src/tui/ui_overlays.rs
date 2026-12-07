@@ -265,6 +265,7 @@ pub(super) fn draw_pop_messages_overlay(
     let total_lines = lines.len();
     let visible_height = inner.height as usize;
     let max_scroll = total_lines.saturating_sub(visible_height);
+    overlay.max_scroll_sink.set(max_scroll);
     let scroll = overlay.scroll.min(max_scroll);
     let end = scroll.saturating_add(visible_height).min(total_lines);
     let visible = lines.get(scroll..end).unwrap_or(&[]).to_vec();

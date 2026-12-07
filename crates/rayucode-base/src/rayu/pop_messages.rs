@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -89,7 +90,34 @@ pub fn is_safe_pop_message_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(candidate) else {
         return false;
     };
-    parsed.scheme().eq_ignore_ascii_case("https") && parsed.host_str().is_some()
+    parsed.scheme().eq_ignore_ascii_case("https")
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+fn is_safe_base_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => parsed.host_str().is_some_and(is_loopback),
+        _ => false,
+    }
+}
+
+fn pop_messages_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| http_client().clone())
+    })
 }
 
 /// Validate and resolve a pop-message URL against `web_base` when site-relative.
@@ -281,14 +309,17 @@ pub async fn fetch_active_pop_messages_from(
     product: &str,
     token: Option<&str>,
 ) -> Option<Vec<RayuPopMessage>> {
+    let clean_api_base = api_base_url.trim().trim_end_matches('/');
+    if !is_safe_base_url(clean_api_base) {
+        return None;
+    }
     let endpoint = format!(
-        "{}/pop-messages/active?product={}",
-        api_base_url.trim().trim_end_matches('/'),
+        "{clean_api_base}/pop-messages/active?product={}",
         product.trim()
     );
 
     let send = |bearer: Option<&str>| {
-        let mut req = http_client()
+        let mut req = pop_messages_http_client()
             .get(&endpoint)
             .timeout(REQUEST_TIMEOUT)
             .header("Accept", "application/json")
@@ -330,6 +361,11 @@ mod tests {
         assert!(!is_safe_pop_message_url("//evil.example"));
         assert!(!is_safe_pop_message_url("/\\evil.example"));
         assert!(!is_safe_pop_message_url("https://rayucode.com/a\nb"));
+        assert!(!is_safe_pop_message_url("https://user:pass@evil.example/docs"));
+        assert!(is_safe_base_url("https://api.rayucode.com/api"));
+        assert!(is_safe_base_url("http://127.0.0.1:4000/api"));
+        assert!(!is_safe_base_url("http://evil.example/api"));
+        assert!(!is_safe_base_url("https://user:pass@api.rayucode.com/api"));
 
         assert_eq!(
             resolve_pop_message_url("/docs/cli", "https://rayucode.com").as_deref(),

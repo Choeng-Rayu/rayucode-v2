@@ -219,6 +219,9 @@ impl App {
             }
             "version" => "/version\nShow rayu version/build details.",
             "changelog" => "/changelog\nShow recent changes embedded in this build.",
+            "notifications" | "announcements" => {
+                "/notifications\nOpen active system announcements from RayuCode (alias: /announcements).\n\nUse n/p or ←/→ to switch announcements, j/k or scroll to read, o/Enter to open a link, r to refresh, and Esc/q to close."
+            }
             "quit" => "/quit\nExit rayu.",
             "config" => {
                 "/config\nShow active configuration.\n\n/config init\nCreate default config file.\n\n/config edit\nOpen config in $EDITOR."

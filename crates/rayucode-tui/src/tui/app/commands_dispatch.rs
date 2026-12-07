@@ -526,6 +526,8 @@ mod tests {
             "/clear-view",
             "/version",
             "/changelog",
+            "/notifications",
+            "/announcements",
             "/hotkeys",
             "/update-sim reset",
             "/onboarding-preview status",
