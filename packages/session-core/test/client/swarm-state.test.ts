@@ -312,4 +312,158 @@ describe("swarm-state canonical model & parsers", () => {
     const otherSession = normalizeRawSwarmSnapshot(pushEvent, "ses_unrelated");
     expect(otherSession).toBeNull();
   });
+
+  it("does not bleed foreign swarm plans when targetSwarmId has no plan", () => {
+    const snap = normalizeRawSwarmSnapshot(
+      {
+        swarm_id: "swm_mine",
+        members: [
+          { session_id: "ses_coord", swarm_id: "swm_mine", friendly_name: "coord", role: "coordinator", status: "ready" },
+        ],
+        plans: [
+          {
+            swarm_id: "swm_foreign",
+            version: 9,
+            items: [{ id: "f1", title: "Secret foreign task", status: "running" }],
+          },
+        ],
+      },
+      "ses_coord",
+    );
+    expect(snap).not.toBeNull();
+    expect(snap!.planItems).toEqual([]);
+    expect(snap!.planVersion).toBeUndefined();
+  });
+
+  it("never collapses two distinct real worker sessionIds with identical names or task labels", () => {
+    const live = normalizeRawSwarmSnapshot(
+      {
+        swarm_id: "swm_1",
+        members: [
+          { session_id: "ses_coord", swarm_id: "swm_1", friendly_name: "coord", role: "coordinator", status: "running" },
+          { session_id: "ses_real_1", swarm_id: "swm_1", friendly_name: "worker", role: "agent", status: "running", task_label: "Run tests" },
+          { session_id: "ses_real_2", swarm_id: "swm_1", friendly_name: "worker", role: "agent", status: "running", task_label: "Run tests" },
+        ],
+      },
+      "ses_coord",
+    );
+    const merged = mergeSwarmActivityModels(null, live, []);
+    expect(merged).not.toBeNull();
+    const workers = merged!.agents.filter((a) => a.kind === "worker");
+    expect(workers.map((w) => w.sessionId).sort()).toEqual(["ses_real_1", "ses_real_2"]);
+  });
+
+  it("preserves distinct messages sharing the same 64-char prefix and unwraps broadcast TLDRs", () => {
+    const prefix = "All verification suites ran against the workspace build target cleanly: ";
+    const m1 = normalizeLiveSwarmPushMessage({
+      session_id: "ses_coord",
+      swarm_id: "swm_1",
+      seq: 101,
+      kind: "dm",
+      from_session: "ses_w1",
+      from_name: "worker-1",
+      to_session: "ses_coord",
+      to_name: "Main Agent",
+      message: `${prefix}suite A passed (12/12).`,
+      timestamp_ms: 1700000000001,
+    });
+    const m2 = normalizeLiveSwarmPushMessage({
+      session_id: "ses_coord",
+      swarm_id: "swm_1",
+      seq: 102,
+      kind: "dm",
+      from_session: "ses_w1",
+      from_name: "worker-1",
+      to_session: "ses_coord",
+      to_name: "Main Agent",
+      message: `${prefix}suite B failed (1/12).`,
+      timestamp_ms: 1700000000002,
+    });
+    const merged = mergeSwarmActivityModels(null, null, [m1, m2]);
+    expect(merged!.messages).toHaveLength(2);
+
+    const bcastExtracted = extractSwarmActivityFromToolCalls({
+      rootSessionId: "ses_coord",
+      toolCalls: [],
+      syntheticNotices: [
+        {
+          id: "nb1",
+          content:
+            "broadcast from worker-1: \u200b\u200bswarm-tldr:collapsed\u200b\u200bShort summary\nDetailed broadcast body",
+        },
+      ],
+    });
+    expect(bcastExtracted!.messages[0]).toMatchObject({
+      kind: "broadcast",
+      tldr: "Short summary",
+      body: "Detailed broadcast body",
+    });
+  });
+
+  it("counts ready workers with a completionReport as completed in summarizeSwarmActivity", () => {
+    const snap = normalizeRawSwarmSnapshot(
+      {
+        swarm_id: "swm_1",
+        members: [
+          { session_id: "ses_coord", swarm_id: "swm_1", friendly_name: "coord", role: "coordinator", status: "ready" },
+          {
+            session_id: "ses_w1",
+            swarm_id: "swm_1",
+            friendly_name: "worker-1",
+            role: "agent",
+            status: "ready",
+            latest_completion_report: "Finished refactoring auth module.",
+          },
+        ],
+      },
+      "ses_coord",
+    );
+    const summary = summarizeSwarmActivity(snap);
+    expect(summary.completedCount).toBe(1);
+    expect(summary.allCompleted).toBe(true);
+  });
+
+  it("extracts short (session ses_w1) IDs without mistaking worker names for real session IDs", () => {
+    const turnModel = extractSwarmActivityFromToolCalls({
+      rootSessionId: "ses_coord",
+      isTurnLive: true,
+      toolCalls: [
+        {
+          id: "call_spawn_1",
+          name: "swarm",
+          input: { action: "spawn", name: "auth-worker", task: "Audit JWT" },
+          output: "Spawned worker auth-worker (session ses_w1)",
+          status: "done",
+        },
+        {
+          id: "call_spawn_2",
+          name: "swarm",
+          input: { action: "spawn", name: "no-sid-worker", task: "Check docs" },
+          output: "Spawned worker no-sid-worker",
+          status: "done",
+        },
+      ],
+    });
+    expect(turnModel?.agents.find((a) => a.name === "auth-worker")?.sessionId).toBe("ses_w1");
+    expect(turnModel?.agents.find((a) => a.name === "no-sid-worker")?.sessionId).toBe(
+      "spawn:call_spawn_2",
+    );
+
+    const liveSnap = normalizeRawSwarmSnapshot(
+      {
+        swarm_id: "swm_auth",
+        session_id: "ses_coord",
+        members: [
+          { session_id: "ses_coord", name: "coordinator", role: "coordinator", status: "completed" },
+          { session_id: "ses_w1", name: "auth-worker", role: "worker", status: "completed" },
+          { session_id: "ses_w2", name: "no-sid-worker", role: "worker", status: "completed" },
+        ],
+      },
+      "ses_coord",
+    );
+    const merged = mergeSwarmActivityModels(turnModel, liveSnap);
+    expect(merged?.agents.filter((a) => a.kind === "worker")).toHaveLength(2);
+    expect(summarizeSwarmActivity(merged).runningCount).toBe(0);
+    expect(summarizeSwarmActivity(merged).completedCount).toBe(2);
+  });
 });

@@ -443,9 +443,9 @@ function parseSpawnOutputSessionId(output: string | undefined): string | undefin
   if (!output) return undefined;
   const patterns = [
     /session(?:_id|\s+id)?\s*[:=#]\s*`?([A-Za-z0-9_.:-]+)`?/i,
-    /\((ses_[A-Za-z0-9_-]+)\)/i,
-    /\b(ses_[A-Za-z0-9_-]{4,})\b/,
-    /spawned\s+(?:worker|agent|session)\s+`?([A-Za-z0-9_.:-]+)`?/i,
+    /\((?:session\s+)?(ses_[A-Za-z0-9_-]+)\)/i,
+    /\b(ses_[A-Za-z0-9_-]{2,})\b/,
+    /\bsession\s+`?([A-Za-z0-9_.:-]+)`?/i,
   ];
   for (const re of patterns) {
     const m = output.match(re);
@@ -642,7 +642,8 @@ function parseSyntheticSwarmNotice(
   const bcast = trimmed.match(/^broadcast from ([^:]+):\s*([\s\S]+)$/i);
   if (bcast) {
     const fromName = bcast[1].trim();
-    const text = bcast[2].trim();
+    const inner = unwrapSwarmTldrContent(bcast[2].trim());
+    const text = inner.body;
     return {
       senderName: fromName,
       message: {
@@ -651,7 +652,7 @@ function parseSyntheticSwarmNotice(
         fromId: `name:${fromName.toLowerCase()}`,
         fromName,
         toName: "@all",
-        tldr: tldr ?? previewSwarmText(text),
+        tldr: tldr ?? inner.tldr ?? previewSwarmText(text),
         body: text,
         timestampMs: notice.timestampMs,
         status: "delivered",
@@ -667,7 +668,9 @@ function parseSyntheticSwarmNotice(
   if (workerReport) {
     const fromName = workerReport[1].trim();
     const outcome = workerReport[2].trim().toLowerCase();
-    const reportBody = workerReport[3]?.trim() || trimmed;
+    const rawReport = workerReport[3]?.trim() || trimmed;
+    const inner = unwrapSwarmTldrContent(rawReport);
+    const reportBody = inner.body || rawReport;
     const isErr = outcome === "failed" || outcome === "crashed";
     return {
       senderName: fromName,
@@ -679,7 +682,7 @@ function parseSyntheticSwarmNotice(
         fromName,
         toId: rootSessionId,
         toName: rootName,
-        tldr: tldr ?? previewSwarmText(reportBody),
+        tldr: tldr ?? inner.tldr ?? previewSwarmText(reportBody),
         body: reportBody,
         timestampMs: notice.timestampMs,
         status: isErr ? "error" : "completed",
@@ -1518,11 +1521,11 @@ export function normalizeRawSwarmSnapshot(
     }
   }
 
-  // Extract plan items for the matched swarm
-  const matchedPlan =
-    (targetSwarmId
-      ? rawPlans.find((p) => nonEmptyString(p.swarm_id) === targetSwarmId)
-      : undefined) ?? rawPlans[0];
+  // Extract plan items for the matched swarm. Never fall back to another
+  // swarm's plan when `targetSwarmId` is known.
+  const matchedPlan = targetSwarmId
+    ? rawPlans.find((p) => nonEmptyString(p.swarm_id) === targetSwarmId)
+    : rawPlans[0];
   const planVersion =
     typeof matchedPlan?.version === "number" ? matchedPlan.version : undefined;
   const planItems: SwarmPlanItemSummary[] = asArray(matchedPlan?.items)
@@ -1625,15 +1628,31 @@ export function mergeSwarmActivityModels(
     return null;
   }
 
+  const isPlaceholderSessionId = (sid: string): boolean =>
+    sid.startsWith("spawn:") ||
+    sid.startsWith("worker:") ||
+    sid.startsWith("member_") ||
+    sid.startsWith("sub:") ||
+    sid.startsWith("call_") ||
+    sid.startsWith("toolu_");
+
   const mergedAgents: SwarmAgentNode[] = [];
   const findMergedAgent = (candidate: SwarmAgentNode): SwarmAgentNode | undefined => {
     const cSid = candidate.sessionId.toLowerCase();
     const cName = candidate.name.trim().toLowerCase();
+    const cIsPlaceholder = isPlaceholderSessionId(cSid);
     return mergedAgents.find((existing) => {
       if (existing.kind === "coordinator" && candidate.kind === "coordinator") {
         return true;
       }
-      if (existing.sessionId.toLowerCase() === cSid) return true;
+      const eSid = existing.sessionId.toLowerCase();
+      if (eSid === cSid) return true;
+      // Never collapse two distinct real daemon sessionIds into one node just
+      // because they share a friendly name or task label.
+      const eIsPlaceholder = isPlaceholderSessionId(eSid);
+      if (!cIsPlaceholder && !eIsPlaceholder) {
+        return false;
+      }
       if (
         existing.kind === candidate.kind &&
         existing.name.trim().toLowerCase() === cName
@@ -1641,6 +1660,7 @@ export function mergeSwarmActivityModels(
         return true;
       }
       if (
+        existing.kind === candidate.kind &&
         existing.taskLabel &&
         candidate.taskLabel &&
         existing.taskLabel.trim().toLowerCase() ===
@@ -1701,16 +1721,35 @@ export function mergeSwarmActivityModels(
   }
 
   // Deduplicate dialogue messages across turn calls, board snapshots, and push frames.
+  // Use full normalized body (not a 64-char prefix) so distinct messages sharing
+  // a common opening are preserved, and preserve distinct board `seq` numbers.
   const dedupedMessages: SwarmDialogueMessage[] = [];
-  const seenKeys = new Set<string>();
+  const seenSeqs = new Set<number>();
+  const seenUnsequencedContent = new Set<string>();
+  const seenSequencedContent = new Map<string, number>();
   const addMessage = (m: SwarmDialogueMessage) => {
-    const contentKey = `${m.kind}|${m.fromName.toLowerCase()}|${m.toName.toLowerCase()}|${previewSwarmText(m.body, 64).toLowerCase()}`;
-    const seqKey = typeof m.seq === "number" ? `seq:${m.seq}` : null;
-    if (seenKeys.has(contentKey) || (seqKey && seenKeys.has(seqKey))) {
+    const normalizedBody = m.body.replace(/\s+/g, " ").trim().toLowerCase();
+    const contentKey = `${m.kind}|${m.fromName.toLowerCase()}|${m.toName.toLowerCase()}|${(m.channel ?? "").toLowerCase()}|${normalizedBody}`;
+    if (typeof m.seq === "number") {
+      if (seenSeqs.has(m.seq)) {
+        return;
+      }
+      // If an unsequenced turn-local copy already arrived with identical full
+      // content, skip duplicating it while recording this seq.
+      if (seenUnsequencedContent.has(contentKey)) {
+        seenSeqs.add(m.seq);
+        seenSequencedContent.set(contentKey, m.seq);
+        return;
+      }
+      seenSeqs.add(m.seq);
+      seenSequencedContent.set(contentKey, m.seq);
+      dedupedMessages.push(m);
       return;
     }
-    seenKeys.add(contentKey);
-    if (seqKey) seenKeys.add(seqKey);
+    if (seenUnsequencedContent.has(contentKey) || seenSequencedContent.has(contentKey)) {
+      return;
+    }
+    seenUnsequencedContent.add(contentKey);
     dedupedMessages.push(m);
   };
 
@@ -1787,7 +1826,11 @@ export function summarizeSwarmActivity(
       a.status === "waiting",
   ).length;
   const blockedCount = pool.filter((a) => a.status === "blocked").length;
-  const completedCount = pool.filter((a) => a.status === "completed").length;
+  const completedCount = pool.filter(
+    (a) =>
+      a.status === "completed" ||
+      (a.status === "ready" && Boolean(a.completionReport?.trim())),
+  ).length;
   const failedCount = pool.filter(
     (a) => a.status === "failed" || a.status === "crashed",
   ).length;
