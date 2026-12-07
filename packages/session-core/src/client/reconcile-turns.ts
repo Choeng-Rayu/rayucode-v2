@@ -38,36 +38,82 @@ export interface StaleLiveTurnCheckInput {
 
 const ACTIVE_EDITOR_SELECTION_SUFFIX_RE =
   /\s*\[Active Editor Selection:\s*([^\]]+)\]\s*$/i;
+const SWARM_USER_MESSAGE_REMINDER_SUFFIX_RE =
+  /(?:\r?\n)+[ \t]*Use swarms to get things done in parallel\.\s*$/i;
+const IMAGE_ONLY_FALLBACK_PROMPT = "Analyze the attached image(s).";
 
 /**
- * Strips the trailing `[Active Editor Selection: path#Lstart-Lend]` context tag
- * appended by IDE hosts to `send_message.content` so persisted history turns
+ * Strips trailing host/engine prompt suffixes (`[Active Editor Selection: path#Lstart-Lend]`
+ * and the swarm mode reminder appended by the Rust engine) so persisted history turns
  * render with a clean prompt bubble + clickable `userRefFiles` pill and match
  * optimistic/live turns cleanly during reconciliation.
  */
 export function extractActiveEditorSelectionFromPrompt(
   raw?: string | null
 ): { prompt: string; refFiles?: string } {
-  const text = raw ?? "";
-  const match = text.match(ACTIVE_EDITOR_SELECTION_SUFFIX_RE);
-  if (!match || match.index === undefined) {
-    return { prompt: text };
+  let text = raw ?? "";
+  let refFiles: string | undefined;
+
+  // Strip engine swarm reminder and active-editor selection suffixes in any order.
+  for (let i = 0; i < 4; i += 1) {
+    const swarmMatch = text.match(SWARM_USER_MESSAGE_REMINDER_SUFFIX_RE);
+    if (swarmMatch && swarmMatch.index !== undefined) {
+      text = text.slice(0, swarmMatch.index).trimEnd();
+      continue;
+    }
+
+    const match = text.match(ACTIVE_EDITOR_SELECTION_SUFFIX_RE);
+    if (match && match.index !== undefined) {
+      text = text.slice(0, match.index).trimEnd();
+      if (!refFiles) {
+        const rawRef = (match[1] ?? "").trim();
+        const normalizedRef = rawRef.replace(
+          /#L(\d+)(?:-L?(\d+))?$/i,
+          (_m, start: string, end?: string) => (end ? `:${start}-${end}` : `:${start}`)
+        );
+        if (normalizedRef) {
+          refFiles = normalizedRef;
+        }
+      }
+      continue;
+    }
+
+    break;
   }
-  const prompt = text.slice(0, match.index).trimEnd();
-  const rawRef = (match[1] ?? "").trim();
-  const normalizedRef = rawRef.replace(
-    /#L(\d+)(?:-L?(\d+))?$/i,
-    (_m, start: string, end?: string) => (end ? `:${start}-${end}` : `:${start}`)
-  );
+
   return {
-    prompt,
-    ...(normalizedRef ? { refFiles: normalizedRef } : {}),
+    prompt: text,
+    ...(refFiles ? { refFiles } : {}),
   };
 }
 
 export function normalizePromptForDedup(prompt?: string | null): string {
   const { prompt: stripped } = extractActiveEditorSelectionFromPrompt(prompt);
   return stripped.trim().replace(/\s+/g, " ");
+}
+
+function isImageOnlyOrEmptyPrompt(normalizedPrompt: string): boolean {
+  return (
+    normalizedPrompt === "" ||
+    normalizedPrompt === IMAGE_ONLY_FALLBACK_PROMPT
+  );
+}
+
+function promptsMatchForDedup(
+  historyPromptRaw: string | null | undefined,
+  candidatePromptNormalized: string
+): boolean {
+  const historyPrompt = normalizePromptForDedup(historyPromptRaw);
+  if (historyPrompt === candidatePromptNormalized) {
+    return true;
+  }
+  if (
+    isImageOnlyOrEmptyPrompt(historyPrompt) &&
+    isImageOnlyOrEmptyPrompt(candidatePromptNormalized)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function normalizeAnswerForDedup(answer?: string | null): string {
@@ -111,89 +157,152 @@ function hasAssistantContent(turn: ReconcilableTurnLike): boolean {
   return false;
 }
 
+interface MatchHistoryOptions {
+  baseHistoryTurnCount?: number;
+  minHistoryIndex?: number;
+  claimedIndices?: ReadonlySet<number>;
+}
+
 function findMatchingHistoryIndex<TTurn extends ReconcilableTurnLike>(
   historyTurns: readonly TTurn[],
   candidate: TTurn,
-  baseHistoryTurnCount?: number,
-  claimedIndices?: ReadonlySet<number>
+  options: MatchHistoryOptions = {}
 ): number {
-  const byId = historyTurns.findIndex(
-    (t, idx) => t.id === candidate.id && !claimedIndices?.has(idx)
-  );
-  if (byId >= 0) return byId;
+  const { claimedIndices } = options;
+  const floorIndex = Math.max(0, options.minHistoryIndex ?? 0);
+
+  // 1. Exact ID match (prefer indices at/after floorIndex to preserve monotonic order,
+  //    then fall back to any unclaimed exact ID so a partial cache containing this turn
+  //    still reconciles without duplicating).
+  for (let i = floorIndex; i < historyTurns.length; i += 1) {
+    if (!claimedIndices?.has(i) && historyTurns[i].id === candidate.id) {
+      return i;
+    }
+  }
+  for (let i = 0; i < Math.min(floorIndex, historyTurns.length); i += 1) {
+    if (!claimedIndices?.has(i) && historyTurns[i].id === candidate.id) {
+      return i;
+    }
+  }
+
+  const explicitBase =
+    typeof options.baseHistoryTurnCount === "number" &&
+    options.baseHistoryTurnCount >= 0
+      ? options.baseHistoryTurnCount
+      : undefined;
+  const candidateSlot =
+    typeof candidate.baseHistoryTurnCount === "number" &&
+    candidate.baseHistoryTurnCount >= 0
+      ? candidate.baseHistoryTurnCount
+      : undefined;
+  const effectiveSlot = explicitBase ?? candidateSlot;
+  const minIndex = Math.max(floorIndex, effectiveSlot ?? 0);
 
   const candidatePrompt = normalizePromptForDedup(candidate.userPrompt);
+  const candidateAnswer = normalizeAnswerForDedup(candidate.answerMarkdown);
+
+  // 2. Empty-prompt turns (image-only submits or daemon-initiated / reconnected turns)
   if (!candidatePrompt) {
-    // Daemon-initiated settled turn without a local userPrompt: match by answer against the trailing turn.
-    if (!candidate.isLive && normalizeAnswerForDedup(candidate.answerMarkdown).length >= 16) {
+    if (candidate.isLive) {
       const lastIdx = historyTurns.length - 1;
+      if (lastIdx < minIndex || claimedIndices?.has(lastIdx)) {
+        return -1;
+      }
+      const lastTurn = historyTurns[lastIdx];
+      const lastPrompt = normalizePromptForDedup(lastTurn.userPrompt);
       if (
-        lastIdx >= 0 &&
-        !claimedIndices?.has(lastIdx) &&
-        answersMatchForDedup(
-          historyTurns[lastIdx].answerMarkdown,
-          candidate.answerMarkdown
-        )
+        isImageOnlyOrEmptyPrompt(lastPrompt) ||
+        explicitBase !== undefined ||
+        (candidateAnswer.length > 0 &&
+          answersMatchForDedup(lastTurn.answerMarkdown, candidate.answerMarkdown))
       ) {
         return lastIdx;
       }
+      return -1;
     }
-    return -1;
-  }
 
-  if (typeof baseHistoryTurnCount === "number" && baseHistoryTurnCount >= 0) {
-    // Only inspect turns at or after the submission watermark
-    for (let i = historyTurns.length - 1; i >= baseHistoryTurnCount; i -= 1) {
+    // Settled empty-prompt turn: prefer exact submission slot first, then scan backwards
+    // across unclaimed history turns (not only the trailing turn) so Turn 1 stays matched
+    // after Turn 2 arrives.
+    if (
+      effectiveSlot !== undefined &&
+      effectiveSlot >= floorIndex &&
+      effectiveSlot < historyTurns.length &&
+      !claimedIndices?.has(effectiveSlot)
+    ) {
+      const slotTurn = historyTurns[effectiveSlot];
+      const slotPrompt = normalizePromptForDedup(slotTurn.userPrompt);
+      if (
+        (candidateAnswer.length > 0 &&
+          answersMatchForDedup(slotTurn.answerMarkdown, candidate.answerMarkdown)) ||
+        (isImageOnlyOrEmptyPrompt(slotPrompt) &&
+          (!hasAssistantContent(slotTurn) ||
+            !candidateAnswer ||
+            answersMatchForDedup(slotTurn.answerMarkdown, candidate.answerMarkdown)))
+      ) {
+        return effectiveSlot;
+      }
+    }
+
+    for (let i = historyTurns.length - 1; i >= minIndex; i -= 1) {
       if (claimedIndices?.has(i)) continue;
-      if (normalizePromptForDedup(historyTurns[i].userPrompt) === candidatePrompt) {
+      const historyTurn = historyTurns[i];
+      const historyPrompt = normalizePromptForDedup(historyTurn.userPrompt);
+      if (
+        candidateAnswer.length > 0 &&
+        answersMatchForDedup(historyTurn.answerMarkdown, candidate.answerMarkdown)
+      ) {
+        return i;
+      }
+      if (
+        isImageOnlyOrEmptyPrompt(historyPrompt) &&
+        (!hasAssistantContent(historyTurn) || !candidateAnswer)
+      ) {
         return i;
       }
     }
     return -1;
   }
 
-  // Active live turn without watermark: only match the trailing history stub.
+  // 3. Active streaming turn: in the Rust engine a running turn is always at the tail
+  //    of the transcript and must never overwrite an earlier non-trailing turn.
   if (candidate.isLive) {
     const lastIdx = historyTurns.length - 1;
     if (
-      lastIdx >= 0 &&
+      lastIdx >= minIndex &&
       !claimedIndices?.has(lastIdx) &&
-      normalizePromptForDedup(historyTurns[lastIdx].userPrompt) === candidatePrompt
+      promptsMatchForDedup(historyTurns[lastIdx].userPrompt, candidatePrompt)
     ) {
       return lastIdx;
     }
     return -1;
   }
 
-  // Settled turn without explicit input watermark (e.g. completedLiveTurns):
-  // 1. If the settled turn recorded its submission slot (`baseHistoryTurnCount`),
-  //    prefer exact 1-to-1 matching at that slot when unclaimed and prompt matches.
+  // 4. Settled turn with non-empty prompt:
+  //    Prefer 1-to-1 match at its recorded submission slot when unclaimed, prompt matches,
+  //    and answers do not conflict (protecting against stale slot 0 colliding with Turn 1).
   if (
-    typeof candidate.baseHistoryTurnCount === "number" &&
-    candidate.baseHistoryTurnCount >= 0 &&
-    candidate.baseHistoryTurnCount < historyTurns.length
+    effectiveSlot !== undefined &&
+    effectiveSlot >= floorIndex &&
+    effectiveSlot < historyTurns.length &&
+    !claimedIndices?.has(effectiveSlot)
   ) {
-    const slot = candidate.baseHistoryTurnCount;
+    const slotTurn = historyTurns[effectiveSlot];
     if (
-      !claimedIndices?.has(slot) &&
-      normalizePromptForDedup(historyTurns[slot].userPrompt) === candidatePrompt
+      promptsMatchForDedup(slotTurn.userPrompt, candidatePrompt) &&
+      (!hasAssistantContent(slotTurn) ||
+        !candidateAnswer ||
+        answersMatchForDedup(slotTurn.answerMarkdown, candidate.answerMarkdown))
     ) {
-      return slot;
+      return effectiveSlot;
     }
   }
 
-  // 2. Otherwise scan backwards (not below `baseHistoryTurnCount` when known)
-  //    for an unclaimed history turn with matching prompt and either no persisted
-  //    assistant output yet OR matching/overlapping output.
-  const minIndex =
-    typeof candidate.baseHistoryTurnCount === "number" &&
-    candidate.baseHistoryTurnCount >= 0
-      ? candidate.baseHistoryTurnCount
-      : 0;
+  //    Otherwise scan backwards down to minIndex for an unclaimed matching turn.
   for (let i = historyTurns.length - 1; i >= minIndex; i -= 1) {
     if (claimedIndices?.has(i)) continue;
     const historyTurn = historyTurns[i];
-    if (normalizePromptForDedup(historyTurn.userPrompt) !== candidatePrompt) {
+    if (!promptsMatchForDedup(historyTurn.userPrompt, candidatePrompt)) {
       continue;
     }
     if (!hasAssistantContent(historyTurn)) {
@@ -204,7 +313,7 @@ function findMatchingHistoryIndex<TTurn extends ReconcilableTurnLike>(
     }
     if (
       i === historyTurns.length - 1 &&
-      !normalizeAnswerForDedup(candidate.answerMarkdown) &&
+      !candidateAnswer &&
       hasAssistantContent(historyTurn)
     ) {
       return i;
@@ -264,72 +373,167 @@ function mergeSettledMetadata<TTurn extends ReconcilableTurnLike>(
   };
 }
 
+function overlayLiveWithHistoryPrompt<TTurn extends ReconcilableTurnLike>(
+  live: TTurn,
+  historyEntry: TTurn
+): TTurn {
+  const needsPrompt =
+    !live.userPrompt.trim() && Boolean(historyEntry.userPrompt.trim());
+  const needsRefFiles =
+    !live.userRefFiles && Boolean(historyEntry.userRefFiles);
+  if (!needsPrompt && !needsRefFiles) {
+    return live;
+  }
+  return {
+    ...live,
+    ...(needsPrompt ? { userPrompt: historyEntry.userPrompt } : {}),
+    ...(needsRefFiles ? { userRefFiles: historyEntry.userRefFiles } : {}),
+  };
+}
+
+function dedupeCompletedTurns<TTurn extends ReconcilableTurnLike>(
+  completedLiveTurns: readonly TTurn[] | undefined,
+  liveTurnId: string | undefined
+): TTurn[] {
+  if (!completedLiveTurns?.length) return [];
+  const byId = new Map<string, number>();
+  const deduped: TTurn[] = [];
+  for (const turn of completedLiveTurns) {
+    if (liveTurnId && turn.id === liveTurnId) {
+      continue;
+    }
+    const existingIdx = byId.get(turn.id);
+    if (existingIdx !== undefined) {
+      deduped[existingIdx] = turn;
+    } else {
+      byId.set(turn.id, deduped.length);
+      deduped.push(turn);
+    }
+  }
+  return deduped;
+}
+
 /**
  * Reconciles durable `sessions.history` turns with local optimistic/streaming turns.
  *
  * Guarantees:
- * 1. Never renders a duplicate user prompt bubble when `sessions.history` resolves
- *    while a turn is still streaming (replaces the empty/stub history turn with `liveTurn`).
- * 2. Preserves intentional repeated identical prompts via `baseHistoryTurnCount` and 1-to-1 matching.
- * 3. Keeps a settled `liveTurn` / `completedLiveTurn` visible until durable history actually
- *    contains the assistant output, then retires the local copy so it never renders twice.
+ * 1. Preserves strict chronological engine order: an unmatched earlier turn is
+ *    anchored before any later matched turn rather than appended to the tail.
+ * 2. Never renders a duplicate user prompt bubble when `sessions.history` resolves
+ *    while a turn is still streaming (replaces the trailing history stub with `liveTurn`),
+ *    and never lets a streaming `liveTurn` overwrite an earlier completed turn.
+ * 3. Preserves intentional repeated identical prompts via `baseHistoryTurnCount` and 1-to-1 matching.
+ * 4. Keeps a settled `liveTurn` / `completedLiveTurn` visible until durable history actually
+ *    contains the assistant output, then retires the local copy while preserving unpersisted metadata.
  */
 export function reconcileChatTurns<TTurn extends ReconcilableTurnLike>(
   input: ReconcileChatTurnsInput<TTurn>
 ): TTurn[] {
-  const merged: TTurn[] = [...input.historyTurns];
+  const historyTurns = input.historyTurns;
+  const mergedHistory: TTurn[] = [...historyTurns];
   const claimedIndices = new Set<number>();
 
-  // Reconcile recently settled live turns first (if history hasn't refetched yet)
-  for (const completed of input.completedLiveTurns ?? []) {
-    const matchIdx = findMatchingHistoryIndex(
-      merged,
-      completed,
-      undefined,
-      claimedIndices
-    );
-    if (matchIdx >= 0) {
-      claimedIndices.add(matchIdx);
-      if (!hasAssistantContent(merged[matchIdx]) && hasAssistantContent(completed)) {
-        merged[matchIdx] = completed;
-      } else if (hasAssistantContent(merged[matchIdx])) {
-        merged[matchIdx] = mergeSettledMetadata(merged[matchIdx], completed);
-      }
-      // Otherwise durable history already has this completed turn -> retire local copy
-    } else {
-      merged.push(completed);
-    }
-  }
-
-  const live = input.liveTurn;
-  if (!live) {
-    return merged;
-  }
-
-  const matchIdx = findMatchingHistoryIndex(
-    merged,
-    live,
-    input.baseHistoryTurnCount
+  const live = input.liveTurn ?? null;
+  const completedList = dedupeCompletedTurns(
+    input.completedLiveTurns,
+    live?.id
   );
 
-  if (matchIdx >= 0) {
-    const historyEntry = merged[matchIdx];
-    if (live.isLive) {
-      // Live stream is authoritative over the incomplete history stub
-      merged[matchIdx] = live;
-    } else if (!hasAssistantContent(historyEntry) && hasAssistantContent(live)) {
-      // History has not persisted the final answer yet -> keep settled live turn
-      merged[matchIdx] = live;
-    } else if (hasAssistantContent(historyEntry)) {
-      // Preserve settled metadata when durable history lacks persisted duration/ref/credits
-      merged[matchIdx] = mergeSettledMetadata(historyEntry, live);
-    }
-    // Else: liveTurn is settled and durable history already contains the response -> retire liveTurn
-    return merged;
+  interface LocalEntry {
+    turn: TTurn;
+    isInputLive: boolean;
+    matchIdx: number;
   }
 
-  merged.push(live);
-  return merged;
+  const localEntries: LocalEntry[] = completedList.map((turn) => ({
+    turn,
+    isInputLive: false,
+    matchIdx: -1,
+  }));
+  if (live) {
+    localEntries.push({
+      turn: live,
+      isInputLive: true,
+      matchIdx: -1,
+    });
+  }
+
+  // Match all local turns monotonically against the durable history slice only,
+  // tracking matched indices so unmatched earlier turns can be anchored accurately.
+  let minHistoryIndex = 0;
+  for (const entry of localEntries) {
+    const matchIdx = findMatchingHistoryIndex(historyTurns, entry.turn, {
+      baseHistoryTurnCount: entry.isInputLive
+        ? input.baseHistoryTurnCount
+        : undefined,
+      minHistoryIndex,
+      claimedIndices,
+    });
+
+    entry.matchIdx = matchIdx;
+    if (matchIdx >= 0) {
+      claimedIndices.add(matchIdx);
+      minHistoryIndex = Math.max(minHistoryIndex, matchIdx + 1);
+
+      const historyEntry = mergedHistory[matchIdx];
+      if (entry.turn.isLive) {
+        mergedHistory[matchIdx] = overlayLiveWithHistoryPrompt(
+          entry.turn,
+          historyEntry
+        );
+      } else if (
+        !hasAssistantContent(historyEntry) &&
+        hasAssistantContent(entry.turn)
+      ) {
+        mergedHistory[matchIdx] = overlayLiveWithHistoryPrompt(
+          entry.turn,
+          historyEntry
+        );
+      } else if (hasAssistantContent(historyEntry)) {
+        mergedHistory[matchIdx] = mergeSettledMetadata(historyEntry, entry.turn);
+      }
+    }
+  }
+
+  // Place every unmatched local turn immediately BEFORE the earliest history turn
+  // matched by a chronologically later local turn (or at the tail if none matched later).
+  // This guarantees an earlier local turn can never invert after a later turn.
+  const insertBefore = new Map<number, TTurn[]>();
+  const nextMatchedIndex: number[] = new Array(localEntries.length).fill(-1);
+  let upcomingAnchor = mergedHistory.length;
+  for (let i = localEntries.length - 1; i >= 0; i -= 1) {
+    const m = localEntries[i].matchIdx;
+    if (m >= 0) {
+      upcomingAnchor = m;
+    } else {
+      nextMatchedIndex[i] = upcomingAnchor;
+    }
+  }
+
+  for (let i = 0; i < localEntries.length; i += 1) {
+    if (localEntries[i].matchIdx >= 0) continue;
+    const anchor = nextMatchedIndex[i];
+    const bucket = insertBefore.get(anchor);
+    if (bucket) {
+      bucket.push(localEntries[i].turn);
+    } else {
+      insertBefore.set(anchor, [localEntries[i].turn]);
+    }
+  }
+
+  const result: TTurn[] = [];
+  for (let i = 0; i < mergedHistory.length; i += 1) {
+    const before = insertBefore.get(i);
+    if (before) {
+      result.push(...before);
+    }
+    result.push(mergedHistory[i]);
+  }
+  const tail = insertBefore.get(mergedHistory.length);
+  if (tail) {
+    result.push(...tail);
+  }
+  return result;
 }
 
 /**

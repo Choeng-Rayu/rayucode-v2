@@ -5689,3 +5689,42 @@ fn swarm_status_and_swarm_notifications_translate_without_breaking_background_pr
     }));
     assert!(bg_frames.is_empty());
 }
+
+#[test]
+fn history_marks_decayed_tool_screenshot_placeholders_internal_and_hidden() {
+    let mut state = state_with_session();
+    let out = state.api_request_to_legacy(&json!({
+        "req": "get_history",
+        "id": 42
+    }));
+    let [Outbound::Legacy(legacy)] = out.as_slice() else {
+        panic!("expected legacy history request, got {out:?}");
+    };
+    let legacy_id = legacy["id"].as_u64().unwrap();
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "history",
+        "id": legacy_id,
+        "session_id": state.session_id,
+        "messages": [
+            { "role": "user", "content": "First prompt" },
+            {
+                "role": "user",
+                "content": "[Older tool screenshot omitted from history to bound transcript size: media_type=image/png, original_base64_chars=12345. Rely on adjacent tool text, or take a new screenshot if visual details are needed.]"
+            },
+            { "role": "assistant", "content": "First answer" }
+        ],
+        "images": []
+    }));
+    assert!(!frames.is_empty());
+    match &frames[0].event {
+        ApiEvent::History { messages, .. } => {
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[0].origin, Some(MessageOrigin::UserTyped));
+            assert_eq!(messages[0].visibility, Some(MessageVisibility::Visible));
+            assert_eq!(messages[1].origin, Some(MessageOrigin::EngineInternal));
+            assert_eq!(messages[1].visibility, Some(MessageVisibility::Hidden));
+            assert_eq!(messages[2].visibility, Some(MessageVisibility::Visible));
+        }
+        other => panic!("expected History event, got {other:?}"),
+    }
+}

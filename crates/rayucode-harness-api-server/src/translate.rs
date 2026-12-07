@@ -3416,7 +3416,10 @@ impl BridgeState {
                                         && !trimmed.starts_with("Earlier conversation compacted"))
                                     || (role == "user"
                                         && (trimmed.starts_with("[System reminder:")
-                                            || trimmed.starts_with("<system-reminder>")));
+                                            || trimmed.starts_with("<system-reminder>")
+                                            || trimmed.starts_with(
+                                                "[Older tool screenshot omitted from history to bound transcript size:",
+                                            )));
                                 let (origin, visibility) = if is_internal {
                                     (
                                         Some(MessageOrigin::EngineInternal),
@@ -3511,7 +3514,10 @@ impl BridgeState {
                                         && !trimmed.starts_with("Earlier conversation compacted"))
                                     || (role == "user"
                                         && (trimmed.starts_with("[System reminder:")
-                                            || trimmed.starts_with("<system-reminder>")));
+                                            || trimmed.starts_with("<system-reminder>")
+                                            || trimmed.starts_with(
+                                                "[Older tool screenshot omitted from history to bound transcript size:",
+                                            )));
                                 let (origin, visibility) = if is_internal {
                                     (
                                         Some(MessageOrigin::EngineInternal),

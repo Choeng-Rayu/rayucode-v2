@@ -389,4 +389,258 @@ describe("reconcileChatTurns", () => {
     expect(result).toHaveLength(1);
     expect(result[0]?.modelFallbackNotice).toBe(notice);
   });
+
+  it("never inverts [Turn 1, Turn 2] into [Turn 2, Turn 1] when historyTurns only holds Turn 2 and completedLiveTurns holds [Turn 1, Turn 2]", () => {
+    const turn1: TestTurn = {
+      id: "live_turn_1",
+      userPrompt: "first message",
+      answerMarkdown: "First assistant response.",
+      workedDuration: "3s",
+      baseHistoryTurnCount: 0,
+      isLive: false,
+    };
+    const turn2: TestTurn = {
+      id: "live_turn_2",
+      userPrompt: "second message",
+      answerMarkdown: "Second assistant response.",
+      workedDuration: "4s",
+      baseHistoryTurnCount: 1,
+      isLive: false,
+    };
+
+    const result = reconcileChatTurns({
+      historyTurns: [turn2],
+      liveTurn: null,
+      completedLiveTurns: [turn1, turn2],
+    });
+
+    expect(result.map((t) => t.id)).toEqual(["live_turn_1", "live_turn_2"]);
+    expect(result.map((t) => t.userPrompt)).toEqual([
+      "first message",
+      "second message",
+    ]);
+  });
+
+  it("never lets an unmatched earlier completed turn jump after a later matched history turn", () => {
+    const historyTurns: TestTurn[] = [
+      {
+        id: "hist_1",
+        userPrompt: "rewritten first prompt",
+        answerMarkdown: "First answer.",
+        isLive: false,
+      },
+      {
+        id: "hist_2",
+        userPrompt: "second message",
+        answerMarkdown: "Second answer.",
+        isLive: false,
+      },
+    ];
+    const completedLiveTurns: TestTurn[] = [
+      {
+        id: "live_1",
+        userPrompt: "original first prompt",
+        answerMarkdown: "First answer.",
+        baseHistoryTurnCount: 0,
+        isLive: false,
+      },
+      {
+        id: "live_2",
+        userPrompt: "second message",
+        answerMarkdown: "Second answer.",
+        baseHistoryTurnCount: 1,
+        isLive: false,
+      },
+    ];
+
+    const result = reconcileChatTurns({
+      historyTurns,
+      liveTurn: null,
+      completedLiveTurns,
+    });
+
+    const idxLive1 = result.findIndex((t) => t.id === "live_1");
+    const idxHist2 = result.findIndex((t) => t.id === "hist_2");
+    expect(idxLive1).toBeGreaterThanOrEqual(0);
+    expect(idxHist2).toBeGreaterThan(idxLive1);
+  });
+
+  it("never lets a streaming Turn 2 with a stale baseHistoryTurnCount overwrite Turn 1 at index 0", () => {
+    const historyTurns: TestTurn[] = [
+      {
+        id: "hist_1",
+        userPrompt: "hi",
+        answerMarkdown: "Hello! How can I help?",
+        isLive: false,
+      },
+    ];
+    const completedLiveTurns: TestTurn[] = [
+      {
+        id: "live_1",
+        userPrompt: "hi",
+        answerMarkdown: "Hello! How can I help?",
+        workedDuration: "2s",
+        baseHistoryTurnCount: 0,
+        isLive: false,
+      },
+    ];
+    const liveTurn: TestTurn = {
+      id: "live_2",
+      userPrompt: "hi",
+      answerMarkdown: "Streaming second reply...",
+      isLive: true,
+    };
+
+    const result = reconcileChatTurns({
+      historyTurns,
+      liveTurn,
+      completedLiveTurns,
+      baseHistoryTurnCount: 0,
+    });
+
+    expect(result).toHaveLength(2);
+    expect(result[0]?.id).toBe("hist_1");
+    expect(result[0]?.answerMarkdown).toBe("Hello! How can I help?");
+    expect(result[1]?.id).toBe("live_2");
+    expect(result[1]?.isLive).toBe(true);
+  });
+
+  it("never lets an active liveTurn overwrite a non-trailing completed history turn", () => {
+    const historyTurns: TestTurn[] = [
+      {
+        id: "hist_1",
+        userPrompt: "status",
+        answerMarkdown: "First status reply.",
+        isLive: false,
+      },
+      {
+        id: "hist_2",
+        userPrompt: "other question",
+        answerMarkdown: "Other reply.",
+        isLive: false,
+      },
+    ];
+    const liveTurn: TestTurn = {
+      id: "live_3",
+      userPrompt: "status",
+      answerMarkdown: "Checking...",
+      isLive: true,
+    };
+
+    const result = reconcileChatTurns({
+      historyTurns,
+      liveTurn,
+      baseHistoryTurnCount: 0,
+    });
+
+    expect(result.map((t) => t.id)).toEqual(["hist_1", "hist_2", "live_3"]);
+  });
+
+  it("matches empty-prompt and image-only settled Turn 1 against hist_1 even after Turn 2 arrives", () => {
+    const historyTurns: TestTurn[] = [
+      {
+        id: "hist_1",
+        userPrompt: "Analyze the attached image(s).",
+        answerMarkdown: "Done.",
+        isLive: false,
+      },
+      {
+        id: "hist_2",
+        userPrompt: "What else?",
+        answerMarkdown: "Here is more detail.",
+        isLive: false,
+      },
+    ];
+    const completedLiveTurns: TestTurn[] = [
+      {
+        id: "live_1",
+        userPrompt: "",
+        answerMarkdown: "Done.",
+        workedDuration: "3s",
+        baseHistoryTurnCount: 0,
+        isLive: false,
+      },
+      {
+        id: "live_2",
+        userPrompt: "What else?",
+        answerMarkdown: "Here is more detail.",
+        workedDuration: "2s",
+        baseHistoryTurnCount: 1,
+        isLive: false,
+      },
+    ];
+
+    const result = reconcileChatTurns({
+      historyTurns,
+      liveTurn: null,
+      completedLiveTurns,
+    });
+
+    expect(result.map((t) => t.id)).toEqual(["hist_1", "hist_2"]);
+    expect(result[0]?.workedDuration).toBe("3s");
+    expect(result[1]?.workedDuration).toBe("2s");
+  });
+
+  it("strips swarm reminder suffix alone and combined with [Active Editor Selection: ...] without duplicating or reordering turns", () => {
+    expect(
+      extractActiveEditorSelectionFromPrompt(
+        "fix the ordering bug\n\n[Active Editor Selection: src/chat.ts#L10-L25]\n\nUse swarms to get things done in parallel."
+      )
+    ).toEqual({
+      prompt: "fix the ordering bug",
+      refFiles: "src/chat.ts:10-25",
+    });
+
+    expect(
+      extractActiveEditorSelectionFromPrompt(
+        "fix the ordering bug\n\nUse swarms to get things done in parallel."
+      )
+    ).toEqual({
+      prompt: "fix the ordering bug",
+    });
+
+    const historyTurns: TestTurn[] = [
+      {
+        id: "hist_1",
+        userPrompt:
+          "first swarm task\n\n[Active Editor Selection: src/a.ts#L1-L5]\n\nUse swarms to get things done in parallel.",
+        answerMarkdown: "First swarm done.",
+        isLive: false,
+      },
+      {
+        id: "hist_2",
+        userPrompt:
+          "second swarm task\n\nUse swarms to get things done in parallel.",
+        answerMarkdown: "Second swarm done.",
+        isLive: false,
+      },
+    ];
+    const completedLiveTurns: TestTurn[] = [
+      {
+        id: "live_1",
+        userPrompt: "first swarm task",
+        answerMarkdown: "First swarm done.",
+        workedDuration: "5s",
+        baseHistoryTurnCount: 0,
+        isLive: false,
+      },
+      {
+        id: "live_2",
+        userPrompt: "second swarm task",
+        answerMarkdown: "Second swarm done.",
+        workedDuration: "6s",
+        baseHistoryTurnCount: 1,
+        isLive: false,
+      },
+    ];
+
+    const result = reconcileChatTurns({
+      historyTurns,
+      liveTurn: null,
+      completedLiveTurns,
+    });
+
+    expect(result.map((t) => t.id)).toEqual(["hist_1", "hist_2"]);
+    expect(result.map((t) => t.workedDuration)).toEqual(["5s", "6s"]);
+  });
 });

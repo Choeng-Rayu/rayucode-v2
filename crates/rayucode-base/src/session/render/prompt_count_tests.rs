@@ -80,6 +80,7 @@ fn compacted_synthetic_user_envelopes_do_not_count_as_prompts() {
     for value in [
         "<system-reminder>internal continuation</system-reminder>",
         "[Attached image associated with the preceding tool result: diagram]",
+        "[Older tool screenshot omitted from history to bound transcript size: media_type=image/png, original_base64_chars=12345. Rely on adjacent tool text, or take a new screenshot if visual details are needed.]",
         "You have 1 incomplete todo. Continue working, or update the todo tool.\nActionable todos:\n- capture: Capture input",
         "[Scheduled task]\nbackground work",
     ] {
@@ -134,4 +135,47 @@ fn compacted_background_wakes_match_effective_display_role() {
     assert!(stored_message_is_user_turn(
         session.messages.last().unwrap()
     ));
+}
+
+#[test]
+fn decayed_tool_screenshot_placeholder_does_not_render_as_user_prompt() {
+    let mut session = Session::create_with_id("decayed-screenshot-render".into(), None, None);
+    session.add_message(Role::User, vec![text("First user prompt")]);
+    session.add_message(
+        Role::Assistant,
+        vec![ContentBlock::ToolUse {
+            id: "tool_1".into(),
+            name: "browser_screenshot".into(),
+            input: serde_json::json!({}),
+            thought_signature: None,
+        }],
+    );
+    session.add_message(
+        Role::User,
+        vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "tool_1".into(),
+                content: "Captured screenshot".into(),
+                is_error: None,
+            },
+            text(
+                "[Older tool screenshot omitted from history to bound transcript size: media_type=image/png, original_base64_chars=98765. Rely on adjacent tool text, or take a new screenshot if visual details are needed.]",
+            ),
+            text("[Attached image associated with the preceding tool result: page.png]"),
+        ],
+    );
+    session.add_message(Role::Assistant, vec![text("First assistant answer")]);
+    session.add_message(Role::User, vec![text("Second user prompt")]);
+    session.add_message(Role::Assistant, vec![text("Second assistant answer")]);
+
+    let (rendered, _) = render_messages_and_images(&session);
+    let user_messages: Vec<&str> = rendered
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(
+        user_messages,
+        vec!["First user prompt", "Second user prompt"]
+    );
 }
