@@ -1935,6 +1935,11 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
+    if trimmed == "/notifications" || trimmed == "/announcements" {
+        app.open_pop_messages_overlay();
+        return true;
+    }
+
     if trimmed == "/cache" || trimmed.starts_with("/cache ") {
         let arg = trimmed.strip_prefix("/cache").unwrap_or("").trim();
         match arg {

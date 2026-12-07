@@ -3156,6 +3156,18 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         return;
     }
 
+    if !question_active && let Some(overlay) = app.pop_messages_overlay() {
+        overlays::draw_pop_messages_overlay(frame, area, overlay);
+        finalize_frame_metrics(
+            app,
+            total_start,
+            Duration::ZERO,
+            total_start.elapsed(),
+            None,
+        );
+        return;
+    }
+
     if !question_active && let Some(scroll) = app.help_scroll() {
         overlays::draw_help_overlay(frame, area, scroll, app);
         finalize_frame_metrics(
@@ -3665,6 +3677,21 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let queued_height = reserve_rows(pending_count.min(3) as u16);
     let swarm_strip_height = reserve_rows(swarm_strip_lines.len() as u16);
     let notification_height = reserve_rows(input_ui::notification_height(app, chat_area.width));
+    let pop_message_callout_height = if !question_active
+        && !app.is_replay()
+        && !secondary_render_active()
+        && app.login_input_hint().is_none()
+        && app.inline_ui_state().is_none()
+        && !app.terminal_clear_collapsed()
+        && available_height >= 12
+    {
+        reserve_rows(input_ui::pop_message_callout_height(
+            app,
+            chat_area.width.saturating_sub(chat_left_inset),
+        ))
+    } else {
+        0
+    };
     let composer_rules_height = if !question_active
         && available_height >= 10
         && app.login_input_hint().is_none()
@@ -3681,6 +3708,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         + queued_height
         + swarm_strip_height
         + notification_height
+        + pop_message_callout_height
         + inline_block_height
         + inline_ui_gap_height
         + blocker_height
@@ -3871,6 +3899,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             Constraint::Length(above_todo_height),
             Constraint::Length(todo_height),
             Constraint::Length(below_todo_height),
+            Constraint::Length(pop_message_callout_height),
             Constraint::Length(composer_height),
             Constraint::Length(overscroll_height),
         ])
@@ -3878,7 +3907,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             height: chat_area.height.saturating_sub(footer_height),
             ..chat_area
         });
-    let composer_area = chunks[10];
+    let composer_area = chunks[11];
     let (turn_status, blocker_area) = if question_active {
         (chunks[9], chunks[7])
     } else {
@@ -4149,6 +4178,16 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         frame.render_widget(Paragraph::new(blocker_lines), blocker_area);
     }
 
+    if pop_message_callout_height > 0 {
+        clear_area(frame, chunks[10]);
+        let callout_area = Rect {
+            x: chunks[10].x.saturating_add(task_inset),
+            width: chunks[10].width.saturating_sub(task_inset),
+            ..chunks[10]
+        };
+        input_ui::draw_pop_message_callout(frame, app, callout_area);
+    }
+
     let model_in_composer =
         has_composer_rules && input_ui::draw_composer_rules(frame, app, composer_area);
     if question_active {
@@ -4160,7 +4199,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     }
 
     if overscroll_height > 0 {
-        input_ui::draw_overscroll_status(frame, app, chunks[11], model_in_composer);
+        input_ui::draw_overscroll_status(frame, app, chunks[12], model_in_composer);
     }
 
     if donut_height > 0 {

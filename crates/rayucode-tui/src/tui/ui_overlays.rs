@@ -135,6 +135,142 @@ pub(super) fn draw_changelog_overlay(
     frame.render_widget(Paragraph::new(visible_lines), inner);
 }
 
+pub(super) fn draw_pop_messages_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    overlay: crate::tui::app::pop_messages::PopMessagesOverlayView<'_>,
+) {
+    clear_area(frame, area);
+
+    let count = overlay.messages.len();
+    let header_title = if count > 1 {
+        format!(
+            " Announcements ({}/{}) ",
+            overlay.selected.saturating_add(1),
+            count
+        )
+    } else {
+        " Announcements ".to_string()
+    };
+
+    let selected_msg = overlay.messages.get(overlay.selected);
+    let accent = match selected_msg.map(|m| m.tone.as_str()) {
+        Some("warning") => rayucode_tui_style::theme::warning_color(),
+        Some("danger") => rayucode_tui_style::theme::error_color(),
+        _ => rayucode_tui_style::theme::brand_color(),
+    };
+
+    let bottom_hint = if count > 1 {
+        " Esc/q close · n/p switch · j/k scroll · o open link · r refresh "
+    } else {
+        " Esc/q close · j/k scroll · o open link · r refresh "
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            header_title,
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Line::from(Span::styled(
+            bottom_hint,
+            Style::default().fg(dim_color()),
+        )))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(accent));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let max_w = usize::from(inner.width.saturating_sub(4)).max(12);
+
+    if let Some(msg) = selected_msg {
+        let title = msg
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Announcement");
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("  ┃ ", Style::default().fg(accent)),
+            Span::styled(
+                title.to_string(),
+                Style::default()
+                    .fg(rgb(235, 235, 240))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  [{}]", msg.tone),
+                Style::default().fg(dim_color()),
+            ),
+        ]));
+        lines.push(Line::from(""));
+
+        for raw in msg.body.lines() {
+            let trimmed = raw.trim_end();
+            if trimmed.is_empty() {
+                lines.push(Line::from(""));
+                continue;
+            }
+            for wrapped in super::markdown::wrap_line(
+                Line::from(Span::styled(
+                    trimmed.to_string(),
+                    Style::default().fg(rgb(195, 195, 205)),
+                )),
+                max_w,
+            ) {
+                let mut spans = vec![Span::raw("  ")];
+                spans.extend(wrapped.spans);
+                lines.push(Line::from(spans));
+            }
+        }
+
+        if let (Some(label), Some(url)) = (msg.cta_label.as_deref(), msg.cta_url.as_deref()) {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!("{label}: "),
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(url.to_string(), Style::default().fg(dim_color())),
+            ]));
+        }
+    } else if overlay.refreshing {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Loading announcements...",
+            Style::default().fg(dim_color()),
+        )));
+    } else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  No active announcements right now.",
+            Style::default().fg(dim_color()),
+        )));
+    }
+
+    if let Some(notice) = overlay.notice {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  {notice}"),
+            Style::default().fg(accent),
+        )));
+    }
+
+    let total_lines = lines.len();
+    let visible_height = inner.height as usize;
+    let max_scroll = total_lines.saturating_sub(visible_height);
+    let scroll = overlay.scroll.min(max_scroll);
+    let end = scroll.saturating_add(visible_height).min(total_lines);
+    let visible = lines.get(scroll..end).unwrap_or(&[]).to_vec();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
 pub(super) fn draw_commit_log_overlay(
     frame: &mut Frame,
     area: Rect,

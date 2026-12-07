@@ -403,6 +403,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     needs_redraw |= app.poll_session_picker_load();
     needs_redraw |= app.poll_session_picker_presence();
     needs_redraw |= app.poll_session_picker_search_submission();
+    needs_redraw |= app.poll_pop_messages();
     needs_redraw |= app.onboarding_tick();
     needs_redraw |= app.progress_update_simulator();
     needs_redraw |= app.refresh_keybindings_if_config_reloaded();
@@ -1127,6 +1128,12 @@ pub(super) async fn handle_bus_event(
             }
             crate::auth::AuthStatus::invalidate_cache();
             app.invalidate_model_picker_cache();
+            if provider
+                .as_deref()
+                .is_none_or(|p| p.eq_ignore_ascii_case("rayu"))
+            {
+                app.refresh_pop_messages_on_auth_change();
+            }
             if !crate::rayu::other_providers_enabled() && !crate::rayu::has_credentials() {
                 app.remote_model_options.clear();
                 app.remote_available_entries.clear();

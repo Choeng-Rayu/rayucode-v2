@@ -2323,6 +2323,14 @@ impl crate::tui::TuiState for App {
         self.changelog_scroll
     }
 
+    fn active_pop_message_callout(&self) -> Option<super::pop_messages::PopMessageCalloutView<'_>> {
+        self.pop_messages.callout_view()
+    }
+
+    fn pop_messages_overlay(&self) -> Option<super::pop_messages::PopMessagesOverlayView<'_>> {
+        self.pop_messages.overlay_view()
+    }
+
     fn help_scroll(&self) -> Option<usize> {
         self.help_scroll
     }

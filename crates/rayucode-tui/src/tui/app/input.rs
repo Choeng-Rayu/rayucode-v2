@@ -2939,6 +2939,8 @@ pub(super) fn handle_scroll_overlay_key(app: &mut App, code: KeyCode) -> Result<
         app.handle_commit_log_key(code)?;
     } else if app.changelog_scroll.is_some() {
         app.handle_changelog_key(code)?;
+    } else if app.pop_messages.is_overlay_open() {
+        app.handle_pop_messages_overlay_key(code);
     } else if app.help_scroll.is_some() {
         app.handle_help_key(code)?;
     } else if app.model_status_scroll.is_some() {
@@ -3164,6 +3166,8 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
                 } else {
                     app.set_status_notice("Interrupting...");
                 }
+            } else if app.dismiss_active_pop_message() {
+                // Inline admin announcement dismissed and persisted.
             } else {
                 app.follow_chat_bottom();
                 clear_input_for_escape(app);

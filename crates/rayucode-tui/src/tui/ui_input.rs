@@ -1712,6 +1712,301 @@ pub(super) fn draw_notification(frame: &mut Frame, app: &dyn TuiState, area: Rec
     frame.render_widget(Paragraph::new(notification_lines(app, area.width)), area);
 }
 
+fn pop_message_tone_color(tone: &str) -> Color {
+    match tone {
+        "warning" => rayucode_tui_style::theme::warning_color(),
+        "danger" => rayucode_tui_style::theme::error_color(),
+        _ => rayucode_tui_style::theme::brand_color(),
+    }
+}
+
+/// Strip light Markdown syntax into clean single-space plain paragraphs for the
+/// compact inline CLI callout (full details remain readable in `/notifications`).
+pub(crate) fn strip_pop_message_markdown(body: &str) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut in_code_fence = false;
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = if in_code_fence {
+            trimmed.to_string()
+        } else {
+            let line = trimmed
+                .trim_start_matches('#')
+                .trim_start()
+                .trim_start_matches('>')
+                .trim_start();
+            let (bullet_prefix, rest) = if let Some(after) = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .or_else(|| line.strip_prefix("+ "))
+            {
+                ("• ", after)
+            } else {
+                ("", line)
+            };
+            let stripped = strip_inline_markdown_tokens(rest);
+            if stripped.is_empty() {
+                String::new()
+            } else if bullet_prefix.is_empty() {
+                stripped
+            } else {
+                format!("{bullet_prefix}{stripped}")
+            }
+        };
+        if !cleaned.is_empty() {
+            paragraphs.push(cleaned);
+        }
+    }
+    paragraphs
+}
+
+fn strip_inline_markdown_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Skip markdown images ![alt](url) -> alt
+        if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            if let Some((label, next_i)) = parse_md_link(&chars, i + 1) {
+                out.push_str(&label);
+                i = next_i;
+                continue;
+            }
+        }
+        // Convert markdown links [label](url) -> label
+        if chars[i] == '[' {
+            if let Some((label, next_i)) = parse_md_link(&chars, i) {
+                out.push_str(&label);
+                i = next_i;
+                continue;
+            }
+        }
+        // Strip formatting delimiters **, ~~, *, `
+        if chars[i] == '*' || chars[i] == '`' || chars[i] == '~' {
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_md_link(chars: &[char], open_bracket: usize) -> Option<(String, usize)> {
+    let mut j = open_bracket + 1;
+    while j < chars.len() && chars[j] != ']' {
+        j += 1;
+    }
+    if j + 1 >= chars.len() || chars[j + 1] != '(' {
+        return None;
+    }
+    let label: String = chars[open_bracket + 1..j].iter().collect();
+    let mut k = j + 2;
+    while k < chars.len() && chars[k] != ')' {
+        k += 1;
+    }
+    if k >= chars.len() {
+        return None;
+    }
+    Some((label, k + 1))
+}
+
+fn wrap_plain_text(text: &str, max_width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_w = word.width();
+        if current.is_empty() {
+            if word_w <= max_width {
+                current.push_str(word);
+                current_w = word_w;
+            } else {
+                // Hard-split oversized tokens (e.g. long URLs) cleanly by display width.
+                let mut chunk = String::new();
+                let mut chunk_w = 0usize;
+                for ch in word.chars() {
+                    let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if chunk_w + ch_w > max_width && !chunk.is_empty() {
+                        lines.push(std::mem::take(&mut chunk));
+                        chunk_w = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_w += ch_w;
+                }
+                if !chunk.is_empty() {
+                    current = chunk;
+                    current_w = chunk_w;
+                }
+            }
+        } else if current_w + 1 + word_w <= max_width {
+            current.push(' ');
+            current.push_str(word);
+            current_w += 1 + word_w;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+            current_w = word_w;
+            if current_w > max_width {
+                let overflow = std::mem::take(&mut current);
+                current_w = 0;
+                for piece in wrap_plain_text(&overflow, max_width) {
+                    if !current.is_empty() {
+                        lines.push(std::mem::take(&mut current));
+                    }
+                    current_w = piece.width();
+                    current = piece;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn pop_message_callout_lines(app: &dyn TuiState, width: u16) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthStr;
+    let Some(callout) = app.active_pop_message_callout() else {
+        return Vec::new();
+    };
+    if width < 16 {
+        return Vec::new();
+    }
+    let content_width = usize::from(width.saturating_sub(4));
+    let bar_style = Style::default().fg(pop_message_tone_color(&callout.message.tone));
+    let dim_style = Style::default().fg(dim_color());
+    let make_bar = || Span::styled(" ┃ ", bar_style);
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+
+    // Title row (bold primary text + optional queue counter)
+    if let Some(title) = callout.message.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let counter = if callout.total_unseen > 1 {
+            format!("  (1/{})", callout.total_unseen)
+        } else {
+            String::new()
+        };
+        let title_budget = content_width.saturating_sub(counter.width());
+        let title_line = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+            &Line::from(Span::styled(
+                title.to_string(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            title_budget,
+        );
+        let mut spans = vec![make_bar()];
+        spans.extend(title_line.spans);
+        if !counter.is_empty() {
+            spans.push(Span::styled(counter, dim_style));
+        }
+        out.push(Line::from(spans));
+    }
+
+    // Body rows (clean wrapped plain text, capped at 4 lines inline)
+    const MAX_INLINE_BODY_LINES: usize = 4;
+    let mut wrapped_body = Vec::new();
+    for paragraph in strip_pop_message_markdown(&callout.message.body) {
+        wrapped_body.extend(wrap_plain_text(&paragraph, content_width));
+    }
+    let truncated = wrapped_body.len() > MAX_INLINE_BODY_LINES;
+    for (idx, line_text) in wrapped_body.into_iter().take(MAX_INLINE_BODY_LINES).enumerate() {
+        let rendered = if truncated && idx == MAX_INLINE_BODY_LINES - 1 {
+            let ellipsized = if line_text.ends_with('…') {
+                line_text
+            } else if line_text.width() < content_width {
+                format!("{line_text}…")
+            } else {
+                let target_w = content_width.saturating_sub(1);
+                let mut prefix = String::new();
+                let mut w = 0usize;
+                for ch in line_text.chars() {
+                    let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if w + cw > target_w {
+                        break;
+                    }
+                    prefix.push(ch);
+                    w += cw;
+                }
+                format!("{}…", prefix.trim_end())
+            };
+            Line::from(vec![make_bar(), Span::raw(ellipsized)])
+        } else {
+            let style = if out.is_empty() && idx == 0 {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![make_bar(), Span::styled(line_text, style)])
+        };
+        out.push(rendered);
+    }
+
+    // Optional CTA link row
+    let has_cta = callout.message.cta_label.is_some() && callout.message.cta_url.is_some();
+    if let (Some(label), Some(url)) = (
+        callout.message.cta_label.as_deref(),
+        callout.message.cta_url.as_deref(),
+    ) {
+        let cta_line = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+            &Line::from(vec![
+                Span::styled(format!("{label}: "), bar_style),
+                Span::styled(url.to_string(), dim_style),
+            ]),
+            content_width,
+        );
+        let mut spans = vec![make_bar()];
+        spans.extend(cta_line.spans);
+        out.push(Line::from(spans));
+    }
+
+    // Footer dismiss hint
+    let hint = if callout.total_unseen > 1 || truncated || has_cta {
+        "esc to dismiss · /notifications for all"
+    } else {
+        "esc to dismiss"
+    };
+    let hint_line = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+        &Line::from(Span::styled(hint, dim_style)),
+        content_width,
+    );
+    let mut hint_spans = vec![make_bar()];
+    hint_spans.extend(hint_line.spans);
+    out.push(Line::from(hint_spans));
+
+    out
+}
+
+pub(super) fn pop_message_callout_height(app: &dyn TuiState, width: u16) -> u16 {
+    pop_message_callout_lines(app, width)
+        .len()
+        .try_into()
+        .unwrap_or(0)
+}
+
+pub(super) fn draw_pop_message_callout(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let lines = pop_message_callout_lines(app, area.width);
+    if !lines.is_empty() {
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
 /// Draw the session status line, pinned directly below the input. Shows the
 /// directory, branch, git status, context usage, access method, provider, and
 /// model, compacting facts step by step as the terminal narrows.

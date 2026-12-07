@@ -99,6 +99,7 @@ impl App {
         // overlays too, otherwise a help/picker/copy modal could stay painted
         // above the onboarding card and make Alt+5 appear to do nothing.
         self.changelog_scroll = None;
+        self.pop_messages.close_overlay();
         self.help_scroll = None;
         self.model_status_scroll = None;
         self.commit_log_overlay = None;

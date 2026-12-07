@@ -1000,6 +1000,7 @@ impl App {
                 });
                 true
             }
+            MouseScrollTarget::PopMessagesOverlay => self.scroll_pop_messages_overlay_by(direction),
             MouseScrollTarget::CommitLogOverlay => self.scroll_commit_log_overlay(direction),
             MouseScrollTarget::FileReviewOverlay => self.scroll_file_review_overlay(direction),
             MouseScrollTarget::ModelStatusOverlay => {
@@ -1413,6 +1414,20 @@ impl App {
                     finish_mouse_event!(true, "commit_log_overlay_scroll_down");
                 }
                 _ => finish_mouse_event!(false, "commit_log_overlay_non_scroll"),
+            }
+        }
+
+        if !question_active && self.pop_messages.is_overlay_open() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.enqueue_mouse_scroll(MouseScrollTarget::PopMessagesOverlay, -1);
+                    finish_mouse_event!(true, "pop_messages_overlay_scroll_up");
+                }
+                MouseEventKind::ScrollDown => {
+                    self.enqueue_mouse_scroll(MouseScrollTarget::PopMessagesOverlay, 1);
+                    finish_mouse_event!(true, "pop_messages_overlay_scroll_down");
+                }
+                _ => finish_mouse_event!(false, "pop_messages_overlay_non_scroll"),
             }
         }
 

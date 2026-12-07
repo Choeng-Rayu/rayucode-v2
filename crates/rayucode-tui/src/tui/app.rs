@@ -106,6 +106,7 @@ mod onboarding_flow_control;
 pub(crate) mod onboarding_graph;
 mod onboarding_repair;
 mod onboarding_sim;
+pub(crate) mod pop_messages;
 mod productivity;
 mod prompt_history;
 mod question;
@@ -661,6 +662,7 @@ pub(super) enum MouseScrollTarget {
     SidePane,
     HelpOverlay,
     ChangelogOverlay,
+    PopMessagesOverlay,
     ModelStatusOverlay,
     CommitLogOverlay,
     FileReviewOverlay,
@@ -1874,6 +1876,8 @@ pub struct App {
     >,
     /// Scroll offset for changelog overlay (None = not visible)
     changelog_scroll: Option<usize>,
+    /// System admin pop-messages inline callout & `/notifications` overlay state.
+    pop_messages: pop_messages::PopMessagesState,
     help_scroll: Option<usize>,
     model_status_scroll: Option<usize>,
     model_status_content: String,

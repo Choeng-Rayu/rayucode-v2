@@ -56,6 +56,7 @@ mod apikey;
 mod error;
 mod login;
 mod onboarding;
+mod pop_messages;
 mod refresh;
 mod session;
 mod urls;
@@ -81,6 +82,12 @@ pub use error::{
 };
 pub use login::{PreparedRayuLogin, RayuLoginOptions, exchange_callback_url, login};
 pub use onboarding::{has_completed_first_run_onboarding, mark_first_run_onboarding_completed};
+pub use pop_messages::{
+    RayuPopMessage, fetch_active_pop_messages, fetch_active_pop_messages_from,
+    filter_unseen_pop_messages, is_safe_pop_message_url, mark_pop_message_id_seen,
+    mark_pop_message_ids_seen_at, read_seen_pop_message_ids, read_seen_pop_message_ids_from,
+    resolve_pop_message_url, seen_pop_messages_path,
+};
 pub use rayucode_build_meta::{
     DEFAULT_FALLBACK_MODEL, default_fallback_model, other_providers_enabled,
 };

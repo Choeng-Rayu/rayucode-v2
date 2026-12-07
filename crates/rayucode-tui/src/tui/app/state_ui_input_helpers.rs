@@ -166,6 +166,8 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     ),
     RegisteredCommand::public("/version", "Show current version"),
     RegisteredCommand::public("/changelog", "Show recent changes in this build"),
+    RegisteredCommand::public("/notifications", "Show system announcements"),
+    RegisteredCommand::public("/announcements", "Alias for /notifications"),
     RegisteredCommand::public("/info", "Show session info and tokens"),
     RegisteredCommand::public(
         "/reset",

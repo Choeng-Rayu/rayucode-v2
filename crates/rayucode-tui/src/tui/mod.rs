@@ -1407,6 +1407,14 @@ pub trait TuiState {
     /// Changelog overlay scroll offset (None = not showing)
     // ---- Overlay ----
     fn changelog_scroll(&self) -> Option<usize>;
+    /// Active inline system admin announcement callout above composer (None = hidden).
+    fn active_pop_message_callout(&self) -> Option<app::pop_messages::PopMessageCalloutView<'_>> {
+        None
+    }
+    /// Full `/notifications` overlay state (None = not showing).
+    fn pop_messages_overlay(&self) -> Option<app::pop_messages::PopMessagesOverlayView<'_>> {
+        None
+    }
     /// Help overlay scroll offset (None = not showing)
     fn help_scroll(&self) -> Option<usize>;
     /// Model status overlay scroll offset and markdown content (None = not showing)

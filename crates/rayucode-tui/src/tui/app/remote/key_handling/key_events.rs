@@ -909,6 +909,8 @@ pub(super) async fn handle_remote_key_internal(
                 } else {
                     app.set_status_notice("Interrupting...");
                 }
+            } else if app.dismiss_active_pop_message() {
+                // Inline admin announcement dismissed and persisted.
             } else {
                 app.follow_chat_bottom();
                 input::clear_input_for_escape(app);

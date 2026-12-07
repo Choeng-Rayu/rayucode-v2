@@ -3210,6 +3210,9 @@ impl App {
                 self.push_display_message(DisplayMessage::system(login.message));
             }
             self.set_status_notice(format!("Login: {} ready", login.provider));
+            if login.provider.eq_ignore_ascii_case("rayu") {
+                self.refresh_pop_messages_on_auth_change();
+            }
             if Self::login_provider_is_azure(&login.provider) {
                 self.activate_azure_runtime_model_after_login();
             } else {
