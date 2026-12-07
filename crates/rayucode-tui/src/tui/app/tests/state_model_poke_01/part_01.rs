@@ -1287,7 +1287,7 @@ fn test_mouse_scroll_over_diff_pane_scrolls_side_panel_without_changing_focus() 
         modifiers: KeyModifiers::empty(),
     });
 
-    assert_eq!(app.diff_pane_scroll, 8);
+    assert_eq!(app.diff_pane_scroll, 6);
     assert!(!app.diff_pane_focus);
     assert!(!app.diff_pane_auto_scroll);
 }
@@ -1315,17 +1315,17 @@ fn test_mouse_scroll_animation_preserves_side_pane_scroll_sensitivity() {
     });
 
     assert_eq!(
-        app.diff_pane_scroll, 8,
-        "one wheel notch should drain the full side-pane scroll amount"
+        app.diff_pane_scroll, 6,
+        "one wheel event should drain the 1-line base side-pane scroll amount"
     );
 
     let _ = crate::tui::app::local::handle_tick(&mut app);
-    assert_eq!(app.diff_pane_scroll, 8);
+    assert_eq!(app.diff_pane_scroll, 6);
 
     crate::tui::app::local::handle_tick(&mut app);
     assert_eq!(
-        app.diff_pane_scroll, 8,
-        "ticks should not add extra scroll after the wheel notch drained"
+        app.diff_pane_scroll, 6,
+        "ticks should not add extra scroll after the wheel event drained"
     );
 }
 
@@ -1370,7 +1370,7 @@ fn test_mouse_scroll_over_tool_side_panel_scrolls_shared_right_pane_without_chan
         !scroll_only,
         "side-panel wheel scroll should request an immediate redraw"
     );
-    assert_eq!(app.diff_pane_scroll, 8);
+    assert_eq!(app.diff_pane_scroll, 6);
     assert!(!app.diff_pane_focus);
     assert!(!app.diff_pane_auto_scroll);
 }

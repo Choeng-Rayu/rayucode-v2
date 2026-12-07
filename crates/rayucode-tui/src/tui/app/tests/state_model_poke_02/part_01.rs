@@ -347,7 +347,7 @@ fn test_mouse_scroll_help_overlay_updates_help_scroll() {
         scroll_only,
         "help overlay mouse wheel should be scroll-only"
     );
-    assert_eq!(app.help_scroll, Some(8));
+    assert_eq!(app.help_scroll, Some(6));
 
     let scroll_only = app.handle_mouse_event(MouseEvent {
         kind: MouseEventKind::ScrollUp,
@@ -363,7 +363,7 @@ fn test_mouse_scroll_help_overlay_updates_help_scroll() {
 #[test]
 fn test_mouse_scroll_changelog_overlay_updates_changelog_scroll() {
     let mut app = create_test_app();
-    app.changelog_scroll = Some(2);
+    app.changelog_scroll = Some(1);
 
     let scroll_only = app.handle_mouse_event(MouseEvent {
         kind: MouseEventKind::ScrollUp,
@@ -386,7 +386,7 @@ fn test_mouse_scroll_changelog_overlay_updates_changelog_scroll() {
     });
 
     assert!(scroll_only);
-    assert_eq!(app.changelog_scroll, Some(3));
+    assert_eq!(app.changelog_scroll, Some(1));
 }
 
 #[test]

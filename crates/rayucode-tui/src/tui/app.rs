@@ -1858,6 +1858,10 @@ pub struct App {
     mouse_scroll_target: Option<MouseScrollTarget>,
     /// Remaining queued mouse-wheel lines. Positive = down, negative = up.
     mouse_scroll_queue: i16,
+    /// Current velocity-ramp accumulator (rows/event) for rapid wheel/trackpad flicks.
+    mouse_scroll_accel: f32,
+    /// Direction of the most recent mouse-wheel event (-1 = up, 1 = down, 0 = none).
+    mouse_scroll_direction: i16,
     /// Absolute paths edited by the agent's edit-style tool calls, derived
     /// from `display_messages` and cached by `display_messages_version`.
     agent_edited_cache: std::cell::RefCell<

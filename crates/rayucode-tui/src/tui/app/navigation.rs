@@ -75,14 +75,20 @@ fn is_mouse_scroll_kind(kind: MouseEventKind) -> bool {
 }
 
 impl App {
-    const MOUSE_SCROLL_INTENT_LINES: i16 = 3;
-    /// Upper bound on lines enqueued per wheel notch after velocity
-    /// acceleration. Kept close to the base intent so the boost is only a subtle
-    /// nudge on fast flicks rather than a large jump.
-    const MOUSE_SCROLL_MAX_INTENT_LINES: i16 = 5;
-    /// Maximum accumulated scroll momentum. Slightly above the original so a fast
-    /// flick still glides a touch, without long runaway momentum.
-    const MOUSE_SCROLL_MAX_QUEUE: i16 = 30;
+    /// Default rows moved per raw SGR mouse-wheel event (1 row, matching Claude Code
+    /// and native terminal expectations since modern emulators/trackpads emit one
+    /// event per intended row or 3 events per discrete wheel notch).
+    const MOUSE_SCROLL_INTENT_LINES: i16 = 1;
+    /// Upper bound on lines enqueued per wheel event after sustained rapid flicks.
+    const MOUSE_SCROLL_MAX_INTENT_LINES: i16 = 3;
+    /// Maximum accumulated scroll momentum so motion stops cleanly when scrolling ends.
+    const MOUSE_SCROLL_MAX_QUEUE: i16 = 12;
+    /// Inter-event gap window (ms) within which consecutive same-direction wheel events
+    /// gently ramp scroll speed; slower events reset immediately to the base step.
+    const MOUSE_SCROLL_ACCEL_WINDOW_MS: u128 = 40;
+    /// Linear ramp per rapid event (+0.25 rows/event): a 3-event mouse detent stays at
+    /// 1+1+1 = 3 rows total while a sustained trackpad flick smoothly ramps 1 -> 2 -> 3.
+    const MOUSE_SCROLL_ACCEL_STEP: f32 = 0.25;
 
     fn log_mouse_scroll_trace(
         &self,
@@ -769,33 +775,47 @@ impl App {
         stored != next
     }
 
+    pub(super) fn configured_mouse_scroll_base() -> i16 {
+        std::env::var("RAYU_SCROLL_SPEED")
+            .ok()
+            .and_then(|v| v.trim().parse::<i16>().ok())
+            .map(|n| n.clamp(1, 6))
+            .unwrap_or(Self::MOUSE_SCROLL_INTENT_LINES)
+    }
+
     pub(super) fn enqueue_mouse_scroll(&mut self, target: MouseScrollTarget, direction: i16) {
         if direction == 0 {
             return;
         }
+        let dir = direction.signum();
 
         let trace_scroll = tui_mouse_scroll_trace_enabled();
         let before_queue = self.mouse_scroll_queue;
         let before_target = self.mouse_scroll_target;
-        if self.mouse_scroll_target != Some(target) {
+        let target_changed = self.mouse_scroll_target != Some(target);
+        let reversed = self.mouse_scroll_direction != 0 && self.mouse_scroll_direction != dir;
+        if target_changed || reversed {
             self.mouse_scroll_target = Some(target);
             self.mouse_scroll_queue = 0;
         }
 
-        // Velocity-based acceleration: infer how hard the wheel was flicked from
-        // the gap since the previous wheel event (the terminal does not report a
-        // physical force). Rapid consecutive notches (a fast flick) advance more
-        // lines per notch; deliberate single notches stay at the base intent so
-        // fine positioning is still precise. Shared by the chat viewport and the
-        // /resume preview since both enqueue here.
+        // Gentle linear ramp matching Claude Code's native terminal scroll feel:
+        // deliberate clicks and slow trackpad swipes stay at `base` (1 row/event);
+        // sustained rapid flicks (<= 40ms gap) ramp +0.25/event up to the cap so a
+        // 3-event wheel notch stays 1+1+1 = 3 rows while long flicks glide smoothly.
         let now = Instant::now();
-        let multiplier = self
+        let gap = self
             .last_mouse_scroll
-            .map(|last| Self::scroll_acceleration_multiplier(now.saturating_duration_since(last)))
-            .unwrap_or(1);
+            .map(|last| now.saturating_duration_since(last));
         self.last_mouse_scroll = Some(now);
-        let intent = Self::scroll_intent_lines(multiplier);
-        let delta = direction * intent;
+        self.mouse_scroll_direction = dir;
+
+        let base = Self::configured_mouse_scroll_base();
+        let (next_accel, intent) =
+            Self::next_mouse_scroll_intent(self.mouse_scroll_accel, base, gap, target_changed || reversed);
+        self.mouse_scroll_accel = next_accel;
+
+        let delta = dir * intent;
         self.mouse_scroll_queue = self
             .mouse_scroll_queue
             .saturating_add(delta)
@@ -805,9 +825,9 @@ impl App {
                 "TUI_MOUSE_SCROLL_QUEUE",
                 [
                     ("target", format!("{:?}", target)),
-                    ("direction", direction.to_string()),
+                    ("direction", dir.to_string()),
                     ("delta", delta.to_string()),
-                    ("multiplier", multiplier.to_string()),
+                    ("accel", format!("{:.2}", self.mouse_scroll_accel)),
                     ("before_queue", before_queue.to_string()),
                     ("before_target", format!("{:?}", before_target)),
                     ("after_queue", self.mouse_scroll_queue.to_string()),
@@ -815,15 +835,15 @@ impl App {
                 ],
             );
         }
-        self.drain_mouse_scroll_animation(Self::MOUSE_SCROLL_INTENT_LINES as usize);
+        self.drain_mouse_scroll_animation(base as usize);
     }
 
     /// Queue an exact row delta supplied by a native terminal integration.
     ///
     /// Unlike a terminal mouse notch, the native host has already converted its
-    /// pixel gesture into rows, so applying the regular three-line intent would
-    /// amplify the gesture. Commit one row immediately for responsive feedback
-    /// and let subsequent redraw ticks reveal the remaining intermediate rows.
+    /// pixel gesture into rows, so applying extra acceleration would amplify the
+    /// gesture. Commit one row immediately for responsive feedback and let
+    /// subsequent redraw ticks reveal the remaining intermediate rows.
     pub(super) fn enqueue_native_scroll(&mut self, target: MouseScrollTarget, delta: i32) {
         if delta == 0 {
             return;
@@ -842,31 +862,31 @@ impl App {
         self.drain_mouse_scroll_animation(1);
     }
 
-    /// Map the gap between consecutive wheel events to an intent multiplier. A
-    /// shorter gap means a faster flick (more "force"), so the wheel covers a
-    /// little more ground. The boost is intentionally subtle: at most a modest
-    /// bump on rapid flicks, with deliberate notches staying at 1x for precise
-    /// positioning.
-    pub(super) fn scroll_acceleration_multiplier(gap: std::time::Duration) -> i16 {
-        let ms = gap.as_millis();
-        if ms <= 30 { 2 } else { 1 }
-    }
-
-    /// Lines enqueued per wheel notch for a given velocity multiplier, capped so
-    /// even the hardest flick stays controllable.
-    pub(super) fn scroll_intent_lines(multiplier: i16) -> i16 {
-        (Self::MOUSE_SCROLL_INTENT_LINES * multiplier).min(Self::MOUSE_SCROLL_MAX_INTENT_LINES)
+    /// Advance the mouse-scroll velocity ramp for one event, returning
+    /// `(updated_accel, rows_for_this_event)`.
+    pub(super) fn next_mouse_scroll_intent(
+        current_accel: f32,
+        base: i16,
+        gap: Option<std::time::Duration>,
+        reset: bool,
+    ) -> (f32, i16) {
+        let base_f = base.max(1) as f32;
+        let cap_f = Self::MOUSE_SCROLL_MAX_INTENT_LINES.max(base.saturating_mul(2)) as f32;
+        let within_window = !reset
+            && gap.is_some_and(|d| d.as_millis() <= Self::MOUSE_SCROLL_ACCEL_WINDOW_MS);
+        let next = if within_window {
+            (current_accel.max(base_f) + Self::MOUSE_SCROLL_ACCEL_STEP).min(cap_f)
+        } else {
+            base_f
+        };
+        (next, (next.floor() as i16).max(base.max(1)))
     }
 
     pub(super) fn mouse_scroll_drain_amount(&self) -> usize {
-        // Gentle ease-out: drain a few lines per frame for a fresh flick,
-        // decelerating to one line as the queue empties. Kept close to the
-        // original feel so momentum does not glide far.
+        // Gentle ease-out: drain at most 2 lines per frame on a burst,
+        // decelerating to 1 line as the queue empties so scrolling stops cleanly.
         let queued = self.mouse_scroll_queue.unsigned_abs() as usize;
-
-        if queued >= 6 {
-            3
-        } else if queued >= 3 {
+        if queued >= 4 {
             2
         } else {
             1
@@ -1502,11 +1522,11 @@ impl App {
                 }
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
-                        self.scroll_up(3);
+                        self.scroll_up(Self::configured_mouse_scroll_base() as usize);
                     }
                     MouseEventKind::ScrollDown => {
                         self.pause_chat_auto_scroll();
-                        self.scroll_down(3);
+                        self.scroll_down(Self::configured_mouse_scroll_base() as usize);
                     }
                     _ => {}
                 }

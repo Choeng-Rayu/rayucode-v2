@@ -123,11 +123,11 @@ impl SessionPicker {
     }
 
     fn mouse_scroll_amount(&mut self) -> u16 {
-        // One wheel notch advances the preview by the same number of lines as the
-        // main chat viewport's intent (`MOUSE_SCROLL_INTENT_LINES`), so the
-        // standalone picker feels consistent with the in-app overlay.
+        // One wheel event advances the preview by the same base line count as the
+        // main chat viewport (`MOUSE_SCROLL_INTENT_LINES`), so the standalone picker
+        // matches the in-app overlay and native terminal scroll speed.
         self.last_mouse_scroll = Some(std::time::Instant::now());
-        3
+        1
     }
 
     pub(super) fn handle_mouse_scroll(&mut self, col: u16, row: u16, kind: MouseEventKind) {

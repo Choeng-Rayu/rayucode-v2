@@ -192,8 +192,8 @@ impl QuestionDialog {
             return false;
         }
         match event.kind {
-            MouseEventKind::ScrollUp => self.scroll_by(-3),
-            MouseEventKind::ScrollDown => self.scroll_by(3),
+            MouseEventKind::ScrollUp => self.scroll_by(-1),
+            MouseEventKind::ScrollDown => self.scroll_by(1),
             MouseEventKind::Down(MouseButton::Left)
                 if self.submitted.is_none() && self.editor.is_none() =>
             {
