@@ -461,30 +461,25 @@ fn build_hook_process(
     let (program, args) = parts
         .split_first()
         .expect("parse_hook_command guarantees at least one part");
-    let mut cmd = std::process::Command::new(expand_home(program));
-    cmd.args(args);
-    if let Some(cwd) = event.cwd.as_deref().filter(|cwd| !cwd.is_empty())
-        && std::path::Path::new(cwd).is_dir()
-    {
-        cmd.current_dir(cwd);
+    let cwd = event
+        .cwd
+        .as_deref()
+        .filter(|cwd| !cwd.is_empty())
+        .map(std::path::Path::new)
+        .filter(|dir| dir.is_dir());
+    let expanded_program = expand_home(program);
+    let expanded_str = expanded_program.to_string_lossy();
+    // Resolves Windows `.cmd`/`.bat` shims (e.g. `npx`, `npm`, `.cmd` hooks)
+    // and applies `CREATE_NO_WINDOW` so background hooks never flash console
+    // tabs under GUI hosts (Desktop / VS Code).
+    let mut cmd = crate::platform::build_stdio_command_std(&expanded_str, args, cwd, None)?;
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
     }
     apply_event_env(&mut cmd, event);
     let _ = CLIENT_TERMINAL_ENV.try_with(|env| {
         crate::terminal_launch::apply_client_terminal_env(&mut cmd, env);
     });
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        // A hook is background work the user never asked to see. Without this the
-        // child is a console application started by a process that may hold no
-        // console, so Windows allocates a fresh one — and on a host where Windows
-        // Terminal is the default terminal application that console is a new tab,
-        // one per hook event. The flag is inherited, so a script that shells out to
-        // `curl.exe` stays invisible too.
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     Ok(cmd)
 }
 
@@ -598,8 +593,12 @@ async fn run_pre_tool_command(
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
+    // On Windows, leave `kill_on_drop` off so `WindowsHookTreeGuard` / timeout
+    // cleanup can walk `cmd.exe`'s live child tree with `taskkill /T /F`
+    // before the wrapper exits.
+    #[cfg(not(windows))]
+    cmd.kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -610,6 +609,26 @@ async fn run_pre_tool_command(
             return CommandVerdict::default();
         }
     };
+    #[cfg(windows)]
+    struct WindowsHookTreeGuard(Option<u32>);
+    #[cfg(windows)]
+    impl Drop for WindowsHookTreeGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                if std::thread::Builder::new()
+                    .name("rayu-hook-kill-tree".to_string())
+                    .spawn(move || {
+                        let _ = crate::platform::signal_detached_process_group(pid, 0);
+                    })
+                    .is_err()
+                {
+                    let _ = crate::platform::signal_detached_process_group(pid, 0);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    let mut tree_guard = WindowsHookTreeGuard(child.id());
 
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
@@ -621,14 +640,31 @@ async fn run_pre_tool_command(
     let timeout =
         std::time::Duration::from_millis(crate::config::config().hooks.pre_tool_timeout_ms.max(1));
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => output,
+        Ok(Ok(output)) => {
+            #[cfg(windows)]
+            {
+                tree_guard.0 = None;
+            }
+            output
+        }
         Ok(Err(error)) => {
+            #[cfg(windows)]
+            {
+                tree_guard.0 = None;
+            }
             crate::logging::warn(&format!(
                 "Hook 'pre_tool' command '{command_line}' failed: {error} (allowing tool call)"
             ));
             return CommandVerdict::default();
         }
         Err(_elapsed) => {
+            #[cfg(windows)]
+            if let Some(pid) = tree_guard.0.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::platform::signal_detached_process_group(pid, 0);
+                })
+                .await;
+            }
             crate::logging::warn(&format!(
                 "Hook 'pre_tool' command '{command_line}' timed out after {}ms (allowing tool call)",
                 timeout.as_millis()

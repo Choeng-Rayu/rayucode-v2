@@ -891,7 +891,8 @@ pub fn ensure_relay_host_running() -> Result<bool> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let child = platform::spawn_detached(&mut cmd).context("Failed to start relay host")?;
+    let child = platform::spawn_detached_without_console_window(&mut cmd)
+        .context("Failed to start relay host")?;
     platform::reap_detached(child);
     Ok(true)
 }
@@ -916,6 +917,7 @@ async fn run_browser_cli_capped(
 ) -> Result<Option<std::process::Output>> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args).kill_on_drop(true);
+    platform::apply_no_console_window_tokio(&mut cmd);
     apply_bridge_browser_env(&mut cmd, kind.map(bridge_browser_name));
 
     match tokio::time::timeout(timeout, cmd.output()).await {
@@ -1184,9 +1186,10 @@ pub fn is_browser_running(kind: BrowserKind) -> bool {
     #[cfg(target_os = "windows")]
     {
         names.iter().any(|image| {
-            std::process::Command::new("tasklist")
-                .args(["/FI", &format!("IMAGENAME eq {}", image), "/NH"])
-                .output()
+            let mut cmd = std::process::Command::new("tasklist");
+            cmd.args(["/FI", &format!("IMAGENAME eq {}", image), "/NH"]);
+            platform::apply_no_console_window(&mut cmd);
+            cmd.output()
                 .map(|o| {
                     String::from_utf8_lossy(&o.stdout)
                         .to_ascii_lowercase()
@@ -1261,15 +1264,14 @@ fn launch_browser_detached(kind: BrowserKind, url: Option<&str>) -> bool {
         if target.is_empty() {
             return false;
         }
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", target]);
-        if let Some(url) = url {
-            cmd.arg(url);
-        }
+        let Ok(raw_command) = crate::platform::build_windows_start_command(target, url) else {
+            return false;
+        };
+        let mut cmd = crate::platform::build_windows_cmd_shell_std(&raw_command);
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        if let Ok(child) = crate::platform::spawn_detached(&mut cmd) {
+        if let Ok(child) = crate::platform::spawn_detached_without_console_window(&mut cmd) {
             crate::platform::reap_detached(child);
             return true;
         }

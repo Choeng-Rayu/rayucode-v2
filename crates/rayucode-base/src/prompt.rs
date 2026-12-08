@@ -874,12 +874,16 @@ fn get_git_info(working_dir: Option<&Path>) -> Option<String> {
 }
 
 fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
-    let mut command = Command::new("git");
-    if let Some(dir) = working_dir {
-        command.current_dir(dir);
-    }
+    let git_cmd = || {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        crate::platform::apply_no_console_window(&mut cmd);
+        cmd
+    };
     // Check if we're in a git repo
-    let in_repo = command
+    let in_repo = git_cmd()
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .ok()
@@ -893,11 +897,7 @@ fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
     let mut info = vec!["Git:".to_string()];
 
     // Current branch
-    let mut branch_command = Command::new("git");
-    if let Some(dir) = working_dir {
-        branch_command.current_dir(dir);
-    }
-    if let Ok(output) = branch_command.args(["branch", "--show-current"]).output()
+    if let Ok(output) = git_cmd().args(["branch", "--show-current"]).output()
         && output.status.success()
     {
         let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -907,11 +907,7 @@ fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
     }
 
     // Default / main branch if origin/HEAD is configured
-    let mut head_command = Command::new("git");
-    if let Some(dir) = working_dir {
-        head_command.current_dir(dir);
-    }
-    if let Ok(output) = head_command
+    if let Ok(output) = git_cmd()
         .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         .output()
         && output.status.success()
@@ -924,11 +920,7 @@ fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
     }
 
     // Short status (modified files count)
-    let mut status_command = Command::new("git");
-    if let Some(dir) = working_dir {
-        status_command.current_dir(dir);
-    }
-    if let Ok(output) = status_command.args(["status", "--porcelain"]).output()
+    if let Ok(output) = git_cmd().args(["status", "--porcelain"]).output()
         && output.status.success()
     {
         let status = String::from_utf8_lossy(&output.stdout);
@@ -945,11 +937,7 @@ fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
     }
 
     // Recent commits (last 5 one-line summaries for rapid repo orientation)
-    let mut log_command = Command::new("git");
-    if let Some(dir) = working_dir {
-        log_command.current_dir(dir);
-    }
-    if let Ok(output) = log_command
+    if let Ok(output) = git_cmd()
         .args(["log", "-n", "5", "--oneline", "--no-decorate"])
         .output()
         && output.status.success()

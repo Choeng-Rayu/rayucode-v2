@@ -601,15 +601,27 @@ pub fn windows_cmd_shell_raw_arg(command: &str) -> String {
 }
 
 /// Build a `std::process::Command` that runs `command` via `cmd.exe /D /S /C`
-/// with a hidden console (`CREATE_NO_WINDOW`) and raw argument passing so
-/// nested quotes reach child programs intact and AutoRun hooks are disabled.
+/// with raw argument passing while inheriting the caller's console.
+///
+/// Use this for interactive console programs (such as terminal editors invoked
+/// via `.cmd` shims like `code.cmd --wait`) that need the user's console; use
+/// [`build_windows_cmd_shell_std`] for background / non-interactive commands.
 #[cfg(windows)]
-pub fn build_windows_cmd_shell_std(command: &str) -> std::process::Command {
+pub fn build_windows_cmd_shell_interactive_std(command: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
 
     let mut cmd = std::process::Command::new("cmd.exe");
     cmd.args(["/D", "/S", "/C"])
         .raw_arg(windows_cmd_shell_raw_arg(command));
+    cmd
+}
+
+/// Build a `std::process::Command` that runs `command` via `cmd.exe /D /S /C`
+/// with a hidden console (`CREATE_NO_WINDOW`) and raw argument passing so
+/// nested quotes reach child programs intact and AutoRun hooks are disabled.
+#[cfg(windows)]
+pub fn build_windows_cmd_shell_std(command: &str) -> std::process::Command {
+    let mut cmd = build_windows_cmd_shell_interactive_std(command);
     apply_no_console_window(&mut cmd);
     cmd
 }
@@ -622,6 +634,91 @@ pub fn build_windows_cmd_shell_tokio(command: &str) -> tokio::process::Command {
         .raw_arg(windows_cmd_shell_raw_arg(command));
     apply_no_console_window_tokio(&mut cmd);
     cmd
+}
+
+/// Format a `cmd.exe /D /S /C` `start "" <target> [url]` command line with
+/// safe cmd-metacharacter quoting so URLs containing `&` or `%` are not
+/// split or expanded by `cmd.exe`.
+pub fn build_windows_start_command(target: &str, url: Option<&str>) -> std::io::Result<String> {
+    let quoted_target = quote_windows_cmd_arg(target)?;
+    match url {
+        Some(url) => {
+            let quoted_url = quote_windows_cmd_arg(url)?;
+            Ok(format!("start \"\" {quoted_target} {quoted_url}"))
+        }
+        None => Ok(format!("start \"\" {quoted_target}")),
+    }
+}
+
+/// Build a non-interactive `std::process::Command` that works transparently
+/// for both native executables and Windows `.cmd`/`.bat` shims (such as
+/// `gcloud`, `npx`, `npm`, `pnpm`), with `CREATE_NO_WINDOW` on Windows.
+pub fn build_stdio_command_std(
+    program: &str,
+    args: &[String],
+    working_dir: Option<&Path>,
+    env: Option<&HashMap<String, String>>,
+) -> std::io::Result<std::process::Command> {
+    #[cfg(windows)]
+    {
+        let owned_env;
+        let env_map = match env {
+            Some(map) => map,
+            None => {
+                owned_env = std::env::vars().collect();
+                &owned_env
+            }
+        };
+        match resolve_windows_stdio_launch(program, args, working_dir, env_map)? {
+            WindowsStdioLaunch::Direct { program, args } => {
+                let mut cmd = std::process::Command::new(program);
+                cmd.args(args);
+                apply_no_console_window(&mut cmd);
+                Ok(cmd)
+            }
+            WindowsStdioLaunch::CmdBatch { raw_command_line } => {
+                Ok(build_windows_cmd_shell_std(&raw_command_line))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (working_dir, env);
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        Ok(cmd)
+    }
+}
+
+/// Build an interactive `std::process::Command` (such as `$EDITOR` / `$VISUAL`)
+/// that resolves Windows `.cmd`/`.bat` shims (like `code.cmd --wait`) while
+/// preserving console attachment so terminal editors keep interactive I/O.
+pub fn build_interactive_command_std(
+    program: &str,
+    args: &[String],
+    working_dir: Option<&Path>,
+) -> std::io::Result<std::process::Command> {
+    #[cfg(windows)]
+    {
+        let env_map: HashMap<String, String> = std::env::vars().collect();
+        match resolve_windows_stdio_launch(program, args, working_dir, &env_map)? {
+            WindowsStdioLaunch::Direct { program, args } => {
+                let mut cmd = std::process::Command::new(program);
+                cmd.args(args);
+                Ok(cmd)
+            }
+            WindowsStdioLaunch::CmdBatch { raw_command_line } => {
+                Ok(build_windows_cmd_shell_interactive_std(&raw_command_line))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = working_dir;
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        Ok(cmd)
+    }
 }
 
 /// Case-insensitive lookup in an environment map (Windows inherits `Path` or

@@ -386,3 +386,19 @@ fn resolve_windows_stdio_launch_prefers_pathext_and_wraps_cmd_shims() {
         }
     );
 }
+
+#[test]
+fn build_windows_start_command_quotes_query_urls_safely() {
+    assert_eq!(
+        super::build_windows_start_command("chrome", None).unwrap(),
+        r#"start "" chrome"#
+    );
+    assert_eq!(
+        super::build_windows_start_command(
+            "firefox",
+            Some("https://rayucode.com/cli-login?port=1234&state=a%20b")
+        )
+        .unwrap(),
+        r#"start "" firefox "https://rayucode.com/cli-login?port=1234&state=a"^%"20b""#
+    );
+}

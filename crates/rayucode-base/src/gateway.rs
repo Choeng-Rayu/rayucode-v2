@@ -578,10 +578,10 @@ pub fn parse_tailscale_dns_name(status_json: &[u8]) -> Option<String> {
 
 /// Best-effort MagicDNS name for this machine, if Tailscale is installed.
 pub fn detect_tailscale_dns_name() -> Option<String> {
-    let output = std::process::Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("tailscale");
+    cmd.args(["status", "--json"]);
+    crate::platform::apply_no_console_window(&mut cmd);
+    let output = cmd.output().ok()?;
 
     if !output.status.success() {
         return None;
@@ -628,7 +628,9 @@ fn system_hostname() -> Option<String> {
         return Some(host);
     }
 
-    match std::process::Command::new("hostname").output() {
+    let mut cmd = std::process::Command::new("hostname");
+    crate::platform::apply_no_console_window(&mut cmd);
+    match cmd.output() {
         Ok(output) if output.status.success() => {
             let host = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if host.is_empty() { None } else { Some(host) }

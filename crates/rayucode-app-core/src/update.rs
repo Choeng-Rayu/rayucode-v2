@@ -140,6 +140,7 @@ pub fn run_git_pull_ff_only(repo_dir: &Path, quiet: bool) -> Result<()> {
     if quiet {
         cmd.arg("-q");
     }
+    crate::platform::apply_no_console_window(&mut cmd);
     let output = cmd
         .current_dir(repo_dir)
         .output()
@@ -726,32 +727,35 @@ fn build_from_source() -> Result<PathBuf> {
     if repo_dir.join(".git").exists() {
         // Pull latest
         crate::logging::info("Main channel: pulling latest from main...");
-        let output = std::process::Command::new("git")
+        let mut pull_cmd = std::process::Command::new("git");
+        pull_cmd
             .args(["pull", "--ff-only", "origin", "main"])
-            .current_dir(&repo_dir)
-            .output()
-            .context("Failed to run git pull")?;
+            .current_dir(&repo_dir);
+        crate::platform::apply_no_console_window(&mut pull_cmd);
+        let output = pull_cmd.output().context("Failed to run git pull")?;
 
         if !output.status.success() {
             // If pull fails (e.g. diverged), reset to origin/main
             let summary = summarize_git_pull_failure(&output.stderr);
             crate::logging::warn(&format!("{}, trying reset", summary));
-            let output = std::process::Command::new("git")
+            let mut fetch_cmd = std::process::Command::new("git");
+            fetch_cmd
                 .args(["fetch", "origin", "main"])
-                .current_dir(&repo_dir)
-                .output()
-                .context("Failed to run git fetch")?;
+                .current_dir(&repo_dir);
+            crate::platform::apply_no_console_window(&mut fetch_cmd);
+            let output = fetch_cmd.output().context("Failed to run git fetch")?;
             if !output.status.success() {
                 anyhow::bail!(
                     "git fetch failed: {}",
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            let output = std::process::Command::new("git")
+            let mut reset_cmd = std::process::Command::new("git");
+            reset_cmd
                 .args(["reset", "--hard", "origin/main"])
-                .current_dir(&repo_dir)
-                .output()
-                .context("Failed to run git reset")?;
+                .current_dir(&repo_dir);
+            crate::platform::apply_no_console_window(&mut reset_cmd);
+            let output = reset_cmd.output().context("Failed to run git reset")?;
             if !output.status.success() {
                 anyhow::bail!(
                     "git reset failed: {}",
@@ -763,13 +767,14 @@ fn build_from_source() -> Result<PathBuf> {
         // Clone
         crate::logging::info("Main channel: cloning repository...");
         let clone_url = format!("https://github.com/{}.git", GITHUB_REPO);
-        let output = std::process::Command::new("git")
+        let mut clone_cmd = std::process::Command::new("git");
+        clone_cmd
             .args([
                 "clone", "--depth", "1", "--branch", "main", &clone_url, "rayu",
             ])
-            .current_dir(&build_dir)
-            .output()
-            .context("Failed to run git clone")?;
+            .current_dir(&build_dir);
+        crate::platform::apply_no_console_window(&mut clone_cmd);
+        let output = clone_cmd.output().context("Failed to run git clone")?;
 
         if !output.status.success() {
             anyhow::bail!(

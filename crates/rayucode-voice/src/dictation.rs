@@ -30,23 +30,69 @@ pub async fn run_configured() -> Result<DictationRun> {
 }
 
 pub async fn run_command(command: &str, timeout_secs: u64) -> Result<String> {
-    let mut child = shell_command(command);
-    child.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut cmd = shell_command(command);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // On Windows, leave `kill_on_drop` off so timeout/cancel cleanup can walk
+    // `cmd.exe`'s live child tree with `taskkill /T /F` before the shell exits.
+    #[cfg(not(windows))]
+    cmd.kill_on_drop(true);
 
-    let child = child
+    let child = cmd
         .spawn()
         .with_context(|| format!("failed to start `{}`", command))?;
+    #[cfg(windows)]
+    struct WindowsDictationTreeGuard(Option<u32>);
+    #[cfg(windows)]
+    impl Drop for WindowsDictationTreeGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                if std::thread::Builder::new()
+                    .name("rayu-voice-kill-tree".to_string())
+                    .spawn(move || {
+                        let _ = rayucode_base::platform::signal_detached_process_group(pid, 0);
+                    })
+                    .is_err()
+                {
+                    let _ = rayucode_base::platform::signal_detached_process_group(pid, 0);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    let mut tree_guard = WindowsDictationTreeGuard(child.id());
 
     let output = if timeout_secs == 0 {
-        child
+        let out = child
             .wait_with_output()
             .await
-            .context("failed to wait for dictation command")?
+            .context("failed to wait for dictation command")?;
+        #[cfg(windows)]
+        {
+            tree_guard.0 = None;
+        }
+        out
     } else {
-        timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-            .await
-            .with_context(|| format!("dictation command timed out after {}s", timeout_secs))?
-            .context("failed to wait for dictation command")?
+        match timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
+            Ok(result) => {
+                #[cfg(windows)]
+                {
+                    tree_guard.0 = None;
+                }
+                result.context("failed to wait for dictation command")?
+            }
+            Err(_) => {
+                #[cfg(windows)]
+                if let Some(pid) = tree_guard.0.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = rayucode_base::platform::signal_detached_process_group(pid, 0);
+                    })
+                    .await;
+                }
+                anyhow::bail!("dictation command timed out after {}s", timeout_secs);
+            }
+        }
     };
 
     if !output.status.success() {
@@ -661,9 +707,7 @@ fn parse_ppid(status: &str) -> Option<u32> {
 fn shell_command(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
-        let mut cmd = tokio::process::Command::new("cmd");
-        cmd.arg("/C").arg(command);
-        cmd
+        rayucode_base::platform::build_windows_cmd_shell_tokio(command)
     }
 
     #[cfg(not(windows))]

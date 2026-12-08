@@ -37,10 +37,10 @@ fn gh_cli_token() -> Option<String> {
     if !crate::auth::command_exists("gh") {
         return None;
     }
-    let output = std::process::Command::new("gh")
-        .args(["auth", "token"])
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("gh");
+    cmd.args(["auth", "token"]);
+    crate::platform::apply_no_console_window(&mut cmd);
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }

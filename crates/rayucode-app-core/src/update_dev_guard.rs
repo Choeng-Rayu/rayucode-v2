@@ -87,6 +87,7 @@ fn local_comparison(repo: &Path, release_tag: &str, current_hash: &str) -> Optio
 fn git(repo: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(repo).env("GIT_NO_REPLACE_OBJECTS", "1");
+    crate::platform::apply_no_console_window(&mut command);
     command
 }
 

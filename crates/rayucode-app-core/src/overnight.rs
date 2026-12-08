@@ -703,9 +703,10 @@ pub fn gather_git_snapshot(working_dir: Option<&Path>) -> GitSnapshot {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(dir);
+    crate::platform::apply_no_console_window(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|err| format!("failed to run git {}: {}", args.join(" "), err))?;
     if output.status.success() {

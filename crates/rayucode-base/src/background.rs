@@ -1555,7 +1555,10 @@ impl BackgroundTaskManager {
                 }
                 #[cfg(windows)]
                 {
-                    let _ = crate::platform::signal_detached_process_group(pid, 0);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::platform::signal_detached_process_group(pid, 0);
+                    })
+                    .await;
                 }
 
                 let completed_at = Utc::now();

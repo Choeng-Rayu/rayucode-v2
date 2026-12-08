@@ -94,17 +94,19 @@ pub(super) fn register_windows_native_host_manifest(
 ) -> Result<()> {
     for root in kind.windows_native_host_registry_roots() {
         let key = format!(r"{}\{}", root, NATIVE_HOST_NAME);
-        let output = std::process::Command::new("reg")
-            .args([
-                "add",
-                &key,
-                "/ve",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &manifest_path.to_string_lossy(),
-                "/f",
-            ])
+        let mut cmd = std::process::Command::new("reg");
+        cmd.args([
+            "add",
+            &key,
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &manifest_path.to_string_lossy(),
+            "/f",
+        ]);
+        crate::platform::apply_no_console_window(&mut cmd);
+        let output = cmd
             .output()
             .context("Failed to register the native messaging host in the Windows registry")?;
         if !output.status.success() {
