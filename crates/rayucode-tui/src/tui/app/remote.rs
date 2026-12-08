@@ -573,126 +573,127 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
         }
     }
 
-    if app
+    let queue_dispatch_ready = app
         .remote_queue_retry_not_before
-        .is_some_and(|deadline| Instant::now() < deadline)
-    {
-        return needs_redraw;
+        .is_none_or(|deadline| Instant::now() >= deadline);
+    if queue_dispatch_ready {
+        app.remote_queue_retry_not_before = None;
     }
-    app.remote_queue_retry_not_before = None;
 
     // Esc redirect hold. On timeout this arms pending_queued_dispatch, which
     // the next check hands to the normal follow-up path.
     let holding_for_interrupt = app.awaiting_remote_interrupt_ack();
-    if holding_for_interrupt || app.pending_queued_dispatch {
-        return needs_redraw;
-    }
 
     // After a reload `is_processing` stays false until the History bootstrap
     // reports whether the server is still mid-turn. Dispatching queued work
     // before then would inject follow-ups into the still-running turn.
-    if !remote.has_loaded_history() {
-        return needs_redraw;
-    }
-
-    if !app.is_processing && !app.queued_commands.is_empty() {
-        // Commands queued with Ctrl+Enter run before queued prompts. Hand them
-        // to the follow-up dispatcher, which runs them one at a time.
-        app.pending_queued_dispatch = true;
-        needs_redraw = true;
-    } else if !app.is_processing
-        && !app.queued_messages.is_empty()
-        && !app.reload_recovery_blocks_queue()
+    // Keep the watchdogs and background-reload checks below outside this guard
+    // so `recover_stuck_remote_history` can actually fire when History stalls.
+    if queue_dispatch_ready
+        && !holding_for_interrupt
+        && !app.pending_queued_dispatch
+        && remote.has_loaded_history()
     {
-        let mut queued_messages = std::mem::take(&mut app.queued_messages);
-        super::commands::drop_stale_incomplete_todo_pokes(app, &mut queued_messages);
-        let hidden_reminders = std::mem::take(&mut app.hidden_queued_system_messages);
-        let (messages, reminder, display_system_messages) =
-            super::helpers::partition_queued_messages(queued_messages, hidden_reminders);
-        let combined = messages.join("\n\n");
-        let auto_retry = reminder.is_some() && messages.is_empty();
-        crate::logging::info(&format!(
-            "Sending queued continuation message ({} chars)",
-            combined.len()
-        ));
-        for msg in display_system_messages {
-            app.push_display_message(DisplayMessage::system(msg));
-        }
-        for msg in &messages {
-            // Synthetic continuations are for the model, not user prompts.
-            let display = match crate::todo::auto_poke_display_summary(msg) {
-                Some(summary) => DisplayMessage::system(summary.to_string()),
-                None => DisplayMessage::user(msg.clone()),
-            };
-            app.push_display_message(display);
-        }
-        if messages.is_empty() && reminder.is_none() {
-            return true;
-        }
-        if begin_remote_send(
-            app,
-            remote,
-            combined.clone(),
-            vec![],
-            true,
-            reminder.clone(),
-            auto_retry,
-            0,
-        )
-        .await
-        .is_err()
+        if !app.is_processing && !app.queued_commands.is_empty() {
+            // Commands queued with Ctrl+Enter run before queued prompts. Hand them
+            // to the follow-up dispatcher, which runs them one at a time.
+            app.pending_queued_dispatch = true;
+            needs_redraw = true;
+        } else if !app.is_processing
+            && !app.queued_messages.is_empty()
+            && !app.reload_recovery_blocks_queue()
         {
-            // The send never reached the server (e.g. the socket died under a
-            // reload handoff). Dropping the dequeued messages here would lose
-            // them permanently (issue #391); put them back so the queue
-            // re-dispatches after reconnect.
-            crate::logging::error(
-                "Failed to send queued continuation message; restoring it to the queue",
-            );
-            if let Some(reminder) = reminder {
-                app.hidden_queued_system_messages.insert(0, reminder);
+            let mut queued_messages = std::mem::take(&mut app.queued_messages);
+            super::commands::drop_stale_incomplete_todo_pokes(app, &mut queued_messages);
+            let hidden_reminders = std::mem::take(&mut app.hidden_queued_system_messages);
+            let (messages, reminder, display_system_messages) =
+                super::helpers::partition_queued_messages(queued_messages, hidden_reminders);
+            let combined = messages.join("\n\n");
+            let auto_retry = reminder.is_some() && messages.is_empty();
+            crate::logging::info(&format!(
+                "Sending queued continuation message ({} chars)",
+                combined.len()
+            ));
+            for msg in display_system_messages {
+                app.push_display_message(DisplayMessage::system(msg));
             }
-            if !combined.is_empty() {
-                app.queued_messages.insert(0, combined);
+            for msg in &messages {
+                // Synthetic continuations are for the model, not user prompts.
+                let display = match crate::todo::auto_poke_display_summary(msg) {
+                    Some(summary) => DisplayMessage::system(summary.to_string()),
+                    None => DisplayMessage::user(msg.clone()),
+                };
+                app.push_display_message(display);
             }
+            if !messages.is_empty() || reminder.is_some() {
+                if begin_remote_send(
+                    app,
+                    remote,
+                    combined.clone(),
+                    vec![],
+                    true,
+                    reminder.clone(),
+                    auto_retry,
+                    0,
+                )
+                .await
+                .is_err()
+                {
+                    // The send never reached the server (e.g. the socket died under a
+                    // reload handoff). Dropping the dequeued messages here would lose
+                    // them permanently (issue #391); put them back so the queue
+                    // re-dispatches after reconnect.
+                    crate::logging::error(
+                        "Failed to send queued continuation message; restoring it to the queue",
+                    );
+                    if let Some(reminder) = reminder {
+                        app.hidden_queued_system_messages.insert(0, reminder);
+                    }
+                    if !combined.is_empty() {
+                        app.queued_messages.insert(0, combined);
+                    }
+                }
+            }
+            needs_redraw = true;
         }
-        needs_redraw = true;
-    }
 
-    if !app.is_processing && !app.hidden_queued_system_messages.is_empty() {
-        let reminders = std::mem::take(&mut app.hidden_queued_system_messages);
-        app.reload_recovery_dispatch_pending = false;
-        let combined = reminders.join("\n\n");
-        crate::logging::info(&format!(
-            "Sending hidden continuation reminder ({} chars)",
-            combined.len()
-        ));
-        if begin_remote_send(
-            app,
-            remote,
-            String::new(),
-            vec![],
-            true,
-            Some(combined.clone()),
-            true,
-            0,
-        )
-        .await
-        .is_err()
-        {
-            crate::logging::error(
-                "Failed to send hidden continuation reminder; restoring it to the queue",
-            );
-            if !combined.is_empty() {
-                app.hidden_queued_system_messages.insert(0, combined);
+        if !app.is_processing && !app.hidden_queued_system_messages.is_empty() {
+            let reminders = std::mem::take(&mut app.hidden_queued_system_messages);
+            app.reload_recovery_dispatch_pending = false;
+            let combined = reminders.join("\n\n");
+            crate::logging::info(&format!(
+                "Sending hidden continuation reminder ({} chars)",
+                combined.len()
+            ));
+            if begin_remote_send(
+                app,
+                remote,
+                String::new(),
+                vec![],
+                true,
+                Some(combined.clone()),
+                true,
+                0,
+            )
+            .await
+            .is_err()
+            {
+                crate::logging::error(
+                    "Failed to send hidden continuation reminder; restoring it to the queue",
+                );
+                if !combined.is_empty() {
+                    app.hidden_queued_system_messages.insert(0, combined);
+                }
             }
+            needs_redraw = true;
         }
-        needs_redraw = true;
     }
 
     detect_and_cancel_stall(app, remote).await;
     needs_redraw |= recover_stuck_remote_history(app, remote).await;
-    needs_redraw |= detect_starved_queued_followup(app);
+    if remote.has_loaded_history() {
+        needs_redraw |= detect_starved_queued_followup(app);
+    }
     needs_redraw |= app.maybe_finish_background_client_reload();
     needs_redraw |= app.maybe_hot_reload_onto_new_binary();
     needs_redraw
@@ -1783,6 +1784,7 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
         // stop hammering the server (which would otherwise flicker the UI).
         const MAX_AUTO_SERVER_RELOADS: u32 = 3;
         if app.server_auto_reload_attempts >= MAX_AUTO_SERVER_RELOADS {
+            app.reloading_stale_server_to_match_client = false;
             crate::logging::warn(&format!(
                 "Suppressing server auto-reload after {} attempts; server keeps reporting an update (possible reload loop, issue #277)",
                 app.server_auto_reload_attempts
@@ -1795,6 +1797,7 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
             app.server_auto_reload_attempts += 1;
             app.append_reload_message("Reloading server with newer binary...");
             if let Err(err) = remote.reload().await {
+                app.reloading_stale_server_to_match_client = false;
                 app.push_display_message(DisplayMessage::error(format!(
                     "Failed to auto-reload server: {}. Use `/reload` to retry.",
                     err
@@ -1803,6 +1806,7 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
             }
         }
     } else {
+        app.reloading_stale_server_to_match_client = false;
         app.push_display_message(DisplayMessage::system(
             "ℹ Newer server binary detected. Auto-reload is disabled by `display.auto_server_reload = false`. Use `/reload` manually when you're ready.".to_string(),
         ));

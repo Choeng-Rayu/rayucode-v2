@@ -489,6 +489,8 @@ pub(in crate::tui::app) async fn connect_with_retry(
 
     let client_has_local_history = !crate::tui::is_ssh_remote()
         && session_to_resume.is_some()
+        && !app.reloading_stale_server_to_match_client
+        && app.remote_session_id.is_some()
         && !app.display_messages().is_empty();
     let history_base =
         session_to_resume.and_then(|session_id| app.take_history_base_for_subscribe(session_id));
@@ -745,8 +747,11 @@ pub(in crate::tui::app) async fn handle_post_connect<B: ratatui::backend::Backen
             app.reload_info.push(ctx.reconnect_notice_line());
         }
 
+        let reloaded_stale_server_for_self =
+            std::mem::take(&mut app.reloading_stale_server_to_match_client);
         let must_reload_client = !crate::tui::is_ssh_remote()
-            && (state.server_reload_in_progress || app.has_newer_binary());
+            && (app.has_newer_binary()
+                || (state.server_reload_in_progress && !reloaded_stale_server_for_self));
 
         if must_reload_client {
             app.push_display_message(DisplayMessage::system(

@@ -23,8 +23,8 @@ use super::client_lightweight_control::{
     parse_swarm_spawn_mode,
 };
 use super::client_session::{
-    handle_clear_session, handle_reload, handle_resume_session,
-    handle_resume_session_with_switch_hook, handle_subscribe,
+    apply_or_defer_subscribe_selfdev, apply_or_defer_subscribe_working_dir, handle_clear_session,
+    handle_reload, handle_resume_session, handle_resume_session_with_switch_hook, handle_subscribe,
 };
 use super::client_state::{
     handle_get_compacted_history, handle_get_history, handle_get_history_page,
@@ -2911,14 +2911,71 @@ pub(super) async fn handle_client(
                         skip_idle_reconnect_grace = true;
                         break;
                     } else {
+                        // The requested resume target is absent from both disk
+                        // and live memory (e.g. an unsaved empty session that
+                        // lived only in the old server before an update reload).
+                        // Target-aware Subscribe callers skip sending a separate
+                        // `Request::GetHistory`, relying on Subscribe to emit
+                        // `ServerEvent::History`. Send History for the fallback
+                        // fresh session BEFORE `handle_subscribe` queues
+                        // `SessionId` and `Done` so clients adopt the new
+                        // session immediately instead of stalling forever on
+                        // `!has_loaded_history()`.
+                        crate::logging::warn(&format!(
+                            "Target-aware subscribe could not find session '{}' on disk or in live sessions; falling back to fresh session '{}' and sending bootstrap History",
+                            target_session_id, client_session_id
+                        ));
                         if provisional_session {
                             agent.lock().await.activate_concurrency_tracking();
+                        }
+                        // Bind working_dir, selfdev, and project-local MCP tools
+                        // before building bootstrap History so the fallback
+                        // session's History carries the project's real skills,
+                        // working dir, and MCP servers while still arriving
+                        // before `handle_subscribe` queues `SessionId` and `Done`.
+                        if let Some(ref dir) = subscribe_working_dir {
+                            apply_or_defer_subscribe_working_dir(&agent, dir, &client_session_id);
+                        }
+                        if client_selfdev || matches!(selfdev, Some(true)) {
+                            client_selfdev = true;
+                            apply_or_defer_subscribe_selfdev(&agent, &client_session_id);
+                            registry.register_selfdev_tools().await;
+                        }
+                        registry
+                            .register_mcp_tools_for_dir(
+                                Some(client_event_tx.clone()),
+                                Some(Arc::clone(&mcp_pool)),
+                                Some(client_session_id.clone()),
+                                subscribe_working_dir.as_ref().map(std::path::PathBuf::from),
+                            )
+                            .await;
+                        if handle_get_history(
+                            id,
+                            &client_session_id,
+                            client_is_processing,
+                            &agent,
+                            &provider,
+                            &sessions,
+                            &client_connections,
+                            &client_count,
+                            &writer,
+                            &server_name,
+                            &server_icon,
+                            None,
+                            supports_pdf_panels,
+                            supports_turn_identity,
+                            None,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
                         }
                         handle_subscribe(
                             id,
                             subscribe_working_dir,
                             selfdev,
-                            true,
+                            false,
                             &mut client_selfdev,
                             &client_session_id,
                             &client_connection_id,
@@ -2941,6 +2998,31 @@ pub(super) async fn handle_client(
                             &soft_interrupt_queues,
                         )
                         .await;
+                        if supports_permissions {
+                            let effective_mode = permission_client.mode_for(&client_session_id);
+                            if effective_mode == crate::protocol::PermissionMode::Orchestrator {
+                                swarm_enabled = true;
+                                let _ = ensure_orchestrator_swarm_enrollment(
+                                    &client_session_id,
+                                    &swarm_members,
+                                    &swarms_by_id,
+                                    &swarm_coordinators,
+                                    &swarm_plans,
+                                )
+                                .await;
+                            }
+                            if requested_default_permission_mode.is_some()
+                                || crate::tool::permission_modes::mode(&client_session_id).is_some()
+                            {
+                                let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                                    session_id: client_session_id.clone(),
+                                    mode: effective_mode,
+                                });
+                            }
+                        }
+                        if let Some(snapshot) = try_available_models_snapshot(&agent).await {
+                            last_available_models_snapshot = Some(snapshot);
+                        }
                     }
                 } else {
                     if provisional_session {

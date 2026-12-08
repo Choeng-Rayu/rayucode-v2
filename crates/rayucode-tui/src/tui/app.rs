@@ -1384,6 +1384,11 @@ pub struct App {
     remote_server_has_update: Option<bool>,
     // Auto-reload server when stale (set on first connect if server_has_update)
     pending_server_reload: bool,
+    // Set when this client is already running a newer release than the server
+    // and requested a server reload purely so the server catches up. Once the
+    // server finishes reloading, this client does not need a redundant second
+    // re-exec unless an even newer binary appeared on disk in the meantime.
+    reloading_stale_server_to_match_client: bool,
     // Real session id captured from a History event whose payload we deferred
     // because of a server/runtime version mismatch. The deferral returns before
     // `remote_session_id` is assigned, so without stashing the id here the

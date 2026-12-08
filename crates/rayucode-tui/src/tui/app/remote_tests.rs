@@ -1408,6 +1408,115 @@ fn remote_history_watchdog_advises_restart_after_giving_up() {
     assert_eq!(app.display_messages().len(), before + 1);
 }
 
+/// Regression: `handle_tick` previously had an early `if !remote.has_loaded_history() { return; }`
+/// before calling `recover_stuck_remote_history`, making the watchdog 100% unreachable dead code.
+/// Calling `handle_tick` directly must fire the watchdog while still holding queued follow-ups
+/// and without tripping `detect_starved_queued_followup`.
+#[test]
+fn handle_tick_fires_remote_history_watchdog_before_history_loads() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncBufReadExt;
+
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_session_id = Some("session_stuck_tick".to_string());
+    app.remote_history_wait_started = Instant::now().checked_sub(Duration::from_secs(60));
+    app.queued_messages
+        .push("do not dispatch before history".to_string());
+    app.queued_followup_starved_since = Instant::now().checked_sub(Duration::from_secs(600));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut line = String::new();
+    let redraw = rt.block_on(async {
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+        assert!(!remote.has_loaded_history());
+        let peer = remote
+            .take_dummy_peer()
+            .expect("dummy remote should retain peer stream");
+        let (reader, _writer) = peer.into_split();
+        let mut reader = tokio::io::BufReader::new(reader);
+
+        let redraw = super::handle_tick(&mut app, &mut remote).await;
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("handle_tick must reach recover_stuck_remote_history")
+            .expect("read request");
+        redraw
+    });
+
+    assert!(redraw);
+    assert_eq!(app.remote_history_recovery_attempts, 1);
+    assert!(
+        matches!(
+            serde_json::from_str::<crate::protocol::Request>(&line).expect("deserialize"),
+            crate::protocol::Request::GetHistory { .. }
+        ),
+        "handle_tick should emit GetHistory via watchdog, got: {line}"
+    );
+    assert_eq!(
+        app.queued_messages,
+        vec!["do not dispatch before history".to_string()],
+        "queued messages must still wait for History"
+    );
+    assert!(
+        !app.pending_queued_dispatch,
+        "detect_starved_queued_followup must not arm before History loads"
+    );
+}
+
+/// Regression: `/clear` completes via `SessionId` + `Done` without a `History`
+/// event. Its `Done` must unblock `has_loaded_history()` and trigger a redraw
+/// even on scoped connections so prompts work immediately without `/resume`.
+#[test]
+fn clear_completion_unblocks_remote_history_gate_and_requests_redraw() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_turn_fence.bootstrap(
+        "ses_old_unsaved".to_string(),
+        "gen-1".to_string(),
+        0,
+        None,
+    );
+    app.begin_remote_history_wait();
+    app.set_remote_startup_phase(super::super::RemoteStartupPhase::LoadingSession);
+    app.pending_reload_session_id = Some("ses_old_unsaved".to_string());
+    app.pending_reload_reconnect_status = Some(
+        super::super::PendingReloadReconnectStatus::AwaitingHistory {
+            session_id: Some("ses_old_unsaved".to_string()),
+        },
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    assert!(!remote.has_loaded_history());
+
+    let clear_id = rt.block_on(remote.clear()).expect("send clear");
+    app.handle_server_event(
+        crate::protocol::ServerEvent::SessionId {
+            session_id: "ses_fresh_after_clear".to_string(),
+        },
+        &mut remote,
+    );
+    let redraw = app.handle_server_event(
+        crate::protocol::ServerEvent::Done { id: clear_id },
+        &mut remote,
+    );
+
+    assert!(redraw, "clear completion must request immediate redraw");
+    assert!(
+        remote.has_loaded_history(),
+        "/clear completion must mark remote history loaded"
+    );
+    assert!(app.remote_history_wait_started.is_none());
+    assert!(app.pending_reload_session_id.is_none());
+    assert!(app.pending_reload_reconnect_status.is_none());
+    assert_eq!(
+        app.remote_session_id.as_deref(),
+        Some("ses_fresh_after_clear")
+    );
+}
+
 /// Regression for issue #427: picking an effort-variant model row (e.g.
 /// "gpt-5.5 (high)") in remote mode must forward the chosen effort to the
 /// server after the model-switch request. Previously the effort was applied

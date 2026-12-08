@@ -534,7 +534,7 @@ fn log_ignored_subscribe_working_dir(session_id: &str, current: &str, reported: 
     ));
 }
 
-fn apply_or_defer_subscribe_working_dir(
+pub(super) fn apply_or_defer_subscribe_working_dir(
     agent: &Arc<Mutex<Agent>>,
     working_dir: &str,
     session_id: &str,
@@ -592,7 +592,7 @@ fn apply_or_defer_subscribe_working_dir(
     });
 }
 
-fn apply_or_defer_subscribe_selfdev(agent: &Arc<Mutex<Agent>>, session_id: &str) {
+pub(super) fn apply_or_defer_subscribe_selfdev(agent: &Arc<Mutex<Agent>>, session_id: &str) {
     if let Ok(mut agent_guard) = agent.try_lock() {
         if !agent_guard.is_canary() {
             agent_guard.set_canary("self-dev");

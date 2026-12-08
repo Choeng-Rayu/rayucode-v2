@@ -1791,3 +1791,197 @@ async fn telegram_socket_rejects_missing_session_fans_out_set_route_and_restores
         .unwrap()
         .unwrap();
 }
+
+/// Regression test for post-reload missing-session Subscribe deadlock:
+/// When auto-update reloads a client whose previous idle session was never
+/// persisted to disk, the re-execed client sends a target-aware `Subscribe`
+/// with `target_session_id: Some(missing_id)` and does NOT send a separate
+/// `GetHistory`. The server must fall back to a fresh session, bind its
+/// `working_dir`, send bootstrap `ServerEvent::History` BEFORE `Done`, emit
+/// `PermissionModeChanged`, and immediately accept prompts on that session.
+#[tokio::test]
+async fn target_aware_subscribe_missing_session_sends_bootstrap_history_and_accepts_messages() {
+    let _lock = crate::storage::lock_test_env();
+    let home = IsolatedReloadRecoveryEnv::new();
+    let provider_template: Arc<dyn Provider> = Arc::new(TerminalSocketProvider {
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+        ..Default::default()
+    });
+
+    let sessions: SessionAgents =
+        Arc::new(crate::server::SessionManager::from_agents(HashMap::new()));
+    let global_session_id = Arc::new(RwLock::new(String::new()));
+    let client_count = Arc::new(RwLock::new(0usize));
+    let client_connections = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_members = Arc::new(RwLock::new(HashMap::new()));
+    let swarms_by_id = Arc::new(RwLock::new(HashMap::new()));
+    let shared_context = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_plans = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_coordinators = Arc::new(RwLock::new(HashMap::new()));
+    let file_touch = FileTouchService::new();
+    let channel_subscriptions = Arc::new(RwLock::new(HashMap::new()));
+    let channel_subscriptions_by_session = Arc::new(RwLock::new(HashMap::new()));
+    let client_debug_state = Arc::new(RwLock::new(ClientDebugState::default()));
+    let (debug_response_tx, _) = broadcast::channel(8);
+    let event_history = Arc::new(RwLock::new(std::collections::VecDeque::new()));
+    let event_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (swarm_event_tx, _) = broadcast::channel(8);
+    let (global_event_tx, _) = broadcast::channel(8);
+    let global_is_processing = Arc::new(RwLock::new(false));
+    let shutdown_signals = Arc::new(RwLock::new(HashMap::new()));
+    let soft_interrupt_queues: SessionInterruptQueues = Arc::new(RwLock::new(HashMap::new()));
+    let mcp_pool = Arc::new(crate::mcp::SharedMcpPool::from_default_config());
+
+    let (server_stream, client_stream) = crate::transport::Stream::pair().expect("socket pair");
+    let server_task = tokio::spawn(handle_client(
+        server_stream,
+        Arc::clone(&sessions),
+        global_event_tx,
+        provider_template,
+        global_is_processing,
+        global_session_id,
+        client_count,
+        Arc::clone(&client_connections),
+        swarm_members,
+        swarms_by_id,
+        shared_context,
+        swarm_plans,
+        swarm_coordinators,
+        file_touch,
+        channel_subscriptions,
+        channel_subscriptions_by_session,
+        client_debug_state,
+        debug_response_tx,
+        event_history,
+        event_counter,
+        swarm_event_tx,
+        "rayu-test".to_string(),
+        "🧪".to_string(),
+        mcp_pool,
+        shutdown_signals,
+        soft_interrupt_queues,
+        AwaitMembersRuntime::default(),
+        SwarmMutationRuntime::default(),
+    ));
+
+    let (client_reader, mut client_writer) = client_stream.into_split();
+    let mut client_reader = BufReader::new(client_reader);
+
+    use serde_json::json;
+    let missing_id = "session_unsaved_before_update_reload";
+    let sub = json!({
+        "type": "subscribe",
+        "id": 1,
+        "working_dir": home._home.path(),
+        "target_session_id": missing_id,
+        "supports_turn_identity": true,
+        "supports_permissions": true,
+        "default_permission_mode": "plan",
+    });
+    client_writer
+        .write_all(format!("{sub}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut history_session_id: Option<String> = None;
+    let mut bound_session_id: Option<String> = None;
+    let mut saw_permission_mode = false;
+    let mut saw_done_before_history = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut line = String::new();
+            assert!(client_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::History {
+                    id: 1, session_id, ..
+                } => {
+                    history_session_id = Some(session_id);
+                }
+                ServerEvent::SessionId { session_id } => {
+                    bound_session_id = Some(session_id);
+                }
+                ServerEvent::PermissionModeChanged { mode, .. }
+                    if mode == crate::protocol::PermissionMode::Plan =>
+                {
+                    saw_permission_mode = true;
+                }
+                ServerEvent::Done { id: 1 } => {
+                    if history_session_id.is_none() {
+                        saw_done_before_history = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("subscribe should complete with History + Done");
+
+    let fallback_id = history_session_id.expect(
+        "missing-target Subscribe must emit bootstrap ServerEvent::History for fallback session",
+    );
+    assert!(
+        !saw_done_before_history,
+        "ServerEvent::History must arrive before Subscribe Done"
+    );
+    assert_ne!(
+        fallback_id, missing_id,
+        "fallback session must have a fresh session id"
+    );
+    assert_eq!(bound_session_id.as_deref(), Some(fallback_id.as_str()));
+
+    // PermissionModeChanged is queued right after handle_subscribe; drain it if
+    // it arrived after Done on the channel, then send an interactive prompt.
+    let msg = json!({"type": "message", "id": 2, "content": "hello after auto-update reload"});
+    client_writer
+        .write_all(format!("{msg}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut saw_text = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut line = String::new();
+            assert!(client_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::PermissionModeChanged { mode, .. }
+                    if mode == crate::protocol::PermissionMode::Plan =>
+                {
+                    saw_permission_mode = true;
+                }
+                ServerEvent::TurnEvent { identity, event } => {
+                    assert!(identity.turn_id > 0);
+                    match *event {
+                        ServerEvent::TextDelta { text } if text.contains("completed") => {
+                            saw_text = true;
+                        }
+                        ServerEvent::Done { id: 2 } => break,
+                        _ => {}
+                    }
+                }
+                ServerEvent::TextDelta { text } if text.contains("completed") => {
+                    saw_text = true;
+                }
+                ServerEvent::Done { id: 2 } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("prompt after missing-target Subscribe fallback should complete");
+    assert!(saw_text, "assistant response must stream on fallback session");
+    assert!(
+        saw_permission_mode,
+        "requested permission mode must apply to fallback session"
+    );
+
+    drop(client_writer);
+    drop(client_reader);
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server task shutdown")
+        .unwrap()
+        .unwrap();
+}

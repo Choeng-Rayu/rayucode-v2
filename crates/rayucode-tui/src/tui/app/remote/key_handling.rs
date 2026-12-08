@@ -1219,6 +1219,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             remote.clear().await?;
             app.clear_provider_messages();
             app.clear_display_messages();
+            app.pending_prompt_before_history = None;
             app.queued_messages.clear();
             app.queued_commands.clear();
             app.pasted_contents.clear();

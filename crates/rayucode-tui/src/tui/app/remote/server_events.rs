@@ -424,12 +424,26 @@ pub(in crate::tui::app) fn handle_server_event(
     // Unscoped control errors belong to specific client requests (rewind, split,
     // clear, feature/model/session controls) and must surface cleanly without
     // disturbing any active scoped turn or falling into prompt-retry handlers.
+    let mut clear_completed = false;
     if terminal && identity.is_none() {
         if let ServerEvent::Done { id } = &event {
             remote.finish_split_request(*id);
             remote.finish_subagent_request(*id);
+            if remote.finish_clear_request(*id) {
+                // `/clear` replaces the session with a brand-new empty session
+                // via `SessionId` + `Done` (no `History` frame). Unblock the
+                // history gate so the new session accepts prompts immediately
+                // even if the prior connection had not yet received History.
+                remote.mark_history_loaded();
+                app.clear_remote_history_wait();
+                app.clear_remote_startup_phase();
+                app.pending_reload_reconnect_status = None;
+                app.pending_reload_session_id = None;
+                clear_completed = true;
+            }
             remote.finish_control_request(*id);
         } else if let ServerEvent::Error { id, message, .. } = &event {
+            remote.finish_clear_request(*id);
             if app.pending_agent_model_request_id == Some(*id) {
                 return handle_server_event_inner(app, event, remote);
             }
@@ -529,9 +543,9 @@ pub(in crate::tui::app) fn handle_server_event(
                 return true;
             }
         }
-        return false;
+        return clear_completed;
     }
-    let redraw = handle_server_event_inner(app, event, remote);
+    let redraw = handle_server_event_inner(app, event, remote) || clear_completed;
     if let Some(identity) = identity
         && terminal
     {
@@ -1912,6 +1926,16 @@ fn handle_server_event_inner(
             true
         }
         ServerEvent::SessionId { session_id } => {
+            if !remote.has_loaded_history() && app.reloading_stale_server_to_match_client {
+                // History was intentionally deferred while reloading an older
+                // server. Do not stamp `remote_session_id` from the stale
+                // server's SessionId frame; only remember it as a fallback
+                // reload target if none was captured yet.
+                if !session_id.is_empty() && app.pending_reload_session_id.is_none() {
+                    app.pending_reload_session_id = Some(session_id);
+                }
+                return false;
+            }
             let prev_session_id = app.remote_session_id.clone();
             let prev_custom_title = app.session.custom_title.clone();
             let session_changed = prev_session_id.as_deref() != Some(session_id.as_str());
@@ -2157,6 +2181,7 @@ fn handle_server_event_inner(
                 app.remote_server_icon = server_icon.clone();
                 app.remote_server_has_update = server_has_update;
                 app.pending_server_reload = true;
+                app.reloading_stale_server_to_match_client = client_detected_stale;
                 // Remember the session the server told us about *before* bailing
                 // out. We deliberately return below without assigning
                 // `app.remote_session_id` (history stays deferred until after the
@@ -2217,6 +2242,8 @@ fn handle_server_event_inner(
             remote.set_session_id(session_id.clone());
             app.cloud_environment_session_changed(&session_id);
             app.remote_session_id = Some(session_id.clone());
+            let prev_pending_reload_session_id = app.pending_reload_session_id.take();
+            app.reloading_stale_server_to_match_client = false;
             history_laps.push(("pre_set_session", history_lap.elapsed().as_millis()));
             history_lap = Instant::now();
             crate::set_current_session(&session_id);
@@ -2728,16 +2755,26 @@ fn handle_server_event_inner(
             // instead of flashing for a moment and disappearing.
             app.reapply_pending_startup_notice_if_cleared();
 
-            let should_consume_pending_reload_status = match app
-                .pending_reload_reconnect_status
-                .as_ref()
-            {
-                Some(PendingReloadReconnectStatus::AwaitingHistory {
-                    session_id: Some(expected),
-                }) => expected == &session_id,
-                Some(PendingReloadReconnectStatus::AwaitingHistory { session_id: None }) => true,
-                _ => false,
-            };
+            let (should_consume_pending_reload_status, fell_back_from_missing_reload_session) =
+                match app.pending_reload_reconnect_status.as_ref() {
+                    Some(PendingReloadReconnectStatus::AwaitingHistory {
+                        session_id: Some(expected),
+                    }) if expected == &session_id => (true, false),
+                    Some(PendingReloadReconnectStatus::AwaitingHistory {
+                        session_id: Some(expected),
+                    }) if app.resume_session_id.as_deref() == Some(expected.as_str())
+                        || prev_session_id.as_deref() == Some(expected.as_str())
+                        || prev_pending_reload_session_id.as_deref() == Some(expected.as_str()) =>
+                    {
+                        // The previous unsaved session did not survive server
+                        // reload and the daemon attached a fresh session.
+                        (true, true)
+                    }
+                    Some(PendingReloadReconnectStatus::AwaitingHistory { session_id: None }) => {
+                        (true, false)
+                    }
+                    _ => (false, false),
+                };
             let pending_reload_reconnect_status = if should_consume_pending_reload_status {
                 app.pending_reload_reconnect_status.take()
             } else {
@@ -2771,15 +2808,19 @@ fn handle_server_event_inner(
                     ));
                 }
             } else if pending_reload_reconnect_status.is_some() {
-                let message = match was_interrupted {
-                    Some(false) => {
-                        "Reload complete - no continuation needed because the previous response had already finished."
-                    }
-                    Some(true) => {
-                        "Reload complete - no continuation queued because no recovery directive was available for the interrupted turn."
-                    }
-                    None => {
-                        "Reload complete - no continuation needed because the server did not report an interrupted turn."
+                let message = if fell_back_from_missing_reload_session {
+                    "Reload complete - attached to a fresh session."
+                } else {
+                    match was_interrupted {
+                        Some(false) => {
+                            "Reload complete - no continuation needed because the previous response had already finished."
+                        }
+                        Some(true) => {
+                            "Reload complete - no continuation queued because no recovery directive was available for the interrupted turn."
+                        }
+                        None => {
+                            "Reload complete - no continuation needed because the server did not report an interrupted turn."
+                        }
                     }
                 };
                 crate::logging::info(&format!(

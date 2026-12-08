@@ -1359,6 +1359,68 @@ fn test_handle_post_connect_requests_client_reload_after_server_reload_even_with
     }
 }
 
+#[test]
+fn test_handle_post_connect_skips_redundant_client_reload_after_stale_server_self_reload() {
+    use std::time::{Duration, SystemTime};
+
+    let mut app = create_test_app();
+    // Already running the latest binary (mtime newer than anything on disk).
+    app.client_binary_mtime = Some(SystemTime::now() + Duration::from_secs(3600));
+    app.reloading_stale_server_to_match_client = true;
+    let unique_session = format!("session_deferred_stale_{}", std::process::id());
+    app.pending_reload_session_id = Some(unique_session.clone());
+    assert_eq!(
+        app.reconnect_target_session_id().as_deref(),
+        Some(unique_session.as_str()),
+        "reconnect_target_session_id must preserve deferred stale-server session id"
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let mut terminal = ratatui::Terminal::new(backend).expect("failed to create terminal");
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+
+    // A stale server's SessionId arriving while History is deferred must NOT
+    // stamp `remote_session_id` (otherwise reconnect claims local_history=true
+    // based only on the stale-server system banner).
+    let sid_redraw = app.handle_server_event(
+        crate::protocol::ServerEvent::SessionId {
+            session_id: unique_session.clone(),
+        },
+        &mut remote,
+    );
+    assert!(!sid_redraw);
+    assert!(
+        app.remote_session_id.is_none(),
+        "stale server SessionId must not populate remote_session_id while reload is pending"
+    );
+
+    let mut state = super::remote::RemoteRunState {
+        reconnect_attempts: 1,
+        server_reload_in_progress: true,
+        ..Default::default()
+    };
+
+    let outcome = rt
+        .block_on(super::remote::handle_post_connect(
+            &mut app,
+            &mut terminal,
+            &mut remote,
+            &mut state,
+            Some(unique_session.as_str()),
+        ))
+        .expect("post connect should succeed");
+
+    assert!(
+        matches!(outcome, super::remote::PostConnectOutcome::Ready),
+        "already-updated client must NOT re-exec a second time after reloading an older server"
+    );
+    assert!(app.reload_requested.is_none());
+    assert!(!app.should_quit);
+    assert!(!app.reloading_stale_server_to_match_client);
+}
+
 include!("token_usage_streaming.rs");
 
 #[test]
