@@ -6,6 +6,9 @@
 //! before *any* picker, shortcut, or composer sees them. The async reader and
 //! synchronous burst drains share this filter, just like crossterm's reader.
 
+#[path = "terminal_events_paste_burst.rs"]
+mod paste_burst;
+
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use futures::Stream;
 use rayucode_tui_style::ThemeMode;
@@ -194,11 +197,22 @@ fn parse_background_report(body: &str) -> Option<ThemeMode> {
     })
 }
 
-#[derive(Default)]
 struct RuntimeTheme {
     reports: ColorReports,
+    paste_burst: paste_burst::PasteBurst,
     last_query: Option<Instant>,
     cache_query_at: Option<Instant>,
+}
+
+impl Default for RuntimeTheme {
+    fn default() -> Self {
+        Self {
+            reports: ColorReports::default(),
+            paste_burst: paste_burst::PasteBurst::for_platform(),
+            last_query: None,
+            cache_query_at: None,
+        }
+    }
 }
 
 fn runtime() -> &'static Mutex<RuntimeTheme> {
@@ -307,6 +321,34 @@ fn write_background_query(state: &mut RuntimeTheme, now: Instant, passthrough: b
     }
 }
 
+fn drain_reports_into_paste_burst(state: &mut RuntimeTheme, now: Instant) {
+    while let Some(event) = state.reports.ready.pop_front() {
+        state.paste_burst.push(event, now);
+    }
+}
+
+fn push_event(state: &mut RuntimeTheme, event: Event, now: Instant) {
+    if event == Event::FocusGained {
+        query_if_due(state, now, true);
+    }
+    state.reports.push(event, now);
+    drain_reports_into_paste_burst(state, now);
+}
+
+fn expire_filters(state: &mut RuntimeTheme, now: Instant) {
+    state.reports.expire(now);
+    drain_reports_into_paste_burst(state, now);
+    state.paste_burst.expire(now);
+}
+
+fn next_tick_deadline(state: &RuntimeTheme, now: Instant) -> tokio::time::Instant {
+    let mut deadline = now + PREFIX_TIMEOUT;
+    if let Some(paste_deadline) = state.paste_burst.next_deadline() {
+        deadline = deadline.min(paste_deadline);
+    }
+    tokio::time::Instant::from_std(deadline)
+}
+
 fn take_event(state: &mut RuntimeTheme) -> Option<Event> {
     if let Some(mode) = state.reports.mode.take()
         && super::theme_detect::auto_theme_enabled()
@@ -320,27 +362,50 @@ fn take_event(state: &mut RuntimeTheme) -> Option<Event> {
             return Some(Event::Resize(width, height));
         }
     }
-    state.reports.ready.pop_front()
+    state.paste_burst.pop_ready()
 }
 
-/// Nonblocking burst drain with the same report filter as [`EventStream`].
-/// Returning None means there is currently no user event, even if report bytes
-/// were consumed. The async reader will deliver any remaining report/replay.
+pub(super) const MAX_DRAINED_EVENTS_PER_WAKE: usize = 32;
+pub(super) const MAX_RAW_DRAIN_READS_PER_WAKE: usize = 256;
+
+/// Whether an event should count toward the per-wake input drain budget.
+/// On Windows, crossterm emits a `KeyEventKind::Release` for every character,
+/// which would otherwise cut the effective drain budget in half per frame.
+pub(super) fn counts_toward_drain_budget(event: &Event) -> bool {
+    !matches!(
+        event,
+        Event::Key(key) if key.kind == KeyEventKind::Release
+    )
+}
+
+/// Nonblocking burst drain with the same report and Windows paste-burst filters
+/// as [`EventStream`]. Returning None means there is currently no user event
+/// ready to emit (either none arrived, report bytes were consumed, or a
+/// Windows paste burst is still accumulating). The async reader will deliver
+/// any remaining report/replay or coalesced paste once its deadline fires.
 pub(super) fn try_read() -> io::Result<Option<Event>> {
     let mut state = runtime().lock().unwrap_or_else(|error| error.into_inner());
+    expire_filters(&mut state, Instant::now());
     if let Some(event) = take_event(&mut state) {
         return Ok(Some(event));
     }
-    for _ in 0..64 {
+    let mut reads = 0usize;
+    loop {
+        let limit = if state.paste_burst.is_confirmed() {
+            512
+        } else {
+            64
+        };
+        if reads >= limit {
+            break;
+        }
+        reads += 1;
         if !crossterm::event::poll(Duration::ZERO)? {
-            return Ok(None);
+            expire_filters(&mut state, Instant::now());
+            return Ok(take_event(&mut state));
         }
         let event = crossterm::event::read()?;
-        let now = Instant::now();
-        if event == Event::FocusGained {
-            query_if_due(&mut state, now, true);
-        }
-        state.reports.push(event, now);
+        push_event(&mut state, event, Instant::now());
         if let Some(event) = take_event(&mut state) {
             return Ok(Some(event));
         }
@@ -348,8 +413,9 @@ pub(super) fn try_read() -> io::Result<Option<Event>> {
     Ok(None)
 }
 
-/// Crossterm's event stream, with nonblocking periodic OSC 11 queries and report
-/// filtering. The timer is polled even during LLM output and tool execution.
+/// Crossterm's event stream, with nonblocking periodic OSC 11 queries, report
+/// filtering, and Windows paste-burst coalescing. The timer is polled even
+/// during LLM output and tool execution.
 pub(super) struct EventStream {
     inner: crossterm::event::EventStream,
     tick: Pin<Box<tokio::time::Sleep>>,
@@ -369,36 +435,66 @@ impl Stream for EventStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut state = runtime().lock().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
         // Poll the timer first so a continuously-ready stream of input cannot
-        // starve a theme refresh. It only writes a tiny query every five seconds.
+        // starve a theme refresh or a held paste-burst flush.
         if self.tick.as_mut().poll(cx).is_ready() {
-            let now = Instant::now();
-            state.reports.expire(now);
+            expire_filters(&mut state, now);
             query_if_due(&mut state, now, false);
-            self.tick
-                .as_mut()
-                .reset(tokio::time::Instant::now() + PREFIX_TIMEOUT);
+            self.tick.as_mut().reset(next_tick_deadline(&state, now));
             if self.tick.as_mut().poll(cx).is_ready() {
                 cx.waker().wake_by_ref();
             }
+        } else {
+            expire_filters(&mut state, now);
         }
         if let Some(event) = take_event(&mut state) {
             return Poll::Ready(Some(Ok(event)));
         }
-        // Bound the work per poll while draining the key-shaped color report.
-        for _ in 0..64 {
+        // Bound the work per poll while draining color reports or a Windows
+        // paste burst (higher cap during confirmed bursts so 30KB+ pastes drain
+        // quickly without frame redraws in between).
+        let mut reads = 0usize;
+        loop {
+            let limit = if state.paste_burst.is_confirmed() {
+                512
+            } else {
+                64
+            };
+            if reads >= limit {
+                break;
+            }
+            reads += 1;
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Ready(Some(Ok(event))) => {
-                    let now = Instant::now();
-                    if event == Event::FocusGained {
-                        query_if_due(&mut state, now, true);
-                    }
-                    state.reports.push(event, now);
+                    push_event(&mut state, event, Instant::now());
                     if let Some(event) = take_event(&mut state) {
                         return Poll::Ready(Some(Ok(event)));
                     }
                 }
-                other => return other,
+                Poll::Pending => {
+                    if let Some(deadline) = state.paste_burst.next_deadline() {
+                        let target = tokio::time::Instant::from_std(deadline);
+                        if target < self.tick.deadline() {
+                            self.tick.as_mut().reset(target);
+                            if self.tick.as_mut().poll(cx).is_ready() {
+                                expire_filters(&mut state, Instant::now());
+                                if let Some(event) = take_event(&mut state) {
+                                    return Poll::Ready(Some(Ok(event)));
+                                }
+                                cx.waker().wake_by_ref();
+                            }
+                        }
+                    }
+                    return Poll::Pending;
+                }
+                other => {
+                    state.paste_burst.flush_now();
+                    if let Some(event) = take_event(&mut state) {
+                        return Poll::Ready(Some(Ok(event)));
+                    }
+                    return other;
+                }
             }
         }
         cx.waker().wake_by_ref();
@@ -584,6 +680,59 @@ mod tests {
         ] {
             assert_eq!(parse_background_report(body), None, "{body}");
         }
+    }
+
+    #[test]
+    fn color_report_is_stripped_before_windows_paste_burst_filter() {
+        let now = Instant::now();
+        let mut state = RuntimeTheme {
+            reports: ColorReports::default(),
+            paste_burst: paste_burst::PasteBurst::new(true),
+            last_query: None,
+            cache_query_at: None,
+        };
+        // Feed an OSC 11 color report directly through the combined pipeline.
+        push_event(&mut state, key(']', KeyModifiers::ALT), now);
+        for ch in "11;rgb:ffff/ffff/ffff".chars() {
+            push_event(&mut state, key(ch, KeyModifiers::NONE), now);
+        }
+        push_event(&mut state, key('\\', KeyModifiers::ALT), now);
+        assert_eq!(state.reports.mode.take(), Some(ThemeMode::Light));
+        assert!(state.paste_burst.pop_ready().is_none());
+
+        // Followed immediately by a Windows multi-line paste.
+        let mut t = now + Duration::from_millis(5);
+        for ch in "hello\nworld".chars() {
+            let ev = if ch == '\n' {
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            } else {
+                key(ch, KeyModifiers::NONE)
+            };
+            push_event(&mut state, ev, t);
+            t += Duration::from_millis(1);
+        }
+        expire_filters(&mut state, t + paste_burst::PASTE_ACTIVE_IDLE_FLUSH);
+        assert_eq!(
+            state.paste_burst.pop_ready(),
+            Some(Event::Paste("hello\nworld".into()))
+        );
+    }
+
+    #[test]
+    fn key_release_events_do_not_consume_per_wake_drain_budget() {
+        let press = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        let release = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        assert!(counts_toward_drain_budget(&press));
+        assert!(!counts_toward_drain_budget(&release));
+        assert!(counts_toward_drain_budget(&Event::Paste("x".into())));
     }
 }
 

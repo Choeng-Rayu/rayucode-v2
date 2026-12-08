@@ -330,6 +330,7 @@ where
 
 pub(in crate::tui::app) mod newline;
 mod paste_guard;
+pub(in crate::tui::app) use paste_guard::consume_paste_trailing_enter;
 #[cfg(test)]
 pub(in crate::tui::app) use paste_guard::expire_for_test as paste_guard_expire_for_test;
 use paste_guard::load_dropped_image;

@@ -865,6 +865,10 @@ pub(super) async fn handle_remote_key_internal(
             app.autocomplete();
         }
         KeyCode::Enter => {
+            // Stray post-paste Enter from some terminals is not a submit (#544).
+            if input::consume_paste_trailing_enter() {
+                return Ok(());
+            }
             submit_remote_enter_input(app, remote).await?;
         }
         KeyCode::Up | KeyCode::PageUp => {

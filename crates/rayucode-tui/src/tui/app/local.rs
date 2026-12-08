@@ -183,9 +183,15 @@ pub(super) fn handle_terminal_event(
 ) -> Result<bool> {
     crate::logging::watchdog::beat("tui.terminal_event");
     let mut needs_redraw = apply_terminal_event(app, terminal, event)?;
-    const MAX_DRAINED_EVENTS_PER_WAKE: usize = 32;
-    for _ in 0..MAX_DRAINED_EVENTS_PER_WAKE {
+    let mut drained_budget = 0usize;
+    for _ in 0..crate::tui::terminal_events::MAX_RAW_DRAIN_READS_PER_WAKE {
+        if drained_budget >= crate::tui::terminal_events::MAX_DRAINED_EVENTS_PER_WAKE {
+            break;
+        }
         if let Ok(Some(event)) = crate::tui::terminal_events::try_read() {
+            if crate::tui::terminal_events::counts_toward_drain_budget(&event) {
+                drained_budget += 1;
+            }
             needs_redraw |= apply_terminal_event(app, terminal, Some(Ok(event)))?;
         } else {
             break;

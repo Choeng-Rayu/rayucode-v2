@@ -735,9 +735,15 @@ pub(super) async fn handle_terminal_event(
     // event. Without this, typing faster than the frame rate queues events and
     // each one costs handle + full draw serially, which reads as input-line
     // lag. Mirrors the identical drain in `local::handle_terminal_event`.
-    const MAX_DRAINED_EVENTS_PER_WAKE: usize = 32;
-    for _ in 0..MAX_DRAINED_EVENTS_PER_WAKE {
+    let mut drained_budget = 0usize;
+    for _ in 0..crate::tui::terminal_events::MAX_RAW_DRAIN_READS_PER_WAKE {
+        if drained_budget >= crate::tui::terminal_events::MAX_DRAINED_EVENTS_PER_WAKE {
+            break;
+        }
         if let Ok(Some(event)) = crate::tui::terminal_events::try_read() {
+            if crate::tui::terminal_events::counts_toward_drain_budget(&event) {
+                drained_budget += 1;
+            }
             needs_redraw |= apply_terminal_event(app, terminal, remote, Some(Ok(event))).await?;
         } else {
             break;
@@ -2722,7 +2728,10 @@ fn handle_disconnected_key_internal(
             app.autocomplete();
         }
         KeyCode::Enter => {
-            queue_message_for_reconnect(app);
+            // Stray post-paste Enter from some terminals is not a submit (#544).
+            if !input::consume_paste_trailing_enter() {
+                queue_message_for_reconnect(app);
+            }
         }
         KeyCode::Up | KeyCode::PageUp => {
             let inc = if code == KeyCode::PageUp { 10 } else { 1 };
