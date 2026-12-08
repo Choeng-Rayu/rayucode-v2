@@ -17,9 +17,10 @@ fn find_command(name: &str) -> Option<PathBuf> {
         } else {
             format!("{}.exe", name)
         };
-        std::process::Command::new("where")
-            .arg(&exe_name)
-            .output()
+        let mut cmd = std::process::Command::new("where");
+        cmd.arg(&exe_name);
+        crate::platform::apply_no_console_window(&mut cmd);
+        cmd.output()
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| {

@@ -86,24 +86,10 @@ fn spawn_detached(
     if let Some(dir) = working_dir {
         command.env("RAYU_DESKTOP_WORKING_DIR", dir);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Keep Desktop alive after this terminal closes.
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    let mut child = command.spawn()?;
-    // Reap in the background so the forwarding launcher never lingers as a zombie.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    // Keep Desktop alive after this terminal closes without flashing a console
+    // window for any console-subsystem children it spawns on Windows.
+    let child = crate::platform::spawn_detached_without_console_window(&mut command)?;
+    crate::platform::reap_detached(child);
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use super::run_interactive_editor_with;
+use super::{default_editor_for_platform, parse_editor_command_line, run_interactive_editor_with};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -197,4 +197,31 @@ fn reclaim_resume_does_not_reenable_modes_after_termination_started() {
     // Restore the process-global flags for the other tests in this binary.
     crate::tui::set_editor_terminal_ownership(false);
     crate::tui::reset_termination_started_for_test();
+}
+
+#[test]
+fn editor_command_parsing_handles_windows_quoted_paths_and_platform_defaults() {
+    assert_eq!(default_editor_for_platform(true), "notepad");
+    assert_eq!(default_editor_for_platform(false), "nano");
+
+    assert_eq!(
+        parse_editor_command_line(r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst"#, true),
+        Some((
+            r"C:\Program Files\Notepad++\notepad++.exe".to_string(),
+            vec!["-multiInst".to_string()],
+        ))
+    );
+    assert_eq!(
+        parse_editor_command_line("code --wait", true),
+        Some(("code".to_string(), vec!["--wait".to_string()]))
+    );
+    assert_eq!(
+        parse_editor_command_line(r#""/Applications/Sublime Text.app/bin/subl" -w"#, false),
+        Some((
+            "/Applications/Sublime Text.app/bin/subl".to_string(),
+            vec!["-w".to_string()],
+        ))
+    );
+    assert_eq!(parse_editor_command_line("   ", true), None);
+    assert_eq!(parse_editor_command_line(r#""C:\unclosed"#, true), None);
 }

@@ -2788,6 +2788,26 @@ fn preview_without_search_has_no_highlight_and_scrolls_to_bottom() {
     );
 }
 
+#[test]
+fn session_picker_handle_paste_sanitizes_search_query_and_ignores_when_inactive() {
+    let session = make_session("session_abc123", "alpha", false, SessionStatus::Closed);
+    let mut picker = SessionPicker::new(vec![session]);
+
+    // Pasting while not in search mode must not mutate search_query.
+    assert!(!picker.handle_paste("session_abc123\n"));
+    assert!(picker.search_query.is_empty());
+
+    // Enter search mode and paste a session ID with a trailing Windows CRLF.
+    picker
+        .handle_overlay_key(KeyCode::Char('/'), KeyModifiers::empty())
+        .unwrap();
+    assert!(picker.search_active);
+    assert!(picker.handle_paste("  session_abc123\r\n"));
+    assert_eq!(picker.search_query, "session_abc123");
+    assert!(picker.search_edit_pending);
+    assert!(picker.search_active, "paste must not submit or exit search");
+}
+
 #[path = "session_picker_scope_tests.rs"]
 mod project_scope;
 

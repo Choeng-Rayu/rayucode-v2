@@ -1493,6 +1493,29 @@ impl SessionPicker {
         Ok(OverlayAction::Continue)
     }
 
+    /// Handle pasted text (from bracketed paste or Windows `PasteBurst`).
+    /// When search mode is active, appends a single-line sanitized query
+    /// without prematurely triggering Enter submission; returns whether the
+    /// search query changed.
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if !self.search_active {
+            return false;
+        }
+        let cleaned: String = text
+            .replace(['\r', '\n', '\t'], " ")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            return false;
+        }
+        self.pending_search_submission = None;
+        self.search_query.push_str(cleaned);
+        self.search_edit_pending = true;
+        true
+    }
+
     /// Standalone picker input follows the main TUI's press/repeat policy.
     /// Release events must not trigger navigation, editing, or selection.
     fn handle_key_event(&mut self, key: event::KeyEvent) -> Result<OverlayAction> {
@@ -2474,6 +2497,7 @@ impl SessionPicker {
         }
 
         let mut no_sessions_found = false;
+        let mut paste_burst = super::terminal_events::PasteBurst::for_platform();
         let result = 'picker: loop {
             // Keep live working/ready badges current while the picker idles.
             self.maybe_refresh_live_presence();
@@ -2519,13 +2543,35 @@ impl SessionPicker {
             if let Some(OverlayAction::Selected(result)) = self.poll_search_submission() {
                 break Ok(Some(result));
             }
-            if event::poll(input_poll_timeout)? {
-                match event::read()? {
+            let now = std::time::Instant::now();
+            let poll_timeout = paste_burst
+                .next_deadline()
+                .map(|deadline| deadline.saturating_duration_since(now).min(input_poll_timeout))
+                .unwrap_or(input_poll_timeout);
+            if event::poll(poll_timeout)? {
+                let mut drained = 0usize;
+                loop {
+                    let raw = event::read()?;
+                    paste_burst.push(raw, std::time::Instant::now());
+                    drained += 1;
+                    if drained >= super::terminal_events::MAX_RAW_DRAIN_READS_PER_WAKE
+                        || !event::poll(Duration::ZERO)?
+                    {
+                        break;
+                    }
+                }
+            }
+            paste_burst.expire(std::time::Instant::now());
+            while let Some(ev) = paste_burst.pop_ready() {
+                match ev {
                     Event::Key(key) => match self.handle_key_event(key)? {
                         OverlayAction::Continue => {}
-                        OverlayAction::Close => break Ok(None),
-                        OverlayAction::Selected(result) => break Ok(Some(result)),
+                        OverlayAction::Close => break 'picker Ok(None),
+                        OverlayAction::Selected(result) => break 'picker Ok(Some(result)),
                     },
+                    Event::Paste(text) => {
+                        self.handle_paste(&text);
+                    }
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                             self.handle_overlay_mouse(mouse);

@@ -3825,6 +3825,10 @@ impl App {
         {
             return;
         }
+        if let Some(picker_cell) = self.session_picker_overlay.as_ref() {
+            picker_cell.borrow_mut().handle_paste(&text);
+            return;
+        }
         handle_paste(self, text);
     }
 

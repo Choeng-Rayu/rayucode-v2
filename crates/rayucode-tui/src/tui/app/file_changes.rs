@@ -706,19 +706,16 @@ impl App {
             }
             return;
         }
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| "nano".to_string());
-        let mut parts = editor.split_whitespace();
-        let Some(bin) = parts.next() else {
-            if let Some(overlay) = self.file_review_overlay.as_mut() {
-                overlay.error_message = Some("$VISUAL/$EDITOR is empty".into());
+        let editor = super::commands::default_visual_or_editor();
+        let mut command = match super::commands::build_editor_command(&editor, Path::new(&path)) {
+            Ok(command) => command,
+            Err(error) => {
+                if let Some(overlay) = self.file_review_overlay.as_mut() {
+                    overlay.error_message = Some(error);
+                }
+                return;
             }
-            return;
         };
-        let extra: Vec<&str> = parts.collect();
-        let mut command = std::process::Command::new(bin);
-        command.args(&extra).arg(&path);
         match super::commands::run_interactive_editor(&mut command) {
             Ok(status) if status.success() => {
                 self.force_full_redraw = true;

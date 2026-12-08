@@ -1354,10 +1354,10 @@ pub(super) fn extract_image_url(text: &str) -> Option<String> {
 pub(super) fn download_image_url(url: &str) -> Option<(String, String)> {
     use base64::Engine;
 
-    let output = std::process::Command::new("curl")
-        .args(["-sL", "--max-time", "10", "--max-filesize", "10000000", url])
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sL", "--max-time", "10", "--max-filesize", "10000000", url]);
+    crate::platform::apply_no_console_window(&mut cmd);
+    let output = cmd.output().ok()?;
 
     if !output.status.success() || output.stdout.is_empty() {
         return None;
@@ -1819,6 +1819,7 @@ pub(crate) fn gather_git_info_in(dir: Option<&std::path::Path>) -> Option<GitInf
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
+        crate::platform::apply_no_console_window(&mut cmd);
         cmd
     };
     let spawn = |args: &[&str]| git().args(args).spawn().ok();
