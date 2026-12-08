@@ -14,12 +14,14 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
 fn issue_1206_complete_non_image_drop_resolves_to_openable_path() {
     let (_dir, file) = fixture();
     let path = file.to_str().unwrap();
-    for dropped in [
-        path.replace(' ', "\\ "),
+    let mut dropped_forms = vec![
         format!("'{path}'"),
         format!("\"{path}\""),
         url::Url::from_file_path(&file).unwrap().to_string(),
-    ] {
+    ];
+    #[cfg(unix)]
+    dropped_forms.insert(0, path.replace(' ', "\\ "));
+    for dropped in dropped_forms {
         let mut app = create_test_app();
         app.set_input_for_test(dropped.clone());
         assert!(promote_dropped_images(&mut app), "{dropped}");
@@ -83,6 +85,7 @@ fn issue_1206_multi_drop_preserves_literal_shell_punctuation() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn issue_1206_key_stream_preserves_escaped_prefix_until_submission() {
     let (dir, first) = fixture();
@@ -110,11 +113,14 @@ fn issue_1206_key_stream_preserves_escaped_prefix_until_submission() {
 #[test]
 fn issue_1206_local_submit_and_bracketed_paste_both_resolve_paths() {
     let (_dir, file) = fixture();
-    let escaped = file.display().to_string().replace(' ', "\\ ");
+    #[cfg(unix)]
+    let dropped = file.display().to_string().replace(' ', "\\ ");
+    #[cfg(not(unix))]
+    let dropped = format!("\"{}\"", file.display());
     let mut app = create_test_app();
-    handle_paste(&mut app, escaped.clone());
+    handle_paste(&mut app, dropped.clone());
     assert!(std::path::Path::new(&app.input).is_file());
-    app.set_input_for_test(escaped);
+    app.set_input_for_test(dropped);
     app.submit_input();
     let message = app.session.messages.last().unwrap();
     assert!(
@@ -129,7 +135,11 @@ fn issue_1206_image_drop_still_attaches_bytes() {
     let payload = crate::tui::app::input::tiny_png_bytes_for_test();
     std::fs::write(&image, &payload).unwrap();
     let mut app = create_test_app();
-    app.set_input_for_test(image.display().to_string().replace(' ', "\\ "));
+    #[cfg(unix)]
+    let dropped = image.display().to_string().replace(' ', "\\ ");
+    #[cfg(not(unix))]
+    let dropped = format!("\"{}\"", image.display());
+    app.set_input_for_test(dropped);
     assert!(promote_dropped_images(&mut app));
     assert_eq!(app.input, "[image 1]");
     assert_eq!(
@@ -146,12 +156,14 @@ fn dropped_folder_resolves_across_escaping_quotes_and_file_urls() {
     let (dir, _file) = fixture();
     let folder = dir.path().join("drop directory");
     let path = folder.to_str().unwrap();
-    for dropped in [
-        path.replace(' ', "\\ "),
+    let mut dropped_forms = vec![
         format!("'{path}'"),
         format!("\"{path}\""),
         url::Url::from_file_path(&folder).unwrap().to_string(),
-    ] {
+    ];
+    #[cfg(unix)]
+    dropped_forms.insert(0, path.replace(' ', "\\ "));
+    for dropped in dropped_forms {
         let mut app = create_test_app();
         handle_paste(&mut app, dropped.clone());
         assert!(std::path::Path::new(&app.input).is_dir(), "{}", app.input);
@@ -236,4 +248,86 @@ fn double_quoted_path_preserves_non_escape_backslash() {
     std::fs::write(&file, b"ok").unwrap();
     let quoted = format!("\"{}\"", file.display());
     assert_eq!(parse_dropped_paths(&quoted).unwrap(), vec![file]);
+}
+
+#[test]
+fn windows_drop_tokenizer_preserves_backslashes_and_trailing_folder_backslash() {
+    // Unquoted multi-file drop must keep every backslash literal.
+    assert_eq!(
+        tokenize_dropped_paths(r"C:\Users\USER\a.txt C:\Users\USER\b.txt", true),
+        Some(vec![
+            r"C:\Users\USER\a.txt".to_string(),
+            r"C:\Users\USER\b.txt".to_string(),
+        ])
+    );
+
+    // Quoted folder ending with `\` must NOT treat `\"` as an escaped quote.
+    assert_eq!(
+        tokenize_dropped_paths(r#""C:\Users\My Folder\""#, true),
+        Some(vec![r"C:\Users\My Folder\".to_string()])
+    );
+
+    // Multi-drop mixing quoted folders with trailing `\` and unquoted files.
+    assert_eq!(
+        tokenize_dropped_paths(
+            r#""C:\Users\My Folder\" C:\Users\me\notes.txt "C:\Users\Other Dir\a.rs""#,
+            true
+        ),
+        Some(vec![
+            r"C:\Users\My Folder\".to_string(),
+            r"C:\Users\me\notes.txt".to_string(),
+            r"C:\Users\Other Dir\a.rs".to_string(),
+        ])
+    );
+
+    // PowerShell single-quoted drop with escaped apostrophe (`''`).
+    assert_eq!(
+        tokenize_dropped_paths(r"'C:\Users\Alice''s Folder\notes.txt'", true),
+        Some(vec![r"C:\Users\Alice's Folder\notes.txt".to_string()])
+    );
+}
+
+#[test]
+fn windows_drop_formatter_never_doubles_backslashes_and_stays_idempotent() {
+    let simple = std::path::Path::new(r"C:\Users\USER\a.txt");
+    assert_eq!(
+        format_dropped_path_for_platform(simple, true, true),
+        r"C:\Users\USER\a.txt"
+    );
+
+    let spaced = std::path::Path::new(r"C:\Users\My Folder\notes.txt");
+    assert_eq!(
+        format_dropped_path_for_platform(spaced, true, true),
+        r#""C:\Users\My Folder\notes.txt""#
+    );
+    assert_eq!(
+        format_dropped_path_for_platform(spaced, false, true),
+        r"C:\Users\My Folder\notes.txt"
+    );
+
+    // Redundant trailing backslash on a non-root folder is trimmed so quoting
+    // stays clean and round-trips identically through `tokenize_dropped_paths`.
+    let trailing_folder = std::path::Path::new(r"C:\Users\My Folder\");
+    let formatted_batch = format!(
+        "{} {}",
+        format_dropped_path_for_platform(trailing_folder, true, true),
+        format_dropped_path_for_platform(simple, true, true),
+    );
+    assert_eq!(
+        formatted_batch,
+        r#""C:\Users\My Folder" C:\Users\USER\a.txt"#
+    );
+    assert_eq!(
+        tokenize_dropped_paths(&formatted_batch, true),
+        Some(vec![
+            r"C:\Users\My Folder".to_string(),
+            r"C:\Users\USER\a.txt".to_string(),
+        ])
+    );
+
+    // Drive root keeps its trailing backslash.
+    assert_eq!(
+        format_dropped_path_for_platform(std::path::Path::new(r"C:\"), false, true),
+        r"C:\"
+    );
 }

@@ -15,6 +15,7 @@ pub use state::{
 };
 
 use crate::rayu::{self, ApiKeyVerdict, PreparedRayuLogin};
+use crate::tui::terminal_events::{MAX_RAW_DRAIN_READS_PER_WAKE, PasteBurst};
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event};
 use std::io::IsTerminal;
@@ -102,6 +103,7 @@ pub async fn run_pre_ui_setup(config: PreUiSetupConfig) -> Result<PreUiSetupOutc
     let mut oauth_generation: u64 = 0;
     let mut apikey_task: Option<JoinHandle<()>> = None;
     let mut apikey_generation: u64 = 0;
+    let mut paste_burst = PasteBurst::for_platform();
 
     let outcome = 'setup: loop {
         guard.draw(&state)?;
@@ -162,6 +164,7 @@ pub async fn run_pre_ui_setup(config: PreUiSetupConfig) -> Result<PreUiSetupOutc
 
         if let Some(done) = poll_terminal_events(
             &mut state,
+            &mut paste_burst,
             &tx,
             &mut oauth_task,
             &mut oauth_generation,
@@ -184,41 +187,58 @@ pub async fn run_pre_ui_setup(config: PreUiSetupConfig) -> Result<PreUiSetupOutc
     Ok(outcome)
 }
 
+fn dispatch_terminal_event(
+    event: Event,
+    state: &mut PreUiSetupState,
+    now: Instant,
+) -> Vec<SetupEffect> {
+    match event {
+        Event::Key(key) => state.handle_key(key, now),
+        Event::Paste(text) => state.handle_paste(&text),
+        _ => Vec::new(),
+    }
+}
+
 fn poll_terminal_events(
     state: &mut PreUiSetupState,
+    paste_burst: &mut PasteBurst,
     tx: &mpsc::UnboundedSender<AsyncSetupEvent>,
     oauth_task: &mut Option<JoinHandle<()>>,
     oauth_generation: &mut u64,
     apikey_task: &mut Option<JoinHandle<()>>,
     apikey_generation: &mut u64,
 ) -> Result<Option<PreUiSetupOutcome>> {
-    if !event::poll(EVENT_POLL_INTERVAL)? {
-        return Ok(None);
+    let now = Instant::now();
+    let poll_timeout = paste_burst
+        .next_deadline()
+        .map(|deadline| deadline.saturating_duration_since(now).min(EVENT_POLL_INTERVAL))
+        .unwrap_or(EVENT_POLL_INTERVAL);
+
+    if event::poll(poll_timeout)? {
+        let mut drained = 0usize;
+        loop {
+            let raw = event::read()?;
+            paste_burst.push(raw, Instant::now());
+            drained += 1;
+            if drained >= MAX_RAW_DRAIN_READS_PER_WAKE || !event::poll(Duration::ZERO)? {
+                break;
+            }
+        }
     }
-    match event::read()? {
-        Event::Key(key) => {
-            let effects = state.handle_key(key, Instant::now());
-            return Ok(apply_effects(
-                effects,
-                tx,
-                oauth_task,
-                oauth_generation,
-                apikey_task,
-                apikey_generation,
-            ));
+
+    paste_burst.expire(Instant::now());
+    while let Some(ev) = paste_burst.pop_ready() {
+        let effects = dispatch_terminal_event(ev, state, Instant::now());
+        if let Some(done) = apply_effects(
+            effects,
+            tx,
+            oauth_task,
+            oauth_generation,
+            apikey_task,
+            apikey_generation,
+        ) {
+            return Ok(Some(done));
         }
-        Event::Paste(text) => {
-            let effects = state.handle_paste(&text);
-            return Ok(apply_effects(
-                effects,
-                tx,
-                oauth_task,
-                oauth_generation,
-                apikey_task,
-                apikey_generation,
-            ));
-        }
-        _ => {}
     }
     Ok(None)
 }

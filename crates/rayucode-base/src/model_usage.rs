@@ -304,6 +304,17 @@ fn read_usage_aggregate() -> Result<UsageAggregate> {
     Ok((started, usage))
 }
 
+fn is_missing_usage_db_error(db_path: &Path, error: &anyhow::Error) -> bool {
+    !db_path.exists()
+        && error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == rusqlite::ErrorCode::CannotOpen
+            )
+        })
+}
+
 pub fn enrich_routes(routes: &mut [ModelRoute]) {
     // Legacy selections remain independently retried on every read. A failed
     // legacy file read must not become sticky behind the SQLite memo either.
@@ -311,7 +322,16 @@ pub fn enrich_routes(routes: &mut [ModelRoute]) {
     let aggregate = match usage_aggregate() {
         Ok(aggregate) => Some(aggregate),
         Err(error) => {
-            crate::logging::warn(&format!("Could not load model usage aggregate: {error:#}"));
+            if path()
+                .ok()
+                .is_some_and(|db_path| is_missing_usage_db_error(&db_path, &error))
+            {
+                crate::logging::debug(&format!(
+                    "Model usage database not yet initialized: {error:#}"
+                ));
+            } else {
+                crate::logging::warn(&format!("Could not load model usage aggregate: {error:#}"));
+            }
             None
         }
     };
@@ -666,5 +686,32 @@ mod method_usage_tests {
         let path = directory.path().join("absent.sqlite3");
         assert!(method_usage_counts_at(&path).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn missing_usage_db_error_is_distinguished_from_corrupt_existing_db() {
+        let _guard = crate::storage::lock_test_env();
+        let dir = tempfile::tempdir().unwrap();
+        let prev_home = std::env::var_os("RAYU_HOME");
+        crate::env::set_var("RAYU_HOME", dir.path());
+
+        let db_path = path().unwrap();
+        let missing_err = read_usage_aggregate().expect_err("absent db must error");
+        assert!(
+            is_missing_usage_db_error(&db_path, &missing_err),
+            "absent database should be classified as expected first-run state: {missing_err:#}"
+        );
+
+        std::fs::write(&db_path, b"not a valid sqlite database").unwrap();
+        let corrupt_err = read_usage_aggregate().expect_err("corrupt db must error");
+        assert!(
+            !is_missing_usage_db_error(&db_path, &corrupt_err),
+            "corrupt existing database must still trigger warning classification: {corrupt_err:#}"
+        );
+
+        match prev_home {
+            Some(value) => crate::env::set_var("RAYU_HOME", value),
+            None => crate::env::remove_var("RAYU_HOME"),
+        }
     }
 }

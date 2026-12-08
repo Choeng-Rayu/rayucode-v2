@@ -260,3 +260,95 @@ fn double_ctrl_c_cancels_setup_before_entering_main_ui() {
         vec![SetupEffect::Cancelled]
     );
 }
+
+#[test]
+fn windows_raw_key_paste_burst_populates_api_key_without_premature_submit() {
+    use crate::tui::terminal_events::{PASTE_ACTIVE_IDLE_FLUSH, PasteBurst};
+    use crossterm::event::{Event, KeyEventKind};
+
+    let mut state = PreUiSetupState::new(PreUiSetupConfig {
+        include_theme: false,
+        include_auth: true,
+        include_security: false,
+        reason: AuthPromptReason::FirstRun,
+        notice: None,
+        initial_theme: ThemeChoice::Dark,
+        detected_theme: ThemeMode::Dark,
+    });
+    let t0 = Instant::now();
+
+    // Choose API key entry (option 2).
+    assert!(state.handle_key(press(KeyCode::Char('2')), t0).is_empty());
+
+    // Simulate Windows Terminal / ConPTY pasting an API key with trailing CRLF
+    // as rapid raw Press+Release key events.
+    let mut burst = PasteBurst::new(true);
+    let secret = "rayu_sk_live_WIN_PASTE_SECRET_999";
+    let mut now = t0 + Duration::from_millis(100);
+    for ch in secret.chars() {
+        burst.push(
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+            )),
+            now,
+        );
+        burst.push(
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            now,
+        );
+        now += Duration::from_micros(200);
+    }
+    burst.push(
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        )),
+        now,
+    );
+    burst.push(
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        )),
+        now,
+    );
+
+    // Nothing leaks before the idle flush window closes.
+    assert!(burst.pop_ready().is_none());
+
+    // After the paste burst flushes, it arrives as one `Event::Paste` whose
+    // trailing newline is stripped by `handle_paste` without auto-submitting.
+    let flushed_at = now + PASTE_ACTIVE_IDLE_FLUSH;
+    burst.expire(flushed_at);
+    let mut emitted = Vec::new();
+    while let Some(ev) = burst.pop_ready() {
+        emitted.push(ev);
+    }
+    assert_eq!(emitted, vec![Event::Paste(format!("{secret}\n"))]);
+
+    for ev in emitted {
+        let effects = super::dispatch_terminal_event(ev, &mut state, flushed_at);
+        assert!(
+            effects.is_empty(),
+            "pasted trailing newline must not prematurely submit: {effects:?}"
+        );
+    }
+
+    let screen = render_to_string(&state);
+    assert!(screen.contains(&"*".repeat(secret.len())));
+    assert!(!screen.contains(secret));
+
+    // Explicit user Enter afterward submits the exact sanitized API key.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), flushed_at + Duration::from_secs(1)),
+        vec![SetupEffect::ValidateApiKey(secret.to_string())]
+    );
+}

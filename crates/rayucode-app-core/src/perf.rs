@@ -444,20 +444,38 @@ fn compute_tier(
     }
 }
 
-fn detect_wsl() -> bool {
-    if std::env::var("WSL_DISTRO_NAME").is_ok() || std::env::var("WSLENV").is_ok() {
+fn detect_wsl_for_platform(is_linux: bool, has_wsl_env: bool, proc_version: Option<&str>) -> bool {
+    // WSL is a Linux kernel environment. Native Windows processes frequently
+    // inherit `WSLENV` from Windows Terminal or WSL interop, and must never be
+    // classified as running inside WSL.
+    if !is_linux {
+        return false;
+    }
+    if has_wsl_env {
         return true;
     }
+    proc_version.is_some_and(|version| {
+        let lower = version.to_ascii_lowercase();
+        lower.contains("microsoft") || lower.contains("wsl")
+    })
+}
+
+fn detect_wsl() -> bool {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(v) = std::fs::read_to_string("/proc/version") {
-            let lower = v.to_ascii_lowercase();
-            if lower.contains("microsoft") || lower.contains("wsl") {
-                return true;
-            }
-        }
+        let has_wsl_env =
+            std::env::var("WSL_DISTRO_NAME").is_ok() || std::env::var("WSLENV").is_ok();
+        let proc_version = if has_wsl_env {
+            None
+        } else {
+            std::fs::read_to_string("/proc/version").ok()
+        };
+        detect_wsl_for_platform(true, has_wsl_env, proc_version.as_deref())
     }
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        detect_wsl_for_platform(false, false, None)
+    }
 }
 
 fn detect_terminal() -> String {
@@ -881,6 +899,54 @@ mod tests {
         assert!(!policy.enable_keyboard_enhancement);
         assert!(!policy.enable_focus_change);
         assert!(!policy.enable_decorative_animations);
+    }
+
+    #[test]
+    fn test_detect_wsl_never_matches_native_windows_even_with_wslenv() {
+        assert!(!detect_wsl_for_platform(false, true, None));
+        assert!(!detect_wsl_for_platform(
+            false,
+            true,
+            Some("Linux version 5.15.153.1-microsoft-standard-WSL2")
+        ));
+        assert!(detect_wsl_for_platform(true, true, None));
+        assert!(detect_wsl_for_platform(
+            true,
+            false,
+            Some("Linux version 5.15.153.1-microsoft-standard-WSL2")
+        ));
+        assert!(!detect_wsl_for_platform(
+            true,
+            false,
+            Some("Linux version 6.8.0-generic")
+        ));
+
+        // Native Windows Terminal without bogus `is_wsl=true` stays Full tier
+        // instead of dropping to Reduced / 20 FPS / simplified model picker.
+        let is_wsl = detect_wsl_for_platform(false, true, None);
+        let tier = compute_tier(None, Some(8), None, None, false, is_wsl, "windows-terminal");
+        assert_eq!(tier, PerformanceTier::Full);
+        let profile = SystemProfile {
+            load_avg_1m: None,
+            cpu_count: Some(8),
+            available_memory_mb: None,
+            total_memory_mb: None,
+            is_ssh: false,
+            is_wsl,
+            terminal: "windows-terminal".to_string(),
+            tier,
+            fragile_glyph_cache: false,
+        };
+        let mut display = crate::config::DisplayConfig::default();
+        display.redraw_fps = 60;
+        let policy = tui_policy_for_platform(&profile, &display, true);
+        assert_eq!(policy.tier, PerformanceTier::Full);
+        assert_eq!(policy.redraw_fps, 60);
+        assert!(!policy.simplified_model_picker);
+        assert_eq!(
+            policy.linked_side_panel_refresh_interval,
+            std::time::Duration::from_millis(250)
+        );
     }
 
     #[test]

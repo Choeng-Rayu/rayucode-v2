@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 /// Enter). Shorter than Windows hardware key auto-repeat (~30–33ms) and below
 /// one 60fps frame, so single-keystroke typing stays responsive while pasted
 /// characters arriving <1ms apart are caught before the first char leaks.
-pub(super) const PASTE_CANDIDATE_HOLD: Duration = Duration::from_millis(10);
+pub(crate) const PASTE_CANDIDATE_HOLD: Duration = Duration::from_millis(10);
 
 /// Idle flush window once a burst is confirmed as a paste. Sized above 3×
 /// Windows' default 15.6ms timer tick so ConPTY chunk gaps inside large
 /// (30KB+) pastes do not split a single paste into multiple events.
-pub(super) const PASTE_ACTIVE_IDLE_FLUSH: Duration = Duration::from_millis(50);
+pub(crate) const PASTE_ACTIVE_IDLE_FLUSH: Duration = Duration::from_millis(50);
 
 /// Minimum rapid ASCII characters (<10ms apart, >1,200 WPM) to confirm a
 /// single-line paste without newlines (e.g. URLs, file paths, API keys).
@@ -82,7 +82,7 @@ fn pasteable_char(key: &KeyEvent) -> Option<PasteChar> {
     }
 }
 
-pub(super) struct PasteBurst {
+pub(crate) struct PasteBurst {
     enabled: bool,
     held: Vec<Event>,
     buf: String,
@@ -98,7 +98,7 @@ pub(super) struct PasteBurst {
 }
 
 impl PasteBurst {
-    pub(super) fn new(enabled: bool) -> Self {
+    pub(crate) fn new(enabled: bool) -> Self {
         Self {
             enabled,
             held: Vec::new(),
@@ -115,7 +115,7 @@ impl PasteBurst {
         }
     }
 
-    pub(super) fn for_platform() -> Self {
+    pub(crate) fn for_platform() -> Self {
         Self::new(cfg!(windows))
     }
 
@@ -135,7 +135,7 @@ impl PasteBurst {
         }
     }
 
-    pub(super) fn next_deadline(&self) -> Option<Instant> {
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.last_event_at.map(|at| at + self.current_timeout())
     }
 
@@ -179,7 +179,7 @@ impl PasteBurst {
         }
     }
 
-    pub(super) fn expire(&mut self, now: Instant) {
+    pub(crate) fn expire(&mut self, now: Instant) {
         if let Some(at) = self.last_event_at
             && now.duration_since(at) >= self.current_timeout()
         {
@@ -187,7 +187,7 @@ impl PasteBurst {
         }
     }
 
-    pub(super) fn push(&mut self, event: Event, now: Instant) {
+    pub(crate) fn push(&mut self, event: Event, now: Instant) {
         if !self.enabled {
             self.ready.push_back(event);
             return;
@@ -276,7 +276,7 @@ impl PasteBurst {
         self.ready.push_back(event);
     }
 
-    pub(super) fn pop_ready(&mut self) -> Option<Event> {
+    pub(crate) fn pop_ready(&mut self) -> Option<Event> {
         self.ready.pop_front()
     }
 }

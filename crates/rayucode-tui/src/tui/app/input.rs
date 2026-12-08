@@ -425,9 +425,35 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
     }
 }
 
+fn trim_redundant_windows_trailing_backslash(value: &str) -> &str {
+    let mut trimmed = value;
+    while trimmed.ends_with('\\') && !trimmed.ends_with(":\\") && trimmed != "\\\\" {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    trimmed
+}
+
 fn format_dropped_path(path: &std::path::Path, quote_for_batch: bool) -> String {
+    format_dropped_path_for_platform(path, quote_for_batch, cfg!(windows))
+}
+
+fn format_dropped_path_for_platform(
+    path: &std::path::Path,
+    quote_for_batch: bool,
+    windows_paths: bool,
+) -> String {
     let value = path.to_string_lossy();
-    if quote_for_batch
+    if windows_paths {
+        // Windows paths use `\` as a literal separator and cannot contain `"`.
+        // Never double backslashes, and only quote multi-item paths when
+        // whitespace or `'` would split tokens.
+        let cleaned = trim_redundant_windows_trailing_backslash(&value);
+        if quote_for_batch && cleaned.chars().any(|ch| ch.is_whitespace() || ch == '\'') {
+            format!("\"{cleaned}\"")
+        } else {
+            cleaned.to_string()
+        }
+    } else if quote_for_batch
         && value
             .chars()
             .any(|ch| ch.is_whitespace() || matches!(ch, '\\' | '\'' | '"'))
@@ -518,16 +544,7 @@ fn is_dropped_path(path: &std::path::Path) -> bool {
     path.is_file() || (path.is_dir() && path.is_absolute() && path.file_name().is_some())
 }
 
-pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
-    if crate::tui::is_ssh_remote() {
-        return None;
-    }
-    let trimmed = text.trim();
-    let literal_path = PathBuf::from(trimmed);
-    if is_dropped_path(&literal_path) {
-        return Some(vec![literal_path]);
-    }
-
+fn tokenize_dropped_paths(trimmed: &str, windows_paths: bool) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut token = String::new();
     let mut quote = None;
@@ -537,14 +554,23 @@ pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
         if escaped {
             token.push(ch);
             escaped = false;
-        } else if ch == '\\' && quote.is_none() {
+        } else if !windows_paths && ch == '\\' && quote.is_none() {
             escaped = true;
-        } else if ch == '\\' && quote == Some('"') {
+        } else if !windows_paths && ch == '\\' && quote == Some('"') {
             if matches!(chars.peek(), Some('"' | '\\')) {
                 token.push(chars.next().unwrap());
             } else {
                 token.push('\\');
             }
+        } else if windows_paths
+            && ch == '\''
+            && quote == Some('\'')
+            && chars.peek() == Some(&'\'')
+        {
+            // PowerShell escapes an embedded apostrophe inside single-quoted
+            // dropped paths as `''`.
+            chars.next();
+            token.push('\'');
         } else if matches!(ch, '\'' | '"') {
             if quote == Some(ch) {
                 quote = None;
@@ -570,6 +596,20 @@ pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
     if tokens.is_empty() {
         return None;
     }
+    Some(tokens)
+}
+
+pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
+    if crate::tui::is_ssh_remote() {
+        return None;
+    }
+    let trimmed = text.trim();
+    let literal_path = PathBuf::from(trimmed);
+    if is_dropped_path(&literal_path) {
+        return Some(vec![literal_path]);
+    }
+
+    let tokens = tokenize_dropped_paths(trimmed, cfg!(windows))?;
 
     tokens
         .into_iter()

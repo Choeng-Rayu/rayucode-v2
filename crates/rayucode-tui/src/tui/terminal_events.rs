@@ -8,6 +8,9 @@
 
 #[path = "terminal_events_paste_burst.rs"]
 mod paste_burst;
+#[cfg(test)]
+pub(crate) use paste_burst::PASTE_ACTIVE_IDLE_FLUSH;
+pub(crate) use paste_burst::PasteBurst;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use futures::Stream;
@@ -366,7 +369,7 @@ fn take_event(state: &mut RuntimeTheme) -> Option<Event> {
 }
 
 pub(super) const MAX_DRAINED_EVENTS_PER_WAKE: usize = 32;
-pub(super) const MAX_RAW_DRAIN_READS_PER_WAKE: usize = 256;
+pub(crate) const MAX_RAW_DRAIN_READS_PER_WAKE: usize = 256;
 
 /// Whether an event should count toward the per-wake input drain budget.
 /// On Windows, crossterm emits a `KeyEventKind::Release` for every character,
