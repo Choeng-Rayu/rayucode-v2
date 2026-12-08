@@ -91,3 +91,53 @@ fn build_shell_command_uses_disk_backed_scratch_directory() {
     assert_eq!(paths, vec![expected.as_str(), expected.as_str()]);
     assert!(std::path::Path::new(&expected).is_dir());
 }
+
+#[test]
+fn non_interactive_env_excludes_posix_binaries_on_windows() {
+    let win_env = super::non_interactive_env_entries(true);
+    assert!(win_env.contains(&("GIT_TERMINAL_PROMPT", "0")));
+    assert!(win_env.contains(&("GCM_INTERACTIVE", "never")));
+    assert!(win_env.contains(&("SSH_ASKPASS_REQUIRE", "never")));
+    assert!(win_env.contains(&("NPM_CONFIG_YES", "true")));
+    assert!(win_env.contains(&("PIP_NO_INPUT", "1")));
+    assert!(win_env.contains(&("PAGER", "")));
+    assert!(win_env.contains(&("GIT_PAGER", "")));
+    assert!(win_env.contains(&("GH_PAGER", "")));
+    assert!(win_env.contains(&("AWS_PAGER", "")));
+    assert!(
+        !win_env.iter().any(|(key, _)| *key == "GIT_ASKPASS"),
+        "Windows must not set GIT_ASKPASS=true (no POSIX true binary)"
+    );
+    assert!(
+        !win_env.iter().any(|(_, value)| *value == "cat"),
+        "Windows must not set PAGER/GIT_PAGER=cat (no POSIX cat binary in %PATH%)"
+    );
+
+    let unix_env = super::non_interactive_env_entries(false);
+    assert!(unix_env.contains(&("GIT_ASKPASS", "true")));
+    assert!(unix_env.contains(&("PAGER", "cat")));
+    assert!(unix_env.contains(&("GIT_PAGER", "cat")));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn build_shell_command_sets_non_interactive_env_and_scratch_on_windows() {
+    let output = build_shell_command(
+        "echo prompt=%GIT_TERMINAL_PROMPT% gcm=%GCM_INTERACTIVE% askpass=%GIT_ASKPASS% scratch=%RAYU_SCRATCH_DIR%",
+    )
+    .output()
+    .await
+    .expect("run cmd env probe");
+    assert!(output.status.success(), "cmd env probe should succeed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("prompt=0"), "stdout={stdout:?}");
+    assert!(stdout.contains("gcm=never"), "stdout={stdout:?}");
+    assert!(
+        !stdout.contains("askpass=true"),
+        "GIT_ASKPASS=true must not be set on Windows; stdout={stdout:?}"
+    );
+    assert!(
+        !stdout.contains("scratch=%RAYU_SCRATCH_DIR%"),
+        "RAYU_SCRATCH_DIR should be populated on Windows; stdout={stdout:?}"
+    );
+}

@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 mod macos_power {
@@ -557,6 +558,470 @@ pub fn replace_process(cmd: &mut std::process::Command) -> std::io::Error {
             Err(e) => e,
         }
     }
+}
+
+/// Prevent a Windows console-subsystem child from allocating a visible console
+/// window when spawned from a daemon, GUI host, or background task. No-op on
+/// non-Windows platforms.
+pub fn apply_no_console_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Tokio equivalent of [`apply_no_console_window`].
+pub fn apply_no_console_window_tokio(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Format a shell command string for `cmd.exe /D /S /C` using `raw_arg`.
+///
+/// With `/S`, `cmd.exe` unconditionally strips the outermost pair of double
+/// quotes and executes the interior verbatim, preserving nested quotes,
+/// spaces, pipes, and redirections without C-runtime argument escaping.
+pub fn windows_cmd_shell_raw_arg(command: &str) -> String {
+    format!("\"{command}\"")
+}
+
+/// Build a `std::process::Command` that runs `command` via `cmd.exe /D /S /C`
+/// with a hidden console (`CREATE_NO_WINDOW`) and raw argument passing so
+/// nested quotes reach child programs intact and AutoRun hooks are disabled.
+#[cfg(windows)]
+pub fn build_windows_cmd_shell_std(command: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.args(["/D", "/S", "/C"])
+        .raw_arg(windows_cmd_shell_raw_arg(command));
+    apply_no_console_window(&mut cmd);
+    cmd
+}
+
+/// Tokio equivalent of [`build_windows_cmd_shell_std`].
+#[cfg(windows)]
+pub fn build_windows_cmd_shell_tokio(command: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("cmd.exe");
+    cmd.args(["/D", "/S", "/C"])
+        .raw_arg(windows_cmd_shell_raw_arg(command));
+    apply_no_console_window_tokio(&mut cmd);
+    cmd
+}
+
+/// Case-insensitive lookup in an environment map (Windows inherits `Path` or
+/// `PATH`, `PATHEXT` or `PathExt`). Prefers an exact-key match when both exist.
+pub fn env_value_case_insensitive<'a>(
+    env: &'a HashMap<String, String>,
+    target: &str,
+) -> Option<&'a str> {
+    if let Some(value) = env.get(target) {
+        return Some(value.as_str());
+    }
+    env.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(target))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Split a Windows semicolon-delimited `PATH` string, stripping optional
+/// surrounding double quotes from individual entries.
+pub fn split_windows_path_env(path_var: &str) -> Vec<PathBuf> {
+    path_var
+        .split(';')
+        .map(str::trim)
+        .map(|entry| {
+            entry
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or(entry)
+                .trim()
+        })
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// How to spawn a stdio subprocess (such as an MCP server) on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsStdioLaunch {
+    /// Spawn directly via `CreateProcessW` (`.exe`, `.com`, or unresolved).
+    Direct { program: PathBuf, args: Vec<String> },
+    /// Spawn via `cmd.exe /D /S /C` with `raw_arg` (`.cmd` or `.bat` shim).
+    CmdBatch { raw_command_line: String },
+}
+
+const DEFAULT_WINDOWS_PATHEXT: &[&str] = &[".COM", ".EXE", ".BAT", ".CMD"];
+
+fn parse_windows_pathext(pathext: Option<&str>) -> Vec<String> {
+    let parsed: Vec<String> = pathext
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if entry.starts_with('.') {
+                entry.to_string()
+            } else {
+                format!(".{entry}")
+            }
+        })
+        .collect();
+    if parsed.is_empty() {
+        DEFAULT_WINDOWS_PATHEXT
+            .iter()
+            .map(|ext| (*ext).to_string())
+            .collect()
+    } else {
+        parsed
+    }
+}
+
+fn has_windows_path_component(program: &str) -> bool {
+    program.contains('\\')
+        || program.contains('/')
+        || (program.len() >= 2
+            && program.as_bytes()[0].is_ascii_alphabetic()
+            && program.as_bytes()[1] == b':')
+}
+
+fn is_windows_absolute_path(path: &str) -> bool {
+    path.starts_with("\\\\")
+        || path.starts_with("//")
+        || path.starts_with('/')
+        || (path.len() >= 3
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':'
+            && matches!(path.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn ends_with_any_pathext(name: &str, pathext: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    pathext
+        .iter()
+        .any(|ext| lower.ends_with(&ext.to_ascii_lowercase()))
+}
+
+fn is_windows_batch_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn is_windows_batch_str(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+fn probe_with_ext_in_dir(dir: &Path, name: &str, ext: &str) -> Option<PathBuf> {
+    let lower_ext = ext.to_ascii_lowercase();
+    let lower_candidate = dir.join(format!("{name}{lower_ext}"));
+    if lower_candidate.is_file() {
+        return Some(lower_candidate);
+    }
+    if ext != lower_ext {
+        let exact_candidate = dir.join(format!("{name}{ext}"));
+        if exact_candidate.is_file() {
+            return Some(exact_candidate);
+        }
+    }
+    let upper_ext = ext.to_ascii_uppercase();
+    if upper_ext != ext && upper_ext != lower_ext {
+        let upper_candidate = dir.join(format!("{name}{upper_ext}"));
+        if upper_candidate.is_file() {
+            return Some(upper_candidate);
+        }
+    }
+    None
+}
+
+fn probe_prefix_with_ext(probe_base: &Path, ext: &str) -> Option<String> {
+    let base_os = probe_base.as_os_str();
+    let lower_ext = ext.to_ascii_lowercase();
+    let mut candidate = base_os.to_os_string();
+    candidate.push(&lower_ext);
+    if Path::new(&candidate).is_file() {
+        return Some(lower_ext);
+    }
+    if ext != lower_ext {
+        let mut exact_candidate = base_os.to_os_string();
+        exact_candidate.push(ext);
+        if Path::new(&exact_candidate).is_file() {
+            return Some(ext.to_string());
+        }
+    }
+    let upper_ext = ext.to_ascii_uppercase();
+    if upper_ext != ext && upper_ext != lower_ext {
+        let mut upper_candidate = base_os.to_os_string();
+        upper_candidate.push(&upper_ext);
+        if Path::new(&upper_candidate).is_file() {
+            return Some(upper_ext);
+        }
+    }
+    None
+}
+
+fn is_cmd_meta_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '&' | '|' | '<' | '>' | '(' | ')' | '^' | '%' | '!' | ';' | ',' | '=' | '\''
+    )
+}
+
+fn is_cmd_operator_char(ch: char) -> bool {
+    matches!(ch, '&' | '|' | '<' | '>' | '(' | ')' | '^' | '%')
+}
+
+/// Safely quote one argument for passing through `cmd.exe /D /S /C` to a
+/// `.cmd`/`.bat` wrapper (such as `npx.cmd` or `uvx.cmd`) that forwards `%*`
+/// to a native child parsed by `CommandLineToArgvW`.
+///
+/// Rejects `\r`, `\n`, `\0`, and ambiguous double-quote + cmd-operator
+/// combinations (CVE-2024-24576 class) instead of permitting command injection.
+pub fn quote_windows_cmd_arg(arg: &str) -> std::io::Result<String> {
+    if arg.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0')) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows batch arguments cannot contain CR, LF, or NUL",
+        ));
+    }
+    if arg.is_empty() {
+        return Ok("\"\"".to_string());
+    }
+
+    let quote_count = arg.chars().filter(|&ch| ch == '"').count();
+    if quote_count > 0 {
+        if quote_count % 2 != 0 || arg.chars().any(is_cmd_operator_char) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows batch argument contains quotes that cannot be safely escaped for cmd.exe",
+            ));
+        }
+        let mut out = String::with_capacity(arg.len() + 4);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push('"');
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        return Ok(out);
+    }
+
+    let needs_quoting = arg
+        .chars()
+        .any(|ch| ch.is_ascii_whitespace() || is_cmd_meta_char(ch));
+    if !needs_quoting {
+        return Ok(arg.to_string());
+    }
+
+    // Wrap segments in double quotes so `& | < > ( ) ^ ; , = !` and spaces stay
+    // literal across both `cmd.exe /C` and batch `%*` forwarding, stepping out
+    // of quotes only around `%` (`^%`) so `cmd.exe /C` cannot expand `%VAR%`.
+    let mut out = String::with_capacity(arg.len() + 4);
+    let mut in_quote = false;
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '%' {
+            if in_quote {
+                for _ in 0..(backslashes * 2) {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+                in_quote = false;
+            }
+            out.push_str("^%");
+            continue;
+        }
+        if !in_quote {
+            out.push('"');
+            in_quote = true;
+        }
+        if ch == '\\' {
+            backslashes += 1;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    if in_quote {
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+    Ok(out)
+}
+
+fn build_windows_batch_launch(program: &str, args: &[String]) -> std::io::Result<WindowsStdioLaunch> {
+    if program
+        .chars()
+        .any(|ch| matches!(ch, '"' | '\r' | '\n' | '\0'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows batch executable path contains unsupported characters",
+        ));
+    }
+    let normalized = program.replace('/', "\\");
+    let quoted_program = if normalized.contains('%') {
+        quote_windows_cmd_arg(&normalized)?
+    } else {
+        format!("\"{normalized}\"")
+    };
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(quoted_program);
+    for arg in args {
+        parts.push(quote_windows_cmd_arg(arg)?);
+    }
+    Ok(WindowsStdioLaunch::CmdBatch {
+        raw_command_line: parts.join(" "),
+    })
+}
+
+/// Resolve a Windows stdio command (such as `npx`, `uvx`, `pnpm`, or an
+/// explicit `.cmd`/`.bat` path) using `PATH` and `PATHEXT` from `env`.
+///
+/// `CreateProcessW` only auto-appends `.exe` and fails with `os error 2` or
+/// `os error 193` (when hitting an extensionless POSIX bash shim next to
+/// `npx.cmd`) for `.cmd`/`.bat` launchers. Resolving `PATHEXT` here lets
+/// native `.exe` binaries run directly while wrapping `.cmd`/`.bat` shims in
+/// `cmd.exe /D /S /C`.
+pub fn resolve_windows_stdio_launch(
+    program: &str,
+    args: &[String],
+    working_dir: Option<&Path>,
+    env: &HashMap<String, String>,
+) -> std::io::Result<WindowsStdioLaunch> {
+    let path_dirs = env_value_case_insensitive(env, "PATH")
+        .map(split_windows_path_env)
+        .unwrap_or_default();
+    let pathext = env_value_case_insensitive(env, "PATHEXT");
+    resolve_windows_stdio_launch_in_dirs(program, args, working_dir, &path_dirs, pathext)
+}
+
+/// Deterministic inner helper for [`resolve_windows_stdio_launch`] that takes
+/// explicit `path_dirs` and `pathext` so cross-platform tests can verify
+/// Windows `.exe`/`.cmd`/`.bat` resolution on Linux and macOS.
+pub fn resolve_windows_stdio_launch_in_dirs(
+    program: &str,
+    args: &[String],
+    working_dir: Option<&Path>,
+    path_dirs: &[PathBuf],
+    pathext: Option<&str>,
+) -> std::io::Result<WindowsStdioLaunch> {
+    let pathext_entries = parse_windows_pathext(pathext);
+
+    if has_windows_path_component(program) {
+        if is_windows_batch_str(program) {
+            return build_windows_batch_launch(program, args);
+        }
+        if ends_with_any_pathext(program, &pathext_entries) {
+            return Ok(WindowsStdioLaunch::Direct {
+                program: PathBuf::from(program),
+                args: args.to_vec(),
+            });
+        }
+        let probe_base = match working_dir {
+            Some(dir) if !is_windows_absolute_path(program) => dir.join(program),
+            _ => PathBuf::from(program),
+        };
+        for ext in &pathext_entries {
+            if let Some(matched_ext) = probe_prefix_with_ext(&probe_base, ext) {
+                let resolved = format!("{program}{matched_ext}");
+                if is_windows_batch_str(&resolved) {
+                    return build_windows_batch_launch(&resolved, args);
+                }
+                return Ok(WindowsStdioLaunch::Direct {
+                    program: PathBuf::from(resolved),
+                    args: args.to_vec(),
+                });
+            }
+        }
+        return Ok(WindowsStdioLaunch::Direct {
+            program: PathBuf::from(program),
+            args: args.to_vec(),
+        });
+    }
+
+    if ends_with_any_pathext(program, &pathext_entries) {
+        for dir in path_dirs {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                if is_windows_batch_path(&candidate) {
+                    let display = candidate.to_string_lossy();
+                    return build_windows_batch_launch(&display, args);
+                }
+                return Ok(WindowsStdioLaunch::Direct {
+                    program: candidate,
+                    args: args.to_vec(),
+                });
+            }
+        }
+        if is_windows_batch_str(program) {
+            return build_windows_batch_launch(program, args);
+        }
+        return Ok(WindowsStdioLaunch::Direct {
+            program: PathBuf::from(program),
+            args: args.to_vec(),
+        });
+    }
+
+    for dir in path_dirs {
+        for ext in &pathext_entries {
+            if let Some(candidate) = probe_with_ext_in_dir(dir, program, ext) {
+                if is_windows_batch_path(&candidate) {
+                    let display = candidate.to_string_lossy();
+                    return build_windows_batch_launch(&display, args);
+                }
+                return Ok(WindowsStdioLaunch::Direct {
+                    program: candidate,
+                    args: args.to_vec(),
+                });
+            }
+        }
+    }
+
+    Ok(WindowsStdioLaunch::Direct {
+        program: PathBuf::from(program),
+        args: args.to_vec(),
+    })
 }
 
 #[cfg(test)]

@@ -186,3 +186,203 @@ fn spawn_replacement_process_returns_without_waiting_for_child_exit() {
     child.kill().ok();
     let _ = child.wait();
 }
+
+#[test]
+fn windows_cmd_shell_raw_arg_wraps_command_preserving_inner_quotes() {
+    assert_eq!(
+        super::windows_cmd_shell_raw_arg(r#"gh issue create --title "hello world""#),
+        r#""gh issue create --title "hello world"""#
+    );
+}
+
+#[test]
+fn env_value_case_insensitive_finds_mixed_case_and_prefers_exact() {
+    let mut env = std::collections::HashMap::new();
+    env.insert("Path".to_string(), r"C:\Windows\System32".to_string());
+    assert_eq!(
+        super::env_value_case_insensitive(&env, "PATH"),
+        Some(r"C:\Windows\System32")
+    );
+    env.insert("PATH".to_string(), r"C:\Custom".to_string());
+    assert_eq!(
+        super::env_value_case_insensitive(&env, "PATH"),
+        Some(r"C:\Custom")
+    );
+}
+
+#[test]
+fn split_windows_path_env_strips_quotes_and_empties() {
+    let dirs = super::split_windows_path_env(
+        r#" ; "C:\Program Files\nodejs" ; C:\Users\me\AppData\Roaming\npm ;; "#,
+    );
+    assert_eq!(
+        dirs,
+        vec![
+            std::path::PathBuf::from(r"C:\Program Files\nodejs"),
+            std::path::PathBuf::from(r"C:\Users\me\AppData\Roaming\npm"),
+        ]
+    );
+}
+
+#[test]
+fn quote_windows_cmd_arg_escapes_spaces_backslashes_metachars_and_rejects_injection() {
+    assert_eq!(super::quote_windows_cmd_arg("-y").unwrap(), "-y");
+    assert_eq!(
+        super::quote_windows_cmd_arg("@modelcontextprotocol/server-filesystem").unwrap(),
+        "@modelcontextprotocol/server-filesystem"
+    );
+    assert_eq!(super::quote_windows_cmd_arg("").unwrap(), "\"\"");
+    assert_eq!(
+        super::quote_windows_cmd_arg(r"C:\Users\Alice Smith\repo").unwrap(),
+        r#""C:\Users\Alice Smith\repo""#
+    );
+    assert_eq!(
+        super::quote_windows_cmd_arg(r"C:\Users\Alice Smith\repo\").unwrap(),
+        r#""C:\Users\Alice Smith\repo\\""#
+    );
+    assert_eq!(
+        super::quote_windows_cmd_arg("a&b|c(d)").unwrap(),
+        "\"a&b|c(d)\""
+    );
+    assert_eq!(
+        super::quote_windows_cmd_arg(r"C:\foo\%USER%\bar").unwrap(),
+        r#""C:\foo\\"^%"USER"^%"\bar""#
+    );
+    assert_eq!(
+        super::quote_windows_cmd_arg("%PATH%").unwrap(),
+        r#"^%"PATH"^%"#
+    );
+    assert_eq!(
+        super::quote_windows_cmd_arg(r#"{"a":"b"}"#).unwrap(),
+        r#""{\"a\":\"b\"}""#
+    );
+
+    // Reject control chars and unsafe quote/operator combinations (CVE-2024-24576 class).
+    for bad in [
+        "line1\nline2",
+        "line1\rline2",
+        "nul\0byte",
+        "unbalanced\"quote",
+        r#"foo" & calc.exe & "bar"#,
+        r#"{"url":"https://x?a=1&b=2"}"#,
+    ] {
+        let err = super::quote_windows_cmd_arg(bad).expect_err(&format!("must reject {bad:?}"));
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn resolve_windows_stdio_launch_prefers_pathext_and_wraps_cmd_shims() {
+    let dir1 = tempfile::tempdir().expect("dir1");
+    let dir2 = tempfile::tempdir().expect("dir2");
+
+    // Simulate Node.js install: extensionless POSIX bash shim `npx` next to `npx.cmd`.
+    std::fs::write(dir1.path().join("npx"), "#!/usr/bin/env bash\n").expect("write posix shim");
+    std::fs::write(dir1.path().join("npx.cmd"), "@echo off\r\n").expect("write npx.cmd");
+    // Both `.exe` and `.cmd` in dir1: `.exe` wins under default PATHEXT order.
+    std::fs::write(dir1.path().join("tool.exe"), "mz").expect("write tool.exe");
+    std::fs::write(dir1.path().join("tool.cmd"), "@echo off\r\n").expect("write tool.cmd");
+    // `.cmd` in earlier dir beats `.exe` in later dir.
+    std::fs::write(dir1.path().join("shim.cmd"), "@echo off\r\n").expect("write shim.cmd");
+    std::fs::write(dir2.path().join("shim.exe"), "mz").expect("write shim.exe");
+    std::fs::write(dir2.path().join("node.exe"), "mz").expect("write node.exe");
+
+    let path_dirs = vec![dir1.path().to_path_buf(), dir2.path().to_path_buf()];
+    let pathext = Some(".COM;.EXE;.BAT;.CMD");
+
+    let npx_launch = super::resolve_windows_stdio_launch_in_dirs(
+        "npx",
+        &[
+            "-y".to_string(),
+            "@mcp/server".to_string(),
+            r"C:\My Folder\".to_string(),
+        ],
+        None,
+        &path_dirs,
+        pathext,
+    )
+    .expect("resolve npx");
+    let expected_npx_path = dir1
+        .path()
+        .join("npx.cmd")
+        .to_string_lossy()
+        .replace('/', "\\");
+    assert_eq!(
+        npx_launch,
+        super::WindowsStdioLaunch::CmdBatch {
+            raw_command_line: format!(
+                r#""{expected_npx_path}" -y @mcp/server "C:\My Folder\\""#
+            ),
+        }
+    );
+
+    let node_launch = super::resolve_windows_stdio_launch_in_dirs(
+        "node",
+        &["server.js".to_string()],
+        None,
+        &path_dirs,
+        pathext,
+    )
+    .expect("resolve node");
+    assert_eq!(
+        node_launch,
+        super::WindowsStdioLaunch::Direct {
+            program: dir2.path().join("node.exe"),
+            args: vec!["server.js".to_string()],
+        }
+    );
+
+    let tool_launch =
+        super::resolve_windows_stdio_launch_in_dirs("tool", &[], None, &path_dirs, pathext)
+            .expect("resolve tool");
+    assert_eq!(
+        tool_launch,
+        super::WindowsStdioLaunch::Direct {
+            program: dir1.path().join("tool.exe"),
+            args: vec![],
+        }
+    );
+
+    let shim_launch =
+        super::resolve_windows_stdio_launch_in_dirs("shim", &[], None, &path_dirs, pathext)
+            .expect("resolve shim");
+    assert!(matches!(
+        shim_launch,
+        super::WindowsStdioLaunch::CmdBatch { .. }
+    ));
+
+    // Explicit forward-slash `.cmd` path is normalized to backslashes for cmd.exe.
+    let explicit_cmd = super::resolve_windows_stdio_launch_in_dirs(
+        "C:/Program Files/nodejs/npx.cmd",
+        &["-y".to_string()],
+        None,
+        &[],
+        pathext,
+    )
+    .expect("resolve explicit cmd");
+    assert_eq!(
+        explicit_cmd,
+        super::WindowsStdioLaunch::CmdBatch {
+            raw_command_line: r#""C:\Program Files\nodejs\npx.cmd" -y"#.to_string(),
+        }
+    );
+
+    // Relative extensionless path resolves `.bat` against working_dir.
+    let script_dir = dir1.path().join("scripts");
+    std::fs::create_dir_all(&script_dir).expect("create scripts dir");
+    std::fs::write(script_dir.join("mcp.bat"), "@echo off\r\n").expect("write mcp.bat");
+    let rel_launch = super::resolve_windows_stdio_launch_in_dirs(
+        "scripts/mcp",
+        &["--stdio".to_string()],
+        Some(dir1.path()),
+        &[],
+        pathext,
+    )
+    .expect("resolve relative bat");
+    assert_eq!(
+        rel_launch,
+        super::WindowsStdioLaunch::CmdBatch {
+            raw_command_line: r#""scripts\mcp.bat" --stdio"#.to_string(),
+        }
+    );
+}

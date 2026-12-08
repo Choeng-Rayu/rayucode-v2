@@ -60,20 +60,12 @@ fn spawn_detached() -> anyhow::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Outlive this client: own session, not killed with the terminal.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    command.spawn()?;
+    // Outlive this client: own session on Unix, hidden console on Windows
+    // (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` instead of
+    // `DETACHED_PROCESS`, which would pop visible Windows Terminal tabs when
+    // companion spawns console-subsystem children).
+    let child = crate::platform::spawn_detached_without_console_window(&mut command)?;
+    crate::platform::reap_detached(child);
     Ok(())
 }
 

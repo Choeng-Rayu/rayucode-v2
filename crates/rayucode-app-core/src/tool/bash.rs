@@ -603,7 +603,6 @@ fn spawn_detached_progress_follower(task_id: String, output_file: std::path::Pat
     });
 }
 
-#[cfg(not(windows))]
 fn tool_scratch_dir() -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("RAYU_SCRATCH_DIR")
         .filter(|value| !value.is_empty())
@@ -617,29 +616,54 @@ fn tool_scratch_dir() -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-/// Every bash command is non-interactive: stdin is /dev/null (callers that
-/// pipe stdin drop it immediately), common tools are told not to prompt, and
-/// on unix the command runs in its own session with no controlling terminal so
+/// Every bash command is non-interactive: stdin is null (callers that pipe
+/// stdin drop it immediately), common tools are told not to prompt, and on
+/// unix the command runs in its own session with no controlling terminal so
 /// prompts that open /dev/tty directly (sudo, ssh, git credentials) fail fast
 /// instead of hanging. The agent sees the failure and reruns non-interactively.
-const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
+const NON_INTERACTIVE_ENV_COMMON: &[(&str, &str)] = &[
     ("GIT_TERMINAL_PROMPT", "0"),
-    ("GIT_ASKPASS", "true"),
     ("SSH_ASKPASS_REQUIRE", "never"),
     ("GCM_INTERACTIVE", "never"),
-    ("DEBIAN_FRONTEND", "noninteractive"),
-    ("PAGER", "cat"),
-    ("GIT_PAGER", "cat"),
-    ("SYSTEMD_PAGER", ""),
     ("NPM_CONFIG_YES", "true"),
     ("PIP_NO_INPUT", "1"),
 ];
 
-#[cfg(not(windows))]
+/// Unix-only non-interactive env vars (`true` and `cat` are POSIX binaries
+/// absent on stock Windows `cmd.exe`, and `DEBIAN_FRONTEND`/`SYSTEMD_PAGER`
+/// are Unix-specific).
+const NON_INTERACTIVE_ENV_UNIX: &[(&str, &str)] = &[
+    ("GIT_ASKPASS", "true"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("SYSTEMD_PAGER", ""),
+];
+
+/// Windows-only pager suppression: empty strings disable paging in Git, `gh`,
+/// `aws`, and similar CLIs without attempting to spawn a POSIX `cat` binary.
+const NON_INTERACTIVE_ENV_WINDOWS: &[(&str, &str)] = &[
+    ("PAGER", ""),
+    ("GIT_PAGER", ""),
+    ("GH_PAGER", ""),
+    ("AWS_PAGER", ""),
+];
+
+fn non_interactive_env_entries(is_windows: bool) -> Vec<(&'static str, &'static str)> {
+    let mut entries = NON_INTERACTIVE_ENV_COMMON.to_vec();
+    if is_windows {
+        entries.extend_from_slice(NON_INTERACTIVE_ENV_WINDOWS);
+    } else {
+        entries.extend_from_slice(NON_INTERACTIVE_ENV_UNIX);
+    }
+    entries
+}
+
 fn configure_non_interactive(command: &mut TokioCommand) {
     command.stdin(Stdio::null());
-    command.envs(NON_INTERACTIVE_ENV.iter().copied());
+    command.envs(non_interactive_env_entries(cfg!(windows)));
     command.env_remove("SSH_ASKPASS");
+    #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
             // New session: no controlling tty, own process group (so group
@@ -650,10 +674,11 @@ fn configure_non_interactive(command: &mut TokioCommand) {
     }
 }
 
-#[cfg(not(windows))]
 fn configure_tool_scratch(command: &mut TokioCommand) {
     if let Some(dir) = tool_scratch_dir() {
-        command.env("TMPDIR", &dir).env("RAYU_SCRATCH_DIR", dir);
+        #[cfg(not(windows))]
+        command.env("TMPDIR", &dir);
+        command.env("RAYU_SCRATCH_DIR", dir);
     }
 }
 
@@ -662,29 +687,57 @@ fn kill_process_group_pid(pid: u32) {
     let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
 }
 
-/// Kill a tokio child and (on Unix, where `build_shell_command` runs in its own
-/// session via `setsid`) its entire process group so descendants cannot survive.
-fn kill_tokio_child(child: &mut tokio::process::Child) {
+/// Kill an entire child process tree without blocking the Tokio runtime.
+async fn kill_process_group_pid_async(pid: u32) {
     #[cfg(unix)]
     {
-        if let Some(pid) = child.id() {
-            kill_process_group_pid(pid);
-        } else {
-            let _ = child.start_kill();
-        }
+        kill_process_group_pid(pid);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = child.start_kill();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::platform::signal_detached_process_group(pid, 0);
+        })
+        .await;
     }
 }
 
-#[cfg(unix)]
+/// Synchronous drop-path tree kill. On Windows, `signal_detached_process_group`
+/// runs `taskkill.exe /T /F` and may poll briefly, so offload it to a short OS
+/// thread rather than stalling a Tokio worker thread.
+fn kill_process_group_pid_on_drop(pid: u32) {
+    #[cfg(unix)]
+    {
+        kill_process_group_pid(pid);
+    }
+    #[cfg(windows)]
+    {
+        if std::thread::Builder::new()
+            .name("rayu-bash-kill-tree".to_string())
+            .spawn(move || {
+                let _ = crate::platform::signal_detached_process_group(pid, 0);
+            })
+            .is_err()
+        {
+            let _ = crate::platform::signal_detached_process_group(pid, 0);
+        }
+    }
+}
+
+/// Kill a tokio child and its entire descendant tree (process group via
+/// `setsid` on Unix; `taskkill /PID <pid> /T /F` on Windows) so descendants
+/// cannot survive timeouts or cancellations.
+async fn kill_tokio_child_async(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        kill_process_group_pid_async(pid).await;
+    }
+    let _ = child.start_kill();
+}
+
 struct ProcessGroupKillGuard {
     pid: Option<u32>,
 }
 
-#[cfg(unix)]
 impl ProcessGroupKillGuard {
     fn new(pid: Option<u32>) -> Self {
         Self { pid }
@@ -695,11 +748,10 @@ impl ProcessGroupKillGuard {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ProcessGroupKillGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
-            kill_process_group_pid(pid);
+            kill_process_group_pid_on_drop(pid);
         }
     }
 }
@@ -742,30 +794,16 @@ fn decode_lossy_line(buf: &mut Vec<u8>) -> String {
 
 fn build_shell_command(cmd_str: &str) -> TokioCommand {
     #[cfg(windows)]
-    {
-        let mut cmd = TokioCommand::new("cmd.exe");
-        // cmd.exe does not use the standard C runtime argument-decoding rules.
-        // Passing the command through `arg` makes Rust escape nested quotes for
-        // CommandLineToArgvW, which can corrupt commands such as:
-        //
-        //     gh issue create --title "text with spaces"
-        //
-        // Tokio's `raw_arg` is specifically provided for `cmd.exe /C`. Wrap the
-        // full command in the outer quotes expected by cmd so its inner quotes
-        // reach child programs intact. `/D` disables AutoRun hooks and `/S`
-        // selects the documented quote handling used with this form.
-        cmd.args(["/D", "/S", "/C"])
-            .raw_arg(format!("\"{cmd_str}\""));
-        cmd
-    }
+    let mut cmd = crate::platform::build_windows_cmd_shell_tokio(cmd_str);
     #[cfg(not(windows))]
-    {
+    let mut cmd = {
         let mut cmd = TokioCommand::new("bash");
         cmd.arg("-c").arg(cmd_str);
-        configure_tool_scratch(&mut cmd);
-        configure_non_interactive(&mut cmd);
         cmd
-    }
+    };
+    configure_tool_scratch(&mut cmd);
+    configure_non_interactive(&mut cmd);
+    cmd
 }
 
 fn configure_background_command_stdio(command: &mut TokioCommand) {
@@ -797,7 +835,7 @@ fn build_detached_shell_wrapper(command: &str) -> StdCommand {
             r#"eval "$RAYU_RELOAD_DETACH_COMMAND"; status=$?; printf '\n--- Command finished with exit code: %s ---\n' "$status"; exit "$status""#,
         )
         .env("RAYU_RELOAD_DETACH_COMMAND", command)
-        .envs(NON_INTERACTIVE_ENV.iter().copied())
+        .envs(non_interactive_env_entries(false))
         .env_remove("SSH_ASKPASS");
     if let Some(dir) = tool_scratch_dir() {
         cmd.env("TMPDIR", &dir).env("RAYU_SCRATCH_DIR", dir);
@@ -1028,17 +1066,21 @@ impl BashTool {
         command.envs(crate::session_env::session_env(&ctx.session_id));
         command
             .env("RAYU_SESSION_ID", &ctx.session_id)
-            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // On Windows, leave `kill_on_drop` off so `ProcessGroupKillGuard` can
+        // run `taskkill /PID <pid> /T /F` while `cmd.exe` is still alive;
+        // terminating `cmd.exe` first would orphan its descendants.
+        #[cfg(not(windows))]
+        command.kill_on_drop(true);
 
         if let Some(ref dir) = ctx.working_dir {
             command.current_dir(dir);
         }
         let mut child = command.spawn()?;
-        #[cfg(unix)]
         let child_pid = child.id();
+        let mut process_group_guard = ProcessGroupKillGuard::new(child_pid);
 
         let stdin_handle = child.stdin.take();
         use super::bash_progress::{BashPreview, PreviewReader};
@@ -1070,9 +1112,6 @@ impl BashTool {
         // the still-running task off to the background manager instead of killing it.
         let mut work_handle: tokio::task::JoinHandle<Result<ToolOutput>> =
             tokio::spawn(async move {
-                #[cfg(unix)]
-                let mut process_group_guard = ProcessGroupKillGuard::new(child_pid);
-
                 let stdout_task = tokio::spawn(collect_output_reporting_progress(
                     stdout_handle,
                     stdout_progress,
@@ -1088,7 +1127,6 @@ impl BashTool {
                 drop(stdin_handle);
 
                 let status = child.wait().await?;
-                #[cfg(unix)]
                 process_group_guard.disarm();
 
                 let stdout = stdout_task.await.unwrap_or_default();
@@ -1122,13 +1160,13 @@ impl BashTool {
                 }
             }
             Err(_) if params.kill_on_timeout => {
-                // Hard kill requested: terminate the entire process group so
-                // child processes (e.g. `sleep` inside `bash -c`) cannot
-                // continue writing after timeout, briefly allow `child.wait()`
-                // to reap the killed child cleanly, then return exit code 124.
-                #[cfg(unix)]
+                // Hard kill requested: terminate the entire process tree so
+                // child processes (e.g. `sleep` inside `bash -c`, or `cargo`
+                // under `cmd.exe`) cannot continue writing after timeout,
+                // briefly allow `child.wait()` to reap the killed child
+                // cleanly, then return exit code 124.
                 if let Some(pid) = child_pid {
-                    kill_process_group_pid(pid);
+                    kill_process_group_pid_async(pid).await;
                 }
                 if tokio::time::timeout(Duration::from_millis(200), &mut work_handle)
                     .await
@@ -1464,8 +1502,10 @@ impl BashTool {
 					cmd.envs(cloud_environment);
 					cmd.envs(session_environment);
 					cmd.env("RAYU_SESSION_ID", &session_id_env);
-					// build_shell_command runs the child in its own session
-					// (setsid), so it is already its own process group leader.
+					// On Windows, leave `kill_on_drop` off so
+					// `ProcessGroupKillGuard` can walk `cmd.exe`'s live child
+					// tree with `taskkill /T /F` before the shell exits.
+                    #[cfg(not(windows))]
                     cmd.kill_on_drop(true);
                     configure_background_command_stdio(&mut cmd);
                     if let Some(ref dir) = working_dir {
@@ -1474,7 +1514,6 @@ impl BashTool {
                     let mut child = cmd
                         .spawn()
                         .map_err(|e| anyhow::anyhow!("Failed to spawn command: {}", e))?;
-                    #[cfg(unix)]
                     let mut process_group_guard = ProcessGroupKillGuard::new(child.id());
 
                     // Stream output to file
@@ -1510,7 +1549,7 @@ impl BashTool {
                                 }
                             }, if timeout_duration.is_some() => {
                                 timed_out = true;
-                                kill_tokio_child(&mut child);
+                                kill_tokio_child_async(&mut child).await;
                                 break;
                             }
                             res = async {
@@ -1572,7 +1611,6 @@ impl BashTool {
 
                     if timed_out {
                         let _ = child.wait().await;
-                        #[cfg(unix)]
                         process_group_guard.disarm();
                         let msg = timeout_message(timeout_ms.unwrap_or_default());
                         let timeout_line = format!("\n--- {} ---\n", msg);
@@ -1581,7 +1619,6 @@ impl BashTool {
                     }
 
                     let status = child.wait().await?;
-                    #[cfg(unix)]
                     process_group_guard.disarm();
                     let exit_code = status.code();
 

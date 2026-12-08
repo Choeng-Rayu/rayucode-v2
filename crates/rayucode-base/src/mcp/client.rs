@@ -213,7 +213,9 @@ pub struct McpClient {
 /// What actually carries the JSON-RPC messages for a client.
 enum Backend {
     /// Local child process speaking newline-delimited JSON over stdio.
-    Stdio(Child),
+    /// Wrapped in `Option` so `Drop` can hand ownership to a Windows
+    /// process-tree cleanup thread before `Child::drop` terminates the parent.
+    Stdio(Option<Child>),
     /// Remote server over Streamable HTTP or legacy SSE.
     Remote(super::remote::RemoteConnection),
 }
@@ -253,12 +255,37 @@ impl McpClient {
             suppress_browser_launch(&mut env, &config.env);
         }
 
-        let mut command = Command::new(&config.command);
+        #[cfg(windows)]
+        let mut command = {
+            let launch = crate::platform::resolve_windows_stdio_launch(
+                &config.command,
+                &config.args,
+                working_dir,
+                &env,
+            )
+            .with_context(|| format!("Invalid MCP server launch command: {}", config.command))?;
+            match launch {
+                crate::platform::WindowsStdioLaunch::Direct { program, args } => {
+                    let mut cmd = Command::new(program);
+                    cmd.args(args);
+                    crate::platform::apply_no_console_window_tokio(&mut cmd);
+                    cmd
+                }
+                crate::platform::WindowsStdioLaunch::CmdBatch { raw_command_line } => {
+                    crate::platform::build_windows_cmd_shell_tokio(&raw_command_line)
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut cmd = Command::new(&config.command);
+            cmd.args(&config.args);
+            cmd
+        };
         if !interactive {
             command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
         }
         command
-            .args(&config.args)
             .envs(&env)
             .env(crate::inherited_children::MCP_CHILD_MARKER_ENV, "1")
             .stdin(Stdio::piped())
@@ -392,7 +419,7 @@ impl McpClient {
 
         let mut client = Self {
             handle,
-            backend: Backend::Stdio(child),
+            backend: Backend::Stdio(Some(child)),
         };
 
         if let Err(err) = client.initialize().await {
@@ -428,11 +455,11 @@ impl McpClient {
     ) -> String {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(100), stderr_task).await;
         let exit_detail = match &mut self.backend {
-            Backend::Stdio(child) => match child.try_wait() {
+            Backend::Stdio(Some(child)) => match child.try_wait() {
                 Ok(Some(status)) => Some(format!("exit status: {status}")),
                 _ => None,
             },
-            Backend::Remote(_) => None,
+            Backend::Stdio(None) | Backend::Remote(_) => None,
         };
         let stderr_lines: Vec<String> = stderr_tail
             .lock()
@@ -639,7 +666,8 @@ impl McpClient {
     /// Check if server is still running
     pub fn is_running(&mut self) -> bool {
         match &mut self.backend {
-            Backend::Stdio(child) => matches!(child.try_wait(), Ok(None)),
+            Backend::Stdio(Some(child)) => matches!(child.try_wait(), Ok(None)),
+            Backend::Stdio(None) => false,
             Backend::Remote(connection) => connection.is_running(),
         }
     }
@@ -652,7 +680,7 @@ impl McpClient {
     /// Shutdown the server
     pub async fn shutdown(&mut self) {
         match &mut self.backend {
-            Backend::Stdio(child) => {
+            Backend::Stdio(Some(child)) => {
                 let _ = self
                     .handle
                     .writer_tx
@@ -661,9 +689,10 @@ impl McpClient {
 
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-                kill_process_group(child);
+                kill_process_group_async(child).await;
                 let _ = child.kill().await;
             }
+            Backend::Stdio(None) => {}
             Backend::Remote(connection) => connection.shutdown().await,
         }
     }
@@ -738,36 +767,118 @@ fn is_sensitive_inherited_env_key(key: &str) -> bool {
         )
 }
 
-fn mcp_child_env(
+fn mcp_child_env_for_platform(
     mut inherited: HashMap<String, String>,
     explicit: &HashMap<String, String>,
+    case_insensitive_keys: bool,
 ) -> HashMap<String, String> {
     inherited.retain(|key, _| !is_sensitive_inherited_env_key(key));
+    if case_insensitive_keys {
+        inherited.retain(|key, _| {
+            !explicit
+                .keys()
+                .any(|explicit_key| explicit_key.eq_ignore_ascii_case(key))
+        });
+    }
     inherited.extend(explicit.clone());
     inherited
 }
 
+fn mcp_child_env(
+    inherited: HashMap<String, String>,
+    explicit: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    mcp_child_env_for_platform(inherited, explicit, cfg!(windows))
+}
+
 impl Drop for McpClient {
     fn drop(&mut self) {
-        if let Backend::Stdio(child) = &mut self.backend {
-            kill_process_group(child);
-            if let Err(error) = child.start_kill() {
-                crate::logging::info(&format!("MCP child cleanup failed: {error}"));
+        if let Backend::Stdio(slot) = &mut self.backend
+            && let Some(mut child) = slot.take()
+        {
+            #[cfg(unix)]
+            {
+                kill_process_group_unix(&child);
+                if let Err(error) = child.start_kill() {
+                    crate::logging::info(&format!("MCP child cleanup failed: {error}"));
+                }
+            }
+            #[cfg(windows)]
+            {
+                let pid = child.id();
+                if let Some(pid) = pid {
+                    // Keep `child` alive until `taskkill /T /F` has walked its
+                    // process tree; terminating `cmd.exe` first would orphan
+                    // `node.exe` / `python.exe` MCP descendants.
+                    let spawned = std::thread::Builder::new()
+                        .name("rayu-mcp-kill-tree".to_string())
+                        .spawn(move || {
+                            let _ = crate::platform::signal_detached_process_group(pid, 0);
+                            if let Err(error) = child.start_kill() {
+                                crate::logging::info(&format!(
+                                    "MCP child cleanup failed: {error}"
+                                ));
+                            }
+                            drop(child);
+                        });
+                    if spawned.is_err() {
+                        let _ = crate::platform::signal_detached_process_group(pid, 0);
+                    }
+                }
             }
         }
     }
 }
 
-fn kill_process_group(child: &Child) {
-    #[cfg(unix)]
+#[cfg(unix)]
+fn kill_process_group_unix(child: &Child) {
     if let Some(pid) = child.id() {
         // SAFETY: the child leads its own process group (process_group(0)).
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
-    let _ = child;
+}
+
+async fn kill_process_group_async(child: &Child) {
+    #[cfg(unix)]
+    kill_process_group_unix(child);
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::platform::signal_detached_process_group(pid, 0);
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod windows_env_tests {
+    use super::mcp_child_env_for_platform;
+    use std::collections::HashMap;
+
+    #[test]
+    fn windows_explicit_path_replaces_mixed_case_inherited_path() {
+        let inherited = HashMap::from([
+            ("Path".to_string(), r"C:\Windows\System32".to_string()),
+            ("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string()),
+        ]);
+        let explicit = HashMap::from([(
+            "PATH".to_string(),
+            r"C:\Custom\bin;C:\Windows\System32".to_string(),
+        )]);
+
+        let env = mcp_child_env_for_platform(inherited, &explicit, true);
+        assert!(!env.contains_key("Path"));
+        assert_eq!(
+            crate::platform::env_value_case_insensitive(&env, "PATH"),
+            Some(r"C:\Custom\bin;C:\Windows\System32")
+        );
+        assert_eq!(
+            crate::platform::env_value_case_insensitive(&env, "pathext"),
+            Some(".COM;.EXE;.BAT;.CMD")
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
