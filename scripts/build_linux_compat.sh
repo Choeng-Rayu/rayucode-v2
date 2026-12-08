@@ -74,7 +74,11 @@ echo "Embedding git metadata: hash=${git_hash:-<none>} tag=${git_tag:-<none>} di
 
 docker run --rm \
   -e CARGO_TERM_COLOR=always \
+  -e CARGO_INCREMENTAL \
   -e CARGO_PROFILE_RELEASE_OPT_LEVEL \
+  -e CARGO_PROFILE_RELEASE_LTO \
+  -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+  -e CARGO_PROFILE_RELEASE_STRIP \
   -e CARGO_BUILD_JOBS \
   -e RAYU_CI_BUILD \
   -e RAYU_USE_PLAIN_CARGO \

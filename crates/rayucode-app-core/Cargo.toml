@@ -101,10 +101,11 @@ rayucode-tool-core = { path = "../rayucode-tool-core" }
 rayucode-codemode = { path = "../rayucode-codemode" }
 rayucode-tool-types = { path = "../rayucode-tool-types" }
 
-# Archive extraction (for auto-update)
+# Archive extraction (for auto-update: gzip, zstd full archives & delta patches)
 flate2 = "1"
 tar = "0.4"
 tempfile = "3"
+zstd = { version = "0.14", default-features = false }
 agentgrep = { git = "https://github.com/1jehuang/agentgrep.git", tag = "v0.2.0" }
 
 [features]

@@ -2,6 +2,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -138,6 +139,44 @@ pub fn update_estimate(summary: String, duration: Duration) -> UpdateEstimate {
     }
 }
 
+pub fn get_platform_stem() -> &'static str {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-aarch64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x86_64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-aarch64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "windows-aarch64"
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+    )))]
+    {
+        "unknown"
+    }
+}
+
 pub fn get_asset_name() -> &'static str {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
@@ -174,6 +213,91 @@ pub fn get_asset_name() -> &'static str {
     {
         "rayu-unknown"
     }
+}
+
+/// Parsed metadata from an incremental delta release asset name:
+/// `rayu-delta-<platform_stem>-from-<from_version>-<base_sha_prefix>.tar.zst`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaAssetMeta {
+    pub from_version: String,
+    pub base_sha_prefix: String,
+}
+
+pub fn parse_delta_asset_name(name: &str, platform_stem: &str) -> Option<DeltaAssetMeta> {
+    let prefix = format!("rayu-delta-{platform_stem}-from-");
+    let body = name.strip_prefix(&prefix)?.strip_suffix(".tar.zst")?;
+    let (from_version, base_sha_prefix) = body.rsplit_once('-')?;
+    if from_version.is_empty()
+        || from_version.contains('/')
+        || from_version.contains('\\')
+        || from_version.contains("..")
+        || !from_version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+    {
+        return None;
+    }
+    if !(16..=64).contains(&base_sha_prefix.len())
+        || !base_sha_prefix.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(DeltaAssetMeta {
+        from_version: from_version.to_string(),
+        base_sha_prefix: base_sha_prefix.to_ascii_lowercase(),
+    })
+}
+
+/// Select the preferred full (non-delta) release asset for a platform.
+///
+/// Order:
+/// 1. `rayu-zst-<platform_stem>.tar.zst` (smallest & fastest full archive)
+/// 2. `rayu-<platform_stem>.tar.gz` (compressed archive, including Windows!)
+/// 3. `<asset_name>.tar.gz` (legacy fixture naming compatibility)
+/// 4. `<asset_name>` (raw executable fallback)
+pub fn select_full_platform_asset<'a>(
+    release: &'a GitHubRelease,
+    platform_stem: &str,
+    asset_name: &str,
+    is_preview: bool,
+) -> Option<&'a GitHubAsset> {
+    let zst_name = format!("rayu-zst-{platform_stem}.tar.zst");
+    let tgz_stem_name = format!("rayu-{platform_stem}.tar.gz");
+    let tgz_asset_name = format!("{asset_name}.tar.gz");
+
+    let valid = |a: &GitHubAsset| {
+        if is_preview {
+            a._size > 0 && !a.browser_download_url.is_empty()
+        } else {
+            !a.browser_download_url.is_empty()
+        }
+    };
+
+    if let Some(asset) = release
+        .assets
+        .iter()
+        .find(|a| a.name == zst_name && valid(a))
+    {
+        return Some(asset);
+    }
+    if let Some(asset) = release
+        .assets
+        .iter()
+        .find(|a| a.name == tgz_stem_name && valid(a))
+    {
+        return Some(asset);
+    }
+    if let Some(asset) = release
+        .assets
+        .iter()
+        .find(|a| a.name == tgz_asset_name && valid(a))
+    {
+        return Some(asset);
+    }
+    release
+        .assets
+        .iter()
+        .find(|a| a.name == asset_name && valid(a))
 }
 
 pub fn summarize_git_pull_failure(stderr: &[u8]) -> String {
@@ -366,11 +490,29 @@ pub fn parse_sha256sums(contents: &str) -> Result<HashMap<String, String>> {
 }
 
 pub fn verify_asset_checksum_text(contents: &str, asset_name: &str, bytes: &[u8]) -> Result<()> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    verify_asset_checksum_reader(contents, asset_name, &mut cursor)
+}
+
+pub fn verify_asset_checksum_reader<R: Read>(
+    contents: &str,
+    asset_name: &str,
+    reader: &mut R,
+) -> Result<()> {
     let checksums = parse_sha256sums(contents)?;
     let expected = checksums
         .get(asset_name)
         .ok_or_else(|| anyhow::anyhow!("SHA256SUMS does not list {}", asset_name))?;
-    let actual = format!("{:x}", Sha256::digest(bytes));
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected) {
         anyhow::bail!(
             "Checksum mismatch for {}: expected {}, got {}",
@@ -650,5 +792,135 @@ mod tests {
             estimate_source_update_duration(true, true, None),
             Duration::from_secs(90)
         );
+    }
+
+    #[test]
+    fn parse_delta_asset_name_accepts_valid_and_rejects_malformed_and_traversal() {
+        let meta = parse_delta_asset_name(
+            "rayu-delta-linux-x86_64-from-3.0.59-0123456789ABCDEF.tar.zst",
+            "linux-x86_64",
+        )
+        .expect("valid delta name should parse");
+        assert_eq!(meta.from_version, "3.0.59");
+        assert_eq!(meta.base_sha_prefix, "0123456789abcdef");
+
+        let prerelease = parse_delta_asset_name(
+            "rayu-delta-macos-aarch64-from-3.0.59-preview.2-abcdef0123456789abcdef0123456789.tar.zst",
+            "macos-aarch64",
+        )
+        .expect("prerelease delta name should parse");
+        assert_eq!(prerelease.from_version, "3.0.59-preview.2");
+
+        for bad in [
+            // Wrong platform
+            "rayu-delta-macos-aarch64-from-3.0.59-0123456789abcdef.tar.zst",
+            // Wrong extension
+            "rayu-delta-linux-x86_64-from-3.0.59-0123456789abcdef.tar.gz",
+            // Too-short SHA prefix (<16 hex chars)
+            "rayu-delta-linux-x86_64-from-3.0.59-0123456789abcd.tar.zst",
+            // Non-hex SHA prefix
+            "rayu-delta-linux-x86_64-from-3.0.59-0123456789abcdeg.tar.zst",
+            // Path traversal attempts
+            "rayu-delta-linux-x86_64-from-../3.0.59-0123456789abcdef.tar.zst",
+            "rayu-delta-linux-x86_64-from-3.0..59-0123456789abcdef.tar.zst",
+            "rayu-delta-linux-x86_64-from-a\\b-0123456789abcdef.tar.zst",
+            // Missing version
+            "rayu-delta-linux-x86_64-from--0123456789abcdef.tar.zst",
+        ] {
+            assert!(
+                parse_delta_asset_name(bad, "linux-x86_64").is_none(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_full_platform_asset_prefers_zst_then_compressed_tgz_including_windows() {
+        let mk = |name: &str, size: u64| GitHubAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+            _size: size,
+        };
+        let release_with = |assets: Vec<GitHubAsset>| GitHubRelease {
+            tag_name: "v3.0.60".to_string(),
+            _name: None,
+            _html_url: String::new(),
+            _published_at: None,
+            assets,
+            _target_commitish: String::new(),
+        };
+
+        // Linux prefers zstd over tar.gz over raw binary, and ignores deltas.
+        let linux_all = release_with(vec![
+            mk(
+                "rayu-delta-linux-x86_64-from-3.0.59-0123456789abcdef.tar.zst",
+                5_000_000,
+            ),
+            mk("rayu-linux-x86_64.tar.gz", 50_000_000),
+            mk("rayu-zst-linux-x86_64.tar.zst", 35_000_000),
+        ]);
+        assert_eq!(
+            select_full_platform_asset(&linux_all, "linux-x86_64", "rayu-linux-x86_64", false)
+                .map(|a| a.name.as_str()),
+            Some("rayu-zst-linux-x86_64.tar.zst")
+        );
+
+        // Windows must prefer zstd, then compressed `.tar.gz`, NOT raw `.exe`!
+        let win_all = release_with(vec![
+            mk("rayu-windows-x86_64.exe", 150_000_000),
+            mk("rayu-windows-x86_64.tar.gz", 55_000_000),
+            mk("rayu-zst-windows-x86_64.tar.zst", 38_000_000),
+        ]);
+        assert_eq!(
+            select_full_platform_asset(
+                &win_all,
+                "windows-x86_64",
+                "rayu-windows-x86_64.exe",
+                false
+            )
+            .map(|a| a.name.as_str()),
+            Some("rayu-zst-windows-x86_64.tar.zst")
+        );
+
+        let win_tgz = release_with(vec![
+            mk("rayu-windows-x86_64.exe", 150_000_000),
+            mk("rayu-windows-x86_64.tar.gz", 55_000_000),
+        ]);
+        assert_eq!(
+            select_full_platform_asset(
+                &win_tgz,
+                "windows-x86_64",
+                "rayu-windows-x86_64.exe",
+                false
+            )
+            .map(|a| a.name.as_str()),
+            Some("rayu-windows-x86_64.tar.gz")
+        );
+
+        // Preview releases reject zero-size assets.
+        let preview_zero = release_with(vec![mk("rayu-zst-linux-x86_64.tar.zst", 0)]);
+        assert!(
+            select_full_platform_asset(&preview_zero, "linux-x86_64", "rayu-linux-x86_64", true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn verify_asset_checksum_reader_verifies_stream_and_rejects_mismatch() {
+        let payload = vec![0x5Au8; 600 * 1024];
+        let digest = format!("{:x}", Sha256::digest(&payload));
+        let sums = format!("{digest}  rayu-zst-linux-x86_64.tar.zst\n");
+        let mut cursor = std::io::Cursor::new(&payload);
+        verify_asset_checksum_reader(&sums, "rayu-zst-linux-x86_64.tar.zst", &mut cursor)
+            .expect("matching stream should verify");
+
+        let mut bad = payload.clone();
+        bad[1234] ^= 0xFF;
+        let mut bad_cursor = std::io::Cursor::new(&bad);
+        let err =
+            verify_asset_checksum_reader(&sums, "rayu-zst-linux-x86_64.tar.zst", &mut bad_cursor)
+                .expect_err("corrupted stream must fail checksum")
+                .to_string();
+        assert!(err.contains("Checksum mismatch"));
     }
 }

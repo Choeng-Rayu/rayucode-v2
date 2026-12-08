@@ -3,7 +3,8 @@ use crate::storage;
 use anyhow::{Context, Result};
 use rayucode_update_core::{
     BACKGROUND_UPDATE_THRESHOLD, estimate_release_update_duration, estimate_source_update_duration,
-    format_duration_estimate, get_asset_name, summarize_git_pull_failure, update_estimate,
+    format_duration_estimate, get_asset_name, get_platform_stem, select_full_platform_asset,
+    summarize_git_pull_failure, update_estimate, verify_asset_checksum_reader,
     verify_asset_checksum_text, version_is_newer,
 };
 pub use rayucode_update_core::{
@@ -17,6 +18,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "update_delta.rs"]
+mod update_delta;
 #[path = "update_dev_guard.rs"]
 mod update_dev_guard;
 #[path = "update_metadata.rs"]
@@ -294,18 +297,9 @@ fn latest_main_sha_blocking() -> Result<String> {
 
 fn platform_asset(release: &GitHubRelease) -> Result<&GitHubAsset> {
     let asset_name = get_asset_name();
-    release
-        .assets
-        .iter()
-        .find(|a| {
-            if preview_number(&release.tag_name).is_some() {
-                (a.name == asset_name || a.name == format!("{asset_name}.tar.gz"))
-                    && a._size > 0
-                    && !a.browser_download_url.is_empty()
-            } else {
-                a.name.starts_with(asset_name)
-            }
-        })
+    let platform_stem = get_platform_stem();
+    let is_preview = preview_number(&release.tag_name).is_some();
+    select_full_platform_asset(release, platform_stem, asset_name, is_preview)
         .ok_or_else(|| anyhow::anyhow!("No asset found for platform: {}", asset_name))
 }
 
@@ -313,12 +307,10 @@ fn checksum_asset(release: &GitHubRelease) -> Option<&GitHubAsset> {
     release.assets.iter().find(|a| a.name == "SHA256SUMS")
 }
 
-fn verify_asset_checksum_if_available(
+fn fetch_checksum_manifest(
     client: &reqwest::blocking::Client,
     release: &GitHubRelease,
-    asset: &GitHubAsset,
-    bytes: &[u8],
-) -> Result<()> {
+) -> Result<String> {
     let Some(checksum_asset) = checksum_asset(release) else {
         anyhow::bail!(
             "Release {} is missing SHA256SUMS; refusing to install unverified binary",
@@ -333,8 +325,32 @@ fn verify_asset_checksum_if_available(
     if !response.status().is_success() {
         anyhow::bail!("SHA256SUMS download failed: {}", response.status());
     }
-    let contents = response.text().context("Failed to read SHA256SUMS")?;
+    response.text().context("Failed to read SHA256SUMS")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn verify_asset_checksum_if_available(
+    client: &reqwest::blocking::Client,
+    release: &GitHubRelease,
+    asset: &GitHubAsset,
+    bytes: &[u8],
+) -> Result<()> {
+    let contents = fetch_checksum_manifest(client, release)?;
     verify_asset_checksum_text(&contents, &asset.name, bytes)?;
+    crate::logging::info(&format!("Verified SHA256 checksum for {}", asset.name));
+    Ok(())
+}
+
+fn verify_asset_checksum_file_if_available(
+    client: &reqwest::blocking::Client,
+    release: &GitHubRelease,
+    asset: &GitHubAsset,
+    file_path: &Path,
+) -> Result<()> {
+    let contents = fetch_checksum_manifest(client, release)?;
+    let mut file = fs::File::open(file_path)
+        .with_context(|| format!("Failed to open {} for checksum", file_path.display()))?;
+    verify_asset_checksum_reader(&contents, &asset.name, &mut file)?;
     crate::logging::info(&format!("Verified SHA256 checksum for {}", asset.name));
     Ok(())
 }
@@ -385,16 +401,31 @@ fn install_main_source_update_blocking(latest_sha: &str) -> Result<PathBuf> {
 fn prepare_release_update(release: GitHubRelease) -> Result<PreparedUpdate> {
     let current_version = rayucode_build_meta::version();
 
-    let Ok(asset) = platform_asset(&release) else {
+    let Ok(full_asset) = platform_asset(&release) else {
         return Ok(PreparedUpdate::None {
             current: current_version.to_string(),
         });
     };
+    let delta = update_delta::find_matching_delta_asset(&release, full_asset);
+    let (download_size, label) = match delta {
+        Some(ref candidate) => (candidate.asset._size, "Delta update"),
+        None => (full_asset._size, "Prebuilt update"),
+    };
     let metadata = UpdateMetadata::load().unwrap_or_default();
-    let duration = estimate_release_update_duration(asset._size, metadata.last_release_update_secs);
-    let size_mb = asset._size as f64 / (1024.0 * 1024.0);
+    let duration = estimate_release_update_duration(
+        download_size,
+        if delta.is_some() {
+            // Historical timings from older full-archive downloads overstate
+            // delta download time; estimate directly from the delta size.
+            None
+        } else {
+            metadata.last_release_update_secs
+        },
+    );
+    let size_mb = download_size as f64 / (1024.0 * 1024.0);
     let summary = format!(
-        "Prebuilt update {} → {} (~{:.0} MB, {}). {}",
+        "{} {} → {} (~{:.1} MB, {}). {}",
+        label,
         current_version,
         release.tag_name,
         size_mb,
@@ -665,15 +696,11 @@ fn check_for_main_update_blocking() -> Result<Option<GitHubRelease>> {
     }
 
     // Fallback: use latest stable release if available
-    if let Ok(release) = fetch_latest_release_blocking() {
-        let asset_name = get_asset_name();
-        let has_asset = release
-            .assets
-            .iter()
-            .any(|a| a.name.starts_with(asset_name));
-        if has_asset && release_is_update(&release)? {
-            return Ok(Some(release));
-        }
+    if let Ok(release) = fetch_latest_release_blocking()
+        && platform_asset(&release).is_ok()
+        && release_is_update(&release)?
+    {
+        return Ok(Some(release));
     }
 
     Ok(None)
@@ -785,6 +812,7 @@ fn build_from_source() -> Result<PathBuf> {
 /// that want a final size). Progress callbacks are invoked across retries using
 /// the cumulative bytes already on disk, so the UI never appears to go
 /// backwards when a stalled connection reconnects.
+#[cfg_attr(not(test), allow(dead_code))]
 fn download_asset_with_resume(
     client: &reqwest::blocking::Client,
     download_url: &str,
@@ -967,139 +995,68 @@ fn log_download_retry_short(attempt: usize, downloaded: u64, total: u64) {
     ));
 }
 
-pub fn download_and_install_blocking_with_progress(
+fn download_and_verify_asset_to_part(
+    client: &reqwest::blocking::Client,
     release: &GitHubRelease,
-    mut on_progress: impl FnMut(DownloadProgress),
-) -> Result<PathBuf> {
-    let started = Instant::now();
-    let asset = platform_asset(release)?;
+    asset: &GitHubAsset,
+    part_path: &Path,
+    on_progress: &mut impl FnMut(DownloadProgress),
+) -> Result<()> {
+    let total_hint = (asset._size > 0).then_some(asset._size);
+    let had_existing_part = fs::metadata(part_path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
 
-    let download_url = asset.browser_download_url.clone();
+    update_delta::download_asset_to_file_with_resume(
+        client,
+        &asset.browser_download_url,
+        part_path,
+        total_hint,
+        on_progress,
+    )?;
 
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join(format!("rayu-update-{}", std::process::id()));
-
-    // The `timeout` here applies per request. Since each retry below is a
-    // separate request, this acts as a *per-attempt* budget rather than a cap
-    // on the whole asset: a slow-but-progressing download resumes via HTTP
-    // Range across attempts (up to DOWNLOAD_MAX_ATTEMPTS), so it can complete
-    // even when a single attempt would not finish in time. A genuinely hung
-    // connection is still bounded by the per-attempt timeout.
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(DOWNLOAD_ATTEMPT_TIMEOUT)
-        .user_agent("rayu-updater")
-        .build()?;
-
-    let total_hint = if asset._size > 0 {
-        Some(asset._size)
-    } else {
-        None
-    };
-    let (bytes, _total) =
-        download_asset_with_resume(&client, &download_url, total_hint, &mut on_progress)?;
-
-    verify_asset_checksum_if_available(&client, release, asset, &bytes)?;
-
-    let mut installed_version_dir: Option<PathBuf> = None;
-    if asset.name.ends_with(".tar.gz") {
-        let cursor = std::io::Cursor::new(&bytes);
-        let gz = flate2::read::GzDecoder::new(cursor);
-        let mut archive = tar::Archive::new(gz);
-        let extract_dir = temp_path.with_extension("extract");
-        if extract_dir.exists() {
-            let _ = fs::remove_dir_all(&extract_dir);
-        }
-        fs::create_dir_all(&extract_dir).context("Failed to create archive extraction dir")?;
-        let mut extracted_binary: Option<PathBuf> = None;
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let entry_path = entry.path()?.into_owned();
-            if entry_path.components().count() != 1 {
-                continue;
-            }
-            let file_name = entry_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if file_name.is_empty() || file_name.ends_with(".tar.gz") {
-                continue;
-            }
-            let dest = extract_dir.join(&file_name);
-            entry.unpack(&dest)?;
-            if file_name.starts_with("rayu") && !file_name.ends_with(".bin") {
-                extracted_binary = Some(dest);
-            }
-        }
-        let Some(extracted_binary) = extracted_binary else {
-            anyhow::bail!("Could not find rayu binary inside tar.gz archive");
-        };
-        crate::platform::set_permissions_executable(&extracted_binary)?;
-
-        let version = release.tag_name.trim_start_matches('v');
-        let dest_dir = build::builds_dir()?.join("versions").join(version);
-        fs::create_dir_all(&dest_dir).context("Failed to create version install dir")?;
-        let mut installed_files = Vec::new();
-        for entry in fs::read_dir(&extract_dir).context("Failed to read extracted archive")? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let name = entry.file_name();
-            let name_string = name.to_string_lossy();
-            let dest_name = if name_string == get_asset_name()
-                || name_string == format!("{}.exe", get_asset_name())
+    match verify_asset_checksum_file_if_available(client, release, asset, part_path) {
+        Ok(()) => Ok(()),
+        Err(err) if had_existing_part && err.to_string().contains("Checksum mismatch") => {
+            // A previously interrupted `.part` file may have been stale or
+            // corrupted on disk. Discard it and retry once from byte 0 before
+            // failing closed on checksum mismatch.
+            crate::logging::warn(&format!(
+                "update: resumed partial download {} failed checksum verification ({}); retrying fresh download",
+                asset.name, err
+            ));
+            let _ = fs::remove_file(part_path);
+            update_delta::download_asset_to_file_with_resume(
+                client,
+                &asset.browser_download_url,
+                part_path,
+                total_hint,
+                on_progress,
+            )?;
+            if let Err(retry_err) =
+                verify_asset_checksum_file_if_available(client, release, asset, part_path)
             {
-                build::binary_name().to_string()
-            } else {
-                name_string.to_string()
-            };
-            let dest = dest_dir.join(dest_name);
-            if dest.exists() {
-                fs::remove_file(&dest)?;
+                let _ = fs::remove_file(part_path);
+                return Err(retry_err);
             }
-            fs::copy(entry.path(), &dest)
-                .with_context(|| format!("Failed to install {}", dest.display()))?;
-            if dest
-                .file_name()
-                .is_some_and(|name| name == build::binary_name())
-                || dest.extension().is_some_and(|ext| ext == "bin")
-            {
-                crate::platform::set_permissions_executable(&dest)?;
-            }
-            installed_files.push(dest);
+            Ok(())
         }
-        // Give every installed file the same mtime. The wrapper script and the
-        // `.bin` payload otherwise land with whatever sub-second skew the copy
-        // loop produced, and any code comparing binary freshness by mtime then
-        // sees two "different age" files for one logical install.
-        let install_stamp = SystemTime::now();
-        for path in &installed_files {
-            if let Ok(file) = fs::File::options().write(true).open(path) {
-                let _ = file.set_modified(install_stamp);
+        Err(err) => {
+            if err.to_string().contains("Checksum mismatch") {
+                let _ = fs::remove_file(part_path);
             }
+            Err(err)
         }
-        let _ = fs::remove_dir_all(&extract_dir);
-        installed_version_dir = Some(dest_dir.join(build::binary_name()));
-    } else {
-        fs::write(&temp_path, &bytes).context("Failed to write temp file")?;
     }
+}
 
-    let version = release.tag_name.trim_start_matches('v');
-    let mut metadata = UpdateMetadata::load().unwrap_or_default();
-
-    let versioned_path = if let Some(versioned_path) = installed_version_dir {
-        versioned_path
-    } else {
-        crate::platform::set_permissions_executable(&temp_path)?;
-        let versioned_path = build::install_binary_at_version(&temp_path, version)?;
-        let _ = fs::remove_file(&temp_path);
-        versioned_path
-    };
-    // On Termux the glibc release binary needs its ELF interpreter repointed at
-    // Termux's glibc loader (mirrors scripts/install.sh). Fail before advancing
-    // any channel symlinks so we never switch to a binary that cannot exec.
-    patch_termux_interpreter_if_needed(&versioned_path)?;
+fn finalize_installed_release(
+    release: &GitHubRelease,
+    version: &str,
+    installed_from_url: &str,
+    started: Instant,
+    record_duration: bool,
+) -> Result<()> {
     if let Err(error) = build::advance_shared_server_if_tracking_stable(version) {
         crate::logging::warn(&format!(
             "update: failed to advance shared-server channel to {}: {}",
@@ -1110,12 +1067,146 @@ pub fn download_and_install_blocking_with_progress(
     build::update_current_symlink(version)?;
     build::update_launcher_symlink_to_current()?;
 
+    let mut metadata = UpdateMetadata::load().unwrap_or_default();
     metadata.installed_version = Some(release.tag_name.clone());
-    metadata.installed_from = Some(asset.browser_download_url.clone());
+    metadata.installed_from = Some(installed_from_url.to_string());
     metadata.last_check = SystemTime::now();
     metadata.save()?;
-    record_release_update_duration(started.elapsed());
+    if record_duration {
+        record_release_update_duration(started.elapsed());
+    }
+    Ok(())
+}
 
+pub fn download_and_install_blocking_with_progress(
+    release: &GitHubRelease,
+    mut on_progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf> {
+    let started = Instant::now();
+    let full_asset = platform_asset(release)?;
+    let version = release.tag_name.trim_start_matches('v');
+
+    // Serialize concurrent CLI processes so multiple open tabs never download
+    // N copies of the same release or race extracting into `builds/versions/<v>`.
+    let _install_lock = update_delta::acquire_update_lock()?;
+    let versions_dir = build::builds_dir()?.join("versions");
+
+    // If another process already installed this version while we waited (or
+    // earlier), reuse the verified installation immediately with zero download.
+    if let Some(existing_path) =
+        update_delta::existing_installed_version_binary(&versions_dir, version)
+    {
+        crate::logging::info(&format!(
+            "update: {} is already installed at {}; skipping redundant download",
+            release.tag_name,
+            existing_path.display()
+        ));
+        finalize_installed_release(
+            release,
+            version,
+            &full_asset.browser_download_url,
+            started,
+            false,
+        )?;
+        return Ok(existing_path);
+    }
+
+    // The `timeout` here applies per request. Since each retry below is a
+    // separate request, this acts as a *per-attempt* budget rather than a cap
+    // on the whole asset: a slow-but-progressing download resumes via HTTP
+    // Range across attempts, and partial downloads persist on disk across
+    // process restarts.
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout(DOWNLOAD_ATTEMPT_TIMEOUT)
+        .user_agent("rayu-updater")
+        .build()?;
+
+    // Fast path: if the release provides a verified zstd `--patch-from` delta
+    // whose base binary matches a locally installed version, download only the
+    // compact delta and reconstruct the new version directly in staging.
+    if let Some(delta) = update_delta::find_matching_delta_asset(release, full_asset) {
+        crate::logging::info(&format!(
+            "update: using incremental delta {} ({} bytes from v{}) instead of full {} ({} bytes)",
+            delta.asset.name,
+            delta.asset._size,
+            delta.from_version,
+            full_asset.name,
+            full_asset._size
+        ));
+        match update_delta::download_part_path(&release.tag_name, &delta.asset.name).and_then(
+            |delta_part| {
+                download_and_verify_asset_to_part(
+                    &client,
+                    release,
+                    delta.asset,
+                    &delta_part,
+                    &mut on_progress,
+                )?;
+                let installed = update_delta::extract_archive_to_version_dir(
+                    &delta_part,
+                    update_delta::ArchiveKind::DeltaTarZst {
+                        base_binary_path: &delta.base_binary_path,
+                    },
+                    &versions_dir,
+                    version,
+                );
+                let _ = fs::remove_file(&delta_part);
+                installed
+            },
+        ) {
+            Ok(versioned_path) => {
+                finalize_installed_release(
+                    release,
+                    version,
+                    &delta.asset.browser_download_url,
+                    started,
+                    true,
+                )?;
+                return Ok(versioned_path);
+            }
+            Err(delta_err) => {
+                crate::logging::warn(&format!(
+                    "update: incremental delta {} failed ({:#}); falling back to full release archive {}",
+                    delta.asset.name, delta_err, full_asset.name
+                ));
+            }
+        }
+    }
+
+    // Full download path (`.tar.zst` preferred, then `.tar.gz`, then raw binary).
+    let full_part = update_delta::download_part_path(&release.tag_name, &full_asset.name)?;
+    download_and_verify_asset_to_part(&client, release, full_asset, &full_part, &mut on_progress)?;
+
+    let versioned_path = if full_asset.name.ends_with(".tar.zst") {
+        update_delta::extract_archive_to_version_dir(
+            &full_part,
+            update_delta::ArchiveKind::TarZst,
+            &versions_dir,
+            version,
+        )?
+    } else if full_asset.name.ends_with(".tar.gz") {
+        update_delta::extract_archive_to_version_dir(
+            &full_part,
+            update_delta::ArchiveKind::TarGz,
+            &versions_dir,
+            version,
+        )?
+    } else {
+        crate::platform::set_permissions_executable(&full_part)?;
+        let versioned_path = build::install_binary_at_version(&full_part, version)?;
+        patch_termux_interpreter_if_needed(&versioned_path)?;
+        versioned_path
+    };
+    let _ = fs::remove_file(&full_part);
+
+    finalize_installed_release(
+        release,
+        version,
+        &full_asset.browser_download_url,
+        started,
+        true,
+    )?;
     Ok(versioned_path)
 }
 

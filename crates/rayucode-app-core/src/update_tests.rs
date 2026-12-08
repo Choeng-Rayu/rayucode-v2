@@ -618,3 +618,569 @@ fn release_url_override_requires_sandboxed_home() {
     );
     assert_eq!(release_url_override_with(None, true), None);
 }
+
+fn pseudo_random_binary(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push((state >> 56) as u8);
+    }
+    out
+}
+
+fn build_platform_tar_bytes(payload: &[u8]) -> Vec<u8> {
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+        let stem = get_platform_stem();
+        let append_entry = |builder: &mut tar::Builder<&mut Vec<u8>>, name: &str, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, name, data).unwrap();
+        };
+        if stem == "linux-x86_64" {
+            let wrapper = b"#!/bin/sh\nexec \"$(dirname \"$0\")/rayu-linux-x86_64.bin\" \"$@\"\n";
+            append_entry(&mut builder, "./rayu-linux-x86_64", wrapper);
+            append_entry(&mut builder, "./rayu-linux-x86_64.bin", payload);
+        } else {
+            append_entry(&mut builder, get_asset_name(), payload);
+        }
+        append_entry(&mut builder, "./LICENSE", b"MIT License\n");
+        builder.finish().unwrap();
+    }
+    tar_bytes
+}
+
+fn compress_zst_full(tar_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = zstd::stream::write::Encoder::new(&mut out, 3).expect("zstd encoder");
+    enc.include_checksum(true).expect("zstd checksum");
+    std::io::Write::write_all(&mut enc, tar_bytes).expect("write tar");
+    enc.finish().expect("finish zstd");
+    out
+}
+
+fn compress_zst_delta(tar_bytes: &[u8], base_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = zstd::stream::write::Encoder::with_ref_prefix(&mut out, 3, base_bytes)
+        .expect("zstd delta encoder");
+    enc.include_checksum(true).expect("zstd checksum");
+    enc.window_log(22).expect("zstd window_log");
+    std::io::Write::write_all(&mut enc, tar_bytes).expect("write tar");
+    enc.finish().expect("finish delta");
+    out
+}
+
+fn seed_installed_base_version(versions_dir: &Path, version: &str, payload: &[u8]) {
+    let vdir = versions_dir.join(version);
+    fs::create_dir_all(&vdir).unwrap();
+    if get_platform_stem() == "linux-x86_64" {
+        fs::write(
+            vdir.join(build::binary_name()),
+            b"#!/bin/sh\nexec \"$(dirname \"$0\")/rayu-linux-x86_64.bin\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::write(vdir.join("rayu-linux-x86_64.bin"), payload).unwrap();
+    } else {
+        fs::write(vdir.join(build::binary_name()), payload).unwrap();
+    }
+}
+
+fn read_installed_payload(version_dir: &Path) -> Vec<u8> {
+    if get_platform_stem() == "linux-x86_64" {
+        fs::read(version_dir.join("rayu-linux-x86_64.bin")).unwrap()
+    } else {
+        fs::read(version_dir.join(build::binary_name())).unwrap()
+    }
+}
+
+fn spawn_static_asset_server(
+    routes: std::collections::HashMap<String, Vec<u8>>,
+    max_requests: usize,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+    let addr = listener.local_addr().expect("local addr");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_server = Arc::clone(&seen);
+
+    let handle = std::thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            let mut range_start: Option<usize> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end();
+                if let Some(rest) = trimmed.to_ascii_lowercase().strip_prefix("range: bytes=")
+                    && let Some(start) = rest.split('-').next()
+                {
+                    range_start = start.trim().parse().ok();
+                }
+                if trimmed.is_empty() {
+                    break;
+                }
+            }
+            seen_server.lock().unwrap().push(path.clone());
+            if let Some(body) = routes.get(&path) {
+                if let Some(start) = range_start.filter(|&s| s < body.len()) {
+                    let slice = &body[start..];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        start,
+                        body.len() - 1,
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(slice);
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    (addr, seen, handle)
+}
+
+#[test]
+fn test_delta_update_end_to_end_reconstructs_new_binary_and_skips_full_archive() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let prev_home = std::env::var_os("RAYU_HOME");
+    crate::env::set_var("RAYU_HOME", temp.path());
+
+    let old_payload = pseudo_random_binary(256 * 1024, 0x1111_2222);
+    let mut new_payload = old_payload.clone();
+    for b in &mut new_payload[4096..4128] {
+        *b ^= 0xA5;
+    }
+
+    let versions_dir = temp.path().join("builds").join("versions");
+    seed_installed_base_version(&versions_dir, "3.0.59", &old_payload);
+
+    let new_tar = build_platform_tar_bytes(&new_payload);
+    let full_zst = compress_zst_full(&new_tar);
+    let delta_zst = compress_zst_delta(&new_tar, &old_payload);
+    assert!(
+        delta_zst.len() < full_zst.len() / 4,
+        "delta ({}) should be dramatically smaller than full zst ({})",
+        delta_zst.len(),
+        full_zst.len()
+    );
+
+    let stem = get_platform_stem();
+    let base_sha16 = format!("{:x}", Sha256::digest(&old_payload))[..16].to_string();
+    let delta_name = format!("rayu-delta-{stem}-from-3.0.59-{base_sha16}.tar.zst");
+    let zst_name = format!("rayu-zst-{stem}.tar.zst");
+    let sums = format!(
+        "{:x}  {delta_name}\n{:x}  {zst_name}\n",
+        Sha256::digest(&delta_zst),
+        Sha256::digest(&full_zst),
+    );
+
+    let mut routes = std::collections::HashMap::new();
+    routes.insert(format!("/{delta_name}"), delta_zst.clone());
+    routes.insert(format!("/{zst_name}"), full_zst.clone());
+    routes.insert("/SHA256SUMS".to_string(), sums.into_bytes());
+
+    let (addr, seen, handle) = spawn_static_asset_server(routes, 2);
+    let release = GitHubRelease {
+        tag_name: "v3.0.60".to_string(),
+        _name: Some("v3.0.60".to_string()),
+        _html_url: format!("http://{addr}/release"),
+        _published_at: Some("2026-12-08T00:00:00Z".to_string()),
+        assets: vec![
+            GitHubAsset {
+                name: delta_name.clone(),
+                browser_download_url: format!("http://{addr}/{delta_name}"),
+                _size: delta_zst.len() as u64,
+            },
+            GitHubAsset {
+                name: zst_name.clone(),
+                browser_download_url: format!("http://{addr}/{zst_name}"),
+                _size: full_zst.len() as u64,
+            },
+            GitHubAsset {
+                name: "SHA256SUMS".to_string(),
+                browser_download_url: format!("http://{addr}/SHA256SUMS"),
+                _size: 128,
+            },
+        ],
+        _target_commitish: "main".to_string(),
+    };
+
+    let installed = download_and_install_blocking_with_progress(&release, |_| {})
+        .expect("delta update should install cleanly");
+    handle.join().ok();
+
+    assert!(installed.is_file());
+    let installed_dir = versions_dir.join("3.0.60");
+    assert_eq!(read_installed_payload(&installed_dir), new_payload);
+    assert!(
+        installed_dir.join("LICENSE").is_file(),
+        "./LICENSE entry should unpack cleanly"
+    );
+
+    let requested = seen.lock().unwrap().clone();
+    assert!(
+        requested.iter().any(|p| p == &format!("/{delta_name}")),
+        "expected delta download in {requested:?}"
+    );
+    assert!(
+        !requested.iter().any(|p| p == &format!("/{zst_name}")),
+        "full archive must not be downloaded when delta succeeds: {requested:?}"
+    );
+    let downloads_dir = temp.path().join("builds").join(".downloads");
+    let leftover_parts: Vec<_> = fs::read_dir(&downloads_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "part"))
+        .collect();
+    assert!(
+        leftover_parts.is_empty(),
+        "completed .part files must be removed"
+    );
+
+    if let Some(prev) = prev_home {
+        crate::env::set_var("RAYU_HOME", prev);
+    } else {
+        crate::env::remove_var("RAYU_HOME");
+    }
+}
+
+#[test]
+fn test_delta_update_failure_automatically_falls_back_to_full_zst_archive() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let prev_home = std::env::var_os("RAYU_HOME");
+    crate::env::set_var("RAYU_HOME", temp.path());
+
+    let old_payload = pseudo_random_binary(128 * 1024, 0x3333_4444);
+    let mut new_payload = old_payload.clone();
+    new_payload[100] ^= 0x55;
+
+    let versions_dir = temp.path().join("builds").join("versions");
+    seed_installed_base_version(&versions_dir, "3.0.59", &old_payload);
+
+    let new_tar = build_platform_tar_bytes(&new_payload);
+    let full_zst = compress_zst_full(&new_tar);
+    // Corrupt delta bytes (passes SHA256SUMS, fails zstd decode -> must fall back to full zst).
+    let corrupt_delta = b"not a valid zstd stream".to_vec();
+
+    let stem = get_platform_stem();
+    let base_sha16 = format!("{:x}", Sha256::digest(&old_payload))[..16].to_string();
+    let delta_name = format!("rayu-delta-{stem}-from-3.0.59-{base_sha16}.tar.zst");
+    let zst_name = format!("rayu-zst-{stem}.tar.zst");
+    let sums = format!(
+        "{:x}  {delta_name}\n{:x}  {zst_name}\n",
+        Sha256::digest(&corrupt_delta),
+        Sha256::digest(&full_zst),
+    );
+
+    let mut routes = std::collections::HashMap::new();
+    routes.insert(format!("/{delta_name}"), corrupt_delta.clone());
+    routes.insert(format!("/{zst_name}"), full_zst.clone());
+    routes.insert("/SHA256SUMS".to_string(), sums.into_bytes());
+
+    let (addr, seen, handle) = spawn_static_asset_server(routes, 4);
+    let release = GitHubRelease {
+        tag_name: "v3.0.60".to_string(),
+        _name: Some("v3.0.60".to_string()),
+        _html_url: format!("http://{addr}/release"),
+        _published_at: Some("2026-12-08T00:00:00Z".to_string()),
+        assets: vec![
+            GitHubAsset {
+                name: delta_name.clone(),
+                browser_download_url: format!("http://{addr}/{delta_name}"),
+                _size: corrupt_delta.len() as u64,
+            },
+            GitHubAsset {
+                name: zst_name.clone(),
+                browser_download_url: format!("http://{addr}/{zst_name}"),
+                _size: full_zst.len() as u64,
+            },
+            GitHubAsset {
+                name: "SHA256SUMS".to_string(),
+                browser_download_url: format!("http://{addr}/SHA256SUMS"),
+                _size: 128,
+            },
+        ],
+        _target_commitish: "main".to_string(),
+    };
+
+    let installed = download_and_install_blocking_with_progress(&release, |_| {})
+        .expect("fallback to full .tar.zst should succeed");
+    handle.join().ok();
+
+    assert!(installed.is_file());
+    assert_eq!(
+        read_installed_payload(&versions_dir.join("3.0.60")),
+        new_payload
+    );
+    let requested = seen.lock().unwrap().clone();
+    assert!(requested.iter().any(|p| p == &format!("/{delta_name}")));
+    assert!(requested.iter().any(|p| p == &format!("/{zst_name}")));
+
+    if let Some(prev) = prev_home {
+        crate::env::set_var("RAYU_HOME", prev);
+    } else {
+        crate::env::remove_var("RAYU_HOME");
+    }
+}
+
+#[test]
+fn test_already_installed_version_skips_download_and_preserves_duration_history() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let prev_home = std::env::var_os("RAYU_HOME");
+    crate::env::set_var("RAYU_HOME", temp.path());
+
+    let versions_dir = temp.path().join("builds").join("versions");
+    let existing_payload = b"already-installed-binary".to_vec();
+    seed_installed_base_version(&versions_dir, "3.0.61", &existing_payload);
+
+    let mut meta = UpdateMetadata::default();
+    meta.last_release_update_secs = Some(22.5);
+    meta.save().unwrap();
+
+    let (addr, seen, _handle) = spawn_static_asset_server(std::collections::HashMap::new(), 1);
+    let stem = get_platform_stem();
+    let zst_name = format!("rayu-zst-{stem}.tar.zst");
+    let release = GitHubRelease {
+        tag_name: "v3.0.61".to_string(),
+        _name: Some("v3.0.61".to_string()),
+        _html_url: format!("http://{addr}/release"),
+        _published_at: Some("2026-12-08T00:00:00Z".to_string()),
+        assets: vec![GitHubAsset {
+            name: zst_name.clone(),
+            browser_download_url: format!("http://{addr}/{zst_name}"),
+            _size: 1024,
+        }],
+        _target_commitish: "main".to_string(),
+    };
+
+    let installed = download_and_install_blocking_with_progress(&release, |_| {})
+        .expect("already-installed version should succeed with zero download");
+    assert_eq!(
+        installed,
+        versions_dir.join("3.0.61").join(build::binary_name())
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "must not issue any HTTP requests when target version is already installed"
+    );
+    let loaded = UpdateMetadata::load().unwrap();
+    assert_eq!(
+        loaded.last_release_update_secs,
+        Some(22.5),
+        "skipping download must not overwrite historical update timing"
+    );
+
+    if let Some(prev) = prev_home {
+        crate::env::set_var("RAYU_HOME", prev);
+    } else {
+        crate::env::remove_var("RAYU_HOME");
+    }
+}
+
+#[test]
+fn test_download_to_file_resumes_existing_part_and_retries_corrupt_part() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 31) % 251) as u8).collect();
+    let asset_name = "rayu-zst-linux-x86_64.tar.zst";
+    let sums = format!("{:x}  {asset_name}\n", Sha256::digest(&payload));
+
+    let mut routes = std::collections::HashMap::new();
+    routes.insert(format!("/{asset_name}"), payload.clone());
+    routes.insert("/SHA256SUMS".to_string(), sums.into_bytes());
+
+    let (addr, _seen, handle) = spawn_static_asset_server(routes, 5);
+    let client = reqwest::blocking::Client::new();
+    let release = GitHubRelease {
+        tag_name: "v3.0.62".to_string(),
+        _name: None,
+        _html_url: String::new(),
+        _published_at: None,
+        assets: vec![
+            GitHubAsset {
+                name: asset_name.to_string(),
+                browser_download_url: format!("http://{addr}/{asset_name}"),
+                _size: payload.len() as u64,
+            },
+            GitHubAsset {
+                name: "SHA256SUMS".to_string(),
+                browser_download_url: format!("http://{addr}/SHA256SUMS"),
+                _size: 128,
+            },
+        ],
+        _target_commitish: String::new(),
+    };
+
+    // 1. Pre-seed half of the file in `.part`; Range resume completes it.
+    let part_resume = temp.path().join("resume.part");
+    fs::write(&part_resume, &payload[..2048]).unwrap();
+    download_and_verify_asset_to_part(
+        &client,
+        &release,
+        &release.assets[0],
+        &part_resume,
+        &mut |_| {},
+    )
+    .expect("resumed .part should verify");
+    assert_eq!(fs::read(&part_resume).unwrap(), payload);
+
+    // 2. Pre-seed corrupt bytes of full size; mismatch triggers clean retry from byte 0.
+    let part_corrupt = temp.path().join("corrupt.part");
+    fs::write(&part_corrupt, vec![0xFFu8; payload.len()]).unwrap();
+    download_and_verify_asset_to_part(
+        &client,
+        &release,
+        &release.assets[0],
+        &part_corrupt,
+        &mut |_| {},
+    )
+    .expect("corrupt .part should retry cleanly and verify");
+    assert_eq!(fs::read(&part_corrupt).unwrap(), payload);
+
+    handle.join().ok();
+}
+
+#[test]
+fn test_update_lock_and_unsafe_version_rejection() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let builds_dir = temp.path().join("builds");
+    fs::create_dir_all(&builds_dir).unwrap();
+
+    // Unsafe version names are rejected before touching disk.
+    let dummy_archive = temp.path().join("dummy.tar.zst");
+    fs::write(&dummy_archive, b"").unwrap();
+    for bad in ["", ".", "..", "../escape", "a/b", "a\\b"] {
+        assert!(
+            update_delta::existing_installed_version_binary(&builds_dir, bad).is_none(),
+            "unsafe version {bad:?} must not match"
+        );
+        assert!(
+            update_delta::extract_archive_to_version_dir(
+                &dummy_archive,
+                update_delta::ArchiveKind::TarZst,
+                &builds_dir,
+                bad,
+            )
+            .is_err(),
+            "unsafe version {bad:?} must be rejected"
+        );
+    }
+
+    // Cross-thread / cross-process advisory lock serializes cleanly.
+    let lock = update_delta::acquire_update_lock_in(&builds_dir).expect("acquire lock");
+    let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let acquired_bg = std::sync::Arc::clone(&acquired);
+    let builds_bg = builds_dir.clone();
+    let thread = std::thread::spawn(move || {
+        let _lock2 = update_delta::acquire_update_lock_in(&builds_bg).expect("acquire lock 2");
+        acquired_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !acquired.load(std::sync::atomic::Ordering::SeqCst),
+        "second holder must block while first holds update lock"
+    );
+    drop(lock);
+    thread.join().expect("second holder finishes after release");
+    assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn test_delta_cli_generated_patch_roundtrips_through_rust_decoder() {
+    if std::process::Command::new("zstd")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let old_payload = pseudo_random_binary(256 * 1024, 0xCAFE_BABE);
+    let mut new_payload = old_payload.clone();
+    for b in &mut new_payload[8192..8256] {
+        *b = b.wrapping_add(17);
+    }
+    let base_path = temp.path().join("prev.bin");
+    let tar_path = temp.path().join("new.tar");
+    let delta_path = temp.path().join("delta.tar.zst");
+    fs::write(&base_path, &old_payload).unwrap();
+    fs::write(&tar_path, build_platform_tar_bytes(&new_payload)).unwrap();
+
+    // Exact flags used by scripts/build_release_deltas.py.
+    let status = std::process::Command::new("zstd")
+        .args([
+            "-q",
+            "-f",
+            "--check",
+            "--long=22",
+            "--patch-from",
+            base_path.to_str().unwrap(),
+            "-T0",
+            "-9",
+            tar_path.to_str().unwrap(),
+            "-o",
+            delta_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run zstd CLI");
+    assert!(status.success(), "zstd CLI delta creation failed");
+
+    let versions_dir = temp.path().join("versions");
+    let installed = update_delta::extract_archive_to_version_dir(
+        &delta_path,
+        update_delta::ArchiveKind::DeltaTarZst {
+            base_binary_path: &base_path,
+        },
+        &versions_dir,
+        "3.0.63",
+    )
+    .expect("Rust decoder must decode zstd CLI --patch-from -T0 delta");
+    assert!(installed.is_file());
+    assert_eq!(
+        read_installed_payload(&versions_dir.join("3.0.63")),
+        new_payload
+    );
+}

@@ -147,6 +147,11 @@ jobs:
           python3 scripts/test_safety_budgets.py
           python3 tests/test_bash_platform_guards.py
           python3 scripts/test_quick_release.py
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zstd
+          fi
+          python3 scripts/test_build_release_deltas.py
           python3 scripts/test_preview_release.py
           python3 scripts/test_reconcile_preview_release.py
           python3 tests/test_preview_linux_hosted.py
@@ -156,7 +161,7 @@ jobs:
           bash -n scripts/install_justrust_ci.sh scripts/build_linux_compat.sh scripts/quick-release.sh
 
       - name: Compile release automation scripts
-        run: python3 -m py_compile scripts/post_discord_release.py scripts/test_post_discord_release.py
+        run: python3 -m py_compile scripts/post_discord_release.py scripts/test_post_discord_release.py scripts/build_release_deltas.py scripts/test_build_release_deltas.py
 
   build:
     name: Build & Test (${{ matrix.os }})

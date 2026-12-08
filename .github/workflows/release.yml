@@ -12,6 +12,9 @@ env:
   SCCACHE_GHA_ENABLED: "true"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+  CARGO_PROFILE_RELEASE_LTO: "thin"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
 
 on:
   workflow_dispatch:
@@ -465,9 +468,17 @@ jobs:
       contents: write
     env:
       RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+      PREV_TAG: ${{ needs.prepare-release.outputs.prev_tag }}
       TAG_SHA: ${{ needs.prepare-release.outputs.tag_sha }}
       CREATE_TAG: ${{ needs.prepare-release.outputs.create_tag }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag_sha }}
+          sparse-checkout: |
+            scripts/build_release_deltas.py
+          sparse-checkout-cone-mode: false
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -478,8 +489,10 @@ jobs:
           name: release-notes
           path: notes
 
-      - name: Validate complete platform asset set & generate SHA256SUMS
+      - name: Validate complete platform asset set, build zstd/delta assets & generate SHA256SUMS
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p staging
@@ -500,6 +513,15 @@ jobs:
             fi
             cp "$asset" staging/
           done
+
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zstd
+          fi
+          python3 scripts/build_release_deltas.py \
+            --staging staging \
+            --repo "${GITHUB_REPOSITORY}" \
+            --prev-tag "${PREV_TAG:-}"
 
           (cd staging && sha256sum rayu-* > SHA256SUMS)
           cat staging/SHA256SUMS

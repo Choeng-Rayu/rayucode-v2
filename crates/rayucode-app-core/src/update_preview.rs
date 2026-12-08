@@ -62,11 +62,7 @@ fn preview_is_installable(candidate: &PreviewRelease) -> bool {
             .as_ref()
             .is_some_and(|s| !s.is_empty())
         && preview_number(&release.tag_name).is_some()
-        && release.assets.iter().any(|asset| {
-            (asset.name == get_asset_name() || asset.name == format!("{}.tar.gz", get_asset_name()))
-                && asset._size > 0
-                && !asset.browser_download_url.is_empty()
-        })
+        && platform_asset(release).is_ok()
         && checksum_asset(release)
             .is_some_and(|asset| asset._size > 0 && !asset.browser_download_url.is_empty())
 }
@@ -181,16 +177,8 @@ pub(super) fn prepare_stable_update_blocking() -> Result<PreparedUpdate> {
 pub(super) fn check_for_stable_update_blocking() -> Result<Option<GitHubRelease>> {
     let release = fetch_latest_release_blocking()?;
 
-    if release_is_update(&release)? {
-        let asset_name = get_asset_name();
-        let has_asset = release
-            .assets
-            .iter()
-            .any(|a| a.name.starts_with(asset_name));
-
-        if has_asset {
-            return Ok(Some(release));
-        }
+    if release_is_update(&release)? && platform_asset(&release).is_ok() {
+        return Ok(Some(release));
     }
 
     Ok(None)
