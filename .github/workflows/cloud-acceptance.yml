@@ -114,14 +114,17 @@ jobs:
           # Hosted CI has no justrust account. Use its supported local CI path.
           justrust build --local --locked --release --target x86_64-unknown-linux-gnu -p rayucode --bin rayu
 
-      - name: Run all acceptance layers twice
+      - name: Run live acceptance layers twice
         timeout-minutes: 40
         shell: bash
         run: |
           set -euo pipefail
           test "$(id -u)" -ne 0
+          # Scope CI to the 4 live CLI/daemon layers; TUI /cloud and /local handoff
+          # slash commands were removed from rayucode-tui.
           python3 scripts/test_cloud_acceptance.py \
             --binary "$GITHUB_WORKSPACE/target/x86_64-unknown-linux-gnu/release/rayu" \
+            --layers cli agent credentials group \
             --repeat 2 \
             --artifacts "$RUNNER_TEMP/cloud-acceptance"
 

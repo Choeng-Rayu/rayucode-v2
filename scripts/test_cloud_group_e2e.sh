@@ -9,6 +9,8 @@ if [[ ${1:-} != --isolated ]]; then
   exec env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 HOME="$W/home" \
     TMPDIR="$W/tmp" XDG_RUNTIME_DIR="$W/runtime" RAYU_RUNTIME_DIR="$W/runtime" \
     RAYU_HOME="$W/home/.rayu" RAYU_NO_AUTO_UPDATE=1 RAYU_NO_TELEMETRY=1 \
+    RAYU_API_KEY="rayu_sk_live_acceptance_group_key" \
+    RAYU_GATEWAY_URL="http://127.0.0.1:1" RAYU_API_URL="http://127.0.0.1:1/api" \
     RAYU_NON_INTERACTIVE=1 W="$W" RAYU_BIN="$BINARY" bash "$SCRIPT" --isolated
 fi
 RUNTIME=$(mktemp -d /tmp/rcg.XXXXXX)
@@ -74,6 +76,8 @@ run_remote() {
     --setenv PATH /usr/local/bin:/usr/bin:/bin --setenv HOME "$W/home" \
     --setenv RAYU_HOME "$W/home/.rayu" --setenv RAYU_NO_AUTO_UPDATE 1 \
     --setenv RAYU_NO_TELEMETRY 1 --setenv RAYU_NON_INTERACTIVE 1 \
+    --setenv RAYU_API_KEY rayu_sk_live_acceptance_group_key \
+    --setenv RAYU_GATEWAY_URL http://127.0.0.1:1 --setenv RAYU_API_URL http://127.0.0.1:1/api \
     --setenv RAYU_RUNTIME_DIR "$RUNTIME/cloud" --setenv XDG_RUNTIME_DIR "$RUNTIME/cloud" \
     --setenv RAYU_SOCKET "$RUNTIME/cloud/cloud.sock" \
     --chdir / bash -c "$1"
