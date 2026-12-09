@@ -87,6 +87,7 @@ try {
         $missingDllMessage = [string]$_
     }
     Assert-True ($missingDllMessage -match '0xC0000135' -and $missingDllMessage -match 'VCRUNTIME140\.dll') "missing DLL exit code should surface 0xC0000135 and VCRUNTIME140.dll guidance (got: $missingDllMessage)"
+    Assert-Equal 0 $global:LASTEXITCODE 'version probe failures must not leave a non-zero global LASTEXITCODE'
 
     Write-Host 'test_windows_architecture_detection_prefers_native_arm64'
     Assert-Equal 'rayu-windows-x86_64' (Resolve-RayuWindowsArtifact @('X64', 'AMD64')) 'x64 Windows should select the x64 release asset'

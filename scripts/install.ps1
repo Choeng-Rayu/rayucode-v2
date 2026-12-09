@@ -775,6 +775,12 @@ function Invoke-RayuVersionProbe([string]$BinaryPath) {
     }
 
     $previousErrorActionPreference = $ErrorActionPreference
+    $previousLastExitCodeVar = Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
+    $previousLastExitCode = if ($null -ne $previousLastExitCodeVar -and $null -ne $previousLastExitCodeVar.Value) {
+        $previousLastExitCodeVar.Value
+    } else {
+        0
+    }
     try {
         # Fresh profiles emit the one-time telemetry notice on stderr. Under
         # Windows PowerShell with ErrorActionPreference=Stop, native stderr is
@@ -797,6 +803,7 @@ function Invoke-RayuVersionProbe([string]$BinaryPath) {
         return $result
     } finally {
         $ErrorActionPreference = $previousErrorActionPreference
+        $global:LASTEXITCODE = $previousLastExitCode
     }
 }
 
