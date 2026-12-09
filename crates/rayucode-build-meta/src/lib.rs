@@ -47,16 +47,62 @@ std::thread_local! {
 #[cfg(any(test, feature = "test-support"))]
 static IS_TEST_HARNESS_EXE: OnceLock<bool> = OnceLock::new();
 
+fn is_cargo_hash(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn has_cargo_hashed_executable_name(filename: &str) -> bool {
+    let stem = filename
+        .strip_suffix(".exe")
+        .or_else(|| filename.strip_suffix(".EXE"))
+        .unwrap_or(filename);
+    let Some((name, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    !name.is_empty() && is_cargo_hash(hash)
+}
+
+/// Whether `path` points to a Cargo-compiled unit or integration test harness
+/// executable, supporting both the classic `.../deps/<name>-<16hex>[.exe]`
+/// layout (Cargo <= 1.99) and Cargo 1.100+'s `build-dir` layout
+/// `.../build/<pkg>/<16hex>/out/<name>-<16hex>[.exe]`.
+pub fn is_cargo_test_harness_path(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    // Preserve detection for the default target tree, including custom runners.
+    if path.contains("/target/") && path.contains("/deps/") {
+        return true;
+    }
+    let mut components = path.rsplit('/');
+    let Some(filename) = components.next() else {
+        return false;
+    };
+    if !has_cargo_hashed_executable_name(filename) {
+        return false;
+    }
+    match components.next() {
+        Some("deps") => true,
+        Some("out") => {
+            let Some(dir_hash) = components.next() else {
+                return false;
+            };
+            let Some(pkg) = components.next() else {
+                return false;
+            };
+            let Some(build_dir) = components.next() else {
+                return false;
+            };
+            is_cargo_hash(dir_hash) && !pkg.is_empty() && build_dir == "build"
+        }
+        _ => false,
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 fn is_test_harness_exe() -> bool {
     *IS_TEST_HARNESS_EXE.get_or_init(|| {
         std::env::current_exe()
             .ok()
-            .and_then(|path| {
-                path.parent()
-                    .and_then(|parent| parent.file_name())
-                    .map(|name| name == std::ffi::OsStr::new("deps"))
-            })
+            .map(|path| is_cargo_test_harness_path(&path.to_string_lossy()))
             .unwrap_or(false)
     })
 }
@@ -64,9 +110,9 @@ fn is_test_harness_exe() -> bool {
 /// Returns whether non-Rayu providers are enabled.
 ///
 /// Production binaries are unconditionally Rayu-only (`false`).
-/// In Cargo unit-test harness executables (`target/<profile>/deps/*`), this defaults to `true`
-/// unless scoped with [`scoped_other_providers_enabled_for_tests`] so legacy unit tests remain
-/// runnable while spawned `rayu` binaries always enforce Rayu-only mode.
+/// In Cargo test harness executables (`deps/*` or Cargo 1.100+ `build/<pkg>/<hash>/out/*`),
+/// this defaults to `true` unless scoped with [`scoped_other_providers_enabled_for_tests`]
+/// so legacy unit tests remain runnable while spawned `rayu` binaries always enforce Rayu-only mode.
 pub fn other_providers_enabled() -> bool {
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -103,8 +149,8 @@ pub fn scoped_other_providers_enabled_for_tests(enabled: bool) -> ScopedOtherPro
 /// Returns the compile-time default Ctrl+Y / failover fallback model configured via
 /// `RAYU_FALLBACK_MODEL` (workspace `.env` or build environment).
 ///
-/// In Cargo unit-test harness executables (`target/<profile>/deps/*`), returns `None`
-/// unless explicitly scoped with [`scoped_default_fallback_model_for_tests`] so existing
+/// In Cargo test harness executables (`deps/*` or Cargo 1.100+ `build/<pkg>/<hash>/out/*`),
+/// returns `None` unless explicitly scoped with [`scoped_default_fallback_model_for_tests`] so existing
 /// fallback unit tests stay independent of the developer's local `.env`, while production
 /// `rayu` binaries always observe [`DEFAULT_FALLBACK_MODEL`].
 pub fn default_fallback_model() -> Option<String> {
@@ -324,5 +370,37 @@ mod tests {
             );
         }
         assert_eq!(super::default_fallback_model(), None);
+    }
+
+    #[test]
+    fn cargo_test_harness_path_supports_classic_and_build_dir_layouts() {
+        for path in [
+            "/work/target/debug/deps/test_binary-0123456789abcdef",
+            "/build-cache/debug/deps/test_binary-0123456789abcdef",
+            "/work/target/debug/build/rayucode-build-meta/0123456789abcdef/out/rayucode_build_meta-0123456789abcdef",
+            "/build-cache/x86_64-unknown-linux-gnu/debug/build/rayucode/0123456789abcdef/out/e2e-0123456789abcdef",
+            r"D:\a\rayucode-v2\target\x86_64-pc-windows-msvc\debug\build\rayucode\0123456789abcdef\out\e2e-0123456789abcdef.exe",
+        ] {
+            assert!(
+                super::is_cargo_test_harness_path(path),
+                "expected Cargo test harness path: {path}"
+            );
+        }
+        for path in [
+            "/usr/local/bin/rayu",
+            "/work/target/debug/rayu",
+            "/work/target/x86_64-unknown-linux-gnu/release/rayu",
+            r"D:\a\rayucode-v2\target\x86_64-pc-windows-msvc\debug\rayu.exe",
+            "/work/target/debug/build/rayucode/0123456789abcdef/out/rayu",
+            "/work/target/debug/build/rayucode/0123456789abcdef/out/build-script-build",
+            "/work/target/debug/build/rayucode/0123456789abcdef/out/librayu-0123456789abcdef.rlib",
+            "/work/target/debug/build/rayucode/not-a-hash/out/e2e-0123456789abcdef",
+            "/work/out/e2e-0123456789abcdef",
+        ] {
+            assert!(
+                !super::is_cargo_test_harness_path(path),
+                "expected non-test path: {path}"
+            );
+        }
     }
 }
