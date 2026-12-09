@@ -232,4 +232,91 @@ bash "$repo_dir/scripts/install.sh" >/dev/null
 test ! -e "$privacy_log"
 test ! -e "$tmp/home-private/.rayu/install_conversion_id"
 
+# Termux regression: after installing glibc-repo, install.sh must explicitly refresh
+# APT lists (`apt-get update`) before installing `glibc` + `gcc-libs-glibc` so Termux
+# `pkg`'s 20-minute cache TTL does not cause `Unable to locate package glibc`.
+termux_prefix="$tmp/termux-usr"
+termux_bin="$tmp/termux-bin"
+termux_log="$tmp/termux-pkg.log"
+mkdir -p "$termux_prefix/etc/apt/sources.list.d" "$termux_bin"
+cat > "$termux_bin/pkg" <<'EOF'
+#!/usr/bin/env bash
+printf 'pkg %s\n' "$*" >> "$TERMUX_TEST_LOG"
+if [ "${TERMUX_FAIL_GLIBC_REPO:-0}" = "1" ] && printf '%s' "$*" | grep -q 'glibc-repo'; then
+  echo "E: Unable to locate package glibc-repo" >&2
+  exit 100
+fi
+if printf '%s' "$*" | grep -q 'glibc-repo'; then
+  printf 'deb https://packages-cf.termux.dev/apt/termux-glibc/ glibc stable\n' > "$PREFIX/etc/apt/sources.list.d/glibc.list"
+fi
+EOF
+cat > "$termux_bin/apt-get" <<'EOF'
+#!/usr/bin/env bash
+printf 'apt-get %s\n' "$*" >> "$TERMUX_TEST_LOG"
+if [ "${1:-}" = "update" ]; then
+  [ -f "$PREFIX/etc/apt/sources.list.d/glibc.list" ] && : > "$PREFIX/.glibc-indexed"
+  exit 0
+fi
+if [ "${1:-}" = "install" ]; then
+  if [ ! -f "$PREFIX/.glibc-indexed" ]; then
+    echo "Error: Unable to locate package glibc" >&2
+    exit 100
+  fi
+  mkdir -p "$PREFIX/glibc/lib"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$PREFIX/glibc/lib/ld-linux-aarch64.so.1"
+  chmod +x "$PREFIX/glibc/lib/ld-linux-aarch64.so.1"
+  : > "$PREFIX/glibc/lib/libgcc_s.so.1"
+fi
+EOF
+cat > "$termux_bin/patchelf" <<'EOF'
+#!/usr/bin/env bash
+printf 'patchelf %s\n' "$*" >> "$TERMUX_TEST_LOG"
+EOF
+chmod +x "$termux_bin/pkg" "$termux_bin/apt-get" "$termux_bin/patchelf"
+
+PATH="$termux_bin:$tmp/bin:$PATH" \
+HOME="$tmp/home-termux" \
+PREFIX="$termux_prefix" \
+TERMUX_VERSION="0.118.1" \
+TERMUX_TEST_LOG="$termux_log" \
+TEST_UNAME_S="Linux" \
+TEST_UNAME_M="aarch64" \
+TEST_CHECKSUM_ASSET="rayu-linux-aarch64.tar.gz" \
+TEST_ARCHIVE_ARTIFACT="rayu-linux-aarch64" \
+RAYU_HOME="$tmp/home-termux/.rayu" \
+RAYU_INSTALL_DIR="$tmp/install-termux" \
+RAYU_SKIP_SERVER_RELOAD=1 \
+bash "$repo_dir/scripts/install.sh" >/dev/null
+
+grep -q '^pkg install -y glibc-repo$' "$termux_log"
+grep -q '^apt-get update$' "$termux_log"
+grep -q '^apt-get install -y .*glibc gcc-libs-glibc patchelf$' "$termux_log"
+grep -q '^patchelf --set-interpreter ' "$termux_log"
+
+# Termux Play Store / missing glibc-repo regression: error must surface the cause and
+# instruct users to install official F-Droid/GitHub Termux and include `apt update`.
+termux_fail_prefix="$tmp/termux-fail-usr"
+termux_fail_log="$tmp/termux-fail.log"
+termux_fail_stderr="$tmp/termux-fail.err"
+mkdir -p "$termux_fail_prefix/etc/apt/sources.list.d"
+if PATH="$termux_bin:$tmp/bin:$PATH" \
+  HOME="$tmp/home-termux-fail" \
+  PREFIX="$termux_fail_prefix" \
+  TERMUX_VERSION="0.118.1" \
+  TERMUX_TEST_LOG="$termux_fail_log" \
+  TERMUX_FAIL_GLIBC_REPO=1 \
+  TEST_UNAME_S="Linux" \
+  TEST_UNAME_M="aarch64" \
+  TEST_CHECKSUM_ASSET="rayu-linux-aarch64.tar.gz" \
+  TEST_ARCHIVE_ARTIFACT="rayu-linux-aarch64" \
+  RAYU_HOME="$tmp/home-termux-fail/.rayu" \
+  RAYU_INSTALL_DIR="$tmp/install-termux-fail" \
+  RAYU_SKIP_SERVER_RELOAD=1 \
+  bash "$repo_dir/scripts/install.sh" >/dev/null 2>"$termux_fail_stderr"; then
+  echo "expected Termux missing glibc-repo install to fail" >&2
+  exit 1
+fi
+grep -q 'Google Play Store' "$termux_fail_stderr"
+grep -q 'apt update' "$termux_fail_stderr"
+
 echo "installer conversion telemetry tests passed"
