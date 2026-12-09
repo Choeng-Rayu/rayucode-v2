@@ -81,8 +81,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "Installed launcher failed to run --version"
 }
 
-if ($versionOutput -notmatch '(?i)\brayucode?\b') {
-    throw "Installed launcher returned unexpected version output: $versionOutput"
+$versionText = ($versionOutput -join "`n")
+if ($versionText -notmatch '(?i)\b(?:rayu|rayucode)\b') {
+    throw "Installed launcher returned unexpected version output: $versionText"
 }
 
 & $installScript `
