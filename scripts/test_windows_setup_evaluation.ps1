@@ -1,4 +1,4 @@
-param()
+﻿param()
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -267,6 +267,7 @@ try {
 
         Invoke-RayuInstall
 
+        Assert-Equal 0 $global:LASTEXITCODE 'clean install must not leave a non-zero global LASTEXITCODE'
         Assert-PathExists $profile.LauncherPath 'clean install should create the launcher in the isolated LOCALAPPDATA tree'
         Assert-Equal 'version-one' (Get-Content -LiteralPath $profile.LauncherPath -Raw) 'launcher should contain the local artifact contents'
         Assert-PathExists (Join-Path $profile.BuildsDir 'stable\rayu.exe') 'clean install should populate the stable build channel'
@@ -312,6 +313,7 @@ try {
         Assert-Equal $broadcastsAfterFirstInstall $script:pathBroadcasts 'upgrade should not rebroadcast when PATH is unchanged'
 
         Invoke-RayuInstall
+        Assert-Equal 0 $global:LASTEXITCODE 'idempotent reinstall must not leave a non-zero global LASTEXITCODE'
         Assert-PathCount $script:mockUserPath $profile.InstallDir 1 'reinstalling same version should remain idempotent for PATH'
         Assert-Equal $writesAfterFirstInstall $script:pathWrites 'idempotent reinstall should not write PATH again'
         $script:coveredScenarios.upgrade_idempotency = $true
