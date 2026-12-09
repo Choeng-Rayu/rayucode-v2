@@ -722,7 +722,10 @@ async fn run_dependency_reports_all_simultaneously_resolved_dependencies() {
         message.contains(&a.task_id) && message.contains(&b.task_id),
         "both simultaneously resolved dependencies must be reported: {message}"
     );
-    assert!(message.contains("boom-b"), "missing failure detail: {message}");
+    assert!(
+        message.contains("boom-b"),
+        "missing failure detail: {message}"
+    );
 }
 
 #[tokio::test]
@@ -1390,6 +1393,7 @@ fn collect_cli_model_names_falls_back_when_no_routes_are_available() {
         detail: "no credentials".to_string(),
         cheapness: None,
         usage: None,
+        access: None,
     }];
 
     let models = collect_cli_model_names(&routes, vec!["gpt-5.4".to_string()]);

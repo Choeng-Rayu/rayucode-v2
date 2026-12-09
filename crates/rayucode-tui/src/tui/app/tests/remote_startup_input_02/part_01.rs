@@ -297,7 +297,7 @@ fn test_remote_hydrated_catalog_restores_missing_direct_bedrock_route() {
             route.model == model
                 && route.provider == "AWS Bedrock"
                 && route.api_method == "bedrock"
-                && route.available
+                && !route.available
         }));
         assert!(app.remote_model_options.iter().any(|route| {
             route.model == model

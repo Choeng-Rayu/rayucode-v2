@@ -63,6 +63,8 @@ fn test_ambient_scheduled_queue() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     queue.push(ScheduledItem {
@@ -83,6 +85,8 @@ fn test_ambient_scheduled_queue() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     queue.push(ScheduledItem {
@@ -103,6 +107,8 @@ fn test_ambient_scheduled_queue() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     assert_eq!(queue.len(), 3);
