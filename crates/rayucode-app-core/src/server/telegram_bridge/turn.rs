@@ -18,7 +18,10 @@ const MESSAGE_LIMIT: usize = 3800;
 pub(super) enum Control {
     Cancel,
     Answer(String),
-    Question { request_id: String, response: QuestionResponse },
+    Question {
+        request_id: String,
+        response: QuestionResponse,
+    },
 }
 
 pub(super) struct RemoteSessionInfo {
@@ -279,6 +282,7 @@ pub(super) async fn set_remote_route(
     .await?
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     socket: &Path,
     transport: &Transport,
@@ -402,10 +406,10 @@ pub(super) async fn run(
                     ServerEvent::TextDelta { text } => {
                         output.text.push_str(&text);
                         output.changed = true;
-                        if output.text.encode_utf16().count() >= MESSAGE_LIMIT {
-                            if let Err(error) = output.flush(transport, chat).await {
-                                crate::logging::warn(&format!("Telegram stream update delayed: {error}"));
-                            }
+                        if output.text.encode_utf16().count() >= MESSAGE_LIMIT
+                            && let Err(error) = output.flush(transport, chat).await
+                        {
+                            crate::logging::warn(&format!("Telegram stream update delayed: {error}"));
                         }
                     }
                     ServerEvent::TurnStopped { reason, .. } => {
@@ -594,8 +598,10 @@ mod tests {
                 .contains("Authentication error")
         );
         assert!(
-            sanitize_error_for_telegram("Failed https://api.telegram.org/bot123456:ABCDEF1234567890abcdef1234/getUpdates")
-                .contains("Authentication error")
+            sanitize_error_for_telegram(
+                "Failed https://api.telegram.org/bot123456:ABCDEF1234567890abcdef1234/getUpdates"
+            )
+            .contains("Authentication error")
         );
         assert!(
             sanitize_error_for_telegram("invalid token 123456:ABCDEF1234567890abcdef1234")

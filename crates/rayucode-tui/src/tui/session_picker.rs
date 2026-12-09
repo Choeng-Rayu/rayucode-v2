@@ -1564,7 +1564,9 @@ impl SessionPicker {
             return Ok(action);
         }
         // Ctrl+F toggles the interactive coding-agent source filter popup from any mode.
-        if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('f') | KeyCode::Char('F')) {
+        if modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(code, KeyCode::Char('f') | KeyCode::Char('F'))
+        {
             self.toggle_source_filter_popup();
             return Ok(OverlayAction::Continue);
         }
@@ -2546,7 +2548,11 @@ impl SessionPicker {
             let now = std::time::Instant::now();
             let poll_timeout = paste_burst
                 .next_deadline()
-                .map(|deadline| deadline.saturating_duration_since(now).min(input_poll_timeout))
+                .map(|deadline| {
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(input_poll_timeout)
+                })
                 .unwrap_or(input_poll_timeout);
             if event::poll(poll_timeout)? {
                 let mut drained = 0usize;

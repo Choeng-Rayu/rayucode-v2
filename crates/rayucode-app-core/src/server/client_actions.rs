@@ -302,6 +302,7 @@ pub(super) async fn handle_set_subagent_model(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_run_subagent(
     id: u64,
     prompt: String,
@@ -346,22 +347,20 @@ pub(super) fn handle_run_subagent(
             shutdown_signal,
             resolved_model,
         ) = {
-            let mut agent_guard = match tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                agent.lock(),
-            )
-            .await
-            {
-                Ok(guard) => guard,
-                Err(_) => {
-                    let _ = tx.send(ServerEvent::Error {
-                        id,
-                        message: "Already processing a message".to_string(),
-                        retry_after_secs: None,
-                    });
-                    return;
-                }
-            };
+            let mut agent_guard =
+                match tokio::time::timeout(std::time::Duration::from_millis(250), agent.lock())
+                    .await
+                {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let _ = tx.send(ServerEvent::Error {
+                            id,
+                            message: "Already processing a message".to_string(),
+                            retry_after_secs: None,
+                        });
+                        return;
+                    }
+                };
             if Arc::strong_count(&agent) == 1 {
                 return;
             }
@@ -1448,22 +1447,21 @@ pub(super) fn handle_agent_task(
                 });
                 return;
             }
-            Err(_) => match tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                agent.lock(),
-            )
-            .await
-            {
-                Ok(guard) => guard,
-                Err(_) => {
-                    let _ = client_event_tx.send(ServerEvent::Error {
-                        id,
-                        message: "Already processing a message".to_string(),
-                        retry_after_secs: None,
-                    });
-                    return;
+            Err(_) => {
+                match tokio::time::timeout(std::time::Duration::from_millis(250), agent.lock())
+                    .await
+                {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: "Already processing a message".to_string(),
+                            retry_after_secs: None,
+                        });
+                        return;
+                    }
                 }
-            },
+            }
         };
         let lease = match agent.claim_server_turn() {
             Ok(lease) => lease,

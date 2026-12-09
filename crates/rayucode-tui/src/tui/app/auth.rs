@@ -601,8 +601,8 @@ impl App {
         let headless = crate::auth::browser_suppressed(false);
         if headless {
             self.push_display_message(DisplayMessage::system(format!(
-                "Rayu Account Login (no browser)\n\nOpen the Rayu sign-in page on any device:\n{}\n\nFor a sign-in URL bound to this machine, run `rayu login --provider rayu --print-auth-url` in another terminal, open the printed URL, then copy the full callback URL from the browser address bar and paste it here. Type /cancel to abort.",
-                format!("{}/cli-login", crate::rayu::web_base())
+                "Rayu Account Login (no browser)\n\nOpen the Rayu sign-in page on any device:\n{}/cli-login\n\nFor a sign-in URL bound to this machine, run `rayu login --provider rayu --print-auth-url` in another terminal, open the printed URL, then copy the full callback URL from the browser address bar and paste it here. Type /cancel to abort.",
+                crate::rayu::web_base()
             )));
             self.set_status_notice("Rayu account: paste callback URL...");
             self.begin_pending_login(PendingLogin::RayuCallback);
@@ -754,7 +754,8 @@ impl App {
                 let mut body = if had_saved_key {
                     "Rayu API Key Logout\n\nCleared the saved RAYU_API_KEY and cached Rayu API-key state.".to_string()
                 } else {
-                    "Rayu API Key Logout\n\nNo saved RAYU_API_KEY was found in rayu.env.".to_string()
+                    "Rayu API Key Logout\n\nNo saved RAYU_API_KEY was found in rayu.env."
+                        .to_string()
                 };
                 if has_session {
                     body.push_str(
@@ -1890,9 +1891,7 @@ impl App {
                 self.pending_login = Some(PendingLogin::Exchanging { provider });
             }
             PendingLogin::RayuApiKeyValidating => {
-                self.set_status_notice(
-                    "Login only: validating Rayu API key, input not sent to AI",
-                );
+                self.set_status_notice("Login only: validating Rayu API key, input not sent to AI");
                 self.pending_login = Some(PendingLogin::RayuApiKeyValidating);
             }
             PendingLogin::Remote => {

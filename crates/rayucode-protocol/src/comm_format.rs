@@ -662,10 +662,11 @@ fn neutralize_untrusted_await_report(body: &str) -> String {
         if NEEDLES.iter().any(|needle| rest_lower.starts_with(needle)) {
             out.push_str("&lt;");
             idx += 1;
-        } else {
-            let ch = body[idx..].chars().next().unwrap();
+        } else if let Some(ch) = body[idx..].chars().next() {
             out.push(ch);
             idx += ch.len_utf8();
+        } else {
+            break;
         }
     }
     out

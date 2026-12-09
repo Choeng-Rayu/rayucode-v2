@@ -93,10 +93,7 @@ fn normalize_phase_shorthands(phases: &mut Vec<Value>) {
             let has_explicit_phase = explicit_phase.is_some();
             let phase_value = match explicit_phase {
                 Some(value) => {
-                    if let Some(n) = value
-                        .as_u64()
-                        .filter(|n| *n > 0 && *n <= u32::MAX as u64)
-                    {
+                    if let Some(n) = value.as_u64().filter(|n| *n > 0 && *n <= u32::MAX as u64) {
                         next_phase = next_phase.max(n.saturating_add(1));
                     }
                     value

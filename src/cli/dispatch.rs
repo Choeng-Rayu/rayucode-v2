@@ -352,9 +352,11 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 && std::env::var_os("RAYU_TOOLS").is_none()
             {
                 let cfg_tools = &crate::config::config().tools;
-                let profile_is_default =
-                    cfg_tools.profile.trim().is_empty() || cfg_tools.profile.eq_ignore_ascii_case("full");
-                if profile_is_default && cfg_tools.enabled.is_empty() && !cfg_tools.disable_base_tools
+                let profile_is_default = cfg_tools.profile.trim().is_empty()
+                    || cfg_tools.profile.eq_ignore_ascii_case("full");
+                if profile_is_default
+                    && cfg_tools.enabled.is_empty()
+                    && !cfg_tools.disable_base_tools
                 {
                     crate::env::set_var("RAYU_TOOL_PROFILE", "coding");
                     IMPLICIT_RUN_TOOL_PROFILE.store(true, std::sync::atomic::Ordering::Release);
@@ -1230,8 +1232,7 @@ fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuar
         let locked_meta = file.metadata()?;
         match std::fs::metadata(path) {
             Ok(path_meta)
-                if path_meta.dev() == locked_meta.dev()
-                    && path_meta.ino() == locked_meta.ino() =>
+                if path_meta.dev() == locked_meta.dev() && path_meta.ino() == locked_meta.ino() =>
             {
                 return Ok(Some(SpawnLockGuard {
                     _file: file,

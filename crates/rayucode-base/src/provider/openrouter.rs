@@ -13,17 +13,17 @@
 //! - re-exports of the pure catalog/cache types from
 //!   `rayucode-provider-openrouter`.
 
-use crate::provider_catalog::{
-    OPENAI_COMPAT_PROFILE, is_safe_env_file_name, is_safe_env_key_name,
-    load_api_key_from_env_or_config, normalize_api_base, openai_compatible_profiles,
-    resolve_openai_compatible_profile,
-};
 pub use super::openrouter_cache::{
     DiskCache, EndpointInfo, ModelInfo, ModelPricing, ModelTimestampIndex, ParsedProvider,
     ProviderRouting, all_model_timestamps, current_unix_secs, load_disk_cache_entry_for_namespace,
     load_endpoints_disk_cache_public, load_model_pricing_disk_cache_public,
     load_model_timestamp_index, model_created_timestamp, model_created_timestamp_from_index,
     parse_model_spec, save_disk_cache_with_source_for_namespace, save_endpoints_disk_cache,
+};
+use crate::provider_catalog::{
+    OPENAI_COMPAT_PROFILE, is_safe_env_file_name, is_safe_env_key_name,
+    load_api_key_from_env_or_config, normalize_api_base, openai_compatible_profiles,
+    resolve_openai_compatible_profile,
 };
 
 /// Whether the standard OpenRouter public catalog (disk cache) lists a model.

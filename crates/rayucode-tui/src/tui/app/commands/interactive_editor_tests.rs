@@ -205,7 +205,10 @@ fn editor_command_parsing_handles_windows_quoted_paths_and_platform_defaults() {
     assert_eq!(default_editor_for_platform(false), "nano");
 
     assert_eq!(
-        parse_editor_command_line(r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst"#, true),
+        parse_editor_command_line(
+            r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst"#,
+            true
+        ),
         Some((
             r"C:\Program Files\Notepad++\notepad++.exe".to_string(),
             vec!["-multiInst".to_string()],

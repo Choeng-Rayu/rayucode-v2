@@ -438,7 +438,10 @@ fn shorthand_still_rejects_invalid_phase_duplicate_lanes_and_unknown_keys() {
     )
     .unwrap_err()
     .to_string();
-    assert!(bad_phase.contains("phase must be a positive integer"), "{bad_phase}");
+    assert!(
+        bad_phase.contains("phase must be a positive integer"),
+        "{bad_phase}"
+    );
 
     let dup_lane = apply_todo_patch(
         json!({
@@ -459,7 +462,10 @@ fn shorthand_still_rejects_invalid_phase_duplicate_lanes_and_unknown_keys() {
     )
     .unwrap_err()
     .to_string();
-    assert!(unknown_key.contains("unexpected phase field"), "{unknown_key}");
+    assert!(
+        unknown_key.contains("unexpected phase field"),
+        "{unknown_key}"
+    );
     assert!(unknown_key.contains("bogus"), "{unknown_key}");
 }
 
@@ -472,7 +478,10 @@ fn todo_errors_include_actionable_recovery_hints() {
     .unwrap_err()
     .to_string();
     assert!(truncated.contains("phases must be an array"), "{truncated}");
-    assert!(truncated.contains("invalid/truncated JSON string"), "{truncated}");
+    assert!(
+        truncated.contains("invalid/truncated JSON string"),
+        "{truncated}"
+    );
 
     let bad_lane_key = apply_todo_patch(
         json!({"phases": [{"phase": 1, "lanes": [{"lane": "x", "items": [named("A")], "extra": 1}]}]}),
@@ -480,7 +489,10 @@ fn todo_errors_include_actionable_recovery_hints() {
     )
     .unwrap_err()
     .to_string();
-    assert!(bad_lane_key.contains("unexpected lane field"), "{bad_lane_key}");
+    assert!(
+        bad_lane_key.contains("unexpected lane field"),
+        "{bad_lane_key}"
+    );
     assert!(bad_lane_key.contains("extra"), "{bad_lane_key}");
     assert!(bad_lane_key.contains("dependencies"), "{bad_lane_key}");
 
@@ -491,8 +503,14 @@ fn todo_errors_include_actionable_recovery_hints() {
     )
     .unwrap_err()
     .to_string();
-    assert!(missing_membership.contains("added todo needs phase"), "{missing_membership}");
-    assert!(missing_membership.contains("after:"), "{missing_membership}");
+    assert!(
+        missing_membership.contains("added todo needs phase"),
+        "{missing_membership}"
+    );
+    assert!(
+        missing_membership.contains("after:"),
+        "{missing_membership}"
+    );
 
     let unknown_nonempty = apply_todo_patch(
         json!({"update": [{"name": "Typo", "status": "completed"}]}),
@@ -500,8 +518,14 @@ fn todo_errors_include_actionable_recovery_hints() {
     )
     .unwrap_err()
     .to_string();
-    assert!(unknown_nonempty.contains("unknown todo name \"Typo\""), "{unknown_nonempty}");
-    assert!(unknown_nonempty.contains("\"Implement\""), "{unknown_nonempty}");
+    assert!(
+        unknown_nonempty.contains("unknown todo name \"Typo\""),
+        "{unknown_nonempty}"
+    );
+    assert!(
+        unknown_nonempty.contains("\"Implement\""),
+        "{unknown_nonempty}"
+    );
     assert!(unknown_nonempty.contains("\"Test\""), "{unknown_nonempty}");
 
     let unknown_empty = apply_todo_patch(
@@ -510,7 +534,10 @@ fn todo_errors_include_actionable_recovery_hints() {
     )
     .unwrap_err()
     .to_string();
-    assert!(unknown_empty.contains("todo list is empty"), "{unknown_empty}");
+    assert!(
+        unknown_empty.contains("todo list is empty"),
+        "{unknown_empty}"
+    );
 
     let duplicate = apply_todo_patch(
         json!({"add": [{"name": "Implement", "phase": 1, "lane": "work", "status": "pending", "priority": "high"}]}),

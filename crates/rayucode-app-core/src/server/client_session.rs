@@ -1289,6 +1289,8 @@ async fn claim_live_target_agent(
     Some(target)
 }
 
+pub(super) type SwitchCommitHook = Box<dyn FnOnce(&str) + Send>;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_resume_session(
     id: u64,
@@ -1408,7 +1410,7 @@ pub(super) async fn handle_resume_session_with_switch_hook(
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
     supports_pdf_panels: bool,
     supports_turn_identity: bool,
-    mut on_switch_commit: Option<Box<dyn FnOnce(&str) + Send>>,
+    mut on_switch_commit: Option<SwitchCommitHook>,
 ) -> Result<Arc<Mutex<Agent>>> {
     let resume_start = Instant::now();
     let incoming_client_instance_id = client_instance_id.map(str::to_string);

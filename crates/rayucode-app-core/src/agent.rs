@@ -999,7 +999,10 @@ impl Agent {
                 .map(|t| format!("- [{}] {}", t.status, t.content))
                 .collect();
             if !open.is_empty() {
-                sections.push(format!("# Active Todos (preserved across compaction)\n{}", open.join("\n")));
+                sections.push(format!(
+                    "# Active Todos (preserved across compaction)\n{}",
+                    open.join("\n")
+                ));
             }
         }
 

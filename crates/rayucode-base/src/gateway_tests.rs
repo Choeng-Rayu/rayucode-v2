@@ -180,11 +180,13 @@ fn test_device_registry_save_uses_owner_only_permissions_and_rfc3339_expiry() {
     let future_with_offset = (chrono::Utc::now() + chrono::Duration::minutes(5))
         .with_timezone(&chrono::FixedOffset::east_opt(3600).unwrap())
         .to_rfc3339();
-    registry.pending_codes.push(rayucode_gateway_types::PairingCode {
-        code: "123456".to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
-        expires_at: future_with_offset,
-    });
+    registry
+        .pending_codes
+        .push(rayucode_gateway_types::PairingCode {
+            code: "123456".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            expires_at: future_with_offset,
+        });
     registry.save().expect("save devices.json");
 
     #[cfg(unix)]

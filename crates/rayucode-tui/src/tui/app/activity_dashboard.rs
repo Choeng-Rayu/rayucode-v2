@@ -5,12 +5,12 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use crate::protocol::{
     AgentAttentionKind, AutonomousRunnerItem, AutonomousRunnerKind, BackgroundTaskActivityItem,
     PeekTarget, ProjectActivitySnapshot, ProjectActivitySummary, SessionPeekPayload,
     SubagentActivityItem, SwarmMemberStatus, SwarmPlanSummary,
 };
+use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use rayucode_tui_render::activity_dashboard::{
     ActivityDashboardLayoutMetrics, ActivityDashboardRow, ActivityRowKind, ActivitySection,
     ActivityTab, DashboardInlinePrompt, count_peek_wrapped_lines,
@@ -192,7 +192,10 @@ impl ActivityDashboardState {
         if self.peek_follow {
             let metrics = self.layout_metrics.get();
             let visual_lines = if metrics.peek_area.width > 0 {
-                count_peek_wrapped_lines(&payload.output_lines, usize::from(metrics.peek_area.width))
+                count_peek_wrapped_lines(
+                    &payload.output_lines,
+                    usize::from(metrics.peek_area.width),
+                )
             } else {
                 payload.output_lines.len()
             };
@@ -334,11 +337,7 @@ fn member_is_terminal_status(status: &str) -> bool {
 }
 
 fn point_in_rect(col: u16, row: u16, rect: ratatui::layout::Rect) -> bool {
-    !rect.is_empty()
-        && col >= rect.x
-        && col < rect.right()
-        && row >= rect.y
-        && row < rect.bottom()
+    !rect.is_empty() && col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
 }
 
 fn sanitize_pasted_single_line(text: &str) -> String {
@@ -468,7 +467,10 @@ fn runner_searchable_text(runner: &AutonomousRunnerItem) -> String {
     parts.join(" ").to_ascii_lowercase()
 }
 
-fn member_sort_rank<'a>(member: &'a SwarmMemberStatus, current_session_id: &str) -> (u8, u8, &'a str) {
+fn member_sort_rank<'a>(
+    member: &'a SwarmMemberStatus,
+    current_session_id: &str,
+) -> (u8, u8, &'a str) {
     let is_self_or_coord = if member.session_id == current_session_id {
         0
     } else if member.role.as_deref() == Some("coordinator") {
@@ -669,7 +671,12 @@ fn synthesize_fallback_peek(row: &ActivityDashboardRow) -> Option<SessionPeekPay
             if let Some(role) = member.role.as_deref().filter(|r| !r.is_empty()) {
                 subtitle_parts.push(role.to_string());
             }
-            if let Some(swarm) = member.runtime.swarm_label.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(swarm) = member
+                .runtime
+                .swarm_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
                 subtitle_parts.push(swarm.to_string());
             }
             let subtitle = (!subtitle_parts.is_empty()).then(|| subtitle_parts.join(" · "));
@@ -708,10 +715,7 @@ fn synthesize_fallback_peek(row: &ActivityDashboardRow) -> Option<SessionPeekPay
             provider: None,
             context_used: None,
             context_limit: None,
-            tokens_per_sec: item
-                .live_status
-                .as_ref()
-                .and_then(|ls| ls.tokens_per_sec()),
+            tokens_per_sec: item.live_status.as_ref().and_then(|ls| ls.tokens_per_sec()),
             attention: None,
             todos: Vec::new(),
             files_touched: Vec::new(),
@@ -823,7 +827,13 @@ fn build_rows_and_counts(
     let bg_count = data.background_tasks.len();
     let runners_count = data.runners.len();
     let all_count = my_swarm_count + peers_count + bg_count + runners_count;
-    let tab_counts = [all_count, my_swarm_count, peers_count, bg_count, runners_count];
+    let tab_counts = [
+        all_count,
+        my_swarm_count,
+        peers_count,
+        bg_count,
+        runners_count,
+    ];
 
     let needle = filter_query.trim().to_ascii_lowercase();
     let mut rows = Vec::new();
@@ -1043,9 +1053,10 @@ impl App {
                     snap.project_root.as_deref(),
                     self.session.working_dir.as_deref(),
                 ),
-                branch: snap.branch.clone().or_else(|| {
-                    crate::tui::TuiState::git_branch(self)
-                }),
+                branch: snap
+                    .branch
+                    .clone()
+                    .or_else(|| crate::tui::TuiState::git_branch(self)),
                 summary: self.activity_dashboard.summary.clone(),
                 plan_summary: snap
                     .swarm_plans
@@ -1353,15 +1364,18 @@ impl App {
             self.activity_dashboard.tree_scroll = 0;
             return;
         }
-        self.activity_dashboard.selected_index = self
-            .activity_dashboard
-            .selected_index
-            .min(row_count - 1);
+        self.activity_dashboard.selected_index =
+            self.activity_dashboard.selected_index.min(row_count - 1);
         let selected = self.activity_dashboard.selected_index;
-        let visible_rows = self.activity_dashboard.layout_metrics.get().tree_visible_rows;
+        let visible_rows = self
+            .activity_dashboard
+            .layout_metrics
+            .get()
+            .tree_visible_rows;
         if selected < self.activity_dashboard.tree_scroll {
             self.activity_dashboard.tree_scroll = selected;
-        } else if visible_rows > 0 && selected >= self.activity_dashboard.tree_scroll + visible_rows {
+        } else if visible_rows > 0 && selected >= self.activity_dashboard.tree_scroll + visible_rows
+        {
             self.activity_dashboard.tree_scroll = selected + 1 - visible_rows;
         }
         if visible_rows > 0 {
@@ -1729,9 +1743,7 @@ impl App {
                 true
             }
             KeyCode::Down | KeyCode::Char('j') if !modifiers.contains(KeyModifiers::SHIFT) => {
-                if !rows.is_empty()
-                    && self.activity_dashboard.selected_index + 1 < rows.len()
-                {
+                if !rows.is_empty() && self.activity_dashboard.selected_index + 1 < rows.len() {
                     self.activity_dashboard.selected_index += 1;
                     self.clamp_dashboard_selection_and_peek(true);
                 }
@@ -1864,9 +1876,7 @@ impl App {
                 }
                 KeyCode::Down => {
                     let (rows, _) = self.activity_dashboard_rows();
-                    if !rows.is_empty()
-                        && self.activity_dashboard.selected_index + 1 < rows.len()
-                    {
+                    if !rows.is_empty() && self.activity_dashboard.selected_index + 1 < rows.len() {
                         self.activity_dashboard.selected_index += 1;
                         self.sync_tree_scroll_for_selection(rows.len());
                         self.schedule_peek_for_selected_row(&rows, true);
@@ -2335,12 +2345,12 @@ impl App {
                 let allow_takeover = self.is_peer_session_id(&session_id);
                 self.push_session_return_target(current);
                 self.close_activity_dashboard();
-                self.activity_dashboard
-                    .pending_actions
-                    .push_back(DashboardRemoteAction::SwitchSession {
+                self.activity_dashboard.pending_actions.push_back(
+                    DashboardRemoteAction::SwitchSession {
                         target_session_id: session_id,
                         allow_takeover,
-                    });
+                    },
+                );
             }
             AttentionTarget::BgTask { task_id, label } => {
                 self.focus_dashboard_row_in_tab(
@@ -2400,10 +2410,7 @@ impl App {
         };
         let current = self.current_activity_session_id();
         let is_self = target_session_id == current
-            || matches!(
-                row.kind,
-                ActivityRowKind::SwarmMember { is_self: true, .. }
-            );
+            || matches!(row.kind, ActivityRowKind::SwarmMember { is_self: true, .. });
         if is_self {
             self.activity_dashboard.status_banner =
                 Some("Cannot send a DM to the active session".to_string());
@@ -2568,8 +2575,9 @@ impl App {
             return;
         }
         let label = member_display_label(member);
-        self.activity_dashboard.pending_actions.push_back(
-            DashboardRemoteAction::CommMessage {
+        self.activity_dashboard
+            .pending_actions
+            .push_back(DashboardRemoteAction::CommMessage {
                 from_session: current,
                 to_session: member.session_id.clone(),
                 to_swarm: member
@@ -2578,8 +2586,7 @@ impl App {
                     .clone()
                     .or_else(|| member.runtime.swarm_label.clone()),
                 message: "Please retry the failed step and report back with status.".to_string(),
-            },
-        );
+            });
         self.activity_dashboard.status_banner = Some(format!("Sent retry nudge to {label}"));
     }
 }
@@ -2610,8 +2617,8 @@ pub(super) fn handle_activity_dashboard_command(app: &mut App, trimmed: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::app::tests::create_test_app;
     use crate::protocol::{AgentAttention, AgentAttentionKind, SwarmLiveStatus};
+    use crate::tui::app::tests::create_test_app;
 
     fn sample_member(
         id: &str,
@@ -2646,7 +2653,10 @@ mod tests {
         assert!(!handle_activity_dashboard_command(&mut app, "/swarm"));
         assert!(!handle_activity_dashboard_command(&mut app, "/swarm on"));
         assert!(!handle_activity_dashboard_command(&mut app, "/swarm off"));
-        assert!(!handle_activity_dashboard_command(&mut app, "/swarm status"));
+        assert!(!handle_activity_dashboard_command(
+            &mut app,
+            "/swarm status"
+        ));
         assert!(!app.activity_dashboard.open);
     }
 
@@ -2655,31 +2665,35 @@ mod tests {
         let mut app = create_test_app();
         app.is_remote = true;
         app.swarm_enabled = false;
-        app.pinned_todos_payload = Some(r#"{"todos":[{"id":"1","content":"x","status":"in_progress"}]}"#.into());
+        app.pinned_todos_payload =
+            Some(r#"{"todos":[{"id":"1","content":"x","status":"in_progress"}]}"#.into());
         assert!(!app.activity_dashboard.open);
 
         app.toggle_activity_dashboard(ActivityTab::All);
         assert!(app.activity_dashboard.open);
-        assert!(app
-            .activity_dashboard
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, DashboardRemoteAction::Subscribe(true))));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(a, DashboardRemoteAction::Subscribe(true)))
+        );
         app.activity_dashboard.pending_actions.clear();
 
         // Esc closes and enqueues unsubscribe + peek clear.
         assert!(app.handle_activity_dashboard_key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.activity_dashboard.open);
-        assert!(app
-            .activity_dashboard
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, DashboardRemoteAction::Subscribe(false))));
-        assert!(app
-            .activity_dashboard
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, DashboardRemoteAction::Peek(None))));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(a, DashboardRemoteAction::Subscribe(false)))
+        );
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(a, DashboardRemoteAction::Peek(None)))
+        );
     }
 
     #[test]
@@ -2697,14 +2711,15 @@ mod tests {
         });
         let worker = sample_member("ses_worker_1", "worker-1", "running", Some("ses_coord"));
 
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![
-                sample_member("ses_coord", "coord", "running", None),
-                worker,
-            ],
-            peer_sessions: vec![peer_attn],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![
+                    sample_member("ses_coord", "coord", "running", None),
+                    worker,
+                ],
+                peer_sessions: vec![peer_attn],
+                ..Default::default()
+            });
 
         app.open_activity_dashboard(ActivityTab::All);
         app.activity_dashboard.pending_actions.clear();
@@ -2714,25 +2729,35 @@ mod tests {
         assert!(app.handle_activity_dashboard_key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.activity_dashboard.open);
         assert_eq!(app.session_return_stack, vec!["ses_coord".to_string()]);
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::SwitchSession {
-                target_session_id,
-                allow_takeover: false
-            } if target_session_id == "ses_worker_1"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::SwitchSession {
+                        target_session_id,
+                        allow_takeover: false
+                    } if target_session_id == "ses_worker_1"
+                ))
+        );
 
         // Returning via trigger_session_return pops cleanly.
         app.activity_dashboard.pending_actions.clear();
         assert!(app.trigger_session_return());
         assert!(app.session_return_stack.is_empty());
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::SwitchSession {
-                target_session_id,
-                allow_takeover: false
-            } if target_session_id == "ses_coord"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::SwitchSession {
+                        target_session_id,
+                        allow_takeover: false
+                    } if target_session_id == "ses_coord"
+                ))
+        );
 
         // Reopen and press `a` to jump to peer attention session -> allow_takeover: true.
         app.open_activity_dashboard(ActivityTab::All);
@@ -2740,13 +2765,18 @@ mod tests {
         assert!(app.handle_activity_dashboard_key(KeyCode::Char('a'), KeyModifiers::NONE));
         assert!(!app.activity_dashboard.open);
         assert_eq!(app.session_return_stack, vec!["ses_coord".to_string()]);
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::SwitchSession {
-                target_session_id,
-                allow_takeover: true
-            } if target_session_id == "ses_peer_fox"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::SwitchSession {
+                        target_session_id,
+                        allow_takeover: true
+                    } if target_session_id == "ses_peer_fox"
+                ))
+        );
     }
 
     #[test]
@@ -2760,7 +2790,8 @@ mod tests {
             phase: "failed".to_string(),
             ..Default::default()
         });
-        let running_worker = sample_member("ses_worker_b", "worker-b", "running", Some("ses_coord"));
+        let running_worker =
+            sample_member("ses_worker_b", "worker-b", "running", Some("ses_coord"));
         let bg = BackgroundTaskActivityItem {
             task_id: "bg_42".to_string(),
             tool_name: "bash".to_string(),
@@ -2780,11 +2811,12 @@ mod tests {
             assigned_to: Some("ses_worker_a".to_string()),
         }];
 
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![worker, running_worker],
-            background_tasks: vec![bg],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![worker, running_worker],
+                background_tasks: vec![bg],
+                ..Default::default()
+            });
         app.open_activity_dashboard(ActivityTab::All);
         app.activity_dashboard.pending_actions.clear();
 
@@ -2797,11 +2829,16 @@ mod tests {
 
         // Retry (`r`) dispatches CommTaskControlRetry for assigned failed plan item
         app.handle_activity_dashboard_key(KeyCode::Char('r'), KeyModifiers::NONE);
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::CommTaskControlRetry { session_id, task_id }
-                if session_id == "ses_coord" && task_id == "task-7"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::CommTaskControlRetry { session_id, task_id }
+                        if session_id == "ses_coord" && task_id == "task-7"
+                ))
+        );
         app.activity_dashboard.pending_actions.clear();
 
         // DM (`m`) opens prompt, types text, Enter sends CommMessage
@@ -2831,13 +2868,18 @@ mod tests {
         ));
         app.handle_activity_dashboard_key(KeyCode::Char('y'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.inline_action.is_none());
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::CommStop { session_id, target_session_id, label }
-                if session_id == "ses_coord"
-                    && target_session_id == "ses_worker_b"
-                    && label == "worker-b"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::CommStop { session_id, target_session_id, label }
+                        if session_id == "ses_coord"
+                            && target_session_id == "ses_worker_b"
+                            && label == "worker-b"
+                ))
+        );
         app.activity_dashboard.pending_actions.clear();
 
         // Switch to BgTasks tab (`4`), press `x` then `y` -> CancelBackgroundTask
@@ -2845,10 +2887,15 @@ mod tests {
         assert_eq!(app.activity_dashboard.active_tab, ActivityTab::BgTasks);
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         app.handle_activity_dashboard_key(KeyCode::Char('y'), KeyModifiers::NONE);
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::CancelBackgroundTask { task_id } if task_id == "bg_42"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::CancelBackgroundTask { task_id } if task_id == "bg_42"
+                ))
+        );
     }
 
     #[test]
@@ -2874,8 +2921,11 @@ mod tests {
             .await
             .unwrap();
             assert!(app.activity_dashboard.open);
-            crate::tui::app::remote::flush_pending_activity_dashboard_actions(&mut app, &mut remote)
-                .await;
+            crate::tui::app::remote::flush_pending_activity_dashboard_actions(
+                &mut app,
+                &mut remote,
+            )
+            .await;
 
             use tokio::io::AsyncBufReadExt;
             let mut line = String::new();
@@ -2903,8 +2953,11 @@ mod tests {
             .await
             .unwrap();
             assert!(!app.activity_dashboard.open);
-            crate::tui::app::remote::flush_pending_activity_dashboard_actions(&mut app, &mut remote)
-                .await;
+            crate::tui::app::remote::flush_pending_activity_dashboard_actions(
+                &mut app,
+                &mut remote,
+            )
+            .await;
 
             line.clear();
             reader.read_line(&mut line).await.unwrap();
@@ -2932,9 +2985,15 @@ mod tests {
             .await
             .unwrap();
             assert!(app.session_return_stack.is_empty());
-            crate::tui::app::remote::flush_pending_activity_dashboard_actions(&mut app, &mut remote)
-                .await;
-            assert!(!app.is_processing, "local streaming flags cleared on switch");
+            crate::tui::app::remote::flush_pending_activity_dashboard_actions(
+                &mut app,
+                &mut remote,
+            )
+            .await;
+            assert!(
+                !app.is_processing,
+                "local streaming flags cleared on switch"
+            );
             line.clear();
             reader.read_line(&mut line).await.unwrap();
             let req: crate::protocol::Request = serde_json::from_str(&line).unwrap();
@@ -3038,10 +3097,11 @@ mod tests {
         let mut app = create_test_app();
         app.is_remote = true;
         app.remote_session_id = Some("ses_coord".to_string());
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![sample_member("ses_coord", "coord", "running", None)],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![sample_member("ses_coord", "coord", "running", None)],
+                ..Default::default()
+            });
         app.open_activity_dashboard(ActivityTab::All);
         app.activity_dashboard.pending_control_ids.insert(77);
         assert!(app.activity_dashboard.open);
@@ -3064,7 +3124,11 @@ mod tests {
         ] {
             crate::tui::app::remote::handle_disconnected_key_event(&mut app, key).unwrap();
         }
-        assert!(app.input.is_empty(), "keys leaked into composer: {:?}", app.input);
+        assert!(
+            app.input.is_empty(),
+            "keys leaked into composer: {:?}",
+            app.input
+        );
         assert!(app.queued_messages.is_empty());
         assert!(app.activity_dashboard.open);
 
@@ -3082,13 +3146,14 @@ mod tests {
         let mut app = create_test_app();
         app.is_remote = true;
         app.remote_session_id = Some("ses_coord".to_string());
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![
-                sample_member("ses_coord", "coord", "running", None),
-                sample_member("ses_worker_1", "worker-1", "running", Some("ses_coord")),
-            ],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![
+                    sample_member("ses_coord", "coord", "running", None),
+                    sample_member("ses_worker_1", "worker-1", "running", Some("ses_coord")),
+                ],
+                ..Default::default()
+            });
         app.open_activity_dashboard(ActivityTab::All);
         assert!(app.presentation_modal_blocked());
 
@@ -3147,13 +3212,14 @@ mod tests {
         app.is_remote = true;
         app.remote_session_id = Some("ses_coord".to_string());
         app.set_client_focused(false);
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![
-                sample_member("ses_coord", "coord", "running", None),
-                sample_member("ses_worker_1", "worker-1", "running", Some("ses_coord")),
-            ],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![
+                    sample_member("ses_coord", "coord", "running", None),
+                    sample_member("ses_worker_1", "worker-1", "running", Some("ses_coord")),
+                ],
+                ..Default::default()
+            });
         app.open_activity_dashboard(ActivityTab::All);
         assert!(app.activity_dashboard_peek_debounce_deadline().is_none());
 
@@ -3170,9 +3236,9 @@ mod tests {
         );
 
         // Flushing past deadline clears the debounce and emits PeekSession.
-        let flushed = app
-            .activity_dashboard
-            .flush_debounced_peek(Instant::now() + PEEK_DEBOUNCE_DURATION + Duration::from_millis(5));
+        let flushed = app.activity_dashboard.flush_debounced_peek(
+            Instant::now() + PEEK_DEBOUNCE_DURATION + Duration::from_millis(5),
+        );
         assert!(flushed);
         assert!(app.activity_dashboard_peek_debounce_deadline().is_none());
         assert!(!crate::tui::TuiState::activity_dashboard_peek_debounce_pending(&app));
@@ -3188,16 +3254,17 @@ mod tests {
         app.remote_session_id = Some("ses_old".to_string());
         let mut remote = crate::tui::backend::RemoteConnection::dummy();
 
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            summary: ProjectActivitySummary {
-                active_agents: 2,
-                total_agents: 2,
-                attention_count: 1,
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                summary: ProjectActivitySummary {
+                    active_agents: 2,
+                    total_agents: 2,
+                    attention_count: 1,
+                    ..Default::default()
+                },
+                my_swarm_members: vec![sample_member("ses_old", "old", "running", None)],
                 ..Default::default()
-            },
-            my_swarm_members: vec![sample_member("ses_old", "old", "running", None)],
-            ..Default::default()
-        });
+            });
         app.open_activity_dashboard(ActivityTab::All);
         app.activity_dashboard.pending_control_ids.insert(55);
         app.activity_dashboard.pending_actions.clear();
@@ -3214,45 +3281,54 @@ mod tests {
         .unwrap();
         app.handle_server_event(history, &mut remote);
 
-        assert_eq!(app.activity_dashboard.summary, ProjectActivitySummary::default());
+        assert_eq!(
+            app.activity_dashboard.summary,
+            ProjectActivitySummary::default()
+        );
         assert!(app.activity_dashboard.snapshot.is_none());
         assert!(app.activity_dashboard.peek.is_none());
         assert!(app.activity_dashboard.peek_target_sent.is_none());
         assert!(app.activity_dashboard.pending_control_ids.is_empty());
         // Because dashboard stayed open, re-subscribe + snapshot refresh were queued.
-        assert!(app
-            .activity_dashboard
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, DashboardRemoteAction::Subscribe(true))));
-        assert!(app
-            .activity_dashboard
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, DashboardRemoteAction::GetSnapshot { .. })));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(a, DashboardRemoteAction::Subscribe(true)))
+        );
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(a, DashboardRemoteAction::GetSnapshot { .. }))
+        );
 
         // Reconnect while open re-subscribes, fetches snapshot, and re-peeks selected row.
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![sample_member("ses_new", "new", "running", None)],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![sample_member("ses_new", "new", "running", None)],
+                ..Default::default()
+            });
         app.activity_dashboard.pending_actions.clear();
         app.resubscribe_activity_dashboard_after_reconnect();
-        assert!(app
-            .activity_dashboard
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, DashboardRemoteAction::Subscribe(true))));
-        assert!(app
-            .activity_dashboard
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, DashboardRemoteAction::GetSnapshot { .. })));
-        assert!(app
-            .activity_dashboard
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, DashboardRemoteAction::Peek(Some(_)))));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(a, DashboardRemoteAction::Subscribe(true)))
+        );
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(a, DashboardRemoteAction::GetSnapshot { .. }))
+        );
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(a, DashboardRemoteAction::Peek(Some(_))))
+        );
     }
 
     #[test]
@@ -3310,24 +3386,31 @@ mod tests {
             session_id: None,
         };
 
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![self_member, healthy_worker, completed_worker, failed_worker],
-            peer_sessions: vec![peer_beta],
-            background_tasks: vec![watcher_task, done_task, failed_ownerless_task],
-            runners: vec![failed_runner],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![
+                    self_member,
+                    healthy_worker,
+                    completed_worker,
+                    failed_worker,
+                ],
+                peer_sessions: vec![peer_beta],
+                background_tasks: vec![watcher_task, done_task, failed_ownerless_task],
+                runners: vec![failed_runner],
+                ..Default::default()
+            });
         app.open_activity_dashboard(ActivityTab::All);
         app.activity_dashboard.pending_actions.clear();
 
         // 6a: Self-DM is blocked cleanly.
         app.handle_activity_dashboard_key(KeyCode::Char('m'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.inline_action.is_none());
-        assert!(app
-            .activity_dashboard
-            .status_banner
-            .as_deref()
-            .is_some_and(|b| b.contains("Cannot send a DM")));
+        assert!(
+            app.activity_dashboard
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("Cannot send a DM"))
+        );
 
         // 6a: Peer DM in another swarm passes `to_swarm: Some("swarm_beta")` over the wire.
         app.handle_activity_dashboard_key(KeyCode::Char('3'), KeyModifiers::NONE); // Peers tab
@@ -3347,8 +3430,11 @@ mod tests {
         let (reader, mut writer) = peer.into_split();
         let mut reader = tokio::io::BufReader::new(reader);
         rt.block_on(async {
-            crate::tui::app::remote::flush_pending_activity_dashboard_actions(&mut app, &mut remote)
-                .await;
+            crate::tui::app::remote::flush_pending_activity_dashboard_actions(
+                &mut app,
+                &mut remote,
+            )
+            .await;
             use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
@@ -3363,12 +3449,15 @@ mod tests {
                 other => panic!("expected cross-swarm CommMessage, got {other:?}"),
             };
             // Verify RemoteConnection does NOT swallow Done for CommMessage.
-            let done_json =
-                crate::protocol::encode_event(&crate::protocol::ServerEvent::Done { id: dm_wire_id });
+            let done_json = crate::protocol::encode_event(&crate::protocol::ServerEvent::Done {
+                id: dm_wire_id,
+            });
             writer.write_all(done_json.as_bytes()).await.unwrap();
             match remote.next_event().await {
                 crate::tui::backend::RemoteRead::Event(ev) => {
-                    assert!(matches!(ev, crate::protocol::ServerEvent::Done { id } if id == dm_wire_id));
+                    assert!(
+                        matches!(ev, crate::protocol::ServerEvent::Done { id } if id == dm_wire_id)
+                    );
                     app.handle_server_event(ev, &mut remote);
                 }
                 other => panic!("expected Done event for CommMessage, got {other:?}"),
@@ -3379,11 +3468,12 @@ mod tests {
         // 6c: Stopping a peer-swarm worker is blocked pre-confirm.
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.inline_action.is_none());
-        assert!(app
-            .activity_dashboard
-            .status_banner
-            .as_deref()
-            .is_some_and(|b| b.contains("peer session")));
+        assert!(
+            app.activity_dashboard
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("peer session"))
+        );
 
         // 6b & 6c on MySwarm tab: healthy/completed workers refuse retry; completed/failed refuse stop;
         // running worker stop completes cleanly on `ServerEvent::Done`.
@@ -3423,11 +3513,16 @@ mod tests {
         app.activity_dashboard.selected_index = failed_idx;
         app.activity_dashboard.pending_actions.clear();
         app.handle_activity_dashboard_key(KeyCode::Char('r'), KeyModifiers::NONE);
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::CommMessage { to_session, to_swarm, .. }
-                if to_session == "ses_failed" && to_swarm.as_deref() == Some("swarm_alpha")
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::CommMessage { to_session, to_swarm, .. }
+                        if to_session == "ses_failed" && to_swarm.as_deref() == Some("swarm_alpha")
+                ))
+        );
         app.activity_dashboard.pending_actions.clear();
 
         // Running worker stop -> `ServerEvent::Done` transitions banner from "Stopping…" to "Stopped".
@@ -3472,11 +3567,12 @@ mod tests {
         app.handle_activity_dashboard_key(KeyCode::Char('4'), KeyModifiers::NONE); // BgTasks
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE); // watcher
         assert!(app.activity_dashboard.inline_action.is_none());
-        assert!(app
-            .activity_dashboard
-            .status_banner
-            .as_deref()
-            .is_some_and(|b| b.contains("Watchers")));
+        assert!(
+            app.activity_dashboard
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("Watchers"))
+        );
         app.handle_activity_dashboard_key(KeyCode::Down, KeyModifiers::NONE); // completed task
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.inline_action.is_none());
@@ -3485,43 +3581,50 @@ mod tests {
         assert!(app.activity_dashboard.inline_action.is_none());
 
         // 6d: Attention jump (`a`) scans subagents, background tasks, runners, and offline members!
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![sample_member("ses_coord", "coord", "running", None)],
-            subagents: vec![SubagentActivityItem {
-                subagent_id: "sub_1".into(),
-                parent_session_id: "ses_parent_sub".into(),
-                kind: "review".into(),
-                label: "reviewer".into(),
-                role: "reviewer".into(),
-                status: "failed".into(),
-                live_status: None,
-                started_at_ms: 0,
-            }],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![sample_member("ses_coord", "coord", "running", None)],
+                subagents: vec![SubagentActivityItem {
+                    subagent_id: "sub_1".into(),
+                    parent_session_id: "ses_parent_sub".into(),
+                    kind: "review".into(),
+                    label: "reviewer".into(),
+                    role: "reviewer".into(),
+                    status: "failed".into(),
+                    live_status: None,
+                    started_at_ms: 0,
+                }],
+                ..Default::default()
+            });
         app.activity_dashboard.active_tab = ActivityTab::Runners; // different tab!
         app.activity_dashboard.pending_actions.clear();
         app.handle_activity_dashboard_key(KeyCode::Char('a'), KeyModifiers::NONE);
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::SwitchSession { target_session_id, .. }
-                if target_session_id == "ses_parent_sub"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::SwitchSession { target_session_id, .. }
+                        if target_session_id == "ses_parent_sub"
+                ))
+        );
 
         // 6d: Ownerless failed background task focuses that row in BgTasks tab.
         app.open_activity_dashboard(ActivityTab::MySwarm);
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![sample_member("ses_coord", "coord", "running", None)],
-            background_tasks: vec![BackgroundTaskActivityItem {
-                task_id: "bg_orphan_fail".into(),
-                tool_name: "bash".into(),
-                display_name: Some("orphan test".into()),
-                session_id: String::new(),
-                status: "failed".into(),
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![sample_member("ses_coord", "coord", "running", None)],
+                background_tasks: vec![BackgroundTaskActivityItem {
+                    task_id: "bg_orphan_fail".into(),
+                    tool_name: "bash".into(),
+                    display_name: Some("orphan test".into()),
+                    session_id: String::new(),
+                    status: "failed".into(),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        });
+            });
         app.handle_activity_dashboard_key(KeyCode::Char('a'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.open);
         assert_eq!(app.activity_dashboard.active_tab, ActivityTab::BgTasks);
@@ -3533,22 +3636,23 @@ mod tests {
 
         // 6d: Failed runner without session_id focuses that row in Runners tab.
         app.activity_dashboard.active_tab = ActivityTab::MySwarm;
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![sample_member("ses_coord", "coord", "running", None)],
-            runners: vec![AutonomousRunnerItem {
-                id: "overnight_9".into(),
-                kind: AutonomousRunnerKind::Overnight,
-                title: "nightly-9".into(),
-                status: "failed".into(),
-                detail: None,
-                step_current: None,
-                step_total: None,
-                elapsed_secs: Some(5),
-                next_run_secs: None,
-                session_id: None,
-            }],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![sample_member("ses_coord", "coord", "running", None)],
+                runners: vec![AutonomousRunnerItem {
+                    id: "overnight_9".into(),
+                    kind: AutonomousRunnerKind::Overnight,
+                    title: "nightly-9".into(),
+                    status: "failed".into(),
+                    detail: None,
+                    step_current: None,
+                    step_total: None,
+                    elapsed_secs: Some(5),
+                    next_run_secs: None,
+                    session_id: None,
+                }],
+                ..Default::default()
+            });
         app.handle_activity_dashboard_key(KeyCode::Char('a'), KeyModifiers::NONE);
         assert_eq!(app.activity_dashboard.active_tab, ActivityTab::Runners);
         let (rows, _) = app.activity_dashboard_rows();
@@ -3561,7 +3665,8 @@ mod tests {
         app.activity_dashboard.snapshot = None;
         app.activity_dashboard.active_tab = ActivityTab::Runners;
         app.activity_dashboard.pending_actions.clear();
-        let mut offline_attn = sample_member("ses_offline_attn", "offline-w", "failed", Some("ses_coord"));
+        let mut offline_attn =
+            sample_member("ses_offline_attn", "offline-w", "failed", Some("ses_coord"));
         offline_attn.runtime.pending_attention = Some(AgentAttention {
             kind: AgentAttentionKind::Failed,
             summary: "build crashed".into(),
@@ -3573,11 +3678,16 @@ mod tests {
             offline_attn,
         ];
         app.handle_activity_dashboard_key(KeyCode::Char('a'), KeyModifiers::NONE);
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::SwitchSession { target_session_id, .. }
-                if target_session_id == "ses_offline_attn"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::SwitchSession { target_session_id, .. }
+                        if target_session_id == "ses_offline_attn"
+                ))
+        );
     }
 
     #[test]
@@ -3604,10 +3714,11 @@ mod tests {
                 Some("ses_0"),
             ));
         }
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: members,
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: members,
+                ..Default::default()
+            });
         app.open_activity_dashboard(ActivityTab::All);
         assert!(app.activity_dashboard.peek.is_none(), "using fallback peek");
 
@@ -3691,13 +3802,14 @@ mod tests {
         // Snapshot shrink changes selected row's target from ses_14 -> ses_1 -> re-peeks immediately.
         app.activity_dashboard.selected_index = 14;
         app.activity_dashboard.pending_actions.clear();
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![
-                sample_member("ses_0", "w0", "running", None),
-                sample_member("ses_1", "w1", "running", Some("ses_0")),
-            ],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![
+                    sample_member("ses_0", "w0", "running", None),
+                    sample_member("ses_1", "w1", "running", Some("ses_0")),
+                ],
+                ..Default::default()
+            });
         app.sync_activity_dashboard_after_snapshot();
         assert!(app.activity_dashboard.peek.is_none());
         assert_eq!(
@@ -3706,11 +3818,16 @@ mod tests {
                 session_id: "ses_1".into()
             })
         );
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            DashboardRemoteAction::Peek(Some(PeekTarget::Session { session_id }))
-                if session_id == "ses_1"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    DashboardRemoteAction::Peek(Some(PeekTarget::Session { session_id }))
+                        if session_id == "ses_1"
+                ))
+        );
 
         // Snapshot shrinking to empty clears peek and sends Peek(None).
         app.activity_dashboard.pending_actions.clear();
@@ -3719,11 +3836,12 @@ mod tests {
         app.sync_activity_dashboard_after_snapshot();
         assert!(app.activity_dashboard.peek.is_none());
         assert!(app.activity_dashboard.peek_target_sent.is_none());
-        assert!(app
-            .activity_dashboard
-            .pending_actions
-            .iter()
-            .any(|a| matches!(a, DashboardRemoteAction::Peek(None))));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(a, DashboardRemoteAction::Peek(None)))
+        );
     }
 
     #[test]
@@ -3749,22 +3867,24 @@ mod tests {
         assert!(app.session_return_stack.is_empty());
         assert!(app.activity_dashboard.pending_actions.is_empty());
         assert!(app.activity_dashboard.open);
-        assert!(app
-            .activity_dashboard
-            .status_banner
-            .as_deref()
-            .is_some_and(|b| b.contains("connected daemon")));
+        assert!(
+            app.activity_dashboard
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("connected daemon"))
+        );
 
         // Local background task cancel (`x` -> `y`) does NOT queue remote action.
         app.handle_activity_dashboard_key(KeyCode::Char('4'), KeyModifiers::NONE);
         app.handle_activity_dashboard_key(KeyCode::Char('x'), KeyModifiers::NONE);
         app.handle_activity_dashboard_key(KeyCode::Char('y'), KeyModifiers::NONE);
         assert!(app.activity_dashboard.pending_actions.is_empty());
-        assert!(app
-            .activity_dashboard
-            .status_banner
-            .as_deref()
-            .is_some_and(|b| b.contains("Cancelling task")));
+        assert!(
+            app.activity_dashboard
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("Cancelling task"))
+        );
 
         app.close_activity_dashboard();
         assert!(app.activity_dashboard.pending_actions.is_empty());

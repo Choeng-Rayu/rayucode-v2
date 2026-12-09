@@ -1352,7 +1352,8 @@ async fn test_background_bash_handles_non_utf8_output_without_truncating() {
         .expect("background bash should launch");
     let metadata = out.metadata.expect("background metadata");
     let task_id = metadata["task_id"].as_str().expect("task_id");
-    let output_file = std::path::PathBuf::from(metadata["output_file"].as_str().expect("output_file"));
+    let output_file =
+        std::path::PathBuf::from(metadata["output_file"].as_str().expect("output_file"));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -1369,7 +1370,10 @@ async fn test_background_bash_handles_non_utf8_output_without_truncating() {
     }
 
     let content = std::fs::read_to_string(&output_file).expect("read background output");
-    assert!(content.contains("before"), "missing pre-binary stdout: {content}");
+    assert!(
+        content.contains("before"),
+        "missing pre-binary stdout: {content}"
+    );
     assert!(
         content.contains("after-stdout"),
         "stdout stopped draining after invalid UTF-8: {content}"

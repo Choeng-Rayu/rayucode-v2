@@ -119,10 +119,8 @@ fn canonical_tool_key(session_id: &str, name: &str) -> String {
 fn is_plan_blocked_delegation_tool(name: &str) -> bool {
     let unqualified = name.strip_prefix("functions.").unwrap_or(name);
     let resolved = super::Registry::resolve_tool_name(unqualified);
-    matches!(
-        unqualified,
-        "swarm" | "communicate" | "subagent" | "task"
-    ) || matches!(resolved, "swarm" | "communicate" | "subagent" | "task")
+    matches!(unqualified, "swarm" | "communicate" | "subagent" | "task")
+        || matches!(resolved, "swarm" | "communicate" | "subagent" | "task")
 }
 
 /// Whether `name` should be hidden from the model's tool definitions under `mode`.
@@ -300,9 +298,8 @@ avoid-verifiers guidance below while Orchestrator Mode is active.\n\n";
 /// Async hook invoked after a tool (such as `exit_plan_mode`) transitions the
 /// active session's permission mode mid-turn, allowing the server to auto-enroll
 /// Orchestrator swarms and fan out `PermissionModeChanged` to peer clients.
-pub(crate) type ModeTransitionHook = Arc<
-    dyn Fn(String, PermissionMode) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
->;
+pub(crate) type ModeTransitionHook =
+    Arc<dyn Fn(String, PermissionMode) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Transition the active session's permission mode from inside a tool call
 /// (e.g. `exit_plan_mode` after user approval). Updates the connection and
@@ -345,9 +342,13 @@ fn filter_tool_definitions_for_mode(mode: PermissionMode, tools: &mut Vec<ToolDe
     tools.retain(|tool| !is_tool_hidden_for_mode(mode, &tool.name));
     if mode == PermissionMode::Orchestrator {
         for tool in tools.iter_mut() {
-            if tool.name == "swarm" && !tool.description.starts_with(ORCHESTRATOR_SWARM_TOOL_OVERRIDE)
+            if tool.name == "swarm"
+                && !tool
+                    .description
+                    .starts_with(ORCHESTRATOR_SWARM_TOOL_OVERRIDE)
             {
-                tool.description = format!("{ORCHESTRATOR_SWARM_TOOL_OVERRIDE}{}", tool.description);
+                tool.description =
+                    format!("{ORCHESTRATOR_SWARM_TOOL_OVERRIDE}{}", tool.description);
             }
         }
     }

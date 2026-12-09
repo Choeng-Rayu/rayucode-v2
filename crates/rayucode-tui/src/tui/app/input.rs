@@ -521,7 +521,10 @@ fn attach_dropped_images(app: &mut App) -> bool {
 fn format_dropped_notice(images: usize, files: usize, folders: usize) -> String {
     let mut parts = Vec::with_capacity(3);
     if images > 0 {
-        parts.push(format!("{images} image{}", if images == 1 { "" } else { "s" }));
+        parts.push(format!(
+            "{images} image{}",
+            if images == 1 { "" } else { "s" }
+        ));
     }
     if files > 0 {
         parts.push(format!("{files} file{}", if files == 1 { "" } else { "s" }));
@@ -557,15 +560,14 @@ fn tokenize_dropped_paths(trimmed: &str, windows_paths: bool) -> Option<Vec<Stri
         } else if !windows_paths && ch == '\\' && quote.is_none() {
             escaped = true;
         } else if !windows_paths && ch == '\\' && quote == Some('"') {
-            if matches!(chars.peek(), Some('"' | '\\')) {
-                token.push(chars.next().unwrap());
+            if matches!(chars.peek(), Some('"' | '\\'))
+                && let Some(next_ch) = chars.next()
+            {
+                token.push(next_ch);
             } else {
                 token.push('\\');
             }
-        } else if windows_paths
-            && ch == '\''
-            && quote == Some('\'')
-            && chars.peek() == Some(&'\'')
+        } else if windows_paths && ch == '\'' && quote == Some('\'') && chars.peek() == Some(&'\'')
         {
             // PowerShell escapes an embedded apostrophe inside single-quoted
             // dropped paths as `''`.
@@ -695,25 +697,25 @@ fn expand_matching_paste(app: &mut App, text: &str) -> bool {
     };
 
     let numbered = paste_placeholder(content_index + 1, text);
-    let (placeholder_start, placeholder_len) =
-        if let Some(pos) = app.input.rfind(numbered.as_str()) {
-            (pos, numbered.len())
-        } else {
-            let legacy = legacy_paste_placeholder(text);
-            let newer_same_legacy = app.pasted_contents[content_index + 1..]
-                .iter()
-                .filter(|content| !content.is_empty() && legacy_paste_placeholder(content) == legacy)
-                .count();
-            let Some(pos) = app
-                .input
-                .rmatch_indices(legacy.as_str())
-                .map(|(position, _)| position)
-                .nth(newer_same_legacy)
-            else {
-                return false;
-            };
-            (pos, legacy.len())
+    let (placeholder_start, placeholder_len) = if let Some(pos) = app.input.rfind(numbered.as_str())
+    {
+        (pos, numbered.len())
+    } else {
+        let legacy = legacy_paste_placeholder(text);
+        let newer_same_legacy = app.pasted_contents[content_index + 1..]
+            .iter()
+            .filter(|content| !content.is_empty() && legacy_paste_placeholder(content) == legacy)
+            .count();
+        let Some(pos) = app
+            .input
+            .rmatch_indices(legacy.as_str())
+            .map(|(position, _)| position)
+            .nth(newer_same_legacy)
+        else {
+            return false;
         };
+        (pos, legacy.len())
+    };
 
     app.follow_chat_bottom_for_typing();
     app.remember_input_undo_state();
@@ -2677,9 +2679,7 @@ pub(super) fn handle_pre_control_shortcuts(
 
     // Project Activity Dashboard: Alt+N toggles globally regardless of spawn mode or pin_todos.
     if app.toggle_keys.swarm_panel_focus.matches(code, modifiers) {
-        app.toggle_activity_dashboard(
-            rayucode_tui_render::activity_dashboard::ActivityTab::All,
-        );
+        app.toggle_activity_dashboard(rayucode_tui_render::activity_dashboard::ActivityTab::All);
         return true;
     }
     {

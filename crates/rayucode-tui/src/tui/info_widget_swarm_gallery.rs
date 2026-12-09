@@ -828,11 +828,15 @@ mod tests {
         assert_eq!(gallery.len(), 1);
         let g = &gallery[0];
         assert_eq!(
-            g.live_status.as_ref().and_then(|ls| ls.tool_name.as_deref()),
+            g.live_status
+                .as_ref()
+                .and_then(|ls| ls.tool_name.as_deref()),
             Some("grep")
         );
         assert_eq!(
-            g.live_status.as_ref().and_then(|ls| ls.tool_intent.as_deref()),
+            g.live_status
+                .as_ref()
+                .and_then(|ls| ls.tool_intent.as_deref()),
             Some("oauth pkce")
         );
         assert_eq!(g.stalled_secs, Some(95));

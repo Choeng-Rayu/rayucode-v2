@@ -454,7 +454,10 @@ fn spawn_server_prefers_current_exe_for_non_cli_products_and_no_auto_update() {
 
     // Non-CLI products (Desktop / VS Code) must spawn current_exe, never a stale shared-server.
     crate::env::set_var(crate::product::RAYU_PRODUCT_ENV, "desktop");
-    assert_eq!(resolve_spawn_server_executable(None, false), Some(current.clone()));
+    assert_eq!(
+        resolve_spawn_server_executable(None, false),
+        Some(current.clone())
+    );
 
     // RAYU_NO_AUTO_UPDATE=1 also pins spawning to current_exe.
     crate::env::remove_var(crate::product::RAYU_PRODUCT_ENV);

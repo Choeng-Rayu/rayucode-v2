@@ -78,8 +78,9 @@ async fn refresh_matching_account(
     stale: Option<&str>,
     account: Option<i64>,
 ) -> Option<String> {
-    let matching_session =
-        || read_session_for(product).filter(|session| account.is_none_or(|id| session.user.id == id));
+    let matching_session = || {
+        read_session_for(product).filter(|session| account.is_none_or(|id| session.user.id == id))
+    };
     let session = matching_session()?;
     if let Some(token) = newer_file_token(&session, stale) {
         return Some(token);

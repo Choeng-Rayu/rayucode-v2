@@ -472,8 +472,8 @@ pub use self::state::{
 use self::state::{
     SessionInterruptQueues, fanout_live_client_event, fanout_session_event,
     queue_soft_interrupt_for_session, queue_soft_interrupt_for_session_with_reminder,
-    register_background_tool_signal,
-    register_session_event_sender, register_session_interrupt_queue, remove_background_tool_signal,
+    register_background_tool_signal, register_session_event_sender,
+    register_session_interrupt_queue, remove_background_tool_signal,
     remove_session_interrupt_queue, rename_background_tool_signal, rename_session_interrupt_queue,
     unregister_session_event_sender,
 };
@@ -1292,8 +1292,7 @@ impl Server {
                     crate::transport::remove_socket(&sigterm_socket_path);
                     crate::transport::remove_socket(&sigterm_debug_socket_path);
                     lifecycle::cleanup_temporary_metadata(&sigterm_socket_path);
-                    let _ =
-                        std::fs::remove_file(format!("{}.hash", sigterm_socket_path.display()));
+                    let _ = std::fs::remove_file(format!("{}.hash", sigterm_socket_path.display()));
                     socket::cleanup_held_daemon_lock();
                     std::process::exit(0);
                 }

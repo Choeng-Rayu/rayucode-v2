@@ -1157,7 +1157,11 @@ async fn trace_file_bytes_limit_names_oversized_file_and_narrowing_hint() {
     let temp = tempfile::tempdir().expect("tempdir");
     std::fs::write(temp.path().join("small.rs"), "pub fn auth_status() {}\n").unwrap();
     // Create a file just over agentgrep's 8 MiB single-file byte cap.
-    std::fs::write(temp.path().join("huge_dump.json"), vec![b'a'; 8 * 1024 * 1024 + 64]).unwrap();
+    std::fs::write(
+        temp.path().join("huge_dump.json"),
+        vec![b'a'; 8 * 1024 * 1024 + 64],
+    )
+    .unwrap();
 
     let tool = AgentGrepTool::new();
     let err = tool

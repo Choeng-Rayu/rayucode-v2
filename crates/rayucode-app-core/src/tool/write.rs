@@ -69,7 +69,9 @@ impl Tool for WriteTool {
         // Check if file existed before and read old bytes once for diff and undo snapshots
         let _lock = super::file_lock::lock(&path).await;
         let existed = path.exists();
-        let before_mode = existed.then(|| super::file_changes::read_unix_mode(&path)).flatten();
+        let before_mode = existed
+            .then(|| super::file_changes::read_unix_mode(&path))
+            .flatten();
         let (old_bytes, old_exceeded_cap) = if existed {
             super::file_changes::read_bytes_capped(&path).await
         } else {

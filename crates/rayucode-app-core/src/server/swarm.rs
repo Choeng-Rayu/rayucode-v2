@@ -833,25 +833,14 @@ pub(super) fn build_member_status(
         m.detail.as_deref(),
         stalled_secs,
     );
-    let model = m
-        .runtime
-        .model
-        .clone()
-        .or_else(|| meta.model.clone());
-    let provider = m
-        .runtime
-        .provider
-        .clone()
-        .or_else(|| meta.provider.clone());
-    let context_limit = meta
-        .context_limit
-        .or(m.runtime.context_limit)
-        .or_else(|| {
-            model
-                .as_deref()
-                .and_then(crate::provider::models::context_limit_for_model)
-                .map(|limit| limit as u64)
-        });
+    let model = m.runtime.model.clone().or_else(|| meta.model.clone());
+    let provider = m.runtime.provider.clone().or_else(|| meta.provider.clone());
+    let context_limit = meta.context_limit.or(m.runtime.context_limit).or_else(|| {
+        model
+            .as_deref()
+            .and_then(crate::provider::models::context_limit_for_model)
+            .map(|limit| limit as u64)
+    });
     let swarm_label = m
         .swarm_id
         .as_deref()
@@ -931,10 +920,7 @@ async fn broadcast_swarm_status_now(
 
     // Snapshot file touches and non-blocking session metadata before locking
     // `swarm_members` so we never hold the member map lock across `.await`.
-    let file_touch = FILE_TOUCH_HOOK
-        .read()
-        .ok()
-        .and_then(|guard| guard.clone());
+    let file_touch = FILE_TOUCH_HOOK.read().ok().and_then(|guard| guard.clone());
     let sessions = SESSIONS_HOOK.read().ok().and_then(|guard| guard.clone());
     let mut files_by_session: HashMap<String, Vec<String>> = HashMap::new();
     let mut meta_by_session: HashMap<String, NonBlockingSessionMeta> = HashMap::new();
@@ -1385,11 +1371,7 @@ pub(super) async fn remove_session_from_swarm(
             let members = swarm_members.read().await;
             swarm_candidate_ids
                 .into_iter()
-                .filter(|id| {
-                    members
-                        .get(id)
-                        .is_some_and(|member| !member.is_headless)
-                })
+                .filter(|id| members.get(id).is_some_and(|member| !member.is_headless))
                 .min()
         };
 

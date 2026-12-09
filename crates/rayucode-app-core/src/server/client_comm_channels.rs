@@ -106,21 +106,21 @@ pub(super) async fn handle_comm_channel_members(
                     .get(sid)
                     .filter(|member| member.swarm_id.as_deref() == Some(swarm_id.as_str()))
                     .map(|member| AgentInfo {
-                    session_id: sid.clone(),
-                    friendly_name: member.friendly_name.clone(),
-                    files_touched: Vec::new(),
-                    status: Some(member.status.clone()),
-                    detail: member.detail.clone(),
-                    role: Some(member.role.clone()),
-                    is_headless: Some(member.is_headless),
-                    report_back_to_session_id: member.report_back_to_session_id.clone(),
-                    latest_completion_report: member.latest_completion_report.clone(),
-                    live_attachments: Some(member.event_txs.len()),
-                    status_age_secs: Some(member.last_status_change.elapsed().as_secs()),
-                    last_activity_age_secs: crate::session_metrics::last_activity_age_secs(sid),
-                    stalled_secs: super::swarm_watchdog::stalled_for_secs(sid),
-                    ..Default::default()
-                })
+                        session_id: sid.clone(),
+                        friendly_name: member.friendly_name.clone(),
+                        files_touched: Vec::new(),
+                        status: Some(member.status.clone()),
+                        detail: member.detail.clone(),
+                        role: Some(member.role.clone()),
+                        is_headless: Some(member.is_headless),
+                        report_back_to_session_id: member.report_back_to_session_id.clone(),
+                        latest_completion_report: member.latest_completion_report.clone(),
+                        live_attachments: Some(member.event_txs.len()),
+                        status_age_secs: Some(member.last_status_change.elapsed().as_secs()),
+                        last_activity_age_secs: crate::session_metrics::last_activity_age_secs(sid),
+                        stalled_secs: super::swarm_watchdog::stalled_for_secs(sid),
+                        ..Default::default()
+                    })
             })
             .collect();
 

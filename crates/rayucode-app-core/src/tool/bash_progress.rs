@@ -25,9 +25,9 @@ pub async fn with_bash_progress<T>(
 
 pub(super) fn publish_batch_progress(progress: &crate::bus::BatchProgress) {
     let _ = TURN_EVENTS.try_with(|sender| {
-        sender.send(ServerEvent::BatchProgress {
+        let _ = sender.send(ServerEvent::BatchProgress {
             progress: progress.clone(),
-        })
+        });
     });
 }
 

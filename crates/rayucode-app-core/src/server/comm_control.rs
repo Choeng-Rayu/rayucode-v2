@@ -1066,10 +1066,8 @@ pub(super) async fn handle_comm_assign_role(
                 members.get(coord_id).map(|member| {
                     let has_live_channel = !member.event_tx.is_closed()
                         || member.event_txs.values().any(|tx| !tx.is_closed());
-                    let terminal = matches!(
-                        member.status.as_str(),
-                        "stopped" | "crashed" | "failed"
-                    );
+                    let terminal =
+                        matches!(member.status.as_str(), "stopped" | "crashed" | "failed");
                     (has_live_channel, member.is_headless, terminal)
                 })
             };

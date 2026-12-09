@@ -337,14 +337,7 @@ fn cache_path() -> PathBuf {
 }
 
 fn disk_cache_modified_at(path: &Path) -> Option<SystemTime> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return None,
-    };
-    match meta.modified() {
-        Ok(time) => Some(time),
-        Err(_) => None,
-    }
+    std::fs::metadata(path).ok()?.modified().ok()
 }
 
 fn fresh_disk_cache(cache: Option<DiskCache>) -> Option<DiskCache> {
@@ -361,13 +354,9 @@ fn load_disk_cache_entry_from_path(path: PathBuf) -> Option<DiskCache> {
     {
         return fresh_disk_cache(entry.cache.clone());
     }
-    let loaded = match std::fs::read_to_string(&path) {
-        Ok(content) => match serde_json::from_str::<DiskCache>(&content) {
-            Ok(parsed) => Some(parsed),
-            Err(_) => None,
-        },
-        Err(_) => None,
-    };
+    let loaded = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<DiskCache>(&content).ok());
     if let Ok(mut memo) = DISK_CACHE_MEMO.lock() {
         memo.insert(
             path,
@@ -525,13 +514,9 @@ pub fn load_endpoints_disk_cache_public(model: &str) -> Option<(Vec<EndpointInfo
     {
         entry.cache.clone()?
     } else {
-        let loaded = match std::fs::read_to_string(&path) {
-            Ok(content) => match serde_json::from_str::<EndpointsDiskCache>(&content) {
-                Ok(parsed) => Some(parsed),
-                Err(_) => None,
-            },
-            Err(_) => None,
-        };
+        let loaded = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<EndpointsDiskCache>(&content).ok());
         if let Ok(mut memo) = ENDPOINTS_DISK_CACHE_MEMO.lock() {
             memo.insert(
                 path.clone(),

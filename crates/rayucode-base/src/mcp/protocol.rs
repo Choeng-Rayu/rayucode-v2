@@ -916,11 +916,7 @@ impl McpConfig {
 
         // Project-local config files, resolved against the project directory.
         if let Some(project_root) = project_dir {
-            Self::load_project_locals_with_sources(
-                project_root,
-                &mut merged.servers,
-                &mut sources,
-            );
+            Self::load_project_locals_with_sources(project_root, &mut merged.servers, &mut sources);
         }
 
         // Claude Code expands environment references after source precedence is

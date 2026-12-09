@@ -56,7 +56,8 @@ impl Agent {
                 let ContentBlock::Text { text, .. } = block else {
                     continue;
                 };
-                if text.contains(SESSION_CONTEXT_MARKER) && self.session_context_injected_at.is_none()
+                if text.contains(SESSION_CONTEXT_MARKER)
+                    && self.session_context_injected_at.is_none()
                 {
                     self.session_context_injected_at = Some(self.compaction_generation());
                 }
@@ -190,7 +191,11 @@ impl Agent {
                 "{SUGGESTED_SKILL_MARKER}`{}` matches this request: {}\nIf it fits, load it with \
                  `skill_manage` (action `load`, name `{}`) and follow it before acting.",
                 skill.name,
-                skill.description.split_whitespace().collect::<Vec<_>>().join(" "),
+                skill
+                    .description
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
                 skill.name
             ),
             SkillAutoActivateMode::Off => return,

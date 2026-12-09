@@ -201,9 +201,7 @@ pub(in crate::tui::app) fn strip_trailing_bare_terminal_report(
         return None;
     }
     // Terminal reports are short (typically <= 32 bytes); bound the backward scan.
-    let scan_start = prefix
-        .rfind('[')
-        .filter(|&start| cursor - start <= 48)?;
+    let scan_start = prefix.rfind('[').filter(|&start| cursor - start <= 48)?;
     let candidate = &prefix.as_bytes()[scan_start..];
     let len = bare_terminal_report_length(candidate)?;
     if len != candidate.len() {

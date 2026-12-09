@@ -525,7 +525,11 @@ async fn test_status_supports_no_args_and_stdio_servers() {
         .expect("status on stdio server must succeed");
     assert!(stdio.output.contains("node_repl"), "{}", stdio.output);
     assert!(stdio.output.contains("disconnected"), "{}", stdio.output);
-    assert!(stdio.output.contains("not applicable (stdio)"), "{}", stdio.output);
+    assert!(
+        stdio.output.contains("not applicable (stdio)"),
+        "{}",
+        stdio.output
+    );
 }
 
 #[tokio::test]
@@ -555,7 +559,9 @@ async fn test_connect_surfaces_underlying_error_and_stderr() {
         .await
         .expect("connect failure returns diagnostic tool output");
     assert!(
-        missing.output.contains("/nonexistent/rayu-missing-mcp-binary"),
+        missing
+            .output
+            .contains("/nonexistent/rayu-missing-mcp-binary"),
         "expected missing binary path in error: {}",
         missing.output
     );

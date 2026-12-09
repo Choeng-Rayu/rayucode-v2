@@ -75,10 +75,7 @@ pub fn is_safe_pop_message_url(raw: &str) -> bool {
     if candidate.is_empty() || candidate.contains('\\') {
         return false;
     }
-    if candidate
-        .bytes()
-        .any(|b| b <= 0x20 || b == 0x7f)
-    {
+    if candidate.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return false;
     }
     if candidate.starts_with("//") {
@@ -361,7 +358,9 @@ mod tests {
         assert!(!is_safe_pop_message_url("//evil.example"));
         assert!(!is_safe_pop_message_url("/\\evil.example"));
         assert!(!is_safe_pop_message_url("https://rayucode.com/a\nb"));
-        assert!(!is_safe_pop_message_url("https://user:pass@evil.example/docs"));
+        assert!(!is_safe_pop_message_url(
+            "https://user:pass@evil.example/docs"
+        ));
         assert!(is_safe_base_url("https://api.rayucode.com/api"));
         assert!(is_safe_base_url("http://127.0.0.1:4000/api"));
         assert!(!is_safe_base_url("http://evil.example/api"));

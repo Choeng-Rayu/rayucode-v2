@@ -87,7 +87,11 @@ impl FileReviewOverlayState {
         self.selected_path = Some(snap.files[self.selected_index].path.clone());
     }
 
-    pub fn select_index(&mut self, snapshot: Option<&FileChangesSnapshot>, idx: usize) -> Option<String> {
+    pub fn select_index(
+        &mut self,
+        snapshot: Option<&FileChangesSnapshot>,
+        idx: usize,
+    ) -> Option<String> {
         let snap = snapshot?;
         if snap.files.is_empty() {
             return None;
@@ -105,7 +109,11 @@ impl FileReviewOverlayState {
         Some(path)
     }
 
-    pub fn step_selection(&mut self, snapshot: Option<&FileChangesSnapshot>, delta: isize) -> Option<String> {
+    pub fn step_selection(
+        &mut self,
+        snapshot: Option<&FileChangesSnapshot>,
+        delta: isize,
+    ) -> Option<String> {
         let snap = snapshot?;
         if snap.files.is_empty() {
             return None;
@@ -425,7 +433,14 @@ pub(crate) fn draw_file_review_overlay(
             width: inner.width,
             height: 1,
         };
-        draw_toolbar_row(frame, toolbar_area, snapshot, selected, overlay, &mut registry);
+        draw_toolbar_row(
+            frame,
+            toolbar_area,
+            snapshot,
+            selected,
+            overlay,
+            &mut registry,
+        );
         y += 1;
     }
 
@@ -726,7 +741,10 @@ fn draw_conflict_banner(
     } else {
         String::new()
     };
-    let text = format!(" ⚠ Conflict ({}{}): {}", first.display_path, extra, first.reason);
+    let text = format!(
+        " ⚠ Conflict ({}{}): {}",
+        first.display_path, extra, first.reason
+    );
     let left_budget = (area.width as usize).saturating_sub(pill_w + 2);
     let fitted = right_truncate_cells(&text, left_budget);
     let fitted_w = UnicodeWidthStr::width(fitted.as_str());
@@ -802,7 +820,8 @@ fn draw_file_list(
         let stats_w = UnicodeWidthStr::width(stats.as_str());
         let prefix = if is_selected { "▸" } else { " " };
         // `▸✓M <path> <stats>`
-        let fixed_w = 1 + 1 + UnicodeWidthStr::width(badge) + 1 + stats_w + usize::from(stats_w > 0) + 1;
+        let fixed_w =
+            1 + 1 + UnicodeWidthStr::width(badge) + 1 + stats_w + usize::from(stats_w > 0) + 1;
         let path_budget = (area.width as usize).saturating_sub(fixed_w).max(4);
         let path_str = left_truncate_path(&entry.display_path, path_budget);
         let used = 1
@@ -909,7 +928,9 @@ fn draw_diff_pane(
         if overlay.loading_path.as_deref() == Some(entry.path.as_str()) {
             diff_lines.push(Line::from(Span::styled(
                 " Loading full diff…",
-                Style::default().fg(dim_color()).add_modifier(Modifier::ITALIC),
+                Style::default()
+                    .fg(dim_color())
+                    .add_modifier(Modifier::ITALIC),
             )));
         }
         if entry.is_binary {
@@ -1054,11 +1075,7 @@ mod tests {
 
             let buf = terminal.backend().buffer();
             let full: String = (0..24)
-                .map(|y| {
-                    (0..width)
-                        .map(|x| buf[(x, y)].symbol())
-                        .collect::<String>()
-                })
+                .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(full.contains("File Changes Review"), "width={width}");

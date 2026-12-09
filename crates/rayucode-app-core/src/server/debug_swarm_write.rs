@@ -167,9 +167,9 @@ pub(super) async fn maybe_handle_swarm_write_command(
                 let owned: Vec<String> = member_ids
                     .into_iter()
                     .filter(|mid| {
-                        members
-                            .get(mid)
-                            .is_some_and(|member| member.swarm_id.as_deref() == Some(swarm_id.as_str()))
+                        members.get(mid).is_some_and(|member| {
+                            member.swarm_id.as_deref() == Some(swarm_id.as_str())
+                        })
                     })
                     .collect();
                 (from_name, owned)

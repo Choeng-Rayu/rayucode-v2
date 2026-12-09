@@ -1012,10 +1012,7 @@ pub(crate) fn rayu_usage_report(credits: &crate::rayu::RayuCredits) -> ProviderU
             }
         }
     } else if has_window_caps {
-        extra_info.push((
-            "Pacing".to_string(),
-            "off (using all credits)".to_string(),
-        ));
+        extra_info.push(("Pacing".to_string(), "off (using all credits)".to_string()));
     }
 
     if let Some(max_turns) = credits.max_daily_turns.filter(|&v| v > 0) {

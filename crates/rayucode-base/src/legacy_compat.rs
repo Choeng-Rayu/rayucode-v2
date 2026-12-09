@@ -91,20 +91,11 @@ fn non_empty_owned(value: Option<String>) -> Option<String> {
 }
 
 /// Legacy subagent provider/model selection stored in `~/.rayu/providers.json`.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LegacySubagentSelection {
     pub provider_id: String,
     pub model: String,
-}
-
-impl Default for LegacySubagentSelection {
-    fn default() -> Self {
-        Self {
-            provider_id: String::new(),
-            model: String::new(),
-        }
-    }
 }
 
 impl fmt::Debug for LegacySubagentSelection {
@@ -117,7 +108,7 @@ impl fmt::Debug for LegacySubagentSelection {
 }
 
 /// One provider entry read from legacy `rayu-cli` `~/.rayu/providers.json`.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LegacyProviderEntry {
     pub id: String,
@@ -147,36 +138,6 @@ pub struct LegacyProviderEntry {
     pub azure_api_version: Option<String>,
     pub gcp_project: Option<String>,
     pub gcp_region: Option<String>,
-}
-
-impl Default for LegacyProviderEntry {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            kind: String::new(),
-            label: None,
-            wire_format: None,
-            api_key: None,
-            api_keys: Vec::new(),
-            base_url: None,
-            default_model: None,
-            small_fast_model: None,
-            models: Vec::new(),
-            fetched_models: Vec::new(),
-            context_window: None,
-            supports_thinking: None,
-            supports_image: None,
-            anthropic_auth_type: None,
-            kiro_auth_type: None,
-            aws_access_key_id: None,
-            aws_secret_access_key: None,
-            aws_region: None,
-            azure_resource: None,
-            azure_api_version: None,
-            gcp_project: None,
-            gcp_region: None,
-        }
-    }
 }
 
 impl fmt::Debug for LegacyProviderEntry {
@@ -312,14 +273,16 @@ impl LegacyProviderEntry {
             }
         }
 
-        let mut config = NamedProviderConfig::default();
-        config.provider_type = provider_type;
-        config.base_url = base_url.to_string();
-        config.auth = auth;
-        config.requires_api_key = Some(api_key.is_some());
-        config.api_key = api_key;
-        config.default_model = self.effective_default_model().map(str::to_string);
-        config.models = models;
+        let config = NamedProviderConfig {
+            provider_type,
+            base_url: base_url.to_string(),
+            auth,
+            requires_api_key: Some(api_key.is_some()),
+            api_key,
+            default_model: self.effective_default_model().map(str::to_string),
+            models,
+            ..NamedProviderConfig::default()
+        };
         Some((id, config))
     }
 }
@@ -765,10 +728,7 @@ pub fn peek_claude_compatible_session_metadata(
         .metadata()
         .and_then(|meta| meta.modified())
         .map(DateTime::<Utc>::from);
-    let file_modified = match file_mtime {
-        Ok(ts) => Some(ts),
-        Err(_) => None,
-    };
+    let file_modified = file_mtime.ok();
 
     let (head, tail) = read_head_tail_slices(path);
     let mut session_id: Option<String> = None;

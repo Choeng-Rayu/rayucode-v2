@@ -142,7 +142,10 @@ fn parse_dotenv_rhs(raw_value: &str) -> String {
         return out;
     }
     if let Some(rest) = trimmed.strip_prefix('\'') {
-        return rest.split_once('\'').map_or(rest, |(val, _)| val).to_string();
+        return rest
+            .split_once('\'')
+            .map_or(rest, |(val, _)| val)
+            .to_string();
     }
     // Strip inline `#` comment on unquoted values when `#` is at the start or
     // preceded by whitespace.

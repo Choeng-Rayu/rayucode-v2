@@ -336,16 +336,18 @@ pub(crate) fn is_remote_write_disconnect_error(
         return true;
     }
     if error.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
-            matches!(
-                io_err.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::NotConnected
-                    | std::io::ErrorKind::UnexpectedEof
-            )
-        })
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::UnexpectedEof
+                )
+            })
     }) {
         return true;
     }
@@ -1597,8 +1599,12 @@ impl RemoteConnection {
         let id = self.next_request_id;
         self.next_request_id += 1;
         self.send_request(Request::QuestionResponse {
-            id, session_id: session_id.into(), request_id: request_id.into(), response,
-        }).await?;
+            id,
+            session_id: session_id.into(),
+            request_id: request_id.into(),
+            response,
+        })
+        .await?;
         Ok(id)
     }
 
@@ -1608,7 +1614,8 @@ impl RemoteConnection {
     ) -> Result<u64> {
         let id = self.next_request_id;
         self.next_request_id += 1;
-        self.send_request(Request::SetPermissionMode { id, mode }).await?;
+        self.send_request(Request::SetPermissionMode { id, mode })
+            .await?;
         Ok(id)
     }
 

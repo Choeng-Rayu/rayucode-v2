@@ -259,16 +259,17 @@ pub(super) async fn process_reserved_locked_message_with_display_role_and_server
 ) -> anyhow::Result<()> {
     agent.validate_server_turn(lease)?;
     let reminder = system_reminder.clone();
-    let result = super::client_lifecycle::process_reserved_message_streaming_mpsc_with_display_role(
-        agent,
-        lease,
-        content,
-        images,
-        system_reminder,
-        display_role,
-        event_tx.clone(),
-    )
-    .await;
+    let result =
+        super::client_lifecycle::process_reserved_message_streaming_mpsc_with_display_role(
+            agent,
+            lease,
+            content,
+            images,
+            system_reminder,
+            display_role,
+            event_tx.clone(),
+        )
+        .await;
     retry_turn_with_server_failover(agent, lease, result, reminder, event_tx.clone()).await?;
     super::runtime_ssh_loops::run_reserved_followups(agent, lease, event_tx).await
 }

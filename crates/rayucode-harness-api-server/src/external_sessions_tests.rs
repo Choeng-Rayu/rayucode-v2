@@ -54,7 +54,11 @@ async fn external_sessions_rpc_discovery_dedup_projects_and_conflict_import() {
     let _claude_desk = EnvGuard::set_path("RAYU_CLAUDE_DESKTOP_SESSIONS_DIR", &claude_desktop_dir);
 
     // 1. Seed a native saved Rayu session.
-    let mut native = Session::create_with_id("session_saved_1".to_string(), None, Some("Saved native".into()));
+    let mut native = Session::create_with_id(
+        "session_saved_1".to_string(),
+        None,
+        Some("Saved native".into()),
+    );
     native.saved = true;
     native.working_dir = Some("/repo/app".to_string());
     native.append_stored_message(StoredMessage {
@@ -145,7 +149,11 @@ async fn external_sessions_rpc_discovery_dedup_projects_and_conflict_import() {
     let listener = UnixListener::bind(&daemon_sock).unwrap();
     let (client, bridge) = tokio::io::duplex(256 * 1024);
     let (bridge_read, bridge_write) = tokio::io::split(bridge);
-    let bridge_task = tokio::spawn(run_bridge_stream(bridge_read, bridge_write, daemon_sock.clone()));
+    let bridge_task = tokio::spawn(run_bridge_stream(
+        bridge_read,
+        bridge_write,
+        daemon_sock.clone(),
+    ));
     let (client_read, mut client_write) = tokio::io::split(client);
     let mut replies = BufReader::new(client_read).lines();
 
@@ -166,9 +174,9 @@ async fn external_sessions_rpc_discovery_dedup_projects_and_conflict_import() {
         "hello_ok must advertise external_sessions capability"
     );
     assert!(
-        hello["capabilities"]
-            .as_array()
-            .is_some_and(|caps| caps.iter().any(|cap| cap == "external_sessions_antigravity")),
+        hello["capabilities"].as_array().is_some_and(|caps| caps
+            .iter()
+            .any(|cap| cap == "external_sessions_antigravity")),
         "hello_ok must advertise external_sessions_antigravity capability"
     );
 
@@ -425,7 +433,11 @@ async fn list_sessions_limit_does_not_starve_external_sessions_and_filters_exter
 
     // Seed 5 newer native Rayu sessions that would crowd out an older Codex session under a global limit=2.
     for i in 0..5 {
-        let mut s = Session::create_with_id(format!("session_native_{i}"), None, Some(format!("Native {i}")));
+        let mut s = Session::create_with_id(
+            format!("session_native_{i}"),
+            None,
+            Some(format!("Native {i}")),
+        );
         s.working_dir = Some("/repo/app".to_string());
         s.save().unwrap();
     }
@@ -443,7 +455,11 @@ async fn list_sessions_limit_does_not_starve_external_sessions_and_filters_exter
     let listener = UnixListener::bind(&daemon_sock).unwrap();
     let (client, bridge) = tokio::io::duplex(256 * 1024);
     let (bridge_read, bridge_write) = tokio::io::split(bridge);
-    let bridge_task = tokio::spawn(run_bridge_stream(bridge_read, bridge_write, daemon_sock.clone()));
+    let bridge_task = tokio::spawn(run_bridge_stream(
+        bridge_read,
+        bridge_write,
+        daemon_sock.clone(),
+    ));
     let (client_read, mut client_write) = tokio::io::split(client);
     let mut replies = BufReader::new(client_read).lines();
 
@@ -466,9 +482,15 @@ async fn list_sessions_limit_does_not_starve_external_sessions_and_filters_exter
     let resp: Value = serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
     let sessions = resp["sessions"].as_array().unwrap();
     let native_count = sessions.iter().filter(|s| s["source"] == "rayu").count();
-    let codex_count = sessions.iter().filter(|s| s["external_session_id"] == "codex-old-1").count();
+    let codex_count = sessions
+        .iter()
+        .filter(|s| s["external_session_id"] == "codex-old-1")
+        .count();
     assert_eq!(native_count, 2);
-    assert_eq!(codex_count, 1, "external codex session must not be starved by native limit");
+    assert_eq!(
+        codex_count, 1,
+        "external codex session must not be starved by native limit"
+    );
 
     // External-only source filter skips native Rayu rows completely.
     write_json_line(

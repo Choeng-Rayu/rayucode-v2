@@ -204,10 +204,11 @@ async fn get_project_activity_peek_and_cancel_bg_respond_while_agent_mutex_is_lo
             false,
             false,
             |output_path| async move {
-            let _ = tokio::fs::write(&output_path, "step 1\nstep 2\n").await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            Ok(TaskResult::completed(Some(0)))
-        })
+                let _ = tokio::fs::write(&output_path, "step 1\nstep 2\n").await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(TaskResult::completed(Some(0)))
+            },
+        )
         .await;
     let _ = crate::background::global()
         .set_working_dir(&bg_info.task_id, repo_dir.display().to_string())
@@ -242,11 +243,13 @@ async fn get_project_activity_peek_and_cancel_bg_respond_while_agent_mutex_is_lo
         json!({"type": "get_project_activity", "id": 10}),
     )
     .await;
-    let ServerEvent::ProjectActivitySnapshot { id: Some(10), snapshot } =
-        recv_until(&mut client_reader, 1_500, |e| {
-            matches!(e, ServerEvent::ProjectActivitySnapshot { id: Some(10), .. })
-        })
-        .await
+    let ServerEvent::ProjectActivitySnapshot {
+        id: Some(10),
+        snapshot,
+    } = recv_until(&mut client_reader, 1_500, |e| {
+        matches!(e, ServerEvent::ProjectActivitySnapshot { id: Some(10), .. })
+    })
+    .await
     else {
         unreachable!();
     };
@@ -363,9 +366,10 @@ async fn resume_session_switches_away_from_running_turn_without_cancelling_it() 
         worker_session,
         None,
     )));
-    let sessions: SessionAgents = Arc::new(crate::server::SessionManager::from_agents(
-        HashMap::from([(worker_sid.clone(), worker_agent)]),
-    ));
+    let sessions: SessionAgents =
+        Arc::new(crate::server::SessionManager::from_agents(HashMap::from([
+            (worker_sid.clone(), worker_agent),
+        ])));
 
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move { while worker_rx.recv().await.is_some() {} });
@@ -701,9 +705,10 @@ async fn cross_session_resume_isolates_non_member_stream_permission_question_and
         worker_session,
         None,
     )));
-    let sessions: SessionAgents = Arc::new(crate::server::SessionManager::from_agents(
-        HashMap::from([(worker_sid.clone(), worker_agent)]),
-    ));
+    let sessions: SessionAgents =
+        Arc::new(crate::server::SessionManager::from_agents(HashMap::from([
+            (worker_sid.clone(), worker_agent),
+        ])));
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move { while worker_rx.recv().await.is_some() {} });
     let now = Instant::now();
@@ -943,7 +948,10 @@ async fn cross_session_resume_isolates_non_member_stream_permission_question_and
     .await
     .expect("Turn B should complete cleanly");
 
-    assert!(saw_b_question, "Session B must be able to ask questions cleanly");
+    assert!(
+        saw_b_question,
+        "Session B must be able to ask questions cleanly"
+    );
     assert!(
         provider.turn_b_question_answered.load(Ordering::SeqCst),
         "Session B must receive its answered question"
@@ -1115,7 +1123,8 @@ async fn rejected_cross_session_resume_keeps_running_session_attached_and_stream
 }
 
 #[tokio::test]
-async fn switch_back_to_running_session_then_disconnect_preserves_turn_and_retires_after_completion() {
+async fn switch_back_to_running_session_then_disconnect_preserves_turn_and_retires_after_completion()
+ {
     let _lock = crate::storage::lock_test_env();
     let _grace = super::super::client_disconnect_cleanup::DetachedRetireGraceGuard::set(
         Duration::from_millis(80),
@@ -1141,9 +1150,10 @@ async fn switch_back_to_running_session_then_disconnect_preserves_turn_and_retir
         worker_session,
         None,
     )));
-    let sessions: SessionAgents = Arc::new(crate::server::SessionManager::from_agents(
-        HashMap::from([(worker_sid.clone(), worker_agent)]),
-    ));
+    let sessions: SessionAgents =
+        Arc::new(crate::server::SessionManager::from_agents(HashMap::from([
+            (worker_sid.clone(), worker_agent),
+        ])));
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move { while worker_rx.recv().await.is_some() {} });
     let now = Instant::now();
@@ -1337,9 +1347,10 @@ async fn detached_session_retires_cleanly_after_turn_completion_when_client_disc
         worker_session,
         None,
     )));
-    let sessions: SessionAgents = Arc::new(crate::server::SessionManager::from_agents(
-        HashMap::from([(worker_sid.clone(), worker_agent)]),
-    ));
+    let sessions: SessionAgents =
+        Arc::new(crate::server::SessionManager::from_agents(HashMap::from([
+            (worker_sid.clone(), worker_agent),
+        ])));
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move { while worker_rx.recv().await.is_some() {} });
     let now = Instant::now();
@@ -1499,11 +1510,15 @@ async fn dropping_stdin_receiver_releases_attention_guard_immediately() {
         .await
         .expect("StdinRequest should arrive")
         .expect("channel open");
-    assert!(matches!(ev, ServerEvent::StdinRequest { ref request_id, .. } if request_id == "stdin-drop-1"));
+    assert!(
+        matches!(ev, ServerEvent::StdinRequest { ref request_id, .. } if request_id == "stdin-drop-1")
+    );
 
     let active = super::super::attention_registry::primary_for_session(&sid);
     assert!(
-        active.as_ref().is_some_and(|a| a.kind == crate::protocol::AgentAttentionKind::Stdin),
+        active
+            .as_ref()
+            .is_some_and(|a| a.kind == crate::protocol::AgentAttentionKind::Stdin),
         "stdin attention must be active while receiver is alive"
     );
 

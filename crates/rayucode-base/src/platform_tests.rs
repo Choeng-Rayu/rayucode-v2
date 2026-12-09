@@ -310,9 +310,7 @@ fn resolve_windows_stdio_launch_prefers_pathext_and_wraps_cmd_shims() {
     assert_eq!(
         npx_launch,
         super::WindowsStdioLaunch::CmdBatch {
-            raw_command_line: format!(
-                r#""{expected_npx_path}" -y @mcp/server "C:\My Folder\\""#
-            ),
+            raw_command_line: format!(r#""{expected_npx_path}" -y @mcp/server "C:\My Folder\\""#),
         }
     );
 

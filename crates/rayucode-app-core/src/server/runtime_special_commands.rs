@@ -134,7 +134,16 @@ pub(super) fn is_lock_free(command: RuntimeCommand, args: &[String]) -> bool {
             matches!(
                 sub.as_deref(),
                 None | Some(
-                    "list" | "status" | "log" | "review" | "open" | "cancel" | "stop" | "help" | "--help" | "-h"
+                    "list"
+                        | "status"
+                        | "log"
+                        | "review"
+                        | "open"
+                        | "cancel"
+                        | "stop"
+                        | "help"
+                        | "--help"
+                        | "-h"
                 )
             )
         }
@@ -495,10 +504,7 @@ fn resolve_overnight_manifest(
     session_id: &str,
     explicit_run_id: Option<&str>,
 ) -> Result<Option<crate::overnight::OvernightManifest>> {
-    if let Some(run_id) = explicit_run_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(run_id) = explicit_run_id.map(str::trim).filter(|s| !s.is_empty()) {
         if run_id.contains('/') || run_id.contains('\\') || run_id == ".." {
             bail!("Invalid overnight run id `{run_id}`");
         }
@@ -551,9 +557,7 @@ fn parse_overnight_launch_args(args: &[String]) -> Result<ParsedOvernightLaunch>
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from);
-            let max_agents = parsed["max_agents"]
-                .as_u64()
-                .map(|n| (n as u8).clamp(1, 8));
+            let max_agents = parsed["max_agents"].as_u64().map(|n| (n as u8).clamp(1, 8));
             return Ok(ParsedOvernightLaunch {
                 duration,
                 mission,
@@ -619,24 +623,22 @@ pub(super) async fn overnight_start_global(
     args: &[String],
 ) -> Result<(Value, String)> {
     let parsed = parse_overnight_launch_args(args)?;
-    let working_dir_str = parsed
-        .working_dir
-        .as_ref()
-        .map(|p| p.display().to_string());
+    let working_dir_str = parsed.working_dir.as_ref().map(|p| p.display().to_string());
     let mut parent_session =
         crate::session::Session::create(working_dir_str, Some("Overnight".to_string()));
     parent_session.save()?;
     let provider = provider_template.fork();
     let registry = crate::tool::Registry::new(provider.clone()).await;
-    let mut launch = crate::overnight::start_overnight_run(crate::overnight::OvernightStartOptions {
-        duration: parsed.duration,
-        mission: parsed.mission,
-        parent_session,
-        provider,
-        registry,
-        working_dir: parsed.working_dir,
-        use_current_session: false,
-    })?;
+    let mut launch =
+        crate::overnight::start_overnight_run(crate::overnight::OvernightStartOptions {
+            duration: parsed.duration,
+            mission: parsed.mission,
+            parent_session,
+            provider,
+            registry,
+            working_dir: parsed.working_dir,
+            use_current_session: false,
+        })?;
     if let Some(max_agents) = parsed.max_agents {
         launch.manifest.max_agents_guidance = max_agents;
         let _ = crate::overnight::save_manifest(&launch.manifest);
@@ -907,9 +909,7 @@ async fn background(session_id: &str, args: &[String]) -> Result<(Value, String)
                         tasks.retain(|t| t.status == BackgroundTaskStatus::Completed)
                     }
                     "failed" => tasks.retain(|t| t.status == BackgroundTaskStatus::Failed),
-                    "superseded" => {
-                        tasks.retain(|t| t.status == BackgroundTaskStatus::Superseded)
-                    }
+                    "superseded" => tasks.retain(|t| t.status == BackgroundTaskStatus::Superseded),
                     other => bail!(
                         "Unknown background list filter `{other}`. Expected all, session, running, completed, failed, or superseded."
                     ),
@@ -1071,8 +1071,7 @@ fn strip_working_dir_flag(
 }
 
 async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, String)> {
-    let (working_dir_owned, clean_args) =
-        strip_working_dir_flag(args, ctx.working_dir.as_deref())?;
+    let (working_dir_owned, clean_args) = strip_working_dir_flag(args, ctx.working_dir.as_deref())?;
     let sub = clean_args.first().map(String::as_str).unwrap_or("list");
     match sub {
         "list" | "status" => {
@@ -1090,10 +1089,7 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
                 std::collections::HashMap::new();
             if let Some(ref pool) = ctx.mcp_pool {
                 for (srv, tool) in pool.all_tools().await {
-                    pool_tools_by_server
-                        .entry(srv)
-                        .or_default()
-                        .push(tool.name);
+                    pool_tools_by_server.entry(srv).or_default().push(tool.name);
                 }
                 let cfg_names: Vec<String> = pool.config().await.servers.keys().cloned().collect();
                 for srv in cfg_names {
@@ -1206,18 +1202,19 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
             let id = clean_args
                 .get(1)
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| anyhow::anyhow!("Usage: mcp test <server_id> [--working-dir <path>]"))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Usage: mcp test <server_id> [--working-dir <path>]")
+                })?
                 .clone();
             let id_for_load = id.clone();
-            let server_cfg = tokio::task::spawn_blocking(move || {
-                let config = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
-                config
-                    .servers
-                    .get(&id_for_load)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("MCP server `{id_for_load}` is not configured."))
-            })
-            .await??;
+            let server_cfg =
+                tokio::task::spawn_blocking(move || {
+                    let config = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
+                    config.servers.get(&id_for_load).cloned().ok_or_else(|| {
+                        anyhow::anyhow!("MCP server `{id_for_load}` is not configured.")
+                    })
+                })
+                .await??;
             let mut single = crate::mcp::McpConfig::default();
             single.servers.insert(id.clone(), server_cfg.clone());
             let manager = crate::mcp::McpManager::with_config(single);
@@ -1789,20 +1786,13 @@ fn patch_toml_key_preserving_comments(
 
     for line in &lines {
         let trimmed = line.trim();
-        let header = trimmed
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let header = trimmed.split('#').next().unwrap_or("").trim();
         let is_table_header = header.starts_with('[') && header.ends_with(']');
         if is_table_header {
             if in_target_section && !key_updated {
                 insert_at = Some(out.len());
             }
-            let table_name = header
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim();
+            let table_name = header.trim_start_matches('[').trim_end_matches(']').trim();
             in_target_section = !header.starts_with("[[") && table_name == section;
             if in_target_section {
                 section_found = true;
@@ -1811,20 +1801,21 @@ fn patch_toml_key_preserving_comments(
             continue;
         }
 
-        if in_target_section && !key_updated && !trimmed.starts_with('#') {
-            if let Some((lhs, rhs)) = line.split_once('=')
-                && lhs.trim() == key
-            {
-                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-                let inline_comment = extract_toml_inline_comment(rhs);
-                if let Some(comment) = inline_comment {
-                    out.push(format!("{indent}{key} = {value_literal} {comment}"));
-                } else {
-                    out.push(format!("{indent}{key} = {value_literal}"));
-                }
-                key_updated = true;
-                continue;
+        if in_target_section
+            && !key_updated
+            && !trimmed.starts_with('#')
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == key
+        {
+            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            let inline_comment = extract_toml_inline_comment(rhs);
+            if let Some(comment) = inline_comment {
+                out.push(format!("{indent}{key} = {value_literal} {comment}"));
+            } else {
+                out.push(format!("{indent}{key} = {value_literal}"));
             }
+            key_updated = true;
+            continue;
         }
         out.push((*line).to_string());
     }
@@ -1894,72 +1885,76 @@ async fn features(args: &[String]) -> Result<(Value, String)> {
             if args.len() > 3 {
                 bail!("Usage: features set <key> <val>");
             }
-            let (section, toml_key, applied_val, toml_literal): (&'static str, &'static str, Value, String) =
-                match key.as_str() {
-                    "check_updates" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "check_updates", json!(v), v.to_string())
-                    }
-                    "memory" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "memory", json!(v), v.to_string())
-                    }
-                    "swarm" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "swarm", json!(v), v.to_string())
-                    }
-                    "mermaid" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "mermaid", json!(v), v.to_string())
-                    }
-                    "auto_poke" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "auto_poke", json!(v), v.to_string())
-                    }
-                    "todo_gate_digest" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "todo_gate_digest", json!(v), v.to_string())
-                    }
-                    "todo_gate_diagnostics" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "todo_gate_diagnostics", json!(v), v.to_string())
-                    }
-                    "message_timestamps" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "message_timestamps", json!(v), v.to_string())
-                    }
-                    "persist_memory_injections" => {
-                        let v = parse_bool_flag(val)?;
-                        (
-                            "features",
-                            "persist_memory_injections",
-                            json!(v),
-                            v.to_string(),
-                        )
-                    }
-                    "kv_cache_miss_notices" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "kv_cache_miss_notices", json!(v), v.to_string())
-                    }
-                    "update_channel" => {
-                        let Some(channel) = crate::config::UpdateChannel::parse(val) else {
-                            bail!("Invalid update_channel `{val}`. Expected stable, preview, or main.");
-                        };
-                        let s = update_channel_str(channel);
-                        ("features", "update_channel", json!(s), format!("\"{s}\""))
-                    }
-                    "codemode" => {
-                        let v = parse_bool_flag(val)?;
-                        ("tools", "codemode", json!(v), v.to_string())
-                    }
-                    "integration_tools" => {
-                        let v = parse_bool_flag(val)?;
-                        ("sponsors", "enabled", json!(v), v.to_string())
-                    }
-                    other => bail!(
-                        "Unknown feature key `{other}`. Supported: check_updates, memory, swarm, mermaid, auto_poke, todo_gate_digest, todo_gate_diagnostics, message_timestamps, persist_memory_injections, kv_cache_miss_notices, update_channel, codemode, integration_tools"
-                    ),
-                };
+            let (section, toml_key, applied_val, toml_literal): (
+                &'static str,
+                &'static str,
+                Value,
+                String,
+            ) = match key.as_str() {
+                "check_updates" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "check_updates", json!(v), v.to_string())
+                }
+                "memory" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "memory", json!(v), v.to_string())
+                }
+                "swarm" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "swarm", json!(v), v.to_string())
+                }
+                "mermaid" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "mermaid", json!(v), v.to_string())
+                }
+                "auto_poke" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "auto_poke", json!(v), v.to_string())
+                }
+                "todo_gate_digest" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "todo_gate_digest", json!(v), v.to_string())
+                }
+                "todo_gate_diagnostics" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "todo_gate_diagnostics", json!(v), v.to_string())
+                }
+                "message_timestamps" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "message_timestamps", json!(v), v.to_string())
+                }
+                "persist_memory_injections" => {
+                    let v = parse_bool_flag(val)?;
+                    (
+                        "features",
+                        "persist_memory_injections",
+                        json!(v),
+                        v.to_string(),
+                    )
+                }
+                "kv_cache_miss_notices" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "kv_cache_miss_notices", json!(v), v.to_string())
+                }
+                "update_channel" => {
+                    let Some(channel) = crate::config::UpdateChannel::parse(val) else {
+                        bail!("Invalid update_channel `{val}`. Expected stable, preview, or main.");
+                    };
+                    let s = update_channel_str(channel);
+                    ("features", "update_channel", json!(s), format!("\"{s}\""))
+                }
+                "codemode" => {
+                    let v = parse_bool_flag(val)?;
+                    ("tools", "codemode", json!(v), v.to_string())
+                }
+                "integration_tools" => {
+                    let v = parse_bool_flag(val)?;
+                    ("sponsors", "enabled", json!(v), v.to_string())
+                }
+                other => bail!(
+                    "Unknown feature key `{other}`. Supported: check_updates, memory, swarm, mermaid, auto_poke, todo_gate_digest, todo_gate_diagnostics, message_timestamps, persist_memory_injections, kv_cache_miss_notices, update_channel, codemode, integration_tools"
+                ),
+            };
             let key_owned = key.clone();
             tokio::task::spawn_blocking(move || {
                 let path = crate::config::Config::path()
@@ -1975,12 +1970,8 @@ async fn features(args: &[String]) -> Result<(Value, String)> {
                         format!("Failed to parse existing config file {}", path.display())
                     })?;
                 }
-                let updated = patch_toml_key_preserving_comments(
-                    &existing,
-                    section,
-                    toml_key,
-                    &toml_literal,
-                );
+                let updated =
+                    patch_toml_key_preserving_comments(&existing, section, toml_key, &toml_literal);
                 toml::from_str::<crate::config::Config>(&updated)
                     .context("Updated config.toml failed validation")?;
                 if let Some(parent) = path.parent() {
@@ -2002,7 +1993,9 @@ async fn features(args: &[String]) -> Result<(Value, String)> {
             })
             .await?
         }
-        other => bail!("Unknown features subcommand `{other}`. Usage: features [status|set <key> <val>]"),
+        other => {
+            bail!("Unknown features subcommand `{other}`. Usage: features [status|set <key> <val>]")
+        }
     }
 }
 
@@ -2045,8 +2038,7 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
     };
 
     if matches!(scope, "all" | "auth" | "status") {
-        let auth_status =
-            tokio::task::spawn_blocking(crate::auth::AuthStatus::check_fast).await?;
+        let auth_status = tokio::task::spawn_blocking(crate::auth::AuthStatus::check_fast).await?;
         for provider in crate::provider_catalog::auth_status_login_providers() {
             let assessment = auth_status.assessment_for_provider(provider);
             let status = match assessment.state {
@@ -2071,51 +2063,55 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
     let working_dir_owned = ctx.working_dir.clone();
     let (config_result, mcp_summary, hooks, detected_plugin_hooks) =
         tokio::task::spawn_blocking(move || {
-        let cfg_res = if check_providers {
-            Some(crate::config::Config::load_strict().map(|_| ()).map_err(|e| e.to_string()))
-        } else {
-            None
-        };
-        let mcp_counts = if check_providers {
-            let mcp_cfg = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
-            let enabled_mcp = mcp_cfg.servers.values().filter(|s| s.is_enabled()).count();
-            Some((mcp_cfg.servers.len(), enabled_mcp))
-        } else {
-            None
-        };
-        let hooks: Vec<Value> = LIFECYCLE_HOOKS
+            let cfg_res = if check_providers {
+                Some(
+                    crate::config::Config::load_strict()
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                )
+            } else {
+                None
+            };
+            let mcp_counts = if check_providers {
+                let mcp_cfg = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
+                let enabled_mcp = mcp_cfg.servers.values().filter(|s| s.is_enabled()).count();
+                Some((mcp_cfg.servers.len(), enabled_mcp))
+            } else {
+                None
+            };
+            let hooks: Vec<Value> = LIFECYCLE_HOOKS
+                .into_iter()
+                .map(|name| {
+                    json!({
+                        "name": name,
+                        "configured": crate::hooks::hook_configured(name),
+                    })
+                })
+                .collect();
+            // Read-only: report hooks that installed skill/plugin packs ship so
+            // the user can opt in. Nothing here executes them.
+            let global = crate::skill::SkillRegistry::shared_snapshot();
+            let effective = crate::skill::SkillRegistry::effective_for_working_dir(
+                &global,
+                working_dir_owned.as_deref(),
+            );
+            let detected: Vec<Value> = crate::hooks::detect_plugin_hooks(
+                &effective.hook_detection_roots(working_dir_owned.as_deref()),
+            )
             .into_iter()
-            .map(|name| {
+            .map(|hook| {
                 json!({
-                    "name": name,
-                    "configured": crate::hooks::hook_configured(name),
+                    "root": hook.root.display().to_string(),
+                    "event": hook.event,
+                    "command": hook.command,
+                    "rayu_key": hook.rayu_key,
+                    "enabled": hook.enabled,
                 })
             })
             .collect();
-        // Read-only: report hooks that installed skill/plugin packs ship so
-        // the user can opt in. Nothing here executes them.
-        let global = crate::skill::SkillRegistry::shared_snapshot();
-        let effective = crate::skill::SkillRegistry::effective_for_working_dir(
-            &global,
-            working_dir_owned.as_deref(),
-        );
-        let detected: Vec<Value> = crate::hooks::detect_plugin_hooks(
-            &effective.hook_detection_roots(working_dir_owned.as_deref()),
-        )
-        .into_iter()
-        .map(|hook| {
-            json!({
-                "root": hook.root.display().to_string(),
-                "event": hook.event,
-                "command": hook.command,
-                "rayu_key": hook.rayu_key,
-                "enabled": hook.enabled,
-            })
+            (cfg_res, mcp_counts, hooks, detected)
         })
-        .collect();
-        (cfg_res, mcp_counts, hooks, detected)
-    })
-    .await?;
+        .await?;
 
     if check_providers {
         match config_result {
@@ -2163,16 +2159,16 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
             );
         }
 
-        let configured_hooks = hooks
-            .iter()
-            .filter(|h| h["configured"] == true)
-            .count();
+        let configured_hooks = hooks.iter().filter(|h| h["configured"] == true).count();
         push_check(
             "providers",
             "lifecycle_hooks",
             "Lifecycle Hooks",
             "pass",
-            format!("{configured_hooks}/{} hooks configured", LIFECYCLE_HOOKS.len()),
+            format!(
+                "{configured_hooks}/{} hooks configured",
+                LIFECYCLE_HOOKS.len()
+            ),
         );
         let pending: Vec<&Value> = detected_plugin_hooks
             .iter()
@@ -2222,16 +2218,16 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
         "hooks": hooks,
         "detected_plugin_hooks": detected_plugin_hooks,
     });
-    let message = format!(
-        "Doctor ({scope}): {pass} pass, {warn} warn, {fail} fail."
-    );
+    let message = format!("Doctor ({scope}): {pass} pass, {warn} warn, {fail} fail.");
     Ok((data, message))
 }
 
 async fn session_search(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, String)> {
     use crate::tool::Tool;
     if args.is_empty() {
-        bail!("Usage: session_search <query> [--scope <rayu|claude|codex|cursor|pi|opencode|antigravity|all>] [--limit <n>]");
+        bail!(
+            "Usage: session_search <query> [--scope <rayu|claude|codex|cursor|pi|opencode|antigravity|all>] [--limit <n>]"
+        );
     }
     let mut scope: Option<String> = None;
     let mut limit: Option<i64> = None;
@@ -2420,10 +2416,7 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                             anyhow::anyhow!("`wake_in_minutes` must be a non-negative integer")
                         })?;
                         Some(u32::try_from(raw).map_err(|_| {
-                            anyhow::anyhow!(
-                                "`wake_in_minutes` out of range (max {})",
-                                u32::MAX
-                            )
+                            anyhow::anyhow!("`wake_in_minutes` out of range (max {})", u32::MAX)
                         })?)
                     }
                 };
@@ -2540,7 +2533,9 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                 )
             };
             if wake_in_minutes.is_none() && wake_at.is_none() && recurrence.is_none() {
-                bail!("One of `wake_in_minutes`, `wake_at`, `cron`, or `every_minutes` is required");
+                bail!(
+                    "One of `wake_in_minutes`, `wake_at`, `cron`, or `every_minutes` is required"
+                );
             }
             let session_id = ctx.session_id.clone();
             let working_dir = explicit_working_dir
@@ -2560,10 +2555,14 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                     session_id: session_id.clone(),
                 },
                 Some("resume") => {
-                    bail!("`target: resume` requires an attached session; use `standalone` or `ambient` in global scope.")
+                    bail!(
+                        "`target: resume` requires an attached session; use `standalone` or `ambient` in global scope."
+                    )
                 }
                 Some(other) => {
-                    bail!("Invalid schedule target `{other}`. Expected resume, spawn, standalone, or ambient.")
+                    bail!(
+                        "Invalid schedule target `{other}`. Expected resume, spawn, standalone, or ambient."
+                    )
                 }
             };
             let request = ScheduleRequest {
@@ -2654,17 +2653,19 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                     "id": item.id,
                     "schedule": formatted,
                 });
-                Ok((data, format!("Queued scheduled task `{}` to run now.", item.id)))
+                Ok((
+                    data,
+                    format!("Queued scheduled task `{}` to run now.", item.id),
+                ))
             })
             .await??;
             nudge_ambient_scheduler();
             Ok(res)
         }
         "update" => {
-            let (Some(id), Some(payload_raw)) = (
-                args.get(1).filter(|s| !s.trim().is_empty()),
-                args.get(2),
-            ) else {
+            let (Some(id), Some(payload_raw)) =
+                (args.get(1).filter(|s| !s.trim().is_empty()), args.get(2))
+            else {
                 bail!("Usage: schedules update <schedule_id> '<json>'");
             };
             let parsed: Value = serde_json::from_str(payload_raw)
@@ -2673,7 +2674,11 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
             let res = tokio::task::spawn_blocking(move || -> Result<(Value, String)> {
                 let mut manager = AmbientManager::new()?;
                 let Some(item) = manager.update_schedule(&id, |item| {
-                    if let Some(title) = parsed["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(title) = parsed["title"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         item.task_description = Some(title.to_string());
                     }
                     if let Some(prompt) = parsed["prompt"]
@@ -2701,13 +2706,18 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                     if let Some(enabled) = parsed["enabled"].as_bool() {
                         item.enabled = enabled;
                     }
-                    if let Some(cron_expr) = parsed["cron"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(cron_expr) = parsed["cron"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         let parsed_cron = crate::ambient::cron::CronSchedule::parse(cron_expr)?;
                         item.recurrence = Some(ScheduleRecurrence::Cron {
                             expr: cron_expr.to_string(),
                         });
                         item.scheduled_for = parsed_cron.next_after(chrono::Utc::now())?;
-                    } else if let Some(every) = parsed.get("every_minutes").and_then(Value::as_u64) {
+                    } else if let Some(every) = parsed.get("every_minutes").and_then(Value::as_u64)
+                    {
                         let mins = u32::try_from(every).map_err(|_| {
                             anyhow::anyhow!("`every_minutes` out of range (max {})", u32::MAX)
                         })?;
@@ -2726,7 +2736,8 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                         item.recurrence = None;
                     }
                     Ok(())
-                })? else {
+                })?
+                else {
                     bail!("No scheduled task found with id `{id}`");
                 };
                 let formatted = schedule_item_json(&item);
@@ -2788,7 +2799,11 @@ async fn ambient(args: &[String]) -> Result<(Value, String)> {
                 });
                 let message = format!(
                     "Ambient mode: {} (scheduled: {}, pending approvals: {}).",
-                    if config.ambient.enabled { "enabled" } else { "disabled" },
+                    if config.ambient.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
                     manager.queue().items().len(),
                     pending.len()
                 );
@@ -3027,11 +3042,17 @@ endpoint = \"https://example.invalid\"
             .unwrap();
         let cron_id = cron_created["id"].as_str().unwrap().to_string();
         assert_eq!(cron_created["schedule"]["target"]["kind"], "standalone");
-        assert_eq!(cron_created["schedule"]["cron_summary"], "Weekdays at 09:00 UTC");
+        assert_eq!(
+            cron_created["schedule"]["cron_summary"],
+            "Weekdays at 09:00 UTC"
+        );
         assert_eq!(cron_created["schedule"]["permission_mode"], "auto-edit");
-        let (toggled_off, _) = schedules(&global_ctx, &["toggle".into(), cron_id.clone(), "off".into()])
-            .await
-            .unwrap();
+        let (toggled_off, _) = schedules(
+            &global_ctx,
+            &["toggle".into(), cron_id.clone(), "off".into()],
+        )
+        .await
+        .unwrap();
         assert_eq!(toggled_off["enabled"], false);
         let (triggered, _) = schedules(&global_ctx, &["run".into(), cron_id.clone()])
             .await
@@ -3040,7 +3061,9 @@ endpoint = \"https://example.invalid\"
         assert_eq!(triggered["schedule"]["enabled"], true);
         let (tg_status, _) = telegram(&["status".into()], None).await.unwrap();
         assert!(tg_status.get("bridge_running").is_some());
-        let _ = schedules(&global_ctx, &["cancel".into(), cron_id]).await.unwrap();
+        let _ = schedules(&global_ctx, &["cancel".into(), cron_id])
+            .await
+            .unwrap();
 
         // 3. mcp list includes explicit `status` ("disabled" vs "disconnected").
         let mcp_path = home.path().join("mcp.json");
@@ -3065,7 +3088,11 @@ endpoint = \"https://example.invalid\"
         // 4. session_search returns structured `matches` and `results` arrays (not null).
         let (search_data, _) = session_search(
             &ctx,
-            &["distinctive_token_999".into(), "--scope".into(), "rayu".into()],
+            &[
+                "distinctive_token_999".into(),
+                "--scope".into(),
+                "rayu".into(),
+            ],
         )
         .await
         .unwrap();

@@ -1120,7 +1120,9 @@ mod session_env_tests {
             let req_json = format!(r#"{{"type":"set_permission_mode","id":5,"mode":"{raw}"}}"#);
             let decoded: Request = serde_json::from_str(&req_json).unwrap();
             assert_eq!(decoded.id(), 5);
-            assert!(matches!(decoded, Request::SetPermissionMode { id: 5, mode } if mode == expected));
+            assert!(
+                matches!(decoded, Request::SetPermissionMode { id: 5, mode } if mode == expected)
+            );
         }
 
         for decision in [

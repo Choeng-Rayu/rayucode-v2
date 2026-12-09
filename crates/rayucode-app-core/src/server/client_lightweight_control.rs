@@ -51,7 +51,9 @@ pub(super) async fn handle_cancel_background_task(
         ),
         Err(error) => (
             false,
-            Some(format!("Failed to cancel background task {task_id}: {error}")),
+            Some(format!(
+                "Failed to cancel background task {task_id}: {error}"
+            )),
         ),
     };
     let _ = client_event_tx.send(ServerEvent::BackgroundTaskCancelled {
@@ -1137,12 +1139,9 @@ pub(super) async fn handle_lightweight_control_request(
                 await_members_runtime: await_members_runtime.clone(),
                 ambient_runner: super::project_activity::current_ambient_runner(),
             };
-            let snapshot = super::project_activity::build_snapshot(
-                &activity_ctx,
-                session_id.as_deref(),
-                None,
-            )
-            .await;
+            let snapshot =
+                super::project_activity::build_snapshot(&activity_ctx, session_id.as_deref(), None)
+                    .await;
             let _ = client_event_tx.send(ServerEvent::ProjectActivitySnapshot {
                 id: Some(id),
                 snapshot,
@@ -1160,10 +1159,8 @@ pub(super) async fn handle_lightweight_control_request(
                 };
                 let snapshot =
                     super::project_activity::build_snapshot(&activity_ctx, None, None).await;
-                let _ = client_event_tx.send(ServerEvent::ProjectActivitySnapshot {
-                    id: None,
-                    snapshot,
-                });
+                let _ = client_event_tx
+                    .send(ServerEvent::ProjectActivitySnapshot { id: None, snapshot });
             }
             let _ = client_event_tx.send(ServerEvent::Done { id });
         }
@@ -1177,8 +1174,7 @@ pub(super) async fn handle_lightweight_control_request(
                     await_members_runtime: await_members_runtime.clone(),
                     ambient_runner: super::project_activity::current_ambient_runner(),
                 };
-                let payload =
-                    super::session_peek::build_peek_payload(&target, &activity_ctx).await;
+                let payload = super::session_peek::build_peek_payload(&target, &activity_ctx).await;
                 let _ = client_event_tx.send(ServerEvent::SessionPeek { payload });
             }
             let _ = client_event_tx.send(ServerEvent::Done { id });

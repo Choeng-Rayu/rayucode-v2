@@ -39,10 +39,7 @@ pub async fn run() -> Result<()> {
                 "../share/doc/rayucode/THIRD_PARTY_NOTICES",
             ]
             .into_iter()
-            .find_map(|path| match std::fs::read_to_string(dir.join(path)) {
-                Ok(text) => Some(text),
-                Err(_) => None,
-            })
+            .find_map(|path| std::fs::read_to_string(dir.join(path)).ok())
         } else {
             None
         };
@@ -539,10 +536,7 @@ pub(super) fn legacy_fallback_model_if_authorized(explicit_model: Option<&str>) 
     {
         return None;
     }
-    let cwd = match std::env::current_dir() {
-        Ok(dir) => Some(dir),
-        Err(_) => None,
-    };
+    let cwd = std::env::current_dir().ok();
     let settings = crate::legacy_compat::LegacySettings::load_for_dir(cwd.as_deref());
     settings
         .fallback_model_if_authorized(explicit_model, rayu_auth_satisfied)

@@ -64,7 +64,10 @@ pub(crate) fn compute_text_diff(old: &str, new: &str) -> ComputedDiff {
         } else {
             new_range.start + 1
         };
-        let header = format!("@@ -{},{} +{},{} @@", old_start, old_lines, new_start, new_lines);
+        let header = format!(
+            "@@ -{},{} +{},{} @@",
+            old_start, old_lines, new_start, new_lines
+        );
 
         let mut lines = Vec::new();
         for op in &group {
@@ -74,10 +77,7 @@ pub(crate) fn compute_text_diff(old: &str, new: &str) -> ComputedDiff {
                     ChangeTag::Insert => '+',
                     ChangeTag::Equal => ' ',
                 };
-                let value = change
-                    .value()
-                    .strip_suffix('\n')
-                    .unwrap_or(change.value());
+                let value = change.value().strip_suffix('\n').unwrap_or(change.value());
                 let value = value.strip_suffix('\r').unwrap_or(value);
                 lines.push(format!("{prefix}{value}"));
             }

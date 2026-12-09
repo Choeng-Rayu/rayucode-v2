@@ -1,6 +1,10 @@
 use std::cell::Cell;
 use std::sync::mpsc;
 
+use crate::rayu::{
+    ModelAccessErrorInfo, RayuModelAccessDetail, accept_model_policy, cancel_model_access_request,
+    fetch_model_access_detail, has_usable_session, model_request_url,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
@@ -8,10 +12,6 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
-};
-use crate::rayu::{
-    ModelAccessErrorInfo, RayuModelAccessDetail, accept_model_policy, cancel_model_access_request,
-    fetch_model_access_detail, has_usable_session, model_request_url,
 };
 use rayucode_provider_core::ModelAccessMetadata;
 use rayucode_tui_render::truncate_line_with_ellipsis_to_width;
@@ -159,7 +159,12 @@ impl ModelAccessDialog {
         let model_code = info
             .model_code
             .clone()
-            .or_else(|| fallback_model.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+            .or_else(|| {
+                fallback_model
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
             .unwrap_or_else(|| "restricted-model".to_string());
         let request_url = Some(safe_model_request_url(
             info.request_url.as_deref(),
@@ -397,9 +402,7 @@ impl ModelAccessDialog {
             self.mode = ModelAccessDialogMode::NoPermission {
                 status,
                 denied_reason: detail.denied_reason,
-                rejection_reason: detail
-                    .latest_request
-                    .and_then(|req| req.rejection_reason),
+                rejection_reason: detail.latest_request.and_then(|req| req.rejection_reason),
                 detail_message: existing_detail,
                 cancelling: false,
             };
@@ -426,7 +429,10 @@ impl ModelAccessDialog {
             }
         }
         self.notice = None;
-        self.error = Some(format!("Could not record policy acceptance: {}", err.message));
+        self.error = Some(format!(
+            "Could not record policy acceptance: {}",
+            err.message
+        ));
     }
 
     pub fn can_submit_acceptance(&self) -> bool {
@@ -631,17 +637,11 @@ impl ModelAccessDialog {
                     ),
                 };
                 lines.extend(wrapped_lines(&primary, Style::default(), w));
-                if let Some(reason) = denied_reason
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                {
+                if let Some(reason) = denied_reason.as_deref().filter(|s| !s.trim().is_empty()) {
                     lines.push(Line::default());
                     lines.extend(wrapped_lines(&format!("Reason: {reason}"), warn, w));
                 }
-                if let Some(reason) = rejection_reason
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                {
+                if let Some(reason) = rejection_reason.as_deref().filter(|s| !s.trim().is_empty()) {
                     lines.push(Line::default());
                     lines.extend(wrapped_lines(
                         &format!("Rejection reason: {reason}"),
@@ -936,7 +936,10 @@ impl ModelAccessDialog {
 }
 
 fn wrapped_lines(text: &str, style: Style, width: u16) -> Vec<Line<'static>> {
-    wrap_line(Line::from(Span::styled(text.to_string(), style)), usize::from(width))
+    wrap_line(
+        Line::from(Span::styled(text.to_string(), style)),
+        usize::from(width),
+    )
 }
 
 #[cfg(test)]

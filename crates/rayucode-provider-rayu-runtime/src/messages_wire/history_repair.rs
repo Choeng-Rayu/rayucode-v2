@@ -99,9 +99,7 @@ pub(crate) fn attached_to_result(blocks: &[ContentBlock], result_idx: usize) -> 
     let ContentBlock::ToolResult { tool_use_id, .. } = &blocks[result_idx] else {
         return Vec::new();
     };
-    let is_own_reference = |block: &ContentBlock| {
-        matches!(block, ContentBlock::ToolReference { tool_use_id: id, .. } if id == tool_use_id)
-    };
+    let is_own_reference = |block: &ContentBlock| matches!(block, ContentBlock::ToolReference { tool_use_id: id, .. } if id == tool_use_id);
     let mut attached = Vec::new();
     let mut after_image = false;
     let mut end = result_idx + 1;

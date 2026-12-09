@@ -2916,13 +2916,10 @@ fn load_cursor_session_stub(path: &Path) -> Result<Option<SessionInfo>> {
 /// Antigravity sessions come from the shared engine discovery (the same list
 /// Desktop and VS Code receive), so there is no second scanner here.
 fn load_external_antigravity_sessions(scan_limit: usize) -> Vec<SessionInfo> {
-    crate::import::discovery::list_external_sessions(
-        scan_limit,
-        Some(&["antigravity".to_string()]),
-    )
-    .iter()
-    .map(antigravity_session_stub)
-    .collect()
+    crate::import::discovery::list_external_sessions(scan_limit, Some(&["antigravity".to_string()]))
+        .iter()
+        .map(antigravity_session_stub)
+        .collect()
 }
 
 fn antigravity_session_stub(
@@ -2930,10 +2927,9 @@ fn antigravity_session_stub(
 ) -> SessionInfo {
     let session_id = summary.external_session_id.clone();
     let id = format!("antigravity:{session_id}");
-    let last_message_time = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        summary.updated_at_ms,
-    )
-    .unwrap_or_else(chrono::Utc::now);
+    let last_message_time =
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(summary.updated_at_ms)
+            .unwrap_or_else(chrono::Utc::now);
     let created_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(summary.created_at_ms)
         .unwrap_or(last_message_time);
     let short_name = summary

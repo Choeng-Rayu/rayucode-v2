@@ -14,7 +14,9 @@ use crate::ambient::{AmbientManager, AmbientState, AmbientStatus};
 use crate::bus::{BackgroundTaskStatus, Bus, BusEvent};
 use crate::message::ContentBlock;
 use crate::overnight::{self, OvernightRunStatus};
-use crate::protocol::{PeekTarget, ServerEvent, SessionPeekPayload, SwarmLiveStatus, SwarmTodoItem};
+use crate::protocol::{
+    PeekTarget, ServerEvent, SessionPeekPayload, SwarmLiveStatus, SwarmTodoItem,
+};
 use chrono::Utc;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -450,10 +452,7 @@ fn transcript_tail_from_messages(messages: &[crate::session::StoredMessage]) -> 
     lines
 }
 
-async fn build_session_peek(
-    session_id: &str,
-    ctx: &ProjectActivityContext,
-) -> SessionPeekPayload {
+async fn build_session_peek(session_id: &str, ctx: &ProjectActivityContext) -> SessionPeekPayload {
     let mut disk_cache = SessionPeekDiskCache::default();
     build_session_peek_with_cache(session_id, ctx, &mut disk_cache).await
 }
@@ -474,14 +473,13 @@ async fn build_session_peek_with_cache(
     let live_status = super::live_status::snapshot(session_id);
     let stalled_secs = super::swarm_watchdog::stalled_for_secs(session_id);
 
-    let status_str = member
-        .as_ref()
-        .map(|m| m.status.as_str())
-        .unwrap_or(if crate::turn_cancel_registry::has_active_turn(session_id) {
+    let status_str = member.as_ref().map(|m| m.status.as_str()).unwrap_or(
+        if crate::turn_cancel_registry::has_active_turn(session_id) {
             "running"
         } else {
             "ready"
-        });
+        },
+    );
     let attention = attention_registry::effective_attention_for_member(
         session_id,
         status_str,
@@ -516,7 +514,9 @@ async fn build_session_peek_with_cache(
                 .and_then(|ls| ls.input_tokens)
                 .filter(|t| *t > 0)
         });
-    let tokens_per_sec = live_status.as_ref().and_then(SwarmLiveStatus::tokens_per_sec);
+    let tokens_per_sec = live_status
+        .as_ref()
+        .and_then(SwarmLiveStatus::tokens_per_sec);
 
     let mut todos: Vec<SwarmTodoItem> = member
         .as_ref()
@@ -541,9 +541,11 @@ async fn build_session_peek_with_cache(
     // most once per peek loop to avoid 12.5 Hz full-transcript disk reads).
     let mut output_lines = super::live_status::output_tail(session_id);
     if output_lines.is_empty()
-        && let Some(tail) = member
-            .as_ref()
-            .and_then(|m| m.output_tail.as_deref().or(m.latest_completion_report.as_deref()))
+        && let Some(tail) = member.as_ref().and_then(|m| {
+            m.output_tail
+                .as_deref()
+                .or(m.latest_completion_report.as_deref())
+        })
     {
         output_lines = tail
             .lines()
@@ -621,10 +623,16 @@ async fn build_bg_task_peek(task_id: &str) -> SessionPeekPayload {
                     format!("Owner session: {}", state.session_id),
                     format!("Target statuses: {}", state.target_status.join(", ")),
                     format!("Mode: {}", state.mode.as_deref().unwrap_or("all")),
-                    format!("Remaining timeout: {}s", state.remaining_timeout().as_secs()),
+                    format!(
+                        "Remaining timeout: {}s",
+                        state.remaining_timeout().as_secs()
+                    ),
                 ];
                 if !state.requested_ids.is_empty() {
-                    lines.push(format!("Awaited members: {}", state.requested_ids.join(", ")));
+                    lines.push(format!(
+                        "Awaited members: {}",
+                        state.requested_ids.join(", ")
+                    ));
                 }
                 if let Some(final_res) = &state.final_response {
                     lines.push(format!("Resolved: {}", final_res.summary));
@@ -718,8 +726,8 @@ async fn build_bg_task_peek(task_id: &str) -> SessionPeekPayload {
 
 async fn build_overnight_peek(run_id: &str) -> SessionPeekPayload {
     let run_id_owned = run_id.to_string();
-    let (title, subtitle, model, provider, output_lines) = super::run_blocking_io(move || {
-        match overnight::load_manifest(&run_id_owned) {
+    let (title, subtitle, model, provider, output_lines) =
+        super::run_blocking_io(move || match overnight::load_manifest(&run_id_owned) {
             Ok(manifest) => {
                 let card = overnight::build_progress_card(&manifest);
                 let title = manifest
@@ -783,8 +791,7 @@ async fn build_overnight_peek(run_id: &str) -> SessionPeekPayload {
                 None,
                 vec!["Could not load overnight manifest.".to_string()],
             ),
-        }
-    });
+        });
 
     SessionPeekPayload {
         target: PeekTarget::Overnight {
@@ -831,13 +838,11 @@ async fn build_ambient_peek(ctx: &ProjectActivityContext) -> SessionPeekPayload 
         AmbientStatus::Disabled => "disabled".to_string(),
     };
 
-    let mut lines = vec![
-        format!(
-            "Status: {status_text} · loop={} · total cycles={}",
-            if loop_running { "active" } else { "stopped" },
-            state.total_cycles
-        ),
-    ];
+    let mut lines = vec![format!(
+        "Status: {status_text} · loop={} · total cycles={}",
+        if loop_running { "active" } else { "stopped" },
+        state.total_cycles
+    )];
     if let Some(last_run) = state.last_run {
         lines.push(format!("Last run: {}", last_run.to_rfc3339()));
     }

@@ -741,11 +741,7 @@ async fn turn_start_context_hook_reads_user_message_on_stdin() {
 async fn context_hooks_fail_open_on_timeout_and_when_disabled() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().expect("temp dir");
-    let slow = write_executable_script(
-        temp.path(),
-        "slow.sh",
-        "#!/bin/sh\nsleep 5\necho late\n",
-    );
+    let slow = write_executable_script(temp.path(), "slow.sh", "#!/bin/sh\nsleep 5\necho late\n");
     {
         let _env = context_test_config(
             "RAYU_HOOK_SESSION_START_CONTEXT",

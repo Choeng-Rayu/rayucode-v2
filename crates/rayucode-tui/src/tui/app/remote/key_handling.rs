@@ -2056,8 +2056,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
                             ),
                         ));
 
-                        send_remote_command_prompt(app, remote, prompt, "start /refactor")
-                            .await?;
+                        send_remote_command_prompt(app, remote, prompt, "start /refactor").await?;
                     }
                 }
             }

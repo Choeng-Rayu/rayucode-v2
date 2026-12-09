@@ -86,7 +86,10 @@ impl PermissionDialog {
 
     pub fn enqueue(&mut self, prompt: PendingPermissionPrompt) {
         if self.active.request_id == prompt.request_id
-            || self.queued.iter().any(|p| p.request_id == prompt.request_id)
+            || self
+                .queued
+                .iter()
+                .any(|p| p.request_id == prompt.request_id)
         {
             return;
         }
@@ -218,9 +221,9 @@ impl PermissionDialog {
             let marker = if selected { "▸ " } else { "  " };
             let style = if selected {
                 match decision {
-                    PermissionDecision::Deny => {
-                        Style::default().fg(error_color()).add_modifier(Modifier::BOLD)
-                    }
+                    PermissionDecision::Deny => Style::default()
+                        .fg(error_color())
+                        .add_modifier(Modifier::BOLD),
                     _ => accent,
                 }
             } else {
@@ -241,10 +244,7 @@ impl PermissionDialog {
                 Style::default().fg(error_color()),
             )
         } else {
-            Line::styled(
-                "1/y Allow · 2/a Always · 3/n/Esc Deny · ↑↓ Enter",
-                muted,
-            )
+            Line::styled("1/y Allow · 2/a Always · 3/n/Esc Deny · ↑↓ Enter", muted)
         };
         lines.push(footer);
         lines

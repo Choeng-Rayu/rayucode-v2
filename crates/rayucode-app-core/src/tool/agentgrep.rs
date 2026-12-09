@@ -509,9 +509,14 @@ fn enrich_resource_limit_error(
         if !offenders.is_empty() {
             let formatted: Vec<String> = offenders
                 .iter()
-                .map(|(path, bytes)| format!("{} ({:.1} MiB)", path, *bytes as f64 / (1024.0 * 1024.0)))
+                .map(|(path, bytes)| {
+                    format!("{} ({:.1} MiB)", path, *bytes as f64 / (1024.0 * 1024.0))
+                })
                 .collect();
-            out.push_str(&format!("\nOversized file(s) found: {}.", formatted.join(", ")));
+            out.push_str(&format!(
+                "\nOversized file(s) found: {}.",
+                formatted.join(", ")
+            ));
         }
     }
     out.push_str(

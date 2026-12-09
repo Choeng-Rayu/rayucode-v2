@@ -598,14 +598,21 @@ fn test_recurring_cron_and_disabled_schedules() {
     // Both remain in queue: recurring_1 advanced into the future, disabled_1 untouched.
     let reloaded = ScheduledQueue::load(path);
     assert_eq!(reloaded.len(), 2);
-    let rec = reloaded.items().iter().find(|i| i.id == "recurring_1").unwrap();
+    let rec = reloaded
+        .items()
+        .iter()
+        .find(|i| i.id == "recurring_1")
+        .unwrap();
     assert!(rec.scheduled_for > Utc::now());
     assert!(rec.last_run_at.is_some());
     assert_eq!(rec.last_status.as_deref(), Some("dispatched"));
 
     // Toggle disabled_1 on & trigger now
     let mut queue2 = reloaded;
-    let toggled = queue2.toggle_by_id("disabled_1", Some(true)).unwrap().unwrap();
+    let toggled = queue2
+        .toggle_by_id("disabled_1", Some(true))
+        .unwrap()
+        .unwrap();
     assert!(toggled.enabled);
     assert!(toggled.scheduled_for > Utc::now());
     let triggered = queue2.trigger_now_by_id("disabled_1").unwrap().unwrap();
@@ -706,7 +713,10 @@ fn test_standalone_and_legacy_ui_schedules_are_direct_dispatch_and_record_outcom
         .expect("standalone item should remain in queue");
     assert!(!updated.enabled);
     assert_eq!(updated.last_status.as_deref(), Some("completed"));
-    assert_eq!(updated.last_session_id.as_deref(), Some("session_sched_001"));
+    assert_eq!(
+        updated.last_session_id.as_deref(),
+        Some("session_sched_001")
+    );
     assert!(updated.last_error.is_none());
 
     // Record failure on recurring item

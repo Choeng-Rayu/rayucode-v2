@@ -209,10 +209,8 @@ impl Tool for ApplyPatchTool {
                                 virtual_files.insert(key, None);
                             }
                             Err(_) => {
-                                preflight_errors.push(format!(
-                                    "✗ {}: failed to delete (file not found)",
-                                    path
-                                ));
+                                preflight_errors
+                                    .push(format!("✗ {}: failed to delete (file not found)", path));
                             }
                         },
                     }
@@ -254,7 +252,9 @@ impl Tool for ApplyPatchTool {
                             .await
                             .map_err(anyhow::Error::from),
                     };
-                    match current.and_then(|text| apply_update_chunks_to_str(&text, &resolved, chunks)) {
+                    match current
+                        .and_then(|text| apply_update_chunks_to_str(&text, &resolved, chunks))
+                    {
                         Ok(updated) => {
                             if let Some(dest) = move_to {
                                 let dest_resolved = ctx.resolve_path(Path::new(dest));

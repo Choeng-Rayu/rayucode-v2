@@ -573,7 +573,9 @@ impl DaemonSession {
             })
             .await
         {
-            crate::logging::warn(&format!("Failed to register ACP session MCP tools: {err:#}"));
+            crate::logging::warn(&format!(
+                "Failed to register ACP session MCP tools: {err:#}"
+            ));
             bridge.shutdown().await;
             return;
         }
@@ -883,8 +885,11 @@ impl AcpRuntime {
 
         let profile = self.current_profile().await;
         if let Some(id) = message.id {
-            self.write_result(id, initialize_result_with_caps(&message.params, profile, &caps))
-                .await?;
+            self.write_result(
+                id,
+                initialize_result_with_caps(&message.params, profile, &caps),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1467,7 +1472,11 @@ impl AcpRuntime {
         Ok(())
     }
 
-    async fn apply_session_mode(&self, session: &DaemonSession, mode: PermissionMode) -> Result<()> {
+    async fn apply_session_mode(
+        &self,
+        session: &DaemonSession,
+        mode: PermissionMode,
+    ) -> Result<()> {
         if session.prompt_running.load(Ordering::SeqCst) {
             // The daemon handles `SetPermissionMode` on its lock-free fast path
             // mid-turn and replies with `Ack`, which `run_prompt` skips cleanly.
@@ -2304,8 +2313,7 @@ impl AcpRuntime {
                         )
                         .await?;
                     }
-                    if is_todo_done
-                        && let Ok(todos) = crate::todo::load_todos(&session.session_id)
+                    if is_todo_done && let Ok(todos) = crate::todo::load_todos(&session.session_id)
                     {
                         let entries = todos_to_plan_entries(&todos);
                         self.write_notification(
@@ -2868,8 +2876,7 @@ impl EventMapper {
                     && let Some(raw_input) = parse_json_object(input)
                     && let Some(object) = update.as_object_mut()
                 {
-                    let locations =
-                        extract_tool_locations(&raw_input, self.working_dir.as_deref());
+                    let locations = extract_tool_locations(&raw_input, self.working_dir.as_deref());
                     if !locations.is_empty() {
                         object.insert("locations".to_string(), Value::Array(locations));
                     }
@@ -2915,8 +2922,7 @@ impl EventMapper {
                 let mut content = Vec::new();
                 if error.is_none()
                     && let Some(ref input) = raw_input
-                    && let Some(diff) =
-                        extract_tool_diff(&name, input, self.working_dir.as_deref())
+                    && let Some(diff) = extract_tool_diff(&name, input, self.working_dir.as_deref())
                 {
                     content.push(diff);
                 }
@@ -3114,7 +3120,11 @@ fn extract_tool_locations(raw_input: &Value, working_dir: Option<&Path>) -> Vec<
     vec![loc]
 }
 
-fn extract_tool_diff(tool_name: &str, raw_input: &Value, working_dir: Option<&Path>) -> Option<Value> {
+fn extract_tool_diff(
+    tool_name: &str,
+    raw_input: &Value,
+    working_dir: Option<&Path>,
+) -> Option<Value> {
     let obj = raw_input.as_object()?;
     let path_str = ["file_path", "path", "target_path"]
         .iter()

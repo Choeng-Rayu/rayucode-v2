@@ -435,7 +435,10 @@ impl Bridge {
         };
         if data.starts_with("question:") {
             if let Some(card) = &mut self.question
-                && callback.message.as_ref().is_some_and(|message| message.message_id == card.message_id)
+                && callback
+                    .message
+                    .as_ref()
+                    .is_some_and(|message| message.message_id == card.message_id)
             {
                 let action = card.callback(data);
                 self.question_action(chat, action).await?;
@@ -492,26 +495,23 @@ impl Bridge {
                     .await;
             }
             let approved = decision == "allow";
-            let outcome = permissions::decide(
-                id,
-                approved,
-                "telegram",
-                None,
-                Some(self.link.generation),
-            );
+            let outcome =
+                permissions::decide(id, approved, "telegram", None, Some(self.link.generation));
             if outcome.is_ok() {
-                self.resolved_outcomes
-                    .insert(id.to_owned(), if approved { "✅ Approved." } else { "❌ Denied." });
+                self.resolved_outcomes.insert(
+                    id.to_owned(),
+                    if approved {
+                        "✅ Approved."
+                    } else {
+                        "❌ Denied."
+                    },
+                );
             }
             return self
                 .say(
                     chat,
                     if outcome.is_ok() {
-                        if approved {
-                            "Approved."
-                        } else {
-                            "Denied."
-                        }
+                        if approved { "Approved." } else { "Denied." }
                     } else {
                         "This permission request has already closed."
                     },
@@ -548,7 +548,9 @@ impl Bridge {
                     .say(chat, "Incorrect uninstall confirmation code.")
                     .await;
             }
-            let pending = self.uninstall.take().expect("checked pending confirmation");
+            let Some(pending) = self.uninstall.take() else {
+                return Ok(());
+            };
             let guard = telegram_remote::file_lock("telegram-remote.uninstall.lock")?;
             guard.try_lock()?;
             if !self.outbound.is_empty()
@@ -687,7 +689,10 @@ impl Bridge {
         }
         match self.resolve_session_socket(selected).await {
             Ok(socket) => match turn::cancel_remote_turn(&socket, selected).await {
-                Ok(()) => self.say(chat, "Interrupt signal sent to the selected session.").await,
+                Ok(()) => {
+                    self.say(chat, "Interrupt signal sent to the selected session.")
+                        .await
+                }
                 Err(error) => {
                     self.say(
                         chat,
@@ -767,12 +772,12 @@ impl Bridge {
         let live_other = crate::storage::session_owner_product(id).is_some()
             && !crate::storage::session_is_internal(id);
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            match crate::session::Session::load_startup_stub(&id) {
+        tokio::task::spawn_blocking(
+            move || match crate::session::Session::load_startup_stub(&id) {
                 Ok(session) => SessionRow::new(&session, live_other, None).is_some(),
                 Err(_) => live_other && !crate::session::session_exists(&id),
-            }
-        })
+            },
+        )
         .await
         .unwrap_or(false)
     }
@@ -1172,7 +1177,9 @@ impl Bridge {
     }
 
     async fn question_text(&mut self, chat: i64, text: &str) -> Result<bool> {
-        let Some(card) = &mut self.question else { return Ok(false) };
+        let Some(card) = &mut self.question else {
+            return Ok(false);
+        };
         let action = card.text(text);
         if matches!(action, question::Action::Ignore) {
             return Ok(false);
@@ -1182,16 +1189,25 @@ impl Bridge {
     }
 
     async fn question_action(&mut self, chat: i64, action: question::Action) -> Result<()> {
-        let Some(card) = &mut self.question else { return Ok(()) };
+        let Some(card) = &mut self.question else {
+            return Ok(());
+        };
         match action {
             question::Action::Ignore => {}
             question::Action::Redraw => {
                 let (text, buttons) = card.render();
-                self.transport.edit_with_buttons(chat, card.message_id, &text, buttons).await?;
+                self.transport
+                    .edit_with_buttons(chat, card.message_id, &text, buttons)
+                    .await?;
             }
             question::Action::Submit(response) => {
-                let Some(control) = &self.control else { return Ok(()) };
-                control.try_send(Control::Question { request_id: card.request_id.clone(), response })?;
+                let Some(control) = &self.control else {
+                    return Ok(());
+                };
+                control.try_send(Control::Question {
+                    request_id: card.request_id.clone(),
+                    response,
+                })?;
                 card.submitting = true;
             }
         }
@@ -1201,7 +1217,10 @@ impl Bridge {
     async fn render_question_event(&mut self, chat: i64, event: question::Event) -> Result<()> {
         use question::Event;
         match event {
-            Event::Open { request_id, questions } => {
+            Event::Open {
+                request_id,
+                questions,
+            } => {
                 let mut card = question::Card::new(request_id, questions);
                 let (text, buttons) = card.render();
                 match self.transport.send(chat, &text, Some(buttons)).await {
@@ -1219,11 +1238,18 @@ impl Bridge {
                 }
             }
             Event::Close { request_id, reason } => {
-                if self.question.as_ref().is_some_and(|card| card.request_id == request_id) {
+                if self
+                    .question
+                    .as_ref()
+                    .is_some_and(|card| card.request_id == request_id)
+                {
                     self.close_question(chat, reason).await;
                 }
             }
-            Event::Rejected { request_id, message } => {
+            Event::Rejected {
+                request_id,
+                message,
+            } => {
                 if let Some(card) = &mut self.question
                     && card.request_id == request_id
                 {
@@ -1235,7 +1261,11 @@ impl Bridge {
         Ok(())
     }
 
-    async fn close_question(&mut self, chat: i64, reason: rayucode_tool_types::questions::QuestionCloseReason) {
+    async fn close_question(
+        &mut self,
+        chat: i64,
+        reason: rayucode_tool_types::questions::QuestionCloseReason,
+    ) {
         use rayucode_tool_types::questions::QuestionCloseReason;
         if let Some(card) = self.question.take() {
             let text = match reason {
@@ -1305,7 +1335,11 @@ pub(super) struct SessionRow {
 }
 
 impl SessionRow {
-    fn new(session: &crate::session::Session, attached: bool, product: Option<String>) -> Option<Self> {
+    fn new(
+        session: &crate::session::Session,
+        attached: bool,
+        product: Option<String>,
+    ) -> Option<Self> {
         if !safe_session_id(&session.id) || session.is_debug || session.parent_id.is_some() {
             return None;
         }
@@ -1334,7 +1368,11 @@ impl SessionRow {
 pub(super) async fn eligible_sessions(sessions: Option<&SessionAgents>) -> Result<Vec<SessionRow>> {
     let mut live_rows = Vec::new();
     if let Some(sessions) = sessions {
-        let current_product = Some(rayucode_core::product::Product::current().as_str().to_string());
+        let current_product = Some(
+            rayucode_core::product::Product::current()
+                .as_str()
+                .to_string(),
+        );
         let live: Vec<_> = sessions.read().await.values().cloned().collect();
         for agent in live {
             if let Ok(agent) = agent.try_lock()
@@ -1388,7 +1426,10 @@ fn recent_rows(mut rows: Vec<SessionRow>) -> Result<Vec<SessionRow>> {
             Ok(session) => {
                 if let Some(mut row) = SessionRow::new(&session, true, product_key.clone()) {
                     if *product != rayucode_core::product::Product::current() {
-                        row.title = format!("[{badge}] {}", row.title).chars().take(180).collect();
+                        row.title = format!("[{badge}] {}", row.title)
+                            .chars()
+                            .take(180)
+                            .collect();
                     }
                     rows.push(row);
                 }
@@ -1439,7 +1480,10 @@ fn recent_rows(mut rows: Vec<SessionRow>) -> Result<Vec<SessionRow>> {
                     && *product != rayucode_core::product::Product::current()
                 {
                     let badge = product_badge(*product);
-                    row.title = format!("[{badge}] {}", row.title).chars().take(180).collect();
+                    row.title = format!("[{badge}] {}", row.title)
+                        .chars()
+                        .take(180)
+                        .collect();
                 }
                 rows.push(row);
             }
@@ -1550,8 +1594,14 @@ mod picker_tests {
     #[test]
     fn parse_pairing_command_handles_bot_mentions_and_whitespace() {
         assert_eq!(parse_pairing_command("/start abc123"), Some("abc123"));
-        assert_eq!(parse_pairing_command("  /start@my_bot   abc123  "), Some("abc123"));
-        assert_eq!(parse_pairing_command("/link@my_bot\tcode_xyz"), Some("code_xyz"));
+        assert_eq!(
+            parse_pairing_command("  /start@my_bot   abc123  "),
+            Some("abc123")
+        );
+        assert_eq!(
+            parse_pairing_command("/link@my_bot\tcode_xyz"),
+            Some("code_xyz")
+        );
         assert_eq!(parse_pairing_command("/start"), None);
         assert_eq!(parse_pairing_command("/other abc"), None);
     }

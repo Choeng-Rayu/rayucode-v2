@@ -247,14 +247,13 @@ impl App {
         if let Some(overlay) = self.file_review_overlay.as_mut() {
             overlay.sync_with_snapshot(self.file_changes.as_ref());
             // Invalidate cached loaded_diff if the selected file changed status/content.
-            if let Some(selected_path) = overlay.selected_path.clone() {
-                if overlay
+            if let Some(selected_path) = overlay.selected_path.clone()
+                && overlay
                     .loaded_diff
                     .as_ref()
                     .is_some_and(|d| d.path != selected_path)
-                {
-                    overlay.loaded_diff = None;
-                }
+            {
+                overlay.loaded_diff = None;
             }
         }
         self.bump_file_changes_version();
@@ -262,15 +261,14 @@ impl App {
 
     pub(super) fn apply_file_change_diff(&mut self, diff: FileChangeDiffPayload) {
         let path = diff.path.clone();
-        if let Some(overlay) = self.file_review_overlay.as_mut() {
-            if overlay.selected_path.as_deref() == Some(path.as_str())
-                || overlay.loading_path.as_deref() == Some(path.as_str())
-            {
-                overlay.selected_path = Some(path);
-                overlay.loaded_diff = Some(diff);
-                overlay.loading_path = None;
-                overlay.error_message = None;
-            }
+        if let Some(overlay) = self.file_review_overlay.as_mut()
+            && (overlay.selected_path.as_deref() == Some(path.as_str())
+                || overlay.loading_path.as_deref() == Some(path.as_str()))
+        {
+            overlay.selected_path = Some(path);
+            overlay.loaded_diff = Some(diff);
+            overlay.loading_path = None;
+            overlay.error_message = None;
         }
     }
 
@@ -363,15 +361,12 @@ impl App {
             self.set_status_notice(conflict_notice.clone());
             if let Some(overlay) = self.file_review_overlay.as_mut() {
                 overlay.conflicts = response.conflicts.clone();
-                overlay.conflict_action = attempted_action.or_else(|| {
-                    Some((FileChangeActionKind::Undo, Some(first.path.clone())))
-                });
+                overlay.conflict_action = attempted_action
+                    .or_else(|| Some((FileChangeActionKind::Undo, Some(first.path.clone()))));
                 overlay.status_message = None;
                 overlay.error_message = None;
             } else {
-                self.push_display_message(DisplayMessage::system(format!(
-                    "⚠ {conflict_notice}"
-                )));
+                self.push_display_message(DisplayMessage::system(format!("⚠ {conflict_notice}")));
             }
         } else {
             if let Some(overlay) = self.file_review_overlay.as_mut() {
@@ -687,8 +682,9 @@ impl App {
     fn open_selected_file_in_editor(&mut self) {
         if crate::tui::is_ssh_remote() {
             if let Some(overlay) = self.file_review_overlay.as_mut() {
-                overlay.error_message =
-                    Some("Opening remote files in a local editor is unavailable in SSH mode.".into());
+                overlay.error_message = Some(
+                    "Opening remote files in a local editor is unavailable in SSH mode.".into(),
+                );
             }
             return;
         }
@@ -1092,10 +1088,7 @@ mod tests {
         // Down selects second file and requests its diff.
         app.handle_file_review_overlay_key(KeyCode::Down, KeyModifiers::NONE)
             .unwrap();
-        assert_eq!(
-            app.file_review_overlay.as_ref().unwrap().selected_index,
-            1
-        );
+        assert_eq!(app.file_review_overlay.as_ref().unwrap().selected_index, 1);
         assert_eq!(
             app.pending_remote_file_change_requests.pop_back(),
             Some(PendingRemoteFileChangeRequest::GetFileChangeDiff {

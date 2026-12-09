@@ -122,7 +122,8 @@ pub(in crate::server) fn slice_history_page(
     let is_prompt = |message: &HistoryMessage| {
         message.role == "user" && !crate::session::is_attached_image_label_text(&message.content)
     };
-    let is_turn_start = |message: &HistoryMessage| is_prompt(message) && !message.is_engine_internal;
+    let is_turn_start =
+        |message: &HistoryMessage| is_prompt(message) && !message.is_engine_internal;
 
     // Prefer aligning page start to a visible user turn boundary so a page never
     // splits an assistant response from its prompt (or lands on an internal
@@ -239,12 +240,9 @@ pub(in crate::server) async fn handle_get_history_page(
     // Only fetch side-panel / applets / file-changes / activity on the initial tail load;
     // older-page requests only need the transcript slice so they stay sub-5 ms.
     let (activity, side_panel, applets, file_changes) = if is_initial_tail {
-        let activity = super::session_activity_snapshot(
-            client_connections,
-            session_id,
-            client_is_processing,
-        )
-        .await;
+        let activity =
+            super::session_activity_snapshot(client_connections, session_id, client_is_processing)
+                .await;
         let side_panel = crate::server::client_writer::side_panel_for_client(
             crate::side_panel::snapshot_for_session(session_id).unwrap_or_default(),
             supports_pdf_panels,

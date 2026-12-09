@@ -331,9 +331,21 @@ async fn normal_session_hides_and_blocks_selfdev_tools_in_codemode() {
         .await
         .expect("codemode runs");
     assert!(!out.output.contains("\"selfdev\""), "{}", out.output);
-    assert!(!out.output.contains("\"desktop_selfdev\""), "{}", out.output);
-    assert!(out.output.contains("\"hasSelfdev\": false"), "{}", out.output);
-    assert!(out.output.contains("\"hasDesktop\": false"), "{}", out.output);
+    assert!(
+        !out.output.contains("\"desktop_selfdev\""),
+        "{}",
+        out.output
+    );
+    assert!(
+        out.output.contains("\"hasSelfdev\": false"),
+        "{}",
+        out.output
+    );
+    assert!(
+        out.output.contains("\"hasDesktop\": false"),
+        "{}",
+        out.output
+    );
 
     let call_err = registry
         .execute(

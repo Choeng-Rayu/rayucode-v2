@@ -342,8 +342,9 @@ impl SkillRegistry {
         if disabled.disabled.is_empty() {
             return;
         }
-        self.skills
-            .retain(|name, skill| !disabled.is_disabled(name) && !disabled.is_disabled(&skill.name));
+        self.skills.retain(|name, skill| {
+            !disabled.is_disabled(name) && !disabled.is_disabled(&skill.name)
+        });
     }
 
     /// Load only the shared global skill sources: Claude Code plugin installs,

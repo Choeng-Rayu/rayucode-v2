@@ -576,8 +576,8 @@ pub fn rank_fallback_routes_with_preferred_model(
             let prefers_oauth = u8::from(!api_method_is_oauth(&ModelRouteApiMethod::parse(
                 &route.api_method,
             )));
-            let preferred_index = preferred_model
-                .and_then(|preferred| preferred_fallback_position(route, preferred));
+            let preferred_index =
+                preferred_model.and_then(|preferred| preferred_fallback_position(route, preferred));
             let key = if let Some(preferred_idx) = preferred_index {
                 (
                     0u8,

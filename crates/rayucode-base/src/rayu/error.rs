@@ -216,8 +216,7 @@ impl ParsedRayuError {
             } else {
                 let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
                 if !first_line.is_empty() {
-                    parsed.message =
-                        Some(crate::util::truncate_str(first_line, 240).to_string());
+                    parsed.message = Some(crate::util::truncate_str(first_line, 240).to_string());
                 }
             }
         }
@@ -394,7 +393,9 @@ fn infer_model_access_code_from_text(text: &str) -> String {
 
 fn extract_https_url_from_text(text: &str) -> Option<String> {
     for token in text.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | ';' | '"' | '\''));
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | ';' | '"' | '\'')
+        });
         if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
             return Some(trimmed.to_string());
         }
@@ -512,10 +513,7 @@ pub fn format_reset_eta(seconds: i64) -> String {
         );
     }
     let mins = (((seconds as f64) / 60.0).round() as i64).max(1);
-    format!(
-        "in about {mins} minute{}",
-        if mins == 1 { "" } else { "s" }
-    )
+    format!("in about {mins} minute{}", if mins == 1 { "" } else { "s" })
 }
 
 /// Sanitize an untrusted admin-authored error message (`rayu_custom: true`) before
@@ -545,7 +543,12 @@ pub fn is_rayu_account_wide_failure(error: &str) -> bool {
     // substrings like `-403a-` or `e401f` cannot false-positive as HTTP codes.
     let body_only: String = error
         .lines()
-        .filter(|line| !line.trim_start().to_ascii_lowercase().starts_with("request_id:"))
+        .filter(|line| {
+            !line
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("request_id:")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let lower = body_only.to_ascii_lowercase();
@@ -901,7 +904,13 @@ fn classify_and_format_http(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| parsed.code.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    parsed
+                        .code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or("");
             if matches!(
                 err_code,
@@ -1600,7 +1609,9 @@ mod tests {
             ctx(RayuAuthKind::AccountJwt),
         );
         assert!(
-            custom_web_err.message.contains("https://staging.rayu.example/plans"),
+            custom_web_err
+                .message
+                .contains("https://staging.rayu.example/plans"),
             "{}",
             custom_web_err.message
         );
@@ -1838,7 +1849,11 @@ mod tests {
                 ctx(RayuAuthKind::AccountJwt),
             );
             assert_eq!(err.kind, RayuErrorKind::TransientCapacity, "{body}");
-            assert!(err.message.contains("High demand right now"), "{}", err.message);
+            assert!(
+                err.message.contains("High demand right now"),
+                "{}",
+                err.message
+            );
             assert!(!err.message.contains("high volume"), "{}", err.message);
         }
         // A provider outage keeps the provider wording.
@@ -1865,7 +1880,10 @@ mod tests {
             ctx(RayuAuthKind::AccountJwt),
         );
         assert_eq!(err.kind, RayuErrorKind::CustomModelNotice);
-        assert!(err.message.contains("Scheduled maintenance until 18:00 UTC."));
+        assert!(
+            err.message
+                .contains("Scheduled maintenance until 18:00 UTC.")
+        );
         assert!(!err.message.contains('\x1b'));
         assert!(!err.message.contains('\x07'));
         assert!(err.message.contains("/model"));
@@ -1913,7 +1931,11 @@ mod tests {
             ctx(RayuAuthKind::ApiKey),
         );
         assert_eq!(auth_outage.kind, RayuErrorKind::TransientCapacity);
-        assert!(auth_outage.message.contains("authentication is temporarily unavailable"));
+        assert!(
+            auth_outage
+                .message
+                .contains("authentication is temporarily unavailable")
+        );
 
         // Billing configuration unavailable 503 keeps exact reassurance
         let billing = RayuGatewayError::from_http_response(
@@ -1965,7 +1987,11 @@ mod tests {
             ctx(RayuAuthKind::AccountJwt),
         );
         assert_eq!(policy_err.kind, RayuErrorKind::ModelAccessRestricted);
-        assert!(policy_err.message.contains("/dashboard/models/request/uncensored-pro"));
+        assert!(
+            policy_err
+                .message
+                .contains("/dashboard/models/request/uncensored-pro")
+        );
         assert!(!is_rayu_account_wide_failure(&policy_err.message));
 
         let fallback_policy_err = RayuGatewayError::from_http_response(
@@ -1975,7 +2001,10 @@ mod tests {
             None,
             ctx(RayuAuthKind::AccountJwt),
         );
-        assert_eq!(fallback_policy_err.kind, RayuErrorKind::ModelAccessRestricted);
+        assert_eq!(
+            fallback_policy_err.kind,
+            RayuErrorKind::ModelAccessRestricted
+        );
         assert!(!is_rayu_account_wide_failure(&fallback_policy_err.message));
 
         // Non-requestable restricted model (`model_permission_required`) MUST tell the user

@@ -652,12 +652,11 @@ fn hosted_model_picker_filters_display_names_without_replacing_ids() {
     picker.entries[0].name = "opaque-model-583".into();
     picker.entries[0].options[0].provider = "Rayu".into();
     picker.entries[0].options[0].api_method = "rayu".into();
-    picker.entries[0].options[0].presentation = Some(
-        rayucode_session_types::ModelRoutePresentation {
+    picker.entries[0].options[0].presentation =
+        Some(rayucode_session_types::ModelRoutePresentation {
             label: "モデル 5".into(),
             detail: "Credits x3 · 1M ctx".into(),
-        },
-    );
+        });
     let row = &picker.entries[0];
     let search = picker.kind.filter_text(row);
     assert!(search.contains("opaque-model-583"));

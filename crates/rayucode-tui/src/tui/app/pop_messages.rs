@@ -70,9 +70,7 @@ impl PopMessagesState {
         let overlay = self.overlay.as_ref()?;
         Some(PopMessagesOverlayView {
             messages: &self.active,
-            selected: overlay
-                .selected
-                .min(self.active.len().saturating_sub(1)),
+            selected: overlay.selected.min(self.active.len().saturating_sub(1)),
             scroll: overlay.scroll,
             max_scroll_sink: &overlay.max_scroll,
             refreshing: self.fetch_rx.is_some(),
@@ -394,8 +392,7 @@ mod tests {
             "Press Shift+Tab to switch agent modes, or change Agent Mode in /config.",
             "info",
         );
-        app.pop_messages
-            .set_for_tests(vec![msg.clone()], vec![msg]);
+        app.pop_messages.set_for_tests(vec![msg.clone()], vec![msg]);
 
         for width in [55u16, 80, 120] {
             let rendered = render_buffer(&app, width, 24);
@@ -415,10 +412,8 @@ mod tests {
         let mut app = create_test_app();
         let first = sample_msg(10, "First notice", "Body one", "info");
         let second = sample_msg(11, "Second notice", "Body two", "warning");
-        app.pop_messages.set_for_tests(
-            vec![first.clone(), second.clone()],
-            vec![first, second],
-        );
+        app.pop_messages
+            .set_for_tests(vec![first.clone(), second.clone()], vec![first, second]);
 
         assert!(app.dismiss_active_pop_message());
         let callout = app.pop_messages.callout_view().unwrap();
@@ -470,8 +465,7 @@ mod tests {
             "* **First** bullet\n- Second bullet\nLine three\nLine four\nLine five should truncate",
             "info",
         );
-        app.pop_messages
-            .set_for_tests(vec![msg.clone()], vec![msg]);
+        app.pop_messages.set_for_tests(vec![msg.clone()], vec![msg]);
 
         let rendered = render_buffer(&app, 80, 24);
         assert!(
@@ -496,8 +490,7 @@ mod tests {
     fn dismiss_does_not_fire_when_callout_is_hidden() {
         let mut app = create_test_app();
         let msg = sample_msg(41, "Hidden test", "Should not dismiss while replay", "info");
-        app.pop_messages
-            .set_for_tests(vec![msg.clone()], vec![msg]);
+        app.pop_messages.set_for_tests(vec![msg.clone()], vec![msg]);
 
         app.is_replay = true;
         assert!(!app.dismiss_active_pop_message());

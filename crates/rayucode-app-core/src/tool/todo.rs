@@ -588,13 +588,9 @@ fn flatten_phases(input: &mut Value) -> Result<()> {
             })?;
         let mut lane_ids = std::collections::HashSet::new();
         for lane in lanes {
-            let lane = lane
-                .as_object()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "lane must be an object like {{\"lane\":\"main\",\"items\":[...]}}"
-                    )
-                })?;
+            let lane = lane.as_object().ok_or_else(|| {
+                anyhow::anyhow!("lane must be an object like {{\"lane\":\"main\",\"items\":[...]}}")
+            })?;
             let mut unexpected_lane_keys: Vec<&str> = lane
                 .keys()
                 .map(String::as_str)
@@ -1513,15 +1509,10 @@ impl Tool for TodoTool {
             schema["properties"]["todos"]["items"]["properties"].clone();
         // Strip descriptions already defined on `phases`/`add` items from the
         // `update` copy so those strings are not sent 3x in the tool schema.
-        if let Some(update_props) = schema["properties"]["update"]["items"]["properties"]
-            .as_object_mut()
+        if let Some(update_props) =
+            schema["properties"]["update"]["items"]["properties"].as_object_mut()
         {
-            for field in [
-                "name",
-                "waiting_on",
-                "confidence",
-                "completion_confidence",
-            ] {
+            for field in ["name", "waiting_on", "confidence", "completion_confidence"] {
                 if let Some(prop) = update_props.get_mut(field).and_then(|v| v.as_object_mut()) {
                     prop.remove("description");
                 }
@@ -1564,8 +1555,9 @@ impl Tool for TodoTool {
                     }
                 }}}
         });
-        schema["properties"]["add"]["description"] =
-            json!("Include phase & lane (e.g. phase:1, lane:\"main\"), or after:\"<existing name>\" to inherit both.");
+        schema["properties"]["add"]["description"] = json!(
+            "Include phase & lane (e.g. phase:1, lane:\"main\"), or after:\"<existing name>\" to inherit both."
+        );
         schema
     }
 

@@ -19,7 +19,10 @@ pub enum Mode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth_product: Option<String>,
     },
-    BotFather { token: String, bot_id: i64 },
+    BotFather {
+        token: String,
+        bot_id: i64,
+    },
 }
 
 /// Canonical session ID validation shared by Telegram session selection and
@@ -155,7 +158,11 @@ impl PollFailure {
 impl std::fmt::Display for PollFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(desc) = self.description.as_deref().filter(|d| !d.trim().is_empty()) {
-            write!(f, "Telegram request failed (HTTP {}): {}", self.status, desc)
+            write!(
+                f,
+                "Telegram request failed (HTTP {}): {}",
+                self.status, desc
+            )
         } else {
             write!(f, "Telegram request failed (HTTP {})", self.status)
         }
@@ -500,7 +507,13 @@ impl Transport {
         self.edit_with_buttons(chat, message, text, json!([])).await
     }
 
-    pub async fn edit_with_buttons(&self, chat: i64, message: i64, text: &str, buttons: Value) -> Result<()> {
+    pub async fn edit_with_buttons(
+        &self,
+        chat: i64,
+        message: i64,
+        text: &str,
+        buttons: Value,
+    ) -> Result<()> {
         self.relay(
             "editMessageText",
             json!({

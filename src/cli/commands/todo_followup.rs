@@ -213,9 +213,8 @@ pub(super) async fn prepare_run_todo_follow_up(
             .collect();
         for resolved in newly_resolved {
             reported_resolved.insert(resolved.clone());
-            completion_messages.push(
-                format_dependency_resolution_message(manager, session_id, &resolved).await,
-            );
+            completion_messages
+                .push(format_dependency_resolution_message(manager, session_id, &resolved).await);
         }
         for task in &waiting {
             // Prevent a second, daemon-owned turn for the same completion. Do this
@@ -287,9 +286,8 @@ pub(super) async fn prepare_run_todo_follow_up(
             return (actionable, None);
         };
         if reported_resolved.insert(resolved.clone()) {
-            completion_messages.push(
-                format_dependency_resolution_message(manager, session_id, &resolved).await,
-            );
+            completion_messages
+                .push(format_dependency_resolution_message(manager, session_id, &resolved).await);
         }
     }
 }

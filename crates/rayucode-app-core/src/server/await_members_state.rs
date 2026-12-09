@@ -144,11 +144,7 @@ impl AwaitMembersRuntime {
         sync.active_keys.insert(key.to_string())
     }
 
-    pub(super) async fn mark_active_for_session_if_new(
-        &self,
-        key: &str,
-        session_id: &str,
-    ) -> bool {
+    pub(super) async fn mark_active_for_session_if_new(&self, key: &str, session_id: &str) -> bool {
         let mut sync = self.sync.write().await;
         let inserted = sync.active_keys.insert(key.to_string());
         if inserted {

@@ -2241,17 +2241,15 @@ impl Provider for MultiProvider {
             let target_model = if let Some(rest) = requested_model.strip_prefix("rayu:") {
                 rest.trim()
             } else {
-                let has_blocked_prefix = requested_model
-                    .split_once(':')
-                    .is_some_and(|(prefix, _)| {
+                let has_blocked_prefix =
+                    requested_model.split_once(':').is_some_and(|(prefix, _)| {
                         prefix.starts_with("claude-oauth@")
                             || prefix.starts_with("openai-oauth@")
                             || prefix.eq_ignore_ascii_case("grok-build")
                             || prefix.eq_ignore_ascii_case("openai-compatible")
                             || rayucode_provider_metadata::is_known_other_provider_id(prefix)
-                    })
-                    || explicit_model_provider_prefix(requested_model).is_some()
-                    || Self::named_provider_profile_model_prefix(requested_model).is_some();
+                    }) || explicit_model_provider_prefix(requested_model).is_some()
+                        || Self::named_provider_profile_model_prefix(requested_model).is_some();
                 if has_blocked_prefix {
                     anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
                 }

@@ -231,7 +231,10 @@ fn mid_sentence_drop_adds_trailing_space_and_accepts_uppercase_file_url() {
         .unwrap()
         .to_string()
         .replacen("file://", "FILE://", 1);
-    assert_eq!(parse_dropped_paths(&upper_url).unwrap(), vec![folder.clone()]);
+    assert_eq!(
+        parse_dropped_paths(&upper_url).unwrap(),
+        vec![folder.clone()]
+    );
 
     let mut app = create_test_app();
     app.set_input_for_test("Reviewplease".to_string());

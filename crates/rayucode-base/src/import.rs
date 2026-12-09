@@ -15,10 +15,9 @@ use rayucode_import_core::{
     ClaudeCodeContent, ClaudeCodeContentBlock, ClaudeCodeEntry, ClaudeCodeSessionInfo,
     SessionIndexEntry, SessionsIndex, claude_code_session_info_from_index,
     claude_text_from_content, claude_title_candidate, clean_optional_text, codex_title_candidate,
-    collect_files_recursive, extract_external_text_from_json,
-    extract_opencode_part_text, extract_text_from_json_value,
-    ordered_claude_code_message_entries, parse_rfc3339_json, parse_rfc3339_string,
-    resolve_claude_session_path, truncate_title, truncate_title_text,
+    collect_files_recursive, extract_external_text_from_json, extract_opencode_part_text,
+    extract_text_from_json_value, ordered_claude_code_message_entries, parse_rfc3339_json,
+    parse_rfc3339_string, resolve_claude_session_path, truncate_title, truncate_title_text,
 };
 pub use rayucode_import_core::{
     collect_codex_files_recursive, collect_recent_codex_files_recursive,
@@ -1667,8 +1666,7 @@ pub(crate) fn import_antigravity_session_from_path_with_options(
         &session_id,
     );
 
-    let rayu_id =
-        target_session_id.unwrap_or_else(|| imported_antigravity_session_id(&session_id));
+    let rayu_id = target_session_id.unwrap_or_else(|| imported_antigravity_session_id(&session_id));
     let mut session = Session::create_with_id(rayu_id, parent_id, None);
     session.provider_session_id = Some(session_id.clone());
     session.provider_key = Some(rayucode_import_core::ANTIGRAVITY_SOURCE.to_string());

@@ -326,13 +326,8 @@ pub(super) async fn handle_remote_key_internal(
                         app_mod::commands::poke_triggered_display_message(incomplete_count),
                     ));
 
-                    if super::send_remote_command_prompt(
-                        app,
-                        remote,
-                        poke_msg,
-                        "send poke message",
-                    )
-                    .await?
+                    if super::send_remote_command_prompt(app, remote, poke_msg, "send poke message")
+                        .await?
                     {
                         app.visible_turn_started = Some(Instant::now());
                     }
@@ -374,9 +369,7 @@ pub(super) async fn handle_remote_key_internal(
 
     // Project Activity Dashboard: Alt+N toggles globally regardless of spawn mode or pin_todos.
     if app.toggle_keys.swarm_panel_focus.matches(code, modifiers) {
-        app.toggle_activity_dashboard(
-            rayucode_tui_render::activity_dashboard::ActivityTab::All,
-        );
+        app.toggle_activity_dashboard(rayucode_tui_render::activity_dashboard::ActivityTab::All);
         return Ok(());
     }
     {
@@ -447,8 +440,8 @@ pub(super) async fn handle_remote_key_internal(
             KeyCode::Char('b') => {
                 if app.has_session_return_target() {
                     if crate::tui::is_ssh_remote() {
-                        let _ =
-                            super::super::ssh_sessions::handle_command(app, remote, "/back").await?;
+                        let _ = super::super::ssh_sessions::handle_command(app, remote, "/back")
+                            .await?;
                     } else {
                         app.trigger_session_return();
                     }

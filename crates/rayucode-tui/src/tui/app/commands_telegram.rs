@@ -139,9 +139,9 @@ fn poll_operation(app: &mut App) -> bool {
             app.telegram_pairing = None;
             DisplayMessage::system("Telegram disconnected on this host.")
         }
-        Ok(Ok(Completion::Pinged { username, chat_id })) => {
-            DisplayMessage::system(format!("Sent Telegram ping to @{username} (chat {chat_id})."))
-        }
+        Ok(Ok(Completion::Pinged { username, chat_id })) => DisplayMessage::system(format!(
+            "Sent Telegram ping to @{username} (chat {chat_id})."
+        )),
         Ok(Err(error)) => DisplayMessage::error(error.to_string()),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
         Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {

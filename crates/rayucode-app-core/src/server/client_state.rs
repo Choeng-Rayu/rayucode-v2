@@ -1177,40 +1177,45 @@ async fn send_history_with_guard(
     };
 
     let build_start = Instant::now();
-    let (agent_model_overrides, server_has_update, reload_recovery, applets, file_changes, build_parts) =
-        super::run_blocking_io(|| {
-            let t = Instant::now();
-            let overrides = crate::session::Session::read_agent_model_overrides(session_id);
-            let overrides_ms = t.elapsed().as_millis();
-            let t = Instant::now();
-            let has_update = server_has_newer_binary();
-            let update_ms = t.elapsed().as_millis();
-            let t = Instant::now();
-            let recovery =
-                history_reload_recovery_snapshot_with(session_id, was_interrupted, || {
-                    inferred_interrupted.unwrap_or(false)
-                });
-            let recovery_ms = t.elapsed().as_millis();
-            let t = Instant::now();
-            let applets = crate::applets::snapshot_for_session(session_id).unwrap_or_default();
-            let applets_ms = t.elapsed().as_millis();
-            let t = Instant::now();
-            let file_changes = {
-                let snapshot = crate::file_changes::snapshot_for_session(session_id);
-                (!snapshot.is_empty()).then_some(snapshot)
-            };
-            let file_changes_ms = t.elapsed().as_millis();
-            (
-                overrides,
-                has_update,
-                recovery,
-                applets,
-                file_changes,
-                format!(
-                    "overrides={overrides_ms}ms, update_check={update_ms}ms, recovery={recovery_ms}ms, applets={applets_ms}ms, file_changes={file_changes_ms}ms"
-                ),
-            )
+    let (
+        agent_model_overrides,
+        server_has_update,
+        reload_recovery,
+        applets,
+        file_changes,
+        build_parts,
+    ) = super::run_blocking_io(|| {
+        let t = Instant::now();
+        let overrides = crate::session::Session::read_agent_model_overrides(session_id);
+        let overrides_ms = t.elapsed().as_millis();
+        let t = Instant::now();
+        let has_update = server_has_newer_binary();
+        let update_ms = t.elapsed().as_millis();
+        let t = Instant::now();
+        let recovery = history_reload_recovery_snapshot_with(session_id, was_interrupted, || {
+            inferred_interrupted.unwrap_or(false)
         });
+        let recovery_ms = t.elapsed().as_millis();
+        let t = Instant::now();
+        let applets = crate::applets::snapshot_for_session(session_id).unwrap_or_default();
+        let applets_ms = t.elapsed().as_millis();
+        let t = Instant::now();
+        let file_changes = {
+            let snapshot = crate::file_changes::snapshot_for_session(session_id);
+            (!snapshot.is_empty()).then_some(snapshot)
+        };
+        let file_changes_ms = t.elapsed().as_millis();
+        (
+            overrides,
+            has_update,
+            recovery,
+            applets,
+            file_changes,
+            format!(
+                "overrides={overrides_ms}ms, update_check={update_ms}ms, recovery={recovery_ms}ms, applets={applets_ms}ms, file_changes={file_changes_ms}ms"
+            ),
+        )
+    });
     let (messages, messages_base_count) = apply_history_base(messages, history_base);
     let (messages, images) =
         apply_recent_history_base(messages, images, history_base, messages_base_count);

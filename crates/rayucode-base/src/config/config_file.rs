@@ -193,7 +193,9 @@ impl Config {
         if disabled {
             cfg.skills.disabled.push(normalized.to_string());
             cfg.skills.disabled.sort_by_key(|a| a.to_ascii_lowercase());
-            cfg.skills.disabled.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            cfg.skills
+                .disabled
+                .dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         }
         cfg.save()?;
         Ok(!disabled)
@@ -917,7 +919,9 @@ impl Config {
             cfg.security.trusted_workspaces.dedup();
             cfg.save()?;
         }
-        crate::logging::info(&format!("Saved trusted workspace for project prompts: {entry}"));
+        crate::logging::info(&format!(
+            "Saved trusted workspace for project prompts: {entry}"
+        ));
         Ok(())
     }
 

@@ -332,8 +332,7 @@ pub(super) fn try_acquire_daemon_lock(path: &std::path::Path) -> Result<Option<D
         let locked_meta = file.metadata()?;
         match std::fs::metadata(path) {
             Ok(path_meta)
-                if path_meta.dev() == locked_meta.dev()
-                    && path_meta.ino() == locked_meta.ino() =>
+                if path_meta.dev() == locked_meta.dev() && path_meta.ino() == locked_meta.ino() =>
             {
                 return Ok(Some(DaemonLockGuard {
                     _file: file,

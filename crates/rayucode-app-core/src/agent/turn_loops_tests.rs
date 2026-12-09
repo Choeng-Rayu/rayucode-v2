@@ -75,7 +75,9 @@ fn messages_end_with_tool_result_ignores_plain_user_prompt() {
 #[test]
 fn messages_end_with_tool_result_ignores_initial_session_context_reminder() {
     let messages = vec![
-        user_text("<system-reminder>\n# Session Context\nWorking directory: /repo\n</system-reminder>"),
+        user_text(
+            "<system-reminder>\n# Session Context\nWorking directory: /repo\n</system-reminder>",
+        ),
         user_text("hello"),
     ];
 
@@ -102,13 +104,31 @@ fn messages_end_with_tool_result_stops_at_assistant_boundary() {
 
 #[test]
 fn parallel_safe_read_only_classifier_excludes_mutating_and_stateful_tools() {
-    for safe in ["read", "agentgrep", "webfetch", "websearch", "session_search", "conversation_search"] {
+    for safe in [
+        "read",
+        "agentgrep",
+        "webfetch",
+        "websearch",
+        "session_search",
+        "conversation_search",
+    ] {
         assert!(
             Agent::is_parallel_safe_read_only_tool(safe),
             "{safe} should be parallel-safe"
         );
     }
-    for unsafe_tool in ["edit", "write", "apply_patch", "bash", "todo", "memory", "swarm", "batch", "codemode", "ask_user_question"] {
+    for unsafe_tool in [
+        "edit",
+        "write",
+        "apply_patch",
+        "bash",
+        "todo",
+        "memory",
+        "swarm",
+        "batch",
+        "codemode",
+        "ask_user_question",
+    ] {
         assert!(
             !Agent::is_parallel_safe_read_only_tool(unsafe_tool),
             "{unsafe_tool} must remain sequential"
@@ -180,7 +200,11 @@ fn post_compaction_reinject_merges_into_text_summary_without_splitting_tool_pair
         tool_result("call_1", "contents"),
     ];
     Agent::insert_post_compaction_reinject_message(&mut with_summary, reinject.clone(), true);
-    assert_eq!(with_summary.len(), 3, "must not insert an extra User message");
+    assert_eq!(
+        with_summary.len(),
+        3,
+        "must not insert an extra User message"
+    );
     assert_eq!(with_summary[0].content.len(), 2);
     assert!(matches!(with_summary[1].role, Role::Assistant));
     assert!(matches!(

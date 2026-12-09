@@ -267,9 +267,7 @@ fn model_picker_top_hint(picker: &crate::tui::InlineInteractiveState) -> Option<
             .iter()
             .any(|entry| matches!(entry.action, crate::tui::PickerAction::Model));
     if is_runtime_model_picker {
-        Some(
-            " keys: Ctrl+O set default · Ctrl+N favorite · Ctrl+Tab switch model",
-        )
+        Some(" keys: Ctrl+O set default · Ctrl+N favorite · Ctrl+Tab switch model")
     } else {
         None
     }

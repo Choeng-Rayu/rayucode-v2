@@ -753,7 +753,12 @@ async fn tool_descriptions_stay_under_token_cap() {
                 SECONDARY_TOKEN_CAP
             };
             let est = def.description_token_estimate();
-            (est > cap).then(|| format!("{} (~{} > {} tokens): {}", def.name, est, cap, def.description))
+            (est > cap).then(|| {
+                format!(
+                    "{} (~{} > {} tokens): {}",
+                    def.name, est, cap, def.description
+                )
+            })
         })
         .collect();
     assert!(
@@ -775,7 +780,8 @@ async fn coding_tool_profile_reclaims_non_coding_eager_token_budget() {
     let coding_allowed = coding_cfg.allowed_tools();
     let coding_defs = registry.definitions(coding_allowed.as_ref()).await;
 
-    let full_tokens = rayucode_message_types::ToolDefinition::aggregate_prompt_token_estimate(&full_defs);
+    let full_tokens =
+        rayucode_message_types::ToolDefinition::aggregate_prompt_token_estimate(&full_defs);
     let coding_tokens =
         rayucode_message_types::ToolDefinition::aggregate_prompt_token_estimate(&coding_defs);
 
@@ -787,13 +793,31 @@ async fn coding_tool_profile_reclaims_non_coding_eager_token_budget() {
         coding_tokens <= 9_200,
         "coding profile eager tool definitions grew to {coding_tokens} tokens"
     );
-    for core in ["read", "edit", "write", "apply_patch", "bash", "agentgrep", "todo", "batch", "bg"] {
+    for core in [
+        "read",
+        "edit",
+        "write",
+        "apply_patch",
+        "bash",
+        "agentgrep",
+        "todo",
+        "batch",
+        "bg",
+    ] {
         assert!(
             coding_defs.iter().any(|d| d.name == core),
             "coding profile missing core tool {core}"
         );
     }
-    for non_coding in ["gmail", "calendar", "panel", "open", "browser", "schedule", "maintainer_feedback"] {
+    for non_coding in [
+        "gmail",
+        "calendar",
+        "panel",
+        "open",
+        "browser",
+        "schedule",
+        "maintainer_feedback",
+    ] {
         assert!(
             !coding_defs.iter().any(|d| d.name == non_coding),
             "coding profile should omit non-coding tool {non_coding}"

@@ -990,7 +990,10 @@ fn instruction_precedence_note_only_when_several_files_load() {
     // One file: byte-identical to the pre-existing output (cache-stable).
     let (content, _) = load_instruction_files_from_dirs(project_dir.path(), None, None);
     let content = content.expect("single instruction file");
-    assert_eq!(content, "# Project Instructions (AGENTS.md)\n\nagents rules");
+    assert_eq!(
+        content,
+        "# Project Instructions (AGENTS.md)\n\nagents rules"
+    );
 
     // Several files: the precedence header comes first, order unchanged.
     std::fs::write(project_dir.path().join("RAYU.md"), "rayu rules").unwrap();
@@ -1040,7 +1043,11 @@ fn prompt_guidance_snapshot_freezes_overlay_and_base_prompt_across_edits() {
     std::fs::create_dir_all(&rayu_dir).unwrap();
     std::fs::write(rayu_dir.join("system-prompt.md"), "initial base prompt").unwrap();
     std::fs::write(rayu_dir.join("prompt-overlay.md"), "initial overlay").unwrap();
-    std::fs::write(rayu_dir.join("preferred-tools.md"), "initial preferred tools").unwrap();
+    std::fs::write(
+        rayu_dir.join("preferred-tools.md"),
+        "initial preferred tools",
+    )
+    .unwrap();
 
     let agents_md = load_agents_md_files_from_dirs(dir.path(), None);
     let snapshot = load_prompt_guidance_snapshot(Some(dir.path()));
@@ -1057,7 +1064,11 @@ fn prompt_guidance_snapshot_freezes_overlay_and_base_prompt_across_edits() {
 
     std::fs::write(rayu_dir.join("system-prompt.md"), "mutated base prompt").unwrap();
     std::fs::write(rayu_dir.join("prompt-overlay.md"), "mutated overlay").unwrap();
-    std::fs::write(rayu_dir.join("preferred-tools.md"), "mutated preferred tools").unwrap();
+    std::fs::write(
+        rayu_dir.join("preferred-tools.md"),
+        "mutated preferred tools",
+    )
+    .unwrap();
 
     let (after, _) = build_system_prompt_split_with_snapshots(
         None,

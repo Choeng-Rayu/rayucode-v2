@@ -84,8 +84,7 @@ impl RayuProvider {
         // endpoint, else the documented offline fallback. Prefetch replaces
         // this with the live catalog.
         let initial = catalog.best_known();
-        let model =
-            catalog::default_model_for(initial.route, &initial.models).unwrap_or_else(String::new);
+        let model = catalog::default_model_for(initial.route, &initial.models).unwrap_or_default();
         Self {
             model: Arc::new(Mutex::new(model)),
             catalog,
@@ -429,9 +428,10 @@ fn rayu_max_output_tokens(model: &str, catalog_max: Option<u32>) -> u32 {
         return tokens;
     }
     let m = model.to_ascii_lowercase();
-    if m.contains("deepseek-chat") && !m.contains("reason") {
-        8_192
-    } else if m.contains("claude-3-5-") || m.contains("claude-3.5-") {
+    if (m.contains("deepseek-chat") && !m.contains("reason"))
+        || m.contains("claude-3-5-")
+        || m.contains("claude-3.5-")
+    {
         8_192
     } else if m.contains("claude-3-haiku")
         || m.contains("claude-3-sonnet")
@@ -574,7 +574,7 @@ fn format_credit_multiplier(mult: f64) -> String {
 
 fn format_context_tokens(ctx: u64) -> String {
     if ctx >= 1_000_000 {
-        if ctx % 1_000_000 == 0 || (1_000_000..=1_060_000).contains(&ctx) {
+        if ctx.is_multiple_of(1_000_000) || (1_000_000..=1_060_000).contains(&ctx) {
             format!("{}M ctx", (ctx as f64 / 1_000_000.0).round() as u64)
         } else {
             let m = ctx as f64 / 1_000_000.0;

@@ -32,9 +32,7 @@ impl App {
             "model" if other_providers => {
                 "/model\nOpen model picker.\n\n/model <name>\nSwitch model.\n\n/model <name>@<provider>\nPin OpenRouter routing (@auto clears pin)."
             }
-            "model" => {
-                "/model\nOpen model picker.\n\n/model <name>\nSwitch Rayu model."
-            }
+            "model" => "/model\nOpen model picker.\n\n/model <name>\nSwitch Rayu model.",
             "provider-test-coverage"
             | "provider test coverage"
             | "model-status"
@@ -211,9 +209,7 @@ impl App {
             "usage" if other_providers => {
                 "/usage [provider]\nFetch and display usage limits for connected providers. Pass a provider (claude, openai, copilot, cursor, gemini, ...) to show a card for just that provider. This command only reports real connected-provider usage windows and reset times."
             }
-            "usage" => {
-                "/usage\nFetch and display usage limits for your connected Rayu account."
-            }
+            "usage" => "/usage\nFetch and display usage limits for your connected Rayu account.",
             "rayu" => {
                 "/login rayu\nSign in to your Rayu account in the browser and connect Rayu hosted models with a live catalog.\n\n/account rayu status\nShow the signed-in account, plan, and remaining credits.\n\n/account rayu manage\nOpen your Rayu dashboard in the browser.\n\n/account rayu logout\nClear the local Rayu session and caches."
             }

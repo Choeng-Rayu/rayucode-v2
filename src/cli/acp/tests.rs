@@ -547,7 +547,10 @@ fn legacy_models_catalog_is_emitted_alongside_config_options() {
     assert!(result["configOptions"].is_array());
     assert_eq!(result["models"]["currentModelId"], "deepseek-v4-flash");
     assert_eq!(result["modes"]["currentModeId"], "default");
-    assert_eq!(result["modes"]["availableModes"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        result["modes"]["availableModes"].as_array().unwrap().len(),
+        5
+    );
     let ids: Vec<&str> = result["models"]["availableModels"]
         .as_array()
         .unwrap()
@@ -664,14 +667,29 @@ fn initialize_advertises_full_session_mcp_and_auth_capabilities() {
 fn mode_parser_handles_canonical_ids_and_ide_aliases() {
     assert_eq!(parse_acp_mode("default"), Some(PermissionMode::Default));
     assert_eq!(parse_acp_mode("ask"), Some(PermissionMode::Default));
-    assert_eq!(parse_acp_mode("accept_edits"), Some(PermissionMode::AcceptEdits));
-    assert_eq!(parse_acp_mode("acceptEdits"), Some(PermissionMode::AcceptEdits));
+    assert_eq!(
+        parse_acp_mode("accept_edits"),
+        Some(PermissionMode::AcceptEdits)
+    );
+    assert_eq!(
+        parse_acp_mode("acceptEdits"),
+        Some(PermissionMode::AcceptEdits)
+    );
     assert_eq!(parse_acp_mode("code"), Some(PermissionMode::AcceptEdits));
     assert_eq!(parse_acp_mode("plan"), Some(PermissionMode::Plan));
     assert_eq!(parse_acp_mode("architect"), Some(PermissionMode::Plan));
-    assert_eq!(parse_acp_mode("full_manage"), Some(PermissionMode::FullManage));
-    assert_eq!(parse_acp_mode("bypassPermissions"), Some(PermissionMode::FullManage));
-    assert_eq!(parse_acp_mode("orchestrator"), Some(PermissionMode::Orchestrator));
+    assert_eq!(
+        parse_acp_mode("full_manage"),
+        Some(PermissionMode::FullManage)
+    );
+    assert_eq!(
+        parse_acp_mode("bypassPermissions"),
+        Some(PermissionMode::FullManage)
+    );
+    assert_eq!(
+        parse_acp_mode("orchestrator"),
+        Some(PermissionMode::Orchestrator)
+    );
     assert_eq!(parse_acp_mode("unknown-mode"), None);
 }
 
@@ -720,7 +738,10 @@ fn permission_request_builder_and_decision_parser_cover_all_outcomes() {
         })),
         PermissionDecision::Deny
     );
-    assert_eq!(parse_permission_decision(&json!({})), PermissionDecision::Deny);
+    assert_eq!(
+        parse_permission_decision(&json!({})),
+        PermissionDecision::Deny
+    );
 }
 
 #[test]
@@ -762,7 +783,10 @@ fn event_mapper_emits_thoughts_plans_bash_progress_diffs_and_locations() {
     });
     assert_eq!(bash_progress[0]["sessionUpdate"], "tool_call_update");
     assert_eq!(bash_progress[0]["toolCallId"], "call_bash");
-    assert_eq!(bash_progress[0]["content"][0]["content"]["text"], "running tests");
+    assert_eq!(
+        bash_progress[0]["content"][0]["content"]["text"],
+        "running tests"
+    );
 
     mapper.map_event(ServerEvent::ToolStart {
         id: "edit_1".to_string(),
@@ -794,9 +818,15 @@ fn event_mapper_emits_thoughts_plans_bash_progress_diffs_and_locations() {
     assert_eq!(done[0]["content"][0]["path"], "/repo/src/lib.rs");
     assert_eq!(done[0]["content"][0]["oldText"], "foo");
     assert_eq!(done[0]["content"][0]["newText"], "bar");
-    assert_eq!(done[0]["content"][1]["content"]["text"], "Updated src/lib.rs");
+    assert_eq!(
+        done[0]["content"][1]["content"]["text"],
+        "Updated src/lib.rs"
+    );
 
-    assert_eq!(tool_title("mcp__github__create_issue"), "MCP: github/create_issue");
+    assert_eq!(
+        tool_title("mcp__github__create_issue"),
+        "MCP: github/create_issue"
+    );
     assert_eq!(tool_kind("todo_write"), "think");
     assert_eq!(tool_kind("todowrite"), "think");
     assert!(is_todo_tool_done("todo", "[]"));
@@ -837,19 +867,30 @@ fn mcp_servers_parser_supports_stdio_http_sse_and_kv_formats() {
     assert_eq!(parsed[0].name, "local-fs");
     assert!(parsed[0].config.is_stdio());
     assert!(!parsed[0].config.shared);
-    assert_eq!(parsed[0].config.env.get("ROOT").map(String::as_str), Some("/tmp"));
+    assert_eq!(
+        parsed[0].config.env.get("ROOT").map(String::as_str),
+        Some("/tmp")
+    );
 
     assert_eq!(parsed[1].name, "remote-api");
     assert!(parsed[1].config.is_remote());
     assert_eq!(
-        parsed[1].config.headers.get("Authorization").map(String::as_str),
+        parsed[1]
+            .config
+            .headers
+            .get("Authorization")
+            .map(String::as_str),
         Some("Bearer tok")
     );
 
     assert_eq!(parsed[2].name, "legacy-sse");
     assert!(parsed[2].config.is_remote());
     assert_eq!(
-        parsed[2].config.headers.get("X-Api-Key").map(String::as_str),
+        parsed[2]
+            .config
+            .headers
+            .get("X-Api-Key")
+            .map(String::as_str),
         Some("secret")
     );
 
@@ -1011,9 +1052,15 @@ async fn bidirectional_permission_prompt_set_mode_and_streaming_end_to_end() {
             panic!("expected SetPermissionMode, got {line}");
         };
         assert_eq!(mode, PermissionMode::AcceptEdits);
-        w.write_all(format!("{}\n", serde_json::to_string(&ServerEvent::Ack { id }).unwrap()).as_bytes())
-            .await
-            .unwrap();
+        w.write_all(
+            format!(
+                "{}\n",
+                serde_json::to_string(&ServerEvent::Ack { id }).unwrap()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
 
         // 2. Expect Message
         line.clear();
@@ -1078,10 +1125,13 @@ async fn bidirectional_permission_prompt_set_mode_and_streaming_end_to_end() {
     let mut client_reader = BufReader::new(client_in);
     let read_msg = async |reader: &mut BufReader<tokio::io::DuplexStream>| -> Value {
         let mut line = String::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_line(&mut line))
-            .await
-            .expect("client read timeout")
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("client read timeout")
+        .unwrap();
         serde_json::from_str(&line).unwrap()
     };
 
@@ -1122,10 +1172,19 @@ async fn bidirectional_permission_prompt_set_mode_and_streaming_end_to_end() {
     assert_eq!(mode_resp["id"], 2);
     assert_eq!(mode_resp["result"], json!({}));
     let mode_notif = read_msg(&mut client_reader).await;
-    assert_eq!(mode_notif["params"]["update"]["sessionUpdate"], "current_mode_update");
-    assert_eq!(mode_notif["params"]["update"]["currentModeId"], "accept_edits");
+    assert_eq!(
+        mode_notif["params"]["update"]["sessionUpdate"],
+        "current_mode_update"
+    );
+    assert_eq!(
+        mode_notif["params"]["update"]["currentModeId"],
+        "accept_edits"
+    );
     let cfg_notif = read_msg(&mut client_reader).await;
-    assert_eq!(cfg_notif["params"]["update"]["sessionUpdate"], "config_option_update");
+    assert_eq!(
+        cfg_notif["params"]["update"]["sessionUpdate"],
+        "config_option_update"
+    );
 
     // Step 3: session/prompt -> verify thought, permission request round-trip, text, end_turn
     let prompt_req = json!({
@@ -1186,7 +1245,10 @@ async fn bidirectional_permission_prompt_set_mode_and_streaming_end_to_end() {
     assert!(saw_thought, "expected agent_thought_chunk");
     assert!(saw_perm_request, "expected session/request_permission");
     assert!(saw_text, "expected agent_message_chunk");
-    assert!(saw_rayu_ext, "expected _rayu/server_event in extended profile");
+    assert!(
+        saw_rayu_ext,
+        "expected _rayu/server_event in extended profile"
+    );
 
     drop(client_out);
     daemon_task.await.unwrap();
@@ -1346,10 +1408,16 @@ async fn session_cancel_immediately_unblocks_pending_permission_with_deny() {
                 Request::Cancel { .. } => {
                     saw_cancel = true;
                 }
-                other => panic!("unexpected daemon request: {}", serde_json::to_string(&other).unwrap()),
+                other => panic!(
+                    "unexpected daemon request: {}",
+                    serde_json::to_string(&other).unwrap()
+                ),
             }
         }
-        for ev in [ServerEvent::Interrupted, ServerEvent::Done { id: prompt_id }] {
+        for ev in [
+            ServerEvent::Interrupted,
+            ServerEvent::Done { id: prompt_id },
+        ] {
             sw.write_all(format!("{}\n", serde_json::to_string(&ev).unwrap()).as_bytes())
                 .await
                 .unwrap();
@@ -1359,10 +1427,13 @@ async fn session_cancel_immediately_unblocks_pending_permission_with_deny() {
     let mut client_reader = BufReader::new(client_in);
     let read_msg = async |reader: &mut BufReader<tokio::io::DuplexStream>| -> Value {
         let mut line = String::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_line(&mut line))
-            .await
-            .expect("client read timeout")
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("client read timeout")
+        .unwrap();
         serde_json::from_str(&line).unwrap()
     };
 

@@ -620,6 +620,7 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_system_prompt_split_with_capabilities_and_snapshots(
     skill_prompt: Option<&str>,
     available_skills: &[SkillInfo],
@@ -812,9 +813,7 @@ fn current_shell_label() -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        std::env::var("SHELL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        std::env::var("SHELL").ok().filter(|v| !v.trim().is_empty())
     }
 }
 

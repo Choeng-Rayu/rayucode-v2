@@ -57,10 +57,9 @@ async fn post_send_message(
         .await
         .map_err(|_| anyhow::anyhow!("Telegram API sendMessage request failed"))?;
     let status = resp.status();
-    let body: TelegramResponse<serde_json::Value> = resp
-        .json()
-        .await
-        .map_err(|_| anyhow::anyhow!("Telegram API sendMessage returned invalid JSON ({status})"))?;
+    let body: TelegramResponse<serde_json::Value> = resp.json().await.map_err(|_| {
+        anyhow::anyhow!("Telegram API sendMessage returned invalid JSON ({status})")
+    })?;
     Ok((status, body))
 }
 
@@ -92,7 +91,8 @@ pub async fn send_message(
                 "text": text,
                 "disable_web_page_preview": true,
             });
-            let (plain_status, plain_body) = post_send_message(client, &url, &plain_payload).await?;
+            let (plain_status, plain_body) =
+                post_send_message(client, &url, &plain_payload).await?;
             if !plain_body.ok {
                 anyhow::bail!(
                     "Telegram API error ({}): {}",

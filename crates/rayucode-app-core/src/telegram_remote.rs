@@ -192,14 +192,7 @@ pub fn qr_svg_path(data: &str) -> Option<(usize, String)> {
                 }
                 let run = x - start;
                 use std::fmt::Write;
-                let _ = write!(
-                    d,
-                    "M{} {}h{}v1h-{}z",
-                    start + QUIET,
-                    y + QUIET,
-                    run,
-                    run
-                );
+                let _ = write!(d, "M{} {}h{}v1h-{}z", start + QUIET, y + QUIET, run, run);
             } else {
                 x += 1;
             }
@@ -501,10 +494,7 @@ pub async fn send_ping() -> Result<(String, i64, i64)> {
         .as_deref()
         .map(|id| format!("\nDriving session: {id}"))
         .unwrap_or_default();
-    let text = format!(
-        "RayuCode host ping OK · @{}{session_note}",
-        link.username
-    );
+    let text = format!("RayuCode host ping OK · @{}{session_note}", link.username);
     let message_id = transport.send(chat_id, &text, None).await?;
     Ok((link.username, chat_id, message_id))
 }
@@ -586,7 +576,9 @@ mod tests {
         assert!(replace(None, Some(&link)).unwrap());
 
         let long_session = format!("sess_{}", "a".repeat(80));
-        assert!(rayucode_base::telegram::remote::is_valid_session_id(&long_session));
+        assert!(rayucode_base::telegram::remote::is_valid_session_id(
+            &long_session
+        ));
 
         let issued = ticket(&long_session, link.generation);
         // Wrong session consumes/rejects.
@@ -596,7 +588,10 @@ mod tests {
         // Fresh ticket succeeds once, then replay fails.
         let issued2 = ticket(&long_session, link.generation);
         let mut reminder = Some(issued2.clone());
-        assert_eq!(take_ticket(&mut reminder, &long_session).unwrap(), Some(link.generation));
+        assert_eq!(
+            take_ticket(&mut reminder, &long_session).unwrap(),
+            Some(link.generation)
+        );
         assert!(reminder.is_none());
 
         let mut replay = Some(issued2);

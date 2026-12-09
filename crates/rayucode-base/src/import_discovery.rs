@@ -5,16 +5,15 @@
 #[path = "import_discovery_antigravity.rs"]
 mod antigravity;
 
-pub(crate) use antigravity::{antigravity_meta_for, find_antigravity_transcript};
 pub use antigravity::load_antigravity_external_records;
+pub(crate) use antigravity::{antigravity_meta_for, find_antigravity_transcript};
 
 use crate::import::{
     count_visible_user_turns, import_antigravity_session_from_path_with_options,
-    import_codex_session_from_path,
-    import_codex_session_from_path_with_options, import_cursor_session_from_path,
-    import_cursor_session_from_path_with_options, import_opencode_session_from_path,
-    import_opencode_session_from_path_with_options, import_pi_session,
-    import_pi_session_with_options, import_session_from_file,
+    import_codex_session_from_path, import_codex_session_from_path_with_options,
+    import_cursor_session_from_path, import_cursor_session_from_path_with_options,
+    import_opencode_session_from_path, import_opencode_session_from_path_with_options,
+    import_pi_session, import_pi_session_with_options, import_session_from_file,
     import_session_from_file_with_options, list_claude_code_sessions_lazy,
 };
 use crate::session::Session;
@@ -79,8 +78,7 @@ pub fn api_default_source_filter(sources: Option<&[String]>) -> Vec<String> {
     for source in ALL_EXTERNAL_SOURCES {
         let opt_in = OPT_IN_EXTERNAL_SOURCES.contains(source);
         let named = filter.iter().any(|token| {
-            expand_source_token(token).contains(source)
-                && !token.trim().eq_ignore_ascii_case("all")
+            expand_source_token(token).contains(source) && !token.trim().eq_ignore_ascii_case("all")
         });
         if !opt_in || named {
             out.push((*source).to_string());
@@ -117,8 +115,10 @@ impl DiscoveryRoots {
             claude_projects_dir: crate::storage::user_home_path(".claude/projects").ok(),
             claude_desktop_sessions_dir: default_claude_desktop_sessions_dir(),
             codex_sessions_dir: crate::storage::user_home_path(".codex/sessions").ok(),
-            codex_global_state_path: crate::storage::user_home_path(".codex/.codex-global-state.json")
-                .ok(),
+            codex_global_state_path: crate::storage::user_home_path(
+                ".codex/.codex-global-state.json",
+            )
+            .ok(),
             cursor_projects_dir: crate::storage::user_home_path(".cursor/projects").ok(),
             opencode_sessions_dir: crate::storage::user_home_path(
                 ".local/share/opencode/storage/session",
@@ -159,10 +159,8 @@ pub fn default_claude_desktop_sessions_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if crate::storage::running_with_sandboxed_home() {
-            return crate::storage::user_home_path(
-                "AppData/Roaming/Claude/claude-code-sessions",
-            )
-            .ok();
+            return crate::storage::user_home_path("AppData/Roaming/Claude/claude-code-sessions")
+                .ok();
         }
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
@@ -428,9 +426,10 @@ pub fn list_external_sessions_with_roots(
                 discover_codex_sessions(roots, scan_limit, want_codex, want_codex_desktop)
             })
         });
-        let cursor = want_cursor.then(|| scope.spawn(move || discover_cursor_sessions(roots, scan_limit)));
-        let opencode =
-            want_opencode.then(|| scope.spawn(move || discover_opencode_sessions(roots, scan_limit)));
+        let cursor =
+            want_cursor.then(|| scope.spawn(move || discover_cursor_sessions(roots, scan_limit)));
+        let opencode = want_opencode
+            .then(|| scope.spawn(move || discover_opencode_sessions(roots, scan_limit)));
         let pi = want_pi.then(|| scope.spawn(move || discover_pi_sessions(roots, scan_limit)));
         let antigravity = want_antigravity.then(|| {
             scope.spawn(move || {
@@ -439,7 +438,10 @@ pub fn list_external_sessions_with_roots(
         });
 
         let mut out = Vec::new();
-        for handle in [claude, codex, cursor, opencode, pi, antigravity].into_iter().flatten() {
+        for handle in [claude, codex, cursor, opencode, pi, antigravity]
+            .into_iter()
+            .flatten()
+        {
             if let Ok(found) = handle.join() {
                 out.extend(found);
             }
@@ -539,7 +541,9 @@ fn list_external_projects_for_sources_with_roots(
         entry.latest_updated_at_ms = Some(
             entry
                 .latest_updated_at_ms
-                .map_or(session.updated_at_ms, |prev| prev.max(session.updated_at_ms)),
+                .map_or(session.updated_at_ms, |prev| {
+                    prev.max(session.updated_at_ms)
+                }),
         );
         if entry.working_dir.is_none() && session.working_dir.is_some() {
             entry.working_dir = session.working_dir.clone();
@@ -669,7 +673,11 @@ pub fn merge_with_native_sessions(
     merged.sort_by(|a, b| {
         b.saved
             .cmp(&a.saved)
-            .then_with(|| b.updated_at_ms.unwrap_or(0).cmp(&a.updated_at_ms.unwrap_or(0)))
+            .then_with(|| {
+                b.updated_at_ms
+                    .unwrap_or(0)
+                    .cmp(&a.updated_at_ms.unwrap_or(0))
+            })
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
 
@@ -1032,7 +1040,8 @@ fn resolve_item_summary(
                     }
                 }
                 "antigravity" => {
-                    let meta = antigravity_meta_for(&roots.antigravity_dirs, path, external_session_id);
+                    let meta =
+                        antigravity_meta_for(&roots.antigravity_dirs, path, external_session_id);
                     let updated_at_ms = meta
                         .updated_at
                         .map(|dt| dt.timestamp_millis())
@@ -1520,11 +1529,7 @@ impl CodexDesktopState {
             .and_then(|v| v.as_object())
         {
             for (root_path, label_val) in label_map {
-                if let Some(label) = label_val
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(label) = label_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     labels.insert(normalize_path_key(root_path), label.to_string());
                 }
             }
@@ -1574,16 +1579,13 @@ impl CodexDesktopState {
                     .map(str::to_string);
                 if let Some(roots_arr) = obj.get("rootPaths").and_then(|v| v.as_array()) {
                     for root_item in roots_arr {
-                        if let Some(raw) = root_item
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                        if let Some(raw) =
+                            root_item.as_str().map(str::trim).filter(|s| !s.is_empty())
                         {
                             let norm = normalize_path_key(raw);
                             if seen_roots.insert(norm.clone()) {
-                                let label = project_label
-                                    .clone()
-                                    .or_else(|| labels.get(&norm).cloned());
+                                let label =
+                                    project_label.clone().or_else(|| labels.get(&norm).cloned());
                                 state.workspace_roots.push((raw.to_string(), norm, label));
                             }
                         }
@@ -1599,10 +1601,7 @@ impl CodexDesktopState {
                 .or_else(|| titles_val.as_object());
             if let Some(map) = titles_obj {
                 for (thread_id, title_val) in map {
-                    if let Some(title) = title_val
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    if let Some(title) = title_val.as_str().map(str::trim).filter(|s| !s.is_empty())
                     {
                         state
                             .thread_titles
@@ -2046,8 +2045,9 @@ fn read_pi_session_summary(path: &Path) -> Option<ExternalSessionSummary> {
         if message.get("role").and_then(|v| v.as_str()) != Some("user") {
             continue;
         }
-        let text =
-            extract_text_from_json_value(message.get("content").unwrap_or(&serde_json::Value::Null));
+        let text = extract_text_from_json_value(
+            message.get("content").unwrap_or(&serde_json::Value::Null),
+        );
         if !text.trim().is_empty() {
             title = Some(truncate_title_text(&text, 72));
             break;
@@ -2403,15 +2403,21 @@ mod tests {
 
         let discovered = list_external_sessions_with_roots(&roots, 50, None);
         assert_eq!(discovered.len(), 3);
-        assert!(discovered
-            .iter()
-            .any(|s| s.source == "cursor" && s.title == "Hello Cursor"));
-        assert!(discovered
-            .iter()
-            .any(|s| s.source == "opencode" && s.title == "OpenCode refactor"));
-        assert!(discovered
-            .iter()
-            .any(|s| s.source == "pi" && s.title == "Check pi logs"));
+        assert!(
+            discovered
+                .iter()
+                .any(|s| s.source == "cursor" && s.title == "Hello Cursor")
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|s| s.source == "opencode" && s.title == "OpenCode refactor")
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|s| s.source == "pi" && s.title == "Check pi logs")
+        );
     }
 
     #[test]
@@ -2646,6 +2652,9 @@ mod tests {
         );
         assert_eq!(imported.sessions.len(), 1);
         assert!(imported.skipped.is_empty());
-        assert_eq!(imported.sessions[0].session.id, "imported_codex_codex-zst-7");
+        assert_eq!(
+            imported.sessions[0].session.id,
+            "imported_codex_codex-zst-7"
+        );
     }
 }

@@ -3375,7 +3375,10 @@ fn skill_auto_activation_injects_once_and_respects_explicit_skills() {
     assert_eq!(count(&agent, "Auto-activated skill: `free-port`"), 1);
 
     // All of this lives in the transcript; the cached prefix is unchanged.
-    assert_eq!(agent.build_system_prompt_split(None).static_part, prompt_before);
+    assert_eq!(
+        agent.build_system_prompt_split(None).static_part,
+        prompt_before
+    );
 }
 
 #[test]
@@ -3408,7 +3411,11 @@ fn skill_auto_activation_suggest_mode_and_off_mode() {
     let mut agent = new_agent();
     agent.maybe_auto_activate_skill("address already in use on port 3000");
     let texts = transcript_texts(&agent);
-    assert!(texts.iter().any(|t| t.contains("Suggested skill: `free-port`")));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Suggested skill: `free-port`"))
+    );
     assert!(!texts.iter().any(|t| t.contains("Body of free-port.")));
 
     crate::env::set_var("RAYU_SKILLS_AUTO_ACTIVATE", "off");

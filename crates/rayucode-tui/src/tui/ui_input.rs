@@ -1325,7 +1325,10 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         app.is_processing() || has_build_progress,
     );
     let line = if line.width() == 0 && !app.is_processing() && !has_build_progress {
-        Line::styled("Rayu ready enjoy your coding bro", Style::default().fg(dim_color()))
+        Line::styled(
+            "Rayu ready enjoy your coding bro",
+            Style::default().fg(dim_color()),
+        )
     } else {
         line
     };
@@ -1773,20 +1776,22 @@ fn strip_inline_markdown_tokens(input: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         // Skip markdown images ![alt](url) -> alt
-        if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
-            if let Some((label, next_i)) = parse_md_link(&chars, i + 1) {
-                out.push_str(&label);
-                i = next_i;
-                continue;
-            }
+        if chars[i] == '!'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '['
+            && let Some((label, next_i)) = parse_md_link(&chars, i + 1)
+        {
+            out.push_str(&label);
+            i = next_i;
+            continue;
         }
         // Convert markdown links [label](url) -> label
-        if chars[i] == '[' {
-            if let Some((label, next_i)) = parse_md_link(&chars, i) {
-                out.push_str(&label);
-                i = next_i;
-                continue;
-            }
+        if chars[i] == '['
+            && let Some((label, next_i)) = parse_md_link(&chars, i)
+        {
+            out.push_str(&label);
+            i = next_i;
+            continue;
         }
         // Strip formatting delimiters **, ~~, *, `
         if chars[i] == '*' || chars[i] == '`' || chars[i] == '~' {
@@ -1894,7 +1899,13 @@ fn pop_message_callout_lines(app: &dyn TuiState, width: u16) -> Vec<Line<'static
     let mut out: Vec<Line<'static>> = Vec::new();
 
     // Title row (bold primary text + optional queue counter)
-    if let Some(title) = callout.message.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(title) = callout
+        .message
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let counter = if callout.total_unseen > 1 {
             format!("  (1/{})", callout.total_unseen)
         } else {
@@ -1923,7 +1934,11 @@ fn pop_message_callout_lines(app: &dyn TuiState, width: u16) -> Vec<Line<'static
         wrapped_body.extend(wrap_plain_text(&paragraph, content_width));
     }
     let truncated = wrapped_body.len() > MAX_INLINE_BODY_LINES;
-    for (idx, line_text) in wrapped_body.into_iter().take(MAX_INLINE_BODY_LINES).enumerate() {
+    for (idx, line_text) in wrapped_body
+        .into_iter()
+        .take(MAX_INLINE_BODY_LINES)
+        .enumerate()
+    {
         let rendered = if truncated && idx == MAX_INLINE_BODY_LINES - 1 {
             let ellipsized = if line_text.ends_with('…') {
                 line_text
@@ -2209,9 +2224,8 @@ fn overscroll_fit_facts_with_activity(
         return overscroll_fit_facts(facts, max_width).0;
     }
 
-    let span_width = |spans: &[Span<'static>]| -> usize {
-        spans.iter().map(|s| s.content.width()).sum()
-    };
+    let span_width =
+        |spans: &[Span<'static>]| -> usize { spans.iter().map(|s| s.content.width()).sum() };
     let sep = || Span::styled(" │ ", Style::default().fg(rgb(90, 90, 105)));
     const SEP_W: usize = 3;
 
@@ -2952,18 +2966,15 @@ fn permission_mode_border_color(mode: crate::protocol::PermissionMode) -> Color 
 
 fn permission_mode_footer_label(mode: crate::protocol::PermissionMode) -> (&'static str, Style) {
     match mode {
-        crate::protocol::PermissionMode::FullManage => (
-            "» Full Manage",
-            Style::default().fg(dim_color()),
-        ),
-        crate::protocol::PermissionMode::Plan => (
-            "⏸ Plan Mode",
-            Style::default().fg(rgb(90, 195, 220)).bold(),
-        ),
-        crate::protocol::PermissionMode::Default => (
-            "Ask",
-            Style::default().fg(rgb(255, 193, 7)).bold(),
-        ),
+        crate::protocol::PermissionMode::FullManage => {
+            ("» Full Manage", Style::default().fg(dim_color()))
+        }
+        crate::protocol::PermissionMode::Plan => {
+            ("⏸ Plan Mode", Style::default().fg(rgb(90, 195, 220)).bold())
+        }
+        crate::protocol::PermissionMode::Default => {
+            ("Ask", Style::default().fg(rgb(255, 193, 7)).bold())
+        }
         crate::protocol::PermissionMode::AcceptEdits => (
             "⏵⏵ Auto-edit",
             Style::default().fg(rgb(110, 210, 140)).bold(),
@@ -3140,8 +3151,10 @@ fn composer_top_rule(
                 (m_budget, b_budget)
             };
 
-            let model_label =
-                rayucode_tui_render::truncate_line_with_ellipsis_to_width(&model_full, model_budget);
+            let model_label = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+                &model_full,
+                model_budget,
+            );
             let Some(badge) = fit_session_badge_span(&title_text, badge_budget) else {
                 return composer_top_rule(model, None, width, border);
             };
@@ -3825,10 +3838,7 @@ fn wrap_input_text_with_ghost<'a>(
                     rgb(255, 193, 7)
                 };
                 Style::default().fg(color).bold()
-            } else if mention_ranges
-                .iter()
-                .any(|range| range.contains(&position))
-            {
+            } else if mention_ranges.iter().any(|range| range.contains(&position)) {
                 Style::default().fg(rgb(130, 210, 170)).bold()
             } else {
                 Style::default()

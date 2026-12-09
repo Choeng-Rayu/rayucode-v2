@@ -252,10 +252,7 @@ fn resolve_session_working_dir(
 }
 
 fn member_is_active(member: &SwarmMemberStatus) -> bool {
-    if matches!(
-        member.status.as_str(),
-        "running" | "streaming" | "thinking"
-    ) {
+    if matches!(member.status.as_str(), "running" | "streaming" | "thinking") {
         return true;
     }
     member.runtime.live_status.as_ref().is_some_and(|live| {
@@ -516,7 +513,10 @@ fn project_await_watcher(
     } else {
         format!("{subject} ({})", state.target_status.join("/"))
     };
-    let progress_label = Some(format!("timeout in {}", format_compact_duration(remaining_secs)));
+    let progress_label = Some(format!(
+        "timeout in {}",
+        format_compact_duration(remaining_secs)
+    ));
     let owner_label = owner_labels.get(&state.session_id).cloned().or_else(|| {
         (!state.session_id.is_empty())
             .then(|| state.session_id[..8.min(state.session_id.len())].to_string())
@@ -672,7 +672,9 @@ async fn load_ambient_and_reminder_runners(
     let show_ambient = ambient_enabled || matches!(state.status, AmbientStatus::Running { .. });
     if show_ambient {
         let (status, detail, next_run_secs) = match &state.status {
-            AmbientStatus::Running { detail } => ("running".to_string(), Some(detail.clone()), None),
+            AmbientStatus::Running { detail } => {
+                ("running".to_string(), Some(detail.clone()), None)
+            }
             AmbientStatus::Scheduled { next_wake } => {
                 let secs = (*next_wake - now).num_seconds().max(0) as u64;
                 (
@@ -719,7 +721,9 @@ async fn load_ambient_and_reminder_runners(
             match (project_root, item.working_dir.as_deref()) {
                 (Some(expected), Some(dir)) => canonical_project_root(Path::new(dir)) == expected,
                 (None, _) => true,
-                (Some(_), None) => item.target.is_direct_delivery() && project_session_ids.is_empty(),
+                (Some(_), None) => {
+                    item.target.is_direct_delivery() && project_session_ids.is_empty()
+                }
             }
         })
         .collect();
@@ -737,9 +741,7 @@ async fn load_ambient_and_reminder_runners(
             ScheduleTarget::Session { session_id }
             | ScheduleTarget::TodoReview { session_id, .. } => Some(session_id.clone()),
             ScheduleTarget::Spawn { parent_session_id } => Some(parent_session_id.clone()),
-            ScheduleTarget::Ambient | ScheduleTarget::Standalone => {
-                item.last_session_id.clone()
-            }
+            ScheduleTarget::Ambient | ScheduleTarget::Standalone => item.last_session_id.clone(),
         };
         items.push(AutonomousRunnerItem {
             id: item.id,
@@ -841,10 +843,7 @@ pub(super) async fn build_snapshot(
     for sid in candidate_ids {
         let is_caller = caller_session_id == Some(sid.as_str());
         let same_swarm = caller_swarm_id.is_some()
-            && members_map
-                .get(&sid)
-                .and_then(|m| m.swarm_id.as_ref())
-                == caller_swarm_id.as_ref();
+            && members_map.get(&sid).and_then(|m| m.swarm_id.as_ref()) == caller_swarm_id.as_ref();
         let matches = if is_caller || same_swarm {
             true
         } else if let Some(ref expected_root) = project_root_path {
@@ -930,9 +929,7 @@ pub(super) async fn build_snapshot(
     swarm_plans.sort_by(|a, b| {
         let a_own = caller_swarm_id.as_deref() == Some(a.swarm_id.as_str());
         let b_own = caller_swarm_id.as_deref() == Some(b.swarm_id.as_str());
-        b_own
-            .cmp(&a_own)
-            .then_with(|| a.swarm_id.cmp(&b.swarm_id))
+        b_own.cmp(&a_own).then_with(|| a.swarm_id.cmp(&b.swarm_id))
     });
 
     // Hydrate background tasks from disk/in-memory manager + project await watchers.
@@ -1009,7 +1006,10 @@ pub(super) async fn build_snapshot(
     );
 
     let all_members_iter = my_swarm_members.iter().chain(peer_sessions.iter());
-    let active_member_count = all_members_iter.clone().filter(|m| member_is_active(m)).count();
+    let active_member_count = all_members_iter
+        .clone()
+        .filter(|m| member_is_active(m))
+        .count();
     let active_subagent_count = subagents.iter().filter(|s| s.status == "running").count();
     let active_agents = active_member_count + active_subagent_count;
     let total_agents = my_swarm_members.len() + peer_sessions.len() + subagents.len();
@@ -1024,7 +1024,12 @@ pub(super) async fn build_snapshot(
         .count();
     let active_runners = runners
         .iter()
-        .filter(|r| matches!(r.status.as_str(), "running" | "cancel requested" | "overdue"))
+        .filter(|r| {
+            matches!(
+                r.status.as_str(),
+                "running" | "cancel requested" | "overdue"
+            )
+        })
         .count();
 
     let attentions: Vec<_> = all_members_iter
@@ -1325,7 +1330,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_without_working_dir_falls_back_to_session_stub_and_repo_q_does_not_leak_into_repo_r() {
+    async fn task_without_working_dir_falls_back_to_session_stub_and_repo_q_does_not_leak_into_repo_r()
+     {
         let _env_lock = crate::storage::lock_test_env();
         let temp_home = tempfile::tempdir().expect("home dir");
         let prev_home = std::env::var_os("RAYU_HOME");
@@ -1362,8 +1368,8 @@ mod tests {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let make_status = |task_id: &str, session_id: &str, working_dir: Option<String>| {
-            TaskStatusFile {
+        let make_status =
+            |task_id: &str, session_id: &str, working_dir: Option<String>| TaskStatusFile {
                 task_id: task_id.to_string(),
                 tool_name: "bash".to_string(),
                 display_name: Some("cargo test".to_string()),
@@ -1384,8 +1390,7 @@ mod tests {
                 event_history: Vec::new(),
                 stall_wake_seconds: None,
                 working_dir,
-            }
-        };
+            };
 
         std::fs::write(
             &status_r_path,
@@ -1418,11 +1423,17 @@ mod tests {
 
         let snapshot = build_snapshot(&ctx, Some("caller-r"), None).await;
         assert!(
-            snapshot.background_tasks.iter().any(|t| t.task_id == task_r),
+            snapshot
+                .background_tasks
+                .iter()
+                .any(|t| t.task_id == task_r),
             "task with working_dir=None must fall back to session stub working_dir for repo R"
         );
         assert!(
-            !snapshot.background_tasks.iter().any(|t| t.task_id == task_q),
+            !snapshot
+                .background_tasks
+                .iter()
+                .any(|t| t.task_id == task_q),
             "task from repo Q must never leak into repo R's ProjectActivitySnapshot"
         );
 
@@ -1471,7 +1482,10 @@ mod tests {
 
         super::super::live_status::set_compacting(sid, false);
         let after = build_snapshot(&ctx, Some(sid), None).await;
-        assert_ne!(after.summary.active_runtime_note.as_deref(), Some("compacting"));
+        assert_ne!(
+            after.summary.active_runtime_note.as_deref(),
+            Some("compacting")
+        );
         super::super::live_status::forget(sid);
     }
 }

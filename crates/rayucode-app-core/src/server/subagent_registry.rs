@@ -653,10 +653,8 @@ mod tests {
 
         // Strictly past BUS_ONLY_STALE_TTL after last heartbeat -> transitions out
         // of "running" (no longer inflates active_agents) and enters retention.
-        let stale = list_for_parents_at(
-            &parents,
-            t_hb + BUS_ONLY_STALE_TTL + Duration::from_secs(5),
-        );
+        let stale =
+            list_for_parents_at(&parents, t_hb + BUS_ONLY_STALE_TTL + Duration::from_secs(5));
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].status, "completed");
 

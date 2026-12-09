@@ -324,14 +324,14 @@ async fn list_external_sessions_cached(
         let cache =
             EXTERNAL_SESSIONS_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
         if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= EXTERNAL_SESSIONS_CACHE_MAX && !guard.contains_key(&key) {
-                if let Some(oldest_key) = guard
+            if guard.len() >= EXTERNAL_SESSIONS_CACHE_MAX
+                && !guard.contains_key(&key)
+                && let Some(oldest_key) = guard
                     .iter()
                     .min_by_key(|(_, v)| v.fetched_at)
                     .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
+            {
+                guard.remove(&oldest_key);
             }
             guard.insert(
                 key,
@@ -507,8 +507,7 @@ pub(crate) fn single_instance_lock(api_socket: &std::path::Path) -> Result<Optio
         let locked_meta = file.metadata()?;
         match std::fs::metadata(&path) {
             Ok(path_meta)
-                if path_meta.dev() == locked_meta.dev()
-                    && path_meta.ino() == locked_meta.ino() =>
+                if path_meta.dev() == locked_meta.dev() && path_meta.ino() == locked_meta.ino() =>
             {
                 let _ = file.set_len(0);
                 let _ = file.seek(SeekFrom::Start(0));
@@ -578,12 +577,7 @@ impl Drop for WindowsBridgePidFile {
 }
 
 pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<()> {
-    run_bridge_with_watchdog(
-        api_socket,
-        legacy_socket,
-        std::time::Duration::from_secs(2),
-    )
-    .await
+    run_bridge_with_watchdog(api_socket, legacy_socket, std::time::Duration::from_secs(2)).await
 }
 
 async fn run_bridge_with_watchdog(
@@ -956,8 +950,9 @@ where
                     .map(str::to_string),
             )
             .chain(
-                persistent_control_stream_supported
-                    .then(|| rayucode_harness_api::PERSISTENT_CONTROL_STREAM_CAPABILITY.to_string()),
+                persistent_control_stream_supported.then(|| {
+                    rayucode_harness_api::PERSISTENT_CONTROL_STREAM_CAPABILITY.to_string()
+                }),
             )
             .chain(
                 history_pagination_supported
@@ -2058,7 +2053,7 @@ mod fragmented_reply_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn hello_serves_fresh_cached_capabilities_without_redialing_and_invalidates_on_socket_replace()
-    {
+     {
         let path = std::env::temp_dir().join(format!(
             "rayu-caps-fast-{}-{}.sock",
             std::process::id(),

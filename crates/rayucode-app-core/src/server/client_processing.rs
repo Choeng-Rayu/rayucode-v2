@@ -443,34 +443,35 @@ pub(super) async fn start_processing_message(
         // `catch_unwind` so each wrapper holds a pointer instead of duplicating
         // the large provider-loop state machine on a 2 MiB Tokio worker stack.
         let turn_lease_ref = &turn_lease;
-        let inner_turn: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> =
-            if telegram_generation.is_some() {
-                Box::pin(async move {
-                    let mut guard = agent.lock().await;
-                    super::process_reserved_message_streaming_mpsc(
-                        &mut guard,
-                        turn_lease_ref,
-                        &content,
-                        images,
-                        system_reminder,
-                        event_tx,
-                    )
-                    .await
-                })
-            } else {
-                Box::pin(async move {
-                    super::super::turn_failover::process_reserved_message_with_server_failover(
-                        agent,
-                        turn_lease_ref,
-                        &content,
-                        images,
-                        system_reminder,
-                        event_tx,
-                        server_failover,
-                    )
-                    .await
-                })
-            };
+        let inner_turn: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<()>> + Send + '_>,
+        > = if telegram_generation.is_some() {
+            Box::pin(async move {
+                let mut guard = agent.lock().await;
+                super::process_reserved_message_streaming_mpsc(
+                    &mut guard,
+                    turn_lease_ref,
+                    &content,
+                    images,
+                    system_reminder,
+                    event_tx,
+                )
+                .await
+            })
+        } else {
+            Box::pin(async move {
+                super::super::turn_failover::process_reserved_message_with_server_failover(
+                    agent,
+                    turn_lease_ref,
+                    &content,
+                    images,
+                    system_reminder,
+                    event_tx,
+                    server_failover,
+                )
+                .await
+            })
+        };
         let telegram_read_only_mode = if telegram_generation.is_some() {
             match crate::tool::permission_modes::mode(&question_session) {
                 Some(

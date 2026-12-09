@@ -211,7 +211,9 @@ pub(super) async fn execute(
             match sub.as_str() {
                 "list" | "status" | "show" | "stats" => {
                     if clean_args.len() > 1 {
-                        bail!("Usage: /skills [list|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]");
+                        bail!(
+                            "Usage: /skills [list|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
+                        );
                     }
                 }
                 "enable" | "disable" | "toggle" => {
@@ -327,12 +329,7 @@ pub(super) async fn execute(
             } else {
                 let flattened: Vec<Value> = snapshots
                     .iter()
-                    .flat_map(|snap| {
-                        snap["members"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default()
-                    })
+                    .flat_map(|snap| snap["members"].as_array().cloned().unwrap_or_default())
                     .collect();
                 json!(flattened)
             };
@@ -606,8 +603,9 @@ pub(super) struct SwarmControlContext<'a> {
     pub(super) event_counter: &'a Arc<std::sync::atomic::AtomicU64>,
     pub(super) swarm_event_tx: &'a tokio::sync::broadcast::Sender<super::SwarmEvent>,
     pub(super) soft_interrupt_queues: &'a super::SessionInterruptQueues,
-    pub(super) client_connections:
-        &'a Arc<tokio::sync::RwLock<std::collections::HashMap<String, super::ClientConnectionInfo>>>,
+    pub(super) client_connections: &'a Arc<
+        tokio::sync::RwLock<std::collections::HashMap<String, super::ClientConnectionInfo>>,
+    >,
     pub(super) swarm_mutation_runtime: &'a super::SwarmMutationRuntime,
 }
 
@@ -689,13 +687,11 @@ fn parse_swarm_spawn_args(args: &[String]) -> Result<ParsedSwarmSpawn> {
             .as_str()
             .or_else(|| parsed["mode"].as_str())
         {
-            Some(raw) => Some(
-                crate::config::SwarmSpawnMode::parse(raw).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Invalid spawn mode `{raw}`. Expected headless, inline, visible, or auto."
-                    )
-                })?,
-            ),
+            Some(raw) => Some(crate::config::SwarmSpawnMode::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid spawn mode `{raw}`. Expected headless, inline, visible, or auto."
+                )
+            })?),
             None => None,
         };
         let task = parsed["task"]
@@ -947,9 +943,7 @@ async fn resolve_swarm_member_target(
     let allow_partial_id = target.chars().count() >= 4;
     let mut matches: Vec<&super::SwarmMember> = members
         .values()
-        .filter(|m| {
-            target_swarm_id.is_none_or(|scope| m.swarm_id.as_deref() == Some(scope))
-        })
+        .filter(|m| target_swarm_id.is_none_or(|scope| m.swarm_id.as_deref() == Some(scope)))
         .filter(|m| {
             m.friendly_name
                 .as_deref()
@@ -969,9 +963,7 @@ async fn resolve_swarm_member_target(
                 m.report_back_to_session_id.clone(),
             ))
         }
-        _ => bail!(
-            "Ambiguous swarm member `{target}`. Provide an exact session ID."
-        ),
+        _ => bail!("Ambiguous swarm member `{target}`. Provide an exact session ID."),
     }
 }
 
@@ -1008,7 +1000,11 @@ async fn resolve_swarm_driver_session(
         && let Some(any) = members
             .values()
             .find(|m| m.swarm_id.as_deref() == Some(sid) && m.role == "coordinator")
-            .or_else(|| members.values().find(|m| m.swarm_id.as_deref() == Some(sid)))
+            .or_else(|| {
+                members
+                    .values()
+                    .find(|m| m.swarm_id.as_deref() == Some(sid))
+            })
     {
         return Some(any.session_id.clone());
     }
@@ -1044,9 +1040,7 @@ async fn ensure_coordinator_for_swarm_spawn(
     {
         let already_in_swarm = {
             let members = ctx.swarm_members.read().await;
-            members
-                .get(caller)
-                .is_some_and(|m| m.swarm_id.is_some())
+            members.get(caller).is_some_and(|m| m.swarm_id.is_some())
         };
         if already_in_swarm {
             return Ok(caller.to_string());
@@ -1142,7 +1136,11 @@ async fn ensure_coordinator_for_swarm_spawn(
     .await?;
     let coord_id = serde_json::from_str::<Value>(&result_json)
         .ok()
-        .and_then(|v| v.get("session_id").and_then(Value::as_str).map(str::to_string))
+        .and_then(|v| {
+            v.get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .ok_or_else(|| anyhow::anyhow!("Failed to parse coordinator session id"))?;
 
     let swarm_id = {
@@ -1272,8 +1270,9 @@ pub(super) async fn execute_swarm_command(
                     _ => {}
                 }
             }
-            let spawned_id = spawned_id
-                .ok_or_else(|| anyhow::anyhow!("Swarm spawn completed without returning a session id"))?;
+            let spawned_id = spawned_id.ok_or_else(|| {
+                anyhow::anyhow!("Swarm spawn completed without returning a session id")
+            })?;
             if let Some(ref requested_role) = parsed.role {
                 let normalized_role = requested_role
                     .trim()
@@ -1281,7 +1280,12 @@ pub(super) async fn execute_swarm_command(
                     .replace([' ', '-'], "_");
                 if matches!(
                     normalized_role.as_str(),
-                    "agent" | "worker" | "verifier" | "reviewer" | "researcher" | "worktree_manager"
+                    "agent"
+                        | "worker"
+                        | "verifier"
+                        | "reviewer"
+                        | "researcher"
+                        | "worktree_manager"
                 ) {
                     let spawned_swarm_id = {
                         let mut members = ctx.swarm_members.write().await;
@@ -1300,7 +1304,8 @@ pub(super) async fn execute_swarm_command(
                             coordinators: Arc::clone(ctx.swarm_coordinators),
                         };
                         super::persist_swarm_state_for(&sid, &swarm_state).await;
-                        super::broadcast_swarm_status(&sid, ctx.swarm_members, ctx.swarms_by_id).await;
+                        super::broadcast_swarm_status(&sid, ctx.swarm_members, ctx.swarms_by_id)
+                            .await;
                     }
                 }
             }
@@ -1328,12 +1333,8 @@ pub(super) async fn execute_swarm_command(
             let scope_swarm_id = if all_swarms {
                 None
             } else {
-                resolve_default_swarm_scope(
-                    explicit_swarm_id,
-                    caller_session_id,
-                    ctx.swarm_members,
-                )
-                .await
+                resolve_default_swarm_scope(explicit_swarm_id, caller_session_id, ctx.swarm_members)
+                    .await
             };
             let force = rest.iter().any(|a| a == "--force") || caller_session_id.is_none();
             let positional: Vec<&str> = rest
@@ -1342,7 +1343,9 @@ pub(super) async fn execute_swarm_command(
                 .filter(|arg| *arg != "--force")
                 .collect();
             let Some(target_arg) = positional.first().copied() else {
-                bail!("Usage: /swarm stop <session_id|name|all> [--swarm <id>] [--all-swarms] [--force]");
+                bail!(
+                    "Usage: /swarm stop <session_id|name|all> [--swarm <id>] [--all-swarms] [--force]"
+                );
             };
             if target_arg.eq_ignore_ascii_case("all") {
                 let targets: Vec<(String, Option<String>, Option<String>)> = {
@@ -1489,15 +1492,13 @@ pub(super) async fn execute_swarm_command(
             let scope_swarm_id = if all_swarms {
                 None
             } else {
-                resolve_default_swarm_scope(
-                    explicit_swarm_id,
-                    caller_session_id,
-                    ctx.swarm_members,
-                )
-                .await
+                resolve_default_swarm_scope(explicit_swarm_id, caller_session_id, ctx.swarm_members)
+                    .await
             };
             let Some(target_arg) = rest.first().map(String::as_str) else {
-                bail!("Usage: /swarm resume [--swarm <id>] [--all-swarms] <session_id|name|all> [message...]");
+                bail!(
+                    "Usage: /swarm resume [--swarm <id>] [--all-swarms] <session_id|name|all> [message...]"
+                );
             };
             let note = if rest.len() > 1 {
                 let joined = rest[1..].join(" ").trim().to_string();
@@ -1612,7 +1613,9 @@ pub(super) async fn execute_swarm_command(
                 Some(&target_sid),
             )
             .await
-            .ok_or_else(|| anyhow::anyhow!("No active swarm coordinator found for `{target_arg}`."))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("No active swarm coordinator found for `{target_arg}`.")
+            })?;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             super::comm_control::handle_comm_task_control(
                 0,
@@ -1734,7 +1737,10 @@ pub(super) async fn execute_swarm_command(
                 obj.insert("target_session_id".into(), json!(target_sid));
                 obj.insert("delivered".into(), json!(true));
             }
-            Ok((data, format!("Sent message to swarm worker `{target_sid}`.")))
+            Ok((
+                data,
+                format!("Sent message to swarm worker `{target_sid}`."),
+            ))
         }
         "broadcast" => {
             let (explicit_swarm_id, _all_swarms, rest) =
@@ -1757,9 +1763,7 @@ pub(super) async fn execute_swarm_command(
                 None,
             )
             .await
-            .ok_or_else(|| {
-                anyhow::anyhow!("No active swarm is running. Spawn a worker first.")
-            })?;
+            .ok_or_else(|| anyhow::anyhow!("No active swarm is running. Spawn a worker first."))?;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             super::client_comm::handle_comm_message(
                 0,
@@ -1884,7 +1888,9 @@ pub(super) async fn execute_swarm_command(
             )
             .await;
             let Some(target_arg) = rest.first().map(String::as_str) else {
-                bail!("Usage: /swarm salvage [--swarm <id>] <session_id|name> [--target <replacement>] [message...]");
+                bail!(
+                    "Usage: /swarm salvage [--swarm <id>] <session_id|name> [--target <replacement>] [message...]"
+                );
             };
             let mut replacement: Option<String> = None;
             let mut note_parts: Vec<String> = Vec::new();
@@ -1949,7 +1955,9 @@ pub(super) async fn execute_swarm_command(
                     Some(&source_sid),
                 )
                 .await
-                .ok_or_else(|| anyhow::anyhow!("No active swarm coordinator found for `{swarm_id}`."))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!("No active swarm coordinator found for `{swarm_id}`.")
+                })?;
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 super::comm_control::handle_comm_task_control(
                     0,
@@ -2240,7 +2248,9 @@ pub(super) async fn execute_global(
                 provider_template.refresh_model_catalog(),
             )
             .await
-            .map_err(|_| anyhow::anyhow!("Timed out refreshing provider model catalog after 25s"))??;
+            .map_err(|_| {
+                anyhow::anyhow!("Timed out refreshing provider model catalog after 25s")
+            })??;
             crate::bus::Bus::global().publish_models_updated();
             let data = json!({
                 "refreshed": true,
@@ -2331,11 +2341,7 @@ pub(super) async fn execute_global(
             Ok((data, message))
         }
         RuntimeCommand::Mcp
-            if args
-                .first()
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref()
-                == Some("reload") =>
+            if args.first().map(|s| s.to_ascii_lowercase()).as_deref() == Some("reload") =>
         {
             let (working_dir, _) = strip_working_dir_arg(args, None)?;
             let (connected_count, errors) = if let Some(pool) = mcp_pool {
@@ -2415,7 +2421,9 @@ pub(super) async fn execute_global(
             match sub.as_str() {
                 "list" | "status" | "show" | "stats" => {
                     if clean_args.len() > 1 {
-                        bail!("Usage: /skills [list|reload|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]");
+                        bail!(
+                            "Usage: /skills [list|reload|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
+                        );
                     }
                 }
                 "reload" => {
@@ -2502,23 +2510,24 @@ pub(super) async fn execute_global(
                 };
                 let is_project = scope_raw == "project";
                 let enabled = crate::config::Config::load().features.memory;
-                let (created_id, mut data) = tokio::task::spawn_blocking(move || -> Result<(String, Value)> {
-                    let mut manager = crate::memory::MemoryManager::new();
-                    if let Some(ref dir) = working_dir {
-                        manager = manager.with_project_dir(dir);
-                    }
-                    let mut entry = crate::memory::MemoryEntry::new(category, content);
-                    entry.source = Some("desktop_manual".to_string());
-                    let id = if is_project && working_dir.is_some() {
-                        manager.remember_project(entry)?
-                    } else {
-                        manager.remember_global(entry)?
-                    };
-                    let snapshot =
-                        memory_list_snapshot(working_dir.as_deref(), enabled, "global")?;
-                    Ok((id, snapshot))
-                })
-                .await??;
+                let (created_id, mut data) =
+                    tokio::task::spawn_blocking(move || -> Result<(String, Value)> {
+                        let mut manager = crate::memory::MemoryManager::new();
+                        if let Some(ref dir) = working_dir {
+                            manager = manager.with_project_dir(dir);
+                        }
+                        let mut entry = crate::memory::MemoryEntry::new(category, content);
+                        entry.source = Some("desktop_manual".to_string());
+                        let id = if is_project && working_dir.is_some() {
+                            manager.remember_project(entry)?
+                        } else {
+                            manager.remember_global(entry)?
+                        };
+                        let snapshot =
+                            memory_list_snapshot(working_dir.as_deref(), enabled, "global")?;
+                        Ok((id, snapshot))
+                    })
+                    .await??;
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert("created_id".into(), json!(created_id));
                 }
@@ -2527,7 +2536,11 @@ pub(super) async fn execute_global(
             if clean_args.first().is_some_and(|s| {
                 s.eq_ignore_ascii_case("delete") || s.eq_ignore_ascii_case("forget")
             }) {
-                let Some(id) = clean_args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                let Some(id) = clean_args
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                else {
                     bail!("Usage: /memory delete <memory_id> [--working-dir <path>]");
                 };
                 let target_id = id.to_string();
@@ -2662,9 +2675,7 @@ fn skills_snapshot_for_dir(
                 .iter()
                 .any(|d| d.trim().eq_ignore_ascii_case(&skill.name));
             let tokens = crate::util::estimate_tokens(&skill.content);
-            let scope = if working_dir
-                .is_some_and(|wd| skill.path.starts_with(wd))
-            {
+            let scope = if working_dir.is_some_and(|wd| skill.path.starts_with(wd)) {
                 "project"
             } else {
                 "global"
@@ -2758,11 +2769,8 @@ fn memory_list_snapshot(
 
     let mut graph_entries: Vec<Value> = Vec::new();
     let mut push_graph = |graph: crate::memory_graph::MemoryGraph, scope: &str| {
-        let mut entries: Vec<&crate::memory::MemoryEntry> = graph
-            .memories
-            .values()
-            .filter(|e| e.active)
-            .collect();
+        let mut entries: Vec<&crate::memory::MemoryEntry> =
+            graph.memories.values().filter(|e| e.active).collect();
         entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         for entry in entries.into_iter().take(100) {
             graph_entries.push(json!({
@@ -2811,7 +2819,8 @@ pub(super) fn execute_agents_lock_free(
         Some((scope, rest)) if matches!(scope.as_str(), "global" | "default") => (true, rest),
         _ => (false, args),
     };
-    let mut stub_session = crate::session::Session::create_with_id(session_id.to_string(), None, None);
+    let mut stub_session =
+        crate::session::Session::create_with_id(session_id.to_string(), None, None);
     let _ = stub_session.refresh_agent_model_overrides();
     if let Some((first, rest)) = effective_args.split_first()
         && matches!(first.as_str(), "profile" | "profiles")
@@ -2857,9 +2866,7 @@ pub(super) fn execute_agents_lock_free(
             }
             return Ok((snapshot, message));
         }
-        _ => bail!(
-            "Usage: /agents [global] [swarm|review|judge|memory|ambient] [model|inherit]."
-        ),
+        _ => bail!("Usage: /agents [global] [swarm|review|judge|memory|ambient] [model|inherit]."),
     }
     let data = session_agents_snapshot_lock_free(&stub_session, provider, global);
     let message = serde_json::to_string_pretty(&data)?;
@@ -2986,7 +2993,9 @@ fn load_durable_swarm_snapshots() -> Vec<Value> {
     let dir = if let Ok(runtime) = std::env::var("RAYU_RUNTIME_DIR")
         && !runtime.is_empty()
     {
-        std::path::PathBuf::from(runtime).join("durable-state").join("swarm")
+        std::path::PathBuf::from(runtime)
+            .join("durable-state")
+            .join("swarm")
     } else if let Ok(rayu_dir) = crate::storage::rayu_dir() {
         rayu_dir.join("state").join("swarm")
     } else {
@@ -3256,7 +3265,9 @@ mod tests {
             if command == RuntimeCommand::Context {
                 assert!(data.get("messages").is_some());
                 assert!(data["system_prompt"]["pending_memory_included"] == false);
-                let breakdown = data.get("token_breakdown").expect("token_breakdown present");
+                let breakdown = data
+                    .get("token_breakdown")
+                    .expect("token_breakdown present");
                 assert!(breakdown.get("system").is_some());
                 assert!(breakdown.get("tools").is_some());
                 assert!(breakdown.get("memory").is_some());
@@ -3271,7 +3282,10 @@ mod tests {
             (RuntimeCommand::Mcp, vec!["list".into()]),
             (RuntimeCommand::Telegram, vec!["status".into()]),
             (RuntimeCommand::Telegram, vec!["approvals".into()]),
-            (RuntimeCommand::Telegram, vec!["uninstall".into(), "status".into()]),
+            (
+                RuntimeCommand::Telegram,
+                vec!["uninstall".into(), "status".into()],
+            ),
             (RuntimeCommand::Features, vec!["status".into()]),
             (RuntimeCommand::Doctor, vec!["auth".into()]),
             (RuntimeCommand::Doctor, vec!["providers".into()]),
@@ -3635,10 +3649,8 @@ mod tests {
         crate::config::invalidate_config_cache();
 
         let provider: Arc<dyn crate::provider::Provider> = Arc::new(NoInferenceProvider::default());
-        let mut agent = crate::agent::Agent::new(
-            provider.clone(),
-            crate::tool::Registry::new(provider).await,
-        );
+        let mut agent =
+            crate::agent::Agent::new(provider.clone(), crate::tool::Registry::new(provider).await);
 
         // Add global persona profile + session persona profile
         let (added_global, _) = execute(
@@ -3821,7 +3833,11 @@ mod tests {
 
         // Regression: memory list returns instruction_files (including CLAUDE.md) and graph_entries, and context returns granular breakdown.
         std::fs::write(home.path().join("AGENTS.md"), "# Test repo instructions\n").unwrap();
-        std::fs::write(home.path().join("CLAUDE.md"), "# Test Claude instructions\n").unwrap();
+        std::fs::write(
+            home.path().join("CLAUDE.md"),
+            "# Test Claude instructions\n",
+        )
+        .unwrap();
         let (mem_list, _) = execute(
             &mut agent,
             RuntimeCommand::Memory,
@@ -3886,7 +3902,14 @@ mod tests {
         assert!(!all_swarms);
         assert_eq!(
             rest,
-            vec!["worker-1", "please", "verify", "--swarm", "and", "--all-swarms"]
+            vec![
+                "worker-1",
+                "please",
+                "verify",
+                "--swarm",
+                "and",
+                "--all-swarms"
+            ]
         );
 
         let missing = extract_leading_swarm_scope_flags(&["--swarm".into()]);

@@ -325,28 +325,28 @@ pub(super) async fn handle_comm_list(
                         .get(sid)
                         .filter(|member| member.swarm_id.as_deref() == Some(swarm_id.as_str()))
                         .map(|member| {
-                        let mut files: Vec<String> = touches
-                            .get(sid)
-                            .into_iter()
-                            .flat_map(|paths| paths.iter())
-                            .map(|path| path.display().to_string())
-                            .collect();
-                        files.sort();
-                        MemberStatic {
-                            session_id: sid.clone(),
-                            friendly_name: member.friendly_name.clone(),
-                            files,
-                            status: member.status.clone(),
-                            detail: member.detail.clone(),
-                            task_label: member.task_label.clone(),
-                            role: member.role.clone(),
-                            is_headless: member.is_headless,
-                            report_back_to_session_id: member.report_back_to_session_id.clone(),
-                            latest_completion_report: member.latest_completion_report.clone(),
-                            live_attachments: member.event_txs.len(),
-                            status_age_secs: member.last_status_change.elapsed().as_secs(),
-                        }
-                    })
+                            let mut files: Vec<String> = touches
+                                .get(sid)
+                                .into_iter()
+                                .flat_map(|paths| paths.iter())
+                                .map(|path| path.display().to_string())
+                                .collect();
+                            files.sort();
+                            MemberStatic {
+                                session_id: sid.clone(),
+                                friendly_name: member.friendly_name.clone(),
+                                files,
+                                status: member.status.clone(),
+                                detail: member.detail.clone(),
+                                task_label: member.task_label.clone(),
+                                role: member.role.clone(),
+                                is_headless: member.is_headless,
+                                report_back_to_session_id: member.report_back_to_session_id.clone(),
+                                latest_completion_report: member.latest_completion_report.clone(),
+                                live_attachments: member.event_txs.len(),
+                                status_age_secs: member.last_status_change.elapsed().as_secs(),
+                            }
+                        })
                 })
                 .collect()
         };

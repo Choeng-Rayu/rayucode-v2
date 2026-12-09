@@ -53,7 +53,8 @@ fn repl_composer_top_rule_displays_renamed_session_beside_model_and_fits_all_wid
     // Unicode + control chars fit every terminal width without panicking or overflowing.
     let cjk_title = "修復\n認證\t流程很長的名字";
     for width in 0..=80 {
-        let (rule, _) = composer_top_rule("local/模型名稱", Some(cjk_title), width, Style::default());
+        let (rule, _) =
+            composer_top_rule("local/模型名稱", Some(cjk_title), width, Style::default());
         assert_eq!(rule.width(), width, "width={width}: {rule}");
         assert!(!rule.to_string().contains('\n'));
     }
@@ -69,12 +70,14 @@ fn footer_left_line_shows_mode_shift_tab_and_details_hint_and_compacts_cleanly()
         (PermissionMode::AcceptEdits, "Auto-edit"),
         (PermissionMode::Orchestrator, "Orchestrator"),
     ] {
-        let (line, line_width) =
-            footer_left_line(mode, Some("Ctrl+O details"), 100).expect("wide footer fits full line");
+        let (line, line_width) = footer_left_line(mode, Some("Ctrl+O details"), 100)
+            .expect("wide footer fits full line");
         assert_eq!(line.width(), usize::from(line_width));
         let rendered = line.to_string();
         assert!(
-            rendered.chars().all(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) <= 1),
+            rendered
+                .chars()
+                .all(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) <= 1),
             "footer mode label should use single-cell glyphs without wide emoji gaps: {rendered:?}"
         );
         assert!(
@@ -1100,9 +1103,12 @@ fn pasted_text_pills_warn_when_unbacked_and_ignore_malformed_tags() {
     assert_eq!(unbacked_span.style.fg, Some(rgb(255, 193, 7)));
 
     // Malformed tags remain plain unstyled text.
-    assert!(lines[0].spans.iter().any(|s| {
-        s.content.contains("[Pasted text #]") && s.style == Style::default()
-    }));
+    assert!(
+        lines[0]
+            .spans
+            .iter()
+            .any(|s| { s.content.contains("[Pasted text #]") && s.style == Style::default() })
+    );
 }
 
 #[test]

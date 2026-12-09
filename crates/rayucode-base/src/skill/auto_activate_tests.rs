@@ -152,7 +152,10 @@ fn auto_activate_false_opts_out() {
 fn ambiguous_messages_select_nothing() {
     // Two equally matching skills: the margin rule must refuse to guess.
     let skills = vec![
-        skill("alpha-deploy", "Deploy the kubernetes cluster to production"),
+        skill(
+            "alpha-deploy",
+            "Deploy the kubernetes cluster to production",
+        ),
         skill("beta-deploy", "Deploy the kubernetes cluster to staging"),
     ];
     assert_eq!(

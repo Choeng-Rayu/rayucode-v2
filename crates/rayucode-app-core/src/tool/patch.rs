@@ -93,9 +93,7 @@ impl Tool for PatchTool {
         let risk_ctx = rayucode_command_risk::RiskContext::from_env(ctx.working_dir.clone());
         for patch in &patches {
             let path = ctx.resolve_path(Path::new(&patch.path));
-            if patch.is_delete
-                && rayucode_command_risk::is_catastrophic_target(&path, &risk_ctx)
-            {
+            if patch.is_delete && rayucode_command_risk::is_catastrophic_target(&path, &risk_ctx) {
                 anyhow::bail!(
                     "{}: refused, this path is protected and must never be deleted by an agent",
                     patch.path
@@ -114,9 +112,7 @@ impl Tool for PatchTool {
         let mut touched_paths = Vec::new();
         for (patch, file) in patches.iter().zip(prepared) {
             let resolved = file.path.clone();
-            let op = if patch.is_delete {
-                crate::bus::FileOp::Write
-            } else if patch.is_new {
+            let op = if patch.is_delete || patch.is_new {
                 crate::bus::FileOp::Write
             } else {
                 crate::bus::FileOp::Edit
@@ -149,8 +145,16 @@ impl Tool for PatchTool {
             if let (Some(Some((old_exists, old_text))), Some((new_exists, new_text))) =
                 (before.get(&path), after)
             {
-                let old_hdr = if *old_exists { path.as_str() } else { "/dev/null" };
-                let new_hdr = if new_exists { path.as_str() } else { "/dev/null" };
+                let old_hdr = if *old_exists {
+                    path.as_str()
+                } else {
+                    "/dev/null"
+                };
+                let new_hdr = if new_exists {
+                    path.as_str()
+                } else {
+                    "/dev/null"
+                };
                 unified.push_str(&super::file_diff::unified(
                     old_hdr, new_hdr, old_text, &new_text,
                 ));

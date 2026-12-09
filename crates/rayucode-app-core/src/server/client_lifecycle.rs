@@ -308,10 +308,6 @@ fn snapshots_semantically_equal(
         && a.runners == b.runners
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "connection activity publisher observes live registries and client subscription state"
-)]
 async fn run_connection_activity_publisher(
     ctx: super::project_activity::ProjectActivityContext,
     client_event_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -1231,37 +1227,39 @@ pub(super) async fn handle_client(
         let swarm_plans = Arc::clone(&swarm_plans);
         let swarm_enabled_atomic = Arc::clone(&swarm_enabled_atomic);
         let client_connection_id = client_connection_id.clone();
-        Arc::new(move |session_id: String, mode: crate::protocol::PermissionMode| {
-            let swarm_members = Arc::clone(&swarm_members);
-            let swarms_by_id = Arc::clone(&swarms_by_id);
-            let swarm_coordinators = Arc::clone(&swarm_coordinators);
-            let swarm_plans = Arc::clone(&swarm_plans);
-            let swarm_enabled_atomic = Arc::clone(&swarm_enabled_atomic);
-            let client_connection_id = client_connection_id.clone();
-            Box::pin(async move {
-                if mode == crate::protocol::PermissionMode::Orchestrator {
-                    swarm_enabled_atomic.store(true, Ordering::Release);
-                    let _ = ensure_orchestrator_swarm_enrollment(
-                        &session_id,
+        Arc::new(
+            move |session_id: String, mode: crate::protocol::PermissionMode| {
+                let swarm_members = Arc::clone(&swarm_members);
+                let swarms_by_id = Arc::clone(&swarms_by_id);
+                let swarm_coordinators = Arc::clone(&swarm_coordinators);
+                let swarm_plans = Arc::clone(&swarm_plans);
+                let swarm_enabled_atomic = Arc::clone(&swarm_enabled_atomic);
+                let client_connection_id = client_connection_id.clone();
+                Box::pin(async move {
+                    if mode == crate::protocol::PermissionMode::Orchestrator {
+                        swarm_enabled_atomic.store(true, Ordering::Release);
+                        let _ = ensure_orchestrator_swarm_enrollment(
+                            &session_id,
+                            &swarm_members,
+                            &swarms_by_id,
+                            &swarm_coordinators,
+                            &swarm_plans,
+                        )
+                        .await;
+                    }
+                    super::state::fanout_peer_client_event(
                         &swarm_members,
-                        &swarms_by_id,
-                        &swarm_coordinators,
-                        &swarm_plans,
+                        &session_id,
+                        &client_connection_id,
+                        ServerEvent::PermissionModeChanged {
+                            session_id: session_id.clone(),
+                            mode,
+                        },
                     )
                     .await;
-                }
-                super::state::fanout_peer_client_event(
-                    &swarm_members,
-                    &session_id,
-                    &client_connection_id,
-                    ServerEvent::PermissionModeChanged {
-                        session_id: session_id.clone(),
-                        mode,
-                    },
-                )
-                .await;
-            })
-        })
+                })
+            },
+        )
     };
     let mut permission_client = Arc::new(
         crate::tool::permission_gate::PermissionConnection::new_non_interactive(
@@ -1415,7 +1413,9 @@ pub(super) async fn handle_client(
                 match bus_event {
                     Ok(BusEvent::ModelUsageUpdated(route)) => {
                         if model_usage_updates_enabled {
-                            let _ = client_event_tx.send(ServerEvent::ModelUsageUpdated { route });
+                            let _ = client_event_tx.send(ServerEvent::ModelUsageUpdated {
+                                route: *route,
+                            });
                         }
                     }
                     Ok(BusEvent::ModelsUpdated) => {
@@ -3311,7 +3311,7 @@ pub(super) async fn handle_client(
                 // channels at the exact commit point inside `handle_resume_session`
                 // BEFORE B's `History` and `Done` are emitted, so a detached turn A
                 // can never leak prompts or stream events onto B's socket.
-                let on_switch_commit: Option<Box<dyn FnOnce(&str) + Send>> =
+                let on_switch_commit: Option<super::client_session::SwitchCommitHook> =
                     (session_id != pre_resume_session_id).then(|| {
                         let old_permission_client = Arc::clone(&permission_client);
                         let old_question_client = Arc::clone(&question_client);
@@ -5224,8 +5224,7 @@ pub(super) async fn handle_client(
     // Restore any interactive peer's stdin forwarder that a transient Telegram
     // turn borrowed before releasing this connection's strong Agent reference.
     if let Some(previous) = saved_peer_stdin_tx.take()
-        && let Ok(mut guard) =
-            tokio::time::timeout(Duration::from_millis(250), agent.lock()).await
+        && let Ok(mut guard) = tokio::time::timeout(Duration::from_millis(250), agent.lock()).await
     {
         guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
     }
@@ -5617,7 +5616,10 @@ pub(super) async fn build_live_swarm_snapshot(
                 let parsed_items = serde_json::from_str::<Vec<crate::plan::PlanItem>>(&entry.value)
                     .unwrap_or_default();
                 let summary = if parsed_items.is_empty() {
-                    format!("Proposed plan update from {}", entry.from_name.as_deref().unwrap_or(proposer_sid))
+                    format!(
+                        "Proposed plan update from {}",
+                        entry.from_name.as_deref().unwrap_or(proposer_sid)
+                    )
                 } else {
                     let preview: Vec<String> = parsed_items
                         .iter()

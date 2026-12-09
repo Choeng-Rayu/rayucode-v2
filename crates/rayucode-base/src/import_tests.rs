@@ -1242,9 +1242,15 @@ fn test_import_antigravity_session_creates_rayu_snapshot_and_resumes() {
     assert!(text.contains("AG_USER_MARKER fix login"), "{text:?}");
     assert!(!text.contains("ADDITIONAL_METADATA"), "{text:?}");
     assert!(text.contains("AG_ASSISTANT_MARKER looking"), "{text:?}");
-    assert!(text.contains("[Imported tool call: run_command]"), "{text:?}");
+    assert!(
+        text.contains("[Imported tool call: run_command]"),
+        "{text:?}"
+    );
     assert!(text.contains("{\"CommandLine\":\"ls\"}"), "{text:?}");
-    assert!(text.contains("[Imported tool result: ag_1_0]\nAG_TOOL_OUTPUT src/"), "{text:?}");
+    assert!(
+        text.contains("[Imported tool result: ag_1_0]\nAG_TOOL_OUTPUT src/"),
+        "{text:?}"
+    );
     assert!(
         text.contains(&format!(
             "[Imported tool error: ag_1_1]\n{}",
@@ -1293,8 +1299,7 @@ fn test_import_external_sessions_accepts_antigravity_and_discovery_lists_it() {
     let session_id = "22222222-2222-3333-4444-aaaaaaaaaaaa";
     write_antigravity_fixture(&store, session_id);
 
-    let listed =
-        discovery::list_external_sessions(50, Some(&["antigravity".to_string()]));
+    let listed = discovery::list_external_sessions(50, Some(&["antigravity".to_string()]));
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].source, "antigravity");
     assert_eq!(listed[0].external_session_id, session_id);

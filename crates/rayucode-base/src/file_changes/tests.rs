@@ -107,7 +107,13 @@ fn multi_edit_accumulation_preserves_original_baseline_and_exact_net_stats() {
     assert_eq!(diff.deletions, 1);
 
     // Undo restores v0 verbatim!
-    let undone = apply_action("ses_accum", FileChangeActionKind::Undo, Some("src/app.rs"), false).unwrap();
+    let undone = apply_action(
+        "ses_accum",
+        FileChangeActionKind::Undo,
+        Some("src/app.rs"),
+        false,
+    )
+    .unwrap();
     assert!(undone.ok);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), v0);
     assert_eq!(undone.snapshot.total_pending_files, 0);
@@ -168,8 +174,15 @@ fn created_modified_deleted_and_renamed_undo_and_collision_detection() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
-    record_mutation(mod_record(sid, ws.path(), &script, orig_script, new_script, orig_mode))
-        .unwrap();
+    record_mutation(mod_record(
+        sid,
+        ws.path(),
+        &script,
+        orig_script,
+        new_script,
+        orig_mode,
+    ))
+    .unwrap();
     let res = apply_action(sid, FileChangeActionKind::Undo, Some("run.sh"), false).unwrap();
     assert!(res.ok);
     assert_eq!(std::fs::read(&script).unwrap(), orig_script);
@@ -224,7 +237,8 @@ fn created_modified_deleted_and_renamed_undo_and_collision_detection() {
 
     // Place an unrelated file at old_p -> non-forced undo MUST conflict and not overwrite!
     std::fs::write(&old_p, "unrelated user file\n").unwrap();
-    let conflict = apply_action(sid, FileChangeActionKind::Undo, Some("new_name.rs"), false).unwrap();
+    let conflict =
+        apply_action(sid, FileChangeActionKind::Undo, Some("new_name.rs"), false).unwrap();
     assert!(!conflict.ok);
     assert_eq!(conflict.conflicts.len(), 1);
     assert_eq!(
@@ -253,7 +267,15 @@ fn binary_roundtrip_and_ten_mib_cap() {
     let orig_bin: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02];
     let new_bin: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0xFE];
     std::fs::write(&bin_file, &new_bin).unwrap();
-    let snap = record_mutation(mod_record(sid, ws.path(), &bin_file, &orig_bin, &new_bin, None)).unwrap();
+    let snap = record_mutation(mod_record(
+        sid,
+        ws.path(),
+        &bin_file,
+        &orig_bin,
+        &new_bin,
+        None,
+    ))
+    .unwrap();
     assert!(snap.files[0].is_binary);
     assert!(snap.files[0].undoable);
     assert_eq!(snap.files[0].additions, 0);
@@ -296,7 +318,11 @@ fn binary_roundtrip_and_ten_mib_cap() {
         after_mode: None,
     })
     .unwrap();
-    let huge_entry = snap.files.iter().find(|f| f.display_path == "huge.dat").unwrap();
+    let huge_entry = snap
+        .files
+        .iter()
+        .find(|f| f.display_path == "huge.dat")
+        .unwrap();
     assert!(!huge_entry.undoable);
     assert!(!huge_entry.can_redo);
     let huge_diff = get_diff(sid, "huge.dat").unwrap();
@@ -336,7 +362,13 @@ fn non_git_and_dirty_working_tree_preserved_on_undo() {
     ))
     .unwrap();
 
-    let undone = apply_action("ses_nongit", FileChangeActionKind::Undo, Some("notes.md"), false).unwrap();
+    let undone = apply_action(
+        "ses_nongit",
+        FileChangeActionKind::Undo,
+        Some("notes.md"),
+        false,
+    )
+    .unwrap();
     assert!(undone.ok);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), pre_existing_dirty);
 }
@@ -369,7 +401,10 @@ fn manual_post_turn_edit_clean_reverse_hunk_vs_conflict_vs_force() {
     std::fs::write(&file, &manual_non_overlapping).unwrap();
 
     let clean_undo = apply_action(sid, FileChangeActionKind::Undo, Some("doc.txt"), false).unwrap();
-    assert!(clean_undo.ok, "expected clean reverse-hunk undo: {clean_undo:?}");
+    assert!(
+        clean_undo.ok,
+        "expected clean reverse-hunk undo: {clean_undo:?}"
+    );
     let after_undo = std::fs::read_to_string(&file).unwrap();
     assert!(after_undo.starts_with("manual header A\nmanual header B\n"));
     assert!(after_undo.contains("line 15\n"));
@@ -393,14 +428,21 @@ fn manual_post_turn_edit_clean_reverse_hunk_vs_conflict_vs_force() {
     let manual_overlapping = ai_post.replace("ai edited 15\n", "user rewrote 15\n");
     std::fs::write(&file2, &manual_overlapping).unwrap();
 
-    let conflict = apply_action(sid2, FileChangeActionKind::Undo, Some("conflict.txt"), false).unwrap();
+    let conflict = apply_action(
+        sid2,
+        FileChangeActionKind::Undo,
+        Some("conflict.txt"),
+        false,
+    )
+    .unwrap();
     assert!(!conflict.ok);
     assert_eq!(conflict.conflicts.len(), 1);
     // Disk MUST remain untouched on conflict!
     assert_eq!(std::fs::read_to_string(&file2).unwrap(), manual_overlapping);
 
     // With force = true, baseline is restored verbatim.
-    let forced = apply_action(sid2, FileChangeActionKind::Undo, Some("conflict.txt"), true).unwrap();
+    let forced =
+        apply_action(sid2, FileChangeActionKind::Undo, Some("conflict.txt"), true).unwrap();
     assert!(forced.ok);
     assert_eq!(std::fs::read_to_string(&file2).unwrap(), base);
 }
@@ -448,7 +490,10 @@ fn interleaved_manual_edit_between_turn_1_and_turn_2_is_preserved_on_undo() {
 
     // Undo (non-forced) MUST reverse Turn 2 and Turn 1 while PRESERVING user manual line 18!
     let res = apply_action(sid, FileChangeActionKind::Undo, Some("code.rs"), false).unwrap();
-    assert!(res.ok, "interleaved undo should reverse both AI steps cleanly: {res:?}");
+    assert!(
+        res.ok,
+        "interleaved undo should reverse both AI steps cleanly: {res:?}"
+    );
     let disk = std::fs::read_to_string(&file).unwrap();
     assert!(disk.contains("line 3\n"));
     assert!(disk.contains("line 10\n"));
@@ -469,8 +514,15 @@ fn undo_redo_keep_roundtrip_and_persistence_across_cache_eviction() {
     let new = "# Title\nnew body\nextra\n";
     std::fs::write(&file, new).unwrap();
     begin_turn(sid);
-    record_mutation(mod_record(sid, ws.path(), &file, old.as_bytes(), new.as_bytes(), None))
-        .unwrap();
+    record_mutation(mod_record(
+        sid,
+        ws.path(),
+        &file,
+        old.as_bytes(),
+        new.as_bytes(),
+        None,
+    ))
+    .unwrap();
 
     // Evict in-memory cache to prove full disk persistence & reload.
     evict_session_cache(sid);
@@ -492,7 +544,10 @@ fn undo_redo_keep_roundtrip_and_persistence_across_cache_eviction() {
     let redo_resp = apply_action(sid, FileChangeActionKind::RedoAll, None, false).unwrap();
     assert!(redo_resp.ok);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), new);
-    assert_eq!(redo_resp.snapshot.files[0].status, FileChangeStatus::Pending);
+    assert_eq!(
+        redo_resp.snapshot.files[0].status,
+        FileChangeStatus::Pending
+    );
     assert_eq!(redo_resp.snapshot.total_pending_files, 1);
 
     let keep_resp = apply_action(sid, FileChangeActionKind::KeepAll, None, false).unwrap();

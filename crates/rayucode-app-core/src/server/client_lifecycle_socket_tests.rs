@@ -1159,7 +1159,9 @@ impl Provider for PermissionSocketProvider {
             // Turn 1 (Plan mode): edit/bash must be hidden from definitions; model tries bash anyway.
             0 => {
                 assert!(
-                    !tools.iter().any(|t| matches!(t.name.as_str(), "edit" | "write" | "bash")),
+                    !tools
+                        .iter()
+                        .any(|t| matches!(t.name.as_str(), "edit" | "write" | "bash")),
                     "Plan mode must hide edit/write/bash from tool definitions"
                 );
                 assert!(
@@ -1327,7 +1329,10 @@ async fn permission_socket_round_trip_enforces_modes_and_fast_path_response() {
         }),
     )
     .await;
-    until(&mut client_reader, |e| matches!(e, ServerEvent::Done { id: 1 })).await;
+    until(&mut client_reader, |e| {
+        matches!(e, ServerEvent::Done { id: 1 })
+    })
+    .await;
 
     // 1. Switch to Plan mode via fast path and verify ListTools hides mutating tools.
     send(
@@ -1335,16 +1340,25 @@ async fn permission_socket_round_trip_enforces_modes_and_fast_path_response() {
         json!({"type": "set_permission_mode", "id": 2, "mode": "plan"}),
     )
     .await;
-    until(&mut client_reader, |e| matches!(e, ServerEvent::Ack { id: 2 })).await;
+    until(&mut client_reader, |e| {
+        matches!(e, ServerEvent::Ack { id: 2 })
+    })
+    .await;
 
     send(&mut client_writer, json!({"type": "list_tools", "id": 3})).await;
-    let ServerEvent::Tools { tools, .. } =
-        until(&mut client_reader, |e| matches!(e, ServerEvent::Tools { id: 3, .. })).await
+    let ServerEvent::Tools { tools, .. } = until(&mut client_reader, |e| {
+        matches!(e, ServerEvent::Tools { id: 3, .. })
+    })
+    .await
     else {
         unreachable!();
     };
     assert!(tools.iter().any(|t| t.name == "read"));
-    assert!(!tools.iter().any(|t| matches!(t.name.as_str(), "edit" | "write" | "bash")));
+    assert!(
+        !tools
+            .iter()
+            .any(|t| matches!(t.name.as_str(), "edit" | "write" | "bash"))
+    );
 
     // Plan mode blocks bash without emitting PermissionRequest.
     send(
@@ -1367,7 +1381,10 @@ async fn permission_socket_round_trip_enforces_modes_and_fast_path_response() {
         json!({"type": "set_permission_mode", "id": 5, "mode": "default"}),
     )
     .await;
-    until(&mut client_reader, |e| matches!(e, ServerEvent::Ack { id: 5 })).await;
+    until(&mut client_reader, |e| {
+        matches!(e, ServerEvent::Ack { id: 5 })
+    })
+    .await;
 
     send(
         &mut client_writer,
@@ -1400,8 +1417,14 @@ async fn permission_socket_round_trip_enforces_modes_and_fast_path_response() {
         }),
     )
     .await;
-    until(&mut client_reader, |e| matches!(e, ServerEvent::Ack { id: 7 })).await;
-    until(&mut client_reader, |e| matches!(e, ServerEvent::Done { id: 6 })).await;
+    until(&mut client_reader, |e| {
+        matches!(e, ServerEvent::Ack { id: 7 })
+    })
+    .await;
+    until(&mut client_reader, |e| {
+        matches!(e, ServerEvent::Done { id: 6 })
+    })
+    .await;
 
     drop(client_writer);
     drop(client_reader);
@@ -1729,7 +1752,10 @@ async fn telegram_socket_rejects_missing_session_fans_out_set_route_and_restores
         model: tg_model,
         error: tg_err,
         ..
-    } = until(&mut r2, |e| matches!(e, ServerEvent::ModelChanged { id: 2, .. })).await
+    } = until(&mut r2, |e| {
+        matches!(e, ServerEvent::ModelChanged { id: 2, .. })
+    })
+    .await
     else {
         unreachable!();
     };
@@ -1971,7 +1997,10 @@ async fn target_aware_subscribe_missing_session_sends_bootstrap_history_and_acce
     })
     .await
     .expect("prompt after missing-target Subscribe fallback should complete");
-    assert!(saw_text, "assistant response must stream on fallback session");
+    assert!(
+        saw_text,
+        "assistant response must stream on fallback session"
+    );
     assert!(
         saw_permission_mode,
         "requested permission mode must apply to fallback session"

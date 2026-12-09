@@ -1710,9 +1710,7 @@ impl App {
         let routes = if !crate::rayu::other_providers_enabled() {
             routes
                 .into_iter()
-                .filter(|route| {
-                    route_allowed_in_build_mode(route) || route.api_method == "current"
-                })
+                .filter(|route| route_allowed_in_build_mode(route) || route.api_method == "current")
                 .collect()
         } else {
             routes
@@ -4155,25 +4153,24 @@ impl App {
                         // confirmation. Show just the model in that case.
                         let placeholder_route =
                             placeholder_routes::is_placeholder_route_method(&route.api_method);
-                        let (notice, route_detail) = if let Some(presentation) =
-                            entry.hosted_model_presentation()
-                        {
-                            let (_, suffix) = entry.model_name_and_effort_suffix();
-                            (
-                                format!("Model → {}{suffix}", presentation.label),
-                                presentation.detail.clone(),
-                            )
-                        } else if placeholder_route {
-                            (format!("Model → {}", entry.name), String::new())
-                        } else {
-                            (
-                                format!(
-                                    "Model → {} via {} ({})",
-                                    entry.name, route.provider, method_label
-                                ),
-                                route.detail.trim().to_string(),
-                            )
-                        };
+                        let (notice, route_detail) =
+                            if let Some(presentation) = entry.hosted_model_presentation() {
+                                let (_, suffix) = entry.model_name_and_effort_suffix();
+                                (
+                                    format!("Model → {}{suffix}", presentation.label),
+                                    presentation.detail.clone(),
+                                )
+                            } else if placeholder_route {
+                                (format!("Model → {}", entry.name), String::new())
+                            } else {
+                                (
+                                    format!(
+                                        "Model → {} via {} ({})",
+                                        entry.name, route.provider, method_label
+                                    ),
+                                    route.detail.trim().to_string(),
+                                )
+                            };
 
                         // Record exactly which model spec + route the user chose
                         // and how it will be applied. Pairs with the server-side
@@ -4326,8 +4323,8 @@ impl App {
             // Prepare the query once per keystroke instead of re-parsing and
             // re-lowercasing it for every entry.
             let prepared = rayucode_fuzzy::PreparedTokenQuery::new(&picker.filter);
-            let is_rayu_api_alias = picker.kind == PickerKind::Login
-                && crate::rayu::is_rayu_api_key_alias(query);
+            let is_rayu_api_alias =
+                picker.kind == PickerKind::Login && crate::rayu::is_rayu_api_key_alias(query);
             let mut scored: Vec<(usize, bool, i32, bool)> = picker
                 .entries
                 .iter()

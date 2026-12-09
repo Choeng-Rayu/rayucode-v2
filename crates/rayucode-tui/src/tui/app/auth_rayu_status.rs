@@ -175,10 +175,7 @@ pub(super) fn rayu_credits_status_lines(credits: &crate::rayu::RayuCredits) -> V
         lines.push(format!("Period ends: {end}"));
     }
     if credits.is_pacing_enforced() {
-        if let Some(cap) = credits
-            .credits_per_5h
-            .filter(|v| v.is_finite() && *v > 0.0)
-        {
+        if let Some(cap) = credits.credits_per_5h.filter(|v| v.is_finite() && *v > 0.0) {
             let used = credits.window_used_credits.max(0.0);
             let reset = if credits.window_reset_seconds > 0 {
                 format!(

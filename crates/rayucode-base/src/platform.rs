@@ -986,7 +986,10 @@ pub fn quote_windows_cmd_arg(arg: &str) -> std::io::Result<String> {
     Ok(out)
 }
 
-fn build_windows_batch_launch(program: &str, args: &[String]) -> std::io::Result<WindowsStdioLaunch> {
+fn build_windows_batch_launch(
+    program: &str,
+    args: &[String],
+) -> std::io::Result<WindowsStdioLaunch> {
     if program
         .chars()
         .any(|ch| matches!(ch, '"' | '\r' | '\n' | '\0'))

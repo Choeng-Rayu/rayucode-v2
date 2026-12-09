@@ -639,9 +639,7 @@ impl App {
             crate::protocol::PermissionMode::Plan => {
                 "Mode: Plan (read-only · exit_plan_mode to approve)"
             }
-            crate::protocol::PermissionMode::Default => {
-                "Mode: Ask (confirm edits and commands)"
-            }
+            crate::protocol::PermissionMode::Default => "Mode: Ask (confirm edits and commands)",
             crate::protocol::PermissionMode::AcceptEdits => {
                 "Mode: Auto-edit (confirm commands only)"
             }

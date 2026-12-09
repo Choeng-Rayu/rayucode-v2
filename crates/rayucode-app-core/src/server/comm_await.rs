@@ -496,7 +496,9 @@ pub(super) async fn handle_comm_await_members(
             return;
         }
 
-        let clamped_timeout_secs = timeout_secs.unwrap_or(3600).clamp(1, MAX_AWAIT_TIMEOUT_SECS);
+        let clamped_timeout_secs = timeout_secs
+            .unwrap_or(3600)
+            .clamp(1, MAX_AWAIT_TIMEOUT_SECS);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -866,7 +868,10 @@ mod tests {
             ),
         ])));
         let swarms_by_id = Arc::new(RwLock::new(HashMap::from([
-            ("swarm-a".to_string(), HashSet::from(["coord-a".to_string()])),
+            (
+                "swarm-a".to_string(),
+                HashSet::from(["coord-a".to_string()]),
+            ),
             (
                 "swarm-b".to_string(),
                 HashSet::from(["worker-b".to_string()]),

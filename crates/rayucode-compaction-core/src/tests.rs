@@ -143,7 +143,10 @@ fn build_compaction_prompt_drops_oldest_and_keeps_most_recent_messages() {
     let budget = SUMMARY_PROMPT.len() + 2_200;
     let prompt = build_compaction_prompt(&messages, Some(&summary), budget);
     assert!(prompt.contains("earlier architecture summary"), "{prompt}");
-    assert!(prompt.contains("earlier conversation truncated"), "{prompt}");
+    assert!(
+        prompt.contains("earlier conversation truncated"),
+        "{prompt}"
+    );
     assert!(
         prompt.contains("LATEST_CRITICAL_BUG_FIX_MARKER"),
         "most recent user message must survive compaction truncation"

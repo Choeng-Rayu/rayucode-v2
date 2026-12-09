@@ -239,7 +239,12 @@ fn fallback_socket_candidates(product: rayucode_core::product::Product) -> Vec<P
     if let Ok(rayu_home) = rayu_dir()
         && product == rayucode_core::product::Product::Desktop
     {
-        candidates.push(rayu_home.join("desktop-instance").join("run").join("rayu.sock"));
+        candidates.push(
+            rayu_home
+                .join("desktop-instance")
+                .join("run")
+                .join("rayu.sock"),
+        );
     }
     let base = crate::base_runtime_dir();
     let default_dir = match product.runtime_subdir() {
@@ -285,12 +290,9 @@ pub fn product_socket_for(product: rayucode_core::product::Product) -> Option<Pa
         return None;
     }
 
-    for candidate in fallback_socket_candidates(product) {
-        if is_trusted_socket_path(&candidate) && socket_accepts_connection(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    fallback_socket_candidates(product)
+        .into_iter()
+        .find(|candidate| is_trusted_socket_path(candidate) && socket_accepts_connection(candidate))
 }
 
 /// Remove every active-PID marker owned by `pid`, returning
@@ -852,9 +854,13 @@ mod tests {
                 .join("run")
                 .join("rayu.sock");
             std::fs::create_dir_all(fallback_sock.parent().unwrap()).unwrap();
-            let _fallback_listener = std::os::unix::net::UnixListener::bind(&fallback_sock).unwrap();
+            let _fallback_listener =
+                std::os::unix::net::UnixListener::bind(&fallback_sock).unwrap();
             register_active_pid("session_desktop_fallback", std::process::id());
-            assert_eq!(product_socket_for(Product::Desktop), Some(fallback_sock.clone()));
+            assert_eq!(
+                product_socket_for(Product::Desktop),
+                Some(fallback_sock.clone())
+            );
 
             // A dead primary socket (listener dropped) falls through to the live fallback.
             let dead_primary = temp.path().join("dead-primary.sock");

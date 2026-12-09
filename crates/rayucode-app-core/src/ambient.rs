@@ -121,10 +121,7 @@ impl ScheduleTarget {
     pub fn is_direct_delivery(&self) -> bool {
         matches!(
             self,
-            Self::Session { .. }
-                | Self::Spawn { .. }
-                | Self::TodoReview { .. }
-                | Self::Standalone
+            Self::Session { .. } | Self::Spawn { .. } | Self::TodoReview { .. } | Self::Standalone
         )
     }
 }

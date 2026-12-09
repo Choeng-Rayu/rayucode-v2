@@ -4287,19 +4287,25 @@ fn daemon_todos_push_is_forwarded_as_todo_state_from_the_engine_home() {
     let frames = state.legacy_event_to_api(&json!({
         "type": "todos", "session_id": "s1", "payload": "{\"todos\":[]}",
     }));
-    let [ServerFrame {
-        event: ApiEvent::TodoState {
-            session_id,
-            state: snapshot,
+    let [
+        ServerFrame {
+            event:
+                ApiEvent::TodoState {
+                    session_id,
+                    state: snapshot,
+                },
+            ..
         },
-        ..
-    }] = &frames[..]
+    ] = &frames[..]
     else {
         panic!("expected one todo_state frame, got {frames:?}");
     };
     assert_eq!(session_id, "s1");
     assert_eq!(snapshot.todos.len(), 1);
-    assert_eq!(snapshot.todos[0].assigned_to.as_deref(), Some("session_worker"));
+    assert_eq!(
+        snapshot.todos[0].assigned_to.as_deref(),
+        Some("session_worker")
+    );
     assert_eq!(snapshot.todos[0].group.as_deref(), Some("parser"));
 
     // An unsafe session id never becomes a path.
@@ -4482,9 +4488,7 @@ fn rayu_credits_translation_forwards_full_payload_and_serializes_to_api_wire() {
         "turn_credits": 0.5,
     }));
     let wire = serde_json::to_value(&minimal[0]).unwrap();
-    assert!(
-        wire.get("billable_tokens").is_none() && wire.get("tokens_per_credit").is_none()
-    );
+    assert!(wire.get("billable_tokens").is_none() && wire.get("tokens_per_credit").is_none());
 }
 
 #[test]
@@ -4515,9 +4519,11 @@ fn model_fallback_translation_forwards_payload_and_formats_default_message() {
     assert_eq!(decoded.event, frames[0].event);
 
     // Malformed event missing requested/served model is dropped safely.
-    assert!(state
-        .legacy_event_to_api(&json!({"type": "model_fallback", "requested_model": ""}))
-        .is_empty());
+    assert!(
+        state
+            .legacy_event_to_api(&json!({"type": "model_fallback", "requested_model": ""}))
+            .is_empty()
+    );
 }
 
 #[test]

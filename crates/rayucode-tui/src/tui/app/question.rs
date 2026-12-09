@@ -450,9 +450,8 @@ impl QuestionDialog {
             } else {
                 "Preview"
             };
-            let lines = std::iter::once(Line::from(Span::styled(preview_heading, bold))).chain(
-                wrapped(preview, Style::default(), preview_width),
-            );
+            let lines = std::iter::once(Line::from(Span::styled(preview_heading, bold)))
+                .chain(wrapped(preview, Style::default(), preview_width));
             if preview_width < width {
                 layout.preview.extend(lines);
             } else {
@@ -517,22 +516,21 @@ impl QuestionDialog {
         }
         if self.form.questions.len() > 1
             && area.bottom().saturating_sub(y) > footer_rows + editor_rows + 2
+            && let Some(question) = self.form.questions.get(self.form.index)
         {
-            if let Some(question) = self.form.questions.get(self.form.index) {
-                let label = format!(
-                    "{} of {} · {}",
-                    self.form.index + 1,
-                    self.form.questions.len(),
-                    question.header.replace(['\n', '\t'], " ")
-                );
-                render_row(
-                    frame,
-                    area,
-                    y,
-                    Line::styled(safe_text(&label), Style::default().fg(dim_color())),
-                );
-                y += 1;
-            }
+            let label = format!(
+                "{} of {} · {}",
+                self.form.index + 1,
+                self.form.questions.len(),
+                question.header.replace(['\n', '\t'], " ")
+            );
+            render_row(
+                frame,
+                area,
+                y,
+                Line::styled(safe_text(&label), Style::default().fg(dim_color())),
+            );
+            y += 1;
         }
 
         let body_end = area.bottom().saturating_sub(footer_rows + editor_rows);

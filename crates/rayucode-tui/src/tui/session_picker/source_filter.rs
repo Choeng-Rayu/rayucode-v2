@@ -67,10 +67,7 @@ impl SourceFilterGroup {
     }
 
     pub(crate) fn index(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|g| *g == self)
-            .unwrap_or(0)
+        Self::ALL.iter().position(|g| *g == self).unwrap_or(0)
     }
 }
 
@@ -151,7 +148,9 @@ impl SessionPicker {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.source_filter_popup_open = false;
             }
-            KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) || modifiers.is_empty() => {
+            KeyCode::Char('f')
+                if modifiers.contains(KeyModifiers::CONTROL) || modifiers.is_empty() =>
+            {
                 self.source_filter_popup_open = false;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -176,7 +175,10 @@ impl SessionPicker {
         Some(OverlayAction::Continue)
     }
 
-    pub(super) fn handle_source_filter_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+    pub(super) fn handle_source_filter_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+    ) -> bool {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return false;
         }
@@ -228,7 +230,7 @@ impl SessionPicker {
 
         let counts = self.source_filter_counts();
         let row_count = SourceFilterGroup::ALL.len() as u16;
-        let popup_width = frame_area.width.saturating_sub(4).min(38).max(20);
+        let popup_width = frame_area.width.saturating_sub(4).clamp(20, 38);
         let popup_height = (row_count + 3).min(frame_area.height.saturating_sub(2));
         let area = Rect {
             x: frame_area.x + frame_area.width.saturating_sub(popup_width) / 2,
@@ -370,10 +372,7 @@ mod tests {
         assert!(!picker.source_filter_popup_open);
         assert_eq!(picker.source_filter, SourceFilterGroup::Codex);
         assert_eq!(picker.visible_sessions.len(), 1);
-        assert_eq!(
-            picker.selected_session().map(|s| s.id.as_str()),
-            Some("x1")
-        );
+        assert_eq!(picker.selected_session().map(|s| s.id.as_str()), Some("x1"));
 
         // Render narrow terminal (60x20) with popup open to verify no wrapping and valid hit rect
         picker.toggle_source_filter_popup();

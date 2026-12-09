@@ -1190,7 +1190,10 @@ fn load_for_dir_with_sources_tracks_winning_layer_and_path() {
         assert_eq!(sources.get("proj-only").unwrap().layer, "workspace");
         assert_eq!(sources.get("proj-only").unwrap().config_path, project_path);
         assert_eq!(sources.get("override-me").unwrap().layer, "workspace");
-        assert_eq!(sources.get("override-me").unwrap().config_path, project_path);
+        assert_eq!(
+            sources.get("override-me").unwrap().config_path,
+            project_path
+        );
     });
 
     match prev_home {

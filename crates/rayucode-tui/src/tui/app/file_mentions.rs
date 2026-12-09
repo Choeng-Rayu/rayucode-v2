@@ -765,7 +765,10 @@ mod tests {
 
     #[test]
     fn format_workspace_mention_handles_files_folders_and_spaces() {
-        assert_eq!(format_workspace_mention("src/main.rs", false), "@src/main.rs");
+        assert_eq!(
+            format_workspace_mention("src/main.rs", false),
+            "@src/main.rs"
+        );
         assert_eq!(format_workspace_mention("crates/tui", true), "@crates/tui/");
         assert_eq!(
             format_workspace_mention("my docs/plan 1.md", false),
@@ -811,7 +814,11 @@ mod tests {
         assert!(paths.contains(&("src/cli/login.rs", false)));
         assert!(paths.contains(&("my notes/spec doc.md", false)));
         assert!(paths.contains(&(".gitignore", false)));
-        assert!(!paths.iter().any(|(p, _)| *p == ".git" || p.starts_with(".git/")));
+        assert!(
+            !paths
+                .iter()
+                .any(|(p, _)| *p == ".git" || p.starts_with(".git/"))
+        );
         assert!(!paths.iter().any(|(p, _)| p.starts_with("target")));
         assert!(!paths.iter().any(|(p, _)| p.starts_with("ignored_dir")));
         assert!(!paths.iter().any(|(p, _)| *p == "debug.log"));
@@ -819,8 +826,16 @@ mod tests {
         // Empty query shows top-level folders first, then top-level files.
         let root_ranked = rank_workspace_mentions(root, &entries, "");
         assert_eq!(root_ranked[0].1, "Folder");
-        assert!(root_ranked.iter().any(|(p, d)| p == "@empty_folder/" && *d == "Folder"));
-        assert!(root_ranked.iter().any(|(p, d)| p == "@Cargo.toml" && *d == "File"));
+        assert!(
+            root_ranked
+                .iter()
+                .any(|(p, d)| p == "@empty_folder/" && *d == "Folder")
+        );
+        assert!(
+            root_ranked
+                .iter()
+                .any(|(p, d)| p == "@Cargo.toml" && *d == "File")
+        );
 
         // Query finds nested file and spaces-quoted file.
         let login = rank_workspace_mentions(root, &entries, "login");
@@ -831,7 +846,11 @@ mod tests {
 
         // Explicit drill-down into a normally-skipped dir (`target/debug/`) works on demand.
         let drilled = rank_workspace_mentions(root, &entries, "target/debug/");
-        assert!(drilled.iter().any(|(p, d)| p == "@target/debug/out.bin" && *d == "File"));
+        assert!(
+            drilled
+                .iter()
+                .any(|(p, d)| p == "@target/debug/out.bin" && *d == "File")
+        );
 
         // Traversal outside workspace is rejected.
         let escaped = rank_workspace_mentions(root, &entries, "../");

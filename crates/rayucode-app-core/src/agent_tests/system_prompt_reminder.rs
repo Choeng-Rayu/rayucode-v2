@@ -348,7 +348,11 @@ async fn orchestrator_mode_guidance_is_in_system_field_and_rewrites_swarm_tool_d
             .system
             .contains("The engine reports Ask for this request.")
     );
-    assert!(!requests[2].system.contains("## Orchestrator Mode is active"));
+    assert!(
+        !requests[2]
+            .system
+            .contains("## Orchestrator Mode is active")
+    );
     assert!(requests[2].tools.iter().any(|name| name == "bash"));
     let normal_swarm_desc = requests[2]
         .swarm_description
@@ -391,7 +395,11 @@ async fn orchestrator_mode_guidance_survives_compacted_history() {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].system, requests[1].system);
-    assert!(requests[1].system.contains("## Orchestrator Mode is active"));
+    assert!(
+        requests[1]
+            .system
+            .contains("## Orchestrator Mode is active")
+    );
     assert!(
         requests[1]
             .swarm_description

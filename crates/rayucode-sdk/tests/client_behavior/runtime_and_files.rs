@@ -475,10 +475,20 @@ fn file_change_methods_and_stream_filtering_roundtrip() {
         .expect("forced undo");
     assert!(forced_resp.ok);
 
-    assert!(client.keep_file_change("s1", Some("/repo/src/lib.rs")).unwrap().ok);
+    assert!(
+        client
+            .keep_file_change("s1", Some("/repo/src/lib.rs"))
+            .unwrap()
+            .ok
+    );
     assert!(client.keep_file_change("s1", None).unwrap().ok);
     assert!(client.undo_file_change("s1", None, false).unwrap().ok);
-    assert!(client.redo_file_change("s1", Some("/repo/src/lib.rs"), false).unwrap().ok);
+    assert!(
+        client
+            .redo_file_change("s1", Some("/repo/src/lib.rs"), false)
+            .unwrap()
+            .ok
+    );
     assert!(client.redo_file_change("s1", None, true).unwrap().ok);
 
     assert_eq!(

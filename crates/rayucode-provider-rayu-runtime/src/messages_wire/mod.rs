@@ -711,10 +711,7 @@ pub(crate) enum ApiToolParam {
     Server(Value),
 }
 
-pub(crate) fn request_tools(
-    custom: Vec<ApiTool>,
-    server: Vec<Value>,
-) -> Option<Vec<ApiToolParam>> {
+pub(crate) fn request_tools(custom: Vec<ApiTool>, server: Vec<Value>) -> Option<Vec<ApiToolParam>> {
     let (eager, deferred): (Vec<ApiTool>, Vec<ApiTool>) =
         custom.into_iter().partition(|tool| !tool.defer_loading);
     let mut out: Vec<ApiToolParam> = eager.into_iter().map(ApiToolParam::Custom).collect();

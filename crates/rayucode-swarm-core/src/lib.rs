@@ -544,10 +544,11 @@ pub fn neutralize_untrusted_peer_body(body: &str) -> String {
         if NEEDLES.iter().any(|needle| rest_lower.starts_with(needle)) {
             out.push_str("&lt;");
             idx += 1;
-        } else {
-            let ch = body[idx..].chars().next().unwrap();
+        } else if let Some(ch) = body[idx..].chars().next() {
             out.push(ch);
             idx += ch.len_utf8();
+        } else {
+            break;
         }
     }
     out
@@ -868,7 +869,10 @@ mod tests {
 
     #[test]
     fn short_session_id_handles_multibyte_utf8_without_panicking() {
-        assert_eq!(short_session_id("🐝🦊🐺🐻🐼🐨🐯🦁extra"), "🐝🦊🐺🐻🐼🐨🐯🦁");
+        assert_eq!(
+            short_session_id("🐝🦊🐺🐻🐼🐨🐯🦁extra"),
+            "🐝🦊🐺🐻🐼🐨🐯🦁"
+        );
         assert_eq!(short_session_id("short"), "short");
     }
 

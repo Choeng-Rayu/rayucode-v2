@@ -211,7 +211,11 @@ fn poll_terminal_events(
     let now = Instant::now();
     let poll_timeout = paste_burst
         .next_deadline()
-        .map(|deadline| deadline.saturating_duration_since(now).min(EVENT_POLL_INTERVAL))
+        .map(|deadline| {
+            deadline
+                .saturating_duration_since(now)
+                .min(EVENT_POLL_INTERVAL)
+        })
         .unwrap_or(EVENT_POLL_INTERVAL);
 
     if event::poll(poll_timeout)? {

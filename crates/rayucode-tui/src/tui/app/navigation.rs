@@ -880,8 +880,8 @@ impl App {
     ) -> (f32, i16) {
         let base_f = base.max(1) as f32;
         let cap_f = Self::MOUSE_SCROLL_MAX_INTENT_LINES.max(base.saturating_mul(2)) as f32;
-        let within_window = !reset
-            && gap.is_some_and(|d| d.as_millis() <= Self::MOUSE_SCROLL_ACCEL_WINDOW_MS);
+        let within_window =
+            !reset && gap.is_some_and(|d| d.as_millis() <= Self::MOUSE_SCROLL_ACCEL_WINDOW_MS);
         let next = if within_window {
             (current_accel.max(base_f) + Self::MOUSE_SCROLL_ACCEL_STEP).min(cap_f)
         } else {
@@ -894,11 +894,7 @@ impl App {
         // Gentle ease-out: drain at most 2 lines per frame on a burst,
         // decelerating to 1 line as the queue empties so scrolling stops cleanly.
         let queued = self.mouse_scroll_queue.unsigned_abs() as usize;
-        if queued >= 4 {
-            2
-        } else {
-            1
-        }
+        if queued >= 4 { 2 } else { 1 }
     }
 
     fn drain_mouse_scroll_animation(&mut self, max_steps: usize) {

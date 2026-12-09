@@ -75,13 +75,12 @@ fn parse_phase_number(value: &serde_json::Value) -> Option<u32> {
     }
 }
 
-fn parse_lane_dependencies(lane: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<String>> {
+fn parse_lane_dependencies(
+    lane: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<String>> {
     let value = lane.get("dependencies").or_else(|| lane.get("after"))?;
     let arr = value.as_array()?;
-    let deps: Option<Vec<String>> = arr
-        .iter()
-        .map(|v| v.as_str().map(str::to_string))
-        .collect();
+    let deps: Option<Vec<String>> = arr.iter().map(|v| v.as_str().map(str::to_string)).collect();
     deps
 }
 
@@ -236,17 +235,20 @@ pub(super) fn todos_from_tool_input(tc: &ToolCall) -> Option<Vec<TodoItem>> {
 }
 
 fn find_item_index(todos: &[TodoItem], key: &str) -> Option<usize> {
-    todos
-        .iter()
-        .position(|t| t.id == key || t.content == key)
+    todos.iter().position(|t| t.id == key || t.content == key)
 }
 
 /// Apply incremental `update`/`add`/`remove` patch edits from a `todo` tool call
 /// onto the previous todo list for inline transcript diff rendering.
-pub(super) fn apply_display_patch(prev: Option<&[TodoItem]>, tc: &ToolCall) -> Option<Vec<TodoItem>> {
-    let has_patch = ["update", "add", "remove"]
-        .iter()
-        .any(|key| tc.input.get(*key).is_some_and(|v| !v.is_null() && v.as_str() != Some("null")));
+pub(super) fn apply_display_patch(
+    prev: Option<&[TodoItem]>,
+    tc: &ToolCall,
+) -> Option<Vec<TodoItem>> {
+    let has_patch = ["update", "add", "remove"].iter().any(|key| {
+        tc.input
+            .get(*key)
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some("null"))
+    });
     if !has_patch {
         return None;
     }

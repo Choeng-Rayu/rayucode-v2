@@ -111,7 +111,6 @@ impl RepeatedFailureTracker {
 }
 
 impl Agent {
-
     pub(super) async fn run_turn(&mut self, print_output: bool) -> Result<String> {
         let _runtime_activity =
             crate::runtime_activity::global().try_enter_session(&self.session.id)?;
@@ -1437,10 +1436,7 @@ impl Agent {
                             }
                         }
                     }
-                    if wave_interrupted
-                        || self.is_user_cancel()
-                        || self.is_graceful_shutdown()
-                    {
+                    if wave_interrupted || self.is_user_cancel() || self.is_graceful_shutdown() {
                         let user_cancelled = self.is_user_cancel();
                         for remaining_tc in &tool_calls[(tool_index + wave_len)..] {
                             self.add_message(

@@ -351,8 +351,7 @@ mod tests {
                 since_epoch_ms: None,
             },
         );
-        let effective =
-            effective_attention_for_member(sid, "running", None, Some(125)).unwrap();
+        let effective = effective_attention_for_member(sid, "running", None, Some(125)).unwrap();
         assert_eq!(effective.kind, AgentAttentionKind::Permission);
     }
 }

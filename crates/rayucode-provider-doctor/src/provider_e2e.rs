@@ -568,7 +568,10 @@ pub async fn run_claude_native_e2e(
     _requested_model: Option<&str>,
     _tier: DoctorTier,
 ) -> anyhow::Result<DoctorReport> {
-    anyhow::bail!("{}", rayucode_base::rayu::other_providers_disabled_message())
+    anyhow::bail!(
+        "{}",
+        rayucode_base::rayu::other_providers_disabled_message()
+    )
 }
 
 #[cfg(test)]
@@ -617,7 +620,10 @@ pub async fn run_antigravity_native_e2e(
     _requested_model: Option<&str>,
     _tier: DoctorTier,
 ) -> anyhow::Result<DoctorReport> {
-    anyhow::bail!("{}", rayucode_base::rayu::other_providers_disabled_message())
+    anyhow::bail!(
+        "{}",
+        rayucode_base::rayu::other_providers_disabled_message()
+    )
 }
 
 // === Generic native-runtime doctor =========================================
@@ -788,7 +794,10 @@ impl NativeProviderKind {
             | Self::Copilot
             | Self::Bedrock
             | Self::Azure => {
-                anyhow::bail!("{}", rayucode_base::rayu::other_providers_disabled_message())
+                anyhow::bail!(
+                    "{}",
+                    rayucode_base::rayu::other_providers_disabled_message()
+                )
             }
         }
     }

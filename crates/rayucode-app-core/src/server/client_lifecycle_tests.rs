@@ -746,7 +746,7 @@ async fn client_initiated_turn_fans_out_stream_and_terminal_events_to_live_attac
             active_skill: None,
             server_failover: false,
             question_client: None,
-                permission_client: None,
+            permission_client: None,
         },
         session_id,
         &mut ProcessingState {
@@ -973,7 +973,7 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
             active_skill: None,
             server_failover: false,
             question_client: None,
-                permission_client: None,
+            permission_client: None,
         },
         session_id,
         &mut state,
@@ -1407,7 +1407,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                     active_skill: None,
                     server_failover: false,
                     question_client: None,
-                permission_client: None,
+                    permission_client: None,
                 },
                 session_id,
                 &mut ProcessingState {
@@ -1503,7 +1503,7 @@ fn reload_starting_rejects_new_turns_for_multiple_sessions() {
                     active_skill: None,
                     server_failover: false,
                     question_client: None,
-                permission_client: None,
+                    permission_client: None,
                 },
                 session_id,
                 &mut ProcessingState {
@@ -1783,14 +1783,23 @@ async fn global_runtime_command_executes_with_zero_sessions() {
         args: vec!["status".to_string()],
     };
     let payload = serde_json::to_string(&request).expect("serialize request") + "\n";
-    client_writer.write_all(payload.as_bytes()).await.expect("write");
+    client_writer
+        .write_all(payload.as_bytes())
+        .await
+        .expect("write");
 
     let mut line = String::new();
     client_reader.read_line(&mut line).await.expect("read ack");
-    assert!(matches!(decode_request_or_event(&line), ServerEvent::Ack { id: 17 }));
+    assert!(matches!(
+        decode_request_or_event(&line),
+        ServerEvent::Ack { id: 17 }
+    ));
 
     line.clear();
-    client_reader.read_line(&mut line).await.expect("read result");
+    client_reader
+        .read_line(&mut line)
+        .await
+        .expect("read result");
     match decode_request_or_event(&line) {
         ServerEvent::RuntimeCommandResult { id, command, .. } => {
             assert_eq!(id, 17);
@@ -1806,7 +1815,10 @@ async fn global_runtime_command_executes_with_zero_sessions() {
     assert!(sessions.read().await.is_empty());
     let sessions_dir = home.path().join("sessions");
     let count = std::fs::read_dir(&sessions_dir).map_or(0, |rd| rd.count());
-    assert_eq!(count, 0, "global runtime command must create 0 session files");
+    assert_eq!(
+        count, 0,
+        "global runtime command must create 0 session files"
+    );
 }
 
 #[tokio::test]
@@ -1922,7 +1934,10 @@ async fn signed_out_deferred_auth_rejects_turn_before_ack_with_auth_error() {
     match ev {
         ServerEvent::Error { id, message, .. } => {
             assert_eq!(id, 2);
-            assert!(message.contains("authentication required"), "unexpected error: {message}");
+            assert!(
+                message.contains("authentication required"),
+                "unexpected error: {message}"
+            );
         }
         other => panic!("signed-out turn must emit Error directly before Ack, got {other:?}"),
     }
@@ -2149,7 +2164,9 @@ async fn handle_run_subagent_emits_scoped_turn_events_and_rejects_busy_lock() {
                         ServerEvent::Done { id: 12 } | ServerEvent::Error { id: 12, .. }
                     )
                 }
-                other => panic!("expected scoped TurnStarted/TurnEvent from handle_run_subagent, got {other:?}"),
+                other => panic!(
+                    "expected scoped TurnStarted/TurnEvent from handle_run_subagent, got {other:?}"
+                ),
             };
             events.push(event);
             if is_terminal {

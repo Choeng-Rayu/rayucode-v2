@@ -144,7 +144,7 @@ impl PasteBurst {
             || self.has_content_after_enter
             || (self.all_ascii
                 && self.enter_count >= 1
-                && self.char_count >= PASTE_CONFIRM_MIN_CHARS_BEFORE_ENTER + 1)
+                && self.char_count > PASTE_CONFIRM_MIN_CHARS_BEFORE_ENTER)
             || (self.all_ascii && self.char_count >= PASTE_CONFIRM_MIN_ASCII_CHARS)
             || (!self.all_ascii && self.char_count >= PASTE_CONFIRM_MIN_NON_ASCII_CHARS)
     }
@@ -286,7 +286,11 @@ mod tests {
     use super::*;
 
     fn key_press(code: KeyCode, modifiers: KeyModifiers) -> Event {
-        Event::Key(KeyEvent::new_with_kind(code, modifiers, KeyEventKind::Press))
+        Event::Key(KeyEvent::new_with_kind(
+            code,
+            modifiers,
+            KeyEventKind::Press,
+        ))
     }
 
     fn key_release(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -342,7 +346,10 @@ mod tests {
 
         let end = push_windows_text(&mut burst, &payload, t0, Duration::from_micros(50));
         assert!(burst.is_confirmed());
-        assert!(drain_ready(&mut burst).is_empty(), "must not emit mid-paste");
+        assert!(
+            drain_ready(&mut burst).is_empty(),
+            "must not emit mid-paste"
+        );
 
         burst.expire(end + PASTE_ACTIVE_IDLE_FLUSH);
         let events = drain_ready(&mut burst);
@@ -569,7 +576,10 @@ mod tests {
         let t0 = Instant::now();
         let t1 = push_windows_text(&mut burst, "email", t0, Duration::from_millis(1));
         burst.push(
-            key_press(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            key_press(
+                KeyCode::Char('@'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
             t1,
         );
         let t2 = push_windows_text(
@@ -578,7 +588,10 @@ mod tests {
             t1 + Duration::from_millis(1),
             Duration::from_millis(1),
         );
-        let shortcut = key_press(KeyCode::Char('j'), KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let shortcut = key_press(
+            KeyCode::Char('j'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
         burst.push(shortcut.clone(), t2);
         assert_eq!(
             drain_ready(&mut burst),

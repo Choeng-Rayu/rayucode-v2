@@ -209,8 +209,9 @@ pub(in crate::tui::app) fn handle_server_event(
             if let Some(dialog) = &mut app.permission_dialog {
                 dialog.enqueue(prompt);
             } else {
-                app.permission_dialog =
-                    Some(super::super::permission_dialog::PermissionDialog::new(prompt));
+                app.permission_dialog = Some(
+                    super::super::permission_dialog::PermissionDialog::new(prompt),
+                );
             }
             return true;
         }
@@ -253,16 +254,28 @@ pub(in crate::tui::app) fn handle_server_event(
             }
             return true;
         }
-        ServerEvent::QuestionRequest { session_id, request_id, questions, .. } if !questions.is_empty() => {
+        ServerEvent::QuestionRequest {
+            session_id,
+            request_id,
+            questions,
+            ..
+        } if !questions.is_empty() => {
             app.wake_idle_hibernation_for("question");
             app.question_dialog = Some(super::super::question::QuestionDialog::new(
-                session_id.clone(), request_id.clone(), questions.clone(),
+                session_id.clone(),
+                request_id.clone(),
+                questions.clone(),
             ));
             return true;
         }
-        ServerEvent::QuestionClosed { session_id, request_id, reason } => {
-            if app.question_dialog.as_ref().is_some_and(|dialog| dialog.session_id == *session_id && dialog.request_id == *request_id)
-                && let Some(dialog) = app.question_dialog.take()
+        ServerEvent::QuestionClosed {
+            session_id,
+            request_id,
+            reason,
+        } => {
+            if app.question_dialog.as_ref().is_some_and(|dialog| {
+                dialog.session_id == *session_id && dialog.request_id == *request_id
+            }) && let Some(dialog) = app.question_dialog.take()
             {
                 // Resume the stream watchdog with a fresh budget after the
                 // human wait, even if the next provider call starts slowly.
@@ -273,7 +286,12 @@ pub(in crate::tui::app) fn handle_server_event(
             }
             return true;
         }
-        ServerEvent::Error { id, message, .. } if app.question_dialog.as_ref().is_some_and(|dialog| dialog.submitted == Some(*id)) => {
+        ServerEvent::Error { id, message, .. }
+            if app
+                .question_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.submitted == Some(*id)) =>
+        {
             if let Some(dialog) = &mut app.question_dialog {
                 dialog.submitted = None;
                 dialog.error = Some(message.clone());
@@ -2641,10 +2659,8 @@ fn handle_server_event_inner(
                         ));
                         drop(messages);
                     } else {
-                        let mut restored_messages: Vec<DisplayMessage> = messages
-                            .into_iter()
-                            .map(display_history_message)
-                            .collect();
+                        let mut restored_messages: Vec<DisplayMessage> =
+                            messages.into_iter().map(display_history_message).collect();
                         super::super::remote_notifications::normalize_swarm_delivery_messages(
                             &mut restored_messages,
                         );
@@ -2856,10 +2872,8 @@ fn handle_server_event_inner(
             if !app.accept_recent_history_response(id) {
                 return false;
             }
-            let mut restored_messages: Vec<_> = messages
-                .into_iter()
-                .map(display_history_message)
-                .collect();
+            let mut restored_messages: Vec<_> =
+                messages.into_iter().map(display_history_message).collect();
             if !app.recent_history_page_contains_visible_tail(
                 &mut restored_messages,
                 compacted_visible,
@@ -3180,7 +3194,8 @@ fn handle_server_event_inner(
                 // not discard the newer target used to anchor the next cycle.
                 // Persist the daemon's label, never the optimistic target.
                 if crate::rayu::other_providers_enabled()
-                    && resolved_credential == Some(rayucode_provider_core::ResolvedCredential::Oauth)
+                    && resolved_credential
+                        == Some(rayucode_provider_core::ResolvedCredential::Oauth)
                 {
                     let method = match acknowledged_provider {
                         Some(rayucode_provider_core::ActiveProvider::Claude) => {
@@ -3215,21 +3230,23 @@ fn handle_server_event_inner(
                 let display_model = if model_actually_changed
                     && app.remote_provider_name.as_deref().is_some_and(|provider| {
                         provider.eq_ignore_ascii_case(crate::rayu::RAYU_PROVIDER_DISPLAY_NAME)
-                    })
-                {
+                    }) {
                     let route = app.remote_model_options.iter().find(|route| {
-                        route.model == model && route.api_method == crate::rayu::RAYU_ROUTE_API_METHOD
+                        route.model == model
+                            && route.api_method == crate::rayu::RAYU_ROUTE_API_METHOD
                     });
-                    route.and_then(|route| route.presentation.as_ref()).map_or_else(
-                        || {
-                            rayucode_session_types::ModelRoutePresentation::from_legacy_rayu(
-                                &model,
-                                route.map_or("", |route| route.detail.as_str()),
-                            )
-                            .label
-                        },
-                        |presentation| presentation.label.clone(),
-                    )
+                    route
+                        .and_then(|route| route.presentation.as_ref())
+                        .map_or_else(
+                            || {
+                                rayucode_session_types::ModelRoutePresentation::from_legacy_rayu(
+                                    &model,
+                                    route.map_or("", |route| route.detail.as_str()),
+                                )
+                                .label
+                            },
+                            |presentation| presentation.label.clone(),
+                        )
                 } else {
                     model.clone()
                 };

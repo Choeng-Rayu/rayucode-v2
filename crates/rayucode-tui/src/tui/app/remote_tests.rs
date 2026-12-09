@@ -1471,12 +1471,8 @@ fn handle_tick_fires_remote_history_watchdog_before_history_loads() {
 fn clear_completion_unblocks_remote_history_gate_and_requests_redraw() {
     let mut app = create_test_app();
     app.is_remote = true;
-    app.remote_turn_fence.bootstrap(
-        "ses_old_unsaved".to_string(),
-        "gen-1".to_string(),
-        0,
-        None,
-    );
+    app.remote_turn_fence
+        .bootstrap("ses_old_unsaved".to_string(), "gen-1".to_string(), 0, None);
     app.begin_remote_history_wait();
     app.set_remote_startup_phase(super::super::RemoteStartupPhase::LoadingSession);
     app.pending_reload_session_id = Some("ses_old_unsaved".to_string());

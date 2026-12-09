@@ -365,11 +365,21 @@ async fn telegram_hosted_uses_and_refreshes_linked_product_auth_when_cli_is_sign
         auth_product: Some("desktop".into()),
     })
     .unwrap();
-    assert_eq!(transport.send(42, "hello from cli poller", None).await.unwrap(), 99);
+    assert_eq!(
+        transport
+            .send(42, "hello from cli poller", None)
+            .await
+            .unwrap(),
+        99
+    );
     let [first, refresh, retry] = std::array::from_fn(|_| requests.recv().unwrap());
     assert!(first.contains("authorization: Bearer desktop-access-1\r\n"));
     assert!(refresh.starts_with("POST /cli/refresh "));
-    assert!(refresh.to_ascii_lowercase().contains("x-rayu-client: studio\r\n"));
+    assert!(
+        refresh
+            .to_ascii_lowercase()
+            .contains("x-rayu-client: studio\r\n")
+    );
     assert!(retry.contains("authorization: Bearer desktop-access-2\r\n"));
     // Renewed token persisted back to Desktop's auth file, leaving CLI signed out.
     assert!(read_session().is_none());
@@ -981,7 +991,10 @@ fn rayu_only_mode_locks_auth_and_multiprovider_to_rayu_only() {
         crate::auth::AuthStatus::invalidate_cache();
         let status = crate::auth::AuthStatus::check_fast();
         assert_eq!(status.rayu, crate::auth::AuthState::NotConfigured);
-        assert_eq!(status.anthropic.state, crate::auth::AuthState::NotConfigured);
+        assert_eq!(
+            status.anthropic.state,
+            crate::auth::AuthState::NotConfigured
+        );
         assert_eq!(status.openai, crate::auth::AuthState::NotConfigured);
         assert_eq!(status.openrouter, crate::auth::AuthState::NotConfigured);
         assert!(!status.has_any_available());
@@ -1080,7 +1093,8 @@ async fn rayu_only_mode_unauthenticated_completion_and_fork_never_mention_openro
     let env = RayuTestEnv::new();
     let _rayu_only = scoped_other_providers_enabled_for_tests(false);
     crate::auth::AuthStatus::invalidate_cache();
-    let multi = crate::provider::MultiProvider::from_auth_status(crate::auth::AuthStatus::default());
+    let multi =
+        crate::provider::MultiProvider::from_auth_status(crate::auth::AuthStatus::default());
 
     let forked = multi.fork();
     assert_eq!(forked.name(), RAYU_PROVIDER_DISPLAY_NAME);
@@ -1091,10 +1105,7 @@ async fn rayu_only_mode_unauthenticated_completion_and_fork_never_mention_openro
         Err(err) => err,
     };
     let msg = err.to_string();
-    assert!(
-        msg.contains("Rayu"),
-        "expected Rayu auth error, got: {msg}"
-    );
+    assert!(msg.contains("Rayu"), "expected Rayu auth error, got: {msg}");
     assert!(
         !msg.to_ascii_lowercase().contains("openrouter")
             && !msg.to_ascii_lowercase().contains("claude")
@@ -1248,7 +1259,11 @@ async fn fetch_me_and_credits_refresh_jwt_once_on_401_and_respect_client_product
     .to_string();
 
     let (base, requests) = mock_server(vec![
-        (401, r#"{"error":{"message":"invalid token"}}"#.into(), Duration::ZERO),
+        (
+            401,
+            r#"{"error":{"message":"invalid token"}}"#.into(),
+            Duration::ZERO,
+        ),
         (200, refreshed, Duration::ZERO),
         (200, me_ok, Duration::ZERO),
         (200, credits_ok, Duration::ZERO),

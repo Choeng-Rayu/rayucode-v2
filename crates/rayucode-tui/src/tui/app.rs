@@ -97,7 +97,6 @@ mod input_help;
 mod local;
 mod misc_ui;
 mod model_access_dialog;
-mod permission_dialog;
 mod model_context;
 mod navigation;
 mod observe;
@@ -106,6 +105,7 @@ mod onboarding_flow_control;
 pub(crate) mod onboarding_graph;
 mod onboarding_repair;
 mod onboarding_sim;
+mod permission_dialog;
 pub(crate) mod pop_messages;
 mod productivity;
 mod prompt_history;
@@ -3016,8 +3016,7 @@ impl App {
     }
 
     pub(super) fn maybe_open_model_access_dialog_from_error(&mut self, error_text: &str) -> bool {
-        let Some(info) = crate::rayu::extract_model_access_error_from_text(error_text)
-        else {
+        let Some(info) = crate::rayu::extract_model_access_error_from_text(error_text) else {
             return false;
         };
         let fallback_model = if self.is_remote {
@@ -3047,14 +3046,12 @@ impl App {
         };
         for route in routes {
             let route_bare = strip_rayu_model_prefix(&route.model);
-            if route.model.eq_ignore_ascii_case(needle)
-                || route_bare.eq_ignore_ascii_case(needle_bare)
+            if (route.model.eq_ignore_ascii_case(needle)
+                || route_bare.eq_ignore_ascii_case(needle_bare))
+                && !route.available
+                && let Some(access) = route.access.as_ref().filter(|a| a.is_governance_locked())
             {
-                if !route.available
-                    && let Some(access) = route.access.as_ref().filter(|a| a.is_governance_locked())
-                {
-                    return Some((route_bare.to_string(), access.clone()));
-                }
+                return Some((route_bare.to_string(), access.clone()));
             }
         }
         None

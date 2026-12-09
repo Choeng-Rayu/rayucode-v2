@@ -335,8 +335,7 @@ pub fn build_compaction_conversation_text(
                 ContentBlock::ToolResult {
                     content, is_error, ..
                 } => {
-                    let excerpt =
-                        format_compaction_tool_excerpt(content, is_error == &Some(true));
+                    let excerpt = format_compaction_tool_excerpt(content, is_error == &Some(true));
                     if is_error == &Some(true) {
                         conversation_text.push_str(&format!("[Tool Error: {}]\n", excerpt));
                     } else {

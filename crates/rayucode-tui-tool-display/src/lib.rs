@@ -79,18 +79,10 @@ pub fn classify_tool_color_category(name: &str) -> ToolColorCategory {
         "read" | "read_file" | "view" | "cat" | "lsp" | "read_mcp_resource" => {
             ToolColorCategory::Read
         }
-        "grep"
-        | "glob"
-        | "find"
-        | "search"
-        | "list_dir"
-        | "ls"
-        | "web_search"
-        | "websearch"
-        | "tool_search"
-        | "discover_tools"
-        | "integration_tools"
-        | "list_mcp_resources" => ToolColorCategory::Search,
+        "grep" | "glob" | "find" | "search" | "list_dir" | "ls" | "web_search" | "websearch"
+        | "tool_search" | "discover_tools" | "integration_tools" | "list_mcp_resources" => {
+            ToolColorCategory::Search
+        }
         "edit" | "edit_file" | "multiedit" | "write" | "write_file" | "patch" | "apply_patch"
         | "replace" | "notebook_edit" | "todo" | "todo_write" | "todowrite" | "todo_read"
         | "todoread" => ToolColorCategory::Edit,

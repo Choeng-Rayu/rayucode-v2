@@ -1533,9 +1533,7 @@ impl App {
             // On Tab when the current folder is already exact (e.g. `@src/`),
             // advance into the first child if one exists, otherwise finish with
             // a trailing space.
-            if super::file_mentions::formatted_mention_is_dir(&selected)
-                && suggestions.len() > 1
-            {
+            if super::file_mentions::formatted_mention_is_dir(&selected) && suggestions.len() > 1 {
                 selected_idx = (selected_idx + 1) % suggestions.len();
                 selected = suggestions[selected_idx].0.clone();
             } else {

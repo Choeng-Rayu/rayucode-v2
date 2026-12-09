@@ -12,10 +12,7 @@ const ORCHESTRATOR_TURN_REINFORCEMENT: &str = "<system-reminder>\nOrchestrator M
 /// Apply permission-mode instructions (Plan / Orchestrator / Ask / Auto-edit /
 /// Full Manage) to a `SplitSystemPrompt`, keeping static and dynamic segments
 /// cache-stable. Shared by daemon `Agent` turns and local CLI turns.
-pub fn apply_permission_mode_to_split_prompt(
-    mode: PermissionMode,
-    prompt: &mut SplitSystemPrompt,
-) {
+pub fn apply_permission_mode_to_split_prompt(mode: PermissionMode, prompt: &mut SplitSystemPrompt) {
     let mut system = match mode {
         PermissionMode::Plan => PLAN_MODE_PROMPT.trim().to_owned(),
         PermissionMode::Orchestrator => ORCHESTRATOR_MODE_PROMPT.trim().to_owned(),
@@ -33,7 +30,9 @@ pub fn apply_permission_mode_to_split_prompt(
         if !prompt.dynamic_part.is_empty() {
             prompt.dynamic_part.push_str("\n\n");
         }
-        prompt.dynamic_part.push_str(ORCHESTRATOR_TURN_REINFORCEMENT);
+        prompt
+            .dynamic_part
+            .push_str(ORCHESTRATOR_TURN_REINFORCEMENT);
     }
 }
 
@@ -282,9 +281,11 @@ impl Agent {
         memory_prompt: Option<&str>,
     ) -> (crate::prompt::SplitSystemPrompt, crate::prompt::ContextInfo) {
         if let Some(ref override_prompt) = self.session.system_prompt {
-            let mut info = crate::prompt::ContextInfo::default();
-            info.system_prompt_chars = override_prompt.len();
-            info.total_chars = override_prompt.len();
+            let info = crate::prompt::ContextInfo {
+                system_prompt_chars: override_prompt.len(),
+                total_chars: override_prompt.len(),
+                ..crate::prompt::ContextInfo::default()
+            };
             return (
                 crate::prompt::SplitSystemPrompt {
                     static_part: override_prompt.clone(),

@@ -469,10 +469,7 @@ impl Agent {
                 _ => {}
             }
             current_parts.push(message.content);
-            if let Some(reminder) = message
-                .system_reminder
-                .filter(|r| !r.trim().is_empty())
-            {
+            if let Some(reminder) = message.system_reminder.filter(|r| !r.trim().is_empty()) {
                 current_reminders.push(reminder);
             }
             current_images.extend(message.images);

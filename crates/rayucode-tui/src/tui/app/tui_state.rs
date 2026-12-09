@@ -2179,8 +2179,7 @@ impl crate::tui::TuiState for App {
     }
 
     fn legacy_passive_swarm_strip_enabled(&self) -> bool {
-        self.debug_force_inline_gallery
-            || std::env::var_os("RAYU_LEGACY_SWARM_STRIP").is_some()
+        self.debug_force_inline_gallery || std::env::var_os("RAYU_LEGACY_SWARM_STRIP").is_some()
     }
 
     fn project_activity_summary(&self) -> crate::protocol::ProjectActivitySummary {

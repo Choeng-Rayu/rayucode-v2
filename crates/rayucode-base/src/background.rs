@@ -937,7 +937,9 @@ impl BackgroundTaskManager {
         let capped_bytes = max_bytes.min(i64::MAX as usize);
         let truncated_from_start = file_len > capped_bytes as u64;
         if truncated_from_start {
-            file.seek(SeekFrom::End(-(capped_bytes as i64))).await.ok()?;
+            file.seek(SeekFrom::End(-(capped_bytes as i64)))
+                .await
+                .ok()?;
         }
 
         let mut buf = Vec::with_capacity(file_len.min(capped_bytes as u64) as usize);
@@ -1439,7 +1441,13 @@ impl BackgroundTaskManager {
             task.handle.abort();
             let _ = (&mut task.handle).await;
 
-            let (task_id_owned, tool_name_owned, display_name_owned, session_id_owned, duration_secs) = {
+            let (
+                task_id_owned,
+                tool_name_owned,
+                display_name_owned,
+                session_id_owned,
+                duration_secs,
+            ) = {
                 let _status_guard = self.progress_updates.lock().await;
 
                 // Update status file

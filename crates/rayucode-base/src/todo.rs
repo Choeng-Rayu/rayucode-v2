@@ -473,9 +473,8 @@ pub fn link_worker_lane(coordinator: &str, worker: &str, lane: &str) -> Result<V
     for old_worker in displaced_workers {
         let mut old_links = load_lane_links(&old_worker);
         let before = old_links.len();
-        old_links.retain(|existing| {
-            !(existing.coordinator == coordinator && existing.lane == lane)
-        });
+        old_links
+            .retain(|existing| !(existing.coordinator == coordinator && existing.lane == lane));
         if old_links.len() != before {
             save_lane_links(&old_worker, &old_links)?;
         }

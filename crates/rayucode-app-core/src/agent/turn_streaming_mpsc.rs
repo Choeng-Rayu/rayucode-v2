@@ -1877,10 +1877,7 @@ impl Agent {
                                         error: None,
                                     });
                                     let side_pane_images = tool_output_side_pane_images(
-                                        &wtc.id,
-                                        &wtc.name,
-                                        &wtc.input,
-                                        &output,
+                                        &wtc.id, &wtc.name, &wtc.input, &output,
                                     );
                                     if !side_pane_images.is_empty() {
                                         let _ = event_tx.send(ServerEvent::SidePaneImages {
@@ -1932,9 +1929,7 @@ impl Agent {
                         if inline_output_tap {
                             self.publish_inline_tail();
                         }
-                        if wave_interrupted
-                            || self.is_user_cancel()
-                            || self.is_graceful_shutdown()
+                        if wave_interrupted || self.is_user_cancel() || self.is_graceful_shutdown()
                         {
                             let user_cancelled = self.is_user_cancel();
                             for remaining_tc in &tool_calls[(tool_index + wave_len)..] {
@@ -2296,7 +2291,9 @@ impl Agent {
                         tc.name,
                         tool_elapsed.as_secs_f64()
                     ));
-                    background_handle.expect("interrupted spawned tool").abort();
+                    if let Some(handle) = background_handle {
+                        handle.abort();
+                    }
 
                     let interrupted_msg = format!(
                         "Tool '{}' interrupted by user after {:.1}s",
@@ -2349,7 +2346,9 @@ impl Agent {
                         tc.name,
                         tool_elapsed.as_secs_f64()
                     ));
-                    background_handle.expect("interrupted spawned tool").abort();
+                    if let Some(handle) = background_handle {
+                        handle.abort();
+                    }
 
                     // For selfdev reload and wait-like tools, the interruption is expected:
                     // selfdev initiated the restart, while wait-like tools should be resumed
@@ -2401,6 +2400,9 @@ impl Agent {
                         tool_elapsed.as_secs_f64()
                     ));
 
+                    let Some(handle) = background_handle else {
+                        anyhow::bail!("tool handoff missing background handle");
+                    };
                     let bg_info = crate::background::global()
                         .adopt_with_options(
                             &tc.name,
@@ -2408,7 +2410,7 @@ impl Agent {
                             &self.session.id,
                             true,
                             false,
-                            background_handle.expect("tool handed off from the foreground"),
+                            handle,
                         )
                         .await;
                     if let Some(dir) = self.working_dir() {

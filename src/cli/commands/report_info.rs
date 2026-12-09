@@ -482,7 +482,9 @@ pub(super) async fn run_usage_command(emit_json: bool) -> Result<()> {
         println!("Next steps:");
         if !crate::rayu::other_providers_enabled() {
             println!("- Use `rayu login --provider rayu` to sign in with your Rayu account.");
-            println!("- Or set `RAYU_API_KEY` (or run `rayu login --provider rayu --api-key <key>`).");
+            println!(
+                "- Or set `RAYU_API_KEY` (or run `rayu login --provider rayu --api-key <key>`)."
+            );
         } else {
             println!("- Use `rayu login --provider claude` to connect Claude OAuth.");
             println!("- Use `rayu login --provider openai` to connect ChatGPT / Codex OAuth.");

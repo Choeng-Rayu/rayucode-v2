@@ -214,15 +214,18 @@ async fn list_tools_rejects_empty_string_and_invalid_filter_types() {
     for (snippet, expected) in [
         (r#"return listTools("");"#, "cannot be empty"),
         (r#"return listTools("   ");"#, "cannot be empty"),
-        (r#"return listTools(123);"#, "expects a non-empty string or RegExp"),
-        (r#"return listTools({});"#, "expects a non-empty string or RegExp"),
+        (
+            r#"return listTools(123);"#,
+            "expects a non-empty string or RegExp",
+        ),
+        (
+            r#"return listTools({});"#,
+            "expects a non-empty string or RegExp",
+        ),
     ] {
         let out = exec(snippet).await;
         assert!(
-            out.error
-                .as_deref()
-                .unwrap_or("")
-                .contains(expected),
+            out.error.as_deref().unwrap_or("").contains(expected),
             "expected `{expected}` for `{snippet}`, got: {:?}",
             out
         );

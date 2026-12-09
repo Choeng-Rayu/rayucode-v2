@@ -53,9 +53,12 @@ struct OwnedMutation {
 
 async fn persist(mutation: OwnedMutation) {
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let after_mode = mutation
-            .after_mode
-            .or_else(|| mutation.after_existed.then(|| read_unix_mode(&mutation.path)).flatten());
+        let after_mode = mutation.after_mode.or_else(|| {
+            mutation
+                .after_existed
+                .then(|| read_unix_mode(&mutation.path))
+                .flatten()
+        });
         crate::file_changes::record_mutation(FileMutationRecord {
             session_id: &mutation.session_id,
             working_dir: mutation.working_dir.as_deref(),
@@ -339,7 +342,12 @@ mod tests {
             .find(|f| f.display_path == "moved.rs")
             .unwrap();
         assert_eq!(moved.kind, FileChangeKind::Renamed);
-        assert!(moved.old_path.as_deref().is_some_and(|p| p.ends_with("orig.rs")));
+        assert!(
+            moved
+                .old_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("orig.rs"))
+        );
 
         let moved_diff = get_diff(sid, "moved.rs").unwrap();
         assert_eq!(moved_diff.original_content, "pub fn x() {}\n");
@@ -374,7 +382,11 @@ mod tests {
 
         // RedoAll re-applies all 5 files cleanly!
         let redone = apply_action(sid, FileChangeActionKind::RedoAll, None, false).unwrap();
-        assert!(redone.ok, "unexpected redo conflicts: {:?}", redone.conflicts);
+        assert!(
+            redone.ok,
+            "unexpected redo conflicts: {:?}",
+            redone.conflicts
+        );
         assert_eq!(
             std::fs::read_to_string(ws.path().join("alpha.rs")).unwrap(),
             "fn alpha() -> i32 {\n    2\n}\n"

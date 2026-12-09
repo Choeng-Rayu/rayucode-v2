@@ -1175,7 +1175,9 @@ async fn comm_summary_resolves_friendly_name_and_works_when_target_is_busy_or_se
             assert_eq!(tool_calls.len(), 1);
             assert_eq!(tool_calls[0].tool_name, "read");
         }
-        other => panic!("expected CommSummaryResponse for busy self via friendly name, got {other:?}"),
+        other => {
+            panic!("expected CommSummaryResponse for busy self via friendly name, got {other:?}")
+        }
     }
 
     if let Some(prev) = prev_home {

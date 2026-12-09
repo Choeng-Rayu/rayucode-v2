@@ -78,7 +78,10 @@ impl Tool for WebFetchTool {
             return Err(anyhow::anyhow!("URL must start with http:// or https://"));
         }
 
-        let timeout = params.timeout.unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
+        let timeout = params
+            .timeout
+            .unwrap_or(DEFAULT_TIMEOUT)
+            .clamp(1, MAX_TIMEOUT);
         let format = params.format.as_deref().unwrap_or("markdown");
 
         let response = client

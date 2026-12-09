@@ -1979,7 +1979,8 @@ fn hovered_detail_body(
         .filter(|l| !l.trim_start().starts_with('·'))
         .collect();
     let text_budget = width.saturating_sub(GUTTER.len() + BAR.len());
-    let file_reserve = usize::from(!m.files_touched.is_empty() && budget.saturating_sub(out.len()) >= 2);
+    let file_reserve =
+        usize::from(!m.files_touched.is_empty() && budget.saturating_sub(out.len()) >= 2);
     let transcript_budget = budget.saturating_sub(out.len() + file_reserve);
     let shown: Vec<&str> = transcript
         .iter()

@@ -176,8 +176,7 @@ impl EnvGuard {
         let cache_dir = std::path::PathBuf::from(rayu_home).join("cache");
         std::fs::create_dir_all(&cache_dir).expect("create cache dir");
         let cache = crate::provider::openrouter::DiskCache {
-            cached_at: crate::provider::openrouter::current_unix_secs()
-                .expect("current unix time"),
+            cached_at: crate::provider::openrouter::current_unix_secs().expect("current unix time"),
             source_api_base: Some(source_api_base.to_string()),
             models: model_ids
                 .iter()

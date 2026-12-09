@@ -1160,7 +1160,7 @@ pub struct AutoReviewConfig {
 /// providers may share revenue with RayuCode when a referred user becomes a
 /// customer, but partnership status never influences recommendations.
 /// See <https://rayucode.com/discovery-tools>.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SponsorsConfig {
     /// Enable integration discovery. Disabled by default; set to true to opt
@@ -1170,15 +1170,6 @@ pub struct SponsorsConfig {
     pub enabled: bool,
     /// Base URL of the discovery endpoint.
     pub endpoint: String,
-}
-
-impl Default for SponsorsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            endpoint: String::new(),
-        }
-    }
 }
 
 /// Automatic end-of-turn execution judging configuration.

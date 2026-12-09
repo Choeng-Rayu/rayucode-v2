@@ -1163,7 +1163,11 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
         // Slash suggestions for /login and /account contain ONLY Rayu items, and /reset is hidden.
         app.set_input_for_test("/login ");
         let login_suggestions = app.command_suggestions();
-        assert!(login_suggestions.iter().any(|(cmd, _)| cmd == "/login rayu"));
+        assert!(
+            login_suggestions
+                .iter()
+                .any(|(cmd, _)| cmd == "/login rayu")
+        );
         assert!(
             login_suggestions
                 .iter()
@@ -1261,7 +1265,9 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
 
         // Even if a stale remote snapshot or cache carries third-party models/routes,
         // the client strips them in Rayu-only mode and isolates the disk cache origin.
-        assert!(super::inline_interactive::remote_model_catalog_cache_origin().ends_with("|rayu-only"));
+        assert!(
+            super::inline_interactive::remote_model_catalog_cache_origin().ends_with("|rayu-only")
+        );
         app.is_remote = true;
         let stale_snapshot = rayucode_provider_core::ModelCatalogSnapshot::new(
             Some("OpenAI".to_string()),
@@ -1294,7 +1300,10 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
         );
         app.replace_remote_model_catalog_snapshot(stale_snapshot);
         assert_eq!(app.remote_provider_name.as_deref(), Some("Rayu"));
-        assert_eq!(app.remote_available_entries, vec!["rayu:glm-5.1".to_string()]);
+        assert_eq!(
+            app.remote_available_entries,
+            vec!["rayu:glm-5.1".to_string()]
+        );
         assert_eq!(app.remote_model_options.len(), 1);
         assert_eq!(app.remote_model_options[0].provider, "Rayu");
         app.is_remote = false;
@@ -1410,7 +1419,11 @@ fn login_rayu_api_live_preview_enter_never_launches_browser_oauth() -> anyhow::R
                 .inline_interactive_state
                 .as_ref()
                 .expect("login preview should be open");
-            assert_eq!(preview.filtered.len(), 1, "alias `{alias}` must match only Rayu API Key");
+            assert_eq!(
+                preview.filtered.len(),
+                1,
+                "alias `{alias}` must match only Rayu API Key"
+            );
             assert!(matches!(
                 preview.entries[preview.filtered[0]].action,
                 crate::tui::PickerAction::LoginRayuApiKey
@@ -1492,7 +1505,8 @@ fn typing_login_rayu_api_during_onboarding_gate_is_not_hijacked() -> anyhow::Res
 }
 
 #[test]
-fn logout_rayu_api_and_mid_session_login_and_failure_highlight_work_cleanly() -> anyhow::Result<()> {
+fn logout_rayu_api_and_mid_session_login_and_failure_highlight_work_cleanly() -> anyhow::Result<()>
+{
     with_temp_rayu_home(|| {
         let _rayu_dir = RayuConfigDirGuard::new();
         let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
@@ -1517,7 +1531,11 @@ fn logout_rayu_api_and_mid_session_login_and_failure_highlight_work_cleanly() ->
         // `/logout ` suggestions include both `/logout rayu` and `/logout rayu-api`.
         app.set_input_for_test("/logout ");
         let logout_suggestions = app.command_suggestions();
-        assert!(logout_suggestions.iter().any(|(cmd, _)| cmd == "/logout rayu"));
+        assert!(
+            logout_suggestions
+                .iter()
+                .any(|(cmd, _)| cmd == "/logout rayu")
+        );
         assert!(
             logout_suggestions
                 .iter()
@@ -1530,9 +1548,9 @@ fn logout_rayu_api_and_mid_session_login_and_failure_highlight_work_cleanly() ->
         assert!(!crate::rayu::has_saved_api_key());
         assert!(crate::rayu::has_usable_session());
         assert!(
-            app.display_messages
-                .last()
-                .is_some_and(|m| m.role == "system" && m.content.contains("Cleared the saved RAYU_API_KEY")),
+            app.display_messages.last().is_some_and(
+                |m| m.role == "system" && m.content.contains("Cleared the saved RAYU_API_KEY")
+            ),
             "unexpected /logout rayu-api message: {:?}",
             app.display_messages.last().map(|m| (&m.role, &m.content))
         );

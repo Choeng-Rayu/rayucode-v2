@@ -70,7 +70,10 @@ impl MultiProvider {
                     .complete(messages, tools, system, resume_session_id)
                     .await;
             }
-            return Err(anyhow::anyhow!("{}", crate::rayu::auth_gate_error_message()));
+            return Err(anyhow::anyhow!(
+                "{}",
+                crate::rayu::auth_gate_error_message()
+            ));
         }
         self.reconcile_auth_if_provider_missing(provider);
         match provider {
@@ -213,7 +216,10 @@ impl MultiProvider {
                     )
                     .await;
             }
-            return Err(anyhow::anyhow!("{}", crate::rayu::auth_gate_error_message()));
+            return Err(anyhow::anyhow!(
+                "{}",
+                crate::rayu::auth_gate_error_message()
+            ));
         }
         self.reconcile_auth_if_provider_missing(provider);
         match provider {

@@ -1439,11 +1439,7 @@ pub(super) async fn handle_comm_stop(
                     member,
                     force,
                     requester_is_root_coordinator,
-                ) || super::swarm_is_self_or_ancestor(
-                    &members,
-                    &req_session_id,
-                    &target_session,
-                )
+                ) || super::swarm_is_self_or_ancestor(&members, &req_session_id, &target_session)
             })
             .unwrap_or(false)
     };
@@ -1687,10 +1683,9 @@ pub(super) async fn ensure_orchestrator_swarm_enrollment(
 ) -> Option<String> {
     let existing = {
         let members = swarm_members.read().await;
-        match members.get(session_id) {
-            Some(member) => Some(member.swarm_id.clone()),
-            None => None,
-        }
+        members
+            .get(session_id)
+            .map(|member| member.swarm_id.clone())
     }?;
     if let Some(swarm_id) = existing {
         let mut members = swarm_members.write().await;
@@ -1710,14 +1705,11 @@ pub(super) async fn ensure_orchestrator_swarm_enrollment(
     }
     {
         let mut members = swarm_members.write().await;
-        if let Some(member) = members.get_mut(session_id) {
-            member.swarm_enabled = true;
-            member.swarm_id = Some(new_swarm_id.clone());
-            if member.role.is_empty() {
-                member.role = "agent".to_string();
-            }
-        } else {
-            return None;
+        let member = members.get_mut(session_id)?;
+        member.swarm_enabled = true;
+        member.swarm_id = Some(new_swarm_id.clone());
+        if member.role.is_empty() {
+            member.role = "agent".to_string();
         }
     }
     broadcast_swarm_status(&new_swarm_id, swarm_members, swarms_by_id).await;

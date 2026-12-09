@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -162,9 +162,7 @@ impl McpHandle {
         let mut seen_cursors: HashSet<String> = HashSet::new();
 
         for page in 0..MAX_TOOLS_LIST_PAGES {
-            let params = cursor
-                .as_ref()
-                .map(|cursor| json!({ "cursor": cursor }));
+            let params = cursor.as_ref().map(|cursor| json!({ "cursor": cursor }));
             let response = self.request("tools/list", params).await?;
             let Some(result) = response.result else {
                 break;
@@ -815,9 +813,7 @@ impl Drop for McpClient {
                         .spawn(move || {
                             let _ = crate::platform::signal_detached_process_group(pid, 0);
                             if let Err(error) = child.start_kill() {
-                                crate::logging::info(&format!(
-                                    "MCP child cleanup failed: {error}"
-                                ));
+                                crate::logging::info(&format!("MCP child cleanup failed: {error}"));
                             }
                             drop(child);
                         });

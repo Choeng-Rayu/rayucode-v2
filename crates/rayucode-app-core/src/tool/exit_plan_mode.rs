@@ -171,9 +171,8 @@ impl Tool for ExitPlanModeTool {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let recommended = parse_recommended_mode(
-            input.get("recommended_mode").and_then(Value::as_str),
-        );
+        let recommended =
+            parse_recommended_mode(input.get("recommended_mode").and_then(Value::as_str));
 
         let choices = ordered_choices(recommended);
         let question_text = match title {
@@ -223,7 +222,12 @@ impl Tool for ExitPlanModeTool {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .collect();
-            if let Some(notes) = answer.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(notes) = answer
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 feedback_parts.push(notes);
             }
             let feedback = feedback_parts.join("\n");
@@ -278,10 +282,12 @@ mod tests {
     async fn rejects_when_not_in_plan_mode() {
         let session = crate::id::new_id("epm-not-plan");
         let (tx, _rx) = mpsc::unbounded_channel();
-        let perm = Arc::new(permission_gate::PermissionConnection::new_interactive_with_mode(
-            tx.clone(),
-            PermissionMode::FullManage,
-        ));
+        let perm = Arc::new(
+            permission_gate::PermissionConnection::new_interactive_with_mode(
+                tx.clone(),
+                PermissionMode::FullManage,
+            ),
+        );
         let qconn = Arc::new(ask_user_question::QuestionConnection::new(tx));
 
         let err = permission_gate::scope(
@@ -302,10 +308,12 @@ mod tests {
     async fn approve_transitions_mode_invalidates_tools_and_emits_event() {
         let session = crate::id::new_id("epm-approve");
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let perm = Arc::new(permission_gate::PermissionConnection::new_interactive_with_mode(
-            tx.clone(),
-            PermissionMode::Plan,
-        ));
+        let perm = Arc::new(
+            permission_gate::PermissionConnection::new_interactive_with_mode(
+                tx.clone(),
+                PermissionMode::Plan,
+            ),
+        );
         let qconn = Arc::new(ask_user_question::QuestionConnection::new(tx));
 
         let runner = {
@@ -360,7 +368,11 @@ mod tests {
             },
         );
         qconn
-            .respond(&session, &request_id, QuestionResponse::Answered { answers })
+            .respond(
+                &session,
+                &request_id,
+                QuestionResponse::Answered { answers },
+            )
             .unwrap();
 
         let output = runner.await.unwrap().unwrap();
@@ -388,10 +400,12 @@ mod tests {
     async fn custom_feedback_or_decline_keeps_plan_mode_active() {
         let session = crate::id::new_id("epm-revise");
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let perm = Arc::new(permission_gate::PermissionConnection::new_interactive_with_mode(
-            tx.clone(),
-            PermissionMode::Plan,
-        ));
+        let perm = Arc::new(
+            permission_gate::PermissionConnection::new_interactive_with_mode(
+                tx.clone(),
+                PermissionMode::Plan,
+            ),
+        );
         let qconn = Arc::new(ask_user_question::QuestionConnection::new(tx));
 
         // 1. Custom feedback keeps Plan Mode active.
@@ -431,7 +445,11 @@ mod tests {
             },
         );
         qconn
-            .respond(&session, &request_id, QuestionResponse::Answered { answers })
+            .respond(
+                &session,
+                &request_id,
+                QuestionResponse::Answered { answers },
+            )
             .unwrap();
 
         let output = runner.await.unwrap().unwrap();

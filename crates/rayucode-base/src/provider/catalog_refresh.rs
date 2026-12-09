@@ -67,49 +67,65 @@ impl MultiProvider {
         ) = tokio::join!(
             async {
                 match anthropic {
-                    Some(provider) => refresh_child_catalog(provider.as_ref(), force, timeout).await,
+                    Some(provider) => {
+                        refresh_child_catalog(provider.as_ref(), force, timeout).await
+                    }
                     None => Ok(()),
                 }
             },
             async {
                 match openai {
-                    Some(provider) => refresh_child_catalog(provider.as_ref(), force, timeout).await,
+                    Some(provider) => {
+                        refresh_child_catalog(provider.as_ref(), force, timeout).await
+                    }
                     None => Ok(()),
                 }
             },
             async {
                 match openrouter {
-                    Some(provider) => refresh_child_catalog(provider.as_ref(), force, timeout).await,
+                    Some(provider) => {
+                        refresh_child_catalog(provider.as_ref(), force, timeout).await
+                    }
                     None => Ok(()),
                 }
             },
             async {
                 match copilot {
-                    Some(provider) => refresh_child_catalog(provider.as_ref(), force, timeout).await,
+                    Some(provider) => {
+                        refresh_child_catalog(provider.as_ref(), force, timeout).await
+                    }
                     None => Ok(()),
                 }
             },
             async {
                 match antigravity {
-                    Some(provider) => refresh_child_catalog(provider.as_ref(), force, timeout).await,
+                    Some(provider) => {
+                        refresh_child_catalog(provider.as_ref(), force, timeout).await
+                    }
                     None => Ok(()),
                 }
             },
             async {
                 match gemini {
-                    Some(provider) => refresh_child_catalog(provider.as_ref(), force, timeout).await,
+                    Some(provider) => {
+                        refresh_child_catalog(provider.as_ref(), force, timeout).await
+                    }
                     None => Ok(()),
                 }
             },
             async {
                 match cursor {
-                    Some(provider) => refresh_child_catalog(provider.as_ref(), force, timeout).await,
+                    Some(provider) => {
+                        refresh_child_catalog(provider.as_ref(), force, timeout).await
+                    }
                     None => Ok(()),
                 }
             },
             async {
                 match bedrock {
-                    Some(provider) => refresh_child_catalog(provider.as_ref(), force, timeout).await,
+                    Some(provider) => {
+                        refresh_child_catalog(provider.as_ref(), force, timeout).await
+                    }
                     None => Ok(()),
                 }
             },

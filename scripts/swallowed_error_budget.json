@@ -1,11 +1,16 @@
 {
-  "total": 3834,
+  "total": 4112,
   "totals_by_pattern": {
-    "dot_ok": 1523,
-    "let_underscore": 1395,
-    "unwrap_or_default": 916
+    "dot_ok": 1628,
+    "let_underscore": 1509,
+    "unwrap_or_default": 975
   },
   "tracked_files": {
+    "crates/rayucode-agent-runtime/src/lib.rs": {
+      "dot_ok": 0,
+      "let_underscore": 3,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-app-core/src/agent.rs": {
       "dot_ok": 3,
       "let_underscore": 0,
@@ -46,6 +51,11 @@
       "let_underscore": 1,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-app-core/src/agent/tool_handoff.rs": {
+      "dot_ok": 0,
+      "let_underscore": 1,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-app-core/src/agent/tools.rs": {
       "dot_ok": 0,
       "let_underscore": 0,
@@ -59,11 +69,11 @@
     "crates/rayucode-app-core/src/agent/turn_loops.rs": {
       "dot_ok": 0,
       "let_underscore": 2,
-      "unwrap_or_default": 2
+      "unwrap_or_default": 3
     },
     "crates/rayucode-app-core/src/agent/turn_streaming_mpsc.rs": {
-      "dot_ok": 0,
-      "let_underscore": 59,
+      "dot_ok": 1,
+      "let_underscore": 77,
       "unwrap_or_default": 2
     },
     "crates/rayucode-app-core/src/agent/utils.rs": {
@@ -77,7 +87,7 @@
       "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/ambient/manager.rs": {
-      "dot_ok": 0,
+      "dot_ok": 1,
       "let_underscore": 2,
       "unwrap_or_default": 0
     },
@@ -88,7 +98,7 @@
     },
     "crates/rayucode-app-core/src/ambient/runner.rs": {
       "dot_ok": 0,
-      "let_underscore": 14,
+      "let_underscore": 17,
       "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/ambient/scheduler.rs": {
@@ -127,7 +137,7 @@
       "unwrap_or_default": 8
     },
     "crates/rayucode-app-core/src/perf.rs": {
-      "dot_ok": 9,
+      "dot_ok": 10,
       "let_underscore": 1,
       "unwrap_or_default": 0
     },
@@ -148,13 +158,18 @@
     },
     "crates/rayucode-app-core/src/server.rs": {
       "dot_ok": 4,
-      "let_underscore": 20,
+      "let_underscore": 24,
       "unwrap_or_default": 5
     },
     "crates/rayucode-app-core/src/server/account_usage.rs": {
       "dot_ok": 0,
       "let_underscore": 3,
       "unwrap_or_default": 0
+    },
+    "crates/rayucode-app-core/src/server/attention_registry.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/server/await_members_state.rs": {
       "dot_ok": 1,
@@ -168,33 +183,38 @@
     },
     "crates/rayucode-app-core/src/server/client_actions.rs": {
       "dot_ok": 2,
-      "let_underscore": 49,
+      "let_underscore": 51,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/server/client_comm_channels.rs": {
       "dot_ok": 0,
-      "let_underscore": 8,
-      "unwrap_or_default": 0
+      "let_underscore": 12,
+      "unwrap_or_default": 2
     },
     "crates/rayucode-app-core/src/server/client_comm_context.rs": {
       "dot_ok": 0,
-      "let_underscore": 6,
+      "let_underscore": 8,
       "unwrap_or_default": 3
     },
     "crates/rayucode-app-core/src/server/client_comm_message.rs": {
       "dot_ok": 0,
-      "let_underscore": 12,
-      "unwrap_or_default": 2
+      "let_underscore": 14,
+      "unwrap_or_default": 3
     },
     "crates/rayucode-app-core/src/server/client_comm_swarms.rs": {
       "dot_ok": 0,
-      "let_underscore": 3,
+      "let_underscore": 4,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-app-core/src/server/client_disconnect_cleanup.rs": {
+      "dot_ok": 0,
+      "let_underscore": 1,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/server/client_lifecycle.rs": {
-      "dot_ok": 0,
-      "let_underscore": 31,
-      "unwrap_or_default": 2
+      "dot_ok": 3,
+      "let_underscore": 77,
+      "unwrap_or_default": 13
     },
     "crates/rayucode-app-core/src/server/client_lifecycle_logging.rs": {
       "dot_ok": 1,
@@ -203,17 +223,17 @@
     },
     "crates/rayucode-app-core/src/server/client_lightweight_control.rs": {
       "dot_ok": 0,
-      "let_underscore": 5,
+      "let_underscore": 11,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/server/client_processing.rs": {
       "dot_ok": 0,
-      "let_underscore": 19,
+      "let_underscore": 25,
       "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/server/client_session.rs": {
       "dot_ok": 5,
-      "let_underscore": 18,
+      "let_underscore": 20,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/server/client_state.rs": {
@@ -223,27 +243,27 @@
     },
     "crates/rayucode-app-core/src/server/comm_await.rs": {
       "dot_ok": 0,
-      "let_underscore": 8,
-      "unwrap_or_default": 5
+      "let_underscore": 10,
+      "unwrap_or_default": 4
     },
     "crates/rayucode-app-core/src/server/comm_control.rs": {
       "dot_ok": 0,
-      "let_underscore": 42,
+      "let_underscore": 45,
       "unwrap_or_default": 3
     },
     "crates/rayucode-app-core/src/server/comm_plan.rs": {
       "dot_ok": 0,
       "let_underscore": 19,
-      "unwrap_or_default": 4
+      "unwrap_or_default": 3
     },
     "crates/rayucode-app-core/src/server/comm_session.rs": {
-      "dot_ok": 4,
-      "let_underscore": 10,
-      "unwrap_or_default": 10
+      "dot_ok": 5,
+      "let_underscore": 13,
+      "unwrap_or_default": 12
     },
     "crates/rayucode-app-core/src/server/comm_sync.rs": {
-      "dot_ok": 0,
-      "let_underscore": 16,
+      "dot_ok": 10,
+      "let_underscore": 19,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/server/debug_ambient.rs": {
@@ -273,8 +293,8 @@
     },
     "crates/rayucode-app-core/src/server/debug_swarm_write.rs": {
       "dot_ok": 0,
-      "let_underscore": 3,
-      "unwrap_or_default": 3
+      "let_underscore": 2,
+      "unwrap_or_default": 4
     },
     "crates/rayucode-app-core/src/server/debug_testers.rs": {
       "dot_ok": 1,
@@ -296,6 +316,11 @@
       "let_underscore": 1,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-app-core/src/server/history_paging.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 2
+    },
     "crates/rayucode-app-core/src/server/jade_relay.rs": {
       "dot_ok": 2,
       "let_underscore": 9,
@@ -306,14 +331,24 @@
       "let_underscore": 3,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-app-core/src/server/live_status.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 2
+    },
     "crates/rayucode-app-core/src/server/live_turn.rs": {
       "dot_ok": 1,
       "let_underscore": 4,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-app-core/src/server/project_activity.rs": {
+      "dot_ok": 8,
+      "let_underscore": 0,
+      "unwrap_or_default": 2
+    },
     "crates/rayucode-app-core/src/server/provider_control.rs": {
       "dot_ok": 0,
-      "let_underscore": 32,
+      "let_underscore": 38,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/server/reload.rs": {
@@ -331,25 +366,50 @@
       "let_underscore": 13,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-app-core/src/server/runtime.rs": {
+      "dot_ok": 0,
+      "let_underscore": 1,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-app-core/src/server/runtime_commands.rs": {
+      "dot_ok": 4,
+      "let_underscore": 6,
+      "unwrap_or_default": 7
+    },
+    "crates/rayucode-app-core/src/server/runtime_special_commands.rs": {
+      "dot_ok": 4,
+      "let_underscore": 3,
+      "unwrap_or_default": 10
+    },
     "crates/rayucode-app-core/src/server/runtime_upgrade.rs": {
       "dot_ok": 0,
       "let_underscore": 2,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-app-core/src/server/session_peek.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 5
+    },
     "crates/rayucode-app-core/src/server/socket.rs": {
-      "dot_ok": 1,
+      "dot_ok": 3,
       "let_underscore": 9,
       "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/server/state.rs": {
       "dot_ok": 2,
-      "let_underscore": 3,
+      "let_underscore": 1,
+      "unwrap_or_default": 1
+    },
+    "crates/rayucode-app-core/src/server/subagent_registry.rs": {
+      "dot_ok": 0,
+      "let_underscore": 2,
       "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/server/swarm.rs": {
-      "dot_ok": 8,
+      "dot_ok": 10,
       "let_underscore": 6,
-      "unwrap_or_default": 8
+      "unwrap_or_default": 10
     },
     "crates/rayucode-app-core/src/server/swarm_channels.rs": {
       "dot_ok": 0,
@@ -362,13 +422,13 @@
       "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/server/swarm_mutation_state.rs": {
-      "dot_ok": 0,
-      "let_underscore": 2,
-      "unwrap_or_default": 1
+      "dot_ok": 1,
+      "let_underscore": 4,
+      "unwrap_or_default": 2
     },
     "crates/rayucode-app-core/src/server/swarm_persistence.rs": {
       "dot_ok": 3,
-      "let_underscore": 1,
+      "let_underscore": 4,
       "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/server/swarm_todo_link.rs": {
@@ -378,7 +438,22 @@
     },
     "crates/rayucode-app-core/src/server/swarm_watchdog.rs": {
       "dot_ok": 1,
-      "let_underscore": 2,
+      "let_underscore": 3,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-app-core/src/server/telegram_bridge.rs": {
+      "dot_ok": 8,
+      "let_underscore": 13,
+      "unwrap_or_default": 2
+    },
+    "crates/rayucode-app-core/src/server/telegram_bridge/question.rs": {
+      "dot_ok": 1,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-app-core/src/server/telegram_bridge/turn.rs": {
+      "dot_ok": 0,
+      "let_underscore": 8,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/server/turn_failover.rs": {
@@ -426,14 +501,34 @@
       "let_underscore": 0,
       "unwrap_or_default": 1
     },
+    "crates/rayucode-app-core/src/telegram_remote.rs": {
+      "dot_ok": 4,
+      "let_underscore": 2,
+      "unwrap_or_default": 1
+    },
+    "crates/rayucode-app-core/src/telegram_remote/approvals.rs": {
+      "dot_ok": 6,
+      "let_underscore": 4,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-app-core/src/telegram_remote/media.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
+    },
+    "crates/rayucode-app-core/src/telegram_remote/uninstall.rs": {
+      "dot_ok": 3,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-app-core/src/telemetry_state.rs": {
       "dot_ok": 18,
       "let_underscore": 7,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/tool/agentgrep.rs": {
-      "dot_ok": 0,
-      "let_underscore": 1,
+      "dot_ok": 1,
+      "let_underscore": 2,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/tool/agentgrep/args.rs": {
@@ -461,10 +556,20 @@
       "let_underscore": 1,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-app-core/src/tool/ask_user_question.rs": {
+      "dot_ok": 1,
+      "let_underscore": 2,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-app-core/src/tool/bash.rs": {
       "dot_ok": 16,
-      "let_underscore": 9,
-      "unwrap_or_default": 4
+      "let_underscore": 23,
+      "unwrap_or_default": 5
+    },
+    "crates/rayucode-app-core/src/tool/bash_progress.rs": {
+      "dot_ok": 1,
+      "let_underscore": 3,
+      "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/tool/bg.rs": {
       "dot_ok": 0,
@@ -473,7 +578,7 @@
     },
     "crates/rayucode-app-core/src/tool/bridge_reload.rs": {
       "dot_ok": 8,
-      "let_underscore": 4,
+      "let_underscore": 5,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/tool/browser.rs": {
@@ -488,7 +593,7 @@
     },
     "crates/rayucode-app-core/src/tool/codemode.rs": {
       "dot_ok": 3,
-      "let_underscore": 3,
+      "let_underscore": 2,
       "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/tool/communicate.rs": {
@@ -546,6 +651,16 @@
       "let_underscore": 0,
       "unwrap_or_default": 1
     },
+    "crates/rayucode-app-core/src/tool/feedback.rs": {
+      "dot_ok": 3,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-app-core/src/tool/file_changes.rs": {
+      "dot_ok": 1,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-app-core/src/tool/gmail.rs": {
       "dot_ok": 0,
       "let_underscore": 0,
@@ -569,7 +684,12 @@
     "crates/rayucode-app-core/src/tool/mod.rs": {
       "dot_ok": 0,
       "let_underscore": 3,
-      "unwrap_or_default": 3
+      "unwrap_or_default": 4
+    },
+    "crates/rayucode-app-core/src/tool/permission_gate.rs": {
+      "dot_ok": 1,
+      "let_underscore": 3,
+      "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/tool/read.rs": {
       "dot_ok": 1,
@@ -578,12 +698,12 @@
     },
     "crates/rayucode-app-core/src/tool/selfdev/build_queue.rs": {
       "dot_ok": 1,
-      "let_underscore": 3,
+      "let_underscore": 6,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/tool/selfdev/mod.rs": {
-      "dot_ok": 8,
-      "let_underscore": 4,
+      "dot_ok": 10,
+      "let_underscore": 5,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/tool/selfdev/reload.rs": {
@@ -603,7 +723,7 @@
     },
     "crates/rayucode-app-core/src/tool/session_search.rs": {
       "dot_ok": 2,
-      "let_underscore": 4,
+      "let_underscore": 3,
       "unwrap_or_default": 1
     },
     "crates/rayucode-app-core/src/tool/session_search_index.rs": {
@@ -643,8 +763,13 @@
     },
     "crates/rayucode-app-core/src/update.rs": {
       "dot_ok": 6,
-      "let_underscore": 6,
-      "unwrap_or_default": 9
+      "let_underscore": 7,
+      "unwrap_or_default": 8
+    },
+    "crates/rayucode-app-core/src/update_delta.rs": {
+      "dot_ok": 5,
+      "let_underscore": 12,
+      "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/update_dev_guard.rs": {
       "dot_ok": 4,
@@ -654,6 +779,11 @@
     "crates/rayucode-app-core/src/update_metadata.rs": {
       "dot_ok": 1,
       "let_underscore": 2,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-app-core/src/update_preview.rs": {
+      "dot_ok": 1,
+      "let_underscore": 0,
       "unwrap_or_default": 0
     },
     "crates/rayucode-app-core/src/update_rate_limit.rs": {
@@ -797,9 +927,9 @@
       "unwrap_or_default": 1
     },
     "crates/rayucode-base/src/background.rs": {
-      "dot_ok": 18,
-      "let_underscore": 18,
-      "unwrap_or_default": 12
+      "dot_ok": 22,
+      "let_underscore": 19,
+      "unwrap_or_default": 16
     },
     "crates/rayucode-base/src/browser.rs": {
       "dot_ok": 9,
@@ -856,6 +986,11 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-base/src/config/rpc_config.rs": {
+      "dot_ok": 0,
+      "let_underscore": 2,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-base/src/copilot_usage.rs": {
       "dot_ok": 0,
       "let_underscore": 1,
@@ -875,6 +1010,11 @@
       "dot_ok": 0,
       "let_underscore": 1,
       "unwrap_or_default": 1
+    },
+    "crates/rayucode-base/src/file_changes/store.rs": {
+      "dot_ok": 3,
+      "let_underscore": 3,
+      "unwrap_or_default": 8
     },
     "crates/rayucode-base/src/gateway.rs": {
       "dot_ok": 5,
@@ -917,8 +1057,8 @@
       "unwrap_or_default": 1
     },
     "crates/rayucode-base/src/hooks.rs": {
-      "dot_ok": 0,
-      "let_underscore": 3,
+      "dot_ok": 1,
+      "let_underscore": 7,
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/image_normalize.rs": {
@@ -927,12 +1067,27 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/import.rs": {
-      "dot_ok": 3,
+      "dot_ok": 2,
       "let_underscore": 1,
       "unwrap_or_default": 4
     },
+    "crates/rayucode-base/src/import_discovery.rs": {
+      "dot_ok": 23,
+      "let_underscore": 0,
+      "unwrap_or_default": 4
+    },
+    "crates/rayucode-base/src/import_discovery_antigravity.rs": {
+      "dot_ok": 9,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
+    },
     "crates/rayucode-base/src/jev.rs": {
       "dot_ok": 5,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-base/src/legacy_compat.rs": {
+      "dot_ok": 1,
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
@@ -943,7 +1098,7 @@
     },
     "crates/rayucode-base/src/mcp/client.rs": {
       "dot_ok": 0,
-      "let_underscore": 4,
+      "let_underscore": 8,
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/mcp/manager.rs": {
@@ -1017,14 +1172,14 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/model_usage.rs": {
-      "dot_ok": 1,
+      "dot_ok": 2,
       "let_underscore": 0,
       "unwrap_or_default": 2
     },
     "crates/rayucode-base/src/platform.rs": {
       "dot_ok": 1,
-      "let_underscore": 9,
-      "unwrap_or_default": 0
+      "let_underscore": 13,
+      "unwrap_or_default": 1
     },
     "crates/rayucode-base/src/process_memory.rs": {
       "dot_ok": 30,
@@ -1037,7 +1192,7 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/prompt.rs": {
-      "dot_ok": 14,
+      "dot_ok": 16,
       "let_underscore": 1,
       "unwrap_or_default": 0
     },
@@ -1051,11 +1206,6 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
-    "crates/rayucode-base/src/provider/antigravity.rs": {
-      "dot_ok": 2,
-      "let_underscore": 1,
-      "unwrap_or_default": 0
-    },
     "crates/rayucode-base/src/provider/catalog_routes.rs": {
       "dot_ok": 0,
       "let_underscore": 0,
@@ -1067,9 +1217,9 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/provider/mod.rs": {
-      "dot_ok": 3,
+      "dot_ok": 4,
       "let_underscore": 1,
-      "unwrap_or_default": 14
+      "unwrap_or_default": 16
     },
     "crates/rayucode-base/src/provider/model_catalog_service.rs": {
       "dot_ok": 7,
@@ -1091,6 +1241,11 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-base/src/provider/openrouter_cache.rs": {
+      "dot_ok": 5,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-base/src/provider/pricing.rs": {
       "dot_ok": 1,
       "let_underscore": 0,
@@ -1102,7 +1257,7 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/provider/startup.rs": {
-      "dot_ok": 5,
+      "dot_ok": 6,
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
@@ -1126,14 +1281,29 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
-    "crates/rayucode-base/src/rayu/apikey.rs": {
-      "dot_ok": 2,
-      "let_underscore": 2,
+    "crates/rayucode-base/src/rayu/api.rs": {
+      "dot_ok": 0,
+      "let_underscore": 1,
       "unwrap_or_default": 0
+    },
+    "crates/rayucode-base/src/rayu/apikey.rs": {
+      "dot_ok": 1,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-base/src/rayu/error.rs": {
+      "dot_ok": 3,
+      "let_underscore": 0,
+      "unwrap_or_default": 9
     },
     "crates/rayucode-base/src/rayu/login.rs": {
       "dot_ok": 0,
       "let_underscore": 3,
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-base/src/rayu/pop_messages.rs": {
+      "dot_ok": 5,
+      "let_underscore": 5,
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/rayu/refresh.rs": {
@@ -1142,8 +1312,8 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/rayu/session.rs": {
-      "dot_ok": 3,
-      "let_underscore": 3,
+      "dot_ok": 4,
+      "let_underscore": 4,
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/registry.rs": {
@@ -1161,6 +1331,11 @@
       "let_underscore": 7,
       "unwrap_or_default": 8
     },
+    "crates/rayucode-base/src/safety/telegram.rs": {
+      "dot_ok": 1,
+      "let_underscore": 1,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-base/src/scratch_maintenance.rs": {
       "dot_ok": 3,
       "let_underscore": 1,
@@ -1172,7 +1347,7 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/session/agent_models.rs": {
-      "dot_ok": 2,
+      "dot_ok": 3,
       "let_underscore": 0,
       "unwrap_or_default": 1
     },
@@ -1224,7 +1399,7 @@
     "crates/rayucode-base/src/skill.rs": {
       "dot_ok": 3,
       "let_underscore": 0,
-      "unwrap_or_default": 5
+      "unwrap_or_default": 6
     },
     "crates/rayucode-base/src/soft_interrupt_store.rs": {
       "dot_ok": 0,
@@ -1239,7 +1414,12 @@
     "crates/rayucode-base/src/telegram.rs": {
       "dot_ok": 0,
       "let_underscore": 0,
-      "unwrap_or_default": 3
+      "unwrap_or_default": 4
+    },
+    "crates/rayucode-base/src/telegram/remote.rs": {
+      "dot_ok": 6,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
     },
     "crates/rayucode-base/src/terminal_launch.rs": {
       "dot_ok": 0,
@@ -1248,7 +1428,7 @@
     },
     "crates/rayucode-base/src/todo.rs": {
       "dot_ok": 1,
-      "let_underscore": 0,
+      "let_underscore": 1,
       "unwrap_or_default": 3
     },
     "crates/rayucode-base/src/transcript_sample.rs": {
@@ -1321,13 +1501,18 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
-    "crates/rayucode-build-meta/build.rs": {
-      "dot_ok": 9,
+    "crates/rayucode-batch-types/src/lib.rs": {
+      "dot_ok": 2,
       "let_underscore": 0,
-      "unwrap_or_default": 2
+      "unwrap_or_default": 0
+    },
+    "crates/rayucode-build-meta/build.rs": {
+      "dot_ok": 11,
+      "let_underscore": 0,
+      "unwrap_or_default": 3
     },
     "crates/rayucode-build-meta/src/lib.rs": {
-      "dot_ok": 2,
+      "dot_ok": 3,
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
@@ -1371,6 +1556,11 @@
       "let_underscore": 0,
       "unwrap_or_default": 1
     },
+    "crates/rayucode-core/src/product.rs": {
+      "dot_ok": 1,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-core/src/stdin_detect.rs": {
       "dot_ok": 3,
       "let_underscore": 0,
@@ -1397,14 +1587,19 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-harness-api-server/src/lib.rs": {
-      "dot_ok": 7,
+      "dot_ok": 24,
+      "let_underscore": 13,
+      "unwrap_or_default": 6
+    },
+    "crates/rayucode-harness-api-server/src/timing.rs": {
+      "dot_ok": 0,
       "let_underscore": 4,
-      "unwrap_or_default": 3
+      "unwrap_or_default": 0
     },
     "crates/rayucode-harness-api-server/src/translate.rs": {
-      "dot_ok": 24,
+      "dot_ok": 33,
       "let_underscore": 5,
-      "unwrap_or_default": 23
+      "unwrap_or_default": 30
     },
     "crates/rayucode-harness-api-server/src/translate/session_files.rs": {
       "dot_ok": 4,
@@ -1422,7 +1617,7 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-harness-api/src/sockets.rs": {
-      "dot_ok": 2,
+      "dot_ok": 3,
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
@@ -1431,10 +1626,15 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
-    "crates/rayucode-import-core/src/lib.rs": {
-      "dot_ok": 10,
+    "crates/rayucode-import-core/src/antigravity.rs": {
+      "dot_ok": 4,
       "let_underscore": 0,
-      "unwrap_or_default": 16
+      "unwrap_or_default": 4
+    },
+    "crates/rayucode-import-core/src/lib.rs": {
+      "dot_ok": 12,
+      "let_underscore": 0,
+      "unwrap_or_default": 15
     },
     "crates/rayucode-import-core/src/repo_ranking.rs": {
       "dot_ok": 3,
@@ -1494,36 +1694,6 @@
     "crates/rayucode-protocol/src/lib.rs": {
       "dot_ok": 1,
       "let_underscore": 0,
-      "unwrap_or_default": 2
-    },
-    "crates/rayucode-provider-anthropic-runtime/src/lib.rs": {
-      "dot_ok": 9,
-      "let_underscore": 14,
-      "unwrap_or_default": 1
-    },
-    "crates/rayucode-provider-anthropic-runtime/src/native_web_search.rs": {
-      "dot_ok": 1,
-      "let_underscore": 0,
-      "unwrap_or_default": 0
-    },
-    "crates/rayucode-provider-antigravity-runtime/src/lib.rs": {
-      "dot_ok": 3,
-      "let_underscore": 20,
-      "unwrap_or_default": 3
-    },
-    "crates/rayucode-provider-antigravity/src/lib.rs": {
-      "dot_ok": 2,
-      "let_underscore": 0,
-      "unwrap_or_default": 0
-    },
-    "crates/rayucode-provider-bedrock/src/lib.rs": {
-      "dot_ok": 18,
-      "let_underscore": 9,
-      "unwrap_or_default": 5
-    },
-    "crates/rayucode-provider-copilot-runtime/src/lib.rs": {
-      "dot_ok": 3,
-      "let_underscore": 20,
       "unwrap_or_default": 2
     },
     "crates/rayucode-provider-core/src/attempt_tracker.rs": {
@@ -1586,21 +1756,6 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
-    "crates/rayucode-provider-cursor-runtime/src/agent_transport.rs": {
-      "dot_ok": 6,
-      "let_underscore": 37,
-      "unwrap_or_default": 3
-    },
-    "crates/rayucode-provider-cursor-runtime/src/lib.rs": {
-      "dot_ok": 6,
-      "let_underscore": 2,
-      "unwrap_or_default": 1
-    },
-    "crates/rayucode-provider-cursor-runtime/src/wire.rs": {
-      "dot_ok": 5,
-      "let_underscore": 0,
-      "unwrap_or_default": 1
-    },
     "crates/rayucode-provider-doctor/src/live_provider_probes.rs": {
       "dot_ok": 2,
       "let_underscore": 0,
@@ -1608,7 +1763,7 @@
     },
     "crates/rayucode-provider-doctor/src/provider_e2e.rs": {
       "dot_ok": 1,
-      "let_underscore": 2,
+      "let_underscore": 0,
       "unwrap_or_default": 2
     },
     "crates/rayucode-provider-env/src/lib.rs": {
@@ -1616,125 +1771,30 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
-    "crates/rayucode-provider-gemini-runtime/src/lib.rs": {
-      "dot_ok": 2,
-      "let_underscore": 24,
-      "unwrap_or_default": 5
-    },
-    "crates/rayucode-provider-gemini/src/lib.rs": {
-      "dot_ok": 2,
-      "let_underscore": 0,
-      "unwrap_or_default": 1
-    },
     "crates/rayucode-provider-metadata/src/lib.rs": {
       "dot_ok": 1,
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
-    "crates/rayucode-provider-openai-runtime/src/chatgpt_web.rs": {
-      "dot_ok": 8,
-      "let_underscore": 5,
-      "unwrap_or_default": 8
-    },
-    "crates/rayucode-provider-openai-runtime/src/lib.rs": {
-      "dot_ok": 2,
-      "let_underscore": 2,
-      "unwrap_or_default": 4
-    },
-    "crates/rayucode-provider-openai-runtime/src/openai_provider_impl.rs": {
-      "dot_ok": 2,
-      "let_underscore": 6,
-      "unwrap_or_default": 0
-    },
-    "crates/rayucode-provider-openai-runtime/src/openai_rate_limit_format.rs": {
-      "dot_ok": 3,
-      "let_underscore": 0,
-      "unwrap_or_default": 1
-    },
-    "crates/rayucode-provider-openai-runtime/src/openai_stream_diagnostics.rs": {
-      "dot_ok": 2,
-      "let_underscore": 0,
-      "unwrap_or_default": 0
-    },
-    "crates/rayucode-provider-openai-runtime/src/openai_stream_runtime.rs": {
-      "dot_ok": 2,
-      "let_underscore": 7,
-      "unwrap_or_default": 1
-    },
-    "crates/rayucode-provider-openai-runtime/src/openai_usage_recording.rs": {
-      "dot_ok": 1,
-      "let_underscore": 0,
-      "unwrap_or_default": 0
-    },
-    "crates/rayucode-provider-openai-runtime/src/openai_websocket_prewarm.rs": {
-      "dot_ok": 2,
-      "let_underscore": 1,
-      "unwrap_or_default": 0
-    },
-    "crates/rayucode-provider-openai/src/request.rs": {
-      "dot_ok": 0,
-      "let_underscore": 0,
-      "unwrap_or_default": 1
-    },
-    "crates/rayucode-provider-openai/src/stream.rs": {
-      "dot_ok": 2,
-      "let_underscore": 0,
-      "unwrap_or_default": 6
-    },
-    "crates/rayucode-provider-openrouter-runtime/src/lib.rs": {
-      "dot_ok": 22,
-      "let_underscore": 0,
-      "unwrap_or_default": 9
-    },
-    "crates/rayucode-provider-openrouter-runtime/src/models_catalog_parse.rs": {
-      "dot_ok": 1,
-      "let_underscore": 0,
-      "unwrap_or_default": 0
-    },
-    "crates/rayucode-provider-openrouter-runtime/src/opencode_go_responses.rs": {
-      "dot_ok": 0,
-      "let_underscore": 0,
-      "unwrap_or_default": 6
-    },
-    "crates/rayucode-provider-openrouter-runtime/src/openrouter_provider_impl.rs": {
-      "dot_ok": 2,
-      "let_underscore": 2,
-      "unwrap_or_default": 3
-    },
-    "crates/rayucode-provider-openrouter-runtime/src/openrouter_sse_stream.rs": {
-      "dot_ok": 1,
-      "let_underscore": 7,
-      "unwrap_or_default": 0
-    },
-    "crates/rayucode-provider-openrouter-runtime/src/request_headers.rs": {
-      "dot_ok": 0,
-      "let_underscore": 0,
-      "unwrap_or_default": 1
-    },
-    "crates/rayucode-provider-openrouter/src/lib.rs": {
-      "dot_ok": 14,
-      "let_underscore": 4,
-      "unwrap_or_default": 0
-    },
-    "crates/rayucode-provider-openrouter/src/request.rs": {
-      "dot_ok": 0,
-      "let_underscore": 0,
-      "unwrap_or_default": 1
-    },
     "crates/rayucode-provider-rayu-runtime/src/catalog.rs": {
-      "dot_ok": 5,
+      "dot_ok": 7,
       "let_underscore": 4,
       "unwrap_or_default": 0
     },
     "crates/rayucode-provider-rayu-runtime/src/lib.rs": {
+      "dot_ok": 1,
+      "let_underscore": 0,
+      "unwrap_or_default": 2
+    },
+    "crates/rayucode-provider-rayu-runtime/src/retry.rs": {
       "dot_ok": 0,
       "let_underscore": 0,
       "unwrap_or_default": 1
     },
     "crates/rayucode-provider-rayu-runtime/src/sse.rs": {
-      "dot_ok": 1,
+      "dot_ok": 6,
       "let_underscore": 0,
-      "unwrap_or_default": 0
+      "unwrap_or_default": 1
     },
     "crates/rayucode-render-core/src/math.rs": {
       "dot_ok": 0,
@@ -1811,6 +1871,11 @@
       "let_underscore": 0,
       "unwrap_or_default": 1
     },
+    "crates/rayucode-session-types/src/model_presentation.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
+    },
     "crates/rayucode-setup-hints/src/cli_launch_hints.rs": {
       "dot_ok": 0,
       "let_underscore": 4,
@@ -1858,12 +1923,12 @@
     },
     "crates/rayucode-setup-hints/src/windows_setup.rs": {
       "dot_ok": 2,
-      "let_underscore": 11,
+      "let_underscore": 12,
       "unwrap_or_default": 2
     },
     "crates/rayucode-storage/src/active_pids.rs": {
-      "dot_ok": 21,
-      "let_underscore": 9,
+      "dot_ok": 25,
+      "let_underscore": 14,
       "unwrap_or_default": 0
     },
     "crates/rayucode-storage/src/lib.rs": {
@@ -2071,9 +2136,19 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-tui-messages/src/message.rs": {
+      "dot_ok": 1,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-tui-permissions/src/lib.rs": {
       "dot_ok": 0,
-      "let_underscore": 4,
+      "let_underscore": 1,
+      "unwrap_or_default": 1
+    },
+    "crates/rayucode-tui-render/src/agent_activity.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
       "unwrap_or_default": 1
     },
     "crates/rayucode-tui-render/src/layout.rs": {
@@ -2108,8 +2183,13 @@
     },
     "crates/rayucode-tui/src/tui/app.rs": {
       "dot_ok": 1,
-      "let_underscore": 0,
+      "let_underscore": 3,
       "unwrap_or_default": 0
+    },
+    "crates/rayucode-tui/src/tui/app/activity_dashboard.rs": {
+      "dot_ok": 0,
+      "let_underscore": 2,
+      "unwrap_or_default": 3
     },
     "crates/rayucode-tui/src/tui/app/auth.rs": {
       "dot_ok": 7,
@@ -2153,12 +2233,17 @@
     },
     "crates/rayucode-tui/src/tui/app/commands.rs": {
       "dot_ok": 4,
-      "let_underscore": 13,
+      "let_underscore": 15,
       "unwrap_or_default": 20
+    },
+    "crates/rayucode-tui/src/tui/app/commands_colors.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
     },
     "crates/rayucode-tui/src/tui/app/commands_desktop.rs": {
       "dot_ok": 1,
-      "let_underscore": 2,
+      "let_underscore": 1,
       "unwrap_or_default": 0
     },
     "crates/rayucode-tui/src/tui/app/commands_improve.rs": {
@@ -2175,6 +2260,11 @@
       "dot_ok": 5,
       "let_underscore": 6,
       "unwrap_or_default": 6
+    },
+    "crates/rayucode-tui/src/tui/app/commands_telegram.rs": {
+      "dot_ok": 0,
+      "let_underscore": 1,
+      "unwrap_or_default": 0
     },
     "crates/rayucode-tui/src/tui/app/commit_log.rs": {
       "dot_ok": 2,
@@ -2218,8 +2308,13 @@
     },
     "crates/rayucode-tui/src/tui/app/dictation.rs": {
       "dot_ok": 0,
-      "let_underscore": 5,
+      "let_underscore": 10,
       "unwrap_or_default": 1
+    },
+    "crates/rayucode-tui/src/tui/app/file_mentions.rs": {
+      "dot_ok": 0,
+      "let_underscore": 1,
+      "unwrap_or_default": 0
     },
     "crates/rayucode-tui/src/tui/app/handterm_native_scroll.rs": {
       "dot_ok": 0,
@@ -2228,7 +2323,7 @@
     },
     "crates/rayucode-tui/src/tui/app/helpers.rs": {
       "dot_ok": 16,
-      "let_underscore": 5,
+      "let_underscore": 4,
       "unwrap_or_default": 4
     },
     "crates/rayucode-tui/src/tui/app/helpers/clipboard_helper.rs": {
@@ -2243,7 +2338,7 @@
     },
     "crates/rayucode-tui/src/tui/app/inline_interactive.rs": {
       "dot_ok": 6,
-      "let_underscore": 11,
+      "let_underscore": 10,
       "unwrap_or_default": 4
     },
     "crates/rayucode-tui/src/tui/app/inline_interactive/helpers.rs": {
@@ -2254,7 +2349,7 @@
     "crates/rayucode-tui/src/tui/app/inline_interactive/preview.rs": {
       "dot_ok": 0,
       "let_underscore": 1,
-      "unwrap_or_default": 1
+      "unwrap_or_default": 2
     },
     "crates/rayucode-tui/src/tui/app/input.rs": {
       "dot_ok": 12,
@@ -2266,13 +2361,18 @@
       "let_underscore": 6,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-tui/src/tui/app/model_access_dialog.rs": {
+      "dot_ok": 0,
+      "let_underscore": 3,
+      "unwrap_or_default": 1
+    },
     "crates/rayucode-tui/src/tui/app/model_context.rs": {
       "dot_ok": 2,
       "let_underscore": 1,
       "unwrap_or_default": 8
     },
     "crates/rayucode-tui/src/tui/app/navigation.rs": {
-      "dot_ok": 2,
+      "dot_ok": 4,
       "let_underscore": 0,
       "unwrap_or_default": 2
     },
@@ -2291,14 +2391,24 @@
       "let_underscore": 1,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-tui/src/tui/app/pop_messages.rs": {
+      "dot_ok": 2,
+      "let_underscore": 2,
+      "unwrap_or_default": 0
+    },
     "crates/rayucode-tui/src/tui/app/prompt_history.rs": {
       "dot_ok": 2,
       "let_underscore": 0,
       "unwrap_or_default": 2
     },
+    "crates/rayucode-tui/src/tui/app/question.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 2
+    },
     "crates/rayucode-tui/src/tui/app/remote.rs": {
       "dot_ok": 0,
-      "let_underscore": 9,
+      "let_underscore": 11,
       "unwrap_or_default": 0
     },
     "crates/rayucode-tui/src/tui/app/remote/input_dispatch.rs": {
@@ -2308,7 +2418,7 @@
     },
     "crates/rayucode-tui/src/tui/app/remote/key_handling.rs": {
       "dot_ok": 0,
-      "let_underscore": 15,
+      "let_underscore": 7,
       "unwrap_or_default": 10
     },
     "crates/rayucode-tui/src/tui/app/remote/key_handling/key_events.rs": {
@@ -2318,12 +2428,12 @@
     },
     "crates/rayucode-tui/src/tui/app/remote/reconnect.rs": {
       "dot_ok": 4,
-      "let_underscore": 5,
+      "let_underscore": 6,
       "unwrap_or_default": 3
     },
     "crates/rayucode-tui/src/tui/app/remote/server_events.rs": {
       "dot_ok": 7,
-      "let_underscore": 1,
+      "let_underscore": 2,
       "unwrap_or_default": 3
     },
     "crates/rayucode-tui/src/tui/app/remote/server_events/history_fingerprint.rs": {
@@ -2367,7 +2477,7 @@
       "unwrap_or_default": 12
     },
     "crates/rayucode-tui/src/tui/app/state_ui_input_helpers.rs": {
-      "dot_ok": 0,
+      "dot_ok": 1,
       "let_underscore": 0,
       "unwrap_or_default": 2
     },
@@ -2378,7 +2488,7 @@
     },
     "crates/rayucode-tui/src/tui/app/state_ui_messages.rs": {
       "dot_ok": 1,
-      "let_underscore": 0,
+      "let_underscore": 3,
       "unwrap_or_default": 1
     },
     "crates/rayucode-tui/src/tui/app/state_ui_runtime.rs": {
@@ -2410,6 +2520,11 @@
       "dot_ok": 0,
       "let_underscore": 0,
       "unwrap_or_default": 5
+    },
+    "crates/rayucode-tui/src/tui/app/transcript_inspection.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
     },
     "crates/rayucode-tui/src/tui/app/tui_lifecycle.rs": {
       "dot_ok": 11,
@@ -2517,7 +2632,7 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-tui/src/tui/mod.rs": {
-      "dot_ok": 2,
+      "dot_ok": 3,
       "let_underscore": 1,
       "unwrap_or_default": 1
     },
@@ -2542,7 +2657,7 @@
       "unwrap_or_default": 2
     },
     "crates/rayucode-tui/src/tui/session_picker/loading.rs": {
-      "dot_ok": 28,
+      "dot_ok": 29,
       "let_underscore": 4,
       "unwrap_or_default": 18
     },
@@ -2552,6 +2667,11 @@
       "unwrap_or_default": 3
     },
     "crates/rayucode-tui/src/tui/session_picker/render.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
+    },
+    "crates/rayucode-tui/src/tui/session_picker/session_view.rs": {
       "dot_ok": 0,
       "let_underscore": 0,
       "unwrap_or_default": 1
@@ -2571,9 +2691,14 @@
       "let_underscore": 0,
       "unwrap_or_default": 1
     },
+    "crates/rayucode-tui/src/tui/transcript_view.rs": {
+      "dot_ok": 1,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
+    },
     "crates/rayucode-tui/src/tui/ui.rs": {
       "dot_ok": 5,
-      "let_underscore": 1,
+      "let_underscore": 2,
       "unwrap_or_default": 2
     },
     "crates/rayucode-tui/src/tui/ui/url.rs": {
@@ -2624,12 +2749,12 @@
     "crates/rayucode-tui/src/tui/ui_input.rs": {
       "dot_ok": 3,
       "let_underscore": 0,
-      "unwrap_or_default": 0
+      "unwrap_or_default": 2
     },
     "crates/rayucode-tui/src/tui/ui_messages.rs": {
       "dot_ok": 6,
       "let_underscore": 0,
-      "unwrap_or_default": 9
+      "unwrap_or_default": 10
     },
     "crates/rayucode-tui/src/tui/ui_onboarding.rs": {
       "dot_ok": 0,
@@ -2652,17 +2777,17 @@
       "unwrap_or_default": 0
     },
     "crates/rayucode-tui/src/tui/ui_todo_changes.rs": {
-      "dot_ok": 1,
+      "dot_ok": 8,
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
     "crates/rayucode-tui/src/tui/ui_todo_stages.rs": {
       "dot_ok": 0,
       "let_underscore": 0,
-      "unwrap_or_default": 3
+      "unwrap_or_default": 4
     },
     "crates/rayucode-tui/src/tui/ui_tools.rs": {
-      "dot_ok": 0,
+      "dot_ok": 2,
       "let_underscore": 0,
       "unwrap_or_default": 13
     },
@@ -2671,8 +2796,13 @@
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-tui/src/tui/ui_tools/transcript.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 1
+    },
     "crates/rayucode-tui/src/tui/ui_viewport.rs": {
-      "dot_ok": 4,
+      "dot_ok": 5,
       "let_underscore": 0,
       "unwrap_or_default": 0
     },
@@ -2691,6 +2821,11 @@
       "let_underscore": 1,
       "unwrap_or_default": 0
     },
+    "crates/rayucode-voice/src/dictation.rs": {
+      "dot_ok": 0,
+      "let_underscore": 4,
+      "unwrap_or_default": 0
+    },
     "src/bin/memory_recall_bench.rs": {
       "dot_ok": 31,
       "let_underscore": 5,
@@ -2702,9 +2837,24 @@
       "unwrap_or_default": 4
     },
     "src/cli/acp.rs": {
-      "dot_ok": 1,
-      "let_underscore": 4,
+      "dot_ok": 2,
+      "let_underscore": 14,
       "unwrap_or_default": 8
+    },
+    "src/cli/acp/auth.rs": {
+      "dot_ok": 1,
+      "let_underscore": 0,
+      "unwrap_or_default": 0
+    },
+    "src/cli/acp/mcp_bridge.rs": {
+      "dot_ok": 0,
+      "let_underscore": 0,
+      "unwrap_or_default": 2
+    },
+    "src/cli/acp/sessions.rs": {
+      "dot_ok": 10,
+      "let_underscore": 6,
+      "unwrap_or_default": 0
     },
     "src/cli/cloud_move.rs": {
       "dot_ok": 26,
@@ -2717,7 +2867,7 @@
       "unwrap_or_default": 0
     },
     "src/cli/commands.rs": {
-      "dot_ok": 13,
+      "dot_ok": 11,
       "let_underscore": 2,
       "unwrap_or_default": 5
     },
@@ -2742,8 +2892,8 @@
       "unwrap_or_default": 1
     },
     "src/cli/dispatch.rs": {
-      "dot_ok": 3,
-      "let_underscore": 4,
+      "dot_ok": 8,
+      "let_underscore": 5,
       "unwrap_or_default": 1
     },
     "src/cli/hibernate_wait.rs": {
@@ -2797,7 +2947,7 @@
       "unwrap_or_default": 3
     },
     "src/cli/startup.rs": {
-      "dot_ok": 3,
+      "dot_ok": 4,
       "let_underscore": 0,
       "unwrap_or_default": 0
     },

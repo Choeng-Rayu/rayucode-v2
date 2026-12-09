@@ -211,7 +211,10 @@ pub(super) async fn flush_pending_activity_dashboard_actions(
             DashboardRemoteAction::CommTaskControlRetry {
                 session_id,
                 task_id,
-            } => match remote.comm_task_control(&session_id, &task_id, "retry").await {
+            } => match remote
+                .comm_task_control(&session_id, &task_id, "retry")
+                .await
+            {
                 Ok(id) => {
                     app.activity_dashboard.pending_control_ids.insert(id);
                 }
@@ -625,8 +628,8 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 };
                 app.push_display_message(display);
             }
-            if !messages.is_empty() || reminder.is_some() {
-                if begin_remote_send(
+            if (!messages.is_empty() || reminder.is_some())
+                && begin_remote_send(
                     app,
                     remote,
                     combined.clone(),
@@ -638,20 +641,19 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 )
                 .await
                 .is_err()
-                {
-                    // The send never reached the server (e.g. the socket died under a
-                    // reload handoff). Dropping the dequeued messages here would lose
-                    // them permanently (issue #391); put them back so the queue
-                    // re-dispatches after reconnect.
-                    crate::logging::error(
-                        "Failed to send queued continuation message; restoring it to the queue",
-                    );
-                    if let Some(reminder) = reminder {
-                        app.hidden_queued_system_messages.insert(0, reminder);
-                    }
-                    if !combined.is_empty() {
-                        app.queued_messages.insert(0, combined);
-                    }
+            {
+                // The send never reached the server (e.g. the socket died under a
+                // reload handoff). Dropping the dequeued messages here would lose
+                // them permanently (issue #391); put them back so the queue
+                // re-dispatches after reconnect.
+                crate::logging::error(
+                    "Failed to send queued continuation message; restoring it to the queue",
+                );
+                if let Some(reminder) = reminder {
+                    app.hidden_queued_system_messages.insert(0, reminder);
+                }
+                if !combined.is_empty() {
+                    app.queued_messages.insert(0, combined);
                 }
             }
             needs_redraw = true;
@@ -773,9 +775,8 @@ async fn apply_terminal_event<B: Backend>(
                     app.note_client_interaction();
                     if !(key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
                         && let Some(dialog) = &mut app.model_access_dialog
-                        && let Some(action) = dialog.handle_key(
-                            rayucode_tui_core::korean_input::normalize_key_event(*key),
-                        )
+                        && let Some(action) = dialog
+                            .handle_key(rayucode_tui_core::korean_input::normalize_key_event(*key))
                     {
                         handle_remote_model_access_action(app, remote, action).await;
                     }
@@ -2774,21 +2775,20 @@ async fn handle_remote_model_access_action(
         ModelAccessDialogAction::OpenUrl(url) => {
             app.open_model_access_url(&url);
         }
-        ModelAccessDialogAction::RefreshCatalog => {
-            match remote.refresh_models().await {
-                Ok(()) => {
-                    app.set_status_notice("Refreshing model catalog…");
-                    if let Some(dialog) = &mut app.model_access_dialog {
-                        dialog.notice = Some("Requested model catalog refresh from daemon.".to_string());
-                    }
-                }
-                Err(err) => {
-                    if let Some(dialog) = &mut app.model_access_dialog {
-                        dialog.error = Some(format!("Failed to refresh catalog: {err}"));
-                    }
+        ModelAccessDialogAction::RefreshCatalog => match remote.refresh_models().await {
+            Ok(()) => {
+                app.set_status_notice("Refreshing model catalog…");
+                if let Some(dialog) = &mut app.model_access_dialog {
+                    dialog.notice =
+                        Some("Requested model catalog refresh from daemon.".to_string());
                 }
             }
-        }
+            Err(err) => {
+                if let Some(dialog) = &mut app.model_access_dialog {
+                    dialog.error = Some(format!("Failed to refresh catalog: {err}"));
+                }
+            }
+        },
         ModelAccessDialogAction::AcceptedAndSelect { model_code } => {
             app.model_access_dialog = None;
             app.pending_model_access_select = Some((model_code.clone(), false));

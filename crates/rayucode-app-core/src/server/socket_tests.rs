@@ -30,7 +30,10 @@ fn sibling_socket_path_roundtrip() {
 fn debug_socket_path_for_handles_non_sock_and_repeated_sock_names() {
     let plain = std::path::PathBuf::from("/tmp/custom-ipc");
     let plain_debug = super::socket::debug_socket_path_for(&plain);
-    assert_eq!(plain_debug, std::path::PathBuf::from("/tmp/custom-ipc-debug.sock"));
+    assert_eq!(
+        plain_debug,
+        std::path::PathBuf::from("/tmp/custom-ipc-debug.sock")
+    );
     assert_ne!(plain_debug, plain);
     assert_eq!(sibling_socket_path(&plain), Some(plain_debug));
 

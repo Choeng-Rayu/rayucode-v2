@@ -82,8 +82,9 @@ impl MultiProvider {
         let initial_provider = if rayu_gate_active {
             None
         } else if !other_providers_enabled {
-            Self::initial_provider_from_env()
-                .filter(|initial| matches!(initial, ActiveProvider::OpenRouter) && runtime_provider_is_rayu)
+            Self::initial_provider_from_env().filter(|initial| {
+                matches!(initial, ActiveProvider::OpenRouter) && runtime_provider_is_rayu
+            })
         } else {
             Self::initial_provider_from_env()
         };

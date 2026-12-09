@@ -635,12 +635,9 @@ impl Registry {
                 rayucode_tool_types::questions::ASK_USER_QUESTION,
                 || ask_user_question::AskUserQuestionTool,
             );
-            Self::insert_tool_timed(
-                &mut m,
-                &mut timings,
-                exit_plan_mode::EXIT_PLAN_MODE,
-                || exit_plan_mode::ExitPlanModeTool,
-            );
+            Self::insert_tool_timed(&mut m, &mut timings, exit_plan_mode::EXIT_PLAN_MODE, || {
+                exit_plan_mode::ExitPlanModeTool
+            });
             Self::insert_tool_timed(&mut m, &mut timings, "todo", todo::TodoTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "bg", bg::BgTool::new);
             Self::insert_tool_timed(
@@ -781,10 +778,7 @@ impl Registry {
     /// Rebind the session's `swarm` tool to `working_dir` so `.rayu/swarm-prompt.md`
     /// is resolved from the session workspace (subject to workspace trust) instead of
     /// the daemon's process cwd.
-    pub(crate) fn refresh_swarm_tool_for_working_dir(
-        &self,
-        working_dir: Option<&std::path::Path>,
-    ) {
+    pub(crate) fn refresh_swarm_tool_for_working_dir(&self, working_dir: Option<&std::path::Path>) {
         if let Ok(mut tools) = self.tools.try_write()
             && tools.contains_key("swarm")
         {
@@ -2339,7 +2333,11 @@ mod permission_mode_registry_tests {
                 execution_mode: ToolExecutionMode::AgentTurn,
             };
             let err = registry
-                .execute("bash", json!({"command": "echo hi", "intent": "test"}), ctx.clone())
+                .execute(
+                    "bash",
+                    json!({"command": "echo hi", "intent": "test"}),
+                    ctx.clone(),
+                )
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("Blocked by Plan mode"));

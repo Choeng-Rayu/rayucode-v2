@@ -662,11 +662,14 @@ impl SessionPicker {
             .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
             .sum();
         let chip_width = unicode_width::UnicodeWidthStr::width(chip_label.as_str());
-        let chip_x = area.x.saturating_add(1).saturating_add(title_prefix_width as u16).saturating_add(1);
+        let chip_x = area
+            .x
+            .saturating_add(1)
+            .saturating_add(title_prefix_width as u16)
+            .saturating_add(1);
         if chip_x < area.x.saturating_add(area.width) {
-            let clamped_w = (chip_width as u16).min(
-                area.x.saturating_add(area.width).saturating_sub(chip_x),
-            );
+            let clamped_w =
+                (chip_width as u16).min(area.x.saturating_add(area.width).saturating_sub(chip_x));
             self.last_source_filter_chip_area = Some(Rect {
                 x: chip_x,
                 y: area.y,

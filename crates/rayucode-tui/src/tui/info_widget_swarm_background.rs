@@ -438,10 +438,7 @@ fn render_swarm_dock(info: &SwarmInfo, inner: Rect) -> Framed {
         .iter()
         .filter(|m| rayucode_tui_render::swarm_gallery::is_active_status(&m.status))
         .count();
-    let attention = members
-        .iter()
-        .filter(|m| dock_is_attention(m))
-        .count();
+    let attention = members.iter().filter(|m| dock_is_attention(m)).count();
     let finished = members
         .iter()
         .filter(|m| dock_is_finished(&m.status))

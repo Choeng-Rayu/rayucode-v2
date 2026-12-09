@@ -1750,13 +1750,12 @@ async fn init_provider_with_model_policy(
             let auto_detect_start = std::time::Instant::now();
             let mut availability = detect_auto_provider_flags().await;
 
-            let reviewed_external_auth = if crate::rayu::other_providers_enabled()
-                && !availability.has_any_provider()
-            {
-                maybe_run_external_auth_auto_import_flow().await?.is_some()
-            } else {
-                false
-            };
+            let reviewed_external_auth =
+                if crate::rayu::other_providers_enabled() && !availability.has_any_provider() {
+                    maybe_run_external_auth_auto_import_flow().await?.is_some()
+                } else {
+                    false
+                };
 
             if reviewed_external_auth {
                 availability = detect_auto_provider_flags().await;

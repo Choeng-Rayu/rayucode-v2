@@ -88,10 +88,18 @@ fn catalog_update_is_sent_when_only_the_model_label_changes() {
         }],
     };
     let baseline = available_models_dedup_key(&event);
-    let ServerEvent::AvailableModelsUpdated { available_model_routes, .. } = &mut event else {
+    let ServerEvent::AvailableModelsUpdated {
+        available_model_routes,
+        ..
+    } = &mut event
+    else {
         unreachable!();
     };
-    available_model_routes[0].presentation.as_mut().unwrap().label = "MiniMax M4".into();
+    available_model_routes[0]
+        .presentation
+        .as_mut()
+        .unwrap()
+        .label = "MiniMax M4".into();
     assert_ne!(baseline, available_models_dedup_key(&event));
 }
 

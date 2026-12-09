@@ -3224,8 +3224,10 @@ pub(super) fn parse_editor_command_line(
         } else if !windows_paths && ch == '\\' && quote.is_none() {
             escaped = true;
         } else if !windows_paths && ch == '\\' && quote == Some('"') {
-            if matches!(chars.peek(), Some('"' | '\\')) {
-                token.push(chars.next().unwrap());
+            if matches!(chars.peek(), Some('"' | '\\'))
+                && let Some(next_ch) = chars.next()
+            {
+                token.push(next_ch);
             } else {
                 token.push('\\');
             }

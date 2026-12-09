@@ -441,7 +441,13 @@ impl McpManager {
 
     /// Last connection error recorded for a server (shared pool or session-owned), if any.
     pub async fn last_error(&self, server_name: &str) -> Option<String> {
-        if let Some(err) = self.owned_last_errors.read().await.get(server_name).cloned() {
+        if let Some(err) = self
+            .owned_last_errors
+            .read()
+            .await
+            .get(server_name)
+            .cloned()
+        {
             return Some(err);
         }
         if let Some(pool) = &self.pool {

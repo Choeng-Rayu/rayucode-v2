@@ -314,9 +314,12 @@ pub(super) async fn handle_comm_summary(
     let limit = limit.unwrap_or(10).min(MAX_COMM_SUMMARY_LIMIT);
     let in_memory_result: Option<Option<Vec<crate::protocol::ToolCallSummary>>> = {
         let agent_sessions = sessions.read().await;
-        agent_sessions
-            .get(&target_session)
-            .map(|agent| agent.try_lock().ok().map(|guard| guard.get_tool_call_summaries(limit)))
+        agent_sessions.get(&target_session).map(|agent| {
+            agent
+                .try_lock()
+                .ok()
+                .map(|guard| guard.get_tool_call_summaries(limit))
+        })
     };
 
     let tool_calls = match in_memory_result {

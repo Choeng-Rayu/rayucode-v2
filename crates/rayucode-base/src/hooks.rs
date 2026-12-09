@@ -876,9 +876,8 @@ pub async fn run_context_hooks(event: &HookEvent, stdin_payload: &str) -> Option
     if command_lines.is_empty() {
         return None;
     }
-    let timeout = std::time::Duration::from_millis(
-        crate::config::config().hooks.context_timeout_ms.max(1),
-    );
+    let timeout =
+        std::time::Duration::from_millis(crate::config::config().hooks.context_timeout_ms.max(1));
     let mut sections = Vec::new();
     for command_line in command_lines {
         if let Some(stdout) =
@@ -950,8 +949,7 @@ pub fn parse_plugin_hooks_json(root: &std::path::Path, text: &str) -> Vec<Detect
                     .replace("${CLAUDE_PLUGIN_ROOT}", &root_str)
                     .replace("$CLAUDE_PLUGIN_ROOT", &root_str);
                 let rayu_key = rayu_hook_for_claude_event(event);
-                let enabled = rayu_key
-                    .is_some_and(|key| hook_commands(key).contains(&command));
+                let enabled = rayu_key.is_some_and(|key| hook_commands(key).contains(&command));
                 found.push(DetectedPluginHook {
                     root: root.to_path_buf(),
                     event: event.clone(),

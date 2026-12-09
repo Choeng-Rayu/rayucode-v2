@@ -144,7 +144,7 @@ impl Agent {
         match crate::model_usage::record_turn(turn_id, &route) {
             Ok(usage) => {
                 route.usage = Some(usage);
-                Bus::global().publish(BusEvent::ModelUsageUpdated(route));
+                Bus::global().publish(BusEvent::ModelUsageUpdated(Box::new(route)));
             }
             Err(error) => logging::warn(&format!("Could not record model turn usage: {error}")),
         }
@@ -600,10 +600,8 @@ mod reasoning_effort_sync_tests {
     #[tokio::test]
     async fn agent_new_set_model_and_set_route_selection_sync_reasoning_effort() {
         let _home = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
-        let provider: Arc<dyn Provider> = Arc::new(SwitchingEffortProvider::new(
-            "claude-opus-4-7",
-            Some("low"),
-        ));
+        let provider: Arc<dyn Provider> =
+            Arc::new(SwitchingEffortProvider::new("claude-opus-4-7", Some("low")));
         let registry = Registry::new(provider.clone()).await;
         let mut agent = Agent::new(provider, registry);
         let session_id = agent.session.id.clone();
@@ -658,8 +656,8 @@ mod reasoning_effort_sync_tests {
         );
 
         // Switching via set_route_selection restores/syncs effort to session + disk + side-table.
-        let sol_route = crate::provider::RouteSelection::from_model_route(
-            &crate::provider::ModelRoute {
+        let sol_route =
+            crate::provider::RouteSelection::from_model_route(&crate::provider::ModelRoute {
                 model: "gpt-5.6-sol".to_string(),
                 provider: "OpenAI".to_string(),
                 api_method: "openai-api-key".to_string(),
@@ -669,8 +667,7 @@ mod reasoning_effort_sync_tests {
                 usage: None,
                 cheapness: None,
                 access: None,
-            },
-        );
+            });
         agent.set_route_selection(&sol_route).unwrap();
         assert_eq!(agent.session.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(
@@ -686,8 +683,8 @@ mod reasoning_effort_sync_tests {
         );
 
         // Switching via set_route_selection to a non-effort route clears effort everywhere.
-        let cursor_route = crate::provider::RouteSelection::from_model_route(
-            &crate::provider::ModelRoute {
+        let cursor_route =
+            crate::provider::RouteSelection::from_model_route(&crate::provider::ModelRoute {
                 model: "cursor-model".to_string(),
                 provider: "Cursor".to_string(),
                 api_method: "cursor".to_string(),
@@ -697,8 +694,7 @@ mod reasoning_effort_sync_tests {
                 usage: None,
                 cheapness: None,
                 access: None,
-            },
-        );
+            });
         agent.set_route_selection(&cursor_route).unwrap();
         assert_eq!(agent.session.reasoning_effort, None);
         assert_eq!(crate::session_effort::session_effort(&session_id), None);

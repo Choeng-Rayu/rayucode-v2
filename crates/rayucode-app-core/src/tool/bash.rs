@@ -1177,15 +1177,13 @@ impl BashTool {
                 }
                 work_abort_guard.disarm();
                 let msg = timeout_message(timeout_ms);
-                Ok(
-                    ToolOutput::new(format_command_output(msg, Some(124)))
-                        .with_title(title)
-                        .with_metadata(json!({
-                            "timed_out": true,
-                            "exit_code": 124,
-                            "timeout_ms": timeout_ms,
-                        })),
-                )
+                Ok(ToolOutput::new(format_command_output(msg, Some(124)))
+                    .with_title(title)
+                    .with_metadata(json!({
+                        "timed_out": true,
+                        "exit_code": 124,
+                        "timeout_ms": timeout_ms,
+                    })))
             }
             Err(_) => {
                 // Timed out, but the command is still running. Instead of killing

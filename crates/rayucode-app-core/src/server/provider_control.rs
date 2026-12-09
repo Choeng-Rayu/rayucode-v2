@@ -1135,12 +1135,8 @@ pub(super) async fn handle_notify_auth_changed(
                 if let Some(route) = crate::auth::lifecycle::globally_preferred_default_route(
                     &latest_snapshot.model_routes,
                 ) {
-                    apply_auth_route_to_agent(
-                        &route,
-                        &agent_arc,
-                        Some(auth_selection_generation),
-                    )
-                    .await;
+                    apply_auth_route_to_agent(&route, &agent_arc, Some(auth_selection_generation))
+                        .await;
                 }
             } else if let Some(model_to_select) =
                 crate::auth::lifecycle::provider_model_to_select_after_auth_with_configured_default(

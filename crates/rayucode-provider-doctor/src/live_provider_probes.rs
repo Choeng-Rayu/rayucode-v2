@@ -461,7 +461,10 @@ pub async fn run_live_openai_compatible_tool_smoke(
 /// Native Claude runtime has been moved to `crates/un-use-provider/` and
 /// disconnected in the Rayu-only build.
 fn build_native_claude_provider(_model: &str) -> anyhow::Result<std::sync::Arc<dyn Provider>> {
-    anyhow::bail!("{}", rayucode_base::rayu::other_providers_disabled_message())
+    anyhow::bail!(
+        "{}",
+        rayucode_base::rayu::other_providers_disabled_message()
+    )
 }
 
 /// Convert the provider's streamed token-usage event into the OpenAI-style
@@ -1076,10 +1079,11 @@ pub async fn run_live_claude_native_reasoning_smoke(
 
 /// Native Antigravity runtime has been moved to `crates/un-use-provider/` and
 /// disconnected in the Rayu-only build.
-fn build_native_antigravity_provider(
-    _model: &str,
-) -> anyhow::Result<std::sync::Arc<dyn Provider>> {
-    anyhow::bail!("{}", rayucode_base::rayu::other_providers_disabled_message())
+fn build_native_antigravity_provider(_model: &str) -> anyhow::Result<std::sync::Arc<dyn Provider>> {
+    anyhow::bail!(
+        "{}",
+        rayucode_base::rayu::other_providers_disabled_message()
+    )
 }
 
 /// Stage: non-streaming chat completion (a single coherent final answer).

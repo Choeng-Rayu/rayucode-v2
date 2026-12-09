@@ -643,10 +643,7 @@ impl FlowInner {
         if result.is_err() {
             self.kill_child();
         }
-        self.child
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         result
     }
 }

@@ -152,7 +152,10 @@ fn mode_permissiveness_rank(mode: PermissionMode) -> u8 {
 fn has_ancestor(entries: &HashMap<String, Entry>, session_id: &str, ancestor: &str) -> bool {
     let mut current = session_id;
     for _ in 0..MAX_PARENT_DEPTH {
-        let Some(parent) = entries.get(current).and_then(|entry| entry.parent.as_deref()) else {
+        let Some(parent) = entries
+            .get(current)
+            .and_then(|entry| entry.parent.as_deref())
+        else {
             return false;
         };
         if parent == ancestor {
@@ -601,7 +604,13 @@ mod tests {
         set_mode(&unrelated, PermissionMode::FullManage);
 
         // Drain initial invalidation flags before testing the downgrade cascade.
-        for id in [&coordinator, &worker, &grandchild, &already_strict, &unrelated] {
+        for id in [
+            &coordinator,
+            &worker,
+            &grandchild,
+            &already_strict,
+            &unrelated,
+        ] {
             let _ = take_invalidated(id);
         }
 

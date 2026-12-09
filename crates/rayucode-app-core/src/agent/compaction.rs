@@ -291,9 +291,7 @@ impl Agent {
             .session
             .strip_oversized_images_adaptively(crate::compaction::PAYLOAD_IMAGE_CHAR_BUDGET);
         if stripped == 0 {
-            logging::warn(
-                "Request-too-large recovery skipped: no inline images to strip",
-            );
+            logging::warn("Request-too-large recovery skipped: no inline images to strip");
             return false;
         }
         self.reset_after_transcript_image_rewrite();

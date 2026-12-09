@@ -1309,7 +1309,8 @@ async fn rayu_reasoning_effort_session_id_split_system_and_model_detail_end_to_e
 }
 
 #[tokio::test]
-async fn rayu_provider_uses_admin_max_input_tokens_for_context_budget_while_keeping_context_label() {
+async fn rayu_provider_uses_admin_max_input_tokens_for_context_budget_while_keeping_context_label()
+{
     let test = test_env();
     test.env.set("RAYU_API_KEY", "rayu_sk_live_limits_test");
     let models_body = r#"{"object":"list","data":[
@@ -1487,8 +1488,7 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_plan.contains("not available on your current Rayu plan")
-            && err_plan.contains("/plans"),
+        err_plan.contains("not available on your current Rayu plan") && err_plan.contains("/plans"),
         "{err_plan}"
     );
 
@@ -1499,8 +1499,7 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_weekly.contains("use all credits")
-            && err_weekly.contains("one-way until weekly reset"),
+        err_weekly.contains("use all credits") && err_weekly.contains("one-way until weekly reset"),
         "{err_weekly}"
     );
 

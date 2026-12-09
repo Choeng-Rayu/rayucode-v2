@@ -276,8 +276,9 @@ async fn begin_with_mode(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
-        sync.completed
-            .retain(|_, (completed_at, _)| now.saturating_duration_since(*completed_at) <= FINAL_STATE_TTL);
+        sync.completed.retain(|_, (completed_at, _)| {
+            now.saturating_duration_since(*completed_at) <= FINAL_STATE_TTL
+        });
 
         if replay_final {
             if let Some((_, final_response)) = sync.completed.get(key).cloned() {

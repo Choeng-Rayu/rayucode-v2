@@ -913,11 +913,14 @@ impl BridgeState {
             "get_history" => {
                 let id = self.legacy_id();
                 self.pending_simple.push((id, api_id, SimpleKind::History));
-                let limit = request["limit"].as_u64().and_then(|v| usize::try_from(v).ok());
+                let limit = request["limit"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok());
                 let before_index = request["before_index"]
                     .as_u64()
                     .and_then(|v| usize::try_from(v).ok());
-                if self.history_pagination_supported && (limit.is_some() || before_index.is_some()) {
+                if self.history_pagination_supported && (limit.is_some() || before_index.is_some())
+                {
                     let mut payload = json!({
                         "type": "get_history_page",
                         "id": id,
@@ -1880,9 +1883,9 @@ impl BridgeState {
                             message: "permission prompts are not enabled on this connection \
                                       (set `supports_permissions: true` in `hello`)"
                                 .into(),
-                                detail_code: None,
-                                model_code: None,
-                                request_url: None,
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     ))];
                 }
@@ -2837,7 +2840,9 @@ impl BridgeState {
                     self.text_message_id.clone()
                 } else {
                     let id = self.text_message_id();
-                    self.text_attempt.last_mut().unwrap().1.push_str(&text);
+                    if let Some((_, buf, _)) = self.text_attempt.last_mut() {
+                        buf.push_str(&text);
+                    }
                     Some(id)
                 };
                 vec![ServerFrame::event(ApiEvent::TextDelta {
@@ -3264,11 +3269,10 @@ impl BridgeState {
             })],
             "context_message_added" => {
                 let id = event["id"].as_u64().unwrap_or(0);
-                if self
+                if let Some((_, api_id)) = self
                     .pending_no_reply_message_id
-                    .is_some_and(|(legacy_id, _)| legacy_id == id)
+                    .take_if(|(legacy_id, _)| *legacy_id == id)
                 {
-                    let (_, api_id) = self.pending_no_reply_message_id.take().unwrap();
                     vec![ServerFrame::reply(api_id, ApiEvent::Ok)]
                 } else {
                     vec![]
@@ -3276,13 +3280,12 @@ impl BridgeState {
             }
             "split_response" => {
                 let id = event["id"].as_u64().unwrap_or(0);
-                if !self
+                let Some((_, api_id)) = self
                     .pending_fork_id
-                    .is_some_and(|(legacy_id, _)| legacy_id == id)
-                {
+                    .take_if(|(legacy_id, _)| *legacy_id == id)
+                else {
                     return vec![];
-                }
-                let (_, api_id) = self.pending_fork_id.take().unwrap();
+                };
                 let session_id = event["new_session_id"]
                     .as_str()
                     .unwrap_or_default()
@@ -3820,10 +3823,7 @@ impl BridgeState {
                         "dm" | "cross_swarm_dm" | "broadcast" | "channel" | "swarm"
                     )
                 {
-                    let from_session = event["from_session"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
+                    let from_session = event["from_session"].as_str().unwrap_or("").to_string();
                     let from_name = event["from_name"].as_str().map(str::to_string);
                     let channel = notif_type["channel"].as_str().map(str::to_string);
                     let tldr = notif_type["tldr"].as_str().map(str::to_string);
@@ -3868,17 +3868,14 @@ impl BridgeState {
             "swarm_status" => {
                 let members = event["members"].as_array().cloned().unwrap_or_default();
                 let subagents = event["subagents"].as_array().cloned().unwrap_or_default();
-                let swarm_id = event["swarm_id"]
-                    .as_str()
-                    .map(str::to_string)
-                    .or_else(|| {
-                        members.iter().find_map(|member| {
-                            member["runtime"]["swarm_id"]
-                                .as_str()
-                                .or_else(|| member["swarm_id"].as_str())
-                                .map(str::to_string)
-                        })
-                    });
+                let swarm_id = event["swarm_id"].as_str().map(str::to_string).or_else(|| {
+                    members.iter().find_map(|member| {
+                        member["runtime"]["swarm_id"]
+                            .as_str()
+                            .or_else(|| member["swarm_id"].as_str())
+                            .map(str::to_string)
+                    })
+                });
                 vec![ServerFrame::event(ApiEvent::SwarmStatus {
                     session_id: session(self),
                     swarm_id,
@@ -5000,8 +4997,8 @@ fn merge_session_infos_with_external(
         // crowd out Codex, Claude Code, Antigravity, Cursor, OpenCode, or Pi
         // sessions from the unified listing. When a caller explicitly filters
         // out native `rayu`, each requested external source gets the full `limit`.
-        let include_native_rayu = sources
-            .is_none_or(|filter| source_matches_filter("rayu", Some(filter)));
+        let include_native_rayu =
+            sources.is_none_or(|filter| source_matches_filter("rayu", Some(filter)));
         let external_bucket_limit = if include_native_rayu {
             limit.min(100)
         } else {

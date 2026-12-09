@@ -1,8 +1,8 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 
-use crate::telegram_remote;
 use crate::telegram::remote::Mode;
+use crate::telegram_remote;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 
@@ -147,10 +147,10 @@ pub(crate) async fn run(
             };
             println!("Open this link on Telegram and tap Start. Treat the link as a password.");
             println!("{url}");
-            if io::stdout().is_terminal() {
-                if let Ok(qr) = rayucode_terminal_prompt::qr::render_unicode_qr(&url) {
-                    println!("{qr}");
-                }
+            if io::stdout().is_terminal()
+                && let Ok(qr) = rayucode_terminal_prompt::qr::render_unicode_qr(&url)
+            {
+                println!("{qr}");
             }
             let start = tokio::time::Instant::now();
             while start.elapsed() < Duration::from_secs(600) {

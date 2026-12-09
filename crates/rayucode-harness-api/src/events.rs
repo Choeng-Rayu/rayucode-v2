@@ -1,7 +1,7 @@
 //! Server-to-client events: replies and streaming.
 
-use serde::{Deserialize, Serialize};
 pub use rayucode_session_types::{MODEL_ROUTE_PRESENTATION_CAPABILITY, ModelRoutePresentation};
+use serde::{Deserialize, Serialize};
 
 /// Curated event surface. Internally-tagged on `"ev"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

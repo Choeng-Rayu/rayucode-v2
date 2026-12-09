@@ -85,7 +85,10 @@ fn enriched_swarm_member_runtime_and_batch_progress_roundtrip() {
     let encoded = serde_json::to_value(&member).unwrap();
     assert_eq!(encoded["runtime"]["stalled_secs"], 45);
     assert_eq!(encoded["runtime"]["swarm_label"], "auth-refactor");
-    assert_eq!(encoded["runtime"]["pending_attention"]["kind"], "permission");
+    assert_eq!(
+        encoded["runtime"]["pending_attention"]["kind"],
+        "permission"
+    );
     assert_eq!(
         encoded["runtime"]["live_status"]["batch_progress"],
         serde_json::json!([3, 8])
