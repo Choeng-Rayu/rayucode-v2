@@ -190,10 +190,7 @@ pub(crate) fn can_auto_allow_read_only(
             }
         }
     }
-    if name == "read" && !saw_path {
-        return false;
-    }
-    true
+    name != "read" || saw_path
 }
 
 fn active() -> &'static Mutex<HashMap<String, Uuid>> {
