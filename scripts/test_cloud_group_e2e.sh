@@ -155,7 +155,10 @@ for sid in ['group-root','group-worker','independent']:
     assert (cloud/'todos'/f'{sid}.json').read_bytes()==(local/'todos'/f'{sid}.json').read_bytes()
     assert not json.loads((cloud/'session_leases'/f'{sid}.json').read_text()).get('away_host')
 assert not (cloud/'sessions'/'excluded.json').exists()
-swarm=json.loads((state/'fixture-swarm.json').read_text())
+import hashlib
+swarm_hash=hashlib.sha256(b'fixture-swarm').hexdigest()[:16]
+swarm=json.loads((state/f'fixture-swarm_{swarm_hash}.json').read_text())
+assert swarm['swarm_id']=='fixture-swarm',swarm
 assert swarm['coordinator_session_id']=='group-root',swarm
 assert {'group-root','group-worker'}=={m['session_id'] for m in swarm['members']},swarm
 assert swarm['plan']['version']==7,swarm
