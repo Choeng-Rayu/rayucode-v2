@@ -745,12 +745,29 @@ function Format-RayuExitCode($ExitCode) {
     return [string]$code
 }
 
+function Test-RayuApplicationControlException($Exception, [string]$ExtraText = "") {
+    $walkEx = $Exception
+    while ($walkEx) {
+        if (($walkEx.PSObject.Properties['NativeErrorCode'] -and [int]$walkEx.NativeErrorCode -eq 4551) -or
+            ($walkEx.PSObject.Properties['HResult'] -and [int]$walkEx.HResult -eq -2147020345) -or
+            ($walkEx.Message -match '(?i)Application Control policy|0x800711C7|ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION|\b4551\b')) {
+            return $true
+        }
+        $walkEx = $walkEx.InnerException
+    }
+    if ($ExtraText -and ($ExtraText -match '(?i)Application Control policy|0x800711C7|ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION|\b4551\b')) {
+        return $true
+    }
+    return $false
+}
+
 function Invoke-RayuVersionProbe([string]$BinaryPath) {
     $result = [pscustomobject]@{
-        Version      = $null
-        ExitCode     = $null
-        Output       = ""
-        ErrorMessage = $null
+        Version                     = $null
+        ExitCode                    = $null
+        Output                      = ""
+        ErrorMessage                = $null
+        IsApplicationControlBlocked = $false
     }
     if (-not $BinaryPath -or -not (Test-Path -LiteralPath $BinaryPath)) {
         $result.ErrorMessage = "binary file not found"
@@ -776,6 +793,7 @@ function Invoke-RayuVersionProbe([string]$BinaryPath) {
         return $result
     } catch {
         $result.ErrorMessage = $_.Exception.Message
+        $result.IsApplicationControlBlocked = Test-RayuApplicationControlException $_.Exception $result.ErrorMessage
         return $result
     } finally {
         $ErrorActionPreference = $previousErrorActionPreference
@@ -807,6 +825,11 @@ function Assert-RayuBinaryCandidate {
                 "https://aka.ms/vs/17/release/vc_redist.x64.exe"
             }
             Write-Err "Downloaded rayu binary could not start (exit code $formattedExit, missing Windows DLL such as VCRUNTIME140.dll). Install the latest RayuCode release (statically linked) or install the Microsoft Visual C++ Redistributable ($vcRedistUrl)."
+        }
+
+        $combinedDiagnostic = @($probe.ErrorMessage, $probe.Output) -join " "
+        if ($probe.IsApplicationControlBlocked -or ($probe.ExitCode -eq 4551) -or (Test-RayuApplicationControlException $null $combinedDiagnostic)) {
+            Write-Err "Windows Smart App Control (or an enterprise Application Control / WDAC policy) blocked '$BinaryPath' because this release binary is not Authenticode-signed yet. Unblock-File cannot bypass Smart App Control. Options: (1) on a personal Windows 11 PC, review Windows Security -> App & browser control -> Smart App Control; (2) build locally from source with: & ([scriptblock]::Create((irm https://rayucode.com/install.ps1))) -BuildFromSource; or (3) on a managed work PC, ask IT to allow RayuCode."
         }
 
         $details = @()
@@ -1396,6 +1419,7 @@ if ($DownloadMode -eq "tar") {
     $NoticesSource = $SrcDir
 }
 
+Unblock-File -LiteralPath $DestBin -ErrorAction SilentlyContinue
 Assert-RayuBinaryCandidate -BinaryPath $DestBin -ExpectedVersion $Version -Artifact $Artifact | Out-Null
 
 $StableBin = Join-Path $StableDir "rayu.exe"

@@ -534,6 +534,49 @@ async fn socket_is_connectable(api_socket: &std::path::Path) -> bool {
     .is_ok_and(|res| res.is_ok())
 }
 
+#[cfg(windows)]
+async fn pipe_is_connectable(api_socket: &std::path::Path) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        Stream::connect(api_socket),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
+/// Records the owning Windows bridge PID alongside `api_socket` (mirroring
+/// Unix's `rayu-api.lock` PID record) so Desktop/VS Code upgrades can reliably
+/// locate and stop a previous Windows bridge before launching the new binary.
+#[cfg(windows)]
+struct WindowsBridgePidFile {
+    path: PathBuf,
+    pid: u32,
+}
+
+#[cfg(windows)]
+impl WindowsBridgePidFile {
+    fn create(api_socket: &std::path::Path) -> Option<Self> {
+        let path = api_socket.with_extension("lock");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let pid = std::process::id();
+        std::fs::write(&path, format!("{pid}\n")).ok()?;
+        Some(Self { path, pid })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsBridgePidFile {
+    fn drop(&mut self) {
+        if let Ok(raw) = std::fs::read_to_string(&self.path)
+            && raw.trim().parse::<u32>().ok() == Some(self.pid)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<()> {
     run_bridge_with_watchdog(
         api_socket,
@@ -608,8 +651,18 @@ async fn run_bridge_with_watchdog(
     // an unused_mut warning, so the binding is declared per platform rather
     // than warning on every build.
     #[cfg(windows)]
+    if pipe_is_connectable(&api_socket).await {
+        eprintln!(
+            "harness API bridge: another bridge already owns {}; exiting",
+            api_socket.display()
+        );
+        return Ok(());
+    }
+    #[cfg(windows)]
     let mut listener = Listener::bind(&api_socket)
         .with_context(|| format!("bind API socket {}", api_socket.display()))?;
+    #[cfg(windows)]
+    let _win_pid_file = WindowsBridgePidFile::create(&api_socket);
     #[cfg(unix)]
     let listener = Listener::bind(&api_socket)
         .with_context(|| format!("bind API socket {}", api_socket.display()))?;

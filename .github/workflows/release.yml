@@ -436,6 +436,86 @@ jobs:
           & $pythonCmd scripts/verify_public_release.py --check-windows-pe "target/${{ matrix.target }}/release/rayu.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Sign Windows binary (optional Authenticode / Azure Trusted Signing)
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetExe = (Resolve-Path "target/${{ matrix.target }}/release/rayu.exe").Path
+          $hasAzureSigning = (
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ENDPOINT) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ACCOUNT) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_PROFILE)
+          )
+          $hasPfxSigning = (
+            -not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK) -and
+            -not [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD)
+          )
+
+          if ($hasAzureSigning) {
+            Write-Host "Signing $targetExe with Azure Trusted Signing..."
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+            Install-Module -Name TrustedSigning -MinimumVersion 0.5.0 -Force -Repository PSGallery -Scope CurrentUser
+            Invoke-TrustedSigning `
+              -Endpoint $env:AZURE_SIGNING_ENDPOINT `
+              -CodeSigningAccountName $env:AZURE_SIGNING_ACCOUNT `
+              -CertificateProfileName $env:AZURE_SIGNING_PROFILE `
+              -Files $targetExe `
+              -FileDigest SHA256 `
+              -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
+              -TimestampDigest SHA256 `
+              -ErrorAction Stop
+          } elseif ($hasPfxSigning) {
+            Write-Host "Signing $targetExe with Authenticode PFX certificate..."
+            $archOrder = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { @('arm64', 'x64', 'x86') } else { @('x64', 'arm64', 'x86') }
+            $signtool = $null
+            foreach ($archDir in $archOrder) {
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\$archDir\signtool.exe" -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1
+              if ($signtool) { break }
+            }
+            if (-not $signtool) { throw "signtool.exe not found in Windows Kits" }
+            $pfxPath = Join-Path $env:RUNNER_TEMP "rayu-win-signing.pfx"
+            try {
+              $cscRaw = $env:WIN_CSC_LINK.Trim()
+              $isLocalFile = $false
+              if ($cscRaw.Length -lt 260 -and -not ($cscRaw -match '[\r\n]')) {
+                try { $isLocalFile = Test-Path -LiteralPath $cscRaw -PathType Leaf } catch { $isLocalFile = $false }
+              }
+              if ($isLocalFile) {
+                Copy-Item -LiteralPath $cscRaw -Destination $pfxPath -Force
+              } else {
+                $b64 = $cscRaw -replace '^data:[^,]+,', '' -replace '\s+', ''
+                [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($b64))
+              }
+              & $signtool.FullName sign /f $pfxPath /p $env:WIN_CSC_KEY_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $targetExe
+              if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+            } finally {
+              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Host "Windows code signing credentials not configured; shipping unsigned binary."
+            return
+          }
+
+          $sig = Get-AuthenticodeSignature -LiteralPath $targetExe
+          Write-Host "Authenticode signature status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+          if ($sig.Status -ne 'Valid') {
+            throw "Signed Windows binary failed Authenticode verification: $($sig.Status) ($($sig.StatusMessage))"
+          }
+
       - name: Package Windows .exe and .tar.gz
         shell: pwsh
         run: |

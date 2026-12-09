@@ -399,6 +399,13 @@ export function inheritCredentialsForProduct(
  * instance's registry lists only that instance's daemon, so this can never
  * resolve to the server the user is running themselves.
  */
+function normalizeSocketMatchKey(socketPath: string): string {
+  const resolved = path.resolve(socketPath);
+  return process.platform === "win32"
+    ? resolved.replace(/\\/g, "/").toLowerCase()
+    : resolved;
+}
+
 function readDaemonPidSync(rayuHome: string, runtimeDir: string): number | undefined {
   let raw: string;
   try {
@@ -412,9 +419,14 @@ function readDaemonPidSync(rayuHome: string, runtimeDir: string): number | undef
   } catch {
     return undefined;
   }
-  const socket = path.join(runtimeDir, "rayu.sock");
+  const socketKey = normalizeSocketMatchKey(path.join(runtimeDir, "rayu.sock"));
   for (const entry of Object.values(registry)) {
-    if (entry?.socket === socket && typeof entry.pid === "number" && entry.pid > 1) {
+    if (
+      typeof entry?.socket === "string" &&
+      normalizeSocketMatchKey(entry.socket) === socketKey &&
+      typeof entry.pid === "number" &&
+      entry.pid > 1
+    ) {
       return entry.pid;
     }
   }
@@ -465,7 +477,26 @@ async function stopInstanceDaemon(
   const pid = await waitForDaemonPid(rayuHome, runtimeDir, waitForRegistryMs);
   if (pid === undefined) return;
 
+  const daemonSocket = path.join(runtimeDir, "rayu.sock");
   const signal = (sig: NodeJS.Signals) => {
+    if (process.platform === "win32") {
+      try {
+        execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          timeout: 3000,
+          windowsHide: true,
+        });
+        return;
+      } catch {
+        // Fall back to direct handle termination if taskkill failed or raced.
+      }
+      try {
+        process.kill(pid, sig);
+      } catch {
+        // Already gone.
+      }
+      return;
+    }
     try {
       // Negative pid: the daemon leads its own group after setsid(), and its
       // helper children have to go too or they keep writing into the home.
@@ -488,18 +519,30 @@ async function stopInstanceDaemon(
   // window followed by SIGKILL is both faster and more predictable.
   const gracePeriod = Date.now() + 1500;
   while (Date.now() < gracePeriod) {
-    if (!processExists(pid)) return;
+    if (!processExists(pid)) break;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 
-  signal("SIGKILL");
+  if (processExists(pid)) {
+    signal("SIGKILL");
 
-  // SIGKILL is not instant: the kernel still has to tear the process down, and
-  // returning before it is gone races the delete that follows.
-  const hardDeadline = Date.now() + 2000;
-  while (Date.now() < hardDeadline) {
-    if (!processExists(pid)) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // SIGKILL is not instant: the kernel still has to tear the process down, and
+    // returning before it is gone races the delete that follows.
+    const hardDeadline = Date.now() + 2000;
+    while (Date.now() < hardDeadline) {
+      if (!processExists(pid)) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  // On Windows, wait briefly for the named pipe kernel object to finish closing
+  // so a subsequent launch does not see a dying pipe as still ready.
+  if (process.platform === "win32") {
+    const pipeDeadline = Date.now() + 1000;
+    while (Date.now() < pipeDeadline) {
+      if (!(await isEndpointReady(daemonSocket))) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   }
 }
 
@@ -850,6 +893,7 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
         env: spawnedEnv,
         stdio: ["ignore", "ignore", options.inheritStderr ? "inherit" : "pipe"],
         detached: false,
+        windowsHide: true,
       },
     );
 
@@ -975,6 +1019,13 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
                 resolve();
               });
             });
+            if (process.platform === "win32") {
+              const pipeDeadline = Date.now() + 1000;
+              while (Date.now() < pipeDeadline) {
+                if (!(await isEndpointReady(socketPath))) break;
+                await new Promise((resolve) => setTimeout(resolve, 50));
+              }
+            }
           };
 
           const registryWaitMs = Date.now() - launchedAt < 5_000 ? 2000 : 150;
