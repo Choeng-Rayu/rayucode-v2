@@ -282,6 +282,10 @@ pub enum Request {
         /// Connecting app name from the API Hello (e.g. `rayu-ios/0.3.0`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_name: Option<String>,
+        /// Canonical client product (`"cli"`, `"vscode"`, `"desktop"`).
+        /// Omitted by pre-v1.21 clients, which inherit the daemon process product.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Declare that this client is intentionally detaching before its transport
@@ -358,6 +362,10 @@ pub enum Request {
         /// Connecting app name from the API Hello (e.g. `rayu-ios/0.3.0`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_name: Option<String>,
+        /// Canonical client product (`"cli"`, `"vscode"`, `"desktop"`).
+        /// Omitted by pre-v1.21 clients, which inherit the daemon process product.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Resume/continue every live session that was interrupted and would
@@ -430,7 +438,11 @@ pub enum Request {
     },
 
     #[serde(rename = "refresh_models")]
-    RefreshModels { id: u64 },
+    RefreshModels {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
+    },
 
     /// Set the active model by name.
     ///
@@ -520,6 +532,8 @@ pub enum Request {
         command: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Session-less non-presentation command executed globally on the daemon.
@@ -529,6 +543,8 @@ pub enum Request {
         command: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Set Copilot premium request conservation mode (0=normal, 1=one-per-session, 2=zero)
@@ -623,6 +639,9 @@ pub enum Request {
         /// account switching, and older clients leave this false.
         #[serde(default, skip_serializing_if = "is_false")]
         prefer_strongest: bool,
+        /// Canonical product whose credentials changed (`"cli"`, `"vscode"`, `"desktop"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Fetch daemon-owned OAuth account usage without acquiring the agent lock.

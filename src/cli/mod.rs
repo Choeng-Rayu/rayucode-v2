@@ -20,6 +20,7 @@ pub mod proctitle;
 pub mod provider_doctor;
 pub mod provider_init;
 pub mod selfdev;
+pub mod skills;
 pub mod ssh;
 #[cfg(unix)]
 pub mod ssh_transport;

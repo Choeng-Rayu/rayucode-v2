@@ -30,6 +30,8 @@ fn connection(id: &str) -> ClientConnectionInfo {
         session_id: "session_closure_test".into(),
         client_instance_id: None,
         debug_client_id: None,
+        product: rayucode_core::product::Product::current(),
+        is_transient_observer: false,
         connected_at: std::time::Instant::now(),
         last_seen: std::time::Instant::now(),
         is_processing: false,

@@ -500,6 +500,7 @@ fn subscribe_request(working_dir: Option<&str>) -> Request {
         continue_on_disconnect: false,
         terminal_env: Vec::new(),
         client_name: None,
+        client_product: None,
     }
 }
 
@@ -641,6 +642,7 @@ fn reload_starting_rejects_new_turn_without_spawning_processing_task() {
                 system_reminder: None,
                 active_skill: None,
                 server_failover: false,
+                client_product: rayucode_core::product::Product::current(),
                 question_client: None,
                 permission_client: None,
             },
@@ -745,6 +747,7 @@ async fn client_initiated_turn_fans_out_stream_and_terminal_events_to_live_attac
             system_reminder: None,
             active_skill: None,
             server_failover: false,
+            client_product: rayucode_core::product::Product::current(),
             question_client: None,
             permission_client: None,
         },
@@ -972,6 +975,7 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
             system_reminder: None,
             active_skill: None,
             server_failover: false,
+            client_product: rayucode_core::product::Product::current(),
             question_client: None,
             permission_client: None,
         },
@@ -1001,6 +1005,7 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
                 system_reminder: None,
                 active_skill: None,
                 server_failover: false,
+                client_product: rayucode_core::product::Product::current(),
                 question_client: None,
                 permission_client: None,
             })
@@ -1164,6 +1169,8 @@ async fn terminal_reconciliation_waits_for_terminal_enqueue_for_done_and_error()
                 session_id: "session_terminal_enqueue_gap".into(),
                 client_instance_id: None,
                 debug_client_id: None,
+                product: rayucode_core::product::Product::current(),
+                is_transient_observer: false,
                 connected_at: Instant::now(),
                 last_seen: Instant::now(),
                 is_processing: true,
@@ -1280,6 +1287,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                 system_reminder: Some(continuation.to_string()),
                 active_skill: None,
                 server_failover: false,
+                client_product: rayucode_core::product::Product::current(),
                 question_client: None,
                 permission_client: None,
             },
@@ -1340,6 +1348,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                 system_reminder: Some(continuation.to_string()),
                 active_skill: Some("nonexistent-replay-skill".to_string()),
                 server_failover: false,
+                client_product: rayucode_core::product::Product::current(),
                 question_client: None,
                 permission_client: None,
             },
@@ -1406,6 +1415,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                     system_reminder: reminder.map(str::to_string),
                     active_skill: None,
                     server_failover: false,
+                    client_product: rayucode_core::product::Product::current(),
                     question_client: None,
                     permission_client: None,
                 },
@@ -1502,6 +1512,7 @@ fn reload_starting_rejects_new_turns_for_multiple_sessions() {
                     system_reminder: None,
                     active_skill: None,
                     server_failover: false,
+                    client_product: rayucode_core::product::Product::current(),
                     question_client: None,
                     permission_client: None,
                 },
@@ -1781,6 +1792,7 @@ async fn global_runtime_command_executes_with_zero_sessions() {
         id: 17,
         command: "telegram".to_string(),
         args: vec!["status".to_string()],
+        client_product: None,
     };
     let payload = serde_json::to_string(&request).expect("serialize request") + "\n";
     client_writer

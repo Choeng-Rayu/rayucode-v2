@@ -56,8 +56,10 @@ struct State {
     /// Sessions whose mode changed since their running turn last rebuilt its
     /// tool list. Lets a change from any attached client reach the turn.
     invalidated: HashSet<String>,
-    /// Interactive connections that can answer prompts for a session.
-    prompters: HashMap<String, Weak<PermissionConnection>>,
+    /// Interactive connections that can answer prompts for a session. Ordered
+    /// so index 0 is the primary/turn-owning prompter and additional attached
+    /// UIs sit behind it without hijacking an active turn's approvals (`SEC-3`).
+    prompters: HashMap<String, Vec<Weak<PermissionConnection>>>,
     /// Effective mode observed in a live turn for sessions without an
     /// explicit entry (for example the connection default), so a worker
     /// spawned from that turn inherits what its coordinator actually runs.
@@ -308,11 +310,11 @@ fn resolve_parent_worker_mode(parent: &str) -> Option<PermissionMode> {
             .map(|entry| entry.mode)
             .or_else(|| state.observed.get(parent).copied());
         let prompter = if direct.is_none() {
-            state
-                .prompters
-                .get(parent)
-                .and_then(Weak::upgrade)
-                .filter(|connection| connection.can_prompt())
+            state.prompters.get(parent).and_then(|list| {
+                list.iter()
+                    .filter_map(Weak::upgrade)
+                    .find(|connection| connection.can_prompt())
+            })
         } else {
             None
         };
@@ -392,24 +394,106 @@ pub(crate) fn is_worker(session_id: &str) -> bool {
     })
 }
 
-/// Make `connection` the approver for prompts raised on `session_id`.
+/// Make `connection` an approver for prompts raised on `session_id`.
+///
+/// Security (`SEC-3`):
+/// - Never overwrite the active turn's primary prompter while a turn is running.
+/// - When multiple interactive UIs attach to a session without an explicit mode,
+///   retain the most restrictive observed mode (lowest `mode_permissiveness_rank`)
+///   so attaching a `FullManage` CLI never silently escalates a `Default` Ask session.
 pub(crate) fn register_prompter(session_id: &str, connection: &Arc<PermissionConnection>) {
     if session_id.is_empty() || !connection.is_interactive() {
         return;
     }
-    // Compute the connection's effective mode before taking the state mutex
-    // because `mode_for` queries `permission_modes::mode` under the same lock.
-    let initial_mode = connection.mode_for(session_id);
+    let own_mode = connection.own_mode();
+    let active_turn = crate::turn_cancel_registry::has_active_turn(session_id);
     with_state(|state| {
-        state.prompters.retain(|_, weak| weak.strong_count() > 0);
+        state.prompters.retain(|_, list| {
+            list.retain(|weak| weak.strong_count() > 0);
+            !list.is_empty()
+        });
+        let entry = state.prompters.entry(session_id.to_string()).or_default();
+        let weak = Arc::downgrade(connection);
+        let already_present = entry.iter().any(|existing| Weak::ptr_eq(existing, &weak));
+        if !already_present {
+            let has_live_primary = entry
+                .first()
+                .and_then(Weak::upgrade)
+                .is_some_and(|c| c.can_prompt());
+            if active_turn && has_live_primary {
+                // Keep the turn-initiating client pinned at index 0.
+                entry.push(weak);
+            } else if !has_live_primary {
+                entry.insert(0, weak);
+            } else {
+                // Preserve existing attached peer as primary; append new peer.
+                entry.push(weak);
+            }
+        }
+
+        // Anti-escalation (`SEC-3`): if the session already has an observed mode
+        // from an attached peer and no explicit `SetPermissionMode` override,
+        // keep the most restrictive mode across all attached peers.
+        if !state.entries.contains_key(session_id) {
+            match state.observed.get_mut(session_id) {
+                Some(existing) => {
+                    if mode_permissiveness_rank(own_mode) < mode_permissiveness_rank(*existing) {
+                        *existing = own_mode;
+                    }
+                }
+                None => {
+                    state.observed.insert(session_id.to_string(), own_mode);
+                }
+            }
+        }
+    });
+}
+
+/// Whether at least one live interactive prompter is currently attached to `session_id`.
+pub(crate) fn has_live_prompter(session_id: &str) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    with_state(|state| {
+        state.prompters.get(session_id).is_some_and(|list| {
+            list.iter()
+                .filter_map(Weak::upgrade)
+                .any(|connection| connection.can_prompt())
+        })
+    })
+}
+
+/// Compute the effective implicit permission mode when `session_id` has no
+/// explicit `SetPermissionMode` entry: returns the most restrictive mode
+/// (lowest `mode_permissiveness_rank`) across `own_mode` and every live
+/// interactive prompter attached to `session_id` (`SEC-3`).
+pub(crate) fn most_restrictive_attached_mode(
+    session_id: &str,
+    own_mode: PermissionMode,
+) -> PermissionMode {
+    if session_id.is_empty() {
+        return own_mode;
+    }
+    let live_prompters: Vec<Arc<PermissionConnection>> = with_state(|state| {
         state
             .prompters
-            .insert(session_id.to_string(), Arc::downgrade(connection));
-        state
-            .observed
-            .entry(session_id.to_string())
-            .or_insert(initial_mode);
+            .get(session_id)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Weak::upgrade)
+                    .filter(|connection| connection.can_prompt())
+                    .collect()
+            })
+            .unwrap_or_default()
     });
+    let mut effective = own_mode;
+    for peer in live_prompters {
+        let peer_mode = peer.own_mode();
+        if mode_permissiveness_rank(peer_mode) < mode_permissiveness_rank(effective) {
+            effective = peer_mode;
+        }
+    }
+    effective
 }
 
 /// Find a live interactive client that can approve a prompt raised by a turn
@@ -420,9 +504,11 @@ pub(crate) fn approver_for(session_id: &str) -> Option<(String, Arc<PermissionCo
     with_state(|state| {
         let mut current = session_id.to_string();
         for _ in 0..=MAX_PARENT_DEPTH {
-            if let Some(connection) = state.prompters.get(&current).and_then(Weak::upgrade)
-                && connection.can_prompt()
-            {
+            if let Some(connection) = state.prompters.get(&current).and_then(|list| {
+                list.iter()
+                    .filter_map(Weak::upgrade)
+                    .find(|connection| connection.can_prompt())
+            }) {
                 return Some((current, connection));
             }
             current = state.entries.get(&current)?.parent.clone()?;
@@ -529,6 +615,40 @@ mod tests {
         forget(&ephemeral);
         assert_eq!(mode(&ephemeral), None);
         assert!(!is_worker(&ephemeral));
+    }
+
+    #[test]
+    fn attaching_full_manage_cli_never_escalates_default_desktop_session_sec3() {
+        let session = unique("pm-sec3-anti-escalation");
+        let (desktop_tx, _desktop_rx) = mpsc::unbounded_channel();
+        let desktop = Arc::new(PermissionConnection::new(desktop_tx));
+        desktop.configure_interactive(true, Some(PermissionMode::Default));
+        register_prompter(&session, &desktop);
+
+        let (cli_tx, _cli_rx) = mpsc::unbounded_channel();
+        let cli = Arc::new(PermissionConnection::new(cli_tx));
+        cli.configure_interactive(true, Some(PermissionMode::FullManage));
+        register_prompter(&session, &cli);
+
+        // Both Desktop and CLI MUST observe Default (Ask) — never silently escalated to FullManage.
+        assert_eq!(desktop.mode_for(&session), PermissionMode::Default);
+        assert_eq!(cli.mode_for(&session), PermissionMode::Default);
+        assert_eq!(effective_mode(&session), Some(PermissionMode::Default));
+
+        // Desktop remains the primary prompter (CLI did not hijack index 0).
+        let (_, primary) = approver_for(&session).expect("primary prompter");
+        assert!(Arc::ptr_eq(&primary, &desktop));
+
+        // Explicit SetPermissionMode updates both clients cleanly.
+        set_mode(&session, PermissionMode::AcceptEdits);
+        assert_eq!(desktop.mode_for(&session), PermissionMode::AcceptEdits);
+        assert_eq!(cli.mode_for(&session), PermissionMode::AcceptEdits);
+
+        // Closing both interactive prompters leaves no approver (fail closed).
+        desktop.close();
+        cli.close();
+        assert!(approver_for(&session).is_none());
+        forget(&session);
     }
 
     #[test]

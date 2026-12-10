@@ -1213,6 +1213,8 @@ impl Server {
                 .spawn_background_task(telegram_bridge::run(
                     self.socket_path.clone(),
                     Arc::clone(&self.sessions),
+                    Arc::clone(&self.client_connections),
+                    Arc::clone(&self.swarm_state.members),
                     self.identity.name.clone(),
                 ))
                 .await;

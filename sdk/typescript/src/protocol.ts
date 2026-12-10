@@ -8,7 +8,7 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 20;
+export const API_VERSION_MINOR = 21;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
@@ -17,6 +17,9 @@ export const MODEL_ACCESS_GOVERNANCE_CAPABILITY = "model_access_governance";
 export const MODEL_ROUTE_PRESENTATION_CAPABILITY = "model_route_presentation";
 export const PERSISTENT_CONTROL_STREAM_CAPABILITY = "persistent_control_stream";
 export const HISTORY_PAGINATION_CAPABILITY = "history_pagination";
+export const SHARED_DAEMON_CAPABILITY = "shared_daemon_v1";
+export const MULTI_PRODUCT_SESSIONS_CAPABILITY = "multi_product_sessions";
+export const UPGRADE_RUNTIME_CAPABILITY = "upgrade_runtime_v1";
 /**
  * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
  * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
@@ -254,6 +257,8 @@ export interface SessionInfo {
   status: string;
   /** Whether a user client is attached. Omitted by older servers, meaning false. */
   user_connected?: boolean;
+  /** Canonical products currently attached to this live session (`"cli"`, `"desktop"`, `"vscode"`). */
+  active_products?: string[];
   /** Approximate size of the stored transcript, in bytes. */
   transcript_bytes?: number;
   /** Whether the user pinned/saved this session. */
@@ -561,6 +566,7 @@ export type ApiRequest =
       min_version: number;
       max_version: number;
       client: string;
+      product?: string;
       supports_user_response?: boolean;
       supports_permissions?: boolean;
       supports_user_questions?: boolean;
@@ -685,6 +691,8 @@ export type ApiRequest =
   | { req: "get_config"; sections?: string[] }
   /** Validate and atomically patch curated fields in `~/.rayu/config.toml`. */
   | { req: "patch_config"; patch: Record<string, unknown> }
+  /** Request an idle-only safe upgrade of the shared local daemon and bridge. */
+  | { req: "upgrade_runtime"; candidate: string }
   | { req: "ping" };
 
 /** Markdown/PDF panel state, shared with the native runtime. */
@@ -986,6 +994,18 @@ export type ApiEvent =
       ev: "question_closed";
       session_id: string;
       request_id: string;
+    }
+  | {
+      ev: "peer_user_message";
+      session_id: string;
+      content: string;
+      product?: string;
+    }
+  | {
+      ev: "upgrade_runtime_result";
+      status: string;
+      message: string;
+      version?: string;
     };
 
 /**
@@ -1087,6 +1107,8 @@ export const KNOWN_EVENT_KINDS = [
   "todo_state",
   "compacted",
   "session_renamed",
+  "peer_user_message",
+  "upgrade_runtime_result",
   "swarm_status",
   "swarm_message",
 ] as const;
@@ -1150,6 +1172,7 @@ export const KNOWN_REQUEST_KINDS = [
   "get_capabilities",
   "get_config",
   "patch_config",
+  "upgrade_runtime",
   "ping",
 ] as const;
 

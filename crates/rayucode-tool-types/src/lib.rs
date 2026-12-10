@@ -88,6 +88,8 @@ pub fn resolve_tool_name(name: &str) -> &str {
         "file_write" => "write",
         "edit_file" => "edit",
         "file_edit" => "edit",
+        "edit_notebook" => "notebook_edit",
+        "NotebookEdit" => "notebook_edit",
         // `multiedit` merged into `edit` (which accepts an `edits` array), and
         // `patch` merged into `apply_patch` (which accepts unified diffs).
         "multiedit" | "MultiEdit" | "multi_edit" => "edit",
@@ -144,6 +146,9 @@ mod tests {
         assert_eq!(resolve_tool_name("Bash"), "bash");
         assert_eq!(resolve_tool_name("Write"), "write");
         assert_eq!(resolve_tool_name("Edit"), "edit");
+        assert_eq!(resolve_tool_name("NotebookEdit"), "notebook_edit");
+        assert_eq!(resolve_tool_name("edit_notebook"), "notebook_edit");
+        assert_eq!(resolve_tool_name("functions.NotebookEdit"), "notebook_edit");
         assert_eq!(resolve_tool_name("multiedit"), "edit");
         assert_eq!(resolve_tool_name("MultiEdit"), "edit");
         assert_eq!(resolve_tool_name("patch"), "apply_patch");

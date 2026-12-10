@@ -418,3 +418,163 @@ async fn read_tool_refuses_undecodable_image_without_image_block() {
         output.output
     );
 }
+
+#[tokio::test]
+async fn read_tool_renders_jupyter_notebook_cells_and_attached_images() {
+    const TINY_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let temp = tempfile::tempdir().expect("tempdir");
+    let nb = json!({
+        "cells": [
+            {
+                "cell_type": "markdown",
+                "id": "intro",
+                "metadata": {},
+                "source": ["# Notebook\n"]
+            },
+            {
+                "cell_type": "code",
+                "id": "plot-1",
+                "execution_count": 1,
+                "metadata": {},
+                "source": ["show_plot()"],
+                "outputs": [
+                    {
+                        "output_type": "display_data",
+                        "data": {
+                            "text/plain": ["<Plot>"],
+                            "image/png": TINY_PNG_B64
+                        },
+                        "metadata": {}
+                    }
+                ]
+            }
+        ],
+        "metadata": {"language_info": {"name": "python"}},
+        "nbformat": 4,
+        "nbformat_minor": 5
+    });
+    std::fs::write(
+        temp.path().join("report.ipynb"),
+        serde_json::to_string_pretty(&nb).unwrap(),
+    )
+    .expect("write ipynb");
+
+    let output = ReadTool::new()
+        .execute(
+            json!({"file_path": "report.ipynb"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("read notebook should succeed");
+
+    assert!(output
+        .output
+        .contains("<cell id=\"intro\"><cell_type>markdown</cell_type># Notebook\n</cell id=\"intro\">"));
+    assert!(output
+        .output
+        .contains("<cell id=\"plot-1\">show_plot()</cell id=\"plot-1\">"));
+    assert!(output.output.contains("<Plot>"));
+    assert_eq!(output.images.len(), 1);
+    assert_eq!(output.images[0].media_type, "image/png");
+    assert_eq!(output.images[0].label.as_deref(), Some("report.ipynb#plot-1"));
+}
+
+#[tokio::test]
+async fn read_tool_falls_back_to_raw_text_for_malformed_ipynb() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(temp.path().join("broken.ipynb"), "{ not valid json\n").expect("write");
+
+    let output = ReadTool::new()
+        .execute(
+            json!({"file_path": "broken.ipynb"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("fallback read should succeed");
+
+    assert!(output.output.contains("1\t{ not valid json"));
+    assert!(output.output.contains("could not parse as Jupyter notebook"));
+}
+
+#[tokio::test]
+async fn read_tool_slices_notebook_images_by_line_range_and_handles_binary_ipynb() {
+    const TINY_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let temp = tempfile::tempdir().expect("tempdir");
+    let nb = json!({
+        "cells": [
+            {
+                "cell_type": "markdown",
+                "id": "intro",
+                "metadata": {},
+                "source": ["# Header\n", "Line 2\n", "Line 3"]
+            },
+            {
+                "cell_type": "code",
+                "id": "plot-cell",
+                "execution_count": 1,
+                "metadata": {},
+                "source": ["show_plot()"],
+                "outputs": [{
+                    "output_type": "display_data",
+                    "data": { "text/plain": ["<Plot>"], "image/png": TINY_PNG_B64 },
+                    "metadata": {}
+                }]
+            }
+        ],
+        "metadata": {},
+        "nbformat": 4,
+        "nbformat_minor": 5
+    });
+    std::fs::write(
+        temp.path().join("sliced.ipynb"),
+        serde_json::to_string_pretty(&nb).unwrap(),
+    )
+    .expect("write ipynb");
+
+    // Slice covering ONLY cell 0 (lines 1..=2) should NOT attach cell 1's image.
+    let head = ReadTool::new()
+        .execute(
+            json!({"file_path": "sliced.ipynb", "start_line": 1, "limit": 2}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("head slice should succeed");
+    assert!(head.output.contains("# Header"));
+    assert!(head.output.contains("use start_line=3 to continue"));
+    assert!(head.images.is_empty(), "image from outside slice must be omitted");
+
+    // Slice covering cell 1 (lines 4..=6) SHOULD attach cell 1's image.
+    let tail = ReadTool::new()
+        .execute(
+            json!({"file_path": "sliced.ipynb", "start_line": 4, "limit": 10}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("tail slice should succeed");
+    assert!(tail.output.contains("show_plot()"));
+    assert_eq!(tail.images.len(), 1);
+    assert_eq!(tail.images[0].label.as_deref(), Some("sliced.ipynb#plot-cell"));
+
+    // Out-of-range slice should return an explicit empty-range notice.
+    let past_eof = ReadTool::new()
+        .execute(
+            json!({"file_path": "sliced.ipynb", "start_line": 999, "limit": 10}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("past-eof slice should succeed");
+    assert!(past_eof.output.contains("empty range"), "{}", past_eof.output);
+
+    // Non-UTF-8 binary .ipynb should fall back cleanly to binary detection instead of crashing.
+    std::fs::write(temp.path().join("corrupt.ipynb"), [0xff_u8, 0x00, 0xfe, 0x00]).expect("write");
+    let binary = ReadTool::new()
+        .execute(
+            json!({"file_path": "corrupt.ipynb"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("binary ipynb fallback should succeed");
+    assert!(binary.output.contains("Binary file detected"), "{}", binary.output);
+}

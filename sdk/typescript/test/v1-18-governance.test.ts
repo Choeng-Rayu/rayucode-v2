@@ -68,7 +68,7 @@ describe("v1.19 model picker presentation contract", () => {
 
 describe("v1.20 persistent control stream and history pagination contract", () => {
   it("exposes v1.20 capabilities and additive paging/refresh fields", () => {
-    assert.equal(API_VERSION_MINOR, 20);
+    assert.ok(API_VERSION_MINOR >= 20);
     assert.equal(PERSISTENT_CONTROL_STREAM_CAPABILITY, "persistent_control_stream");
     assert.equal(HISTORY_PAGINATION_CAPABILITY, "history_pagination");
     const listReq: ApiRequest = {

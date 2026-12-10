@@ -578,7 +578,16 @@ pub(super) async fn handle_refresh_models(
         // for other providers. Send the current snapshot on both paths.
         crate::bus::Bus::global().publish_models_updated();
         if let Some(agent_arc) = agent_weak.upgrade() {
-            let event = available_models_updated_event(&agent_arc).await;
+            let same_product = agent_arc
+                .try_lock()
+                .ok()
+                .is_none_or(|guard| guard.provider_handle().client_product() == provider_clone.client_product());
+            let event = if same_product {
+                available_models_updated_event(&agent_arc).await
+            } else {
+                let snapshot = available_models_snapshot_from_provider(&provider_clone);
+                available_models_snapshot_into_event(snapshot)
+            };
             drop(agent_arc);
             let _ = client_event_tx_clone.send(event);
         } else if !client_event_tx_clone.is_closed() {
@@ -920,12 +929,31 @@ fn spawn_deferred_set_compaction_mode(
     });
 }
 
+fn is_product_scoped_rayu_auth_change(
+    provider_hint: Option<&str>,
+    auth: Option<&AuthChanged>,
+) -> bool {
+    let hint_is_rayu = provider_hint.is_some_and(|hint| {
+        let trimmed = hint.trim();
+        trimmed.eq_ignore_ascii_case("rayu")
+    });
+    let typed_is_rayu = auth.is_some_and(|a| a.provider.as_str().eq_ignore_ascii_case("rayu"));
+    let other_provider_named = provider_hint.is_some_and(|hint| {
+        let trimmed = hint.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("rayu")
+    }) || auth.is_some_and(|a| !a.provider.as_str().eq_ignore_ascii_case("rayu"));
+    hint_is_rayu
+        || typed_is_rayu
+        || (!other_provider_named && !crate::rayu::other_providers_enabled())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_notify_auth_changed(
     id: u64,
     provider_hint: Option<String>,
     auth: Option<AuthChanged>,
     prefer_strongest: bool,
+    client_product: rayucode_core::product::Product,
     provider: &Arc<dyn Provider>,
     provider_template: &Arc<dyn Provider>,
     sessions: &SessionAgents,
@@ -934,7 +962,17 @@ pub(super) async fn handle_notify_auth_changed(
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
     let refresh_started = Instant::now();
-    crate::auth::AuthStatus::invalidate_cache();
+    let product_scoped = is_product_scoped_rayu_auth_change(
+        provider_hint.as_deref(),
+        auth.as_ref(),
+    );
+    let product_filter = product_scoped.then_some(client_product);
+    if product_scoped {
+        crate::auth::AuthStatus::invalidate_cache_for(client_product);
+    } else {
+        crate::auth::AuthStatus::invalidate_cache();
+    }
+    provider.set_client_product(client_product);
     let (session_id, before_snapshot) = if let Ok(agent_guard) = agent.try_lock() {
         (
             agent_guard.session_id().to_string(),
@@ -965,7 +1003,14 @@ pub(super) async fn handle_notify_auth_changed(
             Some("Auth: refreshing providers..."),
         ),
     ));
-    let targets = auth_refresh_targets(provider_template, provider, agent, sessions).await;
+    let targets = auth_refresh_targets(
+        provider_template,
+        provider,
+        agent,
+        sessions,
+        product_filter,
+    )
+    .await;
     let client_event_tx_clone = client_event_tx.clone();
     // Hold only a Weak handle so auth refresh settlement (up to 10s) or a
     // busy requesting session can never pin a disconnected session's Agent
@@ -982,13 +1027,7 @@ pub(super) async fn handle_notify_auth_changed(
             // previous credential's cached runtime failure.
             crate::provider::clear_provider_unavailable_for_account(provider_id);
         }
-        // Snapshot which providers rayu now believes are configured right after
-        // an auth change activates. This is the cornerstone for diagnosing
-        // "logged in but model picker still empty / only OpenAI+Anthropic" and
-        // "paste key silently returns to menu" reports (#312, #292, #304): if a
-        // provider the user just configured is not Available here, the failure is
-        // upstream of the picker.
-        crate::auth::AuthStatus::check_fast().log_snapshot("auth_changed");
+        crate::auth::AuthStatus::check_fast_for(client_product).log_snapshot("auth_changed");
         let mut bus_rx = crate::bus::Bus::global().subscribe();
         let AuthRefreshTargets {
             providers,
@@ -1013,7 +1052,7 @@ pub(super) async fn handle_notify_auth_changed(
         // Spawn other busy sessions' deferred refreshes BEFORE waiting on the
         // requesting session's own Agent lock so a busy requesting session
         // never blocks or delays unrelated sessions.
-        spawn_deferred_auth_refreshes(deferred_agents);
+        spawn_deferred_auth_refreshes(deferred_agents, product_filter);
 
         // Auth refresh is global so every live session learns about newly
         // configured credentials, but the automatic post-login model switch is
@@ -1216,11 +1255,21 @@ pub(super) async fn handle_unbound_notify_auth_changed(
     id: u64,
     provider_hint: Option<String>,
     auth: Option<AuthChanged>,
+    client_product: rayucode_core::product::Product,
     provider_template: &Arc<dyn Provider>,
     sessions: &SessionAgents,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
-    crate::auth::AuthStatus::invalidate_cache();
+    let product_scoped = is_product_scoped_rayu_auth_change(
+        provider_hint.as_deref(),
+        auth.as_ref(),
+    );
+    let product_filter = product_scoped.then_some(client_product);
+    if product_scoped {
+        crate::auth::AuthStatus::invalidate_cache_for(client_product);
+    } else {
+        crate::auth::AuthStatus::invalidate_cache();
+    }
     let activation = crate::auth::lifecycle::activate_auth_change(&AuthActivationRequest::new(
         provider_hint,
         auth,
@@ -1229,25 +1278,32 @@ pub(super) async fn handle_unbound_notify_auth_changed(
     if let Some(provider_id) = activation.provider_id.as_deref() {
         crate::provider::clear_provider_unavailable_for_account(provider_id);
     }
-    provider_template.on_auth_changed();
+    let mut seen: Vec<Arc<dyn Provider>> = Vec::new();
+    if product_filter.is_none_or(|p| provider_template.client_product() == p) {
+        provider_template.on_auth_changed();
+        seen.push(Arc::clone(provider_template));
+    }
     let agents: Vec<Arc<Mutex<Agent>>> = sessions.read().await.values().cloned().collect();
     let mut idle = Vec::new();
     let mut busy = Vec::new();
     for agent in agents {
         let handle = agent.try_lock().map(|guard| guard.provider_handle());
         match handle {
-            Ok(provider) => idle.push(provider),
+            Ok(provider) => {
+                if product_filter.is_none_or(|p| provider.client_product() == p) {
+                    idle.push(provider);
+                }
+            }
             Err(_) => busy.push(Arc::downgrade(&agent)),
         }
     }
-    let mut seen: Vec<Arc<dyn Provider>> = vec![Arc::clone(provider_template)];
     for provider in idle {
         if !seen.iter().any(|existing| Arc::ptr_eq(existing, &provider)) {
             provider.on_auth_changed_preserve_current_provider();
             seen.push(provider);
         }
     }
-    spawn_deferred_auth_refreshes(busy);
+    spawn_deferred_auth_refreshes(busy, product_filter);
     crate::bus::Bus::global().publish_models_updated();
     // Catalogs that refresh in the background announce themselves again with
     // their own ModelsUpdated once the network fetch completes.

@@ -158,6 +158,8 @@ fn count_legacy_messages(messages: &[Value]) -> SessionEditStats {
                             | "multiedit"
                             | "patch"
                             | "apply_patch"
+                            | "notebook_edit"
+                            | "NotebookEdit"
                             | "batch"
                     ) && let Some(id) = block["id"].as_str()
                     {
@@ -212,6 +214,7 @@ fn count_legacy_messages(messages: &[Value]) -> SessionEditStats {
                             text.starts_with("Created ") || text.starts_with("Updated ")
                         }
                         "edit" | "Edit" | "file_edit" | "edit_file" => text.starts_with("Edited "),
+                        "notebook_edit" | "NotebookEdit" => text.starts_with("Edited "),
                         "multiedit" => text.starts_with("Edited "),
                         _ => text.lines().any(|line| line.starts_with("✓ ")),
                     };

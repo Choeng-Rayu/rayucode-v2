@@ -1863,7 +1863,10 @@ fn build_skills_report(app: &App) -> String {
     }
 
     out.push_str("\nActivate a skill by typing its slash command (e.g. /optimization).\n");
-    out.push_str("Manage skills with the skill_manage tool (list/load/read/reload).\n");
+    out.push_str("Manage skills with the skill_manage tool (list/load/read/reload) or `rayu skills install <source>`.\n");
+    out.push_str(
+        "Obsidian Connectors come from https://obsidian.md/help/connectors (`rayu skills install obsidian`).\n",
+    );
     out.push_str(
         "NVIDIA CUDA-X skills come from the official catalog at https://github.com/NVIDIA/skills.\n",
     );

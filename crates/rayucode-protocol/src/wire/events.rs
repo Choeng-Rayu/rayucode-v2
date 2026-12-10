@@ -580,7 +580,11 @@ pub enum ServerEvent {
     /// message. Sent to every other live attachment so each window shows the
     /// prompt (or the auto-poke notice) instead of only the sender seeing it.
     #[serde(rename = "peer_user_message")]
-    PeerUserMessage { content: String },
+    PeerUserMessage {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product: Option<String>,
+    },
 
     /// Error occurred
     #[serde(rename = "error")]
@@ -604,6 +608,9 @@ pub enum ServerEvent {
         /// Authoritative connected non-headless users. None on older daemons.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_connected_session_ids: Option<Vec<String>>,
+        /// Authoritative active interactive products per live session (`session_id -> ["cli", "desktop", "vscode"]`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_active_products: Option<std::collections::HashMap<String, Vec<String>>>,
     },
 
     /// Current state (debug)

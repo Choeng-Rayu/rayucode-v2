@@ -97,6 +97,53 @@ export function formatSessionSourceLabel(source?: string | null): string {
   }
 }
 
+export type ActiveProductId = "cli" | "desktop" | "vscode";
+
+const ACTIVE_PRODUCT_ORDER: readonly ActiveProductId[] = [
+  "cli",
+  "desktop",
+  "vscode",
+];
+
+export function normalizeActiveProduct(
+  raw?: string | null
+): ActiveProductId | null {
+  const normalized = raw?.trim().toLowerCase() ?? "";
+  if (
+    normalized === "cli" ||
+    normalized === "desktop" ||
+    normalized === "vscode"
+  ) {
+    return normalized;
+  }
+  return null;
+}
+
+export function normalizeActiveProducts(
+  raw?: readonly string[] | null
+): ActiveProductId[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const seen = new Set<ActiveProductId>();
+  for (const entry of raw) {
+    const normalized = normalizeActiveProduct(entry);
+    if (normalized) {
+      seen.add(normalized);
+    }
+  }
+  return ACTIVE_PRODUCT_ORDER.filter((product) => seen.has(product));
+}
+
+export function formatActiveProductLabel(product: ActiveProductId): string {
+  switch (product) {
+    case "cli":
+      return "CLI";
+    case "desktop":
+      return "Desktop";
+    case "vscode":
+      return "VS Code";
+  }
+}
+
 export interface SidebarWorkspaceLike {
   id: string;
   name: string;
@@ -116,6 +163,7 @@ export interface SidebarSessionLike {
   status?: string;
   archived?: boolean;
   isLive?: boolean;
+  activeProducts?: ActiveProductId[];
   needsAttention?: boolean;
   messageCount?: number;
   source?: string | null;

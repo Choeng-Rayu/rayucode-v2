@@ -71,6 +71,70 @@ fn arm_debug_client_parent_death_signal() {
 #[cfg(not(target_os = "linux"))]
 fn arm_debug_client_parent_death_signal() {}
 
+/// Bounded wait for a replaced `rayu` process to exit during an idle runtime
+/// upgrade handoff (`SEC-9`). Always caps total wait at 5s and on Windows
+/// verifies the target PID is a same-session `rayu.exe` image before waiting.
+fn wait_for_replaced_pid(pid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, ProcessIdToSessionId,
+            QueryFullProcessImageNameW, SYNCHRONIZE, WaitForSingleObject,
+        };
+        let mut my_session: u32 = 0;
+        let mut target_session: u32 = 0;
+        let same_session = unsafe {
+            ProcessIdToSessionId(std::process::id(), &mut my_session) != 0
+                && ProcessIdToSessionId(pid, &mut target_session) != 0
+                && my_session == target_session
+        };
+        if !same_session {
+            return;
+        }
+        let handle: HANDLE =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let is_rayu_exe = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) }
+            != 0
+            && {
+                let image = String::from_utf16_lossy(&buf[..len as usize]);
+                std::path::Path::new(&image)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| {
+                        let lower = name.to_ascii_lowercase();
+                        lower == "rayu.exe" || lower.starts_with("rayu-") && lower.ends_with(".exe")
+                    })
+            };
+        if is_rayu_exe {
+            let _ = unsafe { WaitForSingleObject(handle, 5_000) == WAIT_OBJECT_0 };
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
 pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     arm_debug_client_parent_death_signal();
     if args.ssh.is_some() {
@@ -115,6 +179,12 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             unreachable!("MCP command checked above");
         };
         return super::mcp::run(action).await;
+    }
+    if matches!(args.command, Some(Command::Skills { .. })) {
+        let Some(Command::Skills { action }) = args.command else {
+            unreachable!("Skills command checked above");
+        };
+        return super::skills::run(action).await;
     }
     // The standalone picker is the entire command, not a resume ID lookup.
     // In particular, cancelling it must not continue into provider/agent startup
@@ -179,13 +249,18 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             unreachable!("Telegram command handled before provider setup")
         }
         Some(Command::Mcp { action }) => super::mcp::run(action).await?,
+        Some(Command::Skills { action }) => super::skills::run(action).await?,
         Some(Command::Serve {
             temporary_server,
             owner_pid,
             temp_idle_timeout_secs,
+            wait_for_pid,
             server_name,
             ..
         }) => {
+            if let Some(old_pid) = wait_for_pid {
+                wait_for_replaced_pid(old_pid);
+            }
             let serve_start = Instant::now();
             crate::env::set_var("RAYU_NON_INTERACTIVE", "1");
             if temporary_server {
@@ -222,8 +297,14 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             tui_launch::run_client().await?;
         }
         Some(Command::ApiBridge {
-            api_socket, stdio, ..
+            api_socket,
+            stdio,
+            wait_for_pid,
+            ..
         }) => {
+            if let Some(old_pid) = wait_for_pid {
+                wait_for_replaced_pid(old_pid);
+            }
             // IDE and headless clients launch api-bridge with RAYU_DEFERRED_AUTH_BOOTSTRAP=1
             // so users on fresh machines can reach onboarding/login in the UI first.
             if std::env::var_os("RAYU_DEFERRED_AUTH_BOOTSTRAP").is_none() {

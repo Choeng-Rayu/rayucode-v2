@@ -22,7 +22,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use super::session::{RayuSession, RayuSessionUser, write_session};
+use super::session::{RayuSession, RayuSessionUser, write_session_for};
 use super::urls::{api_base, web_base};
 use rayucode_core::product::Product;
 
@@ -50,6 +50,7 @@ pub struct PreparedRayuLogin {
     listener: tokio::net::TcpListener,
     state: String,
     url: String,
+    product: Product,
 }
 
 impl PreparedRayuLogin {
@@ -57,6 +58,11 @@ impl PreparedRayuLogin {
     /// an active Tokio runtime so synchronous UI callers can display the exact
     /// sign-in URL immediately before spawning `wait_and_exchange`.
     pub fn prepare_sync() -> Result<Self> {
+        Self::prepare_sync_for(Product::current())
+    }
+
+    /// Synchronously bind an ephemeral loopback listener for `product`.
+    pub fn prepare_sync_for(product: Product) -> Result<Self> {
         let state = new_state();
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
             .context("Could not start the Rayu login callback server on 127.0.0.1")?;
@@ -64,26 +70,33 @@ impl PreparedRayuLogin {
         let listener = tokio::net::TcpListener::from_std(std_listener)
             .context("Could not register Rayu login callback listener with Tokio")?;
         let port = listener.local_addr()?.port();
-        let url = build_login_url(&web_base(), port, &state, Product::current());
+        let url = build_login_url(&web_base(), port, &state, product);
         Ok(Self {
             listener,
             state,
             url,
+            product,
         })
     }
 
     /// Bind an ephemeral loopback listener on `127.0.0.1:0` and build the login URL.
     pub async fn prepare() -> Result<Self> {
+        Self::prepare_for(Product::current()).await
+    }
+
+    /// Bind an ephemeral loopback listener on `127.0.0.1:0` for `product`.
+    pub async fn prepare_for(product: Product) -> Result<Self> {
         let state = new_state();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .context("Could not start the Rayu login callback server on 127.0.0.1")?;
         let port = listener.local_addr()?.port();
-        let url = build_login_url(&web_base(), port, &state, Product::current());
+        let url = build_login_url(&web_base(), port, &state, product);
         Ok(Self {
             listener,
             state,
             url,
+            product,
         })
     }
 
@@ -106,15 +119,23 @@ impl PreparedRayuLogin {
         )
         .await
         .map_err(|_| anyhow!("Rayu login timed out (5 minutes)."))??;
-        exchange_code(&code, &self.state).await
+        exchange_code_for(self.product, &code, &self.state).await
     }
 }
 
 /// Exchange a manually pasted callback URL (for SSH / headless browsers) into
-/// a persisted Rayu session.
+/// a persisted Rayu session for the running product.
 pub async fn exchange_callback_url(callback_url: &str) -> Result<RayuSessionUser> {
+    exchange_callback_url_for(Product::current(), callback_url).await
+}
+
+/// Exchange a manually pasted callback URL for `product`.
+pub async fn exchange_callback_url_for(
+    product: Product,
+    callback_url: &str,
+) -> Result<RayuSessionUser> {
     let (code, state) = parse_callback_url(callback_url)?;
-    exchange_code(&code, &state).await
+    exchange_code_for(product, &code, &state).await
 }
 
 /// Build the website login URL the browser is pointed at. Pure (testable).
@@ -154,13 +175,19 @@ fn new_state() -> String {
     hex::encode(bytes)
 }
 
-/// Run the interactive login. Resolves with the signed-in user on success.
-/// Errors on timeout, redirect/state failure, or token exchange failure.
+/// Run the interactive login for the running product. Resolves with the
+/// signed-in user on success. Errors on timeout, redirect/state failure, or
+/// token exchange failure.
 pub async fn login(opts: RayuLoginOptions) -> Result<RayuSessionUser> {
+    login_for(Product::current(), opts).await
+}
+
+/// Run the interactive login for `product`.
+pub async fn login_for(product: Product, opts: RayuLoginOptions) -> Result<RayuSessionUser> {
     if let Some(callback_url) = opts.callback_url.as_deref() {
-        return exchange_callback_url(callback_url).await;
+        return exchange_callback_url_for(product, callback_url).await;
     }
-    let prepared = PreparedRayuLogin::prepare().await?;
+    let prepared = PreparedRayuLogin::prepare_for(product).await?;
     if opts.print_auth_url {
         crate::terminal_println!("Open this URL to sign in to Rayu:\n{}", prepared.auth_url());
     }
@@ -289,12 +316,23 @@ pub(super) async fn wait_for_callback(
     }
 }
 
-/// Exchange the one-time code for Rayu tokens and persist the session.
+/// Exchange the one-time code for Rayu tokens and persist the session for the
+/// running product.
+#[allow(dead_code)]
 pub(super) async fn exchange_code(code: &str, state: &str) -> Result<RayuSessionUser> {
-    let endpoint = token_endpoint(Product::current());
+    exchange_code_for(Product::current(), code, state).await
+}
+
+/// Exchange the one-time code for Rayu tokens and persist `product`'s session.
+pub(super) async fn exchange_code_for(
+    product: Product,
+    code: &str,
+    state: &str,
+) -> Result<RayuSessionUser> {
+    let endpoint = token_endpoint(product);
     let response = super::http_client()
         .post(format!("{}{endpoint}", api_base()))
-        .header("x-rayu-client", super::client_product())
+        .header("x-rayu-client", super::client_product_for(product))
         .json(&serde_json::json!({ "code": code, "state": state }))
         .send()
         .await
@@ -331,12 +369,14 @@ pub(super) async fn exchange_code(code: &str, state: &str) -> Result<RayuSession
     if session.access_token.is_empty() {
         bail!("The Rayu account service returned an empty access token.");
     }
-    write_session(&session).context("Could not save the Rayu session")?;
+    let previous_user_id = super::session::read_session_for(product).map(|s| s.user.id);
+    write_session_for(product, &session).context("Could not save the Rayu session")?;
     // Rayu Auth and Rayu API key are either-or credentials: a fresh account
-    // login invalidates any recorded API-key verdict and cached catalogs.
+    // login invalidates any recorded API-key verdict and cached catalogs for
+    // this product/account without disturbing other products.
     super::apikey::clear_apikey_state();
-    super::session::clear_account_caches();
-    crate::auth::AuthStatus::invalidate_cache();
+    super::session::clear_account_caches_for(product, previous_user_id.or(Some(session.user.id)));
+    crate::auth::AuthStatus::invalidate_cache_for(product);
     Ok(session.user)
 }
 

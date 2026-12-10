@@ -86,6 +86,7 @@ fn subscribe_request(session: String) -> Request {
         continue_on_disconnect: false,
         terminal_env: Vec::new(),
         client_name: Some("rayu-telegram".into()),
+        client_product: None,
     }
 }
 

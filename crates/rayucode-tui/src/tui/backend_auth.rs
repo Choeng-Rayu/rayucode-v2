@@ -10,6 +10,7 @@ impl RemoteConnection {
             provider: None,
             auth: None,
             prefer_strongest: false,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         })
         .await
     }
@@ -29,6 +30,7 @@ impl RemoteConnection {
             provider: provider.map(str::to_string),
             auth,
             prefer_strongest,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         })
         .await
     }
@@ -58,6 +60,7 @@ impl RemoteConnection {
                 provider: provider.map(str::to_string),
                 auth,
                 prefer_strongest,
+                client_product: Some(crate::product::Product::current().as_str().to_string()),
             },
             "notify_auth_changed",
         );

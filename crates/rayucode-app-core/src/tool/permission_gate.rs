@@ -78,6 +78,8 @@ fn classify_exact(name: &str) -> Option<ToolPermissionClass> {
         | "write"
         | "patch"
         | "apply_patch"
+        | "notebook_edit"
+        | "NotebookEdit"
         | "write_excel"
         | "create_powerpoint"
         | "save_template" => Some(ToolPermissionClass::Edit),
@@ -617,9 +619,16 @@ impl PermissionConnection {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).mode
     }
 
-    /// Effective mode for `session_id`: the session's recorded mode when this
-    /// connection follows session state and one is recorded, otherwise this
-    /// connection's own mode.
+    /// Connection's own configured mode (without consulting session-wide state).
+    pub(crate) fn own_mode(&self) -> PermissionMode {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).mode
+    }
+
+    /// Effective mode for `session_id`:
+    /// 1. Explicit session mode (`SetPermissionMode`) wins for all session-scoped clients.
+    /// 2. Otherwise, when multiple interactive UIs coexist without an explicit override,
+    ///    retain the most restrictive mode across all attached live prompters (`SEC-3`) so
+    ///    attaching a `FullManage` CLI never silently escalates a `Default` Ask session.
     pub(crate) fn mode_for(&self, session_id: &str) -> PermissionMode {
         let (session_scoped, own) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -628,9 +637,18 @@ impl PermissionConnection {
         if !session_scoped
             && (self.is_detached() || !super::permission_modes::is_worker(session_id))
         {
+            // Even a legacy non-interactive client must respect an interactively
+            // governed session if interactive peers are attached (`SEC-3`).
+            if !self.is_detached() && super::permission_modes::has_live_prompter(session_id) {
+                return super::permission_modes::mode(session_id).unwrap_or_else(|| {
+                    super::permission_modes::most_restrictive_attached_mode(session_id, own)
+                });
+            }
             return own;
         }
-        super::permission_modes::mode(session_id).unwrap_or(own)
+        super::permission_modes::mode(session_id).unwrap_or_else(|| {
+            super::permission_modes::most_restrictive_attached_mode(session_id, own)
+        })
     }
 
     pub(crate) fn is_interactive(&self) -> bool {
@@ -755,7 +773,10 @@ impl PermissionConnection {
             // recorded mode route the approval to a client attached to the
             // session or its coordinator, and fail closed when nobody can
             // approve. Legacy sockets keep their non-blocking behavior.
-            if !self.is_detached() && !super::permission_modes::is_worker(session_id) {
+            if !self.is_detached()
+                && !super::permission_modes::is_worker(session_id)
+                && !super::permission_modes::has_live_prompter(session_id)
+            {
                 return Ok(());
             }
             if let Some((approver_session, approver)) =
@@ -890,10 +911,22 @@ fn describe_tool_call(tool_name: &str, input: &Value) -> String {
     if let Some(cmd) = input.get("command").and_then(Value::as_str) {
         return format!("Run `{}`", truncate_chars(cmd.trim(), 140));
     }
-    for key in ["file_path", "path", "target_path", "url"] {
+    for key in ["file_path", "notebook_path", "path", "target_path", "url"] {
         if let Some(val) = input.get(key).and_then(Value::as_str)
             && !val.trim().is_empty()
         {
+            if key == "notebook_path"
+                && let Some(cell_id) = input
+                    .get("cell_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return format!(
+                    "{tool_name} {}@{cell_id}",
+                    truncate_chars(val.trim(), 120)
+                );
+            }
             return format!("{tool_name} {}", truncate_chars(val.trim(), 140));
         }
     }
@@ -952,6 +985,8 @@ mod tests {
             "write",
             "patch",
             "apply_patch",
+            "notebook_edit",
+            "NotebookEdit",
             "write_excel",
             "create_powerpoint",
             "save_template",

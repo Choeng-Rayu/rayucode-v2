@@ -22,6 +22,7 @@ const TOOLS: &[&str] = &[
     "edit",
     "apply_patch",
     "patch",
+    "notebook_edit",
     "ask_user",
     "ask_user_question",
     "propose_plan",
@@ -172,7 +173,7 @@ pub(crate) fn can_auto_allow_read_only(
         }
     }
     let mut saw_path = false;
-    for key in ["file_path", "path", "file"] {
+    for key in ["file_path", "notebook_path", "path", "file"] {
         if let Some(raw) = input.get(key).and_then(Value::as_str) {
             let trimmed = raw.trim();
             if trimmed.is_empty() {

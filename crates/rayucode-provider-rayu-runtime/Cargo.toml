@@ -14,6 +14,7 @@ async-trait = "0.1"
 futures = "0.3"
 # default-features = false: see rayucode-base/Cargo.toml.
 rayucode-base = { path = "../rayucode-base", default-features = false }
+rayucode-core = { path = "../rayucode-core" }
 rayucode-logging = { path = "../rayucode-logging" }
 rayucode-message-types = { path = "../rayucode-message-types" }
 rayucode-provider-core = { path = "../rayucode-provider-core" }

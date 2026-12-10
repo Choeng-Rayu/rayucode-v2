@@ -177,9 +177,9 @@ fn curated_commands() -> Vec<CommandDescriptor> {
         },
         CommandDescriptor {
             name: "skills".into(),
-            description: "List or toggle available skills discovered for this workspace".into(),
+            description: "List, install, or toggle available skills discovered for this workspace".into(),
             category: CommandCategory::Tools,
-            arg_hint: Some("[list|enable|disable|toggle <name>]".into()),
+            arg_hint: Some("[list|install <source>|enable|disable|toggle <name>]".into()),
             requires_session: false,
             dispatch: CommandDispatch::RuntimeCommand {
                 command: "skills".into(),

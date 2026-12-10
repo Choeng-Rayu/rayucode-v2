@@ -17,6 +17,92 @@ fn connected_user_ids(
         .collect()
 }
 
+pub(super) fn session_active_products_map(
+    connections: &HashMap<String, ClientConnectionInfo>,
+    members: &HashMap<String, SwarmMember>,
+) -> HashMap<String, Vec<String>> {
+    let mut grouped: HashMap<String, BTreeSet<&'static str>> = HashMap::new();
+    for info in connections.values() {
+        if info.session_id.is_empty()
+            || info.is_transient_observer
+            || info.client_id.starts_with("detached_turn:")
+        {
+            continue;
+        }
+        if members
+            .get(&info.session_id)
+            .is_some_and(|member| member.is_headless)
+        {
+            continue;
+        }
+        grouped
+            .entry(info.session_id.clone())
+            .or_default()
+            .insert(info.product.as_str());
+    }
+    grouped
+        .into_iter()
+        .map(|(session_id, products)| {
+            (
+                session_id,
+                products.into_iter().map(str::to_string).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Canonical interactive products currently attached to `session_id` in this daemon.
+pub(super) async fn active_products_for_session(
+    session_id: &str,
+    connections: &Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+    members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+) -> Vec<rayucode_core::product::Product> {
+    if session_id.is_empty() {
+        return Vec::new();
+    }
+    let is_headless = members
+        .read()
+        .await
+        .get(session_id)
+        .is_some_and(|member| member.is_headless);
+    if is_headless {
+        return Vec::new();
+    }
+    let conns = connections.read().await;
+    let mut products: Vec<rayucode_core::product::Product> = Vec::new();
+    for info in conns.values() {
+        if info.session_id == session_id
+            && !info.is_transient_observer
+            && !info.client_id.starts_with("detached_turn:")
+            && !products.contains(&info.product)
+        {
+            products.push(info.product);
+        }
+    }
+    products.sort_by_key(|p| p.as_str());
+    products
+}
+
+/// Synchronize `~/.rayu/active_products/<session_id>` with the live interactive
+/// products currently attached to `session_id` in this daemon (`SEC-8`).
+pub(super) async fn sync_session_active_products_marker(
+    session_id: &str,
+    connections: &Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+    members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+) {
+    if session_id.is_empty() {
+        return;
+    }
+    let products = active_products_for_session(session_id, connections, members).await;
+    if !products.is_empty() {
+        crate::storage::register_session_active_products(
+            session_id,
+            std::process::id(),
+            &products,
+        );
+    }
+}
+
 /// Snapshot connections without taking any agent lock, including during a turn.
 /// Bare loaded agents and headless swarm workers do not imply an open user client.
 pub(super) async fn connection_presence_pong(
@@ -25,13 +111,21 @@ pub(super) async fn connection_presence_pong(
     members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
 ) -> ServerEvent {
     // Resume and disconnect also use these registries. Never hold both locks.
-    let connected = connections
-        .read()
-        .await
-        .values()
+    let conn_snapshot: Vec<ClientConnectionInfo> = {
+        connections.read().await.values().cloned().collect()
+    };
+    let members_guard = members.read().await;
+    let connected = conn_snapshot
+        .iter()
+        .filter(|info| !info.is_transient_observer && !info.client_id.starts_with("detached_turn:"))
         .map(|info| info.session_id.clone())
         .collect::<Vec<_>>();
-    let user_connected_session_ids = connected_user_ids(connected, &*members.read().await);
+    let user_connected_session_ids = connected_user_ids(connected, &members_guard);
+    let conn_map: HashMap<String, ClientConnectionInfo> = conn_snapshot
+        .into_iter()
+        .map(|info| (info.client_id.clone(), info))
+        .collect();
+    let session_active_products = session_active_products_map(&conn_map, &members_guard);
     ServerEvent::Pong {
         id,
         native_ssh_protocol: Some(1),
@@ -49,8 +143,11 @@ pub(super) async fn connection_presence_pong(
             crate::telegram_remote::DAEMON_CAPABILITY.into(),
             "persistent_control_stream".into(),
             "history_pagination".into(),
+            "shared_daemon_v1".into(),
+            "multi_product_sessions".into(),
         ],
         user_connected_session_ids: Some(user_connected_session_ids),
+        session_active_products: Some(session_active_products),
     }
 }
 

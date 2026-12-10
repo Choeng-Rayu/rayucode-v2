@@ -47,6 +47,10 @@ pub enum ApiRequest {
         max_version: u32,
         /// Client name and version, e.g. "external-client/0.1.0".
         client: String,
+        /// Canonical client product (`"cli"`, `"vscode"`, or `"desktop"`).
+        /// Omitted by pre-v1.21 clients, which inherit the bridge process product.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product: Option<String>,
         /// Opt in only when this client renders user_response tool calls.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_user_response: bool,
@@ -460,6 +464,10 @@ pub enum ApiRequest {
     PatchConfig {
         patch: serde_json::Map<String, serde_json::Value>,
     },
+
+    /// Request an idle-only safe upgrade of the local shared daemon and bridge
+    /// to a verified release binary inside the shared builds store (v1.21).
+    UpgradeRuntime { candidate: String },
 
     /// Liveness check.
     Ping,

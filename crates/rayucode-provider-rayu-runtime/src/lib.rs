@@ -32,6 +32,7 @@ use messages_wire::{
     build_system_param_split, format_messages, format_messages_with_cache, format_tools,
     request_tools,
 };
+use rayucode_core::product::Product;
 use rayucode_message_types::{Message, StreamEvent, ToolDefinition};
 use rayucode_provider_core::{
     EventStream, ModelCatalogRefreshSummary, ModelRoute, Provider, summarize_model_catalog_refresh,
@@ -75,6 +76,10 @@ pub struct RayuProvider {
     catalog: Arc<catalog::CatalogCache>,
     reasoning_effort: Arc<Mutex<Option<String>>>,
     session_id: Arc<Mutex<Option<String>>>,
+    /// Per-instance product scope (`None` falls back to `Product::current()`).
+    /// Cloned independently in `fork()` so Desktop, VS Code, and CLI sessions
+    /// on a shared daemon stay strictly isolated (`SEC-6`).
+    client_product: Arc<Mutex<Option<Product>>>,
 }
 
 impl RayuProvider {
@@ -83,13 +88,14 @@ impl RayuProvider {
         // Synchronous cold start: best-known disk catalog for the current
         // endpoint, else the documented offline fallback. Prefetch replaces
         // this with the live catalog.
-        let initial = catalog.best_known();
+        let initial = catalog.best_known_for(Product::current());
         let model = catalog::default_model_for(initial.route, &initial.models).unwrap_or_default();
         Self {
             model: Arc::new(Mutex::new(model)),
             catalog,
             reasoning_effort: Arc::new(Mutex::new(None)),
             session_id: Arc::new(Mutex::new(None)),
+            client_product: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -116,9 +122,20 @@ impl RayuProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn lock_client_product(&self) -> std::sync::MutexGuard<'_, Option<Product>> {
+        self.client_product
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn resolved_client_product(&self) -> Product {
+        self.lock_client_product()
+            .unwrap_or_else(Product::current)
+    }
+
     fn catalog_entry_for(&self, model: &str) -> Option<catalog::RayuCatalogModel> {
         self.catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .into_iter()
             .find(|row| row.id == model)
@@ -127,7 +144,7 @@ impl RayuProvider {
     /// Keep the user's selected model while it still exists in the catalog;
     /// otherwise apply the route's default-model rule (TS parity).
     fn apply_default_model(&self) {
-        let catalog = self.catalog.best_known();
+        let catalog = self.catalog.best_known_for(self.resolved_client_product());
         let mut model = self.lock_model();
         let in_catalog = catalog.models.iter().any(|row| row.id == *model);
         if !in_catalog
@@ -197,6 +214,8 @@ impl RayuProvider {
         let request_id = new_request_id();
         let idle_timeout =
             rayucode_base::provider::stream_idle_timeout_for_effort(stored_effort.as_deref());
+        let client_header =
+            rayucode_base::rayu::client_product_for(self.resolved_client_product());
         let mut req_builder = http_client()
             .post(&url)
             .bearer_auth(credential)
@@ -204,7 +223,7 @@ impl RayuProvider {
                 "anthropic-version",
                 rayucode_base::provider_catalog::ANTHROPIC_VERSION_HEADER_VALUE,
             )
-            .header("x-rayu-client", rayucode_base::rayu::client_product())
+            .header("x-rayu-client", client_header)
             .header(CLIENT_APP_VERSION_HEADER, env!("CARGO_PKG_VERSION"))
             .header(REQUEST_ID_HEADER, &request_id)
             .header(LOGICAL_REQUEST_ID_HEADER, logical_request_id)
@@ -298,9 +317,12 @@ impl RayuProvider {
         system_dynamic: Arc<String>,
         logical_request_id: Arc<String>,
     ) -> Result<EventStream> {
-        let credential = rayucode_base::rayu::gateway_credential().await.context(
-            "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY",
-        )?;
+        let product = self.resolved_client_product();
+        let credential = rayucode_base::rayu::gateway_credential_for(product)
+            .await
+            .context(
+                "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY",
+            )?;
         let auth_kind = rayucode_base::rayu::RayuAuthKind::from_credential(&credential);
         let first = self
             .complete_once(
@@ -314,7 +336,7 @@ impl RayuProvider {
             .await;
         // Only a JWT session can be refreshed; an API-key 401 surfaces as-is.
         if auth_kind != rayucode_base::rayu::RayuAuthKind::AccountJwt
-            || !rayucode_base::rayu::has_usable_session()
+            || !rayucode_base::rayu::has_usable_session_for(product)
         {
             return first;
         }
@@ -322,9 +344,9 @@ impl RayuProvider {
         let retry = move || -> RetryFuture {
             Box::pin(async move {
                 let Some(fresh) =
-                    rayucode_base::rayu::refresh_access_token(Some(&credential)).await
+                    rayucode_base::rayu::refresh_access_token_for(product, Some(&credential)).await
                 else {
-                    if !rayucode_base::rayu::has_usable_session() {
+                    if !rayucode_base::rayu::has_usable_session_for(product) {
                         // Refresh token was definitively rejected (400/401) and cleared.
                         return Err(rayucode_base::rayu::RayuGatewayError::session_expired(
                             "Your Rayu session has expired (HTTP 401). Sign in again with /login rayu.",
@@ -351,7 +373,7 @@ impl RayuProvider {
                     Ok(stream) => Ok(stream),
                     Err(err)
                         if is_unauthorized_error(&err)
-                            && rayucode_base::rayu::has_usable_session() =>
+                            && rayucode_base::rayu::has_usable_session_for(product) =>
                     {
                         Err(rayucode_base::rayu::RayuGatewayError::session_expired(
                             "Rayu gateway rejected your renewed session (HTTP 401). Run /login rayu to sign in again; if this persists, the gateway may be misconfigured.",
@@ -823,6 +845,21 @@ impl Provider for RayuProvider {
         *self.lock_session_id() = (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
 
+    fn set_client_product(&self, product: Product) {
+        *self.lock_client_product() = Some(product);
+        self.apply_default_model();
+    }
+
+    fn client_product(&self) -> Product {
+        self.resolved_client_product()
+    }
+
+    fn catalog_sharing_identity(&self) -> Option<String> {
+        let product = self.resolved_client_product();
+        let route = catalog::current_route_for(product);
+        Some(format!("{:?}", ("rayu-runtime-v1", product.as_str(), route)))
+    }
+
     async fn complete(
         &self,
         messages: &[Message],
@@ -910,7 +947,7 @@ impl Provider for RayuProvider {
 
     fn available_models_display(&self) -> Vec<String> {
         self.catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .into_iter()
             .map(|model| model.id)
@@ -918,7 +955,10 @@ impl Provider for RayuProvider {
     }
 
     fn available_models_for_switching(&self) -> Vec<String> {
-        let models = self.catalog.best_known().models;
+        let models = self
+            .catalog
+            .best_known_for(self.resolved_client_product())
+            .models;
         let usable: Vec<String> = models
             .iter()
             .filter(|model| model.usable)
@@ -934,7 +974,7 @@ impl Provider for RayuProvider {
 
     fn model_routes(&self) -> Vec<ModelRoute> {
         self.catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .into_iter()
             .map(|model| {
@@ -963,16 +1003,18 @@ impl Provider for RayuProvider {
     }
 
     async fn prefetch_models(&self) -> Result<()> {
-        self.catalog.prefetch().await?;
+        let product = self.resolved_client_product();
+        self.catalog.prefetch_for(product).await?;
         self.apply_default_model();
         Ok(())
     }
 
     async fn refresh_model_catalog(&self) -> Result<ModelCatalogRefreshSummary> {
+        let product = self.resolved_client_product();
         let before_models = self.available_models_display();
         let before_routes = self.model_routes();
         // Explicit refresh always bypasses fresh memory and disk caches.
-        self.catalog.force_refresh().await?;
+        self.catalog.force_refresh_for(product).await?;
         self.apply_default_model();
         let after_models = self.available_models_display();
         let after_routes = self.model_routes();
@@ -985,17 +1027,17 @@ impl Provider for RayuProvider {
     }
 
     fn on_auth_changed(&self) {
-        // Drop the memory catalog so the next prefetch re-fetches with the new
-        // credential/endpoint. Disk stays as last-good until then.
-        self.catalog.clear_memory();
+        // Drop this product's memory catalog so the next prefetch re-fetches
+        // with the new credential/endpoint without evicting other products.
+        self.catalog.clear_memory_for(self.resolved_client_product());
     }
 
     async fn invalidate_credentials(&self) {
-        self.catalog.clear_memory();
+        self.catalog.clear_memory_for(self.resolved_client_product());
     }
 
     fn active_auth_method_label(&self) -> Option<&'static str> {
-        if rayucode_base::rayu::has_usable_session() {
+        if rayucode_base::rayu::has_usable_session_for(self.resolved_client_product()) {
             Some("Rayu account login")
         } else if rayucode_base::rayu::has_api_key() {
             Some("Rayu API key")
@@ -1015,7 +1057,7 @@ impl Provider for RayuProvider {
     fn supports_image_input(&self) -> bool {
         let model = self.model();
         self.catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .iter()
             .find(|row| row.id == model)
@@ -1027,7 +1069,7 @@ impl Provider for RayuProvider {
         let model = self.model();
         if let Some(window) = self
             .catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .iter()
             .find(|row| row.id == model)
@@ -1049,6 +1091,7 @@ impl Provider for RayuProvider {
             catalog: Arc::clone(&self.catalog),
             reasoning_effort: Arc::new(Mutex::new(self.lock_effort().clone())),
             session_id: Arc::new(Mutex::new(self.lock_session_id().clone())),
+            client_product: Arc::new(Mutex::new(*self.lock_client_product())),
         })
     }
 }

@@ -561,6 +561,7 @@ impl RemoteConnection {
                 crate::terminal_launch::snapshot_client_terminal_env()
             },
             client_name: None,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         })
         .await?;
         let subscribe_ms = subscribe_start.elapsed().as_millis();
@@ -702,7 +703,7 @@ impl RemoteConnection {
             | Request::Compact { id }
             | Request::ResumeAllSessions { id }
             | Request::PersistSession { id }
-            | Request::RefreshModels { id }
+            | Request::RefreshModels { id, .. }
             | Request::CycleModel { id, .. }
             | Request::SetReasoningEffort { id, .. }
             | Request::SetServiceTier { id, .. }
@@ -928,6 +929,7 @@ impl RemoteConnection {
             id,
             command: command.to_string(),
             args,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         })
         .await?;
         self.pending_runtime_commands.insert(id);
@@ -1200,6 +1202,7 @@ impl RemoteConnection {
             client_has_local_history: false,
             allow_session_takeover,
             client_name: None,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         };
         self.next_request_id += 1;
         self.send_request(request).await?;
@@ -1378,6 +1381,7 @@ impl RemoteConnection {
     pub async fn refresh_models(&mut self) -> Result<()> {
         let request = Request::RefreshModels {
             id: self.next_request_id,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         };
         self.next_request_id += 1;
         self.send_request(request).await

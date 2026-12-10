@@ -2014,3 +2014,667 @@ async fn target_aware_subscribe_missing_session_sends_bootstrap_history_and_acce
         .unwrap()
         .unwrap();
 }
+
+#[derive(Clone)]
+struct ProductTrackingProvider {
+    product: Arc<std::sync::Mutex<rayucode_core::product::Product>>,
+}
+
+impl ProductTrackingProvider {
+    fn new() -> Self {
+        Self {
+            product: Arc::new(std::sync::Mutex::new(
+                rayucode_core::product::Product::current(),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for ProductTrackingProvider {
+    async fn complete(
+        &self,
+        _: &[Message],
+        _: &[ToolDefinition],
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<EventStream> {
+        let p = self.client_product();
+        Ok(Box::pin(stream::iter(vec![
+            Ok(StreamEvent::TextDelta(format!("reply-for-{}", p.as_str()))),
+            Ok(StreamEvent::MessageEnd {
+                stop_reason: Some("end_turn".into()),
+            }),
+        ])))
+    }
+
+    fn name(&self) -> &str {
+        "product-tracking-test"
+    }
+
+    fn fork(&self) -> Arc<dyn Provider> {
+        Arc::new(Self {
+            product: Arc::new(std::sync::Mutex::new(self.client_product())),
+        })
+    }
+
+    fn set_client_product(&self, product: rayucode_core::product::Product) {
+        *self.product.lock().unwrap_or_else(|e| e.into_inner()) = product;
+    }
+
+    fn client_product(&self) -> rayucode_core::product::Product {
+        *self.product.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct SharedDaemonTestHarness {
+    sessions: SessionAgents,
+    global_event_tx: broadcast::Sender<ServerEvent>,
+    provider_template: Arc<dyn Provider>,
+    global_is_processing: Arc<RwLock<bool>>,
+    global_session_id: Arc<RwLock<String>>,
+    client_count: Arc<RwLock<usize>>,
+    client_connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+    swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    shared_context: Arc<RwLock<HashMap<String, HashMap<String, SharedContext>>>>,
+    swarm_plans: Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    swarm_coordinators: Arc<RwLock<HashMap<String, String>>>,
+    file_touch: FileTouchService,
+    channel_subscriptions: ChannelSubscriptions,
+    channel_subscriptions_by_session: ChannelSubscriptions,
+    client_debug_state: Arc<RwLock<ClientDebugState>>,
+    debug_response_tx: broadcast::Sender<(u64, String)>,
+    event_history: Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
+    event_counter: Arc<std::sync::atomic::AtomicU64>,
+    swarm_event_tx: broadcast::Sender<SwarmEvent>,
+    mcp_pool: Arc<crate::mcp::SharedMcpPool>,
+    shutdown_signals: Arc<RwLock<HashMap<String, crate::agent::InterruptSignal>>>,
+    soft_interrupt_queues: SessionInterruptQueues,
+}
+
+impl SharedDaemonTestHarness {
+    fn new(provider_template: Arc<dyn Provider>) -> Self {
+        let (debug_response_tx, _) = broadcast::channel(8);
+        let (swarm_event_tx, _) = broadcast::channel(8);
+        let (global_event_tx, _) = broadcast::channel(8);
+        Self {
+            sessions: Arc::new(crate::server::SessionManager::from_agents(HashMap::new())),
+            global_event_tx,
+            provider_template,
+            global_is_processing: Arc::new(RwLock::new(false)),
+            global_session_id: Arc::new(RwLock::new(String::new())),
+            client_count: Arc::new(RwLock::new(0)),
+            client_connections: Arc::new(RwLock::new(HashMap::new())),
+            swarm_members: Arc::new(RwLock::new(HashMap::new())),
+            swarms_by_id: Arc::new(RwLock::new(HashMap::new())),
+            shared_context: Arc::new(RwLock::new(HashMap::new())),
+            swarm_plans: Arc::new(RwLock::new(HashMap::new())),
+            swarm_coordinators: Arc::new(RwLock::new(HashMap::new())),
+            file_touch: FileTouchService::new(),
+            channel_subscriptions: Arc::new(RwLock::new(HashMap::new())),
+            channel_subscriptions_by_session: Arc::new(RwLock::new(HashMap::new())),
+            client_debug_state: Arc::new(RwLock::new(ClientDebugState::default())),
+            debug_response_tx,
+            event_history: Arc::new(RwLock::new(std::collections::VecDeque::new())),
+            event_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            swarm_event_tx,
+            mcp_pool: Arc::new(crate::mcp::SharedMcpPool::from_default_config()),
+            shutdown_signals: Arc::new(RwLock::new(HashMap::new())),
+            soft_interrupt_queues: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn connect(
+        &self,
+    ) -> (
+        BufReader<crate::transport::ReadHalf>,
+        crate::transport::WriteHalf,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let (server_stream, client_stream) =
+            crate::transport::Stream::pair().expect("socket pair");
+        let task = tokio::spawn(handle_client(
+            server_stream,
+            Arc::clone(&self.sessions),
+            self.global_event_tx.clone(),
+            Arc::clone(&self.provider_template),
+            Arc::clone(&self.global_is_processing),
+            Arc::clone(&self.global_session_id),
+            Arc::clone(&self.client_count),
+            Arc::clone(&self.client_connections),
+            Arc::clone(&self.swarm_members),
+            Arc::clone(&self.swarms_by_id),
+            Arc::clone(&self.shared_context),
+            Arc::clone(&self.swarm_plans),
+            Arc::clone(&self.swarm_coordinators),
+            self.file_touch.clone(),
+            Arc::clone(&self.channel_subscriptions),
+            Arc::clone(&self.channel_subscriptions_by_session),
+            Arc::clone(&self.client_debug_state),
+            self.debug_response_tx.clone(),
+            Arc::clone(&self.event_history),
+            Arc::clone(&self.event_counter),
+            self.swarm_event_tx.clone(),
+            "rayu-shared-test".to_string(),
+            "🧪".to_string(),
+            Arc::clone(&self.mcp_pool),
+            Arc::clone(&self.shutdown_signals),
+            Arc::clone(&self.soft_interrupt_queues),
+            AwaitMembersRuntime::default(),
+            SwarmMutationRuntime::default(),
+        ));
+        let (reader, writer) = client_stream.into_split();
+        (BufReader::new(reader), writer, task)
+    }
+
+    async fn ping(&self) -> (Vec<String>, HashMap<String, Vec<String>>) {
+        let (mut reader, mut writer, task) = self.connect();
+        let req = serde_json::json!({"type": "ping", "id": 9001});
+        writer
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                let event: ServerEvent = serde_json::from_str(&line).unwrap();
+                if let ServerEvent::Pong {
+                    capabilities,
+                    session_active_products,
+                    ..
+                } = event
+                {
+                    return (capabilities, session_active_products.unwrap_or_default());
+                }
+            }
+        })
+        .await
+        .expect("pong timeout");
+        drop(writer);
+        drop(reader);
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        res
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn shared_daemon_multi_ui_mirroring_active_products_and_peer_messages() {
+    let _lock = crate::storage::lock_test_env();
+    let home = IsolatedReloadRecoveryEnv::new();
+    let prev_gate = std::env::var_os("USE_RAYU_OAUTH");
+    crate::env::set_var("USE_RAYU_OAUTH", "0");
+    struct RestoreGate(Option<std::ffi::OsString>);
+    impl Drop for RestoreGate {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => crate::env::set_var("USE_RAYU_OAUTH", v),
+                None => crate::env::remove_var("USE_RAYU_OAUTH"),
+            }
+        }
+    }
+    let _restore_gate = RestoreGate(prev_gate);
+    let _allow_other = crate::rayu::scoped_other_providers_enabled_for_tests(true);
+
+    let harness = SharedDaemonTestHarness::new(Arc::new(ProductTrackingProvider::new()));
+
+    // 1. Desktop subscribes and opens a new session.
+    let (mut desktop_reader, mut desktop_writer, desktop_task) = harness.connect();
+    let desktop_sub = serde_json::json!({
+        "type": "subscribe",
+        "id": 1,
+        "working_dir": home._home.path(),
+        "supports_permissions": true,
+        "default_permission_mode": "default",
+        "client_product": "desktop",
+        "client_instance_id": "win-desktop-1",
+    });
+    desktop_writer
+        .write_all(format!("{desktop_sub}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut session_id = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(desktop_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::SessionId { session_id: sid } => session_id = sid,
+                ServerEvent::Done { id: 1 } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("desktop subscribe");
+    assert!(!session_id.is_empty());
+
+    // 2. VS Code attaches to the SAME live session (even with allow_session_takeover=true).
+    // Cross-product clients MUST coexist instead of disconnecting Desktop.
+    let (mut vscode_reader, mut vscode_writer, vscode_task) = harness.connect();
+    let vscode_sub = serde_json::json!({
+        "type": "subscribe",
+        "id": 10,
+        "working_dir": home._home.path(),
+        "target_session_id": session_id,
+        "allow_session_takeover": true,
+        "supports_permissions": true,
+        "default_permission_mode": "default",
+        "client_product": "vscode",
+        "client_instance_id": "win-vscode-1",
+    });
+    vscode_writer
+        .write_all(format!("{vscode_sub}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut vscode_bound_id = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(vscode_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::History {
+                    session_id: sid, ..
+                }
+                | ServerEvent::SessionId { session_id: sid } => vscode_bound_id = sid,
+                ServerEvent::Done { id: 10 } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("vscode target attach");
+    assert_eq!(vscode_bound_id, session_id);
+
+    // 3. Ping reports shared capabilities + sorted active products ["desktop", "vscode"].
+    let (caps, active_map) = harness.ping().await;
+    assert!(caps.iter().any(|c| c == "shared_daemon_v1"));
+    assert!(caps.iter().any(|c| c == "multi_product_sessions"));
+    assert_eq!(
+        active_map.get(&session_id).cloned(),
+        Some(vec!["desktop".to_string(), "vscode".to_string()])
+    );
+    assert_eq!(
+        crate::storage::session_active_products(&session_id),
+        vec![
+            rayucode_core::product::Product::Desktop,
+            rayucode_core::product::Product::Vscode,
+        ]
+    );
+
+    // 4. Desktop sends a prompt; VS Code mirrors PeerUserMessage(product="desktop") + reply + Done.
+    let msg = serde_json::json!({"type": "message", "id": 2, "content": "hello from desktop"});
+    desktop_writer
+        .write_all(format!("{msg}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut saw_peer_prompt = false;
+    let mut saw_peer_reply = false;
+    let mut saw_peer_done = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_peer_prompt && saw_peer_reply && saw_peer_done) {
+            let mut line = String::new();
+            assert!(vscode_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::PeerUserMessage { content, product } => {
+                    assert_eq!(content, "hello from desktop");
+                    assert_eq!(product.as_deref(), Some("desktop"));
+                    saw_peer_prompt = true;
+                }
+                ServerEvent::TextDelta { text } if text.contains("reply-for-desktop") => {
+                    saw_peer_reply = true;
+                }
+                ServerEvent::Done { id: 2 } => {
+                    saw_peer_done = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("vscode should mirror desktop turn live");
+
+    // Drain Desktop's own turn completion.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(desktop_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            if matches!(event, ServerEvent::Done { id: 2 }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("desktop turn done");
+
+    // 5. Closing Desktop leaves VS Code connected and updates active_products -> ["vscode"].
+    drop(desktop_writer);
+    drop(desktop_reader);
+    tokio::time::timeout(Duration::from_secs(5), desktop_task)
+        .await
+        .expect("desktop disconnect cleanup")
+        .unwrap()
+        .unwrap();
+
+    let (_, after_disconnect) = harness.ping().await;
+    assert_eq!(
+        after_disconnect.get(&session_id).cloned(),
+        Some(vec!["vscode".to_string()])
+    );
+
+    // VS Code can still run its own turn on the preserved live session.
+    let vs_msg = serde_json::json!({"type": "message", "id": 11, "content": "follow up from vscode"});
+    vscode_writer
+        .write_all(format!("{vs_msg}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut saw_vscode_reply = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(vscode_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::TextDelta { text } if text.contains("reply-for-vscode") => {
+                    saw_vscode_reply = true;
+                }
+                ServerEvent::Done { id: 11 } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("vscode turn after desktop closed");
+    assert!(saw_vscode_reply);
+
+    drop(vscode_writer);
+    drop(vscode_reader);
+    let _ = tokio::time::timeout(Duration::from_secs(5), vscode_task).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn shared_daemon_sec3_cli_full_manage_never_escalates_desktop_default_session() {
+    let _lock = crate::storage::lock_test_env();
+    let home = IsolatedReloadRecoveryEnv::new();
+    let harness = SharedDaemonTestHarness::new(Arc::new(ProductTrackingProvider::new()));
+
+    // Desktop opens session in Default (Ask) mode.
+    let (mut desktop_reader, mut desktop_writer, desktop_task) = harness.connect();
+    let desktop_sub = serde_json::json!({
+        "type": "subscribe",
+        "id": 1,
+        "working_dir": home._home.path(),
+        "supports_permissions": true,
+        "default_permission_mode": "default",
+        "client_product": "desktop",
+    });
+    desktop_writer
+        .write_all(format!("{desktop_sub}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut session_id = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(desktop_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::SessionId { session_id: sid } => session_id = sid,
+                ServerEvent::Done { id: 1 } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("desktop subscribe");
+
+    // CLI attaches requesting FullManage default -> must stay Default and be told via PermissionModeChanged.
+    let (mut cli_reader, mut cli_writer, cli_task) = harness.connect();
+    let cli_sub = serde_json::json!({
+        "type": "subscribe",
+        "id": 2,
+        "working_dir": home._home.path(),
+        "target_session_id": session_id,
+        "supports_permissions": true,
+        "default_permission_mode": "full_manage",
+        "client_product": "cli",
+    });
+    cli_writer
+        .write_all(format!("{cli_sub}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut observed_mode = None;
+    let mut saw_done = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_done && observed_mode.is_some()) {
+            let mut line = String::new();
+            assert!(cli_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::PermissionModeChanged { mode, .. } => observed_mode = Some(mode),
+                ServerEvent::Done { id: 2 } => saw_done = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("cli attach should receive PermissionModeChanged(Default)");
+    assert_eq!(
+        observed_mode,
+        Some(crate::protocol::PermissionMode::Default),
+        "SEC-3: attaching FullManage CLI must never silently escalate a Default Ask Desktop session"
+    );
+
+    drop(cli_writer);
+    drop(cli_reader);
+    drop(desktop_writer);
+    drop(desktop_reader);
+    let _ = tokio::time::timeout(Duration::from_secs(5), cli_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), desktop_task).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn shared_daemon_sec6_auth_gate_and_sec8_invalid_product_rejection() {
+    let _lock = crate::storage::lock_test_env();
+    let home = IsolatedReloadRecoveryEnv::new();
+    let keys = [
+        "RAYU_AUTH_CONFIG_DIR",
+        "USE_RAYU_OAUTH",
+        "RAYU_PRODUCT",
+        "RAYU_API_KEY",
+    ];
+    let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+        keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(val) => crate::env::set_var(k, val),
+                    None => crate::env::remove_var(k),
+                }
+            }
+        }
+    }
+    let _restore = RestoreEnv(saved);
+    crate::env::set_var("RAYU_AUTH_CONFIG_DIR", home._home.path());
+    crate::env::set_var("USE_RAYU_OAUTH", "1");
+    crate::env::remove_var("RAYU_PRODUCT");
+    crate::env::remove_var("RAYU_API_KEY");
+
+    // Sign in Desktop ONLY; VS Code has no session.
+    let desktop_session = crate::rayu::RayuSession {
+        access_token: "desktop-only-token".into(),
+        refresh_token: "desktop-only-refresh".into(),
+        expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
+        user: crate::rayu::RayuSessionUser {
+            id: 42,
+            email: Some("desktop@example.invalid".into()),
+            display_name: Some("Desktop User".into()),
+            avatar_url: None,
+            role: "user".into(),
+        },
+    };
+    crate::rayu::write_session_for(
+        rayucode_core::product::Product::Desktop,
+        &desktop_session,
+    )
+    .expect("write desktop session");
+    assert!(!crate::rayu::auth_gate_active_for(
+        rayucode_core::product::Product::Desktop
+    ));
+    assert!(crate::rayu::auth_gate_active_for(
+        rayucode_core::product::Product::Vscode
+    ));
+
+    let harness = SharedDaemonTestHarness::new(Arc::new(ProductTrackingProvider::new()));
+
+    // SEC-8: Malformed client_product is rejected immediately.
+    let (mut bad_reader, mut bad_writer, bad_task) = harness.connect();
+    let bad_sub = serde_json::json!({
+        "type": "subscribe",
+        "id": 99,
+        "working_dir": home._home.path(),
+        "client_product": "../../etc/passwd",
+    });
+    bad_writer
+        .write_all(format!("{bad_sub}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut bad_line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), bad_reader.read_line(&mut bad_line))
+        .await
+        .expect("bad product error")
+        .unwrap();
+    let bad_event: ServerEvent = serde_json::from_str(&bad_line).unwrap();
+    assert!(
+        matches!(bad_event, ServerEvent::Error { id: 99, ref message, .. } if message.contains("Invalid client_product")),
+        "expected SEC-8 Invalid client_product error, got {bad_event:?}"
+    );
+    drop(bad_writer);
+    drop(bad_reader);
+    let _ = tokio::time::timeout(Duration::from_secs(3), bad_task).await;
+
+    // SEC-6: Desktop turn succeeds; signed-out VS Code turn on the SAME session is blocked before Ack.
+    let (mut desktop_reader, mut desktop_writer, desktop_task) = harness.connect();
+    let desktop_sub = serde_json::json!({
+        "type": "subscribe",
+        "id": 1,
+        "working_dir": home._home.path(),
+        "client_product": "desktop",
+    });
+    desktop_writer
+        .write_all(format!("{desktop_sub}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session_id = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(desktop_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::SessionId { session_id: sid } => session_id = sid,
+                ServerEvent::Done { id: 1 } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("desktop subscribe");
+
+    let desktop_msg = serde_json::json!({"type": "message", "id": 2, "content": "desktop allowed"});
+    desktop_writer
+        .write_all(format!("{desktop_msg}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut saw_desktop_done = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(desktop_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            if matches!(event, ServerEvent::Done { id: 2 }) {
+                saw_desktop_done = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("desktop prompt should succeed");
+    assert!(saw_desktop_done);
+
+    // Now signed-out VS Code attaches to the SAME session and tries to send a message.
+    let (mut vscode_reader, mut vscode_writer, vscode_task) = harness.connect();
+    let vscode_sub = serde_json::json!({
+        "type": "subscribe",
+        "id": 10,
+        "working_dir": home._home.path(),
+        "target_session_id": session_id,
+        "client_product": "vscode",
+    });
+    vscode_writer
+        .write_all(format!("{vscode_sub}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(vscode_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            if matches!(event, ServerEvent::Done { id: 10 }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("vscode subscribe");
+
+    let vscode_msg = serde_json::json!({"type": "message", "id": 11, "content": "should be blocked"});
+    vscode_writer
+        .write_all(format!("{vscode_msg}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut saw_auth_gate_error = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert!(vscode_reader.read_line(&mut line).await.unwrap() > 0);
+            let event: ServerEvent = serde_json::from_str(&line).unwrap();
+            match event {
+                ServerEvent::Ack { id: 11 } => {
+                    panic!("SEC-6: signed-out VS Code must be rejected BEFORE Ack");
+                }
+                ServerEvent::Error { id: 11, message, .. } => {
+                    assert_eq!(message, crate::rayu::auth_gate_error_message());
+                    saw_auth_gate_error = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("vscode auth gate error");
+    assert!(saw_auth_gate_error);
+
+    drop(vscode_writer);
+    drop(vscode_reader);
+    drop(desktop_writer);
+    drop(desktop_reader);
+    let _ = tokio::time::timeout(Duration::from_secs(5), vscode_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), desktop_task).await;
+}

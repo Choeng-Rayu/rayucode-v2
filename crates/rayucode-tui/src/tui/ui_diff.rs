@@ -57,6 +57,23 @@ pub(super) fn diff_change_counts_for_tool(tool: &ToolCall, content: &str) -> (us
         "multiedit" => diff_counts_from_multiedit(&tool.input).unwrap_or((0, 0)),
         "patch" => diff_counts_from_unified_patch_input(&tool.input).unwrap_or((0, 0)),
         "apply_patch" => diff_counts_from_apply_patch_input(&tool.input).unwrap_or((0, 0)),
+        "notebook_edit" => {
+            let edit_mode = tool
+                .input
+                .get("edit_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("replace");
+            if edit_mode.trim().eq_ignore_ascii_case("delete") {
+                (0, 0)
+            } else {
+                let new_source = tool
+                    .input
+                    .get("new_source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                diff_counts_from_strings("", new_source)
+            }
+        }
         _ => (additions, deletions),
     }
 }
@@ -213,6 +230,23 @@ pub(super) fn generate_diff_lines_from_tool_input(tool: &ToolCall) -> Vec<Parsed
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             collect_diff_lines(patch_text)
+        }
+        "notebook_edit" => {
+            let edit_mode = tool
+                .input
+                .get("edit_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("replace");
+            if edit_mode.trim().eq_ignore_ascii_case("delete") {
+                Vec::new()
+            } else {
+                let new_source = tool
+                    .input
+                    .get("new_source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                generate_diff_lines_from_strings("", new_source)
+            }
         }
         _ => Vec::new(),
     }
@@ -544,5 +578,38 @@ mod tests {
         assert_eq!(lines[1].prefix, "3+ ");
         assert_eq!(lines[2].kind, DiffLineKind::Add);
         assert_eq!(lines[2].prefix, "4+ ");
+    }
+
+    #[test]
+    fn notebook_edit_falls_back_to_new_source_and_handles_delete_case_insensitively() {
+        let insert_tool = ToolCall {
+            id: "tool_nb_1".to_string(),
+            name: "NotebookEdit".to_string(),
+            input: json!({
+                "notebook_path": "demo.ipynb",
+                "edit_mode": "insert",
+                "cell_type": "code",
+                "new_source": "import math\nprint(math.pi)\n"
+            }),
+            intent: None,
+            thought_signature: None,
+        };
+        assert_eq!(diff_change_counts_for_tool(&insert_tool, ""), (2, 0));
+        assert_eq!(generate_diff_lines_from_tool_input(&insert_tool).len(), 2);
+
+        let delete_tool = ToolCall {
+            id: "tool_nb_2".to_string(),
+            name: "notebook_edit".to_string(),
+            input: json!({
+                "notebook_path": "demo.ipynb",
+                "cell_id": "cell-0",
+                "edit_mode": "DELETE",
+                "new_source": "ignored"
+            }),
+            intent: None,
+            thought_signature: None,
+        };
+        assert_eq!(diff_change_counts_for_tool(&delete_tool, ""), (0, 0));
+        assert!(generate_diff_lines_from_tool_input(&delete_tool).is_empty());
     }
 }

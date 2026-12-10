@@ -435,6 +435,7 @@ impl RawClient {
             continue_on_disconnect: false,
             terminal_env: Vec::new(),
             client_name: None,
+            client_product: None,
         })
         .await?;
         self.read_until(

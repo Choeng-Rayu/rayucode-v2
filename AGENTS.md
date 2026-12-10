@@ -112,9 +112,10 @@ Every coordinator, sub-agent, and swarm worker touching shared UI (`packages/ui/
 - `~/.local/bin/rayu` is the launcher symlink used from `PATH`.
 - `~/.rayu/builds/current/rayu` is the active local/source-build channel; self-dev builds and `scripts/install_release.sh` point the launcher here.
 - `~/.rayu/builds/stable/rayu` is the stable release channel; `scripts/install.sh` installs this and points the launcher here.
-- `~/.rayu/builds/versions/<version>/rayu` stores immutable binaries.
+- `~/.rayu/builds/versions/<version>/rayu` is the **unified shared binary store** used by CLI, RayuCode Desktop, and RayuCode for VS Code (coordinated via `<builds_dir>/install.lock`, with owner-only `.sha256` verification manifests and `managed-binary.json` for `upgrade_runtime_v1`).
 - `~/.rayu/builds/canary/rayu` still exists for canary/testing flows, but it is not the primary self-dev install path.
-- On Windows, the equivalents are `%LOCALAPPDATA%\\rayu\\bin\\rayu.exe` for the launcher, `%LOCALAPPDATA%\\rayu\\builds\\stable\\rayu.exe` for stable, and `%LOCALAPPDATA%\\rayu\\builds\\versions\\<version>\\rayu.exe` for immutable installs; `scripts/install.ps1` currently installs the stable channel.
+- On Windows, the equivalents are `%LOCALAPPDATA%\\rayu\\bin\\rayu.exe` for the launcher, `%LOCALAPPDATA%\\rayu\\builds\\stable\\rayu.exe` for stable, and `%LOCALAPPDATA%\\rayu\\builds\\versions\\<version>\\rayu.exe` for immutable shared installs (overridden by `$RAYU_HOME/builds` when set); `scripts/install.ps1` currently installs the stable channel.
+- In protocol v1.21+ (`shared_daemon_v1`), CLI, Desktop, and VS Code attach to one shared `rayu serve` (`base_runtime_dir()/rayu.sock`) and one shared `rayu api-bridge` (`base_runtime_dir()/rayu-api.sock`), passing per-connection `Hello.product` (`cli`, `desktop`, `vscode`) for independent Rayu sign-in (`~/.rayu/rayu-auth.json`, `~/.rayu/auth/desktop.json`, `~/.rayu/auth/vscode.json`) and live multi-UI session mirroring. Legacy `--product` / `RAYU_PRODUCT` isolated sockets remain supported for `< v1.21` fallback.
 - Ensure `~/.local/bin` is **before** `~/.cargo/bin` in `PATH`.
 
 ## Verifying a change at runtime

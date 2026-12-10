@@ -21,7 +21,7 @@ fn base_tools_exclude_replace_and_keep_other_editing_tools() {
     let skills = Arc::new(RwLock::new(crate::skill::SkillRegistry::default()));
     let tools = Registry::base_tools(&skills);
     assert!(!tools.contains_key("replace"));
-    for name in ["edit", "write", "apply_patch"] {
+    for name in ["edit", "write", "apply_patch", "notebook_edit"] {
         assert!(tools.contains_key(name), "missing editing tool: {name}");
     }
 }
@@ -713,6 +713,7 @@ async fn tool_descriptions_stay_under_token_cap() {
         "edit",
         "write",
         "apply_patch",
+        "notebook_edit",
         "bash",
         "agentgrep",
         "memory",
@@ -798,6 +799,7 @@ async fn coding_tool_profile_reclaims_non_coding_eager_token_budget() {
         "edit",
         "write",
         "apply_patch",
+        "notebook_edit",
         "bash",
         "agentgrep",
         "todo",

@@ -33,10 +33,17 @@ fn status_only(args: &[String]) -> Result<()> {
     }
 }
 
-/// Live Rayu credits and plan status. Shared by the agent-backed executor and
-/// the lightweight server control path so both render the same account data.
+/// Live Rayu credits and plan status for the running product.
+#[allow(dead_code)]
 pub(super) async fn rayu_credits_data() -> Result<Value> {
-    if !crate::rayu::has_credentials() {
+    rayu_credits_data_for(rayucode_core::product::Product::current()).await
+}
+
+/// Live Rayu credits and plan status scoped to `product` on a shared daemon.
+pub(super) async fn rayu_credits_data_for(
+    product: rayucode_core::product::Product,
+) -> Result<Value> {
+    if !crate::rayu::has_credentials_for(product) {
         return Ok(json!({
             "configured": false,
             "source": "local",
@@ -45,7 +52,7 @@ pub(super) async fn rayu_credits_data() -> Result<Value> {
             "message": "Log in to Rayu to fetch live credits and plan status."
         }));
     }
-    let credential = crate::rayu::gateway_credential()
+    let credential = crate::rayu::gateway_credential_for(product)
         .await
         .ok_or_else(|| anyhow::anyhow!("No Rayu credential is available"))?;
     let auth_method = match crate::rayu::RayuAuthKind::from_credential(&credential) {
@@ -53,9 +60,9 @@ pub(super) async fn rayu_credits_data() -> Result<Value> {
         crate::rayu::RayuAuthKind::ApiKey => "api_key",
         crate::rayu::RayuAuthKind::Unknown => "none",
     };
-    let credits = crate::rayu::fetch_credits(&credential).await?;
+    let credits = crate::rayu::fetch_credits_for(product, &credential).await?;
     let user = if auth_method == "oauth" {
-        crate::rayu::read_session().map(|session| {
+        crate::rayu::read_session_for(product).map(|session| {
             json!({
                 "id": session.user.id,
                 "display_name": session.user.display_name,
@@ -102,12 +109,25 @@ pub(super) async fn rayu_credits_data() -> Result<Value> {
     }))
 }
 
+#[allow(dead_code)]
 pub(super) async fn execute(
     agent: &mut Agent,
     command: RuntimeCommand,
     args: &[String],
     swarm_enabled: bool,
     swarm_data: Value,
+) -> Result<(Value, String)> {
+    let product = agent.provider_handle().client_product();
+    execute_for_product(agent, command, args, swarm_enabled, swarm_data, product).await
+}
+
+pub(super) async fn execute_for_product(
+    agent: &mut Agent,
+    command: RuntimeCommand,
+    args: &[String],
+    swarm_enabled: bool,
+    swarm_data: Value,
+    client_product: rayucode_core::product::Product,
 ) -> Result<(Value, String)> {
     let config = crate::config::Config::load();
     let data = match command {
@@ -208,13 +228,27 @@ pub(super) async fn execute(
                 .first()
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| "list".to_string());
+            let mut install_outcome = None;
             match sub.as_str() {
                 "list" | "status" | "show" | "stats" => {
                     if clean_args.len() > 1 {
                         bail!(
-                            "Usage: /skills [list|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
+                            "Usage: /skills [list|install <source> [--skill <name>] [--scope global|project]|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
                         );
                     }
+                }
+                "install" => {
+                    let (source, explicit_skills, scope) =
+                        parse_skills_install_args(&clean_args[1..])?;
+                    install_outcome = Some(
+                        crate::skill::install::install_skills(
+                            &source,
+                            &explicit_skills,
+                            scope,
+                            working_dir.as_deref(),
+                        )
+                        .await?,
+                    );
                 }
                 "enable" | "disable" | "toggle" => {
                     let Some(name) = clean_args.get(1).filter(|s| !s.trim().is_empty()) else {
@@ -233,16 +267,21 @@ pub(super) async fn execute(
                     }
                 }
                 _ => bail!(
-                    "Usage: /skills [list|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
+                    "Usage: /skills [list|install <source> [--skill <name>] [--scope global|project]|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
                 ),
             }
             agent.registry().skills().write().await.reload_global()?;
             let active_skill = agent.active_skill().map(str::to_string);
-            let data = tokio::task::spawn_blocking(move || {
+            let mut data = tokio::task::spawn_blocking(move || {
                 skills_snapshot_for_dir(working_dir.as_deref(), active_skill.as_deref())
             })
             .await??;
-            return Ok((data.clone(), skills_report(&data)));
+            let report = if let Some(outcome) = install_outcome {
+                attach_skill_install_outcome(&mut data, &outcome)
+            } else {
+                skills_report(&data)
+            };
+            return Ok((data, report));
         }
         RuntimeCommand::Context => {
             status_only(args)?;
@@ -550,7 +589,7 @@ pub(super) async fn execute(
         }
         RuntimeCommand::Subscription => {
             status_only(args)?;
-            rayu_credits_data().await?
+            rayu_credits_data_for(client_product).await?
         }
         RuntimeCommand::Overnight
         | RuntimeCommand::Productivity
@@ -567,7 +606,13 @@ pub(super) async fn execute(
         | RuntimeCommand::SessionSearch
         | RuntimeCommand::Schedules
         | RuntimeCommand::Ambient => {
-            return super::runtime_special_commands::execute(agent, command, args).await;
+            return super::runtime_special_commands::execute_for_product(
+                agent,
+                command,
+                args,
+                client_product,
+            )
+            .await;
         }
     };
     let message = serde_json::to_string_pretty(&data)?;
@@ -2174,6 +2219,7 @@ pub(super) async fn execute_swarm_command(
     }
 }
 
+#[allow(dead_code)]
 pub(super) async fn handle_global_runtime_command(
     id: u64,
     command: &str,
@@ -2181,7 +2227,26 @@ pub(super) async fn handle_global_runtime_command(
     ctx: &SwarmControlContext<'_>,
     client_event_tx: &tokio::sync::mpsc::UnboundedSender<crate::protocol::ServerEvent>,
 ) {
-    match execute_global(command, args, ctx).await {
+    handle_global_runtime_command_for(
+        id,
+        command,
+        args,
+        rayucode_core::product::Product::current(),
+        ctx,
+        client_event_tx,
+    )
+    .await;
+}
+
+pub(super) async fn handle_global_runtime_command_for(
+    id: u64,
+    command: &str,
+    args: &[String],
+    client_product: rayucode_core::product::Product,
+    ctx: &SwarmControlContext<'_>,
+    client_event_tx: &tokio::sync::mpsc::UnboundedSender<crate::protocol::ServerEvent>,
+) {
+    match execute_global_for(command, args, client_product, ctx).await {
         Ok((data, message)) => {
             let _ = client_event_tx.send(crate::protocol::ServerEvent::RuntimeCommandResult {
                 id,
@@ -2200,9 +2265,25 @@ pub(super) async fn handle_global_runtime_command(
     }
 }
 
+#[allow(dead_code)]
 pub(super) async fn execute_global(
     command: &str,
     args: &[String],
+    ctx: &SwarmControlContext<'_>,
+) -> Result<(Value, String)> {
+    execute_global_for(
+        command,
+        args,
+        rayucode_core::product::Product::current(),
+        ctx,
+    )
+    .await
+}
+
+pub(super) async fn execute_global_for(
+    command: &str,
+    args: &[String],
+    client_product: rayucode_core::product::Product,
     ctx: &SwarmControlContext<'_>,
 ) -> Result<(Value, String)> {
     let provider_template = ctx.provider_template;
@@ -2243,9 +2324,16 @@ pub(super) async fn execute_global(
             if !args.is_empty() {
                 bail!("This command accepts no arguments");
             }
+            let target_provider = if provider_template.client_product() == client_product {
+                Arc::clone(provider_template)
+            } else {
+                let forked = provider_template.fork();
+                forked.set_client_product(client_product);
+                forked
+            };
             tokio::time::timeout(
                 std::time::Duration::from_secs(25),
-                provider_template.refresh_model_catalog(),
+                target_provider.refresh_model_catalog(),
             )
             .await
             .map_err(|_| {
@@ -2254,8 +2342,8 @@ pub(super) async fn execute_global(
             crate::bus::Bus::global().publish_models_updated();
             let data = json!({
                 "refreshed": true,
-                "models": provider_template.available_models_for_switching(),
-                "routes": provider_template.model_routes(),
+                "models": target_provider.available_models_for_switching(),
+                "routes": target_provider.model_routes(),
             });
             Ok((data, "Provider model catalog refreshed.".into()))
         }
@@ -2263,7 +2351,7 @@ pub(super) async fn execute_global(
             if !args.is_empty() && args != ["status".to_string()] {
                 bail!("Usage: subscription [status]");
             }
-            let data = rayu_credits_data().await?;
+            let data = rayu_credits_data_for(client_product).await?;
             let message = serde_json::to_string_pretty(&data)?;
             Ok((data, message))
         }
@@ -2418,15 +2506,33 @@ pub(super) async fn execute_global(
                 .first()
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| "list".to_string());
+            let mut install_outcome = None;
             match sub.as_str() {
                 "list" | "status" | "show" | "stats" => {
                     if clean_args.len() > 1 {
                         bail!(
-                            "Usage: /skills [list|reload|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
+                            "Usage: /skills [list|reload|install <source> [--skill <name>] [--scope global|project]|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
                         );
                     }
                 }
                 "reload" => {
+                    let _ = crate::skill::SkillRegistry::shared_registry()
+                        .write()
+                        .await
+                        .reload_global();
+                }
+                "install" => {
+                    let (source, explicit_skills, scope) =
+                        parse_skills_install_args(&clean_args[1..])?;
+                    install_outcome = Some(
+                        crate::skill::install::install_skills(
+                            &source,
+                            &explicit_skills,
+                            scope,
+                            working_dir.as_deref(),
+                        )
+                        .await?,
+                    );
                     let _ = crate::skill::SkillRegistry::shared_registry()
                         .write()
                         .await
@@ -2453,14 +2559,18 @@ pub(super) async fn execute_global(
                         .reload_global();
                 }
                 _ => bail!(
-                    "Usage: /skills [list|reload|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
+                    "Usage: /skills [list|reload|install <source> [--skill <name>] [--scope global|project]|enable <name>|disable <name>|toggle <name>] [--working-dir <path>]"
                 ),
             }
-            let data = tokio::task::spawn_blocking(move || {
+            let mut data = tokio::task::spawn_blocking(move || {
                 skills_snapshot_for_dir(working_dir.as_deref(), None)
             })
             .await??;
-            let report = skills_report(&data);
+            let report = if let Some(outcome) = install_outcome {
+                attach_skill_install_outcome(&mut data, &outcome)
+            } else {
+                skills_report(&data)
+            };
             Ok((data, report))
         }
         RuntimeCommand::Memory => {
@@ -2613,6 +2723,7 @@ pub(super) async fn execute_global(
         other => {
             let lock_ctx = super::runtime_special_commands::LockFreeCommandContext {
                 session_id: String::new(),
+                client_product,
                 working_dir: None,
                 registry: None,
                 mcp_pool: mcp_pool.cloned(),
@@ -2659,6 +2770,88 @@ fn strip_working_dir_arg(
         }
     }
     Ok((working_dir, clean))
+}
+
+fn parse_skills_install_args(
+    args: &[String],
+) -> Result<(String, Vec<String>, crate::skill::install::SkillInstallScope)> {
+    let mut source: Option<String> = None;
+    let mut explicit_skills: Vec<String> = Vec::new();
+    let mut scope = crate::skill::install::SkillInstallScope::Global;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--skill" => {
+                let Some(val) = args.get(i + 1).filter(|s| !s.trim().is_empty()) else {
+                    bail!("--skill requires a skill name");
+                };
+                explicit_skills.push(val.trim().to_string());
+                i += 2;
+            }
+            "--scope" => {
+                let Some(val) = args.get(i + 1) else {
+                    bail!("--scope requires 'global' or 'project'");
+                };
+                scope = match val.trim().to_ascii_lowercase().as_str() {
+                    "global" => crate::skill::install::SkillInstallScope::Global,
+                    "project" => crate::skill::install::SkillInstallScope::Project,
+                    other => bail!("Unknown skill install scope '{other}'. Use 'global' or 'project'."),
+                };
+                i += 2;
+            }
+            "--project" => {
+                scope = crate::skill::install::SkillInstallScope::Project;
+                i += 1;
+            }
+            "--global" => {
+                scope = crate::skill::install::SkillInstallScope::Global;
+                i += 1;
+            }
+            flag if flag.starts_with("--") => {
+                bail!("Unknown option '{flag}' for /skills install");
+            }
+            positional => {
+                if source.is_none() {
+                    source = Some(positional.trim().to_string());
+                } else {
+                    bail!("Unexpected extra argument '{positional}' for /skills install");
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let Some(source) = source.filter(|s| !s.is_empty()) else {
+        bail!("Usage: /skills install <source> [--skill <name>] [--scope global|project]");
+    };
+
+    Ok((source, explicit_skills, scope))
+}
+
+fn attach_skill_install_outcome(
+    data: &mut Value,
+    outcome: &crate::skill::install::SkillInstallOutcome,
+) -> String {
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("installed_skills".into(), json!(outcome.installed));
+        obj.insert("install_source".into(), json!(outcome.source));
+        obj.insert("install_scope".into(), json!(outcome.scope));
+        obj.insert("install_target_dir".into(), json!(outcome.target_dir));
+    }
+    let names: Vec<String> = outcome
+        .installed
+        .iter()
+        .map(|s| format!("/{}", s.name))
+        .collect();
+    format!(
+        "Installed {} skill{} from {} ({}): {}",
+        outcome.installed.len(),
+        if outcome.installed.len() == 1 { "" } else { "s" },
+        outcome.source,
+        outcome.scope,
+        names.join(", ")
+    )
 }
 
 fn skills_snapshot_for_dir(
@@ -3923,5 +4116,29 @@ mod tests {
         ])
         .expect("double-dash stops option parsing");
         assert_eq!(after_sep, vec!["--all-swarms"]);
+    }
+
+    #[test]
+    fn skills_install_args_parse_source_filters_and_scope() {
+        let (src, skills, scope) = parse_skills_install_args(&[
+            "https://obsidian.md/help/connectors".into(),
+            "--skill".into(),
+            "obsidian-markdown".into(),
+            "--scope".into(),
+            "project".into(),
+        ])
+        .expect("parse install args");
+        assert_eq!(src, "https://obsidian.md/help/connectors");
+        assert_eq!(skills, vec!["obsidian-markdown".to_string()]);
+        assert_eq!(scope, crate::skill::install::SkillInstallScope::Project);
+
+        let (src2, skills2, scope2) =
+            parse_skills_install_args(&["obsidian".into()]).expect("default scope");
+        assert_eq!(src2, "obsidian");
+        assert!(skills2.is_empty());
+        assert_eq!(scope2, crate::skill::install::SkillInstallScope::Global);
+
+        assert!(parse_skills_install_args(&[]).is_err());
+        assert!(parse_skills_install_args(&["obsidian".into(), "--scope".into(), "bogus".into()]).is_err());
     }
 }

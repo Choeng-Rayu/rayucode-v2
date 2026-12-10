@@ -3,6 +3,8 @@
 //! The gateway is the billing source of truth; these calls only display.
 //! Bearer credentials never follow a redirect to another origin.
 
+use rayucode_core::product::Product;
+
 use super::error::{RayuAuthKind, RayuErrorContext, RayuGatewayError, read_http_error_parts};
 use super::session::RayuSessionUser;
 use super::urls::{api_base, gateway_base};
@@ -264,8 +266,8 @@ pub struct RayuModelAccessDetail {
     pub latest_request: Option<RayuModelAccessRequestDetail>,
 }
 
-async fn bearer_jwt() -> anyhow::Result<String> {
-    super::access_token()
+async fn bearer_jwt_for(product: Product) -> anyhow::Result<String> {
+    super::access_token_for(product)
         .await
         .ok_or_else(|| anyhow::anyhow!("Not signed in to Rayu. Run /login to sign in."))
 }
@@ -297,6 +299,7 @@ async fn http_response_error(
 }
 
 async fn get_json_with_jwt_refresh<T: serde::de::DeserializeOwned>(
+    product: Product,
     url: &str,
     credential: &str,
     include_client_header: bool,
@@ -305,10 +308,11 @@ async fn get_json_with_jwt_refresh<T: serde::de::DeserializeOwned>(
     parse_error: &'static str,
 ) -> anyhow::Result<T> {
     let auth = RayuAuthKind::from_credential(credential);
+    let client_header = super::client_product_for(product);
     let send_once = |bearer: &str| {
         let mut req = super::http_client().get(url).bearer_auth(bearer);
         if include_client_header {
-            req = req.header("x-rayu-client", super::client_product());
+            req = req.header("x-rayu-client", client_header);
         }
         req.send()
     };
@@ -317,8 +321,8 @@ async fn get_json_with_jwt_refresh<T: serde::de::DeserializeOwned>(
         .map_err(|_| anyhow::anyhow!(reach_error))?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED
         && auth == RayuAuthKind::AccountJwt
-        && super::has_usable_session()
-        && let Some(fresh) = super::refresh_access_token(Some(credential)).await
+        && super::has_usable_session_for(product)
+        && let Some(fresh) = super::refresh_access_token_for(product, Some(credential)).await
     {
         response = send_once(&fresh)
             .await
@@ -336,9 +340,15 @@ async fn get_json_with_jwt_refresh<T: serde::de::DeserializeOwned>(
 /// Fetch the live account record with the session JWT.
 /// Retries once after refreshing the JWT when the backend responds 401.
 pub async fn fetch_me() -> anyhow::Result<RayuMe> {
-    let token = bearer_jwt().await?;
+    fetch_me_for(Product::current()).await
+}
+
+/// Fetch the live account record for `product` with its session JWT.
+pub async fn fetch_me_for(product: Product) -> anyhow::Result<RayuMe> {
+    let token = bearer_jwt_for(product).await?;
     let url = format!("{}/me", api_base());
     get_json_with_jwt_refresh(
+        product,
         &url,
         &token,
         false,
@@ -353,8 +363,14 @@ pub async fn fetch_me() -> anyhow::Result<RayuMe> {
 /// (account JWT or API key — both are accepted on this endpoint).
 /// For account JWT sessions, retries once after refreshing on HTTP 401.
 pub async fn fetch_credits(credential: &str) -> anyhow::Result<RayuCredits> {
+    fetch_credits_for(Product::current(), credential).await
+}
+
+/// Fetch live usage from the gateway attributed to `product`.
+pub async fn fetch_credits_for(product: Product, credential: &str) -> anyhow::Result<RayuCredits> {
     let url = format!("{}/v1/credits", gateway_base());
     get_json_with_jwt_refresh(
+        product,
         &url,
         credential,
         true,
@@ -368,9 +384,15 @@ pub async fn fetch_credits(credential: &str) -> anyhow::Result<RayuCredits> {
 /// Fetch the signed-in user's plan entitlements with the session JWT.
 /// Retries once after refreshing the JWT when the backend responds 401.
 pub async fn fetch_entitlements() -> anyhow::Result<RayuEntitlements> {
-    let token = bearer_jwt().await?;
+    fetch_entitlements_for(Product::current()).await
+}
+
+/// Fetch `product`'s signed-in user's plan entitlements with its session JWT.
+pub async fn fetch_entitlements_for(product: Product) -> anyhow::Result<RayuEntitlements> {
+    let token = bearer_jwt_for(product).await?;
     let url = format!("{}/me/entitlements", api_base());
     get_json_with_jwt_refresh(
+        product,
         &url,
         &token,
         false,
@@ -419,6 +441,7 @@ pub fn model_request_url(model_code: &str) -> String {
 }
 
 async fn post_json_with_jwt_refresh<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+    product: Product,
     url: &str,
     credential: &str,
     body: &B,
@@ -427,11 +450,12 @@ async fn post_json_with_jwt_refresh<B: serde::Serialize, T: serde::de::Deseriali
     parse_error: &'static str,
 ) -> anyhow::Result<T> {
     let auth = RayuAuthKind::from_credential(credential);
+    let client_header = super::client_product_for(product);
     let send_once = |bearer: &str| {
         super::http_client()
             .post(url)
             .bearer_auth(bearer)
-            .header("x-rayu-client", super::client_product())
+            .header("x-rayu-client", client_header)
             .json(body)
             .send()
     };
@@ -440,8 +464,8 @@ async fn post_json_with_jwt_refresh<B: serde::Serialize, T: serde::de::Deseriali
         .map_err(|_| anyhow::anyhow!(reach_error))?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED
         && auth == RayuAuthKind::AccountJwt
-        && super::has_usable_session()
-        && let Some(fresh) = super::refresh_access_token(Some(credential)).await
+        && super::has_usable_session_for(product)
+        && let Some(fresh) = super::refresh_access_token_for(product, Some(credential)).await
     {
         response = send_once(&fresh)
             .await
@@ -458,10 +482,19 @@ async fn post_json_with_jwt_refresh<B: serde::Serialize, T: serde::de::Deseriali
 
 /// Fetch live policy terms and access state for a hosted model (`GET {api}/me/model-access/{code}`).
 pub async fn fetch_model_access_detail(model_code: &str) -> anyhow::Result<RayuModelAccessDetail> {
-    let token = bearer_jwt().await?;
+    fetch_model_access_detail_for(Product::current(), model_code).await
+}
+
+/// Fetch live policy terms and access state for `product`'s signed-in user.
+pub async fn fetch_model_access_detail_for(
+    product: Product,
+    model_code: &str,
+) -> anyhow::Result<RayuModelAccessDetail> {
+    let token = bearer_jwt_for(product).await?;
     let encoded = encode_model_code_segment(model_code);
     let url = format!("{}/me/model-access/{encoded}", api_base());
     get_json_with_jwt_refresh(
+        product,
         &url,
         &token,
         true,
@@ -478,7 +511,16 @@ pub async fn accept_model_policy(
     model_code: &str,
     accepted_policy_version: u32,
 ) -> anyhow::Result<RayuModelAccessDetail> {
-    let token = bearer_jwt().await?;
+    accept_model_policy_for(Product::current(), model_code, accepted_policy_version).await
+}
+
+/// Accept the active usage policy for `product`'s signed-in user.
+pub async fn accept_model_policy_for(
+    product: Product,
+    model_code: &str,
+    accepted_policy_version: u32,
+) -> anyhow::Result<RayuModelAccessDetail> {
+    let token = bearer_jwt_for(product).await?;
     let encoded = encode_model_code_segment(model_code);
     let url = format!("{}/me/model-access/{encoded}/accept-policy", api_base());
     let payload = serde_json::json!({
@@ -487,6 +529,7 @@ pub async fn accept_model_policy(
         "source": "in_app_acceptance",
     });
     post_json_with_jwt_refresh(
+        product,
         &url,
         &token,
         &payload,
@@ -502,10 +545,19 @@ pub async fn accept_model_policy(
 pub async fn cancel_model_access_request(
     model_code: &str,
 ) -> anyhow::Result<RayuModelAccessDetail> {
-    let token = bearer_jwt().await?;
+    cancel_model_access_request_for(Product::current(), model_code).await
+}
+
+/// Cancel `product`'s signed-in user's pending access request for a model.
+pub async fn cancel_model_access_request_for(
+    product: Product,
+    model_code: &str,
+) -> anyhow::Result<RayuModelAccessDetail> {
+    let token = bearer_jwt_for(product).await?;
     let encoded = encode_model_code_segment(model_code);
     let url = format!("{}/me/model-access/{encoded}/cancel-request", api_base());
     post_json_with_jwt_refresh(
+        product,
         &url,
         &token,
         &serde_json::json!({}),
@@ -520,14 +572,25 @@ pub async fn cancel_model_access_request(
 /// needed) wins over the configured API key, keeping account billing and
 /// attribution unchanged for anyone who is signed in.
 pub async fn gateway_credential() -> Option<String> {
-    if let Some(token) = super::access_token().await {
+    gateway_credential_for(Product::current()).await
+}
+
+/// The Bearer value for `product`: `product`'s account JWT wins over the
+/// shared `RAYU_API_KEY`.
+pub async fn gateway_credential_for(product: Product) -> Option<String> {
+    if let Some(token) = super::access_token_for(product).await {
         return Some(token);
     }
     super::configured_api_key()
 }
 
-/// Whether any usable Rayu credential exists (usable account session or
-/// configured `RAYU_API_KEY` not known to be invalid or out of credits).
+/// Whether any usable Rayu credential exists for the running product.
 pub fn has_credentials() -> bool {
-    super::has_usable_session() || super::has_validated_api_key()
+    has_credentials_for(Product::current())
+}
+
+/// Whether any usable Rayu credential exists for `product` (its account
+/// session or a validated shared `RAYU_API_KEY`).
+pub fn has_credentials_for(product: Product) -> bool {
+    super::has_usable_session_for(product) || super::has_validated_api_key()
 }

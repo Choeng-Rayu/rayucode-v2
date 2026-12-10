@@ -212,6 +212,17 @@ impl Tool for EditTool {
         let _lock = super::file_lock::lock(&path).await;
         let before_mode = super::file_changes::read_unix_mode(&path);
         let content = tokio::fs::read_to_string(&path).await?;
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+            && super::notebook::is_valid_notebook_json(&content)
+            && notebook_edit_available_for_session(&ctx.session_id)
+        {
+            return Err(anyhow::anyhow!(
+                "File '{}' is a Jupyter notebook (.ipynb). Use the `notebook_edit` tool to edit notebook cells.",
+                params.file_path
+            ));
+        }
         let (new_content, applied) = apply_edits(&content, &edits, &params.file_path)?;
 
         tokio::fs::write(&path, &new_content).await?;
@@ -299,6 +310,20 @@ impl Tool for EditTool {
             ToolOutput::new(body).with_title(params.file_path.clone()),
             super::file_diff::unified(&params.file_path, &params.file_path, &content, &new_content),
         ))
+    }
+}
+
+/// Whether `notebook_edit` is enabled under the session's active tool policy.
+fn notebook_edit_available_for_session(session_id: &str) -> bool {
+    match super::session_tool_policy(session_id) {
+        None => true,
+        Some(policy) => {
+            let allowed = policy
+                .allowed_tools
+                .as_ref()
+                .is_none_or(|allowed| super::tool_name_is_allowed(allowed, "notebook_edit"));
+            allowed && !super::tool_name_is_disabled(&policy.disabled_tools, "notebook_edit")
+        }
     }
 }
 
@@ -763,5 +788,56 @@ mod tests {
         assert_eq!(end, 5, "Should clamp to last line");
         assert!(ctx.contains("line 3"), "Should include line 3");
         assert!(ctx.contains("line 5"), "Should include line 5");
+    }
+
+    #[tokio::test]
+    async fn edit_redirects_valid_ipynb_to_notebook_edit_but_allows_repairing_broken_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_nb = dir.path().join("valid.ipynb");
+        std::fs::write(
+            &valid_nb,
+            r#"{"cells":[{"cell_type":"code","source":["x = 1"],"metadata":{},"execution_count":null,"outputs":[]}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#,
+        )
+        .unwrap();
+
+        let broken_nb = dir.path().join("broken.ipynb");
+        std::fs::write(&broken_nb, r#"{"cells": [broken"#).unwrap();
+
+        let ctx = ToolContext {
+            session_id: "edit-ipynb-redirect-test".into(),
+            message_id: "m1".into(),
+            tool_call_id: "tc1".into(),
+            working_dir: Some(dir.path().to_path_buf()),
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: crate::tool::ToolExecutionMode::Direct,
+        };
+
+        let err = EditTool::new()
+            .execute(
+                json!({
+                    "file_path": "valid.ipynb",
+                    "old_string": "x = 1",
+                    "new_string": "x = 2"
+                }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("notebook_edit"), "{err}");
+
+        // Broken JSON notebook can still be repaired with `edit`.
+        EditTool::new()
+            .execute(
+                json!({
+                    "file_path": "broken.ipynb",
+                    "old_string": "broken",
+                    "new_string": "]}"
+                }),
+                ctx,
+            )
+            .await
+            .expect("broken ipynb should still be editable with edit");
     }
 }

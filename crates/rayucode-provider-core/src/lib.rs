@@ -189,6 +189,19 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// Bind this provider instance to a specific Rayu client product (`cli`,
+    /// `desktop`, `vscode`) on a shared multi-product daemon.
+    ///
+    /// Providers that maintain per-product auth/catalog state (such as `RayuProvider`
+    /// and `MultiProvider`) override this so each connection/session authenticates
+    /// and bills under its own product without mutating process-global state.
+    fn set_client_product(&self, _product: rayucode_core::product::Product) {}
+
+    /// Effective Rayu client product for this provider instance.
+    fn client_product(&self) -> rayucode_core::product::Product {
+        rayucode_core::product::Product::current()
+    }
+
     /// Bind this runtime to a saved OAuth account without changing the global login.
     /// Implementations must preserve the binding through credential refresh and forks.
     fn set_oauth_account(&self, label: Option<&str>) -> Result<()> {

@@ -495,6 +495,7 @@ async fn notify_auth_changed_emits_available_models_updated_after_provider_updat
         None,
         None,
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,
@@ -584,6 +585,7 @@ async fn notify_auth_changed_finishes_when_provider_work_finishes_without_deboun
         None,
         None,
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,
@@ -632,6 +634,7 @@ async fn newer_auth_refresh_supersedes_older_final_completion_for_the_same_sessi
         None,
         None,
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,
@@ -645,6 +648,7 @@ async fn newer_auth_refresh_supersedes_older_final_completion_for_the_same_sessi
         None,
         None,
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,
@@ -698,6 +702,7 @@ async fn notify_auth_changed_defers_busy_session_refresh_until_idle() {
         None,
         None,
         false,
+        rayucode_core::product::Product::current(),
         &current_provider,
         &current_provider,
         &sessions,
@@ -776,6 +781,7 @@ async fn notify_auth_changed_with_azure_hint_applies_runtime_model_without_compl
         Some("Azure OpenAI".to_string()),
         None,
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,
@@ -931,6 +937,7 @@ async fn notify_auth_changed_typed_cerebras_event_controls_user_visible_catalog_
         Some("openai".to_string()),
         Some(auth),
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,
@@ -1015,6 +1022,7 @@ async fn notify_auth_changed_switches_from_stale_model_to_matching_provider_rout
         Some("openai".to_string()),
         Some(auth),
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,
@@ -1106,6 +1114,7 @@ async fn onboarding_auth_refresh_prefers_global_gpt_5_6_route_over_fable() {
         Some("claude".to_string()),
         None,
         true,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,
@@ -1175,6 +1184,7 @@ async fn notify_auth_changed_does_not_override_manual_model_selected_during_refr
         None,
         Some(auth),
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,
@@ -1286,6 +1296,7 @@ async fn notify_auth_changed_switches_only_current_session_model() {
         Some("openai".to_string()),
         Some(auth),
         false,
+        rayucode_core::product::Product::current(),
         &current_provider,
         &current_provider,
         &sessions,
@@ -1344,6 +1355,115 @@ async fn notify_auth_changed_switches_only_current_session_model() {
         current_state.selected_model.read().unwrap().clone(),
         peer_state.selected_model.read().unwrap().clone(),
         *peer_state.logged_in.read().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn notify_auth_changed_for_rayu_scopes_refreshes_strictly_to_calling_product_sec6() {
+    struct ProductScopedRefreshProvider {
+        product: StdMutex<rayucode_core::product::Product>,
+        refreshes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for ProductScopedRefreshProvider {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[ToolDefinition],
+            _: &str,
+            _: Option<&str>,
+        ) -> anyhow::Result<EventStream> {
+            anyhow::bail!("unused")
+        }
+
+        fn name(&self) -> &str {
+            "rayu"
+        }
+
+        fn fork(&self) -> Arc<dyn Provider> {
+            Arc::new(Self {
+                product: StdMutex::new(self.client_product()),
+                refreshes: Arc::clone(&self.refreshes),
+            })
+        }
+
+        fn set_client_product(&self, product: rayucode_core::product::Product) {
+            *self.product.lock().unwrap_or_else(|e| e.into_inner()) = product;
+        }
+
+        fn client_product(&self) -> rayucode_core::product::Product {
+            *self.product.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn on_auth_changed(&self) {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let desktop_refreshes = Arc::new(AtomicUsize::new(0));
+    let vscode_refreshes = Arc::new(AtomicUsize::new(0));
+    let desktop_provider: Arc<dyn Provider> = Arc::new(ProductScopedRefreshProvider {
+        product: StdMutex::new(rayucode_core::product::Product::Desktop),
+        refreshes: Arc::clone(&desktop_refreshes),
+    });
+    let vscode_provider: Arc<dyn Provider> = Arc::new(ProductScopedRefreshProvider {
+        product: StdMutex::new(rayucode_core::product::Product::Vscode),
+        refreshes: Arc::clone(&vscode_refreshes),
+    });
+
+    let desktop_agent = Arc::new(Mutex::new(Agent::new(
+        Arc::clone(&desktop_provider),
+        Registry::empty(),
+    )));
+    let vscode_agent = Arc::new(Mutex::new(Agent::new(
+        Arc::clone(&vscode_provider),
+        Registry::empty(),
+    )));
+    let desktop_sid = desktop_agent.lock().await.session_id().to_string();
+    let vscode_sid = vscode_agent.lock().await.session_id().to_string();
+    let sessions: SessionAgents = Arc::new(
+        crate::server::session_manager::SessionManager::from_agents(HashMap::from([
+            (desktop_sid.clone(), Arc::clone(&desktop_agent)),
+            (vscode_sid, Arc::clone(&vscode_agent)),
+        ])),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    handle_notify_auth_changed(
+        501,
+        Some("rayu".to_string()),
+        None,
+        false,
+        rayucode_core::product::Product::Desktop,
+        &desktop_provider,
+        &desktop_provider,
+        &sessions,
+        desktop_sid.as_str(),
+        &desktop_agent,
+        &tx,
+    )
+    .await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while desktop_refreshes.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Drain Done event so spawned task finishes cleanly.
+        let _ = rx.recv().await;
+    })
+    .await
+    .expect("desktop refresh should complete");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    assert!(
+        desktop_refreshes.load(Ordering::SeqCst) >= 1,
+        "Desktop Rayu auth change must refresh Desktop session provider"
+    );
+    assert_eq!(
+        vscode_refreshes.load(Ordering::SeqCst),
+        0,
+        "SEC-6: Desktop Rayu auth change must NOT touch VS Code session provider"
     );
 }
 

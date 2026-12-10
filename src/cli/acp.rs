@@ -939,6 +939,7 @@ impl AcpRuntime {
                 provider: Some("rayu".to_string()),
                 auth: None,
                 prefer_strongest: false,
+                client_product: Some(crate::product::Product::current().as_str().to_string()),
             })
             .await
             .is_ok()
@@ -1761,6 +1762,7 @@ impl AcpRuntime {
                 allow_session_takeover: false,
                 terminal_env: crate::terminal_launch::snapshot_client_terminal_env(),
                 client_name,
+                client_product: Some(crate::product::Product::current().as_str().to_string()),
             })
             .await?;
         wait_for_done(&session, subscribe_id).await?;
@@ -1846,6 +1848,7 @@ impl AcpRuntime {
                 allow_session_takeover: false,
                 terminal_env: crate::terminal_launch::snapshot_client_terminal_env(),
                 client_name,
+                client_product: Some(crate::product::Product::current().as_str().to_string()),
             })
             .await?;
 
@@ -3098,7 +3101,7 @@ fn extract_tool_locations(raw_input: &Value, working_dir: Option<&Path>) -> Vec<
     let Some(obj) = raw_input.as_object() else {
         return Vec::new();
     };
-    let path_str = ["file_path", "path", "target_path"]
+    let path_str = ["file_path", "notebook_path", "path", "target_path"]
         .iter()
         .find_map(|key| obj.get(*key).and_then(Value::as_str))
         .map(str::trim)
@@ -3126,7 +3129,7 @@ fn extract_tool_diff(
     working_dir: Option<&Path>,
 ) -> Option<Value> {
     let obj = raw_input.as_object()?;
-    let path_str = ["file_path", "path", "target_path"]
+    let path_str = ["file_path", "notebook_path", "path", "target_path"]
         .iter()
         .find_map(|key| obj.get(*key).and_then(Value::as_str))
         .map(str::trim)
@@ -3512,6 +3515,7 @@ fn tool_title(name: &str) -> String {
         "read" => "Reading file".to_string(),
         "write" => "Writing file".to_string(),
         "edit" | "multiedit" | "patch" | "apply_patch" | "replace" => "Editing files".to_string(),
+        "notebook_edit" | "NotebookEdit" => "Editing notebook".to_string(),
         "agentgrep" | "grep" | "glob" | "ls" => "Searching workspace".to_string(),
         "webfetch" | "websearch" => "Fetching web content".to_string(),
         "todo" | "todo_write" | "todowrite" => "Updating plan".to_string(),
@@ -3522,7 +3526,8 @@ fn tool_title(name: &str) -> String {
 pub(crate) fn tool_kind(name: &str) -> &'static str {
     match name {
         "read" => "read",
-        "write" | "edit" | "multiedit" | "patch" | "apply_patch" | "replace" => "edit",
+        "write" | "edit" | "multiedit" | "patch" | "apply_patch" | "notebook_edit"
+        | "NotebookEdit" | "replace" => "edit",
         "rm" | "delete" | "remove" => "delete",
         "mv" | "move" | "rename" => "move",
         "bash" | "bg" | "selfdev" => "execute",

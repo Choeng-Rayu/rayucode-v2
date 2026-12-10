@@ -112,8 +112,9 @@ rayucode-tool-types = { path = "../rayucode-tool-types" }
 rayucode-side-panel-types = { path = "../rayucode-side-panel-types" }
 rayucode-applet-types = { path = "../rayucode-applet-types" }
 
-# Gzip/deflate and zstd decoding (provider import helpers, Codex .jsonl.zst rollouts, browser extension unzip)
+# Gzip/deflate and zstd decoding (provider import helpers, Codex .jsonl.zst rollouts, browser extension unzip, skill pack installer)
 flate2 = "1"
+tar = "0.4"
 zstd = { version = "0.14", default-features = false }
 tempfile = "3"
 

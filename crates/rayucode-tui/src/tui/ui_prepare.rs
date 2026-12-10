@@ -1768,6 +1768,7 @@ fn render_message_into(
                     let file_path = tc
                         .input
                         .get("file_path")
+                        .or_else(|| tc.input.get("notebook_path"))
                         .and_then(|v| v.as_str())
                         .map(str::to_string)
                         .or_else(|| {

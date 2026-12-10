@@ -633,6 +633,26 @@ pub enum ApiEvent {
         display_title: String,
     },
 
+    /// Another UI attached to the same live session sent a user prompt (v1.21).
+    PeerUserMessage {
+        session_id: String,
+        content: String,
+        /// Canonical product of the peer UI that sent the prompt (`"cli"`,
+        /// `"desktop"`, `"vscode"`), when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product: Option<String>,
+    },
+
+    /// Reply to `UpgradeRuntime` (v1.21).
+    UpgradeRuntimeResult {
+        /// `"upgrading"`, `"busy"`, `"unchanged"`, `"invalid"`, `"unsupported"`,
+        /// or `"failed"`.
+        status: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
+
     /// Forward-compatibility catch-all: clients must skip this silently.
     #[serde(other)]
     Unknown,
@@ -658,6 +678,11 @@ pub struct SessionInfo {
     /// False when unavailable from an older daemon.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub user_connected: bool,
+    /// Canonical products currently attached to this live session (`"cli"`,
+    /// `"desktop"`, `"vscode"`). Empty when no interactive UI is attached or
+    /// when talking to a pre-v1.21 daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_products: Vec<String>,
     /// Cumulative built-in file-tool changes. Absent when unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_stats: Option<crate::SessionEditStats>,

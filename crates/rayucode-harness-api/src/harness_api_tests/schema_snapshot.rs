@@ -261,6 +261,7 @@ fn request_roundtrip() {
             min_version: 1,
             max_version: 1,
             client: "test/0".into(),
+            product: None,
             supports_user_response: false,
             supports_user_questions: false,
             supports_permissions: false,
@@ -904,6 +905,7 @@ fn permission_mode_and_permission_frames_wire_shapes_and_aliases() {
             min_version: 1,
             max_version: 1,
             client: "desktop/1".into(),
+            product: None,
             supports_user_response: false,
             supports_user_questions: false,
             supports_permissions: true,
@@ -1541,7 +1543,7 @@ fn v1_19_model_route_picker_presentation_is_additive() {
 
 #[test]
 fn v1_20_history_pagination_and_force_refresh_are_additive() {
-    assert_eq!(API_VERSION_MINOR, 20);
+    assert!(API_VERSION_MINOR >= 20);
     assert_eq!(crate::HISTORY_PAGINATION_CAPABILITY, "history_pagination");
     assert_eq!(
         crate::PERSISTENT_CONTROL_STREAM_CAPABILITY,
@@ -1639,5 +1641,130 @@ fn v1_20_history_pagination_and_force_refresh_are_additive() {
     assert_eq!(
         serde_json::from_value::<ClientFrame>(force_wire).unwrap(),
         force_list
+    );
+}
+
+#[test]
+fn shared_engine_v1_21_wire_shapes_and_legacy_compat() {
+    assert!(API_VERSION_MINOR >= 21);
+    assert_eq!(SHARED_DAEMON_CAPABILITY, "shared_daemon_v1");
+    assert_eq!(MULTI_PRODUCT_SESSIONS_CAPABILITY, "multi_product_sessions");
+    assert_eq!(UPGRADE_RUNTIME_CAPABILITY, "upgrade_runtime_v1");
+
+    // Legacy hello omits product and decodes to None.
+    let legacy_hello: ClientFrame = serde_json::from_str(
+        r#"{"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"client":"legacy/1"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        legacy_hello.request,
+        ApiRequest::Hello { product: None, .. }
+    ));
+    assert!(
+        serde_json::to_value(&legacy_hello)
+            .unwrap()
+            .get("product")
+            .is_none()
+    );
+
+    // Modern hello carries product.
+    let product_hello = ClientFrame::new(
+        2,
+        ApiRequest::Hello {
+            min_version: 1,
+            max_version: 1,
+            client: "desktop/1".into(),
+            product: Some("desktop".into()),
+            supports_user_response: false,
+            supports_user_questions: false,
+            supports_permissions: true,
+        },
+    );
+    let hello_wire = serde_json::to_value(&product_hello).unwrap();
+    assert_eq!(hello_wire["product"], "desktop");
+    assert_eq!(
+        serde_json::from_value::<ClientFrame>(hello_wire).unwrap(),
+        product_hello
+    );
+
+    // UpgradeRuntime request & UpgradeRuntimeResult event roundtrip.
+    let upgrade_req = ClientFrame::new(
+        3,
+        ApiRequest::UpgradeRuntime {
+            candidate: "/home/user/.rayu/builds/versions/0.70.0/rayu".into(),
+        },
+    );
+    let upgrade_wire = serde_json::to_value(&upgrade_req).unwrap();
+    assert_eq!(upgrade_wire["req"], "upgrade_runtime");
+    assert_eq!(
+        serde_json::from_value::<ClientFrame>(upgrade_wire).unwrap(),
+        upgrade_req
+    );
+
+    let upgrade_res = ServerFrame::reply(
+        3,
+        ApiEvent::UpgradeRuntimeResult {
+            status: "upgrading".into(),
+            message: "reloading to 0.70.0".into(),
+            version: Some("0.70.0".into()),
+        },
+    );
+    let upgrade_res_wire = serde_json::to_value(&upgrade_res).unwrap();
+    assert_eq!(upgrade_res_wire["ev"], "upgrade_runtime_result");
+    assert_eq!(upgrade_res_wire["status"], "upgrading");
+    assert_eq!(upgrade_res_wire["version"], "0.70.0");
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(upgrade_res_wire).unwrap(),
+        upgrade_res
+    );
+
+    // PeerUserMessage event roundtrip + legacy compat without product.
+    let legacy_peer: ServerFrame = serde_json::from_str(
+        r#"{"v":1,"ev":"peer_user_message","session_id":"s1","content":"hello"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_peer.event,
+        ApiEvent::PeerUserMessage {
+            session_id: "s1".into(),
+            content: "hello".into(),
+            product: None,
+        }
+    );
+    let peer_ev = ServerFrame::event(ApiEvent::PeerUserMessage {
+        session_id: "s1".into(),
+        content: "hello from vscode".into(),
+        product: Some("vscode".into()),
+    });
+    let peer_wire = serde_json::to_value(&peer_ev).unwrap();
+    assert_eq!(peer_wire["ev"], "peer_user_message");
+    assert_eq!(peer_wire["product"], "vscode");
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(peer_wire).unwrap(),
+        peer_ev
+    );
+
+    // SessionInfo active_products is omitted when empty and preserved when populated.
+    let empty_info: SessionInfo = serde_json::from_value(serde_json::json!({
+        "session_id": "s1",
+        "status": "idle"
+    }))
+    .unwrap();
+    assert!(empty_info.active_products.is_empty());
+    let empty_wire = serde_json::to_value(&empty_info).unwrap();
+    assert!(empty_wire.get("active_products").is_none());
+
+    let populated_info = SessionInfo {
+        active_products: vec!["desktop".into(), "vscode".into()],
+        ..empty_info
+    };
+    let pop_wire = serde_json::to_value(&populated_info).unwrap();
+    assert_eq!(
+        pop_wire["active_products"],
+        serde_json::json!(["desktop", "vscode"])
+    );
+    assert_eq!(
+        serde_json::from_value::<SessionInfo>(pop_wire).unwrap(),
+        populated_info
     );
 }

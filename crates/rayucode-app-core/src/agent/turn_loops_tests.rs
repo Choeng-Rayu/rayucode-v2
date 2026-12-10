@@ -121,6 +121,7 @@ fn parallel_safe_read_only_classifier_excludes_mutating_and_stateful_tools() {
         "edit",
         "write",
         "apply_patch",
+        "notebook_edit",
         "bash",
         "todo",
         "memory",

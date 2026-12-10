@@ -101,6 +101,30 @@ export function transportEndpoint(socketPath: string): string {
 }
 
 /**
+ * Canonical shared runtime directory holding the unified daemon and API
+ * sockets across CLI, Desktop, and VS Code (v1.21+). `RAYU_RUNTIME_DIR` wins
+ * verbatim.
+ */
+export function sharedRuntimeDir(): string {
+  const explicit = process.env.RAYU_RUNTIME_DIR;
+  if (explicit) return explicit;
+  return baseRuntimeDir();
+}
+
+/**
+ * Path of the unified shared harness API socket across CLI, Desktop, and
+ * VS Code. `RAYU_API_SOCKET` overrides.
+ */
+export function sharedApiSocketPath(): string {
+  return process.env.RAYU_API_SOCKET ?? path.join(sharedRuntimeDir(), "rayu-api.sock");
+}
+
+/** Path of the unified shared internal daemon socket. `RAYU_SOCKET` overrides. */
+export function sharedLegacySocketPath(): string {
+  return process.env.RAYU_SOCKET ?? path.join(sharedRuntimeDir(), "rayu.sock");
+}
+
+/**
  * Path of the versioned harness API socket for `product` (default:
  * `RAYU_PRODUCT`, else the CLI). `RAYU_API_SOCKET` overrides.
  */

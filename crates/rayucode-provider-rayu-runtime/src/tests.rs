@@ -1671,3 +1671,131 @@ async fn gateway_headers_honor_client_product_and_401_refresh_distinguishes_outa
     assert!(!rayucode_base::rayu::has_usable_session());
     assert_eq!(server3.join().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn shared_daemon_forks_isolate_product_tokens_headers_and_catalogs() {
+    let test = test_env();
+    let write_user = |product: rayucode_core::product::Product, id: i64, token: &str| {
+        rayucode_base::rayu::write_session_for(
+            product,
+            &rayucode_base::rayu::RayuSession {
+                access_token: token.into(),
+                refresh_token: format!("refresh-{id}"),
+                expires_at: now_ms() + 3_600_000,
+                user: rayucode_base::rayu::RayuSessionUser {
+                    id,
+                    email: Some(format!("user{id}@example.invalid")),
+                    display_name: None,
+                    avatar_url: None,
+                    role: "user".into(),
+                },
+            },
+        )
+        .unwrap();
+    };
+    write_user(rayucode_core::product::Product::Desktop, 101, "jwt-desktop-101");
+    write_user(rayucode_core::product::Product::Vscode, 202, "jwt-vscode-202");
+
+    // Mock 2 entitlements fetches + 2 gateway completions (Desktop then VS Code).
+    let (addr, server) = spawn_mock_with_headers(vec![
+        (
+            "200 OK",
+            "",
+            r#"{"allowedModels":[{"code":"desktop-pro-model","label":"Desktop Pro"}]}"#.to_string(),
+        ),
+        (
+            "200 OK",
+            "",
+            r#"{"allowedModels":[{"code":"vscode-lite-model","label":"VS Code Lite"}]}"#
+                .to_string(),
+        ),
+        ("200 OK", "", complete_sse("desktop ok")),
+        ("200 OK", "", complete_sse("vscode ok")),
+    ]);
+    test.env.set("RAYU_API_URL", format!("http://{addr}"));
+    test.env.set("RAYU_GATEWAY_URL", format!("http://{addr}"));
+
+    let root = RayuProvider::new();
+    let desktop = root.fork();
+    let vscode = root.fork();
+    let cli = root.fork();
+    desktop.set_client_product(rayucode_core::product::Product::Desktop);
+    vscode.set_client_product(rayucode_core::product::Product::Vscode);
+    cli.set_client_product(rayucode_core::product::Product::Cli);
+
+    assert_ne!(
+        desktop.catalog_sharing_identity(),
+        vscode.catalog_sharing_identity()
+    );
+    assert_ne!(
+        desktop.catalog_sharing_identity(),
+        cli.catalog_sharing_identity()
+    );
+
+    desktop.prefetch_models().await.unwrap();
+    vscode.prefetch_models().await.unwrap();
+    assert_eq!(desktop.available_models_display(), vec!["desktop-pro-model"]);
+    assert_eq!(vscode.available_models_display(), vec!["vscode-lite-model"]);
+    assert!(cli.available_models_display().is_empty());
+
+    // Stream completions from both forked handles sharing the same Arc<CatalogCache>.
+    let d_stream = desktop
+        .complete(&user_message("hi desktop"), &[], "", None)
+        .await
+        .unwrap();
+    let d_events: Vec<StreamEvent> = d_stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(text_after_rollback(&d_events), "desktop ok");
+
+    let v_stream = vscode
+        .complete(&user_message("hi vscode"), &[], "", None)
+        .await
+        .unwrap();
+    let v_events: Vec<StreamEvent> = v_stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(text_after_rollback(&v_events), "vscode ok");
+
+    // Signed-out CLI must fail without inheriting Desktop or VS Code tokens.
+    let cli_err = cli
+        .complete(&user_message("hi cli"), &[], "", None)
+        .await
+        .err()
+        .expect("signed-out CLI must fail");
+    assert!(
+        cli_err.to_string().contains("No Rayu") || cli_err.to_string().contains("No Rayu models"),
+        "{cli_err}"
+    );
+
+    let captured = server.join().unwrap();
+    assert_eq!(captured.len(), 4);
+    assert_eq!(
+        captured[0].header("authorization"),
+        Some("Bearer jwt-desktop-101")
+    );
+    assert_eq!(
+        captured[1].header("authorization"),
+        Some("Bearer jwt-vscode-202")
+    );
+    assert_eq!(
+        captured[2].header("authorization"),
+        Some("Bearer jwt-desktop-101")
+    );
+    assert_eq!(captured[2].header("x-rayu-client"), Some("studio"));
+    assert_eq!(
+        captured[3].header("authorization"),
+        Some("Bearer jwt-vscode-202")
+    );
+    assert_eq!(captured[3].header("x-rayu-client"), Some("rayucode"));
+
+    // Invalidating Desktop's catalog on logout must leave VS Code's memory catalog intact.
+    desktop.on_auth_changed();
+    assert_eq!(vscode.available_models_display(), vec!["vscode-lite-model"]);
+}

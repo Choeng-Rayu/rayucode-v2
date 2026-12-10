@@ -431,12 +431,33 @@ pub(super) async fn handle_lightweight_control_request(
             .await;
         }
         Request::NotifyAuthChanged {
-            id, provider, auth, ..
+            id,
+            provider,
+            auth,
+            client_product,
+            ..
         } => {
+            let resolved_product = match client_product.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => rayucode_core::product::Product::current(),
+                Some(raw) => match rayucode_core::product::Product::parse(raw) {
+                    Some(product) => product,
+                    None => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: format!("Invalid client_product '{raw}'"),
+                            retry_after_secs: None,
+                        });
+                        drop(client_event_tx);
+                        let _ = event_handle.await;
+                        return Ok(());
+                    }
+                },
+            };
             super::provider_control::handle_unbound_notify_auth_changed(
                 id,
                 provider,
                 auth,
+                resolved_product,
                 provider_template,
                 sessions,
                 &client_event_tx,
@@ -1182,7 +1203,28 @@ pub(super) async fn handle_lightweight_control_request(
         Request::CancelBackgroundTask { id, task_id } => {
             handle_cancel_background_task(id, task_id, &client_event_tx).await;
         }
-        Request::GlobalRuntimeCommand { id, command, args } => {
+        Request::GlobalRuntimeCommand {
+            id,
+            command,
+            args,
+            client_product,
+        } => {
+            let resolved_product = match client_product.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => rayucode_core::product::Product::current(),
+                Some(raw) => match rayucode_core::product::Product::parse(raw) {
+                    Some(product) => product,
+                    None => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: format!("Invalid client_product '{raw}'"),
+                            retry_after_secs: None,
+                        });
+                        drop(client_event_tx);
+                        let _ = event_handle.await;
+                        return Ok(());
+                    }
+                },
+            };
             let swarm_ctx = super::runtime_commands::SwarmControlContext {
                 sessions,
                 global_session_id,
@@ -1202,10 +1244,11 @@ pub(super) async fn handle_lightweight_control_request(
                 client_connections,
                 swarm_mutation_runtime,
             };
-            super::runtime_commands::handle_global_runtime_command(
+            super::runtime_commands::handle_global_runtime_command_for(
                 id,
                 &command,
                 &args,
+                resolved_product,
                 &swarm_ctx,
                 &client_event_tx,
             )

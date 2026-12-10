@@ -1,5 +1,6 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 struct TestHome(Option<std::ffi::OsString>, tempfile::TempDir);
 impl TestHome {
@@ -137,25 +138,34 @@ fn busy_agent_checkpoint_never_waits_and_idle_index_stays_reserved() {
         });
 }
 
-fn candidate() -> (tempfile::TempDir, PathBuf, FileIdentity) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("rayu");
+fn candidate_in_home(version: &str) -> (TestHome, PathBuf, VerifiedUpgradeCandidate) {
+    let home = TestHome::new();
+    let builds = home.1.path().join("builds");
+    let versions_dir = builds.join("versions");
+    let ver_dir = versions_dir.join(version);
+    std::fs::create_dir_all(&ver_dir).unwrap();
+    let path = ver_dir.join("rayu");
     std::fs::write(&path, b"\x7fELFfixture").unwrap();
+    std::fs::set_permissions(&builds, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&versions_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&ver_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let (path, metadata) = validate_path(&path).unwrap();
-    (dir, path, metadata)
+    rayucode_build_support::write_version_sha256_manifest(&ver_dir, &path).unwrap();
+    let verified = validate_path(&path).unwrap();
+    (home, path, verified)
 }
 
 #[test]
 fn idle_upgrade_reserves_explicit_candidate_and_blocks_racing_turn() {
-    let (_dir, path, metadata) = candidate();
+    let _env = crate::storage::lock_test_env();
+    let (_home, path, verified) = candidate_in_home("1.2.4");
     let gate = ActivityGate::default();
     let UpgradeDecision::Ready(prepared) =
-        reserve_upgrade(path.clone(), metadata, "1.2.4", "1.2.3", &gate).unwrap()
+        reserve_upgrade(verified, "1.2.4", "1.2.3", &gate).unwrap()
     else {
         panic!("expected idle upgrade")
     };
-    assert_eq!(prepared.path, path);
+    assert_eq!(prepared.path(), path.canonicalize().unwrap());
     assert!(gate.try_enter().is_err());
     assert!(gate.try_idle().is_none());
     drop(prepared); // An exec failure releases the reservation, not the daemon.
@@ -164,10 +174,11 @@ fn idle_upgrade_reserves_explicit_candidate_and_blocks_racing_turn() {
 
 #[test]
 fn changed_candidate_after_progress_refuses_exec_and_releases_idle_gate() {
-    let (_dir, path, metadata) = candidate();
+    let _env = crate::storage::lock_test_env();
+    let (_home, path, verified) = candidate_in_home("1.2.4");
     let gate = ActivityGate::default();
     let UpgradeDecision::Ready(prepared) =
-        reserve_upgrade(path.clone(), metadata, "1.2.4", "1.2.3", &gate).unwrap()
+        reserve_upgrade(verified, "1.2.4", "1.2.3", &gate).unwrap()
     else {
         panic!("expected idle upgrade")
     };
@@ -181,10 +192,11 @@ fn changed_candidate_after_progress_refuses_exec_and_releases_idle_gate() {
 
 #[test]
 fn failed_exec_releases_publication_fence_without_reentrant_logging() {
-    let (_dir, path, metadata) = candidate();
+    let _env = crate::storage::lock_test_env();
+    let (_home, _path, verified) = candidate_in_home("1.2.4");
     let gate = ActivityGate::default();
     let UpgradeDecision::Ready(prepared) =
-        reserve_upgrade(path, metadata, "1.2.4", "1.2.3", &gate).unwrap()
+        reserve_upgrade(verified, "1.2.4", "1.2.3", &gate).unwrap()
     else {
         panic!("expected idle upgrade")
     };
@@ -202,19 +214,20 @@ fn failed_exec_releases_publication_fence_without_reentrant_logging() {
 
 #[test]
 fn active_turn_or_tool_refuses_upgrade_without_firing_cancel() {
-    let (_dir, path, metadata) = candidate();
+    let _env = crate::storage::lock_test_env();
+    let (_home, _path, verified) = candidate_in_home("2.0.0");
     let gate = ActivityGate::default();
     let signal = rayucode_agent_runtime::InterruptSignal::new();
     let turn = gate.try_enter().unwrap();
     let tool = gate.try_enter().unwrap();
     assert!(matches!(
-        reserve_upgrade(path.clone(), metadata.clone(), "2.0.0", "1.0.0", &gate).unwrap(),
+        reserve_upgrade(verified.clone(), "2.0.0", "1.0.0", &gate).unwrap(),
         UpgradeDecision::Busy
     ));
     assert!(!signal.is_set());
     drop(turn);
     assert!(matches!(
-        reserve_upgrade(path, metadata, "2.0.0", "1.0.0", &gate).unwrap(),
+        reserve_upgrade(verified, "2.0.0", "1.0.0", &gate).unwrap(),
         UpgradeDecision::Busy
     ));
     assert!(!signal.is_set());
@@ -224,43 +237,64 @@ fn active_turn_or_tool_refuses_upgrade_without_firing_cancel() {
 
 #[test]
 fn no_downgrade_or_same_version_reload_even_when_candidate_has_new_mtime() {
-    let (_dir, path, metadata) = candidate();
+    let _env = crate::storage::lock_test_env();
+    let (_home, _path, verified) = candidate_in_home("1.2.3");
     let gate = ActivityGate::default();
     for version in ["0.99.99", "1.2.3"] {
         assert!(matches!(
-            reserve_upgrade(path.clone(), metadata.clone(), version, "1.2.3", &gate).unwrap(),
+            reserve_upgrade(verified.clone(), version, "1.2.3", &gate).unwrap(),
             UpgradeDecision::Unchanged
         ));
         assert!(gate.try_enter().is_ok());
     }
     for version in ["garbage", "1.2", "1.2.3.4", "1.2.3-dev"] {
-        assert!(reserve_upgrade(path.clone(), metadata.clone(), version, "1.2.3", &gate).is_err());
+        assert!(reserve_upgrade(verified.clone(), version, "1.2.3", &gate).is_err());
     }
 }
 
 #[test]
 fn rejects_invalid_candidate_paths_scripts_permissions_and_changes() {
-    let (dir, path, metadata) = candidate();
+    let _env = crate::storage::lock_test_env();
+    let (home, path, verified) = candidate_in_home("2.0.0");
     assert!(validate_path(Path::new("rayu")).is_err());
-    assert!(validate_path(dir.path()).is_err());
-    assert!(validate_path(&dir.path().join("missing")).is_err());
+    assert!(validate_path(home.1.path()).is_err());
+    assert!(validate_path(&home.1.path().join("missing")).is_err());
     std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
     assert!(validate_path(&path).is_err());
-    assert!(
-        reserve_upgrade(
-            path.clone(),
-            metadata,
-            "2.0.0",
-            "1.0.0",
-            &ActivityGate::default()
-        )
-        .is_err()
-    );
+    assert!(reserve_upgrade(verified, "2.0.0", "1.0.0", &ActivityGate::default()).is_err());
     std::fs::write(&path, b"\x7fELFfixture").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
     assert!(validate_path(&path).is_err());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(validate_path(&path).is_err());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn sec1_rejects_arbitrary_path_and_sha_mismatch_without_executing_candidate() {
+    let _env = crate::storage::lock_test_env();
+    let (_home, path, _verified) = candidate_in_home("9.9.9");
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("executed.sentinel");
+    let evil_script = outside.path().join("rayu");
+    std::fs::write(
+        &evil_script,
+        format!("#!/bin/sh\ntouch {}\nexit 0\n", sentinel.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&evil_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Even if passed directly to prepare_upgrade, outside path is rejected BEFORE probe_version.
+    assert!(prepare_upgrade(&evil_script).await.is_err());
+    assert!(
+        !sentinel.exists(),
+        "SEC-1: arbitrary candidate outside managed store must NEVER be executed"
+    );
+
+    // SHA-256 mismatch inside managed store is also rejected before probe_version.
+    let manifest = path.parent().unwrap().join(rayucode_build_support::MANAGED_SHA256_FILENAME);
+    std::fs::write(&manifest, format!("{}  rayu\n", "f".repeat(64))).unwrap();
+    assert!(prepare_upgrade(&path).await.is_err());
 }
 
 #[tokio::test]

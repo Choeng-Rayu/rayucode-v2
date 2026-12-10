@@ -290,4 +290,40 @@ describe("SessionSocketPool", () => {
     expect(b.client).not.toBe(sharedCandidate);
     expect(b.client.id).toBe("fresh-1");
   });
+
+  it("marks a session active on peer_user_message so mirrored peer turns are protected from eviction", async () => {
+    let counter = 0;
+    const emitted: HarnessFrameLike[] = [];
+    const pool = new SessionSocketPool<MockSessionClient>({
+      maxIdleClients: 1,
+      dialClient: async () => new MockSessionClient(`sock-${++counter}`),
+      onFrame: (frame) => emitted.push(frame),
+    });
+
+    const mirrored = await pool.acquireForSession("sess-mirror");
+    pool.register("sess-mirror", mirrored.client);
+    mirrored.client.emitFrame({
+      ev: "peer_user_message",
+      content: "hello from CLI",
+      product: "cli",
+    });
+
+    expect(pool.getActiveTurnSessionIds()).toEqual(["sess-mirror"]);
+    expect(emitted.at(-1)).toEqual({
+      ev: "peer_user_message",
+      content: "hello from CLI",
+      product: "cli",
+      session_id: "sess-mirror",
+    });
+
+    // Opening another session must NOT evict sess-mirror while peer turn is active.
+    const other = await pool.acquireForSession("sess-other");
+    pool.register("sess-other", other.client);
+    pool.setFocusedSession("sess-other");
+    expect(mirrored.client.closed).toBe(false);
+
+    mirrored.client.emitFrame({ ev: "turn_done" });
+    expect(pool.getActiveTurnSessionIds()).toEqual([]);
+    expect(mirrored.client.closed).toBe(true);
+  });
 });

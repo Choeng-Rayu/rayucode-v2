@@ -162,8 +162,35 @@ struct ProcessingMessage {
     active_skill: Option<String>,
     /// Retry on the next pool account after a usage limit (API clients).
     server_failover: bool,
+    client_product: rayucode_core::product::Product,
     question_client: Option<Arc<crate::tool::ask_user_question::QuestionConnection>>,
     permission_client: Option<Arc<crate::tool::permission_gate::PermissionConnection>>,
+}
+
+/// Strictly validate an optional wire `client_product` identifier (`SEC-8`).
+/// Empty/missing values mean "inherit current connection/daemon product"; any
+/// non-empty unrecognized value is rejected cleanly.
+fn parse_wire_client_product(
+    raw: Option<&str>,
+) -> std::result::Result<Option<rayucode_core::product::Product>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    rayucode_core::product::Product::parse(raw)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid client_product '{raw}'. Expected one of: cli, desktop, vscode."))
+}
+
+fn initial_request_client_product_raw(request: &Request) -> Option<&str> {
+    match request {
+        Request::Subscribe { client_product, .. }
+        | Request::ResumeSession { client_product, .. }
+        | Request::RefreshModels { client_product, .. }
+        | Request::NotifyAuthChanged { client_product, .. }
+        | Request::RuntimeCommand { client_product, .. }
+        | Request::GlobalRuntimeCommand { client_product, .. } => client_product.as_deref(),
+        _ => None,
+    }
 }
 
 // A client request ID is not a turn identity: clients can reuse it after cancel.
@@ -977,6 +1004,29 @@ pub(super) async fn handle_client(
             }
         };
     let mut active_terminal_env = initial_subscribe_terminal_env(&initial_request);
+    let mut client_product =
+        match parse_wire_client_product(initial_request_client_product_raw(&initial_request)) {
+            Ok(product) => product.unwrap_or_else(rayucode_core::product::Product::current),
+            Err(message) => {
+                write_direct_event(
+                    &writer,
+                    &ServerEvent::Error {
+                        id: initial_request.id(),
+                        message,
+                        retry_after_secs: None,
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+    let initial_is_telegram_client = matches!(
+        &initial_request,
+        Request::Subscribe {
+            client_name: Some(name),
+            ..
+        } if name == "rayu-telegram"
+    );
 
     // Per-client state
     let mut client_is_processing = false;
@@ -1017,6 +1067,7 @@ pub(super) async fn handle_client(
     } else {
         provider_template.fork_for_new_session()
     };
+    provider.set_client_product(client_product);
     let provider_fork_ms = client_start.elapsed().as_millis();
     let t0 = std::time::Instant::now();
     let registry = Registry::new(provider.clone()).await;
@@ -1077,6 +1128,8 @@ pub(super) async fn handle_client(
                 session_id: client_session_id.clone(),
                 client_instance_id: None,
                 debug_client_id: None,
+                product: client_product,
+                is_transient_observer: initial_is_telegram_client,
                 connected_at,
                 last_seen: connected_at,
                 is_processing: false,
@@ -1863,12 +1916,23 @@ pub(super) async fn handle_client(
         // Reject unauthenticated or unready interactive turns BEFORE sending Ack
         // so clients never observe a bogus MessageAccepted when no provider can
         // run the turn (D5).
-        if let Request::Message { id, no_reply: false, .. } = &request {
+        if let Request::Message {
+            id,
+            no_reply: false,
+            system_reminder,
+            ..
+        } = &request
+        {
             if server_reload_starting() {
                 let _ = client_event_tx.send(ServerEvent::Reloading { new_socket: None });
                 continue;
             }
-            if crate::rayu::auth_gate_active() {
+            let effective_auth_product = if crate::telegram_remote::is_ticket(system_reminder) {
+                crate::telegram_remote::linked_turn_product().unwrap_or(client_product)
+            } else {
+                client_product
+            };
+            if crate::rayu::auth_gate_active_for(effective_auth_product) {
                 let _ = client_event_tx.send(ServerEvent::Error {
                     id: *id,
                     message: crate::rayu::auth_gate_error_message().to_string(),
@@ -1878,8 +1942,15 @@ pub(super) async fn handle_client(
             }
             let readiness_err = session_control
                 .provider_handle()
+                .filter(|handle| handle.client_product() == effective_auth_product)
                 .and_then(|handle| handle.turn_readiness_error())
-                .or_else(|| provider.turn_readiness_error());
+                .or_else(|| {
+                    if provider.client_product() == effective_auth_product {
+                        provider.turn_readiness_error()
+                    } else {
+                        None
+                    }
+                });
             if let Some(message) = readiness_err {
                 let _ = client_event_tx.send(ServerEvent::Error {
                     id: *id,
@@ -2037,6 +2108,7 @@ pub(super) async fn handle_client(
                         system_reminder,
                         active_skill,
                         server_failover: supports_server_failover,
+                        client_product,
                         question_client: supports_user_questions.then(|| question_client.clone()),
                         permission_client: Some(permission_client.clone()),
                     },
@@ -2086,6 +2158,8 @@ pub(super) async fn handle_client(
                         &client_connection_id,
                         ServerEvent::PeerUserMessage {
                             content: peer_content,
+                            product: (!is_telegram_turn)
+                                .then(|| client_product.as_str().to_string()),
                         },
                     )
                     .await;
@@ -2170,6 +2244,7 @@ pub(super) async fn handle_client(
                             system_reminder: None,
                             active_skill: None,
                             server_failover: supports_server_failover,
+                            client_product,
                             question_client: supports_user_questions.then(|| question_client.clone()),
                             permission_client: Some(permission_client.clone()),
                         },
@@ -2695,8 +2770,24 @@ pub(super) async fn handle_client(
                 continue_on_disconnect: requested_continuation,
                 terminal_env,
                 client_name,
+                client_product: requested_client_product,
             } => {
                 let is_telegram_client = client_name.as_deref() == Some("rayu-telegram");
+                match parse_wire_client_product(requested_client_product.as_deref()) {
+                    Ok(Some(parsed_product)) => {
+                        client_product = parsed_product;
+                        provider.set_client_product(client_product);
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message,
+                            retry_after_secs: None,
+                        });
+                        continue;
+                    }
+                }
                 if let Err(message) =
                     validated_subscribe_working_dir(
                         subscribe_working_dir.as_deref(), requested_continuation,
@@ -2744,6 +2835,8 @@ pub(super) async fn handle_client(
                     if let Some(info) = connections.get_mut(&client_connection_id) {
                         info.client_instance_id = client_instance_id.clone();
                         info.terminal_env = active_terminal_env.clone();
+                        info.product = client_product;
+                        info.is_transient_observer = is_telegram_client;
                     }
                 }
                 if let Some(target_session_id) = target_session_id {
@@ -2808,6 +2901,19 @@ pub(super) async fn handle_client(
                         )
                         .await;
                         if client_session_id == target_session_id {
+                            let prev_unrecorded_effective =
+                                if crate::tool::permission_modes::mode(&client_session_id).is_none()
+                                    && crate::tool::permission_modes::has_live_prompter(
+                                        &client_session_id,
+                                    )
+                                {
+                                    Some(crate::tool::permission_modes::most_restrictive_attached_mode(
+                                        &client_session_id,
+                                        crate::protocol::PermissionMode::FullManage,
+                                    ))
+                                } else {
+                                    None
+                                };
                             if client_session_id != pre_resume_session_id {
                                 crate::tool::permission_modes::register_prompter(
                                     &client_session_id,
@@ -2861,11 +2967,11 @@ pub(super) async fn handle_client(
                                 &soft_interrupt_queues,
                             )
                             .await;
-                            if supports_permissions
-                                && let Some(recorded_mode) =
-                                    crate::tool::permission_modes::mode(&client_session_id)
-                            {
-                                if recorded_mode == crate::protocol::PermissionMode::Orchestrator {
+                            if supports_permissions {
+                                let recorded_mode =
+                                    crate::tool::permission_modes::mode(&client_session_id);
+                                let effective_mode = permission_client.mode_for(&client_session_id);
+                                if effective_mode == crate::protocol::PermissionMode::Orchestrator {
                                     swarm_enabled = true;
                                     let _ = ensure_orchestrator_swarm_enrollment(
                                         &client_session_id,
@@ -2876,10 +2982,30 @@ pub(super) async fn handle_client(
                                     )
                                     .await;
                                 }
-                                let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
-                                    session_id: client_session_id.clone(),
-                                    mode: recorded_mode,
-                                });
+                                if recorded_mode.is_some()
+                                    || requested_default_permission_mode
+                                        .is_some_and(|req| req != effective_mode)
+                                {
+                                    let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                                        session_id: client_session_id.clone(),
+                                        mode: effective_mode,
+                                    });
+                                }
+                                if recorded_mode.is_none()
+                                    && prev_unrecorded_effective
+                                        .is_some_and(|prev| prev != effective_mode)
+                                {
+                                    super::state::fanout_peer_client_event(
+                                        &swarm_members,
+                                        &client_session_id,
+                                        &client_connection_id,
+                                        ServerEvent::PermissionModeChanged {
+                                            session_id: client_session_id.clone(),
+                                            mode: effective_mode,
+                                        },
+                                    )
+                                    .await;
+                                }
                             }
                             if let Some(snapshot) = try_available_models_snapshot(&agent).await {
                                 last_available_models_snapshot = Some(snapshot);
@@ -3097,6 +3223,12 @@ pub(super) async fn handle_client(
                 }
                 client_subscribed = true;
                 provisional_session = false;
+                super::session_connections::sync_session_active_products_marker(
+                    &client_session_id,
+                    &client_connections,
+                    &swarm_members,
+                )
+                .await;
                 *connection_session_id_slot
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = client_session_id.clone();
@@ -3236,7 +3368,23 @@ pub(super) async fn handle_client(
                 client_has_local_history,
                 allow_session_takeover,
                 client_name: _,
+                client_product: requested_client_product,
             } => {
+                match parse_wire_client_product(requested_client_product.as_deref()) {
+                    Ok(Some(parsed_product)) => {
+                        client_product = parsed_product;
+                        provider.set_client_product(client_product);
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message,
+                            retry_after_secs: None,
+                        });
+                        continue;
+                    }
+                }
                 let pre_resume_session_id = client_session_id.clone();
                 let resume_working_dir = match agent.try_lock() {
                     Ok(agent_guard) => agent_guard.working_dir().map(str::to_string),
@@ -3296,6 +3444,8 @@ pub(super) async fn handle_client(
                             session_id: pre_resume_session_id.clone(),
                             client_instance_id: None,
                             debug_client_id: None,
+                            product: client_product,
+                            is_transient_observer: true,
                             connected_at: now,
                             last_seen: now,
                             is_processing: true,
@@ -3337,6 +3487,7 @@ pub(super) async fn handle_client(
                     let mut connections = client_connections.write().await;
                     if let Some(info) = connections.get_mut(&client_connection_id) {
                         info.client_instance_id = client_instance_id.clone();
+                        info.product = client_product;
                     }
                 }
                 let resume_result = crate::hooks::with_client_terminal_env(
@@ -3539,8 +3690,31 @@ pub(super) async fn handle_client(
                 handle_cycle_model(id, direction, &agent, &client_event_tx).await;
             }
 
-            Request::RefreshModels { id } => {
-                handle_refresh_models(id, &provider, &agent, &client_event_tx).await;
+            Request::RefreshModels {
+                id,
+                client_product: requested_client_product,
+            } => {
+                let effective_product =
+                    match parse_wire_client_product(requested_client_product.as_deref()) {
+                        Ok(Some(parsed_product)) => parsed_product,
+                        Ok(None) => client_product,
+                        Err(message) => {
+                            let _ = client_event_tx.send(ServerEvent::Error {
+                                id,
+                                message,
+                                retry_after_secs: None,
+                            });
+                            continue;
+                        }
+                    };
+                let refresh_provider = if provider.client_product() == effective_product {
+                    Arc::clone(&provider)
+                } else {
+                    let forked = provider.fork();
+                    forked.set_client_product(effective_product);
+                    forked
+                };
+                handle_refresh_models(id, &refresh_provider, &agent, &client_event_tx).await;
             }
 
             Request::SetPremiumMode { id, mode } => {
@@ -3837,12 +4011,27 @@ pub(super) async fn handle_client(
                 provider: provider_hint,
                 auth,
                 prefer_strongest,
+                client_product: requested_client_product,
             } => {
+                let effective_product =
+                    match parse_wire_client_product(requested_client_product.as_deref()) {
+                        Ok(Some(parsed_product)) => parsed_product,
+                        Ok(None) => client_product,
+                        Err(message) => {
+                            let _ = client_event_tx.send(ServerEvent::Error {
+                                id,
+                                message,
+                                retry_after_secs: None,
+                            });
+                            continue;
+                        }
+                    };
                 handle_notify_auth_changed(
                     id,
                     provider_hint,
                     auth,
                     prefer_strongest,
+                    effective_product,
                     &provider,
                     &provider_template,
                     &sessions,
@@ -3991,7 +4180,25 @@ pub(super) async fn handle_client(
                 let _ = client_event_tx.send(ServerEvent::Done { id });
             }
 
-            Request::GlobalRuntimeCommand { id, command, args } => {
+            Request::GlobalRuntimeCommand {
+                id,
+                command,
+                args,
+                client_product: requested_client_product,
+            } => {
+                let effective_product =
+                    match parse_wire_client_product(requested_client_product.as_deref()) {
+                        Ok(Some(parsed_product)) => parsed_product,
+                        Ok(None) => client_product,
+                        Err(message) => {
+                            let _ = client_event_tx.send(ServerEvent::Error {
+                                id,
+                                message,
+                                retry_after_secs: None,
+                            });
+                            continue;
+                        }
+                    };
                 let swarm_ctx = super::runtime_commands::SwarmControlContext {
                     sessions: &sessions,
                     global_session_id: &global_session_id,
@@ -4011,17 +4218,36 @@ pub(super) async fn handle_client(
                     client_connections: &client_connections,
                     swarm_mutation_runtime: &swarm_mutation_runtime,
                 };
-                super::runtime_commands::handle_global_runtime_command(
+                super::runtime_commands::handle_global_runtime_command_for(
                     id,
                     &command,
                     &args,
+                    effective_product,
                     &swarm_ctx,
                     &client_event_tx,
                 )
                 .await;
             }
 
-            Request::RuntimeCommand { id, command, args } => {
+            Request::RuntimeCommand {
+                id,
+                command,
+                args,
+                client_product: requested_client_product,
+            } => {
+                let effective_product =
+                    match parse_wire_client_product(requested_client_product.as_deref()) {
+                        Ok(Some(parsed_product)) => parsed_product,
+                        Ok(None) => client_product,
+                        Err(message) => {
+                            let _ = client_event_tx.send(ServerEvent::Error {
+                                id,
+                                message,
+                                retry_after_secs: None,
+                            });
+                            continue;
+                        }
+                    };
                 let result: anyhow::Result<(serde_json::Value, String)> = async {
                     // Stop/status must remain available while a loop's model or
                     // tool turn owns the Agent mutex.
@@ -4074,7 +4300,13 @@ pub(super) async fn handle_client(
                     }
                     if parsed == rayucode_harness_api::RuntimeCommand::RefreshModelList {
                         if !args.is_empty() { anyhow::bail!("This command accepts no arguments"); }
-                        let refresh_provider = Arc::clone(&provider);
+                        let refresh_provider = if provider.client_product() == effective_product {
+                            Arc::clone(&provider)
+                        } else {
+                            let forked = provider.fork();
+                            forked.set_client_product(effective_product);
+                            forked
+                        };
                         let refresh_agent_weak = Arc::downgrade(&agent);
                         let refresh_tx = client_event_tx.clone();
                         let refresh_command = command.clone();
@@ -4091,7 +4323,11 @@ pub(super) async fn handle_client(
                                     anyhow::bail!("Catalog refreshed, but session closed before reading model routes.");
                                 };
                                 let guard = agent_arc.try_lock().map_err(|_| anyhow::anyhow!("Catalog refreshed, but session is busy. Open the model picker after the turn."))?;
-                                let data = serde_json::json!({"refreshed": true, "models": guard.available_models_for_switching(), "routes": guard.model_routes()});
+                                let data = if guard.provider_handle().client_product() == refresh_provider.client_product() {
+                                    serde_json::json!({"refreshed": true, "models": guard.available_models_for_switching(), "routes": guard.model_routes()})
+                                } else {
+                                    serde_json::json!({"refreshed": true, "models": refresh_provider.available_models_for_switching(), "routes": refresh_provider.model_routes()})
+                                };
                                 Ok((data, "Provider model catalog refreshed.".into()))
                             }
                             .await;
@@ -4180,7 +4416,7 @@ pub(super) async fn handle_client(
                     }
                     if parsed == rayucode_harness_api::RuntimeCommand::Subscription {
                         if !args.is_empty() && args != ["status".to_string()] { anyhow::bail!("Usage: subscription [status]"); }
-                        let data = super::runtime_commands::rayu_credits_data().await?;
+                        let data = super::runtime_commands::rayu_credits_data_for(effective_product).await?;
                         return Ok((data.clone(), serde_json::to_string_pretty(&data)?));
                     }
                     // Dispatch lock-free runtime commands BEFORE `agent.try_lock()` so
@@ -4189,7 +4425,10 @@ pub(super) async fn handle_client(
                     // `"Session is busy"` while an active turn holds the Agent mutex.
                     if super::runtime_special_commands::is_lock_free(parsed, &args) {
                         let lock_free_ctx = if let Ok(guard) = agent.try_lock() {
-                            let mut ctx = super::runtime_special_commands::LockFreeCommandContext::from_agent(&guard);
+                            let mut ctx = super::runtime_special_commands::LockFreeCommandContext::from_agent_for_product(
+                                &guard,
+                                effective_product,
+                            );
                             ctx.mcp_pool = Some(Arc::clone(&mcp_pool));
                             ctx.sessions = Some(Arc::clone(&sessions));
                             ctx
@@ -4205,6 +4444,7 @@ pub(super) async fn handle_client(
                                 .unwrap_or_else(|| Arc::clone(&provider));
                             super::runtime_special_commands::LockFreeCommandContext {
                                 session_id: client_session_id.clone(),
+                                client_product: effective_product,
                                 working_dir: cached_dir,
                                 registry: Some(registry.clone()),
                                 mcp_pool: Some(Arc::clone(&mcp_pool)),
@@ -4228,12 +4468,13 @@ pub(super) async fn handle_client(
                     }
                     if parsed == rayucode_harness_api::RuntimeCommand::Agents {
                         if let Ok(mut guard) = agent.try_lock() {
-                            return super::runtime_commands::execute(
+                            return super::runtime_commands::execute_for_product(
                                 &mut guard,
                                 parsed,
                                 &args,
                                 swarm_enabled,
                                 serde_json::Value::Null,
+                                effective_product,
                             )
                             .await;
                         }
@@ -4265,7 +4506,15 @@ pub(super) async fn handle_client(
                     let mut guard = agent.try_lock().map_err(|_| anyhow::anyhow!("Session is busy. Retry this runtime command after the current turn."))?;
                     let effective_swarm_enabled =
                         swarm_enabled || swarm_enabled_atomic.load(Ordering::Acquire);
-                    super::runtime_commands::execute(&mut guard, parsed, &args, effective_swarm_enabled, serde_json::Value::Null).await
+                    super::runtime_commands::execute_for_product(
+                        &mut guard,
+                        parsed,
+                        &args,
+                        effective_swarm_enabled,
+                        serde_json::Value::Null,
+                        effective_product,
+                    )
+                    .await
                 }.await;
                 match result {
                     Ok((mut data, message)) if !data.is_null() => {
@@ -4301,6 +4550,7 @@ pub(super) async fn handle_client(
                                 ProcessingMessage {
                                     id, content, images: Vec::new(), system_reminder: None,
                                     active_skill: None, server_failover: true,
+                                    client_product: effective_product,
                                     question_client: supports_user_questions.then(|| question_client.clone()),
                                     permission_client: Some(permission_client.clone()),
                                 },

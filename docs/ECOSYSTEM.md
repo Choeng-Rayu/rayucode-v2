@@ -24,40 +24,23 @@ That pin usually lags `main`, so at any moment users run mixed versions:
 
 Every engine change must keep all of these combinations working.
 
-## Product isolation (protocol 1.17)
+## Unified Shared Engine & Per-Product Identity (protocol 1.21+)
 
-Each product signs in to its Rayu account on its own and runs its own daemon.
-Everything else in `~/.rayu` stays one shared copy.
+As of protocol **1.21** (`API_VERSION_MINOR = 21`), CLI/TUI, RayuCode Desktop, and RayuCode for VS Code share **one versioned binary store** and **one local daemon + Harness API bridge** while preserving independent per-product sign-in, attribution, and multi-UI live session mirroring.
 
-| Separate per product | Shared by all products |
+| Separate per product (connection-scoped) | Shared across all products |
 | --- | --- |
-| Rayu account sign-in file | Sessions (labeled by the product that has them open) |
-| Daemon process, daemon socket, `api-bridge` socket | Skills, MCP servers, `config.toml`, memory |
-| Backend sign-in row (`client_auth_sessions`), revoked on its own | Provider credentials (Claude, OpenAI, ...) and the Rayu API key |
+| Rayu account sign-in file (`rayu-auth.json`, `auth/desktop.json`, `auth/vscode.json`) | Single versioned binary store (`~/.rayu/builds/versions/<ver>/rayu` on Unix; `%LOCALAPPDATA%\rayu\builds\versions\<ver>\rayu.exe` on Windows; `$RAYU_HOME/builds` when set) under one cross-language `install.lock` |
+| Backend sign-in row (`client_auth_sessions`), per-product refresh lock, and isolated model/entitlement/usage caches | Single local daemon (`rayu serve` at `base_runtime_dir()/rayu.sock`) and single Harness API bridge (`rayu api-bridge` at `base_runtime_dir()/rayu-api.sock`) |
+| `x-rayu-client` header (`cli`, `studio`, `rayucode`) and active-product session badges (`SessionInfo.active_products`) | Sessions (attached simultaneously by multiple UIs with live `PeerUserMessage` + stream mirroring), skills, MCP servers, `config.toml`, memory, provider credentials, and shared Rayu API key |
 
-- The product comes from `--product <cli|vscode|desktop>` on `rayu serve` and
-  `rayu api-bridge`, or `RAYU_PRODUCT`. Default is `cli`. Aliases `rayucode`,
-  `vs-code`, `studio` and `tui` are accepted.
-- Sign-in files: CLI keeps `~/.rayu/rayu-auth.json`. VS Code uses
-  `~/.rayu/auth/vscode.json` and Desktop `~/.rayu/auth/desktop.json`
-  (directory 0700, files 0600). Signing out of VS Code or Desktop leaves the
-  shared API key in place. Signing out of the CLI clears it, as before.
-- Runtime dir: `$XDG_RUNTIME_DIR/rayu-vscode` and `.../rayu-desktop` hold the
-  non-CLI sockets. The CLI keeps the old path. An explicit `RAYU_RUNTIME_DIR`
-  is used verbatim. The companion socket stays machine-wide.
-- Login: the browser opens `{web}/cli-login?port=&state=&client=<product>`
-  (no `client` for the CLI). The code is redeemed at `/cli/token`,
-  `/vscode/token` or `/desktop/token`, and the refresh call sends
-  `x-rayu-client`. Wire values stay `cli`, `rayucode` (VS Code) and `studio`
-  (Desktop) so billing rows do not change.
-- A session that is live in one product is refused in another, with
-  "Session '…' is open in RayuCode <owner>". Owner records live in
-  `~/.rayu/active_products/<session_id>` and ignore dead PIDs.
-- The bridge advertises `product_isolation` and `product:<id>` in
-  `Capabilities`. Clients read the product with `productFromCapabilities()`.
-  An older daemon advertises neither, so a client must not assume isolation.
-- Users see and revoke each sign-in at `{web}/dashboard/apps`
-  (`GET`/`DELETE {api}/me/sessions`).
+- **Per-connection product identity**: Clients connect to `sharedApiSocketPath()` (`base_runtime_dir()/rayu-api.sock`) and declare `Hello.product` (`"cli"`, `"desktop"`, or `"vscode"`). The shared bridge validates `Hello.product` strictly, echoes `product_isolation`, `product:<id>`, `shared_daemon_v1`, `multi_product_sessions`, and (on local listeners only, omitted on `--stdio`) `upgrade_runtime_v1`, and tags daemon requests with `client_product`.
+- **Sign-in files & cache isolation**: CLI keeps `~/.rayu/rayu-auth.json`; VS Code uses `~/.rayu/auth/vscode.json`; Desktop uses `~/.rayu/auth/desktop.json` (directory `0700`, files `0600`). Per-product token refresh, `AuthStatus` cache, hosted `CatalogCache`, and disk entitlement/usage caches stay isolated inside the single daemon. Signing out of Desktop or VS Code leaves the shared API key and other products' sign-ins intact; signing out of CLI clears the shared API key.
+- **Multi-UI live session mirroring & permission safety**: CLI, Desktop, and VS Code can attach to the same live session concurrently without disconnecting peers. Peer prompts broadcast as `PeerUserMessage { session_id, content, product? }`, `SessionInfo.active_products` reports live attached products, and `~/.rayu/active_products/<session_id>` stores `<pid> <primary_product> [product1,product2,...]` (preserving legacy 2-token compatibility). Effective session permission mode never silently escalates when a more-permissive client attaches to a more-restrictive session (most-restrictive attached mode wins; active turn prompters are tracked per turn and fail closed if no interactive prompter remains).
+- **Standalone auto-check & auto-install**: Installing only Desktop or only VS Code on a fresh machine checks for a verified Rust engine (rejecting legacy Node `rayu-cli` and untrusted workspace binaries), downloads and SHA-256 verifies the latest release into the shared store (writing `.sha256` `0o600` + `managed-binary.json` + channel markers), and starts the shared `api-bridge` + `serve` without `RAYU_PRODUCT`. Subsequent products reuse the binary and running daemon with zero duplicate downloads.
+- **Idle-only safe upgrades (`upgrade_runtime_v1`)**: `ApiRequest::UpgradeRuntime { candidate }` verifies `candidate` strictly inside `<builds_dir>/versions/<strict_semver>/` against owner-only `.sha256` before any execution, returns `"busy"` whenever any product has an active turn (clients defer cleanly instead of killing the shared daemon), and atomically reloads both daemon and bridge once idle (Unix `exec()`, Windows detached `--wait-for-pid` with same-session `rayu.exe` verification).
+- **Backward-compatibility fallback (`< v1.21`)**: Legacy `--product <cli|vscode|desktop>` and `RAYU_PRODUCT` isolated runtime dirs (`$XDG_RUNTIME_DIR/rayu-vscode`, `.../rayu-desktop`) remain supported. If an older `< v1.21` CLI daemon occupies `base_runtime_dir()/rayu-api.sock` without advertising `shared_daemon_v1`, Desktop and VS Code attempt an idle upgrade when supported or fall back cleanly to their legacy isolated sockets so per-product sign-in is preserved. `RayucodeClient.launch()` also continues to provide isolated private instances for SDK automation.
+- Users see and revoke each product sign-in independently at `{web}/dashboard/apps` (`GET`/`DELETE {api}/me/sessions`).
 
 ## Contract surfaces
 
@@ -131,9 +114,7 @@ Rules for service code:
   `RAYU_API_KEY`) are sent only to validated base URLs: https to any host,
   plain http only to loopback, and no embedded userinfo. An invalid override
   falls back to the production default. Keep this guarantee.
-- Every request sends `x-rayu-client` from `RAYU_CLIENT_PRODUCT`, falling
-  back to the product from `RAYU_PRODUCT` (`cli`, `rayucode`, `studio`, `api`). The backend and gateway use it for attribution,
-  so set it correctly when a new product entry point launches the engine.
+- Every request sends `x-rayu-client` derived from the active connection's product identity (`Hello.product` / `client_product` in the v1.21+ shared daemon, or `RAYU_CLIENT_PRODUCT` / `RAYU_PRODUCT` fallback: `cli`, `rayucode`, `studio`, `api`). The backend and gateway use it for attribution.
 - The model catalog comes from the services. Follow "Provider model discovery"
   in `AGENTS.md`: cache, force-refresh, keep the last good catalog, and keep
   the gateway's `display_order`.

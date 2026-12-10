@@ -129,6 +129,8 @@ impl App {
                 | "multiedit"
                 | "patch"
                 | "apply_patch"
+                | "notebook_edit"
+                | "notebookedit"
                 | "replace"
                 | "batch"
                 | "run_shell"

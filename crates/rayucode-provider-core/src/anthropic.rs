@@ -406,6 +406,7 @@ pub fn anthropic_map_tool_name_from_oauth(name: &str) -> String {
         "Read" => "read",
         "Write" => "write",
         "Edit" => "edit",
+        "NotebookEdit" => "notebook_edit",
         "Glob" => "glob",
         "Grep" => "grep",
         "Agent" => "subagent",

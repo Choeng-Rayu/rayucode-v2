@@ -17,6 +17,7 @@ flate2 = "1"
 zstd = { version = "0.14", default-features = false }
 futures = "0.3"
 httpdate = "1"
+rayucode-core = { path = "../rayucode-core" }
 rayucode-logging = { path = "../rayucode-logging" }
 rayucode-schema-dialect = { path = "../rayucode-schema-dialect" }
 rayucode-session-types = { path = "../rayucode-session-types" }

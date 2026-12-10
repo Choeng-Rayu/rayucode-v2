@@ -173,6 +173,27 @@ pub fn settings_path() -> Result<PathBuf> {
     path()
 }
 
+/// Resolve the Rayu product whose sign-in should authenticate a Telegram Remote
+/// turn on a shared multi-product daemon. Prefers the product that paired
+/// Telegram (or another product signed into that same linked account).
+pub(crate) fn linked_turn_product() -> Option<rayucode_core::product::Product> {
+    let settings = load().ok().flatten()?;
+    match settings.mode {
+        Mode::Hosted {
+            account,
+            auth_product,
+        } => {
+            let preferred = auth_product
+                .as_deref()
+                .and_then(rayucode_core::product::Product::parse);
+            crate::rayu::find_session_for_account(account, preferred)
+                .map(|(product, _)| product)
+                .or(preferred)
+        }
+        Mode::BotFather { .. } => None,
+    }
+}
+
 /// Encode `data` into a scannable ISO QR code SVG path (`M x y h w v 1 h -w z`)
 /// with a 2-module quiet zone around the matrix.
 pub fn qr_svg_path(data: &str) -> Option<(usize, String)> {

@@ -60,6 +60,8 @@ async fn exercise_clear_session(shared_source: bool) -> Result<()> {
             session_id: old_session_id.to_string(),
             client_instance_id: None,
             debug_client_id: Some("debug_clear".to_string()),
+            product: rayucode_core::product::Product::current(),
+            is_transient_observer: false,
             connected_at: now,
             last_seen: now,
             is_processing: false,

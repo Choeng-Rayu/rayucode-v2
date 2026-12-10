@@ -148,6 +148,11 @@ pub struct BridgeState {
     stream_seq: AtomicU64,
     /// Refreshed from an authoritative source-daemon Ping before each list.
     pub user_connected_sessions: std::collections::HashSet<String>,
+    /// Live active products per session (`session_id -> ["cli", "desktop", "vscode"]`)
+    /// from the shared daemon's Ping reply (`multi_product_sessions`).
+    pub session_active_products: std::collections::HashMap<String, Vec<String>>,
+    /// Per-connection client product negotiated in `Hello.product` (`shared_daemon_v1`).
+    pub client_product: Option<rayucode_base::product::Product>,
     pub runtime_commands_supported: bool,
     pub global_runtime_commands_supported: bool,
     pub exact_session_fork_supported: bool,
@@ -260,6 +265,35 @@ pub struct BridgeState {
 }
 
 impl BridgeState {
+    pub(crate) fn active_products_for(&self, session_id: &str) -> Vec<String> {
+        let mut products: BTreeSet<String> = self
+            .session_active_products
+            .get(session_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| rayucode_base::product::Product::parse(p).map(|v| v.as_str().to_string()))
+            .collect();
+        // Merge foreign-PID legacy daemon markers from disk when present so
+        // mixed-version machines show every live product attachment.
+        for disk_product in rayucode_base::storage::session_active_products(session_id) {
+            products.insert(disk_product.as_str().to_string());
+        }
+        // Include this attached connection's own product if it is attached to
+        // `session_id` and no live ping snapshot has captured it yet.
+        if self.session_id.as_deref() == Some(session_id)
+            && let Some(product) = self.client_product
+        {
+            products.insert(product.as_str().to_string());
+        }
+        products.into_iter().collect()
+    }
+
+    fn apply_client_product_field(&self, payload: &mut Value) {
+        if let Some(product) = self.client_product {
+            payload["client_product"] = json!(product.as_str());
+        }
+    }
+
     pub(crate) fn is_attached(&self) -> bool {
         self.session_id.is_some()
     }
@@ -503,12 +537,14 @@ impl BridgeState {
             let id = self.legacy_id();
             self.pending_simple
                 .push((id, api_id, SimpleKind::GlobalRuntimeCommand));
-            return vec![Outbound::Legacy(json!({
+            let mut legacy = json!({
                 "type": "global_runtime_command",
                 "id": id,
                 "command": command,
                 "args": args
-            }))];
+            });
+            self.apply_client_product_field(&mut legacy);
+            return vec![Outbound::Legacy(legacy)];
         }
 
         if req == "runtime_command" {
@@ -543,9 +579,10 @@ impl BridgeState {
             let id = self.legacy_id();
             self.pending_simple
                 .push((id, api_id, SimpleKind::RuntimeCommand));
-            return vec![Outbound::Legacy(
-                json!({"type": "runtime_command", "id": id, "command": command, "args": args}),
-            )];
+            let mut legacy =
+                json!({"type": "runtime_command", "id": id, "command": command, "args": args});
+            self.apply_client_product_field(&mut legacy);
+            return vec![Outbound::Legacy(legacy)];
         }
         if matches!(req, "configure_tools" | "list_tools" | "tool_result") {
             // Validate the typed surface even though this bridge accepts raw JSON.
@@ -762,6 +799,7 @@ impl BridgeState {
                 if let Some(name) = self.client_name.as_deref().filter(|n| !n.is_empty()) {
                     subscribe["client_name"] = json!(name);
                 }
+                self.apply_client_product_field(&mut subscribe);
                 // Sessions rooted inside a rayucode checkout are self-dev
                 // sessions: the daemon only enables the self-dev tools and
                 // prompt when the subscribe says so, and a client that opens
@@ -1124,8 +1162,11 @@ impl BridgeState {
                             Some((src, ext_id)) => (Some(src.to_string()), Some(ext_id), true),
                             None => (None, None, false),
                         };
+                        let active_products = self.active_products_for(&session_id);
                         SessionInfo {
-                            user_connected: self.user_connected_sessions.contains(&session_id),
+                            user_connected: self.user_connected_sessions.contains(&session_id)
+                                || !active_products.is_empty(),
+                            active_products,
                             edit_stats: None,
                             parent_session_id: None,
                             agent_label: None,
@@ -1261,9 +1302,11 @@ impl BridgeState {
                 }
                 let id = self.legacy_id();
                 self.pending_simple.push((id, api_id, SimpleKind::Ok));
-                vec![Outbound::Legacy(json!({
+                let mut legacy = json!({
                     "type": "notify_auth_changed", "id": id, "provider": provider
-                }))]
+                });
+                self.apply_client_product_field(&mut legacy);
+                vec![Outbound::Legacy(legacy)]
             }
             "invalidate_usage" => {
                 let legacy_type = match request["provider"].as_str().unwrap_or("") {
@@ -1333,7 +1376,7 @@ impl BridgeState {
                         configured,
                     },
                 ));
-                vec![Outbound::Legacy(json!({
+                let mut legacy = json!({
                     "type": "notify_auth_changed",
                     "id": id,
                     "provider": provider,
@@ -1342,7 +1385,9 @@ impl BridgeState {
                         "credential_source": "api_key_file",
                         "auth_method": "remote_tui_paste_api_key"
                     }
-                }))]
+                });
+                self.apply_client_product_field(&mut legacy);
+                vec![Outbound::Legacy(legacy)]
             }
             "read_file" => {
                 let session_id = request["session_id"].as_str().unwrap_or("");
@@ -1961,8 +2006,8 @@ impl BridgeState {
             | "conversation_search"
             | "memory"
             | "todo" => "safe",
-            "edit" | "multiedit" | "write" | "patch" | "apply_patch" | "write_excel"
-            | "create_powerpoint" | "save_template" => "bounded",
+            "edit" | "multiedit" | "write" | "patch" | "apply_patch" | "notebook_edit"
+            | "NotebookEdit" | "write_excel" | "create_powerpoint" | "save_template" => "bounded",
             "bash" | "shell" | "run_command" => {
                 let Some(cmd) = input.get("command").and_then(Value::as_str) else {
                     return Some("confirm".into());
@@ -2749,11 +2794,14 @@ impl BridgeState {
                             .entry(session_id.clone())
                             .or_insert_with(|| dir.clone());
                     }
+                    let active_products = self.active_products_for(&session_id);
                     let mut frames = vec![ServerFrame::reply(
                         api_id,
                         ApiEvent::Attached {
                             session: SessionInfo {
-                                user_connected: self.user_connected_sessions.contains(&session_id),
+                                user_connected: self.user_connected_sessions.contains(&session_id)
+                                    || !active_products.is_empty(),
+                                active_products,
                                 edit_stats: None,
                                 parent_session_id: None,
                                 agent_label: None,
@@ -2832,6 +2880,24 @@ impl BridgeState {
                     frames
                 } else {
                     vec![]
+                }
+            }
+            "peer_user_message" => {
+                let content = event["content"].as_str().unwrap_or("").to_string();
+                let product = event["product"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if content.trim().is_empty() {
+                    vec![]
+                } else {
+                    self.observed_turn_active = true;
+                    vec![ServerFrame::event(ApiEvent::PeerUserMessage {
+                        session_id: session(self),
+                        content,
+                        product,
+                    })]
                 }
             }
             "text_delta" => {
@@ -3291,11 +3357,14 @@ impl BridgeState {
                     .unwrap_or_default()
                     .to_string();
                 let metadata = Self::resolve_session_metadata(&session_id);
+                let active_products = self.active_products_for(&session_id);
                 vec![ServerFrame::reply(
                     api_id,
                     ApiEvent::SessionForked {
                         session: SessionInfo {
-                            user_connected: self.user_connected_sessions.contains(&session_id),
+                            user_connected: self.user_connected_sessions.contains(&session_id)
+                                || !active_products.is_empty(),
+                            active_products,
                             edit_stats: None,
                             parent_session_id: None,
                             agent_label: None,
@@ -4955,6 +5024,7 @@ fn merge_session_infos_with_external(
         } else {
             SessionInfo {
                 user_connected: false,
+                active_products: Vec::new(),
                 edit_stats: None,
                 session_id: record.session_id,
                 parent_session_id: None,
@@ -5054,6 +5124,7 @@ fn external_summary_to_session_info(
     };
     SessionInfo {
         user_connected: false,
+        active_products: Vec::new(),
         edit_stats: None,
         session_id,
         parent_session_id: None,
@@ -5163,6 +5234,7 @@ pub fn import_external_sessions_reply(api_id: u64, request: &Value) -> ServerFra
             let updated_at_ms = Some(record.session.updated_at.timestamp_millis());
             SessionInfo {
                 user_connected: false,
+                active_products: Vec::new(),
                 edit_stats: None,
                 transcript_bytes: BridgeState::transcript_bytes(&session_id),
                 saved: record.session.saved,

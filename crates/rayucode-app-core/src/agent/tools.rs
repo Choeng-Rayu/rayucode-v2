@@ -152,6 +152,25 @@ pub(super) fn print_tool_summary(tool: &ToolCall) {
                 println!("{}", path);
             }
         }
+        "notebook_edit" => {
+            if let Some(path) = tool
+                .input
+                .get("notebook_path")
+                .or_else(|| tool.input.get("file_path"))
+                .and_then(|v| v.as_str())
+            {
+                if let Some(cell_id) = tool
+                    .input
+                    .get("cell_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    println!("{}@{}", path, cell_id);
+                } else {
+                    println!("{}", path);
+                }
+            }
+        }
         "glob" | "grep" => {
             if let Some(pattern) = tool.input.get("pattern").and_then(|v| v.as_str()) {
                 println!("'{}'", pattern);

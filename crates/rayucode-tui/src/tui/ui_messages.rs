@@ -4912,6 +4912,7 @@ fn render_tool_message_mode(
         let file_path_for_ext = tc
             .input
             .get("file_path")
+            .or_else(|| tc.input.get("notebook_path"))
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .or_else(|| {

@@ -42,6 +42,8 @@ pub use rayu_docs::{BundledDocs, bundled_docs, register_bundled_docs};
 pub mod mcp;
 mod memory;
 mod name_suggestions;
+mod notebook;
+mod notebook_edit;
 mod open;
 mod panel;
 mod patch;
@@ -587,6 +589,12 @@ impl Registry {
             );
             Self::insert_tool_timed(&mut m, &mut timings, "panel", panel::PanelTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "edit", edit::EditTool::new);
+            Self::insert_tool_timed(
+                &mut m,
+                &mut timings,
+                "notebook_edit",
+                notebook_edit::NotebookEditTool::new,
+            );
             // `multiedit` merged into `edit`, and `patch` into `apply_patch`.
             // Both old names still resolve through `resolve_tool_name`.
             Self::insert_tool_timed(
@@ -927,6 +935,7 @@ impl Registry {
         let resolve = |path: &str| ctx.resolve_path(std::path::Path::new(path));
         for key in [
             "file_path",
+            "notebook_path",
             "path",
             "target",
             "target_path",
@@ -2275,6 +2284,14 @@ mod permission_mode_registry_tests {
         );
         assert_eq!(
             assess_tool_risk_tier("write", &json!({"file_path": "a.rs"}), None),
+            "bounded"
+        );
+        assert_eq!(
+            assess_tool_risk_tier(
+                "notebook_edit",
+                &json!({"notebook_path": "a.ipynb", "cell_id": "cell-0", "new_source": "x = 1"}),
+                None
+            ),
             "bounded"
         );
         assert_eq!(

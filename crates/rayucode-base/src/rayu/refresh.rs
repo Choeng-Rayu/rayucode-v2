@@ -16,36 +16,59 @@ use rayucode_core::product::Product;
 
 use super::session::{
     RayuSession, clear_session_for, find_session_for_account, is_access_token_expired, now_ms,
-    read_session, read_session_for, write_session_for,
+    read_session_for, write_session_for,
 };
 use super::urls::api_base;
 
-/// Serializes refresh attempts. The session file is re-read after acquiring
-/// the lock, so a caller that waited on an in-flight refresh observes the
+/// Serializes refresh attempts per product so refreshing Desktop never blocks
+/// CLI or VS Code on the shared daemon. The session file is re-read after
+/// acquiring the lock, so concurrent callers for the same product observe the
 /// renewed token without a second network round trip.
-static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static REFRESH_LOCKS: [tokio::sync::Mutex<()>; 3] = [
+    tokio::sync::Mutex::const_new(()),
+    tokio::sync::Mutex::const_new(()),
+    tokio::sync::Mutex::const_new(()),
+];
 
-/// Return a non-expired access token, refreshing when needed.
+fn refresh_lock_for(product: Product) -> &'static tokio::sync::Mutex<()> {
+    match product {
+        Product::Cli => &REFRESH_LOCKS[0],
+        Product::Vscode => &REFRESH_LOCKS[1],
+        Product::Desktop => &REFRESH_LOCKS[2],
+    }
+}
+
+/// Return a non-expired access token for the running product, refreshing when needed.
 /// Returns None when the user is not logged in or the session cannot renew.
 pub async fn access_token() -> Option<String> {
-    let session = read_session()?;
+    access_token_for(Product::current()).await
+}
+
+/// Return a non-expired access token for `product`, refreshing when needed.
+pub async fn access_token_for(product: Product) -> Option<String> {
+    let session = read_session_for(product)?;
     if session.access_token.is_empty() {
         return None;
     }
     if !is_access_token_expired(&session, now_ms()) {
         return Some(session.access_token);
     }
-    refresh_access_token(Some(&session.access_token)).await
+    refresh_access_token_for(product, Some(&session.access_token)).await
 }
 
-/// Exchange the stored refresh token for a new access token.
+/// Exchange the stored refresh token for a new access token for the running product.
+pub async fn refresh_access_token(stale: Option<&str>) -> Option<String> {
+    refresh_access_token_for(Product::current(), stale).await
+}
+
+/// Exchange `product`'s stored refresh token for a new access token.
 ///
 /// `stale` is the access token the caller found invalid. When the file now
-/// holds a different, fresh token, another process already renewed the
+/// holds a different, fresh token, another caller/process already renewed the
 /// session and that token is returned without a network round trip.
 /// Never panics and never logs token material.
-pub async fn refresh_access_token(stale: Option<&str>) -> Option<String> {
-    refresh_matching_account(Product::current(), stale, None).await
+pub async fn refresh_access_token_for(product: Product, stale: Option<&str>) -> Option<String> {
+    refresh_matching_account(product, stale, None).await
 }
 
 /// Obtain or renew the credential for `account` across installed products
@@ -85,7 +108,7 @@ async fn refresh_matching_account(
     if let Some(token) = newer_file_token(&session, stale) {
         return Some(token);
     }
-    let _guard = REFRESH_LOCK.lock().await;
+    let _guard = refresh_lock_for(product).lock().await;
     // Re-read under the lock: the refresh we waited on may have landed.
     let session = matching_session()?;
     if let Some(token) = newer_file_token(&session, stale) {
@@ -139,11 +162,7 @@ async fn do_refresh(product: Product, session: RayuSession) -> Option<String> {
         }
         return None;
     }
-    let client_header = if product == Product::current() {
-        super::client_product()
-    } else {
-        super::product_wire_id(product)
-    };
+    let client_header = super::client_product_for(product);
     let response = super::http_client()
         .post(format!("{}/cli/refresh", api_base()))
         // Product attribution rides a header, never the body: the backend's

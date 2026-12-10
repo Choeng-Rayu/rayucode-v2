@@ -101,6 +101,7 @@ pub(super) async fn auth_refresh_targets(
     current_provider: &Arc<dyn Provider>,
     current_agent: &Arc<Mutex<Agent>>,
     sessions: &SessionAgents,
+    product_filter: Option<rayucode_core::product::Product>,
 ) -> AuthRefreshTargets {
     fn push_unique(handles: &mut Vec<Arc<dyn Provider>>, provider: Arc<dyn Provider>) {
         if !handles
@@ -114,8 +115,12 @@ pub(super) async fn auth_refresh_targets(
     let mut handles = Vec::new();
     let mut session_handles = Vec::new();
     let mut deferred_agents = Vec::new();
-    push_unique(&mut handles, Arc::clone(provider_template));
-    push_unique(&mut handles, Arc::clone(current_provider));
+    if product_filter.is_none_or(|p| provider_template.client_product() == p) {
+        push_unique(&mut handles, Arc::clone(provider_template));
+    }
+    if product_filter.is_none_or(|p| current_provider.client_product() == p) {
+        push_unique(&mut handles, Arc::clone(current_provider));
+    }
 
     let agents: Vec<Arc<Mutex<Agent>>> = {
         let sessions_guard = sessions.read().await;
@@ -139,6 +144,9 @@ pub(super) async fn auth_refresh_targets(
             continue;
         };
         let provider = agent_guard.provider_handle();
+        if product_filter.is_some_and(|p| provider.client_product() != p) {
+            continue;
+        }
         if handles
             .iter()
             .any(|existing| Arc::ptr_eq(existing, &provider))
@@ -155,7 +163,10 @@ pub(super) async fn auth_refresh_targets(
     }
 }
 
-pub(super) fn spawn_deferred_auth_refreshes(agents: Vec<Weak<Mutex<Agent>>>) {
+pub(super) fn spawn_deferred_auth_refreshes(
+    agents: Vec<Weak<Mutex<Agent>>>,
+    product_filter: Option<rayucode_core::product::Product>,
+) {
     for weak_agent in agents {
         crate::runtime_activity::spawn(async move {
             let Some(agent) = weak_agent.upgrade() else {
@@ -169,6 +180,9 @@ pub(super) fn spawn_deferred_auth_refreshes(agents: Vec<Weak<Mutex<Agent>>>) {
                 agent_guard.provider_handle()
             };
             drop(agent);
+            if product_filter.is_some_and(|p| provider.client_product() != p) {
+                return;
+            }
             provider.on_auth_changed_preserve_current_provider();
             crate::bus::Bus::global().publish_models_updated();
         });

@@ -122,7 +122,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file directly (text, images, or PDFs). Text output uses 1-based `line\\tcontent` prefixes (never include line numbers in `edit`). Defaults to 5000 lines; use `start_line` and `limit` for targeted slices of large files. Prefer `read` over `bash` `cat`/`head`/`tail`, and do not re-read a file immediately after `edit` or `write`."
+        "Read a file directly (text, images, PDFs, or Jupyter notebooks). Text output uses 1-based `line\\tcontent` prefixes (never include line numbers in `edit`). Defaults to 5000 lines; use `start_line` and `limit` for targeted slices of large files. Prefer `read` over `bash` `cat`/`head`/`tail`, and do not re-read a file immediately after `edit` or `write`."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -176,6 +176,77 @@ impl Tool for ReadTool {
         // Check for PDF files and extract text
         if is_pdf_file(&path) {
             return handle_pdf_file(&path, &params.file_path);
+        }
+
+        // Check for Jupyter notebooks (.ipynb) and return structured cells + outputs + images
+        let mut notebook_parse_note: Option<String> = None;
+        if is_notebook_file(&path) {
+            if let Ok(raw_bytes) = tokio::fs::read(&path).await
+                && let Ok(raw) = String::from_utf8(raw_bytes)
+            {
+                match super::notebook::render_notebook_for_read(&raw, &params.file_path) {
+                    Ok(rendered) => {
+                        Bus::global().publish(BusEvent::FileTouch(FileTouch {
+                            session_id: ctx.session_id.clone(),
+                            path: path.to_path_buf(),
+                            op: FileOp::Read,
+                            intent: None,
+                            summary: Some(format!(
+                                "read notebook ({} cells, {})",
+                                rendered.cell_count, rendered.language
+                            )),
+                            detail: None,
+                        }));
+
+                        let lines: Vec<&str> = rendered.text.split('\n').collect();
+                        let total_lines = lines.len();
+                        let start = range.offset.min(total_lines);
+                        let end = range.offset.saturating_add(range.limit).min(total_lines);
+
+                        let mut text = if start < end {
+                            lines[start..end].join("\n")
+                        } else {
+                            format!("(empty range: notebook has {total_lines} rendered lines)")
+                        };
+                        if end < total_lines {
+                            let continuation_hint = match range.style {
+                                ReadRangeStyle::OffsetLimit => {
+                                    format!("offset={}", range.next_offset())
+                                }
+                                ReadRangeStyle::StartEnd => {
+                                    format!("start_line={}", range.next_start_line())
+                                }
+                            };
+                            text.push_str(&format!(
+                                "\n\n... {} more lines (use {} to continue)\n",
+                                total_lines - end,
+                                continuation_hint
+                            ));
+                        }
+
+                        let mut out = ToolOutput::new(text).with_title(params.file_path.clone());
+                        for image in rendered.images {
+                            if image.line_start < end && image.line_end > start {
+                                out = out.with_labeled_image(
+                                    image.media_type,
+                                    image.base64_data,
+                                    image.label,
+                                );
+                            }
+                        }
+                        return Ok(out);
+                    }
+                    Err(err) => {
+                        crate::logging::warn(&format!(
+                            "[tool:read] falling back to raw text for malformed notebook {}: {}",
+                            params.file_path, err
+                        ));
+                        notebook_parse_note = Some(format!(
+                            "\n[Note: could not parse as Jupyter notebook ({err}); showing raw text.]\n"
+                        ));
+                    }
+                }
+            }
         }
 
         // Check for binary files
@@ -261,6 +332,10 @@ impl Tool for ReadTool {
                 total_lines - end,
                 continuation_hint
             ));
+        }
+
+        if let Some(note) = notebook_parse_note {
+            output.push_str(&note);
         }
 
         if output.is_empty() {
@@ -439,6 +514,12 @@ fn get_image_dimensions_from_data(data: &[u8]) -> Option<(u32, u32)> {
     }
 
     None
+}
+
+/// Check if a file is a Jupyter notebook based on extension
+fn is_notebook_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
 }
 
 /// Check if a file is a PDF based on extension

@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use tokio::sync::RwLock;
 
 pub mod auto_activate;
+pub mod install;
 mod invocation;
 pub use invocation::SkillInvocation;
 
@@ -1096,6 +1097,70 @@ pub const ENDORSED_SKILLS: &[EndorsedSkill] = &[
         source: "anthropics/skills (official Anthropic catalog)",
         install: Some(
             "npx skills add anthropics/skills --skill frontend-design --yes (or Claude Code: /plugin marketplace add anthropics/skills)",
+        ),
+    },
+    // Obsidian Connectors official skills (github.com/obsidianmd/obsidian-skills, MIT; https://obsidian.md/help/connectors).
+    EndorsedSkill {
+        name: "obsidian-markdown",
+        description: "Create and edit Obsidian Flavored Markdown (.md) notes with wikilinks, embeds, callouts, properties, and Obsidian-specific syntax.",
+        category: "Obsidian Connectors",
+        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
+        install: Some(
+            "rayu skills install obsidian-markdown (or install all 7: rayu skills install obsidian)",
+        ),
+    },
+    EndorsedSkill {
+        name: "obsidian-bases",
+        description: "Create and edit Obsidian Bases (.base) with views, filters, formulas, and summaries.",
+        category: "Obsidian Connectors",
+        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
+        install: Some(
+            "rayu skills install obsidian-bases (or install all 7: rayu skills install obsidian)",
+        ),
+    },
+    EndorsedSkill {
+        name: "json-canvas",
+        description: "Create and edit Obsidian Canvas (.canvas) files using the JSON Canvas format with nodes, edges, groups, and connections.",
+        category: "Obsidian Connectors",
+        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
+        install: Some(
+            "rayu skills install json-canvas (or install all 7: rayu skills install obsidian)",
+        ),
+    },
+    EndorsedSkill {
+        name: "obsidian-cli",
+        description: "Interact with local Obsidian vaults via the Obsidian CLI, including searching, reading, managing notes, and plugin/theme development.",
+        category: "Obsidian Connectors",
+        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
+        install: Some(
+            "rayu skills install obsidian-cli (or install all 7: rayu skills install obsidian)",
+        ),
+    },
+    EndorsedSkill {
+        name: "obsidian-headless",
+        description: "Sync and publish Obsidian vaults from the command line using Obsidian Headless (ob) without the desktop app.",
+        category: "Obsidian Connectors",
+        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
+        install: Some(
+            "rayu skills install obsidian-headless (or install all 7: rayu skills install obsidian)",
+        ),
+    },
+    EndorsedSkill {
+        name: "defuddle",
+        description: "Extract clean Markdown from web pages using Defuddle, removing clutter to save tokens.",
+        category: "Obsidian Connectors",
+        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
+        install: Some(
+            "rayu skills install defuddle (or install all 7: rayu skills install obsidian)",
+        ),
+    },
+    EndorsedSkill {
+        name: "knap",
+        description: "Render Markdown templates from JSON or CSV data using Knap, including batch file generation.",
+        category: "Obsidian Connectors",
+        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
+        install: Some(
+            "rayu skills install knap (or install all 7: rayu skills install obsidian)",
         ),
     },
     // NVIDIA CUDA-X / GPU accelerated-computing skills from the official

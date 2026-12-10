@@ -166,6 +166,12 @@ pub(super) async fn cleanup_client_connection(
         swarm_members,
     )
     .await;
+    super::session_connections::sync_session_active_products_marker(
+        client_session_id,
+        client_connections,
+        swarm_members,
+    )
+    .await;
 
     if continue_on_disconnect {
         // Remote continuation is a session lifetime policy, not merely a

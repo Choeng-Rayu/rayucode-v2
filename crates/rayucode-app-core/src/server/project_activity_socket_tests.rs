@@ -995,6 +995,8 @@ async fn rejected_cross_session_resume_keeps_running_session_attached_and_stream
             session_id: target_b_sid.clone(),
             client_instance_id: Some("other-instance".to_string()),
             debug_client_id: None,
+            product: rayucode_core::product::Product::current(),
+            is_transient_observer: false,
             connected_at: now,
             last_seen: now,
             is_processing: false,

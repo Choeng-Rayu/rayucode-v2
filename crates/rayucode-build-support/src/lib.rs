@@ -2,7 +2,15 @@ mod paths;
 mod platform_support;
 mod source_state;
 mod storage_helpers;
+mod upgrade_verify;
 mod version_gc;
+
+pub use upgrade_verify::{
+    MANAGED_SHA256_FILENAME, VerifiedUpgradeCandidate, is_valid_version_dir_name,
+    parse_strict_semver, reverify_managed_upgrade_candidate, sha256_file_hex,
+    verify_managed_upgrade_candidate, verify_managed_upgrade_candidate_in,
+    write_version_sha256_manifest,
+};
 
 pub use paths::{
     SELFDEV_CARGO_PROFILE, binary_name, binary_stem, client_update_candidate,

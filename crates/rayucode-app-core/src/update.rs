@@ -1055,13 +1055,57 @@ fn download_and_verify_asset_to_part(
     }
 }
 
+fn write_shared_store_verification_metadata(
+    version: &str,
+    versioned_path: &Path,
+    asset_name: &str,
+) {
+    let Some(version_dir) = versioned_path.parent() else {
+        return;
+    };
+    let digest = match rayucode_build_support::write_version_sha256_manifest(
+        version_dir,
+        versioned_path,
+    ) {
+        Ok(d) => d,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "update: failed to write {} for {}: {error}",
+                rayucode_build_support::MANAGED_SHA256_FILENAME,
+                version
+            ));
+            return;
+        }
+    };
+    let Ok(builds_dir) = build::builds_dir() else {
+        return;
+    };
+    let managed_path = builds_dir.join("managed-binary.json");
+    let record = serde_json::json!({
+        "version": version,
+        "binaryPath": versioned_path.display().to_string(),
+        "installedAt": chrono::Utc::now().to_rfc3339(),
+        "assetName": asset_name,
+        "sha256": digest,
+    });
+    if let Err(error) = crate::storage::write_json(&managed_path, &record) {
+        crate::logging::warn(&format!(
+            "update: failed to refresh {}: {error}",
+            managed_path.display()
+        ));
+    }
+}
+
 fn finalize_installed_release(
     release: &GitHubRelease,
     version: &str,
+    versioned_path: &Path,
+    asset_name: &str,
     installed_from_url: &str,
     started: Instant,
     record_duration: bool,
 ) -> Result<()> {
+    write_shared_store_verification_metadata(version, versioned_path, asset_name);
     if let Err(error) = build::advance_shared_server_if_tracking_stable(version) {
         crate::logging::warn(&format!(
             "update: failed to advance shared-server channel to {}: {}",
@@ -1109,6 +1153,8 @@ pub fn download_and_install_blocking_with_progress(
         finalize_installed_release(
             release,
             version,
+            &existing_path,
+            &full_asset.name,
             &full_asset.browser_download_url,
             started,
             false,
@@ -1164,6 +1210,8 @@ pub fn download_and_install_blocking_with_progress(
                 finalize_installed_release(
                     release,
                     version,
+                    &versioned_path,
+                    &delta.asset.name,
                     &delta.asset.browser_download_url,
                     started,
                     true,
@@ -1208,6 +1256,8 @@ pub fn download_and_install_blocking_with_progress(
     finalize_installed_release(
         release,
         version,
+        &versioned_path,
+        &full_asset.name,
         &full_asset.browser_download_url,
         started,
         true,

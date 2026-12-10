@@ -171,6 +171,7 @@ async fn notify_auth_changed_does_not_pin_other_busy_session_past_disconnect() {
         None,
         None,
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,

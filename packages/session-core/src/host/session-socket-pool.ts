@@ -7,6 +7,7 @@ import type {
 const ACTIVE_TURN_EVENTS = new Set([
   "turn_start",
   "message_accepted",
+  "peer_user_message",
   "soft_interrupt_injected",
   "text_delta",
   "reasoning_delta",

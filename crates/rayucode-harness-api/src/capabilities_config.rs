@@ -20,6 +20,15 @@ pub const PERSISTENT_CONTROL_STREAM_CAPABILITY: &str = "persistent_control_strea
 /// Daemon and bridge support tail-first / paged `get_history` (`limit`, `before_index`)
 /// returning `has_more`, `next_before_index`, and `total_messages`.
 pub const HISTORY_PAGINATION_CAPABILITY: &str = "history_pagination";
+/// One shared daemon and API bridge serve CLI, Desktop, and VS Code while
+/// resolving Rayu sign-in, refresh, and billing per connection `product`.
+pub const SHARED_DAEMON_CAPABILITY: &str = "shared_daemon_v1";
+/// Multiple UIs can attach to the same live session simultaneously, mirroring
+/// prompts (`peer_user_message`) and surfacing `SessionInfo.active_products`.
+pub const MULTI_PRODUCT_SESSIONS_CAPABILITY: &str = "multi_product_sessions";
+/// Local API bridge supports idle-only safe `upgrade_runtime` against verified
+/// binaries inside the shared builds store.
+pub const UPGRADE_RUNTIME_CAPABILITY: &str = "upgrade_runtime_v1";
 
 /// Capability string naming `product` (`cli`, `vscode` or `desktop`).
 pub fn product_capability(product: &str) -> String {

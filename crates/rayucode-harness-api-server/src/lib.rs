@@ -44,7 +44,15 @@ use rayucode_transport::{Listener, Stream};
 // Socket paths live in `rayucode-harness-api` so clients and the bridge can never
 // resolve different directories (they once did, and the desktop app could not
 // connect as a result).
-pub use rayucode_harness_api::{api_socket_path, legacy_socket_path};
+pub use rayucode_harness_api::{
+    api_socket_path, legacy_socket_path, shared_api_socket_path, shared_legacy_socket_path,
+};
+
+/// Bound initial `hello` handshake wait so stalled sockets cannot exhaust shared
+/// bridge file descriptors (`SEC-7`).
+const DEFAULT_HELLO_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Minimum cooldown after an invalid or failed `upgrade_runtime` attempt (`SEC-7`).
+const UPGRADE_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Frames above this size are transient (history, transcripts, file reads).
 /// Their buffers are released instead of pinning that capacity for the rest
@@ -188,9 +196,15 @@ async fn daemon_capabilities_for_hello(socket: &std::path::Path) -> Vec<String> 
         .unwrap_or_default()
 }
 
+#[derive(Clone, Default)]
+struct DaemonPresenceSnapshot {
+    ids: std::collections::HashSet<String>,
+    active_products: std::collections::HashMap<String, Vec<String>>,
+}
+
 #[derive(Clone)]
 struct CachedUserConnections {
-    ids: std::collections::HashSet<String>,
+    snapshot: DaemonPresenceSnapshot,
     fetched_at: std::time::Instant,
     identity: Option<SocketIdentity>,
 }
@@ -202,7 +216,7 @@ static USER_CONNECTIONS_CACHE: std::sync::OnceLock<
 async fn daemon_user_connections_cached(
     socket: &std::path::Path,
     force_refresh: bool,
-) -> std::collections::HashSet<String> {
+) -> DaemonPresenceSnapshot {
     let current_id = socket_identity(socket);
     let cached = USER_CONNECTIONS_CACHE
         .get()
@@ -213,25 +227,25 @@ async fn daemon_user_connections_cached(
         && let Some(ref entry) = cached
         && entry.fetched_at.elapsed() < USER_CONNECTIONS_TTL
     {
-        return entry.ids.clone();
+        return entry.snapshot.clone();
     }
     match daemon_user_connections_live(socket).await {
-        Some(ids) => {
+        Some(snapshot) => {
             let cache =
                 USER_CONNECTIONS_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
             if let Ok(mut guard) = cache.lock() {
                 guard.insert(
                     socket.to_path_buf(),
                     CachedUserConnections {
-                        ids: ids.clone(),
+                        snapshot: snapshot.clone(),
                         fetched_at: std::time::Instant::now(),
                         identity: current_id,
                     },
                 );
             }
-            ids
+            snapshot
         }
-        None => cached.map(|entry| entry.ids).unwrap_or_default(),
+        None => cached.map(|entry| entry.snapshot).unwrap_or_default(),
     }
 }
 
@@ -348,12 +362,13 @@ async fn list_external_sessions_cached(
     .unwrap_or_default()
 }
 
-/// Fresh source-daemon connections. A disposable Ping never subscribes,
-/// resumes, or creates a session. Returns `None` on transient connect/timeout
-/// failure so callers avoid caching an empty presence snapshot over a good one.
+/// Fresh source-daemon connections and active-product sets. A disposable Ping
+/// never subscribes, resumes, or creates a session. Returns `None` on transient
+/// connect/timeout failure so callers avoid caching an empty presence snapshot
+/// over a good one.
 async fn daemon_user_connections_live(
     socket: &std::path::Path,
-) -> Option<std::collections::HashSet<String>> {
+) -> Option<DaemonPresenceSnapshot> {
     let probe = async {
         let mut stream = Stream::connect(socket)
             .await
@@ -367,15 +382,28 @@ async fn daemon_user_connections_live(
             anyhow::bail!("presence probe received an uncorrelated reply");
         }
         // Older daemons do not advertise connection presence.
-        if reply["user_connected_session_ids"].is_null() {
-            return Ok(std::collections::HashSet::new());
-        }
-        let ids: Vec<String> = serde_json::from_value(reply["user_connected_session_ids"].clone())
-            .context("parse connected session IDs")?;
-        Ok::<_, anyhow::Error>(ids.into_iter().filter(|id| !id.is_empty()).collect())
+        let ids: std::collections::HashSet<String> = if reply["user_connected_session_ids"].is_null() {
+            std::collections::HashSet::new()
+        } else {
+            let raw: Vec<String> =
+                serde_json::from_value(reply["user_connected_session_ids"].clone())
+                    .context("parse connected session IDs")?;
+            raw.into_iter().filter(|id| !id.is_empty()).collect()
+        };
+        let active_products: std::collections::HashMap<String, Vec<String>> =
+            if reply["session_active_products"].is_null() {
+                std::collections::HashMap::new()
+            } else {
+                serde_json::from_value(reply["session_active_products"].clone())
+                    .unwrap_or_default()
+            };
+        Ok::<_, anyhow::Error>(DaemonPresenceSnapshot {
+            ids,
+            active_products,
+        })
     };
     match tokio::time::timeout(std::time::Duration::from_millis(500), probe).await {
-        Ok(Ok(ids)) => Some(ids),
+        Ok(Ok(snapshot)) => Some(snapshot),
         Ok(Err(error)) => {
             eprintln!("Harness presence snapshot unavailable: {error:#}");
             None
@@ -391,6 +419,7 @@ async fn daemon_user_connections_live(
 async fn daemon_user_connections(socket: &std::path::Path) -> std::collections::HashSet<String> {
     daemon_user_connections_live(socket)
         .await
+        .map(|snapshot| snapshot.ids)
         .unwrap_or_default()
 }
 
@@ -576,6 +605,396 @@ impl Drop for WindowsBridgePidFile {
     }
 }
 
+struct BridgeUpgradeController {
+    single_flight: tokio::sync::Mutex<()>,
+    last_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
+    cooldown: std::time::Duration,
+    upgrade_tx: tokio::sync::mpsc::Sender<rayucode_build_support::VerifiedUpgradeCandidate>,
+}
+
+impl BridgeUpgradeController {
+    fn new(
+        upgrade_tx: tokio::sync::mpsc::Sender<rayucode_build_support::VerifiedUpgradeCandidate>,
+    ) -> Self {
+        Self {
+            single_flight: tokio::sync::Mutex::new(()),
+            last_failed_at: std::sync::Mutex::new(None),
+            cooldown: UPGRADE_FAILURE_COOLDOWN,
+            upgrade_tx,
+        }
+    }
+
+    fn cooldown_remaining(&self) -> Option<std::time::Duration> {
+        let guard = self.last_failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        let last = (*guard)?;
+        let elapsed = last.elapsed();
+        (elapsed < self.cooldown).then(|| self.cooldown - elapsed)
+    }
+
+    fn record_failure(&self) {
+        *self.last_failed_at.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now());
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn strip_runtime_identity_env(command: &mut std::process::Command) {
+    for key in [
+        "RAYU_RUNTIME_RELEASE_SEMVER",
+        "RAYU_RUNTIME_RELEASE_GIT_HASH",
+        "RAYU_RUNTIME_RELEASE_GIT_DATE",
+        "RAYU_RUNTIME_RELEASE_GIT_TAG",
+        "RAYU_READY_FD",
+    ] {
+        command.env_remove(key);
+    }
+}
+
+/// Perform self-upgrade of the local harness API bridge process once the daemon
+/// has accepted the idle upgrade (`SEC-1`).
+fn perform_bridge_self_upgrade(
+    verified: &rayucode_build_support::VerifiedUpgradeCandidate,
+    api_socket: &std::path::Path,
+    legacy_socket: &std::path::Path,
+) -> Result<()> {
+    rayucode_build_support::reverify_managed_upgrade_candidate(verified)
+        .context("bridge upgrade candidate changed before exec")?;
+    let mut command = std::process::Command::new(&verified.path);
+    command
+        .args(["--no-update", "api-bridge", "--api-socket"])
+        .arg(api_socket)
+        .env("RAYU_SOCKET", legacy_socket)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    strip_runtime_identity_env(&mut command);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // `File::open` and `UnixListener` set `CLOEXEC` by default on Unix, so
+        // exec atomically closes the old listener and flock on success while
+        // keeping the old bridge intact if exec returns an error.
+        let err = command.exec();
+        return Err(err).context("exec replacement api-bridge failed");
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command
+            .args(["--wait-for-pid", &std::process::id().to_string()])
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
+        let _child = command
+            .spawn()
+            .context("spawn replacement Windows api-bridge failed")?;
+        return Ok(());
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = command;
+        anyhow::bail!("bridge self-upgrade is unsupported on this platform");
+    }
+}
+
+async fn forward_daemon_upgrade_runtime(
+    legacy_socket: &std::path::Path,
+    candidate_path: &std::path::Path,
+) -> Result<(String, String)> {
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Stream::connect(legacy_socket),
+    )
+    .await
+    .context("timed out connecting to daemon for upgrade_runtime")?
+    .context("failed to connect to daemon for upgrade_runtime")?;
+    write_json_line(
+        &mut stream,
+        &serde_json::json!({
+            "type": "upgrade_runtime",
+            "id": 1,
+            "candidate": candidate_path.display().to_string(),
+        }),
+    )
+    .await?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        line.clear();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("timed out awaiting daemon upgrade_runtime status");
+        }
+        let n = tokio::time::timeout(remaining, read_frame(&mut reader, &mut line))
+            .await
+            .context("timed out awaiting daemon upgrade_runtime status")??;
+        if n == 0 {
+            anyhow::bail!("daemon closed connection before reporting upgrade_runtime status");
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply: Value = serde_json::from_str(line.trim())?;
+        match reply["type"].as_str() {
+            Some("ack") => continue,
+            Some("reload_progress") => {
+                let step = reply["step"].as_str().unwrap_or("failed").to_string();
+                let message = reply["message"]
+                    .as_str()
+                    .unwrap_or("Runtime upgrade status reported.")
+                    .to_string();
+                return Ok((step, message));
+            }
+            Some("error") => {
+                let message = reply["message"]
+                    .as_str()
+                    .unwrap_or("Daemon rejected runtime upgrade.")
+                    .to_string();
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("unknown") || lower.contains("unsupported") {
+                    return Ok((
+                        "unsupported".to_string(),
+                        format!(
+                            "Connected Rayu daemon does not support live runtime upgrades (missing `shared_daemon_v1` capability): {message}"
+                        ),
+                    ));
+                }
+                return Ok(("invalid".to_string(), message));
+            }
+            _ => continue,
+        }
+    }
+}
+
+async fn handle_upgrade_runtime_request(
+    api_id: u64,
+    request: &Value,
+    legacy_socket: &std::path::Path,
+    upgrade_controller: Option<&std::sync::Arc<BridgeUpgradeController>>,
+    shared_daemon_supported: bool,
+) -> (
+    ServerFrame,
+    Option<rayucode_build_support::VerifiedUpgradeCandidate>,
+) {
+    let Some(controller) = upgrade_controller else {
+        return (
+            ServerFrame::reply(
+                api_id,
+                ApiEvent::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "upgrade_runtime is not permitted over stdio or remote connections"
+                        .into(),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
+                },
+            ),
+            None,
+        );
+    };
+    if !shared_daemon_supported {
+        return (
+            ServerFrame::reply(
+                api_id,
+                ApiEvent::UpgradeRuntimeResult {
+                    status: "unsupported".into(),
+                    message: "Connected Rayu daemon does not support live runtime upgrades (missing `shared_daemon_v1` capability); restart or update the daemon.".into(),
+                    version: None,
+                },
+            ),
+            None,
+        );
+    }
+    let Ok(_flight_guard) = controller.single_flight.try_lock() else {
+        return (
+            ServerFrame::reply(
+                api_id,
+                ApiEvent::UpgradeRuntimeResult {
+                    status: "busy".into(),
+                    message: "Another runtime upgrade is already in progress.".into(),
+                    version: None,
+                },
+            ),
+            None,
+        );
+    };
+    if let Some(wait) = controller.cooldown_remaining() {
+        return (
+            ServerFrame::reply(
+                api_id,
+                ApiEvent::UpgradeRuntimeResult {
+                    status: "invalid".into(),
+                    message: format!(
+                        "Runtime upgrade temporarily rate-limited after a recent failed attempt (retry in {}s).",
+                        wait.as_secs().max(1)
+                    ),
+                    version: None,
+                },
+            ),
+            None,
+        );
+    }
+    let Some(candidate_str) = request["candidate"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        controller.record_failure();
+        return (
+            ServerFrame::reply(
+                api_id,
+                ApiEvent::UpgradeRuntimeResult {
+                    status: "invalid".into(),
+                    message: "upgrade_runtime requires a non-empty local candidate path.".into(),
+                    version: None,
+                },
+            ),
+            None,
+        );
+    };
+    let candidate_owned = PathBuf::from(candidate_str);
+    let verified = match tokio::task::spawn_blocking(move || {
+        rayucode_build_support::verify_managed_upgrade_candidate(&candidate_owned)
+    })
+    .await
+    {
+        Ok(Ok(verified)) => verified,
+        Ok(Err(error)) => {
+            controller.record_failure();
+            return (
+                ServerFrame::reply(
+                    api_id,
+                    ApiEvent::UpgradeRuntimeResult {
+                        status: "invalid".into(),
+                        message: format!("Runtime upgrade candidate rejected: {error}"),
+                        version: None,
+                    },
+                ),
+                None,
+            );
+        }
+        Err(_) => {
+            controller.record_failure();
+            return (
+                ServerFrame::reply(
+                    api_id,
+                    ApiEvent::UpgradeRuntimeResult {
+                        status: "failed".into(),
+                        message: "Runtime upgrade candidate verification task failed.".into(),
+                        version: None,
+                    },
+                ),
+                None,
+            );
+        }
+    };
+
+    let (step, message) = match forward_daemon_upgrade_runtime(legacy_socket, &verified.path).await
+    {
+        Ok(res) => res,
+        Err(error) => {
+            controller.record_failure();
+            return (
+                ServerFrame::reply(
+                    api_id,
+                    ApiEvent::UpgradeRuntimeResult {
+                        status: "failed".into(),
+                        message: format!("Runtime upgrade failed: {error}"),
+                        version: None,
+                    },
+                ),
+                None,
+            );
+        }
+    };
+
+    match step.as_str() {
+        "upgrading" => (
+            ServerFrame::reply(
+                api_id,
+                ApiEvent::UpgradeRuntimeResult {
+                    status: "upgrading".into(),
+                    message,
+                    version: Some(verified.version.clone()),
+                },
+            ),
+            Some(verified),
+        ),
+        "unchanged" => {
+            let bridge_older = rayucode_build_support::parse_strict_semver(&verified.version)
+                .ok()
+                .zip(
+                    rayucode_build_support::parse_strict_semver(
+                        rayucode_build_meta::update_semver(),
+                    )
+                    .ok(),
+                )
+                .is_some_and(|(cand, cur)| cand > cur);
+            if bridge_older {
+                (
+                    ServerFrame::reply(
+                        api_id,
+                        ApiEvent::UpgradeRuntimeResult {
+                            status: "upgrading".into(),
+                            message: "Daemon is already up to date; upgrading API bridge while idle."
+                                .into(),
+                            version: Some(verified.version.clone()),
+                        },
+                    ),
+                    Some(verified),
+                )
+            } else {
+                (
+                    ServerFrame::reply(
+                        api_id,
+                        ApiEvent::UpgradeRuntimeResult {
+                            status: "unchanged".into(),
+                            message,
+                            version: Some(verified.version),
+                        },
+                    ),
+                    None,
+                )
+            }
+        }
+        "busy" | "unsupported" => (
+            ServerFrame::reply(
+                api_id,
+                ApiEvent::UpgradeRuntimeResult {
+                    status: step,
+                    message,
+                    version: None,
+                },
+            ),
+            None,
+        ),
+        _ => {
+            controller.record_failure();
+            let normalized = if step == "failed" {
+                "failed".into()
+            } else {
+                "invalid".into()
+            };
+            (
+                ServerFrame::reply(
+                    api_id,
+                    ApiEvent::UpgradeRuntimeResult {
+                        status: normalized,
+                        message,
+                        version: None,
+                    },
+                ),
+                None,
+            )
+        }
+    }
+}
+
 pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<()> {
     run_bridge_with_watchdog(api_socket, legacy_socket, std::time::Duration::from_secs(2)).await
 }
@@ -694,9 +1113,22 @@ async fn run_bridge_with_watchdog(
         legacy_socket.display()
     );
     let (config_tx, _) = tokio::sync::broadcast::channel::<ServerFrame>(64);
+    let (upgrade_tx, mut upgrade_rx) =
+        tokio::sync::mpsc::channel::<rayucode_build_support::VerifiedUpgradeCandidate>(1);
+    let upgrade_controller = std::sync::Arc::new(BridgeUpgradeController::new(upgrade_tx));
     loop {
         #[cfg(unix)]
         let accept_res = tokio::select! {
+            biased;
+            Some(verified) = upgrade_rx.recv() => {
+                match perform_bridge_self_upgrade(&verified, &api_socket, &legacy_socket) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        eprintln!("harness API bridge: self-upgrade failed; keeping existing bridge: {error:#}");
+                        continue;
+                    }
+                }
+            }
             res = listener.accept() => res,
             _ = socket_watchdog.tick() => {
                 if let Some((expected_dev, expected_ino)) = bound_socket_id {
@@ -716,7 +1148,19 @@ async fn run_bridge_with_watchdog(
             }
         };
         #[cfg(not(unix))]
-        let accept_res = listener.accept().await;
+        let accept_res = tokio::select! {
+            biased;
+            Some(verified) = upgrade_rx.recv() => {
+                match perform_bridge_self_upgrade(&verified, &api_socket, &legacy_socket) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        eprintln!("harness API bridge: self-upgrade failed; keeping existing bridge: {error:#}");
+                        continue;
+                    }
+                }
+            }
+            res = listener.accept() => res,
+        };
         let (stream, _) = match accept_res {
             Ok(accepted) => accepted,
             Err(error) => {
@@ -727,10 +1171,18 @@ async fn run_bridge_with_watchdog(
                 continue;
             }
         };
+        #[cfg(unix)]
+        if let Err(error) = rayucode_transport::verify_peer_same_uid(&stream) {
+            eprintln!("harness API bridge: rejecting peer connection: {error}");
+            continue;
+        }
         let legacy = legacy_socket.clone();
         let config_bus = config_tx.clone();
+        let upgrade_ctl = std::sync::Arc::clone(&upgrade_controller);
         tokio::spawn(async move {
-            if let Err(error) = handle_api_client(stream, legacy, config_bus).await {
+            if let Err(error) =
+                handle_api_client(stream, legacy, config_bus, Some(upgrade_ctl)).await
+            {
                 eprintln!("harness API bridge: client ended: {error:#}");
             }
             // A closed client drops its translation state and buffers.
@@ -743,9 +1195,18 @@ async fn handle_api_client(
     stream: Stream,
     legacy_socket: PathBuf,
     config_tx: tokio::sync::broadcast::Sender<ServerFrame>,
+    upgrade_controller: Option<std::sync::Arc<BridgeUpgradeController>>,
 ) -> Result<()> {
     let (read_half, write_half) = stream.into_split();
-    run_bridge_stream_with_config_bus(read_half, write_half, legacy_socket, config_tx).await
+    run_bridge_stream_inner(
+        read_half,
+        write_half,
+        legacy_socket,
+        config_tx,
+        upgrade_controller,
+        DEFAULT_HELLO_HANDSHAKE_TIMEOUT,
+    )
+    .await
 }
 
 /// Serve the process's stdin/stdout as one API connection.
@@ -783,11 +1244,35 @@ where
 }
 
 /// Serve one stable API connection sharing a `ConfigChanged` broadcast bus with peer clients.
+/// Local runtime upgrade is disabled on raw/stdio streams (`SEC-1`).
 pub async fn run_bridge_stream_with_config_bus<R, W>(
     read_half: R,
     write_half: W,
     legacy_socket: PathBuf,
     config_tx: tokio::sync::broadcast::Sender<ServerFrame>,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    run_bridge_stream_inner(
+        read_half,
+        write_half,
+        legacy_socket,
+        config_tx,
+        None,
+        DEFAULT_HELLO_HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+async fn run_bridge_stream_inner<R, W>(
+    read_half: R,
+    write_half: W,
+    legacy_socket: PathBuf,
+    config_tx: tokio::sync::broadcast::Sender<ServerFrame>,
+    upgrade_controller: Option<std::sync::Arc<BridgeUpgradeController>>,
+    hello_timeout: std::time::Duration,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -799,8 +1284,28 @@ where
     let mut line = String::new();
     let mut pending = timing::Pending::default();
 
-    // 1. Handshake: first frame must be hello with a compatible version.
-    read_frame(&mut reader, &mut line).await?;
+    // 1. Handshake: first frame must be hello with a compatible version within
+    //    the bounded handshake timeout (`SEC-7`).
+    match tokio::time::timeout(hello_timeout, read_frame(&mut reader, &mut line)).await {
+        Ok(Ok(0)) => return Ok(()),
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => return Err(error.into()),
+        Err(_) => {
+            let frame = ServerFrame::event(ApiEvent::Error {
+                code: ErrorCode::InvalidRequest,
+                message: "hello handshake timed out".into(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
+            });
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                write_json_line(&mut write_half, &frame),
+            )
+            .await;
+            return Ok(());
+        }
+    }
     // A malformed first frame used to abort the task, closing the connection
     // with no reply at all: the client saw only an EOF and could not tell a
     // protocol mistake from a crashed bridge. Say what was wrong, then close.
@@ -841,6 +1346,48 @@ where
         write_json_line(&mut write_half, &frame).await?;
         return Ok(());
     }
+    // Strict `Hello.product` validation (`SEC-8`): reject any malformed
+    // non-empty product identifier instead of silently accepting or forwarding.
+    let requested_product = match hello.get("product") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if let Some(parsed) = rayucode_base::product::Product::parse(trimmed) {
+                Some(parsed)
+            } else {
+                let frame = ServerFrame::reply(
+                    reply_to,
+                    ApiEvent::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!(
+                            "invalid hello product `{trimmed}`; expected one of cli, desktop, vscode"
+                        ),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
+                    },
+                );
+                write_json_line(&mut write_half, &frame).await?;
+                return Ok(());
+            }
+        }
+        Some(_) => {
+            let frame = ServerFrame::reply(
+                reply_to,
+                ApiEvent::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "hello `product` must be a string".into(),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
+                },
+            );
+            write_json_line(&mut write_half, &frame).await?;
+            return Ok(());
+        }
+    };
     let hello_at = std::time::Instant::now();
     // Do not claim a usable connection before the native daemon is reachable.
     let legacy = Stream::connect(&legacy_socket)
@@ -872,6 +1419,18 @@ where
     let history_pagination_supported = daemon_caps
         .iter()
         .any(|cap| cap == rayucode_harness_api::HISTORY_PAGINATION_CAPABILITY);
+    let shared_daemon_supported = daemon_caps
+        .iter()
+        .any(|cap| cap == rayucode_harness_api::SHARED_DAEMON_CAPABILITY);
+    let multi_product_supported = daemon_caps
+        .iter()
+        .any(|cap| cap == rayucode_harness_api::MULTI_PRODUCT_SESSIONS_CAPABILITY);
+    let effective_product = if shared_daemon_supported {
+        requested_product.unwrap_or_else(rayucode_base::product::Product::current)
+    } else {
+        rayucode_base::product::Product::current()
+    };
+    let upgrade_runtime_supported = upgrade_controller.is_some() && shared_daemon_supported;
     let model_route_presentation = rayucode_harness_api::MODEL_ROUTE_PRESENTATION_CAPABILITY;
     let hello_ok = ServerFrame::reply(
         reply_to,
@@ -908,7 +1467,7 @@ where
             .into_iter()
             .map(str::to_string)
             .chain(std::iter::once(rayucode_harness_api::product_capability(
-                rayucode_base::product::Product::current().as_str(),
+                effective_product.as_str(),
             )))
             .chain(user_connections_supported.then(|| "session_connections".to_string()))
             .chain(global_runtime_commands_supported.then(|| "global_runtime_commands".to_string()))
@@ -928,6 +1487,7 @@ where
                     "swarm_live_events",
                     "overnight_v1",
                     "schedules_cron_v1",
+                    "skills_install_v1",
                     "mcp_control",
                     "telegram_control",
                     "config_features",
@@ -958,6 +1518,18 @@ where
                 history_pagination_supported
                     .then(|| rayucode_harness_api::HISTORY_PAGINATION_CAPABILITY.to_string()),
             )
+            .chain(
+                shared_daemon_supported
+                    .then(|| rayucode_harness_api::SHARED_DAEMON_CAPABILITY.to_string()),
+            )
+            .chain(
+                multi_product_supported
+                    .then(|| rayucode_harness_api::MULTI_PRODUCT_SESSIONS_CAPABILITY.to_string()),
+            )
+            .chain(
+                upgrade_runtime_supported
+                    .then(|| rayucode_harness_api::UPGRADE_RUNTIME_CAPABILITY.to_string()),
+            )
             .collect(),
         },
     );
@@ -970,6 +1542,7 @@ where
     let mut state = translate::BridgeState::with_crash_on_disconnect(
         client_name.starts_with("rayucode-desktop-"),
     );
+    state.client_product = shared_daemon_supported.then_some(effective_product);
     state.session_tools_supported = session_tools_supported;
     state.supports_user_response = hello["supports_user_response"].as_bool().unwrap_or(false);
     state.supports_user_questions =
@@ -1106,11 +1679,34 @@ where
                     allocator::trim();
                     continue;
                 }
+                if request["req"] == "upgrade_runtime" {
+                    let api_id = request["id"].as_u64().unwrap_or(0);
+                    let (reply_frame, trigger_self_upgrade) = handle_upgrade_runtime_request(
+                        api_id,
+                        &request,
+                        &legacy_socket,
+                        upgrade_controller.as_ref(),
+                        shared_daemon_supported,
+                    )
+                    .await;
+                    write_frame_timed(&mut write_half, &reply_frame, &mut pending, "bridge")
+                        .await?;
+                    if let (Some(verified), Some(controller)) =
+                        (trigger_self_upgrade, upgrade_controller.as_ref())
+                    {
+                        let _ = controller.upgrade_tx.try_send(verified);
+                    }
+                    continue;
+                }
                 if request["req"] == "list_sessions" {
                     let force_refresh = request["force_refresh"].as_bool().unwrap_or(false);
-                    state.user_connected_sessions = if user_connections_supported {
+                    let presence = if user_connections_supported {
                         daemon_user_connections_cached(&legacy_socket, force_refresh).await
-                    } else { Default::default() };
+                    } else {
+                        DaemonPresenceSnapshot::default()
+                    };
+                    state.user_connected_sessions = presence.ids;
+                    state.session_active_products = presence.active_products;
                     if request["include_external"].as_bool().unwrap_or(false) {
                         let scan_limit = request["limit"]
                             .as_u64()
@@ -2296,5 +2892,467 @@ mod fragmented_reply_tests {
         })
         .await
         .expect("persistent control stream and history pagination must succeed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shared_bridge_multi_product_clients_active_products_and_peer_user_message() {
+        use tokio::net::UnixStream;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let unique = format!(
+                "rayu-shared-bridge-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let legacy_path = std::env::temp_dir().join(format!("{unique}-legacy.sock"));
+            let api_path = std::env::temp_dir().join(format!("{unique}-api.sock"));
+            let legacy_listener = UnixListener::bind(&legacy_path).unwrap();
+
+            // Mock shared daemon accepting concurrent ping probes and client streams.
+            let daemon_task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = legacy_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut lines = BufReader::new(r).lines();
+                        let Some(Ok(first)) = lines.next_line().await.transpose() else {
+                            return;
+                        };
+                        let req: Value = serde_json::from_str(&first).unwrap();
+                        if req["type"] == "ping" {
+                            let _ = write_json_line(
+                                &mut w,
+                                &json!({
+                                    "type": "pong",
+                                    "id": req["id"],
+                                    "capabilities": [
+                                        "session_connections",
+                                        "shared_daemon_v1",
+                                        "multi_product_sessions",
+                                        "runtime_commands",
+                                        "global_runtime_commands",
+                                        "persistent_control_stream_v1"
+                                    ],
+                                    "user_connected_session_ids": ["sess_shared"],
+                                    "session_active_products": {
+                                        "sess_shared": ["desktop", "vscode"]
+                                    }
+                                }),
+                            )
+                            .await;
+                            return;
+                        }
+                        if req["type"] == "subscribe" {
+                            let _ = write_json_line(&mut w, &json!({"type": "done", "id": req["id"]})).await;
+                            while let Ok(Some(next_line)) = lines.next_line().await {
+                                let msg: Value = serde_json::from_str(&next_line).unwrap();
+                                if msg["type"] == "state" {
+                                    let _ = write_json_line(
+                                        &mut w,
+                                        &json!({
+                                            "type": "state",
+                                            "id": msg["id"],
+                                            "session_id": "sess_shared",
+                                            "is_processing": false,
+                                            "all_sessions": ["sess_shared"]
+                                        }),
+                                    )
+                                    .await;
+                                    if req["client_product"] == "vscode" {
+                                        let _ = write_json_line(
+                                            &mut w,
+                                            &json!({
+                                                "type": "peer_user_message",
+                                                "content": "hello from desktop",
+                                                "product": "desktop"
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                } else if msg["type"] == "get_model_catalog" {
+                                    let _ = write_json_line(
+                                        &mut w,
+                                        &json!({
+                                            "type": "model_catalog",
+                                            "id": msg["id"],
+                                            "models": ["claude-sonnet"],
+                                            "current": "claude-sonnet"
+                                        }),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let bridge_api = api_path.clone();
+            let bridge_legacy = legacy_path.clone();
+            let bridge_task = tokio::spawn(async move {
+                let _ = run_bridge(bridge_api, bridge_legacy).await;
+            });
+
+            // Wait until bridge socket is listening.
+            for _ in 0..40 {
+                if UnixStream::connect(&api_path).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+
+            // Connect Desktop and VS Code simultaneously to the ONE shared bridge.
+            let desktop_stream = UnixStream::connect(&api_path).await.unwrap();
+            let (d_r, mut d_w) = desktop_stream.into_split();
+            let mut d_lines = BufReader::new(d_r).lines();
+            write_json_line(
+                &mut d_w,
+                &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"client":"rayucode-desktop","product":"desktop"}),
+            )
+            .await
+            .unwrap();
+            let d_hello: Value =
+                serde_json::from_str(&d_lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(d_hello["ev"], "hello_ok");
+            let d_caps = d_hello["capabilities"].as_array().unwrap();
+            assert!(d_caps.iter().any(|c| c == "product:desktop"));
+            assert!(d_caps.iter().any(|c| c == "shared_daemon_v1"));
+            assert!(d_caps.iter().any(|c| c == "multi_product_sessions"));
+            assert!(d_caps.iter().any(|c| c == "upgrade_runtime_v1"));
+
+            let vscode_stream = UnixStream::connect(&api_path).await.unwrap();
+            let (v_r, mut v_w) = vscode_stream.into_split();
+            let mut v_lines = BufReader::new(v_r).lines();
+            write_json_line(
+                &mut v_w,
+                &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"client":"rayucode-vscode","product":"vscode"}),
+            )
+            .await
+            .unwrap();
+            let v_hello: Value =
+                serde_json::from_str(&v_lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(v_hello["ev"], "hello_ok");
+            let v_caps = v_hello["capabilities"].as_array().unwrap();
+            assert!(v_caps.iter().any(|c| c == "product:vscode"));
+            assert!(!v_caps.iter().any(|c| c == "product:desktop"));
+
+            // Desktop attaches, then VS Code attaches and receives PeerUserMessage + active_products.
+            write_json_line(
+                &mut d_w,
+                &json!({"v":1,"id":2,"req":"attach_session","session_id":"sess_shared"}),
+            )
+            .await
+            .unwrap();
+            let d_attached = loop {
+                let frame: Value =
+                    serde_json::from_str(&d_lines.next_line().await.unwrap().unwrap()).unwrap();
+                if frame["ev"] == "attached" {
+                    break frame;
+                }
+            };
+            assert_eq!(d_attached["session"]["session_id"], "sess_shared");
+
+            write_json_line(
+                &mut v_w,
+                &json!({"v":1,"id":2,"req":"attach_session","session_id":"sess_shared"}),
+            )
+            .await
+            .unwrap();
+            let mut saw_v_attached = false;
+            let mut saw_peer_msg = false;
+            while !(saw_v_attached && saw_peer_msg) {
+                let frame: Value =
+                    serde_json::from_str(&v_lines.next_line().await.unwrap().unwrap()).unwrap();
+                if frame["ev"] == "attached" {
+                    saw_v_attached = true;
+                } else if frame["ev"] == "peer_user_message" {
+                    assert_eq!(frame["session_id"], "sess_shared");
+                    assert_eq!(frame["content"], "hello from desktop");
+                    assert_eq!(frame["product"], "desktop");
+                    saw_peer_msg = true;
+                }
+            }
+
+            // list_sessions reports active_products: ["desktop", "vscode"].
+            write_json_line(
+                &mut d_w,
+                &json!({"v":1,"id":3,"req":"list_sessions","force_refresh":true}),
+            )
+            .await
+            .unwrap();
+            let list_reply = loop {
+                let frame: Value =
+                    serde_json::from_str(&d_lines.next_line().await.unwrap().unwrap()).unwrap();
+                if frame["reply_to"] == 3 {
+                    break frame;
+                }
+            };
+            assert_eq!(list_reply["ev"], "sessions");
+            let shared_entry = list_reply["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["session_id"] == "sess_shared")
+                .expect("sess_shared listed");
+            assert_eq!(shared_entry["active_products"], json!(["desktop", "vscode"]));
+
+            drop(d_w);
+            drop(d_lines);
+            drop(v_w);
+            drop(v_lines);
+            bridge_task.abort();
+            daemon_task.abort();
+            let _ = std::fs::remove_file(&api_path);
+            let _ = std::fs::remove_file(api_path.with_extension("lock"));
+            let _ = std::fs::remove_file(&legacy_path);
+        })
+        .await
+        .expect("multi-product shared bridge test");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bridge_sec1_sec7_sec8_abuse_cases() {
+        let legacy_path = std::env::temp_dir().join(format!(
+            "rayu-sec-abuse-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&legacy_path).unwrap();
+
+        // 1. SEC-8: Malformed Hello.product rejected with InvalidRequest before daemon connect.
+        {
+            let (client, bridge) = tokio::io::duplex(4096);
+            let (br, bw) = tokio::io::split(bridge);
+            let task = tokio::spawn(run_bridge_stream(br, bw, legacy_path.clone()));
+            let (cr, mut cw) = tokio::io::split(client);
+            let mut reader = BufReader::new(cr);
+            write_json_line(
+                &mut cw,
+                &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"product":"../../etc/passwd"}),
+            )
+            .await
+            .unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["ev"], "error");
+            assert_eq!(reply["code"], "invalid_request");
+            assert!(reply["message"].as_str().unwrap().contains("invalid hello product"));
+            task.await.unwrap().unwrap();
+        }
+
+        // 2. SEC-7: Stalled handshake closes after bounded timeout.
+        {
+            let (client, bridge) = tokio::io::duplex(4096);
+            let (br, bw) = tokio::io::split(bridge);
+            let (config_tx, _) = tokio::sync::broadcast::channel::<ServerFrame>(4);
+            let task = tokio::spawn(run_bridge_stream_inner(
+                br,
+                bw,
+                legacy_path.clone(),
+                config_tx,
+                None,
+                std::time::Duration::from_millis(120),
+            ));
+            let (cr, _cw) = tokio::io::split(client);
+            let mut reader = BufReader::new(cr);
+            let mut line = String::new();
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .expect("stalled handshake must time out promptly")
+                .unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["ev"], "error");
+            assert!(reply["message"].as_str().unwrap().contains("timed out"));
+            task.await.unwrap().unwrap();
+        }
+
+        // 3. SEC-1: `--stdio` (no upgrade_controller) omits `upgrade_runtime_v1` and rejects `upgrade_runtime`.
+        {
+            let (client, bridge) = tokio::io::duplex(4096);
+            let (br, bw) = tokio::io::split(bridge);
+            let task = tokio::spawn(run_bridge_stream(br, bw, legacy_path.clone()));
+            let (cr, mut cw) = tokio::io::split(client);
+            let mut reader = BufReader::new(cr);
+            write_json_line(
+                &mut cw,
+                &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1}),
+            )
+            .await
+            .unwrap();
+            let (_daemon_stream, _) = listener.accept().await.unwrap();
+            // Answer capability ping on second accept if any.
+            if let Ok(Ok((mut cap_stream, _))) = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                listener.accept(),
+            )
+            .await
+            {
+                let mut cap_line = String::new();
+                let mut cap_reader = BufReader::new(&mut cap_stream);
+                let _ = cap_reader.read_line(&mut cap_line).await;
+                let _ = write_json_line(
+                    &mut cap_stream,
+                    &json!({"type":"pong","id":0,"capabilities":["shared_daemon_v1"]}),
+                )
+                .await;
+            }
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let hello_ok: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(hello_ok["ev"], "hello_ok");
+            assert!(
+                !hello_ok["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c == "upgrade_runtime_v1"),
+                "SEC-1: stdio stream must never advertise upgrade_runtime_v1"
+            );
+
+            write_json_line(
+                &mut cw,
+                &json!({"v":1,"id":2,"req":"upgrade_runtime","candidate":"/tmp/evil-rayu"}),
+            )
+            .await
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let err_reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(err_reply["ev"], "error");
+            assert_eq!(err_reply["code"], "invalid_request");
+            drop(cw);
+            drop(reader);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+        }
+
+        // 4. SEC-1 + SEC-7: Local upgrade_runtime rejects outside path AND enforces cooldown.
+        {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let ctl = std::sync::Arc::new(BridgeUpgradeController::new(tx));
+            let (first, trigger1) = handle_upgrade_runtime_request(
+                10,
+                &json!({"v":1,"id":10,"req":"upgrade_runtime","candidate":"/tmp/definitely-outside-rayu"}),
+                &legacy_path,
+                Some(&ctl),
+                true,
+            )
+            .await;
+            assert!(trigger1.is_none());
+            assert!(matches!(
+                first.event,
+                ApiEvent::UpgradeRuntimeResult { ref status, .. } if status == "invalid"
+            ));
+
+            let (second, trigger2) = handle_upgrade_runtime_request(
+                11,
+                &json!({"v":1,"id":11,"req":"upgrade_runtime","candidate":"/tmp/another-attempt"}),
+                &legacy_path,
+                Some(&ctl),
+                true,
+            )
+            .await;
+            assert!(trigger2.is_none());
+            assert!(matches!(
+                second.event,
+                ApiEvent::UpgradeRuntimeResult { ref status, ref message, .. }
+                    if status == "invalid" && message.contains("rate-limited")
+            ));
+        }
+
+        // 5. N-3: Pre-shared_daemon_v1 daemon returns structured `unsupported`
+        //    diagnostic instead of opaque unknown-request or tripping cooldown.
+        {
+            let old_legacy_path = std::env::temp_dir().join(format!(
+                "rayu-old-daemon-{}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&old_legacy_path);
+            let old_listener = tokio::net::UnixListener::bind(&old_legacy_path).unwrap();
+            let (client, bridge) = tokio::io::duplex(4096);
+            let (br, bw) = tokio::io::split(bridge);
+            let (config_tx, _) = tokio::sync::broadcast::channel::<ServerFrame>(4);
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let ctl = std::sync::Arc::new(BridgeUpgradeController::new(tx));
+            let ctl_for_task = std::sync::Arc::clone(&ctl);
+            let task = tokio::spawn(run_bridge_stream_inner(
+                br,
+                bw,
+                old_legacy_path.clone(),
+                config_tx,
+                Some(ctl_for_task),
+                DEFAULT_HELLO_HANDSHAKE_TIMEOUT,
+            ));
+            let (cr, mut cw) = tokio::io::split(client);
+            let mut reader = BufReader::new(cr);
+            write_json_line(
+                &mut cw,
+                &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1}),
+            )
+            .await
+            .unwrap();
+            let (_daemon_stream, _) = old_listener.accept().await.unwrap();
+            if let Ok(Ok((mut cap_stream, _))) = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                old_listener.accept(),
+            )
+            .await
+            {
+                let mut cap_line = String::new();
+                let mut cap_reader = BufReader::new(&mut cap_stream);
+                let _ = cap_reader.read_line(&mut cap_line).await;
+                let _ = write_json_line(
+                    &mut cap_stream,
+                    &json!({"type":"pong","id":0,"capabilities":["session_connections"]}),
+                )
+                .await;
+            }
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let hello_ok: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(hello_ok["ev"], "hello_ok");
+            let caps = hello_ok["capabilities"].as_array().unwrap();
+            assert!(!caps.iter().any(|c| c == "shared_daemon_v1"));
+            assert!(!caps.iter().any(|c| c == "upgrade_runtime_v1"));
+
+            write_json_line(
+                &mut cw,
+                &json!({"v":1,"id":2,"req":"upgrade_runtime","candidate":"/tmp/rayu"}),
+            )
+            .await
+            .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["ev"], "upgrade_runtime_result");
+            assert_eq!(reply["status"], "unsupported");
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("shared_daemon_v1"),
+                "expected clear shared_daemon_v1 diagnostic, got: {reply}"
+            );
+            assert!(
+                ctl.cooldown_remaining().is_none(),
+                "unsupported daemon reply must not trigger security failure cooldown"
+            );
+
+            drop(cw);
+            drop(reader);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+            drop(old_listener);
+            let _ = std::fs::remove_file(&old_legacy_path);
+        }
+
+        drop(listener);
+        let _ = std::fs::remove_file(&legacy_path);
     }
 }

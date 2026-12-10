@@ -5,6 +5,7 @@ mod turn;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,10 +15,10 @@ static BRIDGE_POLLING_ACTIVE: AtomicBool = AtomicBool::new(false);
 use anyhow::{Result, ensure};
 use rayucode_base::telegram::remote::{Callback, Delivery, Message, Mode, PollFailure, Transport};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 
-use super::SessionAgents;
+use super::{ClientConnectionInfo, SessionAgents, SwarmMember};
 use crate::safety::telegram as permissions;
 use crate::telegram_remote::{self, Cursor, Link};
 use turn::Control;
@@ -25,7 +26,13 @@ use turn::Control;
 const HELP: &str = "/sessions — choose a session\n/status — show the selected session\n/model — choose a model\n/provider — inspect providers\n/connect — set up a provider on the host\n/interrupt — cancel the current turn\n/disconnect — unlink Telegram from this host";
 const INBOUND_WAIT: Duration = Duration::from_secs(2);
 
-pub(super) async fn run(socket: PathBuf, sessions: SessionAgents, server_name: String) {
+pub(super) async fn run(
+    socket: PathBuf,
+    sessions: SessionAgents,
+    client_connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+    swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
+    server_name: String,
+) {
     BRIDGE_TASK_SPAWNED.store(true, Ordering::Relaxed);
     loop {
         let outcome = async {
@@ -45,8 +52,15 @@ pub(super) async fn run(socket: PathBuf, sessions: SessionAgents, server_name: S
                 return Ok(());
             };
             BRIDGE_POLLING_ACTIVE.store(true, Ordering::Relaxed);
-            let res =
-                Bridge::run(socket.clone(), sessions.clone(), link, server_name.clone()).await;
+            let res = Bridge::run(
+                socket.clone(),
+                sessions.clone(),
+                client_connections.clone(),
+                swarm_members.clone(),
+                link,
+                server_name.clone(),
+            )
+            .await;
             BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
             res
         }
@@ -78,6 +92,8 @@ struct Bridge {
     socket: PathBuf,
     server_name: String,
     sessions: SessionAgents,
+    client_connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+    swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
     link: Link,
     transport: Transport,
     outbound: JoinSet<Result<()>>,
@@ -104,6 +120,8 @@ impl Bridge {
     async fn run(
         socket: PathBuf,
         sessions: SessionAgents,
+        client_connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+        swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
         mut link: Link,
         server_name: String,
     ) -> Result<()> {
@@ -185,6 +203,8 @@ impl Bridge {
             socket,
             server_name,
             sessions,
+            client_connections,
+            swarm_members,
             link,
             transport,
             outbound: JoinSet::new(),
@@ -724,9 +744,10 @@ impl Bridge {
         if self.sessions.read().await.contains_key(session_id) {
             return Ok(self.socket.clone());
         }
-        if let Some(owner) = crate::storage::session_owner_product(session_id)
-            && owner != rayucode_core::product::Product::current()
-        {
+        // Only fall back to another product's legacy socket when a different
+        // live daemon PID owns the session; sessions belonging to this shared
+        // daemon (regardless of client product) always route locally.
+        if let Some((owner, _pid)) = crate::storage::session_owned_by_other_daemon(session_id) {
             if let Some(remote_socket) = crate::storage::product_socket_for(owner) {
                 return Ok(remote_socket);
             }
@@ -1280,7 +1301,12 @@ impl Bridge {
     }
 
     async fn session_rows(&self) -> Result<Vec<SessionRow>> {
-        eligible_sessions(Some(&self.sessions)).await
+        eligible_sessions_with_connections(
+            Some(&self.sessions),
+            Some(&self.client_connections),
+            Some(&self.swarm_members),
+        )
+        .await
     }
 
     async fn snapshot(&self, registered: &mut bool) -> Result<()> {
@@ -1366,20 +1392,73 @@ impl SessionRow {
 /// Desktop, VS Code) plus recent saved Rayu sessions on disk. Shared by
 /// `/sessions` in Telegram, Mini App snapshots, and `telegram sessions`.
 pub(super) async fn eligible_sessions(sessions: Option<&SessionAgents>) -> Result<Vec<SessionRow>> {
+    eligible_sessions_with_connections(sessions, None, None).await
+}
+
+fn format_products_badge(products: &[rayucode_core::product::Product]) -> Option<String> {
+    if products.is_empty() {
+        return None;
+    }
+    if products.len() == 1 && products[0] == rayucode_core::product::Product::current() {
+        return None;
+    }
+    let labels: Vec<&'static str> = products.iter().map(|p| product_badge(*p)).collect();
+    Some(labels.join(", "))
+}
+
+pub(super) async fn eligible_sessions_with_connections(
+    sessions: Option<&SessionAgents>,
+    client_connections: Option<&Arc<RwLock<HashMap<String, ClientConnectionInfo>>>>,
+    swarm_members: Option<&Arc<RwLock<HashMap<String, SwarmMember>>>>,
+) -> Result<Vec<SessionRow>> {
     let mut live_rows = Vec::new();
+    let live_active_map = if let Some(connections) = client_connections {
+        let guard = connections.read().await;
+        if let Some(members) = swarm_members {
+            let members_guard = members.read().await;
+            super::session_connections::session_active_products_map(&guard, &members_guard)
+        } else {
+            let empty_members = HashMap::new();
+            super::session_connections::session_active_products_map(&guard, &empty_members)
+        }
+    } else {
+        HashMap::new()
+    };
     if let Some(sessions) = sessions {
-        let current_product = Some(
-            rayucode_core::product::Product::current()
-                .as_str()
-                .to_string(),
-        );
-        let live: Vec<_> = sessions.read().await.values().cloned().collect();
-        for agent in live {
-            if let Ok(agent) = agent.try_lock()
-                && let Some(row) =
-                    SessionRow::new(agent.session_for_history(), true, current_product.clone())
-            {
-                live_rows.push(row);
+        let live: Vec<(String, _)> = sessions
+            .read()
+            .await
+            .iter()
+            .map(|(id, agent)| (id.clone(), Arc::clone(agent)))
+            .collect();
+        for (id, agent) in live {
+            if let Ok(agent) = agent.try_lock() {
+                let mut products: Vec<rayucode_core::product::Product> = live_active_map
+                    .get(&id)
+                    .map(|raw| {
+                        raw.iter()
+                            .filter_map(|p| rayucode_core::product::Product::parse(p))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if products.is_empty() {
+                    products = crate::storage::session_active_products(&id);
+                }
+                if products.is_empty() {
+                    products.push(rayucode_core::product::Product::current());
+                }
+                let primary_product = products.first().map(|p| p.as_str().to_string());
+                if let Some(mut row) =
+                    SessionRow::new(agent.session_for_history(), true, primary_product)
+                {
+                    if let Some(badge) = format_products_badge(&products) {
+                        row.title = format!("[{badge}] {}", row.title)
+                            .chars()
+                            .take(180)
+                            .collect();
+                    }
+                    live_rows.push(row);
+                }
             }
         }
     }

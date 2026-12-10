@@ -97,6 +97,22 @@ test("protocol minor version matches the Rust constant", () => {
   assert.equal(API_VERSION_MINOR, Number(match![1]));
 });
 
+test("v1.21 shared-engine fields match the Rust schema", () => {
+  const rustReqs = fs.readFileSync(path.join(rustCrate, "requests.rs"), "utf8");
+  const rustEvents = fs.readFileSync(path.join(rustCrate, "events.rs"), "utf8");
+  const typescript = fs.readFileSync(path.resolve(here, "../src/protocol.ts"), "utf8");
+  assert.match(rustReqs, /Hello\s*{[\s\S]*?product:\s*Option<String>/);
+  assert.match(typescript, /req:\s*"hello"[\s\S]*?product\?:\s*string/);
+  assert.match(rustReqs, /UpgradeRuntime\s*{[\s\S]*?candidate:\s*String/);
+  assert.match(typescript, /req:\s*"upgrade_runtime"[\s\S]*?candidate:\s*string/);
+  assert.match(rustEvents, /pub\s+active_products:\s*Vec<String>/);
+  assert.match(typescript, /active_products\?:\s*string\[\]/);
+  assert.match(rustEvents, /PeerUserMessage\s*{[\s\S]*?product:\s*Option<String>/);
+  assert.match(typescript, /ev:\s*"peer_user_message"[\s\S]*?product\?:\s*string/);
+  assert.match(rustEvents, /UpgradeRuntimeResult\s*{[\s\S]*?status:\s*String/);
+  assert.match(typescript, /ev:\s*"upgrade_runtime_result"[\s\S]*?status:\s*string/);
+});
+
 test("socket path rules match the Rust resolver", async () => {
   const source = fs.readFileSync(path.join(rustCrate, "sockets.rs"), "utf8");
   for (const key of ["RAYU_RUNTIME_DIR", "XDG_RUNTIME_DIR", "RAYU_API_SOCKET", "RAYU_SOCKET"]) {

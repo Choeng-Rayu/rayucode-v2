@@ -61,6 +61,10 @@ pub(super) struct ClientConnectionInfo {
     /// kitty/DISPLAY/...). Used to route spawn/focus hooks to the client's
     /// terminal instead of the long-lived server's stale startup env (#405).
     pub(super) terminal_env: Vec<(String, String)>,
+    pub(super) product: rayucode_core::product::Product,
+    /// True for transient observers (such as `rayu-telegram` or detached-turn
+    /// claims) that should not be reported as attached interactive UI products.
+    pub(super) is_transient_observer: bool,
     pub(super) disconnect_tx: mpsc::UnboundedSender<()>,
 }
 

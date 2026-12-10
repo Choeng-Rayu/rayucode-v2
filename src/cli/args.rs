@@ -6,9 +6,11 @@ mod cloud_env;
 pub(crate) use cloud_env::CloudEnvCommand;
 mod google;
 mod mcp;
+mod skills;
 #[allow(unused_imports)]
 pub(crate) use google::{GoogleAccessTierArg, GoogleLoginArgs};
 pub(crate) use mcp::McpCommand;
+pub(crate) use skills::SkillsCommand;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum TranscriptModeArg {
@@ -166,6 +168,12 @@ pub(crate) enum Command {
         action: McpCommand,
     },
 
+    /// List, install, or toggle Agent Skills (including Obsidian Connectors)
+    Skills {
+        #[command(subcommand)]
+        action: SkillsCommand,
+    },
+
     /// Start the agent server (background daemon)
     Serve {
         /// Internal: mark this server as temporary so it can self-clean when its owner exits.
@@ -179,6 +187,10 @@ pub(crate) enum Command {
         /// Internal: idle shutdown timeout in seconds for a temporary server.
         #[arg(long, hide = true)]
         temp_idle_timeout_secs: Option<u64>,
+
+        /// Internal: wait up to 5s for a replaced daemon PID to exit before binding (Windows upgrade handoff).
+        #[arg(long = "wait-for-pid", hide = true)]
+        wait_for_pid: Option<u32>,
 
         /// Stable display name for this server in connected clients and session pickers.
         ///
@@ -674,6 +686,10 @@ pub(crate) enum Command {
         /// Starts the shared daemon if needed; does not create an API socket.
         #[arg(long, conflicts_with = "api_socket")]
         stdio: bool,
+
+        /// Internal: wait up to 5s for a replaced bridge PID to exit before binding (Windows upgrade handoff).
+        #[arg(long = "wait-for-pid", hide = true)]
+        wait_for_pid: Option<u32>,
 
         /// Product this bridge and its daemon serve: cli (default), vscode or
         /// desktop. See `rayu serve --product`. Same as RAYU_PRODUCT.

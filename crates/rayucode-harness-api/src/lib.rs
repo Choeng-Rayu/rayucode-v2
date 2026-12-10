@@ -50,7 +50,10 @@ pub use rayucode_side_panel_types::{
 };
 pub use rayucode_usage_types::{ModelUsage, compare_model_usage};
 pub use requests::*;
-pub use sockets::{api_socket_path, legacy_socket_path, runtime_dir};
+pub use sockets::{
+    api_socket_path, legacy_socket_path, runtime_dir, shared_api_socket_path,
+    shared_legacy_socket_path, shared_runtime_dir,
+};
 pub use swarm_metadata::{
     enrich_sessions_from_local_swarm_state, enrich_sessions_from_swarm_state,
 };
@@ -75,7 +78,11 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// - 20: `persistent_control_stream` and `history_pagination` capabilities; optional
 ///   `ListSessions.force_refresh`, `GetHistory.{limit, before_index}`, and
 ///   `History.{has_more, next_before_index, total_messages}`.
-pub const API_VERSION_MINOR: u32 = 20;
+/// - 21: `shared_daemon_v1`, `multi_product_sessions`, and `upgrade_runtime_v1`
+///   capabilities; optional `Hello.product`, `SessionInfo.active_products`,
+///   `ApiEvent::PeerUserMessage`, `ApiRequest::UpgradeRuntime`, and
+///   `ApiEvent::UpgradeRuntimeResult`.
+pub const API_VERSION_MINOR: u32 = 21;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -22,94 +22,166 @@ pub(super) const DELTA_ZSTD_WINDOW_LOG_MAX: u32 = 29;
 /// Partial downloads older than this are pruned automatically.
 const PARTIAL_DOWNLOAD_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Advisory cross-process lock guard for update installation so multiple
-/// concurrent CLI windows never download and overwrite the same version twice.
+/// Cross-product, cross-language lock guard (`<builds_dir>/install.lock`) shared
+/// between CLI (`rayu`), Electron Desktop, and VS Code so concurrent installs
+/// never download or extract into the same `versions/<ver>` directory twice.
 pub(super) struct UpdateInstallLock {
-    #[cfg(unix)]
-    _file: File,
-    #[cfg(not(unix))]
     path: PathBuf,
+    nonce: String,
 }
 
-#[cfg(not(unix))]
 impl Drop for UpdateInstallLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Ok(raw) = fs::read_to_string(&self.path)
+            && raw.contains(&self.nonce)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (unsafe { libc::kill(pid as libc::pid_t, 0) == 0 })
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let alive =
+            unsafe { GetExitCodeProcess(handle, &mut exit_code) != 0 } && exit_code == STILL_ACTIVE as u32;
+        unsafe {
+            CloseHandle(handle);
+        }
+        alive
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
     }
 }
 
 pub(super) fn acquire_update_lock() -> Result<UpdateInstallLock> {
     let builds_dir = build::builds_dir()?;
     fs::create_dir_all(&builds_dir).context("Failed to create builds directory for update lock")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&builds_dir, fs::Permissions::from_mode(0o700));
+    }
     acquire_update_lock_in(&builds_dir)
 }
 
 pub(super) fn acquire_update_lock_in(builds_dir: &Path) -> Result<UpdateInstallLock> {
-    let lock_path = builds_dir.join(".update.lock");
+    const STALE_LOCK_AGE: Duration = Duration::from_secs(10 * 60);
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-    #[cfg(unix)]
+    // Reject symlinked builds directory (`SEC-4`).
+    if let Ok(meta) = fs::symlink_metadata(builds_dir)
+        && meta.file_type().is_symlink()
     {
-        use std::os::unix::io::AsRawFd;
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("Failed to open update lock {}", lock_path.display()))?;
-        loop {
-            // SAFETY: `file` holds a valid open file descriptor for the duration of the call.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err).context("Failed to acquire update lock");
-        }
-        Ok(UpdateInstallLock { _file: file })
+        anyhow::bail!(
+            "Refusing to acquire install lock inside symlinked builds directory {}",
+            builds_dir.display()
+        );
     }
 
-    #[cfg(not(unix))]
-    {
-        const STALE_LOCK_AGE: Duration = Duration::from_secs(15 * 60);
-        const WAIT_TIMEOUT: Duration = Duration::from_secs(120);
-        let started = std::time::Instant::now();
-        loop {
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(UpdateInstallLock { path: lock_path });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let is_stale = fs::metadata(&lock_path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|m| m.elapsed().ok())
-                        .is_some_and(|age| age >= STALE_LOCK_AGE);
-                    if is_stale {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    if started.elapsed() >= WAIT_TIMEOUT {
+    let lock_path = builds_dir.join("install.lock");
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(meta) = fs::symlink_metadata(&lock_path)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "Refusing to use symlinked install lock {}",
+                lock_path.display()
+            );
+        }
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&lock_path) {
+            Ok(mut file) => {
+                let created_at = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                let payload = serde_json::json!({
+                    "pid": std::process::id(),
+                    "createdAt": created_at,
+                    "nonce": nonce,
+                });
+                let _ = writeln!(file, "{payload}");
+                return Ok(UpdateInstallLock {
+                    path: lock_path,
+                    nonce,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut is_stale = false;
+                if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                    if meta.file_type().is_symlink() {
                         anyhow::bail!(
-                            "Timed out waiting for another rayu update process ({})",
+                            "Refusing to use symlinked install lock {}",
                             lock_path.display()
                         );
                     }
-                    std::thread::sleep(Duration::from_millis(200));
+                    if meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|age| age >= STALE_LOCK_AGE)
+                    {
+                        is_stale = true;
+                    } else if let Ok(raw) = fs::read_to_string(&lock_path)
+                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+                        && let Some(pid) = parsed.get("pid").and_then(|v| v.as_u64())
+                        && !pid_is_alive(pid as u32)
+                    {
+                        is_stale = true;
+                    }
+                } else {
+                    is_stale = true;
                 }
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!("Failed to create update lock {}", lock_path.display())
-                    });
+                if is_stale {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
                 }
+                if started.elapsed() >= WAIT_TIMEOUT {
+                    anyhow::bail!(
+                        "Timed out waiting for another rayu installer process ({})",
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to create install lock {}", lock_path.display())
+                });
             }
         }
     }

@@ -5470,6 +5470,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "similar",
+ "tar",
  "tempfile",
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
@@ -5502,11 +5503,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "libc",
  "rayucode-core",
  "rayucode-selfdev-types",
  "rayucode-storage",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
@@ -5634,6 +5637,7 @@ dependencies = [
  "rayucode-background-types",
  "rayucode-base",
  "rayucode-build-meta",
+ "rayucode-build-support",
  "rayucode-harness-api",
  "rayucode-provider-core",
  "rayucode-session-types",
@@ -5772,6 +5776,7 @@ dependencies = [
  "futures",
  "httpdate",
  "rand 0.9.3",
+ "rayucode-core",
  "rayucode-logging",
  "rayucode-message-types",
  "rayucode-schema-dialect",
@@ -5830,6 +5835,7 @@ dependencies = [
  "dirs",
  "futures",
  "rayucode-base",
+ "rayucode-core",
  "rayucode-logging",
  "rayucode-message-types",
  "rayucode-provider-core",
@@ -6050,6 +6056,7 @@ name = "rayucode-transport"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
  "sha2 0.10.9",
  "tokio",
  "windows-sys 0.59.0",

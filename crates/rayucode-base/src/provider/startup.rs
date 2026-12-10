@@ -71,9 +71,11 @@ impl MultiProvider {
 
     pub(super) fn new_with_auth_status(auth_status: auth::AuthStatus) -> Self {
         let provider_init_start = std::time::Instant::now();
+        let explicit_product = auth_status.product;
+        let product = auth_status.resolved_product();
         let cfg = crate::config::config();
         let provider_state = ProviderState::from_parts(cfg, &auth_status);
-        let rayu_gate_active = crate::rayu::auth_gate_active();
+        let rayu_gate_active = crate::rayu::auth_gate_active_for(product);
         let other_providers_enabled = crate::rayu::other_providers_enabled();
         let allow_other_providers = !rayu_gate_active && other_providers_enabled;
         let runtime_provider_is_rayu = std::env::var("RAYU_RUNTIME_PROVIDER")
@@ -280,7 +282,7 @@ impl MultiProvider {
             active = initial;
             let explicit_rayu_initial = matches!(initial, ActiveProvider::OpenRouter)
                 && runtime_provider_is_rayu
-                && crate::rayu::has_credentials();
+                && crate::rayu::has_credentials_for(product);
             let is_configured = availability.is_configured(initial) || explicit_rayu_initial;
             if is_configured {
                 let display = if explicit_rayu_initial {
@@ -342,6 +344,7 @@ impl MultiProvider {
             openai_compatible_profiles: RwLock::new(HashMap::new()),
             active_openai_compatible_profile: RwLock::new(None),
             session_id: RwLock::new(None),
+            client_product: RwLock::new(explicit_product),
             active: RwLock::new(active),
             startup_notices: RwLock::new(Vec::new()),
             initial_provider,
@@ -359,10 +362,13 @@ impl MultiProvider {
             && provider_state
                 .default_provider_selection()
                 .is_some_and(|selection| !matches!(selection, ConfigProviderSelection::Rayu));
-        if crate::rayu::has_credentials()
+        if crate::rayu::has_credentials_for(product)
             && let Some(rayu) =
                 external::instantiate_expected_external_provider(external::RAYU_RUNTIME)
         {
+            if let Some(explicit) = explicit_product {
+                rayu.set_client_product(explicit);
+            }
             let registry = ProviderRegistry::new(&result);
             registry.install_compatible_profile(RAYU_PROFILE_ID, Arc::clone(&rayu));
             let explicit_rayu_initial =
@@ -764,6 +770,12 @@ impl MultiProvider {
     /// Create a startup-optimized MultiProvider that avoids expensive auth probes.
     pub fn new_fast() -> Self {
         Self::new_with_auth_status(auth::AuthStatus::check_fast())
+    }
+
+    /// Create a startup-optimized MultiProvider explicitly scoped to `product`
+    /// on a shared multi-product daemon.
+    pub fn new_fast_for(product: rayucode_core::product::Product) -> Self {
+        Self::new_with_auth_status(auth::AuthStatus::check_fast_for(product))
     }
 
     pub fn from_auth_status(auth_status: auth::AuthStatus) -> Self {

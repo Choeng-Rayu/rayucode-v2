@@ -102,6 +102,11 @@ impl Client {
             continue_on_disconnect: false,
             terminal_env: crate::terminal_launch::snapshot_client_terminal_env(),
             client_name: None,
+            client_product: Some(
+                rayucode_core::product::Product::current()
+                    .as_str()
+                    .to_string(),
+            ),
         };
         let json = serde_json::to_string(&request)? + "\n";
         self.writer.write_all(json.as_bytes()).await?;
@@ -231,6 +236,11 @@ impl Client {
             client_has_local_history,
             allow_session_takeover,
             client_name: None,
+            client_product: Some(
+                rayucode_core::product::Product::current()
+                    .as_str()
+                    .to_string(),
+            ),
         };
         let json = serde_json::to_string(&request)? + "\n";
         self.writer.write_all(json.as_bytes()).await?;
@@ -317,7 +327,14 @@ impl Client {
         let id = self.next_id;
         self.next_id += 1;
 
-        let request = Request::RefreshModels { id };
+        let request = Request::RefreshModels {
+            id,
+            client_product: Some(
+                rayucode_core::product::Product::current()
+                    .as_str()
+                    .to_string(),
+            ),
+        };
         let json = serde_json::to_string(&request)? + "\n";
         self.writer.write_all(json.as_bytes()).await?;
         Ok(id)
@@ -339,6 +356,11 @@ impl Client {
             provider: provider.map(str::to_string),
             auth: None,
             prefer_strongest: false,
+            client_product: Some(
+                rayucode_core::product::Product::current()
+                    .as_str()
+                    .to_string(),
+            ),
         };
         let json = serde_json::to_string(&request)? + "\n";
         self.writer.write_all(json.as_bytes()).await?;

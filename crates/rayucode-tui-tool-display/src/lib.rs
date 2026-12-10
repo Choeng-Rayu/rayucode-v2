@@ -11,6 +11,7 @@ pub fn resolve_display_tool_name(name: &str) -> &str {
         "file_read" => "read",
         "file_write" => "write",
         "file_edit" => "edit",
+        "NotebookEdit" | "edit_notebook" => "notebook_edit",
         "file_glob" => "glob",
         "file_grep" => "grep",
         "todo_read" | "todo_write" | "todoread" | "todowrite" => "todo",
@@ -84,8 +85,8 @@ pub fn classify_tool_color_category(name: &str) -> ToolColorCategory {
             ToolColorCategory::Search
         }
         "edit" | "edit_file" | "multiedit" | "write" | "write_file" | "patch" | "apply_patch"
-        | "replace" | "notebook_edit" | "todo" | "todo_write" | "todowrite" | "todo_read"
-        | "todoread" => ToolColorCategory::Edit,
+        | "replace" | "notebook_edit" | "notebookedit" | "todo" | "todo_write" | "todowrite"
+        | "todo_read" | "todoread" => ToolColorCategory::Edit,
         "web_fetch" | "webfetch" | "fetch" | "http" | "generate_image" | "generate_video" => {
             ToolColorCategory::Web
         }
@@ -106,6 +107,7 @@ pub fn canonical_tool_name(name: &str) -> &str {
         "MultiEdit" => "multiedit",
         "Patch" => "patch",
         "ApplyPatch" => "apply_patch",
+        "NotebookEdit" => "notebook_edit",
         other => other,
     }
 }
@@ -113,7 +115,7 @@ pub fn canonical_tool_name(name: &str) -> &str {
 pub fn is_edit_tool_name(name: &str) -> bool {
     matches!(
         canonical_tool_name(name),
-        "write" | "edit" | "multiedit" | "patch" | "apply_patch" | "replace"
+        "write" | "edit" | "multiedit" | "patch" | "apply_patch" | "replace" | "notebook_edit"
     )
 }
 
@@ -421,7 +423,20 @@ mod tests {
     #[test]
     fn canonicalizes_edit_tool_names() {
         assert_eq!(canonical_tool_name("ApplyPatch"), "apply_patch");
+        assert_eq!(canonical_tool_name("NotebookEdit"), "notebook_edit");
+        assert_eq!(rayu_tool_display_name("notebook_edit"), "NotebookEdit");
+        assert_eq!(rayu_tool_display_name("edit_notebook"), "NotebookEdit");
+        assert_eq!(
+            classify_tool_color_category("NotebookEdit"),
+            ToolColorCategory::Edit
+        );
+        assert_eq!(
+            classify_tool_color_category("notebook_edit"),
+            ToolColorCategory::Edit
+        );
         assert!(is_edit_tool_name("MultiEdit"));
+        assert!(is_edit_tool_name("notebook_edit"));
+        assert!(is_edit_tool_name("NotebookEdit"));
         assert!(!is_edit_tool_name("read"));
     }
 

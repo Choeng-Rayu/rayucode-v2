@@ -429,11 +429,17 @@ fn tool_use_step(block: &ContentBlock) -> Option<String> {
                 .map(|path| format!("Inspected `{}`", path.trim()))
                 .unwrap_or_else(|| "Inspected files".to_string()),
         ),
-        "edit" | "multiedit" | "write" | "patch" | "apply_patch" | "replace" => Some(
-            obj.and_then(|map| map.get("file_path").and_then(|v| v.as_str()))
+        "edit" | "multiedit" | "write" | "patch" | "apply_patch" | "notebook_edit" | "replace" => {
+            Some(
+                obj.and_then(|map| {
+                    map.get("file_path")
+                        .or_else(|| map.get("notebook_path"))
+                        .and_then(|v| v.as_str())
+                })
                 .map(|path| format!("Updated `{}`", path.trim()))
                 .unwrap_or_else(|| "Edited files".to_string()),
-        ),
+            )
+        }
         "bash" => {
             let command = obj
                 .and_then(|map| map.get("command").and_then(|v| v.as_str()))

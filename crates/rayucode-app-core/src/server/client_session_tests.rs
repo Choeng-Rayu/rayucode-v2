@@ -361,6 +361,8 @@ async fn live_target_claim_is_atomic_with_detached_source_cleanup() {
                 session_id: source_id,
                 client_instance_id: None,
                 debug_client_id: None,
+                product: rayucode_core::product::Product::current(),
+                is_transient_observer: false,
                 connected_at: now,
                 last_seen: now,
                 is_processing: false,

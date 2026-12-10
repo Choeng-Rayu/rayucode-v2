@@ -21,6 +21,7 @@ pub(crate) fn initial_title(args: &Args) -> String {
         Some(Command::Account { .. }) => "rayu account".to_string(),
         Some(Command::Telegram { .. }) => "rayu telegram".to_string(),
         Some(Command::Mcp { .. }) => "rayu mcp".to_string(),
+        Some(Command::Skills { .. }) => "rayu skills".to_string(),
         Some(Command::Repl) => "rayu repl".to_string(),
         Some(Command::Update { .. }) => "rayu update".to_string(),
         Some(Command::Version { .. }) => "rayu version".to_string(),

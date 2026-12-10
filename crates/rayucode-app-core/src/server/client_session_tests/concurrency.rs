@@ -55,6 +55,8 @@ async fn restore_for_concurrency_test(
             session_id: client_session_id.clone(),
             client_instance_id: None,
             debug_client_id: None,
+            product: rayucode_core::product::Product::current(),
+            is_transient_observer: false,
             connected_at: now,
             last_seen: now,
             is_processing: false,

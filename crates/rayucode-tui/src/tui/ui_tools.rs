@@ -942,6 +942,42 @@ pub(super) fn get_tool_summary_with_budget(
                     .unwrap_or_else(|| p.to_string())
             })
             .unwrap_or_default(),
+        "notebook_edit" => {
+            let path = tool
+                .input
+                .get("notebook_path")
+                .or_else(|| tool.input.get("file_path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cell_id = tool
+                .input
+                .get("cell_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let edit_mode = tool
+                .input
+                .get("edit_mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "replace".to_string());
+            let suffix = match (edit_mode.as_str(), cell_id) {
+                ("insert", Some(id)) => format!("@{id} (insert)"),
+                ("insert", None) => " (insert)".to_string(),
+                ("delete", Some(id)) => format!("@{id} (delete)"),
+                (_, Some(id)) => format!("@{id}"),
+                _ => String::new(),
+            };
+            if suffix.is_empty() {
+                max_width
+                    .map(|w| truncate_path_display(path, w))
+                    .unwrap_or_else(|| path.to_string())
+            } else {
+                max_width
+                    .map(|w| truncate_path_with_suffix(path, suffix.as_str(), w))
+                    .unwrap_or_else(|| format!("{path}{suffix}"))
+            }
+        }
         "multiedit" => {
             let path = tool
                 .input

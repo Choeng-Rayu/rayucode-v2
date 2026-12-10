@@ -14,6 +14,7 @@ fn tool_label(tool: &ToolCall) -> &str {
         "edit" | "multiedit" => "Edit",
         "write" => "Write",
         "patch" | "apply_patch" => "Patch",
+        "notebook_edit" => "NotebookEdit",
         "web_fetch" | "webfetch" => "WebFetch",
         "subagent" | "agent" => "Agent",
         "batch" => "Batch",

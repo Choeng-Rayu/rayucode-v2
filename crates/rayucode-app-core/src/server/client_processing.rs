@@ -216,6 +216,7 @@ pub(super) async fn start_processing_message(
         mut system_reminder,
         active_skill,
         server_failover,
+        client_product,
         question_client,
         permission_client,
     } = message;
@@ -225,20 +226,6 @@ pub(super) async fn start_processing_message(
             client_session_id
         ));
         let _ = client_event_tx.send(ServerEvent::Reloading { new_socket: None });
-        return None;
-    }
-
-    if crate::rayu::auth_gate_active() {
-        if let Err(err) = client_event_tx.send(ServerEvent::Error {
-            id,
-            message: crate::rayu::auth_gate_error_message().to_string(),
-            retry_after_secs: None,
-        }) {
-            crate::logging::debug(&format!(
-                "Failed to send Rayu auth gate error for session {}: {}",
-                client_session_id, err
-            ));
-        }
         return None;
     }
 
@@ -263,6 +250,30 @@ pub(super) async fn start_processing_message(
                 return None;
             }
         };
+
+    // Enforce per-product Rayu auth gate (`SEC-6`): interactive turns strictly
+    // use the calling UI product's sign-in so a signed-out VS Code cannot
+    // piggyback on Desktop's sign-in; Telegram turns use the paired Telegram
+    // account's product sign-in.
+    let effective_turn_product = if telegram_generation.is_some() {
+        crate::telegram_remote::linked_turn_product().unwrap_or(client_product)
+    } else {
+        client_product
+    };
+
+    if crate::rayu::auth_gate_active_for(effective_turn_product) {
+        if let Err(err) = client_event_tx.send(ServerEvent::Error {
+            id,
+            message: crate::rayu::auth_gate_error_message().to_string(),
+            retry_after_secs: None,
+        }) {
+            crate::logging::debug(&format!(
+                "Failed to send Rayu auth gate error for session {}: {}",
+                client_session_id, err
+            ));
+        }
+        return None;
+    }
     // Serialize recovery acceptance with the agent lock across connections.
     // A stale History frame may submit the same reminder after its first turn.
     let mut agent_guard = if telegram_generation.is_some() {
@@ -316,6 +327,12 @@ pub(super) async fn start_processing_message(
             return None;
         }
     };
+    // Bind the shared Agent's provider handle strictly to the turn-triggering
+    // product under the turn lease so gateway requests, 401 refreshes, and
+    // `x-rayu-client` attribution belong exclusively to `effective_turn_product`.
+    agent_guard
+        .provider_handle()
+        .set_client_product(effective_turn_product);
     let reminder_already_delivered = match system_reminder.as_deref() {
         Some(reminder) => {
             match super::super::reload_recovery::is_delivered_continuation(

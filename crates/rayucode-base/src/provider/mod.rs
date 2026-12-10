@@ -413,6 +413,10 @@ pub struct MultiProvider {
     active_openai_compatible_profile: RwLock<Option<String>>,
     /// Stable application session identity, retained across runtime replacement.
     session_id: RwLock<Option<String>>,
+    /// Per-instance Rayu client product (`None` falls back to `Product::current()`).
+    /// Cloned independently across forks so Desktop, VS Code, and CLI stay
+    /// strictly isolated on a shared daemon (`SEC-6`).
+    client_product: RwLock<Option<rayucode_core::product::Product>>,
     active: RwLock<ActiveProvider>,
     /// Notifications generated during provider/account auto-selection.
     /// The TUI should drain and display these on session start.
@@ -439,6 +443,18 @@ pub struct MultiProvider {
 }
 
 impl MultiProvider {
+    fn explicit_client_product(&self) -> Option<rayucode_core::product::Product> {
+        *self
+            .client_product
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn resolved_client_product(&self) -> rayucode_core::product::Product {
+        self.explicit_client_product()
+            .unwrap_or_else(rayucode_core::product::Product::current)
+    }
+
     fn bound_session_id(&self) -> Option<String> {
         self.session_id
             .read()
@@ -1408,10 +1424,14 @@ impl MultiProvider {
     }
 
     fn handle_auth_changed(&self, preserve_existing_openrouter_profile: bool) {
+        let product = self.resolved_client_product();
         crate::logging::auth_event("auth_changed_received", "multi-provider", &[]);
         self.invalidate_routes_memo_globally();
-        crate::auth::AuthStatus::invalidate_cache();
-        if crate::rayu::auth_gate_active() {
+        crate::auth::AuthStatus::invalidate_cache_for(product);
+        if crate::rayu::auth_gate_active_for(product) {
+            if !crate::rayu::has_credentials_for(product) {
+                ProviderRegistry::new(self).remove_compatible_profile(RAYU_PROFILE_ID);
+            }
             return;
         }
         let other_providers_enabled = crate::rayu::other_providers_enabled();
@@ -1580,13 +1600,15 @@ impl MultiProvider {
             registry.install_compatible_profile(GROK_BUILD_PROFILE_ID, grok);
         }
 
-        if crate::rayu::has_credentials() {
+        if crate::rayu::has_credentials_for(product) {
             let mut just_installed_rayu = false;
             if let Some(existing) = registry.compatible_profile(RAYU_PROFILE_ID) {
+                existing.set_client_product(product);
                 existing.on_auth_changed();
             } else if let Some(rayu) =
                 external::instantiate_expected_external_provider(external::RAYU_RUNTIME)
             {
+                rayu.set_client_product(product);
                 crate::logging::info("Hot-initialized Rayu provider after login");
                 registry.install_compatible_profile(RAYU_PROFILE_ID, rayu);
                 just_installed_rayu = true;
@@ -1861,6 +1883,37 @@ impl Provider for MultiProvider {
             .session_id
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session_id.to_owned());
+    }
+
+    fn set_client_product(&self, product: rayucode_core::product::Product) {
+        *self
+            .client_product
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(product);
+        let registry = ProviderRegistry::new(self);
+        if crate::rayu::has_credentials_for(product) {
+            if let Some(existing) = registry.compatible_profile(RAYU_PROFILE_ID) {
+                existing.set_client_product(product);
+            } else if let Some(rayu) =
+                external::instantiate_expected_external_provider(external::RAYU_RUNTIME)
+            {
+                rayu.set_client_product(product);
+                registry.install_compatible_profile(RAYU_PROFILE_ID, rayu);
+                if !crate::rayu::other_providers_enabled()
+                    || !self.provider_is_configured(self.active_provider())
+                {
+                    registry.set_active_compatible_profile(RAYU_PROFILE_ID);
+                    self.set_active_provider(ActiveProvider::OpenRouter);
+                }
+            }
+        } else {
+            registry.remove_compatible_profile(RAYU_PROFILE_ID);
+        }
+        self.invalidate_routes_memo();
+    }
+
+    fn client_product(&self) -> rayucode_core::product::Product {
+        self.resolved_client_product()
     }
 
     fn catalog_sharing_identity(&self) -> Option<String> {
@@ -3167,6 +3220,7 @@ impl Provider for MultiProvider {
             openai_compatible_profiles: RwLock::new(registry.fork_compatible_profiles()),
             active_openai_compatible_profile: RwLock::new(registry.active_compatible_profile_id()),
             session_id: RwLock::new(self.bound_session_id()),
+            client_product: RwLock::new(self.explicit_client_product()),
             active: RwLock::new(active),
             startup_notices: RwLock::new(Vec::new()),
             initial_provider: self.initial_provider,
@@ -3211,7 +3265,10 @@ impl Provider for MultiProvider {
         // in-flight helper work but stale for a brand-new session. Reconstruct the
         // orchestrator so the reloadable config cache and current auth state choose
         // the provider/model again.
-        let mut provider = Self::new_fast();
+        let mut provider = match self.explicit_client_product() {
+            Some(product) => Self::new_fast_for(product),
+            None => Self::new_fast(),
+        };
         // Reconstruction uses the same composition root. Selection, home,
         // reloadable config and auth/catalog revisions remain part of the key.
         provider.catalog_scope = self.catalog_scope;

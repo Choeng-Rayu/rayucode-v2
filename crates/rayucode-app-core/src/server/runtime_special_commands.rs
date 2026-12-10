@@ -89,10 +89,19 @@ pub(super) struct LockFreeCommandContext {
     pub provider_context_window: usize,
     pub provider_transport: Option<String>,
     pub route_counts: Option<(usize, usize)>,
+    pub client_product: rayucode_core::product::Product,
 }
 
 impl LockFreeCommandContext {
+    #[allow(dead_code)]
     pub(super) fn from_agent(agent: &Agent) -> Self {
+        Self::from_agent_for_product(agent, agent.provider_handle().client_product())
+    }
+
+    pub(super) fn from_agent_for_product(
+        agent: &Agent,
+        client_product: rayucode_core::product::Product,
+    ) -> Self {
         let routes = agent.model_routes();
         let available_routes = routes.iter().filter(|r| r.available).count();
         Self {
@@ -106,6 +115,7 @@ impl LockFreeCommandContext {
             provider_context_window: agent.provider_context_window(),
             provider_transport: agent.provider_handle().transport(),
             route_counts: Some((available_routes, routes.len())),
+            client_product,
         }
     }
 }
@@ -162,10 +172,11 @@ pub(super) async fn try_execute_lock_free(
         return None;
     }
     Some(match command {
-        RuntimeCommand::Auth => auth(args).await,
+        RuntimeCommand::Auth => auth(args, ctx.client_product).await,
         RuntimeCommand::Logout => {
             let owned = args.to_vec();
-            tokio::task::spawn_blocking(move || logout(&owned))
+            let product = ctx.client_product;
+            tokio::task::spawn_blocking(move || logout(&owned, product))
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|res| res)
@@ -192,9 +203,15 @@ pub(super) async fn try_execute_lock_free(
     })
 }
 
-async fn auth(args: &[String]) -> Result<(Value, String)> {
+async fn auth(
+    args: &[String],
+    client_product: rayucode_core::product::Product,
+) -> Result<(Value, String)> {
     status_args(args)?;
-    let status = tokio::task::spawn_blocking(crate::auth::AuthStatus::check_fast).await?;
+    let status = tokio::task::spawn_blocking(move || {
+        crate::auth::AuthStatus::check_fast_for(client_product)
+    })
+    .await?;
     let providers: Vec<_> = crate::provider_catalog::auth_status_login_providers()
         .into_iter()
         .map(|provider| {
@@ -238,13 +255,24 @@ fn initiatives(args: &[String]) -> Result<(Value, String)> {
     ))
 }
 
+#[allow(dead_code)]
 pub(super) async fn execute(
     agent: &mut Agent,
     command: RuntimeCommand,
     args: &[String],
 ) -> Result<(Value, String)> {
+    let product = agent.provider_handle().client_product();
+    execute_for_product(agent, command, args, product).await
+}
+
+pub(super) async fn execute_for_product(
+    agent: &mut Agent,
+    command: RuntimeCommand,
+    args: &[String],
+    client_product: rayucode_core::product::Product,
+) -> Result<(Value, String)> {
     if is_lock_free(command, args) {
-        let ctx = LockFreeCommandContext::from_agent(agent);
+        let ctx = LockFreeCommandContext::from_agent_for_product(agent, client_product);
         if let Some(res) = try_execute_lock_free(&ctx, command, args).await {
             return res;
         }
@@ -286,7 +314,10 @@ pub(super) async fn execute(
     }
 }
 
-fn logout(args: &[String]) -> Result<(Value, String)> {
+fn logout(
+    args: &[String],
+    client_product: rayucode_core::product::Product,
+) -> Result<(Value, String)> {
     use crate::provider_catalog::{LoginProviderTarget, resolve_login_provider};
     let (name, confirmed) = match args {
         [] => return Ok((json!({"confirmation_required": true, "scope": "runtime host"}),
@@ -376,11 +407,10 @@ fn logout(args: &[String]) -> Result<(Value, String)> {
         };
     match provider.target {
         LoginProviderTarget::Rayu => {
-            let had_session = crate::rayu::session_path().exists();
+            let had_session = crate::rayu::session_path_for(client_product).exists();
             let had_saved_api_key = crate::rayu::has_saved_api_key();
-            let clears_shared_api_key =
-                rayucode_core::product::Product::current() == rayucode_core::product::Product::Cli;
-            match crate::rayu::logout() {
+            let clears_shared_api_key = client_product == rayucode_core::product::Product::Cli;
+            match crate::rayu::logout_for(client_product) {
                 Ok(()) => {
                     removed_oauth_accounts = usize::from(had_session);
                     if clears_shared_api_key && had_saved_api_key {
@@ -2038,7 +2068,11 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
     };
 
     if matches!(scope, "all" | "auth" | "status") {
-        let auth_status = tokio::task::spawn_blocking(crate::auth::AuthStatus::check_fast).await?;
+        let product = ctx.client_product;
+        let auth_status = tokio::task::spawn_blocking(move || {
+            crate::auth::AuthStatus::check_fast_for(product)
+        })
+        .await?;
         for provider in crate::provider_catalog::auth_status_login_providers() {
             let assessment = auth_status.assessment_for_provider(provider);
             let status = match assessment.state {
@@ -2899,14 +2933,15 @@ mod tests {
     }
     #[test]
     fn logout_requires_explicit_supported_provider_and_confirmation() {
-        let (data, _) = logout(&[]).unwrap();
+        let product = rayucode_core::product::Product::current();
+        let (data, _) = logout(&[], product).unwrap();
         assert_eq!(data["confirmation_required"], true);
-        let (data, message) = logout(&["openai".into()]).unwrap();
+        let (data, message) = logout(&["openai".into()], product).unwrap();
         assert_eq!(data["confirmation_required"], true);
         assert!(message.contains("No credential was removed"));
-        assert!(logout(&["openai".into(), "yes".into()]).is_err());
-        assert!(logout(&["invalid-provider".into(), "confirm".into()]).is_err());
-        assert!(logout(&["copilot".into(), "confirm".into()]).is_err());
+        assert!(logout(&["openai".into(), "yes".into()], product).is_err());
+        assert!(logout(&["invalid-provider".into(), "confirm".into()], product).is_err());
+        assert!(logout(&["copilot".into(), "confirm".into()], product).is_err());
     }
 
     #[test]
@@ -2974,6 +3009,7 @@ endpoint = \"https://example.invalid\"
 
         let ctx = LockFreeCommandContext {
             session_id: "sess-contract-test".into(),
+            client_product: rayucode_core::product::Product::current(),
             working_dir: Some(home.path().to_path_buf()),
             registry: None,
             mcp_pool: None,
@@ -3020,6 +3056,7 @@ endpoint = \"https://example.invalid\"
         // 2b. schedules create with cron in global scope defaults target to ambient + toggle/run/update/cancel work.
         let global_ctx = LockFreeCommandContext {
             session_id: String::new(),
+            client_product: rayucode_core::product::Product::current(),
             working_dir: Some(home.path().to_path_buf()),
             registry: None,
             mcp_pool: None,
@@ -3158,7 +3195,8 @@ endpoint = \"https://example.invalid\"
         std::fs::write(&rayu_cache, "{}").unwrap();
         std::fs::write(&other_cache, "{}").unwrap();
 
-        let (prompt_data, prompt_msg) = logout(&["rayu".into()]).unwrap();
+        let product = rayucode_core::product::Product::current();
+        let (prompt_data, prompt_msg) = logout(&["rayu".into()], product).unwrap();
         assert_eq!(prompt_data["confirmation_required"], true);
         assert_eq!(prompt_data["provider"], "rayu");
         assert!(prompt_msg.contains("No credential was removed"));
@@ -3166,6 +3204,7 @@ endpoint = \"https://example.invalid\"
 
         let ctx = LockFreeCommandContext {
             session_id: "sess-rayu-logout".into(),
+            client_product: product,
             working_dir: Some(temp.path().to_path_buf()),
             registry: None,
             mcp_pool: None,
@@ -3206,7 +3245,7 @@ endpoint = \"https://example.invalid\"
         assert!(!crate::rayu::has_api_key());
 
         // Second logout when already signed out succeeds cleanly without errors.
-        let (second_data, _) = logout(&["rayu".into(), "confirm".into()]).unwrap();
+        let (second_data, _) = logout(&["rayu".into(), "confirm".into()], product).unwrap();
         assert_eq!(second_data["provider"], "rayu");
         assert_eq!(second_data["cleared"], true);
         assert_eq!(second_data["removed_oauth_accounts"], 0);
@@ -3219,13 +3258,13 @@ endpoint = \"https://example.invalid\"
         let env_path = crate::rayu::save_api_key("rayu_sk_live_api_only_logout").unwrap();
         std::fs::write(temp.path().join("rayu-apikey-state.json"), "{}").unwrap();
 
-        let (api_prompt, api_prompt_msg) = logout(&["rayu-api".into()]).unwrap();
+        let (api_prompt, api_prompt_msg) = logout(&["rayu-api".into()], product).unwrap();
         assert_eq!(api_prompt["confirmation_required"], true);
         assert_eq!(api_prompt["provider"], "rayu-api");
         assert!(api_prompt_msg.contains("/logout rayu-api confirm"));
         assert!(crate::rayu::has_saved_api_key());
 
-        let (api_cleared, _) = logout(&["rayu-api".into(), "confirm".into()]).unwrap();
+        let (api_cleared, _) = logout(&["rayu-api".into(), "confirm".into()], product).unwrap();
         assert_eq!(api_cleared["provider"], "rayu-api");
         assert_eq!(api_cleared["cleared"], true);
         assert_eq!(api_cleared["removed_oauth_accounts"], 0);

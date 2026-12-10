@@ -575,6 +575,34 @@ fn endorsed_skills_include_anthropic_frontend_design() {
 }
 
 #[test]
+fn endorsed_skills_include_obsidian_connectors() {
+    let endorsed = endorsed_skills();
+    for expected in [
+        "obsidian-markdown",
+        "obsidian-bases",
+        "json-canvas",
+        "obsidian-cli",
+        "obsidian-headless",
+        "defuddle",
+        "knap",
+    ] {
+        let skill = endorsed
+            .iter()
+            .find(|s| s.name == expected)
+            .unwrap_or_else(|| panic!("expected endorsed Obsidian Connector skill {expected}"));
+        assert_eq!(skill.category, "Obsidian Connectors");
+        assert!(
+            skill.source.contains("obsidianmd/obsidian-skills"),
+            "Obsidian skill {expected} should be sourced from obsidianmd/obsidian-skills"
+        );
+        assert!(
+            skill.install.is_some_and(|cmd| cmd.contains(expected)),
+            "Obsidian skill {expected} install hint should reference {expected}"
+        );
+    }
+}
+
+#[test]
 fn registry_contains_reports_loaded_skills() {
     let temp = tempfile::tempdir().expect("tempdir");
     write_test_skill(temp.path(), ".rayu", "present-skill");

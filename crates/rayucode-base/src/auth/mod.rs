@@ -52,24 +52,30 @@ use std::path::Path;
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
-/// Cached auth status plus the `RAYU_HOME` it was computed under.
+/// Cached auth status keyed by `(RAYU_HOME, other_providers_enabled, Product)`.
 ///
-/// Auth probes read credential files relative to `RAYU_HOME`. Tests swap
-/// `RAYU_HOME` to per-test temp dirs, and a status computed under one home
-/// must never be served for another (issue #361: parallel provider tests
-/// intermittently observed another test's auth snapshot through this global
-/// cache). In production the home never changes, so the key check is free.
-type CachedAuthStatus = (AuthStatus, Instant, (Option<std::ffi::OsString>, bool));
+/// Auth probes read credential files relative to `RAYU_HOME` and per-product
+/// Rayu auth files (`rayu-auth.json`, `auth/desktop.json`, `auth/vscode.json`).
+/// Keying by `Product` ensures Desktop, VS Code, and CLI never cross-contaminate
+/// cached auth snapshots inside one shared daemon (`SEC-6`).
+type AuthCacheKey = (
+    Option<std::ffi::OsString>,
+    bool,
+    rayucode_core::product::Product,
+);
+type CachedAuthStatus = (AuthStatus, Instant);
 
-static AUTH_STATUS_CACHE: std::sync::LazyLock<RwLock<Option<CachedAuthStatus>>> =
-    std::sync::LazyLock::new(|| RwLock::new(None));
-static AUTH_STATUS_FAST_CACHE: std::sync::LazyLock<RwLock<Option<CachedAuthStatus>>> =
-    std::sync::LazyLock::new(|| RwLock::new(None));
+static AUTH_STATUS_CACHE: std::sync::LazyLock<RwLock<HashMap<AuthCacheKey, CachedAuthStatus>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
+static AUTH_STATUS_FAST_CACHE: std::sync::LazyLock<
+    RwLock<HashMap<AuthCacheKey, CachedAuthStatus>>,
+> = std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 
-fn auth_cache_home_key() -> (Option<std::ffi::OsString>, bool) {
+fn auth_cache_key_for(product: rayucode_core::product::Product) -> AuthCacheKey {
     (
         std::env::var_os("RAYU_HOME"),
         crate::rayu::other_providers_enabled(),
+        product,
     )
 }
 
@@ -272,51 +278,53 @@ fn copilot_auth_state_from_credentials() -> (AuthState, bool) {
 }
 
 impl AuthStatus {
-    /// Check all authentication sources and return their status.
+    /// Check all authentication sources for the running product and return their status.
     /// Results are cached for 30 seconds to avoid expensive PATH scanning on every frame.
     pub fn check() -> Self {
-        let home_key = auth_cache_home_key();
+        Self::check_for(rayucode_core::product::Product::current())
+    }
+
+    /// Check all authentication sources for `product` on a shared daemon.
+    pub fn check_for(product: rayucode_core::product::Product) -> Self {
+        let cache_key = auth_cache_key_for(product);
         if let Ok(cache) = AUTH_STATUS_CACHE.read()
-            && let Some((ref status, ref when, ref cached_home)) = *cache
+            && let Some((status, when)) = cache.get(&cache_key)
             && when.elapsed().as_secs() < AUTH_STATUS_CACHE_TTL_SECS
-            && *cached_home == home_key
         {
             return status.clone();
         }
 
-        let status = Self::check_uncached();
+        let status = Self::check_uncached_for(product);
+        let now = Instant::now();
 
         if let Ok(mut cache) = AUTH_STATUS_CACHE.write() {
-            *cache = Some((status.clone(), Instant::now(), home_key.clone()));
+            cache.insert(cache_key.clone(), (status.clone(), now));
         }
         if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
-            *cache = Some((status.clone(), Instant::now(), home_key));
+            cache.insert(cache_key, (status.clone(), now));
         }
 
         status
     }
 
     /// Fast auth snapshot for interactive UI surfaces like `/account`.
-    ///
-    /// Prefers a recent full probe, and otherwise falls back to a cheap
-    /// local-files/env-only probe that avoids subprocesses such as
-    /// `cursor-agent status` or `sqlite3` lookups. Do not reuse the full cache
-    /// forever: external credential files may be deleted or replaced while the
-    /// process is running.
     pub fn check_fast() -> Self {
-        let home_key = auth_cache_home_key();
+        Self::check_fast_for(rayucode_core::product::Product::current())
+    }
+
+    /// Fast auth snapshot scoped to `product` on a shared daemon.
+    pub fn check_fast_for(product: rayucode_core::product::Product) -> Self {
+        let cache_key = auth_cache_key_for(product);
         if let Ok(cache) = AUTH_STATUS_CACHE.read()
-            && let Some((ref status, ref when, ref cached_home)) = *cache
+            && let Some((status, when)) = cache.get(&cache_key)
             && when.elapsed().as_secs() < AUTH_STATUS_CACHE_TTL_SECS
-            && *cached_home == home_key
         {
             return status.clone();
         }
 
         if let Ok(cache) = AUTH_STATUS_FAST_CACHE.read()
-            && let Some((ref status, ref when, ref cached_home)) = *cache
+            && let Some((status, when)) = cache.get(&cache_key)
             && when.elapsed().as_secs() < AUTH_STATUS_FAST_CACHE_TTL_SECS
-            && *cached_home == home_key
         {
             return status.clone();
         }
@@ -329,16 +337,15 @@ impl AuthStatus {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Ok(cache) = AUTH_STATUS_FAST_CACHE.read()
-            && let Some((ref status, ref when, ref cached_home)) = *cache
+            && let Some((status, when)) = cache.get(&cache_key)
             && when.elapsed().as_secs() < AUTH_STATUS_FAST_CACHE_TTL_SECS
-            && *cached_home == home_key
         {
             return status.clone();
         }
 
-        let status = Self::check_uncached_fast();
+        let status = Self::check_uncached_fast_for(product);
         if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
-            *cache = Some((status.clone(), Instant::now(), home_key));
+            cache.insert(cache_key, (status.clone(), Instant::now()));
         }
 
         status
@@ -361,30 +368,20 @@ impl AuthStatus {
     }
 
     /// Non-blocking auth snapshot for per-frame render paths (the TUI header).
-    ///
-    /// [`Self::check_fast`] blocks on a cold probe (~20-30ms of credential-file
-    /// reads on this hardware), and the TUI's prepared-header cache re-probes
-    /// every TTL lapse - directly on the render thread, where it showed up as a
-    /// periodic 40-55ms frame while typing. This variant never runs a probe on
-    /// the caller's thread once a snapshot exists: it serves the freshest
-    /// cached snapshot (even if expired) and refreshes the cache on a detached
-    /// background thread, bumping the auth generation when the refreshed
-    /// snapshot actually differs so signature-keyed caches repaint.
-    ///
-    /// The only blocking case is the very first call in a process with no
-    /// cached snapshot at all, which matches the old behavior for frame one.
-    /// Tests always take the blocking path: background refreshes racing
-    /// per-test `RAYU_HOME` swaps would poison the shared cache.
     pub fn check_fast_nonblocking() -> Self {
+        Self::check_fast_nonblocking_for(rayucode_core::product::Product::current())
+    }
+
+    /// Non-blocking auth snapshot scoped to `product`.
+    pub fn check_fast_nonblocking_for(product: rayucode_core::product::Product) -> Self {
         if running_in_test_harness() {
-            return Self::check_fast();
+            return Self::check_fast_for(product);
         }
 
-        let home_key = auth_cache_home_key();
+        let cache_key = auth_cache_key_for(product);
         if let Ok(cache) = AUTH_STATUS_CACHE.read()
-            && let Some((ref status, ref when, ref cached_home)) = *cache
+            && let Some((status, when)) = cache.get(&cache_key)
             && when.elapsed().as_secs() < AUTH_STATUS_CACHE_TTL_SECS
-            && *cached_home == home_key
         {
             return status.clone();
         }
@@ -392,12 +389,11 @@ impl AuthStatus {
         let stale = AUTH_STATUS_FAST_CACHE
             .read()
             .ok()
-            .and_then(|cache| cache.clone())
-            .filter(|(_, _, cached_home)| *cached_home == home_key);
+            .and_then(|cache| cache.get(&cache_key).cloned());
 
-        let Some((status, when, _)) = stale else {
+        let Some((status, when)) = stale else {
             // First probe of the process: nothing to serve yet.
-            return Self::check_fast();
+            return Self::check_fast_for(product);
         };
 
         if when.elapsed().as_secs() >= AUTH_STATUS_FAST_CACHE_TTL_SECS
@@ -407,10 +403,10 @@ impl AuthStatus {
             std::thread::Builder::new()
                 .name("auth-refresh".into())
                 .spawn(move || {
-                    let refreshed = Self::check_uncached_fast();
+                    let refreshed = Self::check_uncached_fast_for(product);
                     let changed = format!("{previous:?}") != format!("{refreshed:?}");
                     if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
-                        *cache = Some((refreshed, Instant::now(), auth_cache_home_key()));
+                        cache.insert(auth_cache_key_for(product), (refreshed, Instant::now()));
                     }
                     AUTH_REFRESH_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
                     if changed {
@@ -537,7 +533,7 @@ impl AuthStatus {
                 }
             }
             crate::provider_catalog::LoginProviderTarget::Rayu => {
-                if crate::rayu::has_credentials() {
+                if crate::rayu::has_credentials_for(self.resolved_product()) {
                     AuthState::Available
                 } else {
                     AuthState::NotConfigured
@@ -630,7 +626,9 @@ impl AuthStatus {
                 AuthRefreshSupport::ExternalManaged,
                 AuthValidationMethod::TrustedImportScan,
             ),
-            crate::provider_catalog::LoginProviderTarget::Rayu => rayu_auth_metadata(),
+            crate::provider_catalog::LoginProviderTarget::Rayu => {
+                rayu_auth_metadata_for(self.resolved_product())
+            }
             crate::provider_catalog::LoginProviderTarget::OpenRouter => {
                 let (source, detail) = summarize_sources(vec![
                     env_source("OPENROUTER_API_KEY"),
@@ -817,18 +815,24 @@ impl AuthStatus {
         }
     }
 
-    /// Clear only the cached auth snapshots.
-    ///
-    /// Use this when changing an in-memory credential selection on an already
-    /// configured provider. It deliberately does not bump the process-wide auth
-    /// generation, because provider forks restore that selection frequently and
-    /// must not invalidate every session's model-route memo.
+    /// Clear all cached auth snapshots across all products.
     pub fn invalidate_cached_status() {
         if let Ok(mut cache) = AUTH_STATUS_CACHE.write() {
-            *cache = None;
+            cache.clear();
         }
         if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
-            *cache = None;
+            cache.clear();
+        }
+        AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Clear cached auth snapshots belonging only to `product`.
+    pub fn invalidate_cached_status_for(product: rayucode_core::product::Product) {
+        if let Ok(mut cache) = AUTH_STATUS_CACHE.write() {
+            cache.retain(|(_, _, cached_product), _| *cached_product != product);
+        }
+        if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
+            cache.retain(|(_, _, cached_product), _| *cached_product != product);
         }
         AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -842,15 +846,27 @@ impl AuthStatus {
         crate::logging::auth_event("auth_status_cache_invalidated", "all", &[]);
     }
 
-    fn check_uncached() -> Self {
-        let (status, _) = build_auth_status_uncached(AuthProbeMode::Full);
+    /// Invalidate auth-derived state scoped to `product` on a shared daemon.
+    pub fn invalidate_cache_for(product: rayucode_core::product::Product) {
+        Self::invalidate_cached_status_for(product);
+        crate::provider::pricing::invalidate_auth_pricing_memos();
+        crate::memory_rerank::clear_failure_backoff();
+        crate::logging::auth_event(
+            "auth_status_cache_invalidated",
+            product.as_str(),
+            &[],
+        );
+    }
+
+    fn check_uncached_for(product: rayucode_core::product::Product) -> Self {
+        let (status, _) = build_auth_status_uncached(AuthProbeMode::Full, product);
         log_auth_status_snapshot("auth_status_check", &status);
         status
     }
 
-    fn check_uncached_fast() -> Self {
+    fn check_uncached_fast_for(product: rayucode_core::product::Product) -> Self {
         let total_start = Instant::now();
-        let (status, timings) = build_auth_status_uncached(AuthProbeMode::Fast);
+        let (status, timings) = build_auth_status_uncached(AuthProbeMode::Fast, product);
 
         let nonzero: Vec<String> = timings
             .iter()
@@ -870,11 +886,19 @@ impl AuthStatus {
     }
 }
 
-fn build_auth_status_uncached(mode: AuthProbeMode) -> (AuthStatus, Vec<(&'static str, u128)>) {
-    let mut status = AuthStatus::default();
+fn build_auth_status_uncached(
+    mode: AuthProbeMode,
+    product: rayucode_core::product::Product,
+) -> (AuthStatus, Vec<(&'static str, u128)>) {
+    let mut status = AuthStatus {
+        product: Some(product),
+        ..AuthStatus::default()
+    };
     let mut timings = Vec::new();
 
-    record_auth_probe_step(&mut timings, "rayu", || probe_rayu_status(&mut status));
+    record_auth_probe_step(&mut timings, "rayu", || {
+        probe_rayu_status(&mut status, product)
+    });
     if !crate::rayu::other_providers_enabled() {
         return (status, timings);
     }
@@ -989,8 +1013,8 @@ fn refreshable_token_state_with(
     }
 }
 
-fn probe_rayu_status(status: &mut AuthStatus) {
-    if crate::rayu::has_credentials() {
+fn probe_rayu_status(status: &mut AuthStatus, product: rayucode_core::product::Product) {
+    if crate::rayu::has_credentials_for(product) {
         status.rayu = AuthState::Available;
     }
 }
@@ -1270,7 +1294,7 @@ fn assessment_for_key(
                 AuthValidationMethod::TimestampCheck,
             )
         }
-        LoginProviderAuthStateKey::Rayu => rayu_auth_metadata(),
+        LoginProviderAuthStateKey::Rayu => rayu_auth_metadata_for(status.resolved_product()),
         LoginProviderAuthStateKey::Azure
         | LoginProviderAuthStateKey::Bedrock
         | LoginProviderAuthStateKey::OpenRouterLike
@@ -1314,17 +1338,21 @@ fn summarize_sources(
     }
 }
 
-/// The shared Rayu account session file, when it holds a usable login.
-fn rayu_session_source() -> Option<(AuthCredentialSource, String)> {
-    crate::rayu::has_usable_session().then(|| {
+/// The Rayu account session file for `product`, when it holds a usable login.
+fn rayu_session_source_for(
+    product: rayucode_core::product::Product,
+) -> Option<(AuthCredentialSource, String)> {
+    crate::rayu::has_usable_session_for(product).then(|| {
         (
             AuthCredentialSource::RayuSessionFile,
-            crate::rayu::session_path_display(),
+            crate::rayu::session_path_display_for(product),
         )
     })
 }
 
-fn rayu_auth_metadata() -> (
+fn rayu_auth_metadata_for(
+    product: rayucode_core::product::Product,
+) -> (
     AuthCredentialSource,
     String,
     AuthExpiryConfidence,
@@ -1334,7 +1362,7 @@ fn rayu_auth_metadata() -> (
     let has_legacy = crate::legacy_compat::LegacyProvidersConfig::load()
         .is_some_and(|cfg| cfg.rayu_api_key().is_some());
     let (source, detail) = summarize_sources(vec![
-        rayu_session_source(),
+        rayu_session_source_for(product),
         env_source(crate::rayu::RAYU_API_KEY_ENV),
         config_source(
             crate::rayu::RAYU_API_KEY_ENV,
@@ -1348,7 +1376,7 @@ fn rayu_auth_metadata() -> (
             )
         }),
     ]);
-    let (expiry, refresh) = if crate::rayu::has_usable_session() {
+    let (expiry, refresh) = if crate::rayu::has_usable_session_for(product) {
         (AuthExpiryConfidence::Exact, AuthRefreshSupport::Automatic)
     } else {
         (

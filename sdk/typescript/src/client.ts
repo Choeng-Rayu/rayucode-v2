@@ -5,7 +5,7 @@
 import net from "node:net";
 import { EventEmitter } from "node:events";
 import { NdjsonDecoder, encodeFrame } from "./framing.js";
-import { apiSocketPath, transportEndpoint } from "./sockets.js";
+import { apiSocketPath, transportEndpoint, type RayuProduct } from "./sockets.js";
 import { launchInstance, type LaunchOptions, type LaunchedInstance } from "./launch.js";
 import { HarnessError } from "./errors.js";
 import { ToolCallbacks, prepareTools, type SessionToolsOptions, type ToolResult } from "./tools.js";
@@ -169,6 +169,8 @@ export interface ConnectOptions {
   socketPath?: string;
   /** Client identity sent in the handshake, e.g. "my-app/1.0". */
   clientName?: string;
+  /** Canonical product identity declared in `hello` (`"cli"`, `"vscode"`, `"desktop"`). */
+  product?: RayuProduct;
   /** Enable only when this client renders user_response tool calls inline. */
   supportsUserResponse?: boolean;
   /** Enable when this client renders interactive permission_request prompts. */
@@ -370,6 +372,7 @@ export class RayucodeClient extends EventEmitter {
         min_version: API_VERSION_MAJOR,
         max_version: API_VERSION_MAJOR,
         client: clientName,
+        ...(options.product ? { product: options.product } : {}),
         supports_user_response: options.supportsUserResponse ?? false,
         ...(options.supportsPermissions ? { supports_permissions: true } : {}),
         ...(options.supportsUserQuestions ? { supports_user_questions: true } : {}),
@@ -1868,6 +1871,24 @@ export class RayucodeClient extends EventEmitter {
     }
 
     throw new StructuredOutputError(attempts);
+  }
+
+  /**
+   * Request an idle-only safe upgrade of the shared local daemon and bridge to
+   * a verified binary inside the shared builds store (`upgrade_runtime_v1`).
+   */
+  async upgradeRuntime(
+    candidate: string,
+  ): Promise<{ status: string; message: string; version?: string }> {
+    const frame = await this.expectReply(
+      { req: "upgrade_runtime", candidate },
+      "upgrade_runtime_result",
+    );
+    return {
+      status: frame.status,
+      message: frame.message,
+      ...(frame.version !== undefined ? { version: frame.version } : {}),
+    };
   }
 
   /**

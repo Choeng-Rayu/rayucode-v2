@@ -87,6 +87,35 @@ fn sanitize(raw: String) -> String {
     }
 }
 
+/// Canonical shared runtime directory holding the unified daemon and API
+/// sockets across CLI, Desktop, and VS Code (v1.21+).
+///
+/// `RAYU_RUNTIME_DIR` wins verbatim (for private SDK instances and tests).
+/// Otherwise returns the platform runtime directory directly without product
+/// subdirectories.
+pub fn shared_runtime_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
+        return PathBuf::from(dir);
+    }
+    base_runtime_dir()
+}
+
+/// Path of the unified shared harness API socket. `RAYU_API_SOCKET` overrides it.
+pub fn shared_api_socket_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("RAYU_API_SOCKET") {
+        return PathBuf::from(custom);
+    }
+    shared_runtime_dir().join("rayu-api.sock")
+}
+
+/// Path of the unified shared internal daemon socket. `RAYU_SOCKET` overrides it.
+pub fn shared_legacy_socket_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("RAYU_SOCKET") {
+        return PathBuf::from(custom);
+    }
+    shared_runtime_dir().join("rayu.sock")
+}
+
 /// Path of the versioned harness API socket. `RAYU_API_SOCKET` overrides it.
 pub fn api_socket_path() -> PathBuf {
     if let Ok(custom) = std::env::var("RAYU_API_SOCKET") {

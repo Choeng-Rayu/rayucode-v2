@@ -3,8 +3,11 @@ import { describe, expect, it } from "vitest";
 import {
   createOrReuseDraft,
   deriveSidebarTree,
+  formatActiveProductLabel,
   formatDaemonVersionLabel,
   formatSessionSourceLabel,
+  normalizeActiveProduct,
+  normalizeActiveProducts,
   normalizeSessionSource,
   sessionSourceToFilterGroup,
   type SidebarSessionLike,
@@ -300,5 +303,21 @@ describe("deriveSidebarTree", () => {
       sourceFilter: "antigravity",
     });
     expect(antigravityTree.flat.map((s) => s.id)).toEqual(["s-antigravity"]);
+  });
+
+  it("normalizes and formats active product badges deterministically", () => {
+    expect(normalizeActiveProduct("CLI")).toBe("cli");
+    expect(normalizeActiveProduct(" desktop ")).toBe("desktop");
+    expect(normalizeActiveProduct("vscode")).toBe("vscode");
+    expect(normalizeActiveProduct("unknown")).toBeNull();
+
+    expect(
+      normalizeActiveProducts(["vscode", "CLI", "vscode", "invalid", "desktop"])
+    ).toEqual(["cli", "desktop", "vscode"]);
+    expect(normalizeActiveProducts(undefined)).toEqual([]);
+
+    expect(formatActiveProductLabel("cli")).toBe("CLI");
+    expect(formatActiveProductLabel("desktop")).toBe("Desktop");
+    expect(formatActiveProductLabel("vscode")).toBe("VS Code");
   });
 });

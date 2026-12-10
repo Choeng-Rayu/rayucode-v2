@@ -985,7 +985,7 @@ impl Request {
             Request::VoiceActivity { id, .. } => *id,
             Request::InputShell { id, .. } => *id,
             Request::CycleModel { id, .. } => *id,
-            Request::RefreshModels { id } => *id,
+            Request::RefreshModels { id, .. } => *id,
             Request::SetModel { id, .. } => *id,
             Request::SetContextCap { id, .. } => *id,
             Request::SetRoute { id, .. } => *id,

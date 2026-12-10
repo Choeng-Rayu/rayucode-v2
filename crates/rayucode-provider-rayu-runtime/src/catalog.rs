@@ -17,6 +17,7 @@
 //! produced it, under the shared `rayu` namespace.
 
 use anyhow::{Context, Result};
+use rayucode_core::product::Product;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -547,12 +548,25 @@ impl CachedCatalog {
     }
 }
 
-/// Which catalog route applies right now, the endpoint it fetches from, and
-/// the non-reversible credential scope for cache isolation.
+/// Maximum distinct `(route, endpoint, credential_scope)` entries held in memory
+/// concurrently across products/accounts on a shared daemon (`SEC-6`).
+const MAX_MEMORY_ENTRIES: usize = 16;
+
+fn memory_key(route: CatalogRoute, endpoint: &str, credential_scope: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        route_tag(route),
+        endpoint.trim_end_matches('/'),
+        credential_scope
+    )
+}
+
+/// Which catalog route applies right now for `product`, the endpoint it fetches
+/// from, and the non-reversible credential scope for cache isolation.
 /// JWT wins over the API key, exactly like the chat credential.
-pub(crate) fn current_route() -> Option<(CatalogRoute, String, String)> {
-    if rayucode_base::rayu::has_usable_session() {
-        let user_id = rayucode_base::rayu::read_session()
+pub(crate) fn current_route_for(product: Product) -> Option<(CatalogRoute, String, String)> {
+    if rayucode_base::rayu::has_usable_session_for(product) {
+        let user_id = rayucode_base::rayu::read_session_for(product)
             .map(|session| session.user.id)
             .unwrap_or(0);
         return Some((
@@ -574,41 +588,79 @@ pub(crate) fn current_route() -> Option<(CatalogRoute, String, String)> {
 
 /// Memory → disk → API catalog cache with TTL, endpoint+credential scoping,
 /// forced refresh, and last-good preservation on failure.
+///
+/// Stores a bounded map keyed by `route|endpoint|credential_scope` so concurrent
+/// Desktop (User A), VS Code (User B), and CLI instances sharing `Arc<CatalogCache>`
+/// never thrash or leak catalogs across accounts (`SEC-6`).
 #[derive(Default)]
 pub(crate) struct CatalogCache {
-    memory: Mutex<Option<CachedCatalog>>,
+    memory: Mutex<HashMap<String, CachedCatalog>>,
     /// Serializes live fetches so concurrent prefetches don't storm the API.
     fetch_gate: tokio::sync::Mutex<()>,
 }
 
 impl CatalogCache {
     fn store_memory(&self, catalog: CachedCatalog) {
-        *self
+        let key = memory_key(catalog.route, &catalog.endpoint, &catalog.credential_scope);
+        let mut guard = self
             .memory
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(catalog);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.contains_key(&key) && guard.len() >= MAX_MEMORY_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(key, catalog);
     }
 
-    pub(crate) fn memory_snapshot(&self) -> Option<CachedCatalog> {
+    fn memory_entry(
+        &self,
+        route: CatalogRoute,
+        endpoint: &str,
+        credential_scope: &str,
+    ) -> Option<CachedCatalog> {
+        let key = memory_key(route, endpoint, credential_scope);
         self.memory
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .get(&key)
+            .cloned()
     }
 
-    pub(crate) fn clear_memory(&self) {
-        *self
-            .memory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    pub(crate) fn clear_memory_for(&self, product: Product) {
+        if let Some((route, endpoint, scope)) = current_route_for(product) {
+            let key = memory_key(route, &endpoint, &scope);
+            self.memory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key);
+        } else {
+            // If the product just signed out, we no longer know which user id
+            // was previously active; evict entries not matching any currently
+            // active product route so stale signed-out entries cannot linger
+            // while keeping other active products warm.
+            let active_keys: HashSet<String> = Product::ALL
+                .into_iter()
+                .filter_map(current_route_for)
+                .map(|(route, endpoint, scope)| memory_key(route, &endpoint, &scope))
+                .collect();
+            self.memory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|k, _| active_keys.contains(k));
+        }
     }
 
-    /// Synchronous best-known catalog for display surfaces: matching memory
+    /// Synchronous best-known catalog for `product`: matching memory
     /// (any age) → disk for the current endpoint+credential (any age) → empty
     /// list (never hardcoded fake models). Never performs a network fetch.
-    pub(crate) fn best_known(&self) -> CachedCatalog {
-        if let Some((route, endpoint, scope)) = current_route() {
-            if let Some(memory) = self.memory_snapshot()
+    pub(crate) fn best_known_for(&self, product: Product) -> CachedCatalog {
+        if let Some((route, endpoint, scope)) = current_route_for(product) {
+            if let Some(memory) = self.memory_entry(route, &endpoint, &scope)
                 && memory.matches(route, &endpoint, &scope)
             {
                 return memory;
@@ -635,15 +687,15 @@ impl CatalogCache {
         }
     }
 
-    /// Cached prefetch: fresh memory → fresh disk → live fetch. Without
-    /// credentials there is nothing to fetch.
-    pub(crate) async fn prefetch(&self) -> Result<()> {
-        let Some((route, endpoint, scope)) = current_route() else {
-            let _ = self.best_known();
+    /// Cached prefetch for `product`: fresh memory → fresh disk → live fetch.
+    /// Without credentials there is nothing to fetch.
+    pub(crate) async fn prefetch_for(&self, product: Product) -> Result<()> {
+        let Some((route, endpoint, scope)) = current_route_for(product) else {
+            let _ = self.best_known_for(product);
             return Ok(());
         };
         if self
-            .memory_snapshot()
+            .memory_entry(route, &endpoint, &scope)
             .is_some_and(|cache| cache.matches(route, &endpoint, &scope) && cache.is_fresh())
         {
             return Ok(());
@@ -654,29 +706,33 @@ impl CatalogCache {
             self.store_memory(disk.into_cached());
             return Ok(());
         }
-        self.fetch_and_store(route, &endpoint, &scope).await
+        self.fetch_and_store(product, route, &endpoint, &scope).await
     }
 
-    /// Explicit refresh: ALWAYS fetches live, bypassing fresh memory and disk
-    /// caches. On failure the last good catalog is preserved and the error is
-    /// surfaced to the caller.
-    pub(crate) async fn force_refresh(&self) -> Result<()> {
-        let (route, endpoint, scope) = current_route()
+    /// Explicit refresh for `product`: ALWAYS fetches live, bypassing fresh
+    /// memory and disk caches. On failure the last good catalog is preserved
+    /// and the error is surfaced to the caller.
+    pub(crate) async fn force_refresh_for(&self, product: Product) -> Result<()> {
+        let (route, endpoint, scope) = current_route_for(product)
             .context("No Rayu credentials: sign in with /login or set RAYU_API_KEY")?;
-        self.fetch_and_store(route, &endpoint, &scope).await
+        self.fetch_and_store(product, route, &endpoint, &scope).await
     }
 
     async fn fetch_and_store(
         &self,
+        product: Product,
         route: CatalogRoute,
         endpoint: &str,
         credential_scope: &str,
     ) -> Result<()> {
         let _gate = self.fetch_gate.lock().await;
-        let fetched = tokio::time::timeout(Duration::from_secs(25), fetch_live(route, endpoint))
-            .await
-            .map_err(|_| anyhow::anyhow!("Rayu model catalog refresh timed out after 25s"))
-            .and_then(|res| res);
+        let fetched = tokio::time::timeout(
+            Duration::from_secs(25),
+            fetch_live(product, route, endpoint),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Rayu model catalog refresh timed out after 25s"))
+        .and_then(|res| res);
         match fetched {
             Ok((models, subagent_tiers)) => {
                 save_disk(endpoint, route, credential_scope, &models, &subagent_tiers);
@@ -692,7 +748,7 @@ impl CatalogCache {
             Err(error) => {
                 // Last-good on network/auth/malformed failure: keep whatever
                 // memory/disk already provides for display.
-                let _ = self.best_known();
+                let _ = self.best_known_for(product);
                 Err(error)
             }
         }
@@ -700,30 +756,32 @@ impl CatalogCache {
 }
 
 async fn fetch_gateway_models_with_bearer(
+    product: Product,
     gateway_base: &str,
     bearer: &str,
 ) -> Result<(Vec<RayuCatalogModel>, Option<serde_json::Value>)> {
     let url = format!("{}/v1/models", gateway_base.trim_end_matches('/'));
     crate::ensure_safe_bearer_endpoint(&url)?;
     let auth_kind = rayucode_base::rayu::RayuAuthKind::from_credential(bearer);
-    let product = rayucode_base::rayu::client_product();
+    let client_header = rayucode_base::rayu::client_product_for(product);
     let mut response = crate::http_client()
         .get(&url)
         .bearer_auth(bearer)
-        .header("x-rayu-client", product)
+        .header("x-rayu-client", client_header)
         .timeout(CATALOG_TIMEOUT)
         .send()
         .await
         .with_context(|| format!("Failed to send Rayu model catalog request\n  endpoint: {url}"))?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED
         && auth_kind == rayucode_base::rayu::RayuAuthKind::AccountJwt
-        && rayucode_base::rayu::has_usable_session()
-        && let Some(fresh) = rayucode_base::rayu::refresh_access_token(Some(bearer)).await
+        && rayucode_base::rayu::has_usable_session_for(product)
+        && let Some(fresh) =
+            rayucode_base::rayu::refresh_access_token_for(product, Some(bearer)).await
     {
         response = crate::http_client()
             .get(&url)
             .bearer_auth(&fresh)
-            .header("x-rayu-client", product)
+            .header("x-rayu-client", client_header)
             .timeout(CATALOG_TIMEOUT)
             .send()
             .await
@@ -766,11 +824,12 @@ async fn fetch_gateway_models_with_bearer(
 }
 
 async fn fetch_live(
+    product: Product,
     route: CatalogRoute,
     endpoint: &str,
 ) -> Result<(Vec<RayuCatalogModel>, HashMap<String, String>)> {
     let (models, tiers_raw) = match route {
-        CatalogRoute::Jwt => match rayucode_base::rayu::fetch_entitlements().await {
+        CatalogRoute::Jwt => match rayucode_base::rayu::fetch_entitlements_for(product).await {
             Ok(entitlements) => {
                 let models = catalog_from_entitlements(&entitlements);
                 (models, entitlements.subagent_tiers.clone())
@@ -783,8 +842,9 @@ async fn fetch_live(
                 let gateway = rayucode_base::rayu::gateway_base();
                 let same_origin = gateway.trim_end_matches('/') == endpoint.trim_end_matches('/');
                 if !same_origin
-                    && let Some(token) = rayucode_base::rayu::access_token().await
-                    && let Ok(parsed) = fetch_gateway_models_with_bearer(&gateway, &token).await
+                    && let Some(token) = rayucode_base::rayu::access_token_for(product).await
+                    && let Ok(parsed) =
+                        fetch_gateway_models_with_bearer(product, &gateway, &token).await
                 {
                     parsed
                 } else {
@@ -795,7 +855,7 @@ async fn fetch_live(
         CatalogRoute::ApiKey => {
             let key = rayucode_base::rayu::configured_api_key()
                 .context("RAYU_API_KEY is not configured")?;
-            fetch_gateway_models_with_bearer(endpoint, &key).await?
+            fetch_gateway_models_with_bearer(product, endpoint, &key).await?
         }
     };
     let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
