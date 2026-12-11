@@ -663,6 +663,7 @@ mod unified_rank_account_tests {
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
         let ranked = rank_fallback_routes(
             &routes,
