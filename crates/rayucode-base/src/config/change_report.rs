@@ -41,6 +41,9 @@ const RESTART_REQUIRED_SECTIONS: &[&str] = &[
     // `gateway.{enabled,port,bind_addr}` are snapshotted by
     // `Server::spawn_gateway` when the listener is created.
     "gateway",
+    // `claude_bridge.{enabled,port,desktop_port,desktop_routes}` are snapshotted
+    // by `Server::spawn_claude_bridge` when its listeners are created.
+    "claude_bridge",
     // ACP adapter settings are consumed when the adapter process starts.
     "acp",
     // Launch hotkeys are baked into the desktop/launcher registration once.

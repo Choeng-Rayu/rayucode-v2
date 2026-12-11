@@ -59,7 +59,7 @@ pub struct AuthStatus {
     pub google_can_send: bool,
     /// Product scope this auth snapshot was probed for on a shared daemon.
     #[serde(skip)]
-    pub(crate) product: Option<rayucode_core::product::Product>,
+    pub product: Option<rayucode_core::product::Product>,
 }
 
 impl AuthStatus {

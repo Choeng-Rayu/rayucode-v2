@@ -16,7 +16,7 @@
 //! persistent cache is scoped to the endpoint (and credential route) that
 //! produced it, under the shared `rayu` namespace.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rayucode_core::product::Product;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -448,6 +448,7 @@ impl DiskCatalog {
             endpoint: self.source_endpoint,
             credential_scope: self.credential_scope,
             fetched_at: self.cached_at,
+            subagent_tiers: self.subagent_tiers,
         }
     }
 }
@@ -534,6 +535,9 @@ pub(crate) struct CachedCatalog {
     pub endpoint: String,
     pub credential_scope: String,
     pub fetched_at: u64,
+    /// Gateway `subagentTiers` (`fast`/`balanced`/`capable`) resolved against
+    /// this catalog. Empty when the endpoint did not advertise them.
+    pub subagent_tiers: HashMap<String, String>,
 }
 
 impl CachedCatalog {
@@ -599,6 +603,20 @@ pub(crate) struct CatalogCache {
     fetch_gate: tokio::sync::Mutex<()>,
 }
 
+/// The process-wide catalog cache.
+///
+/// Every `RayuProvider::new()` used to own its own cache, so a Desktop, VS Code,
+/// CLI, and side-question runtime in one daemon each fetched the same catalog.
+/// Sharing one `Arc` makes the TTL actually global: a fresh prefetch by any
+/// consumer satisfies every other consumer. Entries stay keyed by
+/// route|endpoint|credential, so sharing never leaks a catalog across accounts.
+pub(crate) fn shared() -> std::sync::Arc<CatalogCache> {
+    static SHARED: std::sync::OnceLock<std::sync::Arc<CatalogCache>> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| std::sync::Arc::new(CatalogCache::default()))
+        .clone()
+}
+
 impl CatalogCache {
     fn store_memory(&self, catalog: CachedCatalog) {
         let key = memory_key(catalog.route, &catalog.endpoint, &catalog.credential_scope);
@@ -606,7 +624,8 @@ impl CatalogCache {
             .memory
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.contains_key(&key) && guard.len() >= MAX_MEMORY_ENTRIES
+        if !guard.contains_key(&key)
+            && guard.len() >= MAX_MEMORY_ENTRIES
             && let Some(oldest_key) = guard
                 .iter()
                 .min_by_key(|(_, entry)| entry.fetched_at)
@@ -676,6 +695,7 @@ impl CatalogCache {
                 endpoint: endpoint.trim_end_matches('/').to_string(),
                 credential_scope: scope,
                 fetched_at: 0,
+                subagent_tiers: HashMap::new(),
             };
         }
         CachedCatalog {
@@ -684,6 +704,7 @@ impl CatalogCache {
             endpoint: String::new(),
             credential_scope: String::new(),
             fetched_at: 0,
+            subagent_tiers: HashMap::new(),
         }
     }
 
@@ -706,7 +727,8 @@ impl CatalogCache {
             self.store_memory(disk.into_cached());
             return Ok(());
         }
-        self.fetch_and_store(product, route, &endpoint, &scope).await
+        self.fetch_and_store(product, route, &endpoint, &scope)
+            .await
     }
 
     /// Explicit refresh for `product`: ALWAYS fetches live, bypassing fresh
@@ -715,7 +737,8 @@ impl CatalogCache {
     pub(crate) async fn force_refresh_for(&self, product: Product) -> Result<()> {
         let (route, endpoint, scope) = current_route_for(product)
             .context("No Rayu credentials: sign in with /login or set RAYU_API_KEY")?;
-        self.fetch_and_store(product, route, &endpoint, &scope).await
+        self.fetch_and_store(product, route, &endpoint, &scope)
+            .await
     }
 
     async fn fetch_and_store(
@@ -742,6 +765,7 @@ impl CatalogCache {
                     endpoint: endpoint.trim_end_matches('/').to_string(),
                     credential_scope: credential_scope.to_string(),
                     fetched_at: now_secs(),
+                    subagent_tiers,
                 });
                 Ok(())
             }
@@ -753,6 +777,64 @@ impl CatalogCache {
             }
         }
     }
+}
+
+/// Anthropic family tiers exposed by the Claude bridge's `/v1/models`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BridgeTiers {
+    pub opus: Option<String>,
+    pub sonnet: Option<String>,
+    pub haiku: Option<String>,
+}
+
+/// The Rayu catalog as the Claude bridge presents it.
+#[derive(Debug, Clone, Default)]
+pub struct BridgeCatalog {
+    pub models: Vec<RayuCatalogModel>,
+    pub default_model: Option<String>,
+    pub tiers: BridgeTiers,
+}
+
+/// Resolve the gateway's `subagentTiers` onto Claude's three Anthropic families.
+///
+/// The gateway names its tiers by capability/cost (`capable`, `balanced`,
+/// `fast`), which maps one-to-one onto Opus/Sonnet/Haiku — the same three-way
+/// split Claude clients understand, from strongest to cheapest.
+fn bridge_tiers(raw: &HashMap<String, String>) -> BridgeTiers {
+    BridgeTiers {
+        opus: raw.get("capable").cloned(),
+        sonnet: raw.get("balanced").cloned(),
+        haiku: raw.get("fast").cloned(),
+    }
+}
+
+/// Best-known Rayu catalog for `product`, prefetching only when the shared
+/// cache is stale.
+///
+/// This is the Claude bridge's catalog source: it must never add a network
+/// round trip of its own, which is why it goes through the shared TTL cache
+/// rather than fetching eagerly. Only "no credentials at all" is an error;
+/// an unreachable gateway leaves the last good catalog in place.
+pub async fn bridge_catalog(product: Product) -> Result<BridgeCatalog> {
+    let cache = shared();
+    // A stale cache is refreshed, but a failed refresh must not deny service:
+    // the bridge keeps advertising the last good catalog, exactly like the
+    // provider's own picker. Only a total absence of credentials is an error.
+    if let Err(error) = cache.prefetch_for(product).await {
+        rayucode_base::logging::warn(&format!(
+            "Claude bridge catalog refresh failed; serving the last good catalog: {error}"
+        ));
+    }
+    let known = cache.best_known_for(product);
+    if known.models.is_empty() && current_route_for(product).is_none() {
+        bail!("No Rayu credentials: sign in with /login or set RAYU_API_KEY");
+    }
+    let default_model = default_model_for(known.route, &known.models);
+    Ok(BridgeCatalog {
+        tiers: bridge_tiers(&known.subagent_tiers),
+        models: known.models,
+        default_model,
+    })
 }
 
 async fn fetch_gateway_models_with_bearer(

@@ -366,9 +366,7 @@ async fn list_external_sessions_cached(
 /// never subscribes, resumes, or creates a session. Returns `None` on transient
 /// connect/timeout failure so callers avoid caching an empty presence snapshot
 /// over a good one.
-async fn daemon_user_connections_live(
-    socket: &std::path::Path,
-) -> Option<DaemonPresenceSnapshot> {
+async fn daemon_user_connections_live(socket: &std::path::Path) -> Option<DaemonPresenceSnapshot> {
     let probe = async {
         let mut stream = Stream::connect(socket)
             .await
@@ -382,20 +380,20 @@ async fn daemon_user_connections_live(
             anyhow::bail!("presence probe received an uncorrelated reply");
         }
         // Older daemons do not advertise connection presence.
-        let ids: std::collections::HashSet<String> = if reply["user_connected_session_ids"].is_null() {
-            std::collections::HashSet::new()
-        } else {
-            let raw: Vec<String> =
-                serde_json::from_value(reply["user_connected_session_ids"].clone())
-                    .context("parse connected session IDs")?;
-            raw.into_iter().filter(|id| !id.is_empty()).collect()
-        };
+        let ids: std::collections::HashSet<String> =
+            if reply["user_connected_session_ids"].is_null() {
+                std::collections::HashSet::new()
+            } else {
+                let raw: Vec<String> =
+                    serde_json::from_value(reply["user_connected_session_ids"].clone())
+                        .context("parse connected session IDs")?;
+                raw.into_iter().filter(|id| !id.is_empty()).collect()
+            };
         let active_products: std::collections::HashMap<String, Vec<String>> =
             if reply["session_active_products"].is_null() {
                 std::collections::HashMap::new()
             } else {
-                serde_json::from_value(reply["session_active_products"].clone())
-                    .unwrap_or_default()
+                serde_json::from_value(reply["session_active_products"].clone()).unwrap_or_default()
             };
         Ok::<_, anyhow::Error>(DaemonPresenceSnapshot {
             ids,
@@ -625,15 +623,20 @@ impl BridgeUpgradeController {
     }
 
     fn cooldown_remaining(&self) -> Option<std::time::Duration> {
-        let guard = self.last_failed_at.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .last_failed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let last = (*guard)?;
         let elapsed = last.elapsed();
         (elapsed < self.cooldown).then(|| self.cooldown - elapsed)
     }
 
     fn record_failure(&self) {
-        *self.last_failed_at.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(std::time::Instant::now());
+        *self
+            .last_failed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     }
 }
 
@@ -676,7 +679,7 @@ fn perform_bridge_self_upgrade(
         // exec atomically closes the old listener and flock on success while
         // keeping the old bridge intact if exec returns an error.
         let err = command.exec();
-        return Err(err).context("exec replacement api-bridge failed");
+        Err(err).context("exec replacement api-bridge failed")
     }
 
     #[cfg(windows)]
@@ -941,8 +944,9 @@ async fn handle_upgrade_runtime_request(
                         api_id,
                         ApiEvent::UpgradeRuntimeResult {
                             status: "upgrading".into(),
-                            message: "Daemon is already up to date; upgrading API bridge while idle."
-                                .into(),
+                            message:
+                                "Daemon is already up to date; upgrading API bridge while idle."
+                                    .into(),
                             version: Some(verified.version.clone()),
                         },
                     ),
@@ -3144,7 +3148,12 @@ mod fragmented_reply_tests {
             let reply: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(reply["ev"], "error");
             assert_eq!(reply["code"], "invalid_request");
-            assert!(reply["message"].as_str().unwrap().contains("invalid hello product"));
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("invalid hello product")
+            );
             task.await.unwrap().unwrap();
         }
 
@@ -3164,10 +3173,13 @@ mod fragmented_reply_tests {
             let (cr, _cw) = tokio::io::split(client);
             let mut reader = BufReader::new(cr);
             let mut line = String::new();
-            tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_line(&mut line))
-                .await
-                .expect("stalled handshake must time out promptly")
-                .unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("stalled handshake must time out promptly")
+            .unwrap();
             let reply: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(reply["ev"], "error");
             assert!(reply["message"].as_str().unwrap().contains("timed out"));
@@ -3189,11 +3201,8 @@ mod fragmented_reply_tests {
             .unwrap();
             let (_daemon_stream, _) = listener.accept().await.unwrap();
             // Answer capability ping on second accept if any.
-            if let Ok(Ok((mut cap_stream, _))) = tokio::time::timeout(
-                std::time::Duration::from_millis(300),
-                listener.accept(),
-            )
-            .await
+            if let Ok(Ok((mut cap_stream, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await
             {
                 let mut cap_line = String::new();
                 let mut cap_reader = BufReader::new(&mut cap_stream);
@@ -3270,10 +3279,8 @@ mod fragmented_reply_tests {
         // 5. N-3: Pre-shared_daemon_v1 daemon returns structured `unsupported`
         //    diagnostic instead of opaque unknown-request or tripping cooldown.
         {
-            let old_legacy_path = std::env::temp_dir().join(format!(
-                "rayu-old-daemon-{}.sock",
-                std::process::id()
-            ));
+            let old_legacy_path =
+                std::env::temp_dir().join(format!("rayu-old-daemon-{}.sock", std::process::id()));
             let _ = std::fs::remove_file(&old_legacy_path);
             let old_listener = tokio::net::UnixListener::bind(&old_legacy_path).unwrap();
             let (client, bridge) = tokio::io::duplex(4096);
@@ -3299,11 +3306,9 @@ mod fragmented_reply_tests {
             .await
             .unwrap();
             let (_daemon_stream, _) = old_listener.accept().await.unwrap();
-            if let Ok(Ok((mut cap_stream, _))) = tokio::time::timeout(
-                std::time::Duration::from_millis(300),
-                old_listener.accept(),
-            )
-            .await
+            if let Ok(Ok((mut cap_stream, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(300), old_listener.accept())
+                    .await
             {
                 let mut cap_line = String::new();
                 let mut cap_reader = BufReader::new(&mut cap_stream);

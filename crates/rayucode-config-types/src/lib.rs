@@ -1733,6 +1733,37 @@ impl Default for GatewayConfig {
     }
 }
 
+/// Loopback "Claude bridge" configuration.
+///
+/// The bridge is served by the rayu daemon so `rayu --claude-code` and
+/// `rayu --claude-app` can point Claude Code / Claude Desktop at a local
+/// Anthropic-compatible endpoint backed by the user's Rayu account catalog and
+/// credential. It binds 127.0.0.1 only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeBridgeConfig {
+    /// Enable the loopback bridge listeners (default: true).
+    pub enabled: bool,
+    /// Loopback port for Claude Code (default: 7644).
+    pub port: u16,
+    /// Loopback port for Claude Desktop (default: 7645).
+    pub desktop_port: u16,
+    /// Claude Desktop route id -> Rayu model id. Empty means use the built-in
+    /// family slots resolved against the live Rayu catalog.
+    pub desktop_routes: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for ClaudeBridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: 7644,
+            desktop_port: 7645,
+            desktop_routes: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
 /// A single global launch hotkey: a chord plus the directory it opens rayu in.
 ///
 /// `dir` is usually an absolute path, but a few sentinels keep dynamic targets

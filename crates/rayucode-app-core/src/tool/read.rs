@@ -180,71 +180,70 @@ impl Tool for ReadTool {
 
         // Check for Jupyter notebooks (.ipynb) and return structured cells + outputs + images
         let mut notebook_parse_note: Option<String> = None;
-        if is_notebook_file(&path) {
-            if let Ok(raw_bytes) = tokio::fs::read(&path).await
-                && let Ok(raw) = String::from_utf8(raw_bytes)
-            {
-                match super::notebook::render_notebook_for_read(&raw, &params.file_path) {
-                    Ok(rendered) => {
-                        Bus::global().publish(BusEvent::FileTouch(FileTouch {
-                            session_id: ctx.session_id.clone(),
-                            path: path.to_path_buf(),
-                            op: FileOp::Read,
-                            intent: None,
-                            summary: Some(format!(
-                                "read notebook ({} cells, {})",
-                                rendered.cell_count, rendered.language
-                            )),
-                            detail: None,
-                        }));
+        if is_notebook_file(&path)
+            && let Ok(raw_bytes) = tokio::fs::read(&path).await
+            && let Ok(raw) = String::from_utf8(raw_bytes)
+        {
+            match super::notebook::render_notebook_for_read(&raw, &params.file_path) {
+                Ok(rendered) => {
+                    Bus::global().publish(BusEvent::FileTouch(FileTouch {
+                        session_id: ctx.session_id.clone(),
+                        path: path.to_path_buf(),
+                        op: FileOp::Read,
+                        intent: None,
+                        summary: Some(format!(
+                            "read notebook ({} cells, {})",
+                            rendered.cell_count, rendered.language
+                        )),
+                        detail: None,
+                    }));
 
-                        let lines: Vec<&str> = rendered.text.split('\n').collect();
-                        let total_lines = lines.len();
-                        let start = range.offset.min(total_lines);
-                        let end = range.offset.saturating_add(range.limit).min(total_lines);
+                    let lines: Vec<&str> = rendered.text.split('\n').collect();
+                    let total_lines = lines.len();
+                    let start = range.offset.min(total_lines);
+                    let end = range.offset.saturating_add(range.limit).min(total_lines);
 
-                        let mut text = if start < end {
-                            lines[start..end].join("\n")
-                        } else {
-                            format!("(empty range: notebook has {total_lines} rendered lines)")
-                        };
-                        if end < total_lines {
-                            let continuation_hint = match range.style {
-                                ReadRangeStyle::OffsetLimit => {
-                                    format!("offset={}", range.next_offset())
-                                }
-                                ReadRangeStyle::StartEnd => {
-                                    format!("start_line={}", range.next_start_line())
-                                }
-                            };
-                            text.push_str(&format!(
-                                "\n\n... {} more lines (use {} to continue)\n",
-                                total_lines - end,
-                                continuation_hint
-                            ));
-                        }
-
-                        let mut out = ToolOutput::new(text).with_title(params.file_path.clone());
-                        for image in rendered.images {
-                            if image.line_start < end && image.line_end > start {
-                                out = out.with_labeled_image(
-                                    image.media_type,
-                                    image.base64_data,
-                                    image.label,
-                                );
+                    let mut text = if start < end {
+                        lines[start..end].join("\n")
+                    } else {
+                        format!("(empty range: notebook has {total_lines} rendered lines)")
+                    };
+                    if end < total_lines {
+                        let continuation_hint = match range.style {
+                            ReadRangeStyle::OffsetLimit => {
+                                format!("offset={}", range.next_offset())
                             }
+                            ReadRangeStyle::StartEnd => {
+                                format!("start_line={}", range.next_start_line())
+                            }
+                        };
+                        text.push_str(&format!(
+                            "\n\n... {} more lines (use {} to continue)\n",
+                            total_lines - end,
+                            continuation_hint
+                        ));
+                    }
+
+                    let mut out = ToolOutput::new(text).with_title(params.file_path.clone());
+                    for image in rendered.images {
+                        if image.line_start < end && image.line_end > start {
+                            out = out.with_labeled_image(
+                                image.media_type,
+                                image.base64_data,
+                                image.label,
+                            );
                         }
-                        return Ok(out);
                     }
-                    Err(err) => {
-                        crate::logging::warn(&format!(
-                            "[tool:read] falling back to raw text for malformed notebook {}: {}",
-                            params.file_path, err
-                        ));
-                        notebook_parse_note = Some(format!(
-                            "\n[Note: could not parse as Jupyter notebook ({err}); showing raw text.]\n"
-                        ));
-                    }
+                    return Ok(out);
+                }
+                Err(err) => {
+                    crate::logging::warn(&format!(
+                        "[tool:read] falling back to raw text for malformed notebook {}: {}",
+                        params.file_path, err
+                    ));
+                    notebook_parse_note = Some(format!(
+                        "\n[Note: could not parse as Jupyter notebook ({err}); showing raw text.]\n"
+                    ));
                 }
             }
         }

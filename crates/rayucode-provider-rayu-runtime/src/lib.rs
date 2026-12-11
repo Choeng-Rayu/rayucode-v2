@@ -22,7 +22,10 @@ mod messages_wire;
 mod retry;
 mod sse;
 
-pub use catalog::{CatalogRoute, RayuCatalogModel, small_fast_model_for};
+pub use catalog::{
+    BridgeCatalog, BridgeTiers, CatalogRoute, RayuCatalogModel, bridge_catalog,
+    small_fast_model_for,
+};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -84,7 +87,10 @@ pub struct RayuProvider {
 
 impl RayuProvider {
     pub fn new() -> Self {
-        let catalog = Arc::new(catalog::CatalogCache::default());
+        // One process-wide cache: the daemon runs many RayuProvider instances
+        // (root session, forked workers, side questions, the Claude bridge) and
+        // they must share one catalog TTL instead of each fetching it.
+        let catalog = catalog::shared();
         // Synchronous cold start: best-known disk catalog for the current
         // endpoint, else the documented offline fallback. Prefetch replaces
         // this with the live catalog.
@@ -129,8 +135,7 @@ impl RayuProvider {
     }
 
     fn resolved_client_product(&self) -> Product {
-        self.lock_client_product()
-            .unwrap_or_else(Product::current)
+        self.lock_client_product().unwrap_or_else(Product::current)
     }
 
     fn catalog_entry_for(&self, model: &str) -> Option<catalog::RayuCatalogModel> {
@@ -214,8 +219,7 @@ impl RayuProvider {
         let request_id = new_request_id();
         let idle_timeout =
             rayucode_base::provider::stream_idle_timeout_for_effort(stored_effort.as_deref());
-        let client_header =
-            rayucode_base::rayu::client_product_for(self.resolved_client_product());
+        let client_header = rayucode_base::rayu::client_product_for(self.resolved_client_product());
         let mut req_builder = http_client()
             .post(&url)
             .bearer_auth(credential)
@@ -717,7 +721,7 @@ pub(crate) fn http_client() -> reqwest::Client {
 /// endpoint overrides, but this crate re-checks before attaching any Bearer
 /// credential — https anywhere, http only on loopback, never userinfo,
 /// http(s) only.
-pub(crate) fn ensure_safe_bearer_endpoint(url: &str) -> Result<()> {
+pub fn ensure_safe_bearer_endpoint(url: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url).context("Invalid Rayu endpoint URL")?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         // Never echo the URL here: it may embed a credential.
@@ -857,7 +861,10 @@ impl Provider for RayuProvider {
     fn catalog_sharing_identity(&self) -> Option<String> {
         let product = self.resolved_client_product();
         let route = catalog::current_route_for(product);
-        Some(format!("{:?}", ("rayu-runtime-v1", product.as_str(), route)))
+        Some(format!(
+            "{:?}",
+            ("rayu-runtime-v1", product.as_str(), route)
+        ))
     }
 
     async fn complete(
@@ -1029,11 +1036,13 @@ impl Provider for RayuProvider {
     fn on_auth_changed(&self) {
         // Drop this product's memory catalog so the next prefetch re-fetches
         // with the new credential/endpoint without evicting other products.
-        self.catalog.clear_memory_for(self.resolved_client_product());
+        self.catalog
+            .clear_memory_for(self.resolved_client_product());
     }
 
     async fn invalidate_credentials(&self) {
-        self.catalog.clear_memory_for(self.resolved_client_product());
+        self.catalog
+            .clear_memory_for(self.resolved_client_product());
     }
 
     fn active_auth_method_label(&self) -> Option<&'static str> {

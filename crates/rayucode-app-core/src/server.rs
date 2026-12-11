@@ -560,6 +560,8 @@ pub struct Server {
     socket_path: PathBuf,
     debug_socket_path: PathBuf,
     gateway_config_override: Option<crate::gateway::GatewayConfig>,
+    /// Test/dev override for the Claude bridge listeners.
+    claude_bridge_config_override: Option<crate::config::ClaudeBridgeConfig>,
     /// Server identity for multi-server support
     identity: ServerIdentity,
     /// Broadcast channel for streaming events to all subscribers
@@ -672,6 +674,7 @@ impl Server {
             socket_path: socket_path(),
             debug_socket_path: debug_socket_path(),
             gateway_config_override: None,
+            claude_bridge_config_override: None,
             identity,
             event_tx,
             sessions,
@@ -717,6 +720,16 @@ impl Server {
 
     pub fn with_gateway_config(mut self, gateway_config: crate::gateway::GatewayConfig) -> Self {
         self.gateway_config_override = Some(gateway_config);
+        self
+    }
+
+    /// Override the `[claude_bridge]` config for this server (tests, or a
+    /// launcher that wants fixed ports).
+    pub fn with_claude_bridge_config(
+        mut self,
+        claude_bridge: crate::config::ClaudeBridgeConfig,
+    ) -> Self {
+        self.claude_bridge_config_override = Some(claude_bridge);
         self
     }
 
@@ -1202,6 +1215,8 @@ impl Server {
 
         // Spawn WebSocket gateway for iOS/web clients (if enabled)
         self.spawn_gateway(runtime.clone()).await;
+        // Loopback Claude Code / Claude Desktop bridge (if enabled)
+        self.spawn_claude_bridge(runtime.clone()).await;
         // Register this daemon's socket for cross-product discovery (Telegram
         // routing across CLI / Desktop / VS Code) for every non-temporary daemon,
         // even when launched with a product-specific socket path.
@@ -2583,6 +2598,94 @@ impl Server {
             .await;
         if listener_spawned {
             let _ = listener_runtime.spawn_gateway_accept_loop(client_rx).await;
+        }
+    }
+
+    /// Start the loopback Claude Code / Claude Desktop bridge listeners.
+    ///
+    /// A bind failure (another process on the port) is a warning, never a
+    /// startup failure: the daemon is still fully usable without the bridge.
+    async fn spawn_claude_bridge(&self, runtime: ServerRuntime) {
+        let config = match &self.claude_bridge_config_override {
+            Some(override_config) => override_config.clone(),
+            None => crate::config::config().claude_bridge.clone(),
+        };
+        if !config.enabled {
+            return;
+        }
+        // Unit/startup tests build real servers; they must never grab the fixed
+        // 7644/7645 ports. An explicit override (used by the bridge's own tests)
+        // opts back in on port 0, which binds an ephemeral port.
+        if cfg!(test) && self.claude_bridge_config_override.is_none() {
+            return;
+        }
+        // An isolated daemon (`RAYU_TEMP_SERVER`, used by every e2e/one-shot
+        // server) is not the user's long-lived daemon: it must not take the
+        // shared bridge ports away from it.
+        if self.claude_bridge_config_override.is_none()
+            && lifecycle::temporary_server_policy_from_env().is_some()
+        {
+            return;
+        }
+
+        let token = match crate::claude_bridge::load_or_create_token() {
+            Ok(token) => token,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "Claude bridge disabled: could not create its auth token: {error}"
+                ));
+                return;
+            }
+        };
+
+        let listeners = [
+            (crate::claude_bridge::Mode::Code, config.port),
+            (crate::claude_bridge::Mode::Desktop, config.desktop_port),
+        ];
+        for (mode, port) in listeners {
+            let listener = match crate::claude_bridge::bind(port) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    crate::logging::warn(&format!(
+                        "Claude bridge ({}) not started on port {port}: {error}",
+                        mode.as_str()
+                    ));
+                    continue;
+                }
+            };
+            let bound_port = listener
+                .local_addr()
+                .map(|addr| addr.port())
+                .unwrap_or(port);
+            let bridge = match crate::claude_bridge::Bridge::new(
+                mode,
+                bound_port,
+                token.clone(),
+                config.desktop_routes.clone(),
+            ) {
+                Ok(bridge) => bridge,
+                Err(error) => {
+                    crate::logging::warn(&format!(
+                        "Claude bridge ({}) not started: {error}",
+                        mode.as_str()
+                    ));
+                    continue;
+                }
+            };
+            crate::logging::info(&format!(
+                "Claude bridge ({}) listening on 127.0.0.1:{bound_port}",
+                mode.as_str()
+            ));
+            let spawned = runtime
+                .spawn_background_task(async move {
+                    if let Err(error) = crate::claude_bridge::serve(bridge, listener).await {
+                        crate::logging::error(&format!("Claude bridge error: {error}"));
+                    }
+                })
+                .await;
+            if !spawned {
+                crate::logging::warn("Claude bridge listener task could not be spawned");
+            }
         }
     }
 }
