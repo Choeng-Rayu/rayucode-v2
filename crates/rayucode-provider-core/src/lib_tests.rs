@@ -445,6 +445,7 @@ fn route_selection_preserves_runtime_identity_from_model_route() {
         detail: "https://openrouter.ai/api/v1".to_string(),
         usage: None,
         cheapness: None,
+        access: None,
     });
     assert_eq!(selection.model, "openrouter/owl-alpha");
     assert_eq!(selection.runtime_key, RuntimeKey::OpenRouter);
@@ -459,6 +460,7 @@ fn route_selection_preserves_runtime_identity_from_model_route() {
         detail: "https://integrate.api.nvidia.com/v1".to_string(),
         usage: None,
         cheapness: None,
+        access: None,
     });
     assert_eq!(
         selection.runtime_key,
@@ -480,6 +482,7 @@ fn grok_build_route_selection_is_a_first_class_runtime() {
         detail: "Grok Build subscription via RayuCode-managed ACP".to_string(),
         cheapness: None,
         usage: None,
+        access: None,
     });
     assert_eq!(selection.runtime_key, RuntimeKey::GrokBuild);
     assert_eq!(selection.runtime_key.stable_id(), "grok-build");
@@ -494,6 +497,7 @@ fn grok_build_route_selection_is_a_first_class_runtime() {
         detail: String::new(),
         cheapness: None,
         usage: None,
+        access: None,
     });
     assert_eq!(prefixed.routed_model_spec(), "grok-build:grok-4.6");
 }
@@ -515,6 +519,7 @@ fn rayu_route_selection_is_a_first_class_runtime() {
         detail: "Rayu hosted routing · live catalog".to_string(),
         cheapness: None,
         usage: None,
+        access: None,
     });
     assert_eq!(selection.runtime_key, RuntimeKey::Rayu);
     assert_eq!(selection.runtime_key.stable_id(), "rayu");
@@ -529,6 +534,7 @@ fn rayu_route_selection_is_a_first_class_runtime() {
         detail: String::new(),
         cheapness: None,
         usage: None,
+        access: None,
     });
     assert_eq!(prefixed.routed_model_spec(), "rayu:claude-opus-4-6");
 }
