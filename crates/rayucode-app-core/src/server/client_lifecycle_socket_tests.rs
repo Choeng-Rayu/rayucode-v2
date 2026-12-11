@@ -2132,8 +2132,7 @@ impl SharedDaemonTestHarness {
         crate::transport::WriteHalf,
         tokio::task::JoinHandle<anyhow::Result<()>>,
     ) {
-        let (server_stream, client_stream) =
-            crate::transport::Stream::pair().expect("socket pair");
+        let (server_stream, client_stream) = crate::transport::Stream::pair().expect("socket pair");
         let task = tokio::spawn(handle_client(
             server_stream,
             Arc::clone(&self.sessions),
@@ -2372,7 +2371,8 @@ async fn shared_daemon_multi_ui_mirroring_active_products_and_peer_messages() {
     );
 
     // VS Code can still run its own turn on the preserved live session.
-    let vs_msg = serde_json::json!({"type": "message", "id": 11, "content": "follow up from vscode"});
+    let vs_msg =
+        serde_json::json!({"type": "message", "id": 11, "content": "follow up from vscode"});
     vscode_writer
         .write_all(format!("{vs_msg}\n").as_bytes())
         .await
@@ -2528,11 +2528,8 @@ async fn shared_daemon_sec6_auth_gate_and_sec8_invalid_product_rejection() {
             role: "user".into(),
         },
     };
-    crate::rayu::write_session_for(
-        rayucode_core::product::Product::Desktop,
-        &desktop_session,
-    )
-    .expect("write desktop session");
+    crate::rayu::write_session_for(rayucode_core::product::Product::Desktop, &desktop_session)
+        .expect("write desktop session");
     assert!(!crate::rayu::auth_gate_active_for(
         rayucode_core::product::Product::Desktop
     ));
@@ -2643,7 +2640,8 @@ async fn shared_daemon_sec6_auth_gate_and_sec8_invalid_product_rejection() {
     .await
     .expect("vscode subscribe");
 
-    let vscode_msg = serde_json::json!({"type": "message", "id": 11, "content": "should be blocked"});
+    let vscode_msg =
+        serde_json::json!({"type": "message", "id": 11, "content": "should be blocked"});
     vscode_writer
         .write_all(format!("{vscode_msg}\n").as_bytes())
         .await
@@ -2658,7 +2656,9 @@ async fn shared_daemon_sec6_auth_gate_and_sec8_invalid_product_rejection() {
                 ServerEvent::Ack { id: 11 } => {
                     panic!("SEC-6: signed-out VS Code must be rejected BEFORE Ack");
                 }
-                ServerEvent::Error { id: 11, message, .. } => {
+                ServerEvent::Error {
+                    id: 11, message, ..
+                } => {
                     assert_eq!(message, crate::rayu::auth_gate_error_message());
                     saw_auth_gate_error = true;
                     break;

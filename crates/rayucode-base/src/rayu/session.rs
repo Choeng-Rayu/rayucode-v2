@@ -212,10 +212,7 @@ pub fn has_usable_session_for(product: Product) -> bool {
     !session.refresh_token.is_empty()
 }
 
-fn other_product_holds_usable_session(
-    excluding: Product,
-    matching_user_id: Option<i64>,
-) -> bool {
+fn other_product_holds_usable_session(excluding: Product, matching_user_id: Option<i64>) -> bool {
     for candidate in Product::ALL {
         if candidate == excluding {
             continue;
@@ -241,8 +238,8 @@ fn other_product_holds_usable_session(
 pub(super) fn clear_account_caches_for(product: Product, account_user_id: Option<i64>) {
     let dir = config_dir();
     let other_any_signed_in = other_product_holds_usable_session(product, None);
-    let other_same_user = account_user_id
-        .is_some_and(|uid| other_product_holds_usable_session(product, Some(uid)));
+    let other_same_user =
+        account_user_id.is_some_and(|uid| other_product_holds_usable_session(product, Some(uid)));
 
     // User-scoped entitlements / feature usage caches.
     if let Some(uid) = account_user_id

@@ -134,10 +134,7 @@ pub fn resolve_skill_source(
     // 1. Named Obsidian Connectors pack aliases.
     if matches!(
         lower.as_str(),
-        "obsidian"
-            | "obsidian-connectors"
-            | "obsidian-skills"
-            | "obsidian@obsidian-skills"
+        "obsidian" | "obsidian-connectors" | "obsidian-skills" | "obsidian@obsidian-skills"
     ) {
         return Ok(ResolvedSkillSource {
             owner: OBSIDIAN_SKILLS_OWNER.to_string(),
@@ -214,9 +211,13 @@ fn endorsed_github_repo(skill: &super::EndorsedSkill) -> Option<(&'static str, &
 }
 
 fn resolve_url_source(raw_url: &str, explicit_skills: Vec<String>) -> Result<ResolvedSkillSource> {
-    let url = Url::parse(raw_url).with_context(|| format!("Invalid skill source URL: {raw_url}"))?;
+    let url =
+        Url::parse(raw_url).with_context(|| format!("Invalid skill source URL: {raw_url}"))?;
     if url.scheme() != "https" {
-        bail!("Skill source URL must use https:// (got '{}://').", url.scheme());
+        bail!(
+            "Skill source URL must use https:// (got '{}://').",
+            url.scheme()
+        );
     }
     if !url.username().is_empty() || url.password().is_some() {
         bail!("Skill source URL must not contain embedded credentials.");
@@ -278,13 +279,21 @@ fn is_obsidian_connectors_url(host: &str, segments: &[&str]) -> bool {
     match host {
         "obsidian.md" | "www.obsidian.md" => {
             matches!(
-                lower_segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                lower_segs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
                 ["help", "connectors"] | ["help", "skills"] | ["connectors"]
             )
         }
         "help.obsidian.md" => {
             matches!(
-                lower_segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                lower_segs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
                 ["connectors"] | ["skills"] | ["extending-obsidian", "connectors"]
             )
         }
@@ -351,13 +360,7 @@ pub async fn install_skills(
     let display_source = resolved.display_source.clone();
 
     tokio::task::spawn_blocking(move || {
-        install_skills_from_tar_gz_bytes(
-            &bytes,
-            &target_dir,
-            scope,
-            &skill_filter,
-            &display_source,
-        )
+        install_skills_from_tar_gz_bytes(&bytes, &target_dir, scope, &skill_filter, &display_source)
     })
     .await
     .context("skill installation worker task failed")?
@@ -436,7 +439,10 @@ pub fn install_skills_from_tar_gz_bytes(
                 entry.name.eq_ignore_ascii_case(&needle)
                     || entry.dir_name.eq_ignore_ascii_case(&needle)
             }) {
-                if !wanted.iter().any(|existing: &&DiscoveredSkill| existing.name == found.name) {
+                if !wanted
+                    .iter()
+                    .any(|existing: &&DiscoveredSkill| existing.name == found.name)
+                {
                     wanted.push(found);
                 }
             } else {
@@ -680,12 +686,8 @@ fn install_single_skill_dir(src_dir: &Path, target_parent: &Path, dest_dir: &Pat
         std::fs::remove_dir_all(dest_dir)
             .with_context(|| format!("replace existing skill directory {}", dest_dir.display()))?;
     }
-    std::fs::rename(&staged_skill, dest_dir).with_context(|| {
-        format!(
-            "move installed skill into {}",
-            dest_dir.display()
-        )
-    })?;
+    std::fs::rename(&staged_skill, dest_dir)
+        .with_context(|| format!("move installed skill into {}", dest_dir.display()))?;
     Ok(())
 }
 

@@ -578,10 +578,9 @@ pub(super) async fn handle_refresh_models(
         // for other providers. Send the current snapshot on both paths.
         crate::bus::Bus::global().publish_models_updated();
         if let Some(agent_arc) = agent_weak.upgrade() {
-            let same_product = agent_arc
-                .try_lock()
-                .ok()
-                .is_none_or(|guard| guard.provider_handle().client_product() == provider_clone.client_product());
+            let same_product = agent_arc.try_lock().ok().is_none_or(|guard| {
+                guard.provider_handle().client_product() == provider_clone.client_product()
+            });
             let event = if same_product {
                 available_models_updated_event(&agent_arc).await
             } else {
@@ -941,7 +940,8 @@ fn is_product_scoped_rayu_auth_change(
     let other_provider_named = provider_hint.is_some_and(|hint| {
         let trimmed = hint.trim();
         !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("rayu")
-    }) || auth.is_some_and(|a| !a.provider.as_str().eq_ignore_ascii_case("rayu"));
+    }) || auth
+        .is_some_and(|a| !a.provider.as_str().eq_ignore_ascii_case("rayu"));
     hint_is_rayu
         || typed_is_rayu
         || (!other_provider_named && !crate::rayu::other_providers_enabled())
@@ -962,10 +962,8 @@ pub(super) async fn handle_notify_auth_changed(
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
     let refresh_started = Instant::now();
-    let product_scoped = is_product_scoped_rayu_auth_change(
-        provider_hint.as_deref(),
-        auth.as_ref(),
-    );
+    let product_scoped =
+        is_product_scoped_rayu_auth_change(provider_hint.as_deref(), auth.as_ref());
     let product_filter = product_scoped.then_some(client_product);
     if product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);
@@ -1003,14 +1001,8 @@ pub(super) async fn handle_notify_auth_changed(
             Some("Auth: refreshing providers..."),
         ),
     ));
-    let targets = auth_refresh_targets(
-        provider_template,
-        provider,
-        agent,
-        sessions,
-        product_filter,
-    )
-    .await;
+    let targets =
+        auth_refresh_targets(provider_template, provider, agent, sessions, product_filter).await;
     let client_event_tx_clone = client_event_tx.clone();
     // Hold only a Weak handle so auth refresh settlement (up to 10s) or a
     // busy requesting session can never pin a disconnected session's Agent
@@ -1260,10 +1252,8 @@ pub(super) async fn handle_unbound_notify_auth_changed(
     sessions: &SessionAgents,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
-    let product_scoped = is_product_scoped_rayu_auth_change(
-        provider_hint.as_deref(),
-        auth.as_ref(),
-    );
+    let product_scoped =
+        is_product_scoped_rayu_auth_change(provider_hint.as_deref(), auth.as_ref());
     let product_filter = product_scoped.then_some(client_product);
     if product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);

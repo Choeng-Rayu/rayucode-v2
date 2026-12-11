@@ -109,7 +109,10 @@ fn write_active_product_atomic(dir: &std::path::Path, session_id: &str, content:
         return;
     }
     let nonce: u64 = rand::random();
-    let tmp = dir.join(format!(".{session_id}.tmp.{}.{nonce:016x}", std::process::id()));
+    let tmp = dir.join(format!(
+        ".{session_id}.tmp.{}.{nonce:016x}",
+        std::process::id()
+    ));
     let write_ok = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -148,7 +151,11 @@ fn write_active_product_atomic(dir: &std::path::Path, session_id: &str, content:
 }
 
 fn register_active_product(session_id: &str, pid: u32) {
-    register_session_active_products(session_id, pid, &[rayucode_core::product::Product::current()]);
+    register_session_active_products(
+        session_id,
+        pid,
+        &[rayucode_core::product::Product::current()],
+    );
 }
 
 /// Record the owning daemon PID and all currently attached interactive products
@@ -194,12 +201,18 @@ fn is_plain_file_name(session_id: &str) -> bool {
         && session_id != "."
         && session_id != ".."
         && !session_id.contains(['/', '\\', '\0'])
-        && !session_id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && !session_id
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 fn read_active_product_record(
     session_id: &str,
-) -> Option<(rayucode_core::product::Product, u32, Vec<rayucode_core::product::Product>)> {
+) -> Option<(
+    rayucode_core::product::Product,
+    u32,
+    Vec<rayucode_core::product::Product>,
+)> {
     if !is_plain_file_name(session_id) {
         return None;
     }
@@ -968,7 +981,11 @@ mod tests {
         {
             let other_live_pid = unsafe { libc::getppid() as u32 };
             if other_live_pid > 0 && other_live_pid != me {
-                register_session_active_products("session_foreign", other_live_pid, &[Product::Vscode]);
+                register_session_active_products(
+                    "session_foreign",
+                    other_live_pid,
+                    &[Product::Vscode],
+                );
                 assert_eq!(
                     session_owned_by_other_daemon("session_foreign"),
                     Some((Product::Vscode, other_live_pid))

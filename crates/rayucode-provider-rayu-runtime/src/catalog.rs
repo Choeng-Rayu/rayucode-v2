@@ -606,7 +606,8 @@ impl CatalogCache {
             .memory
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.contains_key(&key) && guard.len() >= MAX_MEMORY_ENTRIES
+        if !guard.contains_key(&key)
+            && guard.len() >= MAX_MEMORY_ENTRIES
             && let Some(oldest_key) = guard
                 .iter()
                 .min_by_key(|(_, entry)| entry.fetched_at)
@@ -706,7 +707,8 @@ impl CatalogCache {
             self.store_memory(disk.into_cached());
             return Ok(());
         }
-        self.fetch_and_store(product, route, &endpoint, &scope).await
+        self.fetch_and_store(product, route, &endpoint, &scope)
+            .await
     }
 
     /// Explicit refresh for `product`: ALWAYS fetches live, bypassing fresh
@@ -715,7 +717,8 @@ impl CatalogCache {
     pub(crate) async fn force_refresh_for(&self, product: Product) -> Result<()> {
         let (route, endpoint, scope) = current_route_for(product)
             .context("No Rayu credentials: sign in with /login or set RAYU_API_KEY")?;
-        self.fetch_and_store(product, route, &endpoint, &scope).await
+        self.fetch_and_store(product, route, &endpoint, &scope)
+            .await
     }
 
     async fn fetch_and_store(

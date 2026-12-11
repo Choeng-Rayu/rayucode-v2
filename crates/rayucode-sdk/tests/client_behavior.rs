@@ -40,6 +40,7 @@ fn session(id: &str) -> SessionInfo {
     SessionInfo {
         edit_stats: None,
         user_connected: false,
+        active_products: Vec::new(),
         parent_session_id: None,
         agent_label: None,
         swarm_status: None,

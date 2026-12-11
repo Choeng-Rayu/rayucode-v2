@@ -292,7 +292,10 @@ async fn sec1_rejects_arbitrary_path_and_sha_mismatch_without_executing_candidat
     );
 
     // SHA-256 mismatch inside managed store is also rejected before probe_version.
-    let manifest = path.parent().unwrap().join(rayucode_build_support::MANAGED_SHA256_FILENAME);
+    let manifest = path
+        .parent()
+        .unwrap()
+        .join(rayucode_build_support::MANAGED_SHA256_FILENAME);
     std::fs::write(&manifest, format!("{}  rayu\n", "f".repeat(64))).unwrap();
     assert!(prepare_upgrade(&path).await.is_err());
 }

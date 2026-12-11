@@ -129,8 +129,7 @@ impl RayuProvider {
     }
 
     fn resolved_client_product(&self) -> Product {
-        self.lock_client_product()
-            .unwrap_or_else(Product::current)
+        self.lock_client_product().unwrap_or_else(Product::current)
     }
 
     fn catalog_entry_for(&self, model: &str) -> Option<catalog::RayuCatalogModel> {
@@ -214,8 +213,7 @@ impl RayuProvider {
         let request_id = new_request_id();
         let idle_timeout =
             rayucode_base::provider::stream_idle_timeout_for_effort(stored_effort.as_deref());
-        let client_header =
-            rayucode_base::rayu::client_product_for(self.resolved_client_product());
+        let client_header = rayucode_base::rayu::client_product_for(self.resolved_client_product());
         let mut req_builder = http_client()
             .post(&url)
             .bearer_auth(credential)
@@ -857,7 +855,10 @@ impl Provider for RayuProvider {
     fn catalog_sharing_identity(&self) -> Option<String> {
         let product = self.resolved_client_product();
         let route = catalog::current_route_for(product);
-        Some(format!("{:?}", ("rayu-runtime-v1", product.as_str(), route)))
+        Some(format!(
+            "{:?}",
+            ("rayu-runtime-v1", product.as_str(), route)
+        ))
     }
 
     async fn complete(
@@ -1029,11 +1030,13 @@ impl Provider for RayuProvider {
     fn on_auth_changed(&self) {
         // Drop this product's memory catalog so the next prefetch re-fetches
         // with the new credential/endpoint without evicting other products.
-        self.catalog.clear_memory_for(self.resolved_client_product());
+        self.catalog
+            .clear_memory_for(self.resolved_client_product());
     }
 
     async fn invalidate_credentials(&self) {
-        self.catalog.clear_memory_for(self.resolved_client_product());
+        self.catalog
+            .clear_memory_for(self.resolved_client_product());
     }
 
     fn active_auth_method_label(&self) -> Option<&'static str> {

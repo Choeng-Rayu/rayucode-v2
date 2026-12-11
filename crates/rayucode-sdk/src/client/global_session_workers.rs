@@ -93,6 +93,7 @@ pub(super) fn start_global_child(
         RayucodeClient::connect(ConnectOptions {
             supports_user_response: false,
             supports_user_questions: false,
+            product: None,
             socket_path: Some(parent.inner.socket_path.clone()),
             client_name: format!("{}/global-events", parent.inner.client_name),
             request_timeout: parent.inner.request_timeout,

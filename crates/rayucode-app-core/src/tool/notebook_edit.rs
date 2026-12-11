@@ -124,7 +124,10 @@ impl Tool for NotebookEditTool {
                 .map(str::trim)
                 .is_none_or(str::is_empty)
         {
-            bail!("cell_id must be specified when edit_mode is '{}'.", edit_mode.as_str());
+            bail!(
+                "cell_id must be specified when edit_mode is '{}'.",
+                edit_mode.as_str()
+            );
         }
 
         if !path.exists() {
@@ -334,7 +337,11 @@ mod tests {
             "nbformat": 4,
             "nbformat_minor": 5
         });
-        std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&nb).unwrap())).unwrap();
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string_pretty(&nb).unwrap()),
+        )
+        .unwrap();
         path
     }
 
@@ -378,7 +385,11 @@ mod tests {
             )
             .await
             .expect("replace should succeed");
-        assert!(replaced.output.starts_with("Edited analysis.ipynb: replaced code cell code-1"));
+        assert!(
+            replaced
+                .output
+                .starts_with("Edited analysis.ipynb: replaced code cell code-1")
+        );
         assert!(replaced.output.contains("1- x = 1"));
         assert!(replaced.output.contains("1+ x = 42"));
         assert!(replaced.output.contains("```diff"));
@@ -386,7 +397,8 @@ mod tests {
         assert_eq!(replaced.metadata.as_ref().unwrap()["edit_mode"], "replace");
         assert!(replaced.metadata.as_ref().unwrap()["diff"].is_string());
 
-        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&nb_path).unwrap()).unwrap();
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&nb_path).unwrap()).unwrap();
         assert_eq!(parsed["cells"][1]["execution_count"], Value::Null);
         assert_eq!(parsed["cells"][1]["outputs"], json!([]));
 
@@ -468,7 +480,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn records_file_changes_for_undo_and_redo() {
-        use crate::file_changes::{FileChangeActionKind, apply_action, begin_turn, snapshot_for_session};
+        use crate::file_changes::{
+            FileChangeActionKind, apply_action, begin_turn, snapshot_for_session,
+        };
 
         let _lock = crate::storage::lock_test_env();
         let home = tempfile::tempdir().unwrap();

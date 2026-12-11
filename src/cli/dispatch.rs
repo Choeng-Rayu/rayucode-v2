@@ -81,9 +81,10 @@ fn wait_for_replaced_pid(pid: u32) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, ProcessIdToSessionId,
-            QueryFullProcessImageNameW, SYNCHRONIZE, WaitForSingleObject,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW, WaitForSingleObject,
         };
         let mut my_session: u32 = 0;
         let mut target_session: u32 = 0;
@@ -95,16 +96,20 @@ fn wait_for_replaced_pid(pid: u32) {
         if !same_session {
             return;
         }
-        let handle: HANDLE =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+        let handle: HANDLE = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
         if handle.is_null() {
             return;
         }
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let is_rayu_exe = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) }
-            != 0
-            && {
+        let is_rayu_exe =
+            unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } != 0 && {
                 let image = String::from_utf16_lossy(&buf[..len as usize]);
                 std::path::Path::new(&image)
                     .file_name()

@@ -1693,8 +1693,16 @@ async fn shared_daemon_forks_isolate_product_tokens_headers_and_catalogs() {
         )
         .unwrap();
     };
-    write_user(rayucode_core::product::Product::Desktop, 101, "jwt-desktop-101");
-    write_user(rayucode_core::product::Product::Vscode, 202, "jwt-vscode-202");
+    write_user(
+        rayucode_core::product::Product::Desktop,
+        101,
+        "jwt-desktop-101",
+    );
+    write_user(
+        rayucode_core::product::Product::Vscode,
+        202,
+        "jwt-vscode-202",
+    );
 
     // Mock 2 entitlements fetches + 2 gateway completions (Desktop then VS Code).
     let (addr, server) = spawn_mock_with_headers(vec![
@@ -1734,7 +1742,10 @@ async fn shared_daemon_forks_isolate_product_tokens_headers_and_catalogs() {
 
     desktop.prefetch_models().await.unwrap();
     vscode.prefetch_models().await.unwrap();
-    assert_eq!(desktop.available_models_display(), vec!["desktop-pro-model"]);
+    assert_eq!(
+        desktop.available_models_display(),
+        vec!["desktop-pro-model"]
+    );
     assert_eq!(vscode.available_models_display(), vec!["vscode-lite-model"]);
     assert!(cli.available_models_display().is_empty());
 

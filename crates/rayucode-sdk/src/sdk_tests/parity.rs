@@ -248,6 +248,11 @@ const TS_ONLY: &[(&str, &str)] = &[
         "importExternalSessions",
         "External session import helper added for Desktop/VS Code; not yet mirrored in Rust SDK",
     ),
+    (
+        "upgradeRuntime",
+        "v1.21 TS helper that asks the shared daemon for upgrade_runtime_v1; Rust only \
+         negotiates upgrades automatically inside launch and exposes no public method yet",
+    ),
 ];
 
 fn rust_client_source() -> String {

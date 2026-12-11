@@ -95,11 +95,7 @@ pub(super) async fn sync_session_active_products_marker(
     }
     let products = active_products_for_session(session_id, connections, members).await;
     if !products.is_empty() {
-        crate::storage::register_session_active_products(
-            session_id,
-            std::process::id(),
-            &products,
-        );
+        crate::storage::register_session_active_products(session_id, std::process::id(), &products);
     }
 }
 
@@ -111,9 +107,8 @@ pub(super) async fn connection_presence_pong(
     members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
 ) -> ServerEvent {
     // Resume and disconnect also use these registries. Never hold both locks.
-    let conn_snapshot: Vec<ClientConnectionInfo> = {
-        connections.read().await.values().cloned().collect()
-    };
+    let conn_snapshot: Vec<ClientConnectionInfo> =
+        { connections.read().await.values().cloned().collect() };
     let members_guard = members.read().await;
     let connected = conn_snapshot
         .iter()

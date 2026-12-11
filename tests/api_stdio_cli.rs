@@ -80,6 +80,7 @@ fn exercise_stdio(close_daemon_first: bool) {
             min_version: API_VERSION_MAJOR,
             max_version: API_VERSION_MAJOR,
             client: "isolated-stdio-cli-test".into(),
+            product: None,
             supports_user_response: false,
             supports_user_questions: false,
             supports_permissions: false,

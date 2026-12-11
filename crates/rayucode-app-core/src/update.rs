@@ -1063,20 +1063,18 @@ fn write_shared_store_verification_metadata(
     let Some(version_dir) = versioned_path.parent() else {
         return;
     };
-    let digest = match rayucode_build_support::write_version_sha256_manifest(
-        version_dir,
-        versioned_path,
-    ) {
-        Ok(d) => d,
-        Err(error) => {
-            crate::logging::warn(&format!(
-                "update: failed to write {} for {}: {error}",
-                rayucode_build_support::MANAGED_SHA256_FILENAME,
-                version
-            ));
-            return;
-        }
-    };
+    let digest =
+        match rayucode_build_support::write_version_sha256_manifest(version_dir, versioned_path) {
+            Ok(d) => d,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "update: failed to write {} for {}: {error}",
+                    rayucode_build_support::MANAGED_SHA256_FILENAME,
+                    version
+                ));
+                return;
+            }
+        };
     let Ok(builds_dir) = build::builds_dir() else {
         return;
     };

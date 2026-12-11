@@ -437,7 +437,11 @@ pub(super) async fn handle_lightweight_control_request(
             client_product,
             ..
         } => {
-            let resolved_product = match client_product.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let resolved_product = match client_product
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 None => rayucode_core::product::Product::current(),
                 Some(raw) => match rayucode_core::product::Product::parse(raw) {
                     Some(product) => product,
@@ -1209,7 +1213,11 @@ pub(super) async fn handle_lightweight_control_request(
             args,
             client_product,
         } => {
-            let resolved_product = match client_product.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let resolved_product = match client_product
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 None => rayucode_core::product::Product::current(),
                 Some(raw) => match rayucode_core::product::Product::parse(raw) {
                     Some(product) => product,

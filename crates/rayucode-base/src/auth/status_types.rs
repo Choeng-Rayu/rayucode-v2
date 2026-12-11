@@ -58,8 +58,12 @@ pub struct AuthStatus {
     /// Google Gmail has send capability (Full tier)
     pub google_can_send: bool,
     /// Product scope this auth snapshot was probed for on a shared daemon.
+    ///
+    /// Public like every other field so downstream crates can still build an
+    /// `AuthStatus` with functional-record-update syntax; prefer
+    /// [`AuthStatus::resolved_product`] when reading it.
     #[serde(skip)]
-    pub(crate) product: Option<rayucode_core::product::Product>,
+    pub product: Option<rayucode_core::product::Product>,
 }
 
 impl AuthStatus {

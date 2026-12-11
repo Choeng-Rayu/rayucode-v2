@@ -44,6 +44,12 @@ pub struct ConnectOptions {
     pub socket_path: Option<std::path::PathBuf>,
     /// Client identity sent in the handshake, e.g. "my-app/1.0".
     pub client_name: String,
+    /// Canonical client product (`"cli"`, `"vscode"`, or `"desktop"`).
+    ///
+    /// `None` omits the field, which makes the shared daemon attribute the
+    /// connection to the bridge process product — the pre-v1.21 behaviour.
+    /// Set it to give this client its own sign-in, caches, and session badges.
+    pub product: Option<String>,
     /// How long a request waits for its reply. `None` disables the timeout.
     pub request_timeout: Option<Duration>,
     /// Start the daemon and bridge if they are not already listening.
@@ -62,6 +68,7 @@ impl Default for ConnectOptions {
         Self {
             socket_path: None,
             client_name: concat!("rayucode-sdk-rs/", env!("CARGO_PKG_VERSION")).to_string(),
+            product: None,
             request_timeout: Some(Duration::from_secs(30)),
             ensure_runtime: true,
             supports_user_response: false,
@@ -429,6 +436,7 @@ impl RayucodeClient {
         let connect = ConnectOptions {
             socket_path: None,
             client_name: options.client_name.clone(),
+            product: None,
             supports_user_response: options.supports_user_response,
             supports_user_questions: options.supports_user_questions,
             request_timeout: options.request_timeout,
@@ -479,6 +487,7 @@ impl RayucodeClient {
         let instance = Arc::new(launch_instance(&options)?);
         let connect = ConnectOptions {
             socket_path: Some(instance.socket_path.clone()),
+            product: None,
             supports_user_response: false,
             supports_user_questions: options.supports_user_questions,
             client_name: options.client_name.clone(),
@@ -563,6 +572,7 @@ impl RayucodeClient {
                 min_version: API_VERSION_MAJOR,
                 max_version: API_VERSION_MAJOR,
                 client: options.client_name.clone(),
+                product: options.product.clone(),
                 supports_user_response: options.supports_user_response,
                 supports_user_questions: options.supports_user_questions,
                 supports_permissions: false,
