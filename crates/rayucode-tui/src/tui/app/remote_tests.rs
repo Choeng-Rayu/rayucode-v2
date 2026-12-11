@@ -507,6 +507,40 @@ fn dead_server_respawn_waits_for_repeated_failures_and_throttles() {
 }
 
 #[test]
+fn connecting_to_a_replacement_server_keeps_the_respawn_throttle() {
+    use std::time::{Duration, Instant};
+    let respawned_at = Instant::now();
+    let mut state = RemoteRunState {
+        reconnect_attempts: 3,
+        last_dead_server_respawn: Some(respawned_at),
+        disconnect_start: Some(respawned_at),
+        last_disconnect_reason: Some("connection reset".to_string()),
+        ..Default::default()
+    };
+
+    // The replacement accepts the socket, then crashes before History.
+    state.note_connected();
+    assert!(state.disconnect_start.is_none());
+    assert!(state.last_disconnect_reason.is_none());
+    assert_eq!(state.last_dead_server_respawn, Some(respawned_at));
+
+    state.reconnect_attempts = 3;
+    assert!(
+        !reconnect::should_respawn_dead_server(
+            &state,
+            false,
+            respawned_at + Duration::from_secs(2)
+        ),
+        "a server that dies right after accepting must not be respawned in a tight loop"
+    );
+    assert!(reconnect::should_respawn_dead_server(
+        &state,
+        false,
+        respawned_at + Duration::from_secs(61)
+    ));
+}
+
+#[test]
 fn long_disconnect_redraws_slowly() {
     use std::time::Duration;
     let short = reconnect::disconnected_redraw_period(false, Some(Duration::from_secs(5)));
