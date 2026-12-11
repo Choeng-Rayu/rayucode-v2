@@ -271,7 +271,9 @@ impl BridgeState {
             .get(session_id)
             .into_iter()
             .flatten()
-            .filter_map(|p| rayucode_base::product::Product::parse(p).map(|v| v.as_str().to_string()))
+            .filter_map(|p| {
+                rayucode_base::product::Product::parse(p).map(|v| v.as_str().to_string())
+            })
             .collect();
         // Merge foreign-PID legacy daemon markers from disk when present so
         // mixed-version machines show every live product attachment.

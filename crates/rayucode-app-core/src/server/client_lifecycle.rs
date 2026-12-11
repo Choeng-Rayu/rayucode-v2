@@ -178,7 +178,9 @@ fn parse_wire_client_product(
     };
     rayucode_core::product::Product::parse(raw)
         .map(Some)
-        .ok_or_else(|| format!("Invalid client_product '{raw}'. Expected one of: cli, desktop, vscode."))
+        .ok_or_else(|| {
+            format!("Invalid client_product '{raw}'. Expected one of: cli, desktop, vscode.")
+        })
 }
 
 fn initial_request_client_product_raw(request: &Request) -> Option<&str> {

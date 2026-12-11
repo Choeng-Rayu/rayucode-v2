@@ -84,7 +84,12 @@ pub(crate) async fn run(action: SkillsCommand) -> Result<()> {
                     .filter(|s| s.category == category)
                     .collect();
                 let installed_count = items.iter().filter(|s| registry.contains(s.name)).count();
-                println!("  {} ({}/{} installed):", category, installed_count, items.len());
+                println!(
+                    "  {} ({}/{} installed):",
+                    category,
+                    installed_count,
+                    items.len()
+                );
                 for skill in items {
                     let marker = if registry.contains(skill.name) {
                         "installed"
@@ -117,7 +122,11 @@ pub(crate) async fn run(action: SkillsCommand) -> Result<()> {
             println!(
                 "Installed {} skill{} from {} into {} ({}):",
                 outcome.installed.len(),
-                if outcome.installed.len() == 1 { "" } else { "s" },
+                if outcome.installed.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
                 outcome.source,
                 outcome.target_dir.display(),
                 outcome.scope,

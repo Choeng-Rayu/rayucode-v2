@@ -369,10 +369,7 @@ pub fn verify_managed_upgrade_candidate_in(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!(
-            file_meta.mode() & 0o111 != 0,
-            "candidate is not executable"
-        );
+        ensure!(file_meta.mode() & 0o111 != 0, "candidate is not executable");
     }
 
     check_native_executable_magic(&canonical_candidate)?;
@@ -503,8 +500,11 @@ mod tests {
     fn rejects_sha256_mismatch_and_missing_manifest_sec1() {
         let (_dir, builds, bin) = make_valid_store("1.2.5");
         let manifest = bin.parent().unwrap().join(MANAGED_SHA256_FILENAME);
-        std::fs::write(&manifest, format!("{}  {}\n", "0".repeat(64), crate::binary_name()))
-            .unwrap();
+        std::fs::write(
+            &manifest,
+            format!("{}  {}\n", "0".repeat(64), crate::binary_name()),
+        )
+        .unwrap();
         let err = verify_managed_upgrade_candidate_in(&builds, &bin).unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"));
 

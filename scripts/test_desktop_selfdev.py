@@ -49,6 +49,9 @@ fn connect(api: &str) -> RayucodeClient {
         socket_path: Some(PathBuf::from(api)), ensure_runtime: false,
         client_name: "desktop-selfdev-real-sdk-acceptance".into(),
         request_timeout: Some(Duration::from_secs(20)),
+        supports_user_response: false, supports_user_questions: false,
+        // Inherit the bridge process product, matching pre-v1.21 behaviour.
+        product: None,
     }).expect("real SDK handshake")
 }
 fn names(context: &Value) -> Vec<&str> {

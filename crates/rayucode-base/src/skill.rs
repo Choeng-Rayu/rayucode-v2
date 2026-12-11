@@ -1159,9 +1159,7 @@ pub const ENDORSED_SKILLS: &[EndorsedSkill] = &[
         description: "Render Markdown templates from JSON or CSV data using Knap, including batch file generation.",
         category: "Obsidian Connectors",
         source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
-        install: Some(
-            "rayu skills install knap (or install all 7: rayu skills install obsidian)",
-        ),
+        install: Some("rayu skills install knap (or install all 7: rayu skills install obsidian)"),
     },
     // NVIDIA CUDA-X / GPU accelerated-computing skills from the official
     // NVIDIA-verified catalog (github.com/NVIDIA/skills).

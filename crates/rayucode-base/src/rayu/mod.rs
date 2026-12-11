@@ -120,9 +120,7 @@ pub use rayucode_build_meta::{
     scoped_default_fallback_model_for_tests, scoped_other_providers_enabled_for_tests,
 };
 pub(crate) use refresh::telegram_access_token;
-pub use refresh::{
-    access_token, access_token_for, refresh_access_token, refresh_access_token_for,
-};
+pub use refresh::{access_token, access_token_for, refresh_access_token, refresh_access_token_for};
 pub use session::{
     RayuSession, RayuSessionUser, clear_session, clear_session_for, find_session_for_account,
     has_usable_session, has_usable_session_for, logout, logout_for, read_session, read_session_for,

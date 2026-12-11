@@ -236,7 +236,7 @@ pdf = ["rayucode-tui/pdf"]
 # Cross-platform via `rayucode-transport` (Unix domain sockets on Unix, named pipes on Windows).
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_RemoteDesktop"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 global-hotkey = "0.7"

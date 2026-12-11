@@ -165,10 +165,8 @@ mod tests {
     #[test]
     fn verify_private_socket_dir_enforces_owner_only_non_symlink_dir() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!(
-            "rayucode-transport-sec2-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("rayucode-transport-sec2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let private_dir = root.join("private");
         std::fs::create_dir_all(&private_dir).unwrap();

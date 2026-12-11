@@ -851,11 +851,7 @@ impl AuthStatus {
         Self::invalidate_cached_status_for(product);
         crate::provider::pricing::invalidate_auth_pricing_memos();
         crate::memory_rerank::clear_failure_backoff();
-        crate::logging::auth_event(
-            "auth_status_cache_invalidated",
-            product.as_str(),
-            &[],
-        );
+        crate::logging::auth_event("auth_status_cache_invalidated", product.as_str(), &[]);
     }
 
     fn check_uncached_for(product: rayucode_core::product::Product) -> Self {

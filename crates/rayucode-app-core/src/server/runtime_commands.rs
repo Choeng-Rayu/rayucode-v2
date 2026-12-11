@@ -2774,7 +2774,11 @@ fn strip_working_dir_arg(
 
 fn parse_skills_install_args(
     args: &[String],
-) -> Result<(String, Vec<String>, crate::skill::install::SkillInstallScope)> {
+) -> Result<(
+    String,
+    Vec<String>,
+    crate::skill::install::SkillInstallScope,
+)> {
     let mut source: Option<String> = None;
     let mut explicit_skills: Vec<String> = Vec::new();
     let mut scope = crate::skill::install::SkillInstallScope::Global;
@@ -2796,7 +2800,9 @@ fn parse_skills_install_args(
                 scope = match val.trim().to_ascii_lowercase().as_str() {
                     "global" => crate::skill::install::SkillInstallScope::Global,
                     "project" => crate::skill::install::SkillInstallScope::Project,
-                    other => bail!("Unknown skill install scope '{other}'. Use 'global' or 'project'."),
+                    other => {
+                        bail!("Unknown skill install scope '{other}'. Use 'global' or 'project'.")
+                    }
                 };
                 i += 2;
             }
@@ -2847,7 +2853,11 @@ fn attach_skill_install_outcome(
     format!(
         "Installed {} skill{} from {} ({}): {}",
         outcome.installed.len(),
-        if outcome.installed.len() == 1 { "" } else { "s" },
+        if outcome.installed.len() == 1 {
+            ""
+        } else {
+            "s"
+        },
         outcome.source,
         outcome.scope,
         names.join(", ")
@@ -4139,6 +4149,9 @@ mod tests {
         assert_eq!(scope2, crate::skill::install::SkillInstallScope::Global);
 
         assert!(parse_skills_install_args(&[]).is_err());
-        assert!(parse_skills_install_args(&["obsidian".into(), "--scope".into(), "bogus".into()]).is_err());
+        assert!(
+            parse_skills_install_args(&["obsidian".into(), "--scope".into(), "bogus".into()])
+                .is_err()
+        );
     }
 }

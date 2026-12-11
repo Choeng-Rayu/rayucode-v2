@@ -50,9 +50,9 @@ impl NotebookEditMode {
             "replace" => Ok(Self::Replace),
             "insert" => Ok(Self::Insert),
             "delete" => Ok(Self::Delete),
-            _ => bail!(
-                "Invalid edit_mode '{raw}': must be one of 'replace', 'insert', or 'delete'."
-            ),
+            _ => {
+                bail!("Invalid edit_mode '{raw}': must be one of 'replace', 'insert', or 'delete'.")
+            }
         }
     }
 }
@@ -329,9 +329,9 @@ pub(super) fn apply_notebook_edit(
             let cell_type = request.cell_type.ok_or_else(|| {
                 anyhow!("cell_type ('code' or 'markdown') is required when edit_mode is 'insert'.")
             })?;
-            let new_source = request.new_source.ok_or_else(|| {
-                anyhow!("new_source is required when edit_mode is 'insert'.")
-            })?;
+            let new_source = request
+                .new_source
+                .ok_or_else(|| anyhow!("new_source is required when edit_mode is 'insert'."))?;
 
             let insert_index = match cell_id_opt {
                 None => 0,
@@ -380,9 +380,8 @@ pub(super) fn apply_notebook_edit(
             })
         }
         NotebookEditMode::Delete => {
-            let target_id = cell_id_opt.ok_or_else(|| {
-                anyhow!("cell_id must be specified when edit_mode is 'delete'.")
-            })?;
+            let target_id = cell_id_opt
+                .ok_or_else(|| anyhow!("cell_id must be specified when edit_mode is 'delete'."))?;
             let index = resolve_cell_index(cells, target_id)?;
             let removed = cells.remove(index);
             let old_source = cell_source_text(&removed);
@@ -412,12 +411,11 @@ pub(super) fn apply_notebook_edit(
             })
         }
         NotebookEditMode::Replace => {
-            let target_id = cell_id_opt.ok_or_else(|| {
-                anyhow!("cell_id must be specified when edit_mode is 'replace'.")
-            })?;
-            let new_source = request.new_source.ok_or_else(|| {
-                anyhow!("new_source is required when edit_mode is 'replace'.")
-            })?;
+            let target_id = cell_id_opt
+                .ok_or_else(|| anyhow!("cell_id must be specified when edit_mode is 'replace'."))?;
+            let new_source = request
+                .new_source
+                .ok_or_else(|| anyhow!("new_source is required when edit_mode is 'replace'."))?;
             let index = resolve_cell_index(cells, target_id)?;
             let cell = cells
                 .get_mut(index)
@@ -880,7 +878,11 @@ mod tests {
         for sample in ["", "single", "single\n", "a\nb", "a\nb\n", "a\r\nb\r\n"] {
             let lines = source_to_nbformat_lines(sample);
             let cell = json!({ "source": lines });
-            assert_eq!(cell_source_text(&cell), sample, "round-trip failed for {sample:?}");
+            assert_eq!(
+                cell_source_text(&cell),
+                sample,
+                "round-trip failed for {sample:?}"
+            );
         }
     }
 
@@ -934,7 +936,10 @@ mod tests {
         .expect("code -> markdown");
         let parsed: Value = serde_json::from_str(&to_md.updated_content).unwrap();
         let cell = parsed["cells"][1].as_object().unwrap();
-        assert_eq!(cell.get("cell_type").and_then(Value::as_str), Some("markdown"));
+        assert_eq!(
+            cell.get("cell_type").and_then(Value::as_str),
+            Some("markdown")
+        );
         assert!(!cell.contains_key("execution_count"));
         assert!(!cell.contains_key("outputs"));
 
@@ -1194,8 +1199,7 @@ mod tests {
     #[test]
     fn render_notebook_for_read_formats_cells_outputs_errors_and_images() {
         // Minimal 1x1 transparent PNG
-        const TINY_PNG_B64: &str =
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
         let nb = json!({
             "cells": [
                 {
@@ -1238,12 +1242,14 @@ mod tests {
 
         assert_eq!(rendered.cell_count, 2);
         assert_eq!(rendered.language, "r");
-        assert!(rendered
-            .text
-            .contains("<cell id=\"md-0\"><cell_type>markdown</cell_type># Title</cell id=\"md-0\">"));
-        assert!(rendered
-            .text
-            .contains("<cell id=\"py-1\"><language>r</language>print('hi')</cell id=\"py-1\">"));
+        assert!(rendered.text.contains(
+            "<cell id=\"md-0\"><cell_type>markdown</cell_type># Title</cell id=\"md-0\">"
+        ));
+        assert!(
+            rendered
+                .text
+                .contains("<cell id=\"py-1\"><language>r</language>print('hi')</cell id=\"py-1\">")
+        );
         assert!(rendered.text.contains("hi\n"));
         assert!(rendered.text.contains("<Figure>"));
         assert!(rendered.text.contains("ValueError: bad"));
@@ -1271,11 +1277,19 @@ mod tests {
             "nbformat": 4,
             "nbformat_minor": 4
         });
-        let rendered = render_notebook_for_read(&serde_json::to_string(&nb).unwrap(), "big.ipynb")
-            .unwrap();
-        assert!(rendered.text.contains("<cell id=\"cell-0\">big()</cell id=\"cell-0\">"));
+        let rendered =
+            render_notebook_for_read(&serde_json::to_string(&nb).unwrap(), "big.ipynb").unwrap();
+        assert!(
+            rendered
+                .text
+                .contains("<cell id=\"cell-0\">big()</cell id=\"cell-0\">")
+        );
         assert!(rendered.text.contains("Outputs are too large to include"));
-        assert!(rendered.text.contains("cat 'big.ipynb' | jq '.cells[0].outputs'"));
+        assert!(
+            rendered
+                .text
+                .contains("cat 'big.ipynb' | jq '.cells[0].outputs'")
+        );
     }
 
     #[test]
@@ -1334,8 +1348,7 @@ mod tests {
 
     #[test]
     fn render_notebook_caps_images_without_decoding_extras_and_flags_oversized_images() {
-        const TINY_PNG_B64: &str =
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
         let huge_b64 = "A".repeat(MAX_NOTEBOOK_IMAGE_BASE64_LEN + 64);
 
         let mut cells: Vec<Value> = (0..6)
@@ -1361,8 +1374,8 @@ mod tests {
             "nbformat": 4,
             "nbformat_minor": 5
         });
-        let rendered = render_notebook_for_read(&serde_json::to_string(&nb).unwrap(), "plots.ipynb")
-            .unwrap();
+        let rendered =
+            render_notebook_for_read(&serde_json::to_string(&nb).unwrap(), "plots.ipynb").unwrap();
         assert_eq!(rendered.images.len(), MAX_NOTEBOOK_IMAGES_PER_READ);
         assert!(rendered.text.contains("per-read image limit reached"));
 
@@ -1384,8 +1397,17 @@ mod tests {
 
     #[test]
     fn parse_mode_and_cell_type_are_case_insensitive_and_shell_quotes_jq_path() {
-        assert_eq!(NotebookEditMode::parse(" INSERT ").unwrap(), NotebookEditMode::Insert);
-        assert_eq!(NotebookCellType::parse("Markdown").unwrap(), NotebookCellType::Markdown);
-        assert_eq!(shell_single_quote("my dir/o'neil $1.ipynb"), "'my dir/o'\\''neil $1.ipynb'");
+        assert_eq!(
+            NotebookEditMode::parse(" INSERT ").unwrap(),
+            NotebookEditMode::Insert
+        );
+        assert_eq!(
+            NotebookCellType::parse("Markdown").unwrap(),
+            NotebookCellType::Markdown
+        );
+        assert_eq!(
+            shell_single_quote("my dir/o'neil $1.ipynb"),
+            "'my dir/o'\\''neil $1.ipynb'"
+        );
     }
 }

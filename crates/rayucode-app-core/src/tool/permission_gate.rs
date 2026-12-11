@@ -922,10 +922,7 @@ fn describe_tool_call(tool_name: &str, input: &Value) -> String {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             {
-                return format!(
-                    "{tool_name} {}@{cell_id}",
-                    truncate_chars(val.trim(), 120)
-                );
+                return format!("{tool_name} {}@{cell_id}", truncate_chars(val.trim(), 120));
             }
             return format!("{tool_name} {}", truncate_chars(val.trim(), 140));
         }

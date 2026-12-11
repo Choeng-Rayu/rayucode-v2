@@ -2069,10 +2069,9 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
 
     if matches!(scope, "all" | "auth" | "status") {
         let product = ctx.client_product;
-        let auth_status = tokio::task::spawn_blocking(move || {
-            crate::auth::AuthStatus::check_fast_for(product)
-        })
-        .await?;
+        let auth_status =
+            tokio::task::spawn_blocking(move || crate::auth::AuthStatus::check_fast_for(product))
+                .await?;
         for provider in crate::provider_catalog::auth_status_login_providers() {
             let assessment = auth_status.assessment_for_provider(provider);
             let status = match assessment.state {

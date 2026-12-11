@@ -160,7 +160,8 @@ fn installs_obsidian_plugin_skills_and_references_from_tarball() {
 
     // Installed directory loads cleanly through SkillRegistry.
     let mut reg = SkillRegistry::default();
-    reg.load_from_dir(dest.path()).expect("load installed skills");
+    reg.load_from_dir(dest.path())
+        .expect("load installed skills");
     assert!(reg.contains("obsidian-markdown"));
     assert!(reg.contains("obsidian-bases"));
     assert!(reg.contains("defuddle"));
