@@ -854,6 +854,23 @@ impl Config {
             }
         }
 
+        // Loopback Claude Code / Desktop bridge
+        if let Ok(v) = std::env::var("RAYU_CLAUDE_BRIDGE_ENABLED") {
+            if let Some(parsed) = parse_env_bool(&v) {
+                self.claude_bridge.enabled = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("RAYU_CLAUDE_BRIDGE_PORT") {
+            if let Ok(parsed) = v.trim().parse::<u16>() {
+                self.claude_bridge.port = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("RAYU_CLAUDE_BRIDGE_DESKTOP_PORT") {
+            if let Ok(parsed) = v.trim().parse::<u16>() {
+                self.claude_bridge.desktop_port = parsed;
+            }
+        }
+
         if let Ok(v) = std::env::var("RAYU_HIBERNATION_IDLE_SECS") {
             if let Ok(seconds) = v.trim().parse::<u64>() {
                 self.session.hibernation_idle_secs = seconds;

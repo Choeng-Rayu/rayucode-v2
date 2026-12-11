@@ -102,9 +102,8 @@ fn wait_for_replaced_pid(pid: u32) {
         }
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let is_rayu_exe = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) }
-            != 0
-            && {
+        let is_rayu_exe =
+            unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } != 0 && {
                 let image = String::from_utf16_lossy(&buf[..len as usize]);
                 std::path::Path::new(&image)
                     .file_name()
@@ -141,6 +140,13 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         // A remote session ID and working directory belong to the remote host.
         // Do not run local resume lookup, provider bootstrap, or self-dev setup.
         return super::ssh::run(args).await;
+    }
+    // The Claude launches replace the whole command: they start the daemon,
+    // configure a client, and hand it the terminal. Routing here keeps them
+    // clear of resume lookup, provider bootstrap, self-dev detection, and the
+    // auth gate (each launch states its own credential requirement).
+    if args.claude_launch_mode().is_some() {
+        return super::claude_launch::run(args).await;
     }
     if !crate::rayu::other_providers_enabled() {
         if !matches!(

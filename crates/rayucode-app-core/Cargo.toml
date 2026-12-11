@@ -66,6 +66,11 @@ rayucode-agent-runtime = { path = "../rayucode-agent-runtime" }
 rayucode-ambient-types = { path = "../rayucode-ambient-types" }
 rayucode-notify-email = { path = "../rayucode-notify-email" }
 rayucode-provider-core = { path = "../rayucode-provider-core" }
+rayucode-provider-rayu-runtime = { path = "../rayucode-provider-rayu-runtime" }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server"] }
+http-body-util = "0.1"
+bytes = "1"
 rayucode-schema-dialect = { path = "../rayucode-schema-dialect" }
 # NOTE: rayucode-app-core does NOT depend on any rayucode-tui-* crate. They were
 # unused dead dependency edges here (the TUI declares them itself). Removing

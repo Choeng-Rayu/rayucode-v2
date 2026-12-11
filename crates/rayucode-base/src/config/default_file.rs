@@ -906,6 +906,19 @@ port = 7643
 # Bind address (0.0.0.0 for LAN/Tailscale reachability)
 bind_addr = "0.0.0.0"
 
+[claude_bridge]
+# Loopback bridge that `rayu --claude-code` / `rayu --claude-app` point Claude
+# Code and Claude Desktop at. The daemon forwards every request to the Rayu
+# gateway with your own credential and serves the model list from the cached
+# Rayu catalog. Binds 127.0.0.1 only and requires a local token.
+enabled = true
+# Port for Claude Code
+port = 7644
+# Port for Claude Desktop
+desktop_port = 7645
+# Optional Claude Desktop route -> Rayu model overrides, e.g.
+# claude-sonnet-5 = "my-rayu-model"
+
 [session]
 # Release reloadable session memory after 30 minutes idle. Active work is never
 # interrupted. Type in the terminal to wake. Set to 0 to disable hibernation.

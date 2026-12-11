@@ -5,15 +5,16 @@
 
 pub use rayucode_config_types::{
     AgentProfile, AgentsConfig, AmbientConfig, AuthConfig, AutoJudgeConfig, AutoReviewConfig,
-    CompactionConfig, CompactionMode, CrossProviderFailoverMode, CustomWebSearchConfig,
-    CustomWebSearchMethod, DiagramDisplayMode, DiagramPanePosition, DiffDisplayMode, DisplayConfig,
-    FeatureConfig, GatewayConfig, HookCommands, HooksConfig, KeybindingsConfig, LatexRenderingMode,
-    LaunchHotkeyEntry, LaunchHotkeysConfig, MarkdownSpacingMode, MenubarConfig, NamedProviderAuth,
-    NamedProviderConfig, NamedProviderModelConfig, NamedProviderType, NativeScrollbarConfig,
-    NotificationsConfig, PowerConfig, ProjectPromptTrustMode, ProviderConfig, ReasoningDisplayMode,
-    ResumeOpenElsewhere, ResumeTimeMode, SafetyConfig, SecurityConfig, SessionConfig,
-    SessionPickerResumeAction, SponsorsConfig, SwarmSpawnMode, SwarmStripLayout, TerminalConfig,
-    UpdateChannel, WebSearchConfig, WebSearchEngine, find_agent_profile, merge_agent_profiles,
+    ClaudeBridgeConfig, CompactionConfig, CompactionMode, CrossProviderFailoverMode,
+    CustomWebSearchConfig, CustomWebSearchMethod, DiagramDisplayMode, DiagramPanePosition,
+    DiffDisplayMode, DisplayConfig, FeatureConfig, GatewayConfig, HookCommands, HooksConfig,
+    KeybindingsConfig, LatexRenderingMode, LaunchHotkeyEntry, LaunchHotkeysConfig,
+    MarkdownSpacingMode, MenubarConfig, NamedProviderAuth, NamedProviderConfig,
+    NamedProviderModelConfig, NamedProviderType, NativeScrollbarConfig, NotificationsConfig,
+    PowerConfig, ProjectPromptTrustMode, ProviderConfig, ReasoningDisplayMode, ResumeOpenElsewhere,
+    ResumeTimeMode, SafetyConfig, SecurityConfig, SessionConfig, SessionPickerResumeAction,
+    SponsorsConfig, SwarmSpawnMode, SwarmStripLayout, TerminalConfig, UpdateChannel,
+    WebSearchConfig, WebSearchEngine, find_agent_profile, merge_agent_profiles,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -192,6 +193,9 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "RAYU_SPEED_INCREASE_KEY",
     "RAYU_EMAIL_REPLY_ENABLED",
     "RAYU_EMAIL_TO",
+    "RAYU_CLAUDE_BRIDGE_DESKTOP_PORT",
+    "RAYU_CLAUDE_BRIDGE_ENABLED",
+    "RAYU_CLAUDE_BRIDGE_PORT",
     "RAYU_FOCUS_HOOK",
     "RAYU_GATEWAY_BIND_ADDR",
     "RAYU_GATEWAY_ENABLED",
@@ -637,6 +641,48 @@ impl Default for CloudConfig {
 }
 
 #[cfg(test)]
+mod claude_bridge_config_tests {
+    use super::*;
+
+    #[test]
+    fn claude_bridge_defaults_and_overrides() {
+        let defaults: Config = toml::from_str("").unwrap();
+        assert!(defaults.claude_bridge.enabled);
+        assert_eq!(defaults.claude_bridge.port, 7644);
+        assert_eq!(defaults.claude_bridge.desktop_port, 7645);
+        assert!(defaults.claude_bridge.desktop_routes.is_empty());
+
+        let overridden: Config = toml::from_str(
+            r#"
+[claude_bridge]
+enabled = false
+port = 8644
+desktop_port = 8645
+desktop_routes = { "claude-sonnet-5" = "rayu-fast" }
+"#,
+        )
+        .unwrap();
+        assert!(!overridden.claude_bridge.enabled);
+        assert_eq!(overridden.claude_bridge.port, 8644);
+        assert_eq!(overridden.claude_bridge.desktop_port, 8645);
+        assert_eq!(
+            overridden
+                .claude_bridge
+                .desktop_routes
+                .get("claude-sonnet-5")
+                .map(String::as_str),
+            Some("rayu-fast")
+        );
+
+        // Round-trips through a config save without losing the bridge section.
+        let encoded = toml::to_string(&overridden).unwrap();
+        let restored: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(restored.claude_bridge.port, 8644);
+        assert_eq!(restored.claude_bridge.desktop_routes.len(), 1);
+    }
+}
+
+#[cfg(test)]
 mod cloud_config_tests {
     use super::*;
 
@@ -727,6 +773,9 @@ pub struct Config {
 
     /// WebSocket gateway configuration (for iOS/web clients)
     pub gateway: GatewayConfig,
+
+    /// Loopback Claude Code / Claude Desktop bridge served by the daemon
+    pub claude_bridge: ClaudeBridgeConfig,
 
     /// Compaction configuration
     pub compaction: CompactionConfig,

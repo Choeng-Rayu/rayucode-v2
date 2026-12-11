@@ -753,7 +753,7 @@ mod tests {
         let head = crlf.find("Hello").unwrap();
         // End of the event that carries the first text delta.
         let cut = head + crlf[head..].find("\r\n\r\n").unwrap() + 4;
-        parser.push_bytes(crlf[..cut].as_bytes());
+        parser.push_bytes(&crlf.as_bytes()[..cut]);
         let mut saw_text = false;
         while let Some(item) = parser.next_item() {
             if matches!(item.unwrap(), StreamEvent::TextDelta(_)) {

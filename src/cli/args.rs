@@ -150,8 +150,60 @@ pub(crate) struct Args {
     #[arg(long, global = true, value_name = "TOKENS")]
     pub(crate) mcp_tools_token_threshold: Option<usize>,
 
+    /// Launch Claude Code against this machine's Rayu bridge.
+    ///
+    /// Starts the shared daemon (which serves an Anthropic-compatible loopback
+    /// endpoint), points Claude Code at it, and execs `claude` with the rest of
+    /// the arguments passed through after `--`.
+    #[arg(
+        long,
+        conflicts_with_all = ["claude_app", "claude_app_restore"]
+    )]
+    pub(crate) claude_code: bool,
+
+    /// Point Claude Desktop at this machine's Rayu bridge.
+    #[arg(
+        long,
+        conflicts_with_all = ["claude_code", "claude_app_restore"]
+    )]
+    pub(crate) claude_app: bool,
+
+    /// Restore Claude Desktop's first-party inference profile.
+    #[arg(
+        long,
+        conflicts_with_all = ["claude_code", "claude_app"]
+    )]
+    pub(crate) claude_app_restore: bool,
+
+    /// Answer yes to launch prompts (install Claude Code, ...).
+    #[arg(short = 'y', long)]
+    pub(crate) yes: bool,
+
+    /// Arguments passed through to `claude` verbatim (requires --claude-code).
+    #[arg(last = true, value_name = "ARGS")]
+    pub(crate) claude_args: Vec<String>,
+
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
+}
+
+impl Args {
+    /// Which Claude launch mode the command line selected, if any.
+    ///
+    /// A subcommand and a launch mode are mutually exclusive: the launch modes
+    /// replace the normal command entirely, so clap cannot express that
+    /// conflict declaratively without also rejecting `--socket X server start`.
+    pub(crate) fn claude_launch_mode(&self) -> Option<super::claude_launch::LaunchMode> {
+        if self.claude_code {
+            Some(super::claude_launch::LaunchMode::Code)
+        } else if self.claude_app {
+            Some(super::claude_launch::LaunchMode::Desktop)
+        } else if self.claude_app_restore {
+            Some(super::claude_launch::LaunchMode::DesktopRestore)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
