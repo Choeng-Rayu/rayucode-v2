@@ -191,7 +191,6 @@ pub(crate) fn clear_overlay_layout() {
     #[cfg(test)]
     {
         TEST_OVERLAY_LAYOUT.with(|state| *state.borrow_mut() = OverlayLayoutRegistry::default());
-        return;
     }
     #[cfg(not(test))]
     {
@@ -206,7 +205,6 @@ fn store_overlay_layout(layout: OverlayLayoutRegistry) {
     #[cfg(test)]
     {
         TEST_OVERLAY_LAYOUT.with(|state| *state.borrow_mut() = layout);
-        return;
     }
     #[cfg(not(test))]
     {

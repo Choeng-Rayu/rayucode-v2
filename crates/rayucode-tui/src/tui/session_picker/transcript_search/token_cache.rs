@@ -464,6 +464,11 @@ fn scan_token_with_scores(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test-only scan callback shape, named so the `resolve_one` closure
+    /// parameter stays a readable type.
+    type ScanClosure<'a> = dyn Fn(&Segments, &str, &AtomicBool, bool) -> Option<Option<Hit>> + 'a;
+
     fn tokens(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -583,11 +588,9 @@ mod tests {
         let never = |_: &Segments, _: &str, _: &AtomicBool, _: bool| -> Option<Option<Hit>> {
             panic!("extension must reuse its prefix's segments")
         };
-        let resolve_one =
-            |token: &str,
-             scan: &dyn Fn(&Segments, &str, &AtomicBool, bool) -> Option<Option<Hit>>| {
-                resolve(&cache, &text, &tokens(&[token]), &cancel, false, scan).unwrap()[0]
-            };
+        let resolve_one = |token: &str, scan: &ScanClosure<'_>| {
+            resolve(&cache, &text, &tokens(&[token]), &cancel, false, scan).unwrap()[0]
+        };
         let user = Some(Hit {
             score: 0,
             source: Source::User,
