@@ -79,13 +79,15 @@ pub(crate) struct Targets {
     pub third_party: Vec<ThirdParty>,
 }
 
-/// One row of the bridge's `/v1/models` catalog.
+/// One `inferenceModels` entry built from the bridge's `/v1/models` catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CatalogRow {
     pub id: String,
     pub label: String,
     pub family_tier: String,
     pub is_family_default: bool,
+    /// Claude model id Desktop treats this id as (`behavesAs`).
+    pub behaves_as: Option<String>,
 }
 
 /// Resolve every file the profile touches for `os` rooted at `home` (and
@@ -209,7 +211,6 @@ pub(crate) fn uses_bridge(targets: &Targets) -> bool {
 }
 
 /// [`uses_bridge`] for an explicit bridge port.
-#[allow(dead_code)]
 pub(crate) fn uses_bridge_at(targets: &Targets, port: u16) -> bool {
     targets_use_bridge(targets, port)
 }
@@ -325,29 +326,7 @@ fn write_profile(
     auto_mode: bool,
     models: &[CatalogRow],
 ) -> Result<()> {
-    let entries: Vec<Value> = models
-        .iter()
-        .filter_map(|row| {
-            let id = row.id.trim();
-            if id.is_empty() {
-                return None;
-            }
-            let mut entry = Map::new();
-            entry.insert("name".to_string(), json!(id));
-            let label = row.label.trim();
-            if !label.is_empty() && label != id {
-                entry.insert("labelOverride".to_string(), json!(label));
-            }
-            let tier = row.family_tier.trim();
-            if !tier.is_empty() {
-                entry.insert("anthropicFamilyTier".to_string(), json!(tier));
-            }
-            if row.is_family_default {
-                entry.insert("isFamilyDefault".to_string(), json!(true));
-            }
-            Some(Value::Object(entry))
-        })
-        .collect();
+    let entries = inference_entries(models);
 
     write_object(path, &mut |map| {
         put(map, "inferenceProvider", json!("gateway"));
@@ -368,6 +347,59 @@ fn write_profile(
         put(map, "autoModeEnabled", json!(auto_mode));
         Ok(())
     })
+}
+
+/// Profile `inferenceModels` entries for `models`, skipping blank ids.
+fn inference_entries(models: &[CatalogRow]) -> Vec<Value> {
+    models
+        .iter()
+        .filter_map(|row| {
+            let id = row.id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let mut entry = Map::new();
+            entry.insert("name".to_string(), json!(id));
+            let label = row.label.trim();
+            if !label.is_empty() && label != id {
+                entry.insert("labelOverride".to_string(), json!(label));
+            }
+            let tier = row.family_tier.trim();
+            if !tier.is_empty() {
+                entry.insert("anthropicFamilyTier".to_string(), json!(tier));
+            }
+            if row.is_family_default {
+                entry.insert("isFamilyDefault".to_string(), json!(true));
+            }
+            if let Some(behaves_as) = row
+                .behaves_as
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                entry.insert("behavesAs".to_string(), json!(behaves_as));
+            }
+            Some(Value::Object(entry))
+        })
+        .collect()
+}
+
+/// Replace only the model list of a profile that still routes Claude Desktop
+/// through the Rayu bridge on `port`, so models the gateway adds later reach
+/// the picker without another `rayu --claude-app`. A restored or foreign
+/// profile, or an empty catalog (a failed read), is left untouched.
+pub(crate) fn sync_models(targets: &Targets, port: u16, models: &[CatalogRow]) -> Result<()> {
+    let entries = inference_entries(models);
+    if entries.is_empty() || !targets_use_bridge(targets, port) {
+        return Ok(());
+    }
+    for target in &targets.third_party {
+        patch_existing(&target.profile, &mut |map| {
+            put(map, "inferenceModels", Value::Array(entries.clone()));
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn write_meta(path: &Path) -> Result<()> {

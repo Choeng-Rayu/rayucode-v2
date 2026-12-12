@@ -286,6 +286,9 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 server_new_ms,
                 serve_start.elapsed().as_millis()
             ));
+            if !temporary_server {
+                super::claude_launch::spawn_desktop_profile_sync();
+            }
             server.run().await?;
         }
         Some(Command::Acp { profile, product }) => {

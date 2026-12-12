@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 const BASE_URL: &str = "http://127.0.0.1:7645";
 const API_KEY: &str = "test-token";
+const BRIDGE_PORT: u16 = 7645;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -55,12 +56,21 @@ fn catalog() -> Vec<CatalogRow> {
             label: "Rayu Sonnet".to_string(),
             family_tier: "sonnet".to_string(),
             is_family_default: true,
+            behaves_as: None,
         },
         CatalogRow {
             id: "claude-haiku-4-5".to_string(),
             label: "claude-haiku-4-5".to_string(),
             family_tier: String::new(),
             is_family_default: false,
+            behaves_as: None,
+        },
+        CatalogRow {
+            id: "glm-5.4".to_string(),
+            label: "GLM 5.4".to_string(),
+            family_tier: String::new(),
+            is_family_default: false,
+            behaves_as: Some("claude-sonnet-5".to_string()),
         },
     ]
 }
@@ -176,7 +186,12 @@ fn configure_writes_every_profile_key_and_deployment_mode() {
                 "anthropicFamilyTier": "sonnet",
                 "isFamilyDefault": true
             },
-            { "name": "claude-haiku-4-5" }
+            { "name": "claude-haiku-4-5" },
+            {
+                "name": "glm-5.4",
+                "labelOverride": "GLM 5.4",
+                "behavesAs": "claude-sonnet-5"
+            }
         ])
     );
 
@@ -546,4 +561,57 @@ fn non_object_json_is_rejected() {
         format!("{error:#}").contains("expected a JSON object"),
         "unexpected error: {error:#}"
     );
+}
+
+#[test]
+fn sync_models_replaces_only_the_model_list_of_a_rayu_profile() {
+    let f = fixture();
+    let targets = mac_targets(&f);
+    configure(&targets, BASE_URL, API_KEY, true, &catalog()[..1]).expect("configure");
+    let third = &targets.third_party[0];
+    let mut profile = read(&third.profile);
+    profile["userKey"] = json!("kept");
+    write(&third.profile, profile);
+
+    sync_models(&targets, BRIDGE_PORT, &catalog()).expect("sync");
+
+    let profile = read(&third.profile);
+    let names: Vec<&str> = profile["inferenceModels"]
+        .as_array()
+        .expect("models")
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, ["claude-sonnet-4-5", "claude-haiku-4-5", "glm-5.4"]);
+    assert_eq!(profile["userKey"], json!("kept"));
+    assert_eq!(profile["inferenceGatewayApiKey"], json!(API_KEY));
+    assert_eq!(profile["autoModeEnabled"], json!(true));
+}
+
+#[test]
+fn sync_models_leaves_restored_profiles_and_empty_catalogs_alone() {
+    let f = fixture();
+    let targets = mac_targets(&f);
+    let third = &targets.third_party[0];
+
+    // Never configured: nothing is created.
+    sync_models(&targets, BRIDGE_PORT, &catalog()).expect("sync");
+    assert!(!third.profile.exists());
+
+    configure(&targets, BASE_URL, API_KEY, true, &catalog()[..1]).expect("configure");
+    let before = std::fs::read(&third.profile).expect("profile");
+
+    // A failed catalog read must not wipe the pinned list.
+    sync_models(&targets, BRIDGE_PORT, &[]).expect("sync");
+    assert_eq!(std::fs::read(&third.profile).expect("profile"), before);
+
+    // Another bridge port is not ours.
+    sync_models(&targets, BRIDGE_PORT + 1, &catalog()).expect("sync");
+    assert_eq!(std::fs::read(&third.profile).expect("profile"), before);
+
+    // After restore the profile belongs to the user again.
+    restore(&targets).expect("restore");
+    let restored = std::fs::read(&third.profile).expect("profile");
+    sync_models(&targets, BRIDGE_PORT, &catalog()).expect("sync");
+    assert_eq!(std::fs::read(&third.profile).expect("profile"), restored);
 }
