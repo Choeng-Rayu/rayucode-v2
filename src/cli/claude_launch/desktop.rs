@@ -497,23 +497,14 @@ struct CatalogEntry {
     #[serde(default)]
     anthropic_family_tier: Option<String>,
     #[serde(default)]
-    is_family_default: bool,
+    is_family_default: Option<bool>,
     /// Rayu model behind a fixed route slot (bridges from v3.0.73 on).
     #[serde(default)]
     rayu_model: Option<String>,
 }
 
-/// The Claude model whose limits and effort levels Claude Desktop applies to a
-/// Rayu id it cannot identify. Without `behavesAs` the picker drops such ids;
-/// for an id that already names a versioned Claude model, Claude ignores it.
-const BEHAVES_AS: &str = "claude-sonnet-5";
-
-/// Tier slots whose Rayu target, when listed under its own id, takes that tier
-/// so a tier alias such as `opus` resolves to it.
-const TIER_SLOTS: [(&str, &str); 2] = [
-    ("opus", "claude-opus-5"),
-    ("haiku", "claude-haiku-4-5-20251001"),
-];
+/// Slot that Desktop starts on and Auto mode probes first.
+const DEFAULT_SLOT_ID: &str = "claude-sonnet-5";
 
 /// Read the route rows the Desktop listener advertises.
 ///
@@ -560,17 +551,18 @@ async fn request_desktop_catalog(base_url: &str, token: &str) -> Result<Vec<Cata
 
 /// Map the Desktop listener's `/v1/models` rows onto profile entries.
 ///
-/// Every usable Rayu model is listed once. The account default comes first as
-/// the `claude-sonnet-5` slot labelled with the Rayu name; every other model
-/// uses its real Rayu id with `behavesAs`, and the targets of the Opus and
-/// Haiku slots carry that tier. A bridge that only advertises route slots
-/// (older daemons) keeps the slot list, labelled from the route table.
+/// Fixed route slots keep their slot id as `name`, carry the Rayu display name
+/// as `labelOverride`, and keep their tier metadata (falling back to the route
+/// table when an older bridge omits it), with `claude-sonnet-5` placed first.
+/// Non-slot rows are included only when Claude Desktop accepts their model id
+/// (filtering out non-Claude raw ids from v3.0.73/v3.0.74 bridges), with no
+/// tier and no `behavesAs`.
 fn parse_desktop_catalog(body: &str) -> Result<Vec<CatalogRow>> {
     let parsed: CatalogResponse =
         serde_json::from_str(body).context("decode the Desktop route catalog")?;
 
-    let mut slot_targets = std::collections::BTreeMap::new();
-    let mut slots = Vec::new();
+    let mut slot_targets = std::collections::HashSet::new();
+    let mut slots: Vec<CatalogRow> = Vec::new();
     let mut models: Vec<CatalogRow> = Vec::new();
     for entry in parsed.data {
         let id = entry.id.trim().to_string();
@@ -585,12 +577,13 @@ fn parse_desktop_catalog(body: &str) -> Result<Vec<CatalogRow>> {
             .iter()
             .find(|route| route.id == id);
         let Some(route) = route else {
-            if models.iter().all(|row| row.id != id) {
+            if crate::claude_bridge::desktop_accepts_model_id(&id)
+                && models.iter().all(|row| row.id != id)
+            {
                 models.push(CatalogRow {
                     label: label.unwrap_or_else(|| id.clone()),
                     family_tier: String::new(),
                     is_family_default: false,
-                    behaves_as: Some(BEHAVES_AS.to_string()),
                     id,
                 });
             }
@@ -601,59 +594,30 @@ fn parse_desktop_catalog(body: &str) -> Result<Vec<CatalogRow>> {
             .map(|target| target.trim().to_string())
             .filter(|target| !target.is_empty())
         {
-            slot_targets.insert(route.id, target);
+            slot_targets.insert(target);
         }
-        slots.push(CatalogRow {
-            label: label.unwrap_or_else(|| route.display_name.to_string()),
-            family_tier: entry
-                .anthropic_family_tier
-                .map(|tier| tier.trim().to_string())
-                .filter(|tier| !tier.is_empty())
-                .unwrap_or_else(|| route.family.to_string()),
-            is_family_default: entry.is_family_default || route.family_default,
-            behaves_as: None,
-            id,
-        });
-    }
-
-    if models.is_empty() {
-        return Ok(slots);
-    }
-
-    // The account default stays behind the `claude-sonnet-5` slot: Claude
-    // Desktop recognizes that id, starts on the first entry, and Auto mode's
-    // built-in check calls it. The real id it maps to is not listed twice.
-    let mut rows = Vec::with_capacity(models.len() + 1);
-    if let Some(default) = slot_targets.get("claude-sonnet-5")
-        && let Some(slot) = slots.iter().find(|row| row.id == "claude-sonnet-5")
-    {
-        models.retain(|row| &row.id != default);
-        rows.push(CatalogRow {
-            family_tier: "sonnet".to_string(),
-            is_family_default: true,
-            ..slot.clone()
-        });
-    }
-    for (tier, slot) in TIER_SLOTS {
-        let Some(target) = slot_targets.get(slot) else {
-            continue;
-        };
-        if let Some(row) = models
-            .iter_mut()
-            .find(|row| &row.id == target && row.family_tier.is_empty())
-        {
-            row.family_tier = tier.to_string();
-            row.is_family_default = true;
+        if slots.iter().all(|row| row.id != id) {
+            slots.push(CatalogRow {
+                label: label.unwrap_or_else(|| route.display_name.to_string()),
+                family_tier: entry
+                    .anthropic_family_tier
+                    .map(|tier| tier.trim().to_string())
+                    .filter(|tier| !tier.is_empty())
+                    .unwrap_or_else(|| route.family.to_string()),
+                is_family_default: entry.is_family_default.unwrap_or(route.family_default),
+                id,
+            });
         }
     }
-    if rows.is_empty()
-        && models.iter().all(|row| row.family_tier != "sonnet")
-        && let Some(first) = models.first_mut()
-        && first.family_tier.is_empty()
-    {
-        first.family_tier = "sonnet".to_string();
-        first.is_family_default = true;
+
+    if let Some(position) = slots.iter().position(|row| row.id == DEFAULT_SLOT_ID) {
+        let default_slot = slots.remove(position);
+        slots.insert(0, default_slot);
     }
+    models.retain(|row| !slot_targets.contains(&row.id));
+
+    let mut rows = Vec::with_capacity(slots.len() + models.len());
+    rows.extend(slots);
     rows.extend(models);
     Ok(rows)
 }

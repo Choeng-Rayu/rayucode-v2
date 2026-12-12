@@ -109,25 +109,35 @@ fn code_wire_model(requested: Option<&str>) -> Option<String> {
 
 /// Resolve a Desktop route id to a Rayu model id.
 ///
-/// An explicit `[claude_bridge].desktop_routes` entry is authoritative and needs
-/// no catalog read. Only a fixed route slot consults the (cached) catalog; any
-/// other id is a real Rayu model id from the profile's model list and passes
-/// through unchanged.
+/// Only the fixed route slots are rewritten, using the same mapping (overrides,
+/// default rule, sticky cache, and catalog order) that `/v1/models` advertises
+/// so the picker label and the routed model always match. Any other id (such as
+/// a Claude-named Rayu model) passes through unchanged without a catalog read.
 async fn desktop_wire_model(bridge: &Bridge, requested: &str) -> Option<String> {
-    if let Some(target) = bridge.desktop_routes().get(requested) {
-        return (target != requested).then(|| target.clone());
-    }
     if !crate::claude_bridge::DESKTOP_ROUTES
         .iter()
         .any(|route| route.id == requested)
     {
         return None;
     }
+    if let Some(mapping) = bridge.desktop_route_mapping().await
+        && !mapping.is_empty()
+    {
+        return mapping
+            .get(requested)
+            .filter(|target| target.as_str() != requested)
+            .cloned();
+    }
+    // If no live or cached catalog is available yet, still honor an explicit
+    // config override or a persisted sticky slot assignment.
     bridge
-        .desktop_route_mapping()
-        .await
-        .and_then(|mapping| mapping.get(requested).cloned())
-        .filter(|target| target != requested)
+        .desktop_routes()
+        .iter()
+        .find(|(slot, _)| slot.trim() == requested)
+        .map(|(_, target)| target.trim().to_string())
+        .filter(|target| !target.is_empty())
+        .or_else(|| bridge.sticky_slot_target(requested))
+        .filter(|target| target.as_str() != requested)
 }
 
 /// Forward one request to the gateway, replaying once on a JWT 401.

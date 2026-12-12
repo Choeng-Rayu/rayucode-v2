@@ -52,25 +52,22 @@ fn write(path: &Path, value: Value) {
 fn catalog() -> Vec<CatalogRow> {
     vec![
         CatalogRow {
-            id: "claude-sonnet-4-5".to_string(),
-            label: "Rayu Sonnet".to_string(),
+            id: "claude-sonnet-5".to_string(),
+            label: "DeepSeek Flash".to_string(),
             family_tier: "sonnet".to_string(),
             is_family_default: true,
-            behaves_as: None,
         },
         CatalogRow {
-            id: "claude-haiku-4-5".to_string(),
-            label: "claude-haiku-4-5".to_string(),
-            family_tier: String::new(),
-            is_family_default: false,
-            behaves_as: None,
-        },
-        CatalogRow {
-            id: "glm-5.4".to_string(),
+            id: "claude-fable-5".to_string(),
             label: "GLM 5.4".to_string(),
+            family_tier: "fable".to_string(),
+            is_family_default: true,
+        },
+        CatalogRow {
+            id: "claude-haiku-5.5".to_string(),
+            label: "claude-haiku-5.5".to_string(),
             family_tier: String::new(),
             is_family_default: false,
-            behaves_as: Some("claude-sonnet-5".to_string()),
         },
     ]
 }
@@ -181,18 +178,28 @@ fn configure_writes_every_profile_key_and_deployment_mode() {
         profile["inferenceModels"],
         json!([
             {
-                "name": "claude-sonnet-4-5",
-                "labelOverride": "Rayu Sonnet",
+                "name": "claude-sonnet-5",
+                "labelOverride": "DeepSeek Flash",
                 "anthropicFamilyTier": "sonnet",
                 "isFamilyDefault": true
             },
-            { "name": "claude-haiku-4-5" },
             {
-                "name": "glm-5.4",
+                "name": "claude-fable-5",
                 "labelOverride": "GLM 5.4",
-                "behavesAs": "claude-sonnet-5"
-            }
+                "anthropicFamilyTier": "fable",
+                "isFamilyDefault": true
+            },
+            { "name": "claude-haiku-5.5" }
         ])
+    );
+    assert!(
+        profile["inferenceModels"]
+            .as_array()
+            .expect("models")
+            .iter()
+            .all(|entry| entry.get("behavesAs").is_none()),
+        "behavesAs must not be written: {}",
+        profile["inferenceModels"]
     );
 
     let meta = read(&third.meta);
@@ -582,7 +589,10 @@ fn sync_models_replaces_only_the_model_list_of_a_rayu_profile() {
         .iter()
         .map(|entry| entry["name"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(names, ["claude-sonnet-4-5", "claude-haiku-4-5", "glm-5.4"]);
+    assert_eq!(
+        names,
+        ["claude-sonnet-5", "claude-fable-5", "claude-haiku-5.5"]
+    );
     assert_eq!(profile["userKey"], json!("kept"));
     assert_eq!(profile["inferenceGatewayApiKey"], json!(API_KEY));
     assert_eq!(profile["autoModeEnabled"], json!(true));

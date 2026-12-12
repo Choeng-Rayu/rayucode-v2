@@ -308,8 +308,8 @@ fn powershell_quotes_are_escaped() {
 #[test]
 fn catalog_parser_keeps_slot_rows_from_an_older_bridge() {
     let body = r#"{"data":[
-        {"id":"claude-sonnet-5","type":"model","display_name":"Sonnet 5 (Rayu)"},
         {"id":"claude-haiku-4-5-20251001"},
+        {"id":"claude-sonnet-5","type":"model","display_name":"Sonnet 5 (Rayu)"},
         {"id":"  "}
     ]}"#;
     let rows = parse_desktop_catalog(body).expect("parse");
@@ -319,28 +319,23 @@ fn catalog_parser_keeps_slot_rows_from_an_older_bridge() {
     assert_eq!(rows[0].label, "Sonnet 5 (Rayu)");
     assert_eq!(rows[0].family_tier, "sonnet");
     assert!(rows[0].is_family_default);
-    assert_eq!(rows[0].behaves_as, None);
 
+    assert_eq!(rows[1].id, "claude-haiku-4-5-20251001");
     assert_eq!(rows[1].label, "Haiku 4.5");
     assert_eq!(rows[1].family_tier, "haiku");
     assert!(rows[1].is_family_default);
 }
 
-/// The live Rayu gateway backs every tier with one model and serves ids that
-/// Claude Desktop cannot identify. Every model must still reach the picker:
-/// the default behind the recognized `claude-sonnet-5` slot, the rest under
-/// their real ids with `behavesAs`, each exactly once.
 #[test]
-fn catalog_parser_lists_every_rayu_model_once() {
+fn catalog_parser_maps_the_new_bridge_slots_and_claude_models() {
     let body = r#"{"data":[
-        {"id":"claude-opus-5","display_name":"DeepSeek Flash","anthropic_family_tier":"opus","is_family_default":true,"rayu_model":"deepseek-flash"},
         {"id":"claude-sonnet-5","display_name":"DeepSeek Flash","anthropic_family_tier":"sonnet","is_family_default":true,"rayu_model":"deepseek-flash"},
-        {"id":"claude-haiku-4-5-20251001","display_name":"DeepSeek Flash","anthropic_family_tier":"haiku","is_family_default":true,"rayu_model":"deepseek-flash"},
-        {"id":"deepseek-flash","display_name":"DeepSeek Flash"},
-        {"id":"glm-5.4","display_name":"GLM 5.4"},
-        {"id":"rayu-future-model-9"},
-        {"id":"glm-5.4","display_name":"GLM duplicate"},
-        {"id":"claude-opus-5.5","display_name":"claude-opus-5.5"}
+        {"id":"claude-fable-5","display_name":"Mini Max M4","anthropic_family_tier":"fable","is_family_default":true,"rayu_model":"minimax-m4"},
+        {"id":"claude-opus-5","display_name":"GLM 5.4","anthropic_family_tier":"opus","is_family_default":true,"rayu_model":"glm-5.4"},
+        {"id":"claude-haiku-4-5-20251001","display_name":"GLM5.3 flash","anthropic_family_tier":"haiku","is_family_default":true,"rayu_model":"glm-5.3-flash-cloud"},
+        {"id":"claude-sonnet-4-6","display_name":"qwen4-max","anthropic_family_tier":"sonnet","is_family_default":false,"rayu_model":"qwen4-max"},
+        {"id":"claude-sonnet-5.5","display_name":"claude-sonnet-5-5"},
+        {"id":"us.anthropic.claude-sonnet-4-6","display_name":"Sonnet 4.6"}
     ]}"#;
     let rows = parse_desktop_catalog(body).expect("parse");
 
@@ -349,70 +344,72 @@ fn catalog_parser_lists_every_rayu_model_once() {
         ids,
         [
             "claude-sonnet-5",
-            "glm-5.4",
-            "rayu-future-model-9",
-            "claude-opus-5.5"
+            "claude-fable-5",
+            "claude-opus-5",
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-6",
+            "claude-sonnet-5.5",
+            "us.anthropic.claude-sonnet-4-6",
         ]
     );
     assert_eq!(rows[0].label, "DeepSeek Flash");
     assert_eq!(rows[0].family_tier, "sonnet");
     assert!(rows[0].is_family_default);
-    assert_eq!(rows[0].behaves_as, None);
 
-    assert_eq!(rows[1].label, "GLM 5.4");
-    assert!(rows[1].family_tier.is_empty());
-    assert_eq!(rows[1].behaves_as.as_deref(), Some("claude-sonnet-5"));
-    // A model the gateway adds later needs no fallback list to appear.
-    assert_eq!(rows[2].label, "rayu-future-model-9");
-    assert_eq!(rows[2].behaves_as.as_deref(), Some("claude-sonnet-5"));
-    assert_eq!(rows[3].behaves_as.as_deref(), Some("claude-sonnet-5"));
+    assert_eq!(rows[1].label, "Mini Max M4");
+    assert_eq!(rows[1].family_tier, "fable");
+    assert!(rows[1].is_family_default);
+
+    assert_eq!(rows[4].label, "qwen4-max");
+    assert_eq!(rows[4].family_tier, "sonnet");
+    assert!(!rows[4].is_family_default);
+
+    assert_eq!(rows[5].label, "claude-sonnet-5-5");
+    assert!(rows[5].family_tier.is_empty());
+    assert!(!rows[5].is_family_default);
+
+    assert_eq!(rows[6].label, "Sonnet 4.6");
+    assert!(rows[6].family_tier.is_empty());
 }
 
+/// A v3.0.73/v3.0.74 daemon still advertises non-Claude real ids after the
+/// slots. Drop them so Desktop's validator never flags the profile.
 #[test]
-fn catalog_parser_tags_distinct_opus_and_haiku_targets() {
+fn catalog_parser_drops_non_claude_real_ids_from_v3074_bridges() {
     let body = r#"{"data":[
-        {"id":"claude-opus-5","rayu_model":"big"},
-        {"id":"claude-sonnet-5","display_name":"Mid","rayu_model":"mid"},
-        {"id":"claude-haiku-4-5-20251001","rayu_model":"small"},
-        {"id":"big","display_name":"Big"},
-        {"id":"mid","display_name":"Mid"},
-        {"id":"small","display_name":"Small"}
+        {"id":"claude-opus-5","display_name":"DeepSeek Flash","anthropic_family_tier":"opus","is_family_default":true,"rayu_model":"deepseek-flash"},
+        {"id":"claude-sonnet-5","display_name":"DeepSeek Flash","anthropic_family_tier":"sonnet","is_family_default":true,"rayu_model":"deepseek-flash"},
+        {"id":"claude-haiku-4-5-20251001","display_name":"DeepSeek Flash","anthropic_family_tier":"haiku","is_family_default":true,"rayu_model":"deepseek-flash"},
+        {"id":"deepseek-flash","display_name":"DeepSeek Flash"},
+        {"id":"glm-5.4","display_name":"GLM 5.4"},
+        {"id":"rayu-future-model-9"},
+        {"id":"claude-opus-5.5","display_name":"claude-opus-5.5"},
+        {"id":"claude-opus-5.5","display_name":"duplicate"}
     ]}"#;
     let rows = parse_desktop_catalog(body).expect("parse");
 
-    let summary: Vec<(&str, &str, bool)> = rows
-        .iter()
-        .map(|row| {
-            (
-                row.id.as_str(),
-                row.family_tier.as_str(),
-                row.is_family_default,
-            )
-        })
-        .collect();
+    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(
-        summary,
+        ids,
         [
-            ("claude-sonnet-5", "sonnet", true),
-            ("big", "opus", true),
-            ("small", "haiku", true)
+            "claude-sonnet-5",
+            "claude-opus-5",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-5.5",
         ]
     );
+    assert_eq!(rows[0].label, "DeepSeek Flash");
+    assert_eq!(rows[0].family_tier, "sonnet");
+    assert!(rows[0].is_family_default);
+    assert_eq!(rows[3].label, "claude-opus-5.5");
+    assert!(rows[3].family_tier.is_empty());
 }
 
 #[test]
-fn catalog_parser_without_slots_makes_the_first_model_the_sonnet_default() {
+fn catalog_parser_returns_empty_when_only_non_claude_ids_are_present() {
     let body = r#"{"data":[{"id":"glm-5.4"},{"id":"qwen4-max"}]}"#;
     let rows = parse_desktop_catalog(body).expect("parse");
-
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].family_tier, "sonnet");
-    assert!(rows[0].is_family_default);
-    assert!(rows[1].family_tier.is_empty());
-    assert!(
-        rows.iter()
-            .all(|row| row.behaves_as.as_deref() == Some("claude-sonnet-5"))
-    );
+    assert!(rows.is_empty());
 }
 
 #[test]

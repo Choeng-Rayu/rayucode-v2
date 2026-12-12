@@ -224,6 +224,18 @@ pub const DESKTOP_ROUTES: [DesktopRoute; 5] = [
     },
 ];
 
+/// Whether Claude Desktop accepts `id` as an Anthropic model route.
+///
+/// Mirrors Claude Desktop's `isLikelyAnthropicModelId` check: Desktop warns and
+/// refuses to expose any `inferenceModels` entry whose route id does not look
+/// like a Claude model, even when `behavesAs` is set. Every accepted Rayu id
+/// contains `claude` (case-insensitively), while every non-Claude vendor id
+/// (DeepSeek, MiniMax, GLM, GPT, Kimi, Mistral, Qwen, ...) does not and must
+/// sit behind one of [`DESKTOP_ROUTES`].
+pub fn desktop_accepts_model_id(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("claude")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +375,42 @@ mod tests {
         assert_eq!(DESKTOP_ROUTES[0].id, "claude-fable-5");
         assert_eq!(DESKTOP_ROUTES[2].id, "claude-sonnet-5");
         assert_eq!(DESKTOP_ROUTES[3].id, "claude-haiku-4-5-20251001");
+    }
+
+    #[test]
+    fn desktop_accepts_model_id_matches_desktop_validator() {
+        for accepted in [
+            "claude-sonnet-5",
+            "claude-sonnet-5.5",
+            "claude-haiku-5.5",
+            "claude-opus-5.5",
+            "us.anthropic.claude-sonnet-4-6",
+            "us.anthropic.claude-opus-4-6",
+            "CLAUDE-OPUS-5",
+        ] {
+            assert!(
+                desktop_accepts_model_id(accepted),
+                "expected Desktop to accept {accepted}"
+            );
+        }
+        for blocked in [
+            "deepseek-v4.1-flash-1017-cloud",
+            "minimax-m4",
+            "glm-5.3-flash-cloud",
+            "minimax-m3.1-flash-cloud",
+            "gpt-6-luna",
+            "mistral-large-4-cloud",
+            "qwen3.8-flash",
+            "deepseek-v4.1-flash-cloud",
+            "glm-5.3-cloud",
+            "minimax-m3",
+            "kimi-k2.7",
+            "",
+        ] {
+            assert!(
+                !desktop_accepts_model_id(blocked),
+                "expected Desktop to reject {blocked}"
+            );
+        }
     }
 }

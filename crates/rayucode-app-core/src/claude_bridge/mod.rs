@@ -20,15 +20,16 @@ mod tests;
 // and the server-side bridge reach one definition of the token, health route,
 // and Desktop route slots through `crate::claude_bridge`.
 pub use rayucode_base::claude_bridge::{
-    DESKTOP_ROUTES, DesktopRoute, HEALTH_HEADER, HEALTH_PATH, code_base_url, desktop_base_url,
-    load_or_create_token, probe, token_path,
+    DESKTOP_ROUTES, DesktopRoute, HEALTH_HEADER, HEALTH_PATH, code_base_url,
+    desktop_accepts_model_id, desktop_base_url, load_or_create_token, probe, token_path,
 };
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -74,6 +75,11 @@ pub struct Bridge {
     token: String,
     /// Explicit Claude Desktop route overrides (`route id -> rayu model id`).
     desktop_routes: BTreeMap<String, String>,
+    /// Cached sticky Desktop slot assignments (`route id -> rayu model id`),
+    /// persisted to [`Self::desktop_slots_path`] when non-default slots change.
+    desktop_slots: Mutex<BTreeMap<String, String>>,
+    /// Persistence path for [`Self::desktop_slots`] (`Mode::Desktop` only).
+    desktop_slots_path: Option<PathBuf>,
     client: reqwest::Client,
     routed: AtomicU64,
 }
@@ -96,11 +102,21 @@ impl Bridge {
             .no_proxy()
             .build()
             .context("build Claude bridge HTTP client")?;
+        let desktop_slots_path = match mode {
+            Mode::Desktop => routes::sticky_routes_path(),
+            Mode::Code => None,
+        };
+        let initial_slots = match desktop_slots_path.as_deref() {
+            Some(path) => routes::load_sticky_routes(path),
+            None => BTreeMap::new(),
+        };
         Ok(Arc::new(Self {
             mode,
             port,
             token,
             desktop_routes,
+            desktop_slots: Mutex::new(initial_slots),
+            desktop_slots_path,
             client,
             routed: AtomicU64::new(0),
         }))
@@ -120,6 +136,22 @@ impl Bridge {
 
     fn desktop_routes(&self) -> &BTreeMap<String, String> {
         &self.desktop_routes
+    }
+
+    fn desktop_slots(&self) -> &Mutex<BTreeMap<String, String>> {
+        &self.desktop_slots
+    }
+
+    pub(super) fn sticky_slot_target(&self, slot: &str) -> Option<String> {
+        self.desktop_slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(slot)
+            .cloned()
+    }
+
+    fn desktop_slots_path(&self) -> Option<&Path> {
+        self.desktop_slots_path.as_deref()
     }
 
     fn client(&self) -> &reqwest::Client {

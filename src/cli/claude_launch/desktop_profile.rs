@@ -86,8 +86,6 @@ pub(crate) struct CatalogRow {
     pub label: String,
     pub family_tier: String,
     pub is_family_default: bool,
-    /// Claude model id Desktop treats this id as (`behavesAs`).
-    pub behaves_as: Option<String>,
 }
 
 /// Resolve every file the profile touches for `os` rooted at `home` (and
@@ -370,14 +368,6 @@ fn inference_entries(models: &[CatalogRow]) -> Vec<Value> {
             }
             if row.is_family_default {
                 entry.insert("isFamilyDefault".to_string(), json!(true));
-            }
-            if let Some(behaves_as) = row
-                .behaves_as
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                entry.insert("behavesAs".to_string(), json!(behaves_as));
             }
             Some(Value::Object(entry))
         })
