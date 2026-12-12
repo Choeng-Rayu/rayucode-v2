@@ -242,7 +242,14 @@ fn code_rows(catalog: &BridgeCatalog) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Desktop's five fixed route slots, mapped onto usable Rayu models.
+/// Desktop's fixed route slots mapped onto usable Rayu models, then every usable
+/// Rayu model under its own id.
+///
+/// Claude Desktop's own discovery hides ids it does not recognize as Claude,
+/// so the real-id rows only reach the picker through the profile's
+/// `inferenceModels` (with `behavesAs`), which `rayu --claude-app` and the
+/// daemon's profile sync build from this list. The slots stay first and keep
+/// their tiers: tier aliases and Auto mode's `claude-sonnet-5` check need them.
 fn desktop_rows(bridge: &Bridge, catalog: &BridgeCatalog) -> Vec<serde_json::Value> {
     let mapping = bridge.desktop_route_mapping_sync(catalog);
     let mut rows = Vec::new();
@@ -264,11 +271,20 @@ fn desktop_rows(bridge: &Bridge, catalog: &BridgeCatalog) -> Vec<serde_json::Val
             "created_at": route.created_at,
             "anthropic_family_tier": route.family,
             "is_family_default": route.family_default,
+            "rayu_model": model.id,
         });
         if let Some(max_output) = model.max_output_tokens {
             row["max_tokens"] = serde_json::json!(max_output);
         }
         rows.push(row);
+    }
+    for model in catalog.models.iter().filter(|model| model.usable) {
+        let is_route_id = crate::claude_bridge::DESKTOP_ROUTES
+            .iter()
+            .any(|route| route.id == model.id);
+        if !is_route_id {
+            rows.push(code_row(model));
+        }
     }
     rows
 }

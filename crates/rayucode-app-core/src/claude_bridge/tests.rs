@@ -500,9 +500,12 @@ async fn desktop_models_use_fixed_route_ids_and_rayu_display_names() {
             "claude-opus-5",
             "claude-sonnet-5",
             "claude-haiku-4-5-20251001",
-            "claude-sonnet-4-6"
+            "claude-sonnet-4-6",
+            "rayu-opus-big",
+            "rayu-sonnet-mid",
+            "rayu-haiku-small"
         ],
-        "Desktop routes follow the fixed slot order, filtered to usable ids"
+        "fixed slots first (filtered to usable targets), then every usable Rayu model"
     );
     let opus = &rows[0];
     assert_eq!(opus["display_name"], "Big Opus");
@@ -510,7 +513,11 @@ async fn desktop_models_use_fixed_route_ids_and_rayu_display_names() {
     assert_eq!(opus["is_family_default"], true);
     assert_eq!(opus["created_at"], "2026-07-24T00:00:00Z");
     assert_eq!(opus["max_tokens"], 32_000);
+    assert_eq!(opus["rayu_model"], "rayu-opus-big");
     assert_eq!(rows[3]["display_name"], "Mid Sonnet");
+    assert_eq!(rows[4]["display_name"], "Big Opus");
+    assert_eq!(rows[4]["max_input_tokens"], 400_000);
+    assert!(rows[4].get("anthropic_family_tier").is_none());
     assert_eq!(rows[3]["is_family_default"], false);
     upstream.join();
 }
@@ -638,6 +645,31 @@ async fn desktop_messages_rewrite_only_the_model_field() {
     assert_eq!(sent["system"][0]["text"], "keep me");
     assert_eq!(sent["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(sent["messages"][0]["content"], "hello");
+}
+
+/// A real Rayu id from the profile's model list is forwarded as-is, without a
+/// catalog read: the mock gateway scripts exactly one (messages) response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_messages_pass_real_rayu_ids_through_untouched() {
+    let request_body = r#"{"model":"rayu-future-model-9","max_tokens":8,"messages":[]}"#;
+    let upstream = spawn_upstream(vec![fixed("200 OK", "{\"ok\":true}")]);
+    let _env = test_env(&upstream.base_url());
+    let bridge = start_bridge(Mode::Desktop, Default::default()).await;
+
+    let response = client()
+        .post(bridge.url("/v1/messages"))
+        .bearer_auth(&bridge.token)
+        .header("content-type", "application/json")
+        .body(request_body)
+        .send()
+        .await
+        .expect("desktop messages request");
+    assert_eq!(response.status(), 200);
+
+    let requests = upstream.join();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].line.starts_with("POST /anthropic/v1/messages"));
+    assert_eq!(requests[0].body, request_body.as_bytes());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

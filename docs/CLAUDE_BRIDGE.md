@@ -151,7 +151,9 @@ Two listeners, both bound to `127.0.0.1` only:
 - **Desktop** on `desktop_port` — used by `--claude-app`; `/v1/models` advertises
   Claude Desktop's five fixed route ids (`claude-fable-5`, `claude-opus-5`,
   `claude-sonnet-5`, `claude-haiku-4-5-20251001`, `claude-sonnet-4-6`), each mapped
-  to a Rayu model and labelled with the Rayu name.
+  to a Rayu model and labelled with the Rayu name (`rayu_model` names the target),
+  followed by **every usable Rayu model under its real id**. Requests for a route
+  id are rewritten to its target; a real Rayu id is forwarded unchanged.
 
 ### Routes
 
@@ -225,7 +227,8 @@ never by editing its inference settings in place:
   `configLibrary/00000000-0000-4000-8000-0000000072a4.json` named `Rayu`, with
   `inferenceProvider = "gateway"`, `inferenceGatewayBaseUrl =
   http://127.0.0.1:<desktop_port>`, `inferenceGatewayAuthScheme = "bearer"`, the
-  bridge token as `inferenceGatewayApiKey`, and the model rows from `/v1/models`.
+  bridge token as `inferenceGatewayApiKey`, and `inferenceModels` built from
+  `/v1/models`.
 - `configLibrary/_meta.json` names the managed profile as `appliedId`, and every
   Claude config tree gets `deploymentMode = "3p"`.
 - `--claude-app-restore` removes exactly those keys and the managed profile entry,
@@ -235,6 +238,30 @@ never by editing its inference settings in place:
 Because Claude rewrites its settings while shutting down, the profile is reapplied
 after a confirmed quit and before the app is reopened; that reapply is skipped
 when the app was merely started.
+
+### Model list
+
+Claude Desktop's own `/v1/models` discovery only shows ids it recognizes as
+Claude, so Rayu pins the whole catalog in `inferenceModels` instead:
+
+- The account's default model comes first as `claude-sonnet-5` (tier `sonnet`,
+  family default) with the Rayu label. Desktop starts on the first entry, and Auto
+  mode's built-in check calls `claude-sonnet-5`, so it must stay listed.
+- Every other usable Rayu model follows under its real id with `labelOverride` set
+  to the Rayu name and `behavesAs: "claude-sonnet-5"`. Without `behavesAs` the
+  picker drops ids it does not know. Requires Claude Desktop 4.29.0 or later.
+- The Rayu models behind the Opus and Haiku slots carry those tiers, so tier
+  aliases resolve to them.
+
+The daemon keeps this list current: about 30 s after `rayu serve` starts and then
+every 5 minutes (the catalog TTL) it rereads the Desktop `/v1/models` and replaces
+only `inferenceModels` in the managed profile. It does nothing when the profile no
+longer routes Desktop through this bridge (for example after
+`--claude-app-restore`), when the catalog read fails or is empty, or on Linux.
+Claude Desktop rechecks its configuration every `configRecheckIntervalMinutes`
+(default 10), so a model the gateway adds appears without re-running
+`rayu --claude-app`; a change Desktop decides needs a relaunch is applied when it
+next restarts.
 
 ## See also
 

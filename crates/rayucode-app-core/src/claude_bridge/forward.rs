@@ -110,10 +110,18 @@ fn code_wire_model(requested: Option<&str>) -> Option<String> {
 /// Resolve a Desktop route id to a Rayu model id.
 ///
 /// An explicit `[claude_bridge].desktop_routes` entry is authoritative and needs
-/// no catalog read; only an unmapped route id consults the (cached) catalog.
+/// no catalog read. Only a fixed route slot consults the (cached) catalog; any
+/// other id is a real Rayu model id from the profile's model list and passes
+/// through unchanged.
 async fn desktop_wire_model(bridge: &Bridge, requested: &str) -> Option<String> {
     if let Some(target) = bridge.desktop_routes().get(requested) {
         return (target != requested).then(|| target.clone());
+    }
+    if !crate::claude_bridge::DESKTOP_ROUTES
+        .iter()
+        .any(|route| route.id == requested)
+    {
+        return None;
     }
     bridge
         .desktop_route_mapping()
