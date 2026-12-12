@@ -40,6 +40,33 @@ pub fn execute_requested_action(run_result: &RunResult) -> Result<()> {
     Ok(())
 }
 
+/// Run blocking update work (blocking HTTP clients, `git`, child processes)
+/// without the Tokio runtime context still being entered.
+///
+/// The synchronous update entry points are reached from `runtime.block_on` in
+/// `main`, so they execute on a runtime thread. `reqwest::blocking` builds its
+/// own current-thread runtime internally and drops it again; Tokio refuses that
+/// drop while a runtime is entered and aborts with "Cannot drop a runtime in a
+/// context where blocking is not allowed". `block_in_place` exits the runtime
+/// context for the closure's duration (and hands the worker core to another
+/// thread), which is exactly the documented way to run blocking clients here.
+fn run_blocking_update_work<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        // `block_in_place` panics on a current-thread runtime, so leave the
+        // runtime entirely instead of blocking its only worker.
+        Ok(_) => std::thread::scope(|scope| {
+            scope
+                .spawn(f)
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }),
+        Err(_) => f(),
+    }
+}
+
 pub fn hot_restart(session_id: &str) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let exe = std::env::current_exe()?;
@@ -149,7 +176,7 @@ pub fn hot_update(session_id: &str) -> Result<()> {
 
     super::output::print_centered("Checking for updates...");
 
-    match update::check_for_update_blocking() {
+    match run_blocking_update_work(update::check_for_update_blocking) {
         Ok(Some(release)) => {
             let current = rayucode_build_meta::version();
             super::output::print_centered(&format!(
@@ -158,12 +185,14 @@ pub fn hot_update(session_id: &str) -> Result<()> {
             ));
             super::output::print_centered(&format!("Downloading {}...", release.tag_name));
 
-            match update::download_and_install_blocking_with_progress(&release, |progress| {
-                super::output::print_centered(&format!(
-                    "{} {}",
-                    release.tag_name,
-                    update::format_download_progress_bar(progress)
-                ));
+            match run_blocking_update_work(|| {
+                update::download_and_install_blocking_with_progress(&release, |progress| {
+                    super::output::print_centered(&format!(
+                        "{} {}",
+                        release.tag_name,
+                        update::format_download_progress_bar(progress)
+                    ));
+                })
             }) {
                 Ok(path) => {
                     super::output::print_centered(&format!("✓ Installed {}", release.tag_name));
@@ -422,21 +451,24 @@ pub fn run_update(channel: Option<&str>) -> Result<()> {
         super::output::print_centered(&format!("Update channel: {channel}"));
     }
     super::output::print_centered("Checking GitHub for latest release...");
-    match update::check_for_update_with_channel_blocking(explicit_channel) {
+    match run_blocking_update_work(|| {
+        update::check_for_update_with_channel_blocking(explicit_channel)
+    }) {
         Ok(Some(release)) => {
             super::output::print_centered(&format!(
                 "Downloading {} \u{2192} {}...",
                 rayucode_build_meta::version(),
                 release.tag_name
             ));
-            let _path =
+            let _path = run_blocking_update_work(|| {
                 update::download_and_install_blocking_with_progress(&release, |progress| {
                     super::output::print_centered(&format!(
                         "{} {}",
                         release.tag_name,
                         update::format_download_progress_bar(progress)
                     ));
-                })?;
+                })
+            })?;
             super::output::print_centered(&format!("✅ Updated to {}", release.tag_name));
             reload_server_after_update("installed update");
             super::output::print_centered("Restart rayu to use the new version.");
@@ -520,5 +552,45 @@ fn reload_server_after_update(reason: &str) {
                 reason, exe, error
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_blocking_update_work;
+
+    /// Every `rayu update` entry point runs inside `runtime.block_on`, and the
+    /// synchronous updater builds `reqwest::blocking` clients there. Tokio
+    /// debug builds run reqwest's runtime-context probe, which panics with
+    /// "Cannot drop a runtime in a context where blocking is not allowed"
+    /// unless the calling code left the runtime first.
+    #[test]
+    fn blocking_update_work_is_safe_inside_a_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let result = std::thread::spawn(move || {
+            runtime.block_on(async {
+                run_blocking_update_work(|| {
+                    reqwest::blocking::Client::builder()
+                        .build()
+                        .expect("blocking client")
+                })
+            })
+        })
+        .join();
+
+        assert!(
+            result.is_ok(),
+            "building a blocking client inside the runtime must not panic"
+        );
+    }
+
+    #[test]
+    fn blocking_update_work_runs_without_a_runtime() {
+        assert_eq!(run_blocking_update_work(|| 7_u32), 7);
     }
 }
