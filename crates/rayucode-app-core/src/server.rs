@@ -56,6 +56,7 @@ mod lane_dispatch;
 mod lifecycle;
 pub(crate) mod live_status;
 mod live_turn;
+mod product_isolation;
 mod provider_control;
 mod reload;
 mod reload_recovery;

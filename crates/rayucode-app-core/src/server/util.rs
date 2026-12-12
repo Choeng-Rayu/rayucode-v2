@@ -68,6 +68,9 @@ pub(crate) async fn get_shared_mcp_pool(
 }
 
 pub(crate) fn server_update_candidate(is_selfdev_session: bool) -> Option<(PathBuf, &'static str)> {
+    if super::product_isolation::current_daemon_is_product_isolated() {
+        return None;
+    }
     build::shared_server_update_candidate(is_selfdev_session)
 }
 
@@ -110,6 +113,10 @@ pub(crate) fn reload_exec_target(is_selfdev_session: bool) -> Option<(PathBuf, &
             target.0
         ));
         return Some(target);
+    }
+    if super::product_isolation::current_daemon_is_product_isolated() {
+        let current = running_server_binary()?;
+        return Some((current, "current-exe (product-isolated)"));
     }
     let candidate = newest_reload_candidate(is_selfdev_session)?;
     // On Linux a self-dev rebuild rewrites the running binary in place (a dirty
