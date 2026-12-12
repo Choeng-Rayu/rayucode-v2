@@ -33,7 +33,7 @@
     "crates/rayucode-sdk/tests/client_behavior.rs": 1344,
     "crates/rayucode-telemetry-core/src/tests.rs": 1863,
     "crates/rayucode-tui/src/tui/app/auth_tests.rs": 1705,
-    "crates/rayucode-tui/src/tui/app/remote_tests.rs": 1723,
+    "crates/rayucode-tui/src/tui/app/remote_tests.rs": 1757,
     "crates/rayucode-tui/src/tui/app/tests.rs": 1957,
     "crates/rayucode-tui/src/tui/app/tests/commands_accounts_01/part_01.rs": 1589,
     "crates/rayucode-tui/src/tui/app/tests/commands_accounts_02/part_01.rs": 1246,
