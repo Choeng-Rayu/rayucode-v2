@@ -50,6 +50,10 @@ pub(super) async fn handle(
             Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .header(crate::claude_bridge::HEALTH_HEADER, "1")
+                .header(
+                    crate::claude_bridge::HEALTH_PRODUCT_HEADER,
+                    Product::current().as_str(),
+                )
                 .body(empty_body())
                 .unwrap_or_else(|_| Response::new(empty_body()))
         } else {

@@ -342,6 +342,12 @@ fn client() -> reqwest::Client {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_probe_is_unauthenticated_and_identifies_the_bridge() {
+    let _lock = crate::storage::lock_test_env();
+    let _env = EnvGuard::new();
+    // SAFETY: test-only env mutation, serialized by lock_test_env.
+    unsafe {
+        std::env::remove_var("RAYU_PRODUCT");
+    }
     let bridge = start_bridge(Mode::Code, Default::default()).await;
     let response = client()
         .get(bridge.url(crate::claude_bridge::HEALTH_PATH))
@@ -356,6 +362,13 @@ async fn health_probe_is_unauthenticated_and_identifies_the_bridge() {
             .get(crate::claude_bridge::HEALTH_HEADER)
             .and_then(|value| value.to_str().ok()),
         Some("1")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(crate::claude_bridge::HEALTH_PRODUCT_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some("cli")
     );
 }
 

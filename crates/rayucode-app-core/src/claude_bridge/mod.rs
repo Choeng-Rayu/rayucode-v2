@@ -20,8 +20,9 @@ mod tests;
 // and the server-side bridge reach one definition of the token, health route,
 // and Desktop route slots through `crate::claude_bridge`.
 pub use rayucode_base::claude_bridge::{
-    DESKTOP_ROUTES, DesktopRoute, HEALTH_HEADER, HEALTH_PATH, code_base_url,
-    desktop_accepts_model_id, desktop_base_url, load_or_create_token, probe, token_path,
+    DESKTOP_ROUTES, DesktopRoute, HEALTH_HEADER, HEALTH_PATH, HEALTH_PRODUCT_HEADER, code_base_url,
+    desktop_accepts_model_id, desktop_base_url, load_or_create_token, probe, probe_for_product,
+    token_path,
 };
 
 use std::collections::BTreeMap;

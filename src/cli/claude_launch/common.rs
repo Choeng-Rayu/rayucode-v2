@@ -8,9 +8,11 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::cli::provider_init::ProviderChoice;
+use crate::product::Product;
 
 /// Ceiling for one bridge health probe.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -109,8 +111,15 @@ pub(crate) async fn ensure_daemon_and_bridge(base_url: &str) -> Result<()> {
         );
     }
 
-    if probe_ready(base_url).await.is_ok() {
-        return Ok(());
+    match probe_ready(base_url).await {
+        Ok(()) => return Ok(()),
+        Err(error) if is_product_mismatch_error(&error) => {
+            bail!(
+                "{error}.\n\
+                 Stop the conflicting isolated daemon (`rayu --product vscode server stop --force` or `rayu --product desktop server stop --force`) or unset RAYU_PRODUCT, then retry."
+            );
+        }
+        Err(_not_ready_yet) => {}
     }
 
     crate::cli::dispatch::spawn_server(&ProviderChoice::Auto, None, None)
@@ -132,6 +141,10 @@ pub(crate) async fn ensure_daemon_and_bridge(base_url: &str) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+fn is_product_mismatch_error(error: &str) -> bool {
+    error.contains("another Rayu daemon (product=")
 }
 
 /// One bridge health check. The bridge is loopback-only, so a failure here is
@@ -179,12 +192,98 @@ pub(crate) async fn fetch_bridge_models(base_url: &str, token: &str) -> Result<B
         .await
         .context("read the bridge model catalog")?;
     if !status.is_success() {
+        let cli_product = Product::current();
+        let cli_has_credentials = crate::rayu::has_credentials();
+        let cli_session_path = crate::rayu::session_path();
+        let conflicting_products = if is_bridge_missing_credentials_401(status, &body)
+            && cli_has_credentials
+            && cli_product == Product::Cli
+        {
+            live_isolated_product_daemons()
+        } else {
+            Vec::new()
+        };
         bail!(
-            "the Rayu bridge at {url} returned HTTP {status}: {}",
-            truncate(&body, 300)
+            "{}",
+            format_bridge_models_error(
+                &url,
+                status,
+                &body,
+                cli_product,
+                cli_has_credentials,
+                &cli_session_path,
+                &conflicting_products,
+            )
         );
     }
     parse_bridge_models(&body).with_context(|| format!("read the model catalog from {url}"))
+}
+
+fn is_bridge_missing_credentials_401(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED && body.contains("No Rayu credentials")
+}
+
+fn live_isolated_product_daemons() -> Vec<Product> {
+    [Product::Vscode, Product::Desktop]
+        .into_iter()
+        .filter(|product| crate::storage::product_socket_for(*product).is_some())
+        .collect()
+}
+
+fn format_bridge_models_error(
+    url: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+    cli_product: Product,
+    cli_has_credentials: bool,
+    cli_session_path: &Path,
+    conflicting_products: &[Product],
+) -> String {
+    if is_bridge_missing_credentials_401(status, body) && cli_has_credentials {
+        if cli_product != Product::Cli {
+            return format!(
+                "the Rayu bridge at {url} reported no credentials even though `{}` credentials exist at {}.\n\
+                 `RAYU_PRODUCT={}` is set in this shell, while the shared Claude bridge reads `cli` credentials (~/.rayu/rayu-auth.json).\n\
+                 Unset RAYU_PRODUCT and sign in with `rayu login`, then retry.",
+                cli_product.as_str(),
+                cli_session_path.display(),
+                cli_product.as_str(),
+            );
+        }
+
+        let stop_commands = if conflicting_products.is_empty() {
+            "`rayu --product vscode server stop --force` and `rayu --product desktop server stop --force`"
+                .to_string()
+        } else {
+            conflicting_products
+                .iter()
+                .map(|product| format!("`rayu --product {} server stop --force`", product.as_str()))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        };
+        let detected = if conflicting_products.is_empty() {
+            "a product-isolated Rayu daemon (for example an older VS Code or Desktop daemon)"
+                .to_string()
+        } else {
+            let names = conflicting_products
+                .iter()
+                .map(|product| product.as_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("an older product-isolated Rayu daemon ({names})")
+        };
+        return format!(
+            "the Rayu bridge at {url} reported no credentials even though CLI credentials exist at {}.\n\
+             This usually means {detected} is holding the Claude bridge port and reading its own per-product auth file (~/.rayu/auth/<product>.json) instead of rayu-auth.json.\n\
+             Run {stop_commands} (or restart VS Code / RayuCode Desktop after updating), then retry.",
+            cli_session_path.display(),
+        );
+    }
+
+    format!(
+        "the Rayu bridge at {url} returned HTTP {status}: {}",
+        truncate(body, 300)
+    )
 }
 
 fn truncate(body: &str, limit: usize) -> String {
@@ -292,5 +391,72 @@ mod tests {
         assert!(confirm("Install?", true, false).unwrap());
         let error = confirm("Install?", false, false).unwrap_err().to_string();
         assert!(error.contains("--yes"), "{error}");
+    }
+
+    #[test]
+    fn format_bridge_models_error_explains_isolated_daemon_401_mismatch() {
+        let body = r#"{"error":{"message":"Rayu catalog unavailable: No Rayu credentials: sign in with /login or set RAYU_API_KEY","type":"authentication_error"},"type":"error"}"#;
+        let path = Path::new("/home/user/.rayu/rayu-auth.json");
+
+        let with_vscode = format_bridge_models_error(
+            "http://127.0.0.1:7644/v1/models",
+            reqwest::StatusCode::UNAUTHORIZED,
+            body,
+            Product::Cli,
+            true,
+            path,
+            &[Product::Vscode],
+        );
+        assert!(with_vscode.contains("rayu-auth.json"), "{with_vscode}");
+        assert!(
+            with_vscode.contains("rayu --product vscode server stop --force"),
+            "{with_vscode}"
+        );
+
+        let without_registered = format_bridge_models_error(
+            "http://127.0.0.1:7644/v1/models",
+            reqwest::StatusCode::UNAUTHORIZED,
+            body,
+            Product::Cli,
+            true,
+            path,
+            &[],
+        );
+        assert!(
+            without_registered.contains("rayu --product vscode server stop --force"),
+            "{without_registered}"
+        );
+        assert!(
+            without_registered.contains("rayu --product desktop server stop --force"),
+            "{without_registered}"
+        );
+
+        let shell_override = format_bridge_models_error(
+            "http://127.0.0.1:7644/v1/models",
+            reqwest::StatusCode::UNAUTHORIZED,
+            body,
+            Product::Vscode,
+            true,
+            Path::new("/home/user/.rayu/auth/vscode.json"),
+            &[],
+        );
+        assert!(
+            shell_override.contains("Unset RAYU_PRODUCT"),
+            "{shell_override}"
+        );
+
+        let bad_token = format_bridge_models_error(
+            "http://127.0.0.1:7644/v1/models",
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"error":{"message":"invalid x-api-key","type":"authentication_error"}}"#,
+            Product::Cli,
+            true,
+            path,
+            &[Product::Vscode],
+        );
+        assert!(
+            bad_token.contains("returned HTTP 401 Unauthorized"),
+            "{bad_token}"
+        );
     }
 }
