@@ -383,7 +383,7 @@ async fn startup_ready_signal_is_not_blocked_by_headless_recovery_delay() -> Res
 
     let startup = tokio::spawn(async move {
         server
-            .finish_startup_after_bind(main_listener, debug_listener, Instant::now())
+            .finish_startup_after_bind(main_listener, debug_listener, Instant::now(), Arc::new(()))
             .await
     });
 

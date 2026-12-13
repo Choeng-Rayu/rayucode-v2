@@ -128,6 +128,13 @@ pub(super) async fn forward(
     request: Request<hyper::body::Incoming>,
     path: &str,
 ) -> Response<Body> {
+    let Ok(activity) = crate::runtime_activity::global().try_enter_global() else {
+        return anthropic_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "The Rayu runtime is reloading. Retry the request.",
+        );
+    };
     let (parts, incoming) = request.into_parts();
     let body = match incoming.collect().await {
         Ok(collected) => collected.to_bytes(),
@@ -253,7 +260,7 @@ pub(super) async fn forward(
     };
 
     bridge.record_routed();
-    relay(response)
+    relay(response, activity)
 }
 
 fn first_line(error: &anyhow::Error) -> String {
@@ -379,7 +386,10 @@ fn forwarded_headers(parts: &hyper::http::request::Parts) -> HeaderMap {
 }
 
 /// Relay the upstream response, streaming the body chunk by chunk.
-fn relay(response: reqwest::Response) -> Response<Body> {
+fn relay(
+    response: reqwest::Response,
+    activity: crate::runtime_activity::ActivityReservation,
+) -> Response<Body> {
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
@@ -395,7 +405,9 @@ fn relay(response: reqwest::Response) -> Response<Body> {
         }
     }
 
-    let stream = response.bytes_stream().map(|chunk| {
+    let stream = response.bytes_stream().map(move |chunk| {
+        // Protect streaming responses until the body finishes or is dropped.
+        let _activity = &activity;
         chunk
             .map(hyper::body::Frame::data)
             .map_err(std::io::Error::other)
