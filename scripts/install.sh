@@ -1007,6 +1007,15 @@ else
   fi
 fi
 
+if [ "$QUIET" -eq 0 ]; then
+  echo ""
+  echo "  Quick start:"
+  echo "    rayu                        Start an interactive coding session"
+  echo "    rayu login --provider rayu  Sign in to your Rayu account"
+  echo "    rayu --help                 View all commands and options"
+  echo "    Desktop app:                curl -fsSL https://rayucode.com/desktop | bash"
+fi
+
 # ---------------------------------------------------------------------------
 # Post-install legacy migration status & interactive removal prompt
 # ---------------------------------------------------------------------------

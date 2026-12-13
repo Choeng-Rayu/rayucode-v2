@@ -100,6 +100,58 @@ def pe_imported_dlls(data):
     return dlls
 
 
+def pe_authenticode_security_dir(data):
+    """Return (offset, size, cert_type) for PE IMAGE_DIRECTORY_ENTRY_SECURITY, or None if unsigned."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("Not a valid Windows PE executable (missing MZ header)")
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_offset + 24 > len(data) or data[pe_offset:pe_offset + 4] != b"PE\x00\x00":
+        raise ValueError("Not a valid Windows PE executable (missing PE signature)")
+    _, _, _, _, _, opt_header_size, _ = struct.unpack_from("<HHIIIHH", data, pe_offset + 4)
+    opt_offset = pe_offset + 24
+    if opt_offset + opt_header_size > len(data) or opt_header_size < 2:
+        raise ValueError("Truncated PE optional header")
+    magic = struct.unpack_from("<H", data, opt_offset)[0]
+    if magic == 0x20B:  # PE32+
+        dd_offset = opt_offset + 112
+    elif magic == 0x10B:  # PE32
+        dd_offset = opt_offset + 96
+    else:
+        raise ValueError(f"Unsupported PE optional header magic: 0x{magic:x}")
+    # IMAGE_DIRECTORY_ENTRY_SECURITY is index 4 (offset 4 * 8 = 32); its VirtualAddress is a file offset.
+    if dd_offset + 40 > opt_offset + opt_header_size:
+        return None
+    sec_offset, sec_size = struct.unpack_from("<II", data, dd_offset + 32)
+    if sec_offset == 0 or sec_size == 0:
+        return None
+    if sec_size < 8 or sec_offset + sec_size > len(data):
+        raise ValueError(
+            f"Malformed PE Authenticode Security Directory (offset=0x{sec_offset:x}, size={sec_size}, file_len={len(data)})"
+        )
+    dw_length, _w_revision, w_cert_type = struct.unpack_from("<IHH", data, sec_offset)
+    if dw_length < 8 or dw_length > sec_size:
+        raise ValueError(
+            f"Malformed WIN_CERTIFICATE length ({dw_length}) in PE Security Directory (size={sec_size})"
+        )
+    return (sec_offset, sec_size, w_cert_type)
+
+
+def verify_windows_pe_signed(path):
+    """Fail if a Windows PE binary lacks an embedded Authenticode PKCS#7 signature table."""
+    info = pe_authenticode_security_dir(Path(path).read_bytes())
+    if info is None:
+        raise ValueError(
+            f"{Path(path).name}: missing Authenticode PE Security Directory (binary is unsigned)."
+        )
+    sec_offset, sec_size, cert_type = info
+    # WIN_CERT_TYPE_PKCS_SIGNED_DATA = 0x0002
+    if cert_type != 0x0002:
+        raise ValueError(
+            f"{Path(path).name}: unexpected WIN_CERTIFICATE type 0x{cert_type:04x} (expected 0x0002 PKCS_SIGNED_DATA)."
+        )
+    return (sec_offset, sec_size)
+
+
 def verify_windows_pe_portable(path):
     """Fail if a Windows PE binary dynamically links MSVC redistributable DLLs."""
     dlls = pe_imported_dlls(Path(path).read_bytes())
@@ -264,11 +316,17 @@ def main():
                         help="Validate a local release archive without downloading it")
     parser.add_argument("--check-windows-pe", type=Path,
                         help="Verify a Windows PE binary does not dynamically link MSVC runtime DLLs")
+    parser.add_argument("--require-signed", action="store_true",
+                        help="With --check-windows-pe, also require an embedded Authenticode PKCS#7 signature")
     parser.add_argument("--directory", help="Keep downloads in this new directory")
     args = parser.parse_args()
     if args.check_windows_pe:
         dlls = verify_windows_pe_portable(args.check_windows_pe)
-        print(f"VERIFIED PE PORTABILITY: {args.check_windows_pe.name} ({len(dlls)} OS DLL imports, static CRT)")
+        sig_note = ""
+        if args.require_signed:
+            _, sig_size = verify_windows_pe_signed(args.check_windows_pe)
+            sig_note = f", Authenticode table {sig_size} bytes"
+        print(f"VERIFIED PE PORTABILITY: {args.check_windows_pe.name} ({len(dlls)} OS DLL imports, static CRT{sig_note})")
         return
     if args.check_archive:
         verify_archive(args.check_archive)

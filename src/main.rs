@@ -141,8 +141,14 @@ fn run_main() -> Result<()> {
     // image left running, before this image spawns anything of its own.
     rayucode::inherited_children::start();
 
+    // Tokio's 2 MiB worker default is too small for the daemon's History reply
+    // on a large session in an unoptimized (selfdev, opt-level 0) build: the
+    // overflow aborts the shared daemon with no panic log and takes every
+    // product's connection, and the Claude bridge, down with it.
+    const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(WORKER_STACK_SIZE)
         .build()?;
 
     runtime.block_on(async { rayucode::run().await })

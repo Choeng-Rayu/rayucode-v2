@@ -130,6 +130,47 @@ pub(crate) async fn restore(opts: &LaunchOptions) -> Result<()> {
     )
 }
 
+/// How often the daemon re-reads the catalog for the Desktop profile. Matches the
+/// shared Rayu catalog TTL, so each pass sees at most one gateway refresh.
+const PROFILE_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// First pass shortly after startup, once the bridge listeners are up.
+const PROFILE_SYNC_DELAY: Duration = Duration::from_secs(30);
+
+/// Keep a Rayu-managed Claude Desktop profile's model list in step with the
+/// live Rayu catalog for as long as the daemon runs, so a model the gateway
+/// adds later shows up without re-running `rayu --claude-app`. Does nothing on
+/// Linux, when the bridge is disabled, or while Desktop uses another profile.
+pub(crate) fn spawn_profile_sync() {
+    let os = Os::current();
+    if ensure_supported(os).is_err() || !crate::config::config().claude_bridge.enabled {
+        return;
+    }
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    tokio::spawn(async move {
+        tokio::time::sleep(PROFILE_SYNC_DELAY).await;
+        loop {
+            if let Err(error) = sync_profile_once(os, &home).await {
+                crate::logging::warn(&format!("Claude Desktop model sync failed: {error:#}"));
+            }
+            tokio::time::sleep(PROFILE_SYNC_INTERVAL).await;
+        }
+    });
+}
+
+async fn sync_profile_once(os: Os, home: &Path) -> Result<()> {
+    let targets = targets_for(os, home)?;
+    let port = crate::config::config().claude_bridge.desktop_port;
+    if !desktop_profile::uses_bridge_at(&targets, port) {
+        return Ok(());
+    }
+    let base_url = crate::claude_bridge::desktop_base_url(port);
+    let token = common::bridge_token()?;
+    let models = request_desktop_catalog(&base_url, &token).await?;
+    desktop_profile::sync_models(&targets, port, &models)
+}
+
 fn ensure_supported(os: Os) -> Result<()> {
     if os == Os::Linux {
         bail!("Claude Desktop is only available on macOS and Windows");
@@ -456,8 +497,14 @@ struct CatalogEntry {
     #[serde(default)]
     anthropic_family_tier: Option<String>,
     #[serde(default)]
-    is_family_default: bool,
+    is_family_default: Option<bool>,
+    /// Rayu model behind a fixed route slot (bridges from v3.0.73 on).
+    #[serde(default)]
+    rayu_model: Option<String>,
 }
+
+/// Slot that Desktop starts on and Auto mode probes first.
+const DEFAULT_SLOT_ID: &str = "claude-sonnet-5";
 
 /// Read the route rows the Desktop listener advertises.
 ///
@@ -502,44 +549,77 @@ async fn request_desktop_catalog(base_url: &str, token: &str) -> Result<Vec<Cata
     parse_desktop_catalog(&body)
 }
 
-/// Map `/v1/models` rows onto profile entries, filling gaps from the fixed route
-/// table the listener serves.
+/// Map the Desktop listener's `/v1/models` rows onto profile entries.
+///
+/// Fixed route slots keep their slot id as `name`, carry the Rayu display name
+/// as `labelOverride`, and keep their tier metadata (falling back to the route
+/// table when an older bridge omits it), with `claude-sonnet-5` placed first.
+/// Non-slot rows are included only when Claude Desktop accepts their model id
+/// (filtering out non-Claude raw ids from v3.0.73/v3.0.74 bridges), with no
+/// tier and no `behavesAs`.
 fn parse_desktop_catalog(body: &str) -> Result<Vec<CatalogRow>> {
     let parsed: CatalogResponse =
         serde_json::from_str(body).context("decode the Desktop route catalog")?;
 
-    Ok(parsed
-        .data
-        .into_iter()
-        .filter_map(|entry| {
-            let id = entry.id.trim().to_string();
-            if id.is_empty() {
-                return None;
+    let mut slot_targets = std::collections::HashSet::new();
+    let mut slots: Vec<CatalogRow> = Vec::new();
+    let mut models: Vec<CatalogRow> = Vec::new();
+    for entry in parsed.data {
+        let id = entry.id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let label = entry
+            .display_name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+        let route = crate::claude_bridge::DESKTOP_ROUTES
+            .iter()
+            .find(|route| route.id == id);
+        let Some(route) = route else {
+            if crate::claude_bridge::desktop_accepts_model_id(&id)
+                && models.iter().all(|row| row.id != id)
+            {
+                models.push(CatalogRow {
+                    label: label.unwrap_or_else(|| id.clone()),
+                    family_tier: String::new(),
+                    is_family_default: false,
+                    id,
+                });
             }
-            let route = crate::claude_bridge::DESKTOP_ROUTES
-                .iter()
-                .find(|route| route.id == id);
-            let label = entry
-                .display_name
-                .map(|name| name.trim().to_string())
-                .filter(|name| !name.is_empty())
-                .or_else(|| route.map(|route| route.display_name.to_string()))
-                .unwrap_or_else(|| id.clone());
-            let family_tier = entry
-                .anthropic_family_tier
-                .map(|tier| tier.trim().to_string())
-                .filter(|tier| !tier.is_empty())
-                .or_else(|| route.map(|route| route.family.to_string()))
-                .unwrap_or_default();
-            Some(CatalogRow {
-                label,
-                family_tier,
-                is_family_default: entry.is_family_default
-                    || route.is_some_and(|route| route.family_default),
+            continue;
+        };
+        if let Some(target) = entry
+            .rayu_model
+            .map(|target| target.trim().to_string())
+            .filter(|target| !target.is_empty())
+        {
+            slot_targets.insert(target);
+        }
+        if slots.iter().all(|row| row.id != id) {
+            slots.push(CatalogRow {
+                label: label.unwrap_or_else(|| route.display_name.to_string()),
+                family_tier: entry
+                    .anthropic_family_tier
+                    .map(|tier| tier.trim().to_string())
+                    .filter(|tier| !tier.is_empty())
+                    .unwrap_or_else(|| route.family.to_string()),
+                is_family_default: entry.is_family_default.unwrap_or(route.family_default),
                 id,
-            })
-        })
-        .collect())
+            });
+        }
+    }
+
+    if let Some(position) = slots.iter().position(|row| row.id == DEFAULT_SLOT_ID) {
+        let default_slot = slots.remove(position);
+        slots.insert(0, default_slot);
+    }
+    models.retain(|row| !slot_targets.contains(&row.id));
+
+    let mut rows = Vec::with_capacity(slots.len() + models.len());
+    rows.extend(slots);
+    rows.extend(models);
+    Ok(rows)
 }
 
 #[cfg(test)]

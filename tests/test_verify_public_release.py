@@ -322,6 +322,57 @@ class PublicReleaseTests(unittest.TestCase):
         for wf in ("release.yml", "ci.yml", "windows-smoke.yml"):
             self.assertIn("--check-windows-pe", (ROOT / ".github/workflows" / wf).read_text())
 
+    def test_windows_pe_signed_detection_rejects_unsigned_and_accepts_signed(self):
+        def build_pe64_with_sig(cert_bytes=None, cert_type=0x0002):
+            pe_offset = 0x80
+            opt_size = 240
+            sec_off = 0x200
+            buf = bytearray(sec_off + 0x40)
+            buf[0:2] = b"MZ"
+            struct.pack_into("<I", buf, 0x3C, pe_offset)
+            buf[pe_offset:pe_offset + 4] = b"PE\x00\x00"
+            struct.pack_into("<HHIIIHH", buf, pe_offset + 4, 0x8664, 0, 0, 0, 0, opt_size, 0x22)
+            opt_off = pe_offset + 24
+            struct.pack_into("<H", buf, opt_off, 0x20B)
+            if cert_bytes is not None:
+                sig_off = len(buf)
+                win_cert = struct.pack("<IHH", 8 + len(cert_bytes), 0x0200, cert_type) + cert_bytes
+                buf.extend(win_cert)
+                struct.pack_into("<II", buf, opt_off + 112 + 32, sig_off, len(win_cert))
+            return bytes(buf)
+
+        unsigned_exe = self.directory / "unsigned.exe"
+        unsigned_exe.write_bytes(build_pe64_with_sig(None))
+        self.assertIsNone(verifier.pe_authenticode_security_dir(unsigned_exe.read_bytes()))
+        with self.assertRaisesRegex(ValueError, "unsigned"):
+            verifier.verify_windows_pe_signed(unsigned_exe)
+
+        wrong_type_exe = self.directory / "wrong-type.exe"
+        wrong_type_exe.write_bytes(build_pe64_with_sig(b"dummy-cert", cert_type=0x0001))
+        with self.assertRaisesRegex(ValueError, "unexpected WIN_CERTIFICATE type"):
+            verifier.verify_windows_pe_signed(wrong_type_exe)
+
+        signed_exe = self.directory / "signed.exe"
+        signed_exe.write_bytes(build_pe64_with_sig(b"PKCS7-PAYLOAD-BYTES"))
+        sig_off, sig_size = verifier.verify_windows_pe_signed(signed_exe)
+        self.assertGreater(sig_off, 0)
+        self.assertEqual(sig_size, 8 + len(b"PKCS7-PAYLOAD-BYTES"))
+
+    def test_release_workflow_signs_windows_on_x64_with_signpath_and_fail_closed_guard(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertIn("  sign-windows:", workflow)
+        sign_idx = workflow.index("  sign-windows:")
+        pub_idx = workflow.index("  publish-public-release:")
+        self.assertLess(sign_idx, pub_idx)
+        sign_job = workflow[sign_idx:pub_idx]
+        # Both x64 and ARM64 binaries must be signed on an x64 Windows runner (never windows-11-arm).
+        self.assertIn("runs-on: windows-latest", sign_job)
+        self.assertIn("signpath/github-action-submit-signing-request@v3", sign_job)
+        self.assertIn("WINDOWS_SIGNING_REQUIRED", sign_job)
+        self.assertIn("Get-AuthenticodeSignature", sign_job)
+        self.assertIn("--require-signed", sign_job)
+        self.assertIn("needs: [prepare-release, build-unix, sign-windows]", workflow[pub_idx:])
+
 
 if __name__ == "__main__":
     unittest.main()

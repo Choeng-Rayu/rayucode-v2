@@ -12,7 +12,7 @@ RayuCode supports Windows as a first-class platform. The Windows implementation 
 | Native IPC and process lifecycle | Covered by targeted and end-to-end Windows tests |
 | `rayu update` | Supported with SHA-256 verification |
 | Release assets | x64 and ARM64 `.exe` and `.tar.gz` assets |
-| Authenticode signing | Release pipeline ready; requires the one-time Azure configuration below |
+| Authenticode signing | Release pipeline ready (`sign-windows` x64 job supporting SignPath Foundation $0 OSS and Azure Artifact Signing); requires one-time setup below |
 
 PowerShell 5.1 or later is required by the installer. The x64 build is the default for Intel and AMD Windows computers. The ARM64 build is selected automatically on ARM64 Windows.
 
@@ -76,11 +76,12 @@ After Authenticode signing is enabled, this must report `Valid`:
 Get-AuthenticodeSignature (Get-Command rayu).Source | Format-List Status,StatusMessage,SignerCertificate
 ```
 
-## Microsoft Defender and SmartScreen
+## Microsoft Defender, SmartScreen, and Smart App Control
 
-Two different Windows warnings are commonly confused:
+Three Windows security layers are commonly confused:
 
-- **Microsoft Defender SmartScreen** shows messages such as “Windows protected your PC” when a downloaded application is unsigned or has not accumulated enough publisher reputation. Authenticode signing with a trusted, timestamped certificate is the primary fix. Reputation still builds over time for a new publisher identity.
+- **Windows 11 Smart App Control (SAC)** is a kernel-level Code Integrity / WDAC policy (`ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION`, Win32 error `4551` / `0x800711C7`). When SAC is **On**, unsigned executables downloaded from the internet are hard-blocked with **no "Run anyway" button**, and `Unblock-File` cannot bypass it. Authenticode signing with a publicly trusted RSA certificate (such as SignPath Foundation's $0 OSS certificate) is required for prebuilt binaries; until signed, users on SAC-enabled PCs can build locally from source with `-BuildFromSource`.
+- **Microsoft Defender SmartScreen** shows messages such as “Windows protected your PC” when a downloaded application is unsigned or has not accumulated enough publisher reputation. Authenticode signing with a trusted, timestamped certificate is the primary fix.
 - **Microsoft Defender Antivirus** reports a named threat or suspicious behavior. Signing helps establish provenance, but a heuristic false positive must also be submitted to Microsoft with the exact signed file and SHA-256 hash.
 
 Do not tell users to disable Defender, add exclusions, or bypass a named malware detection. First verify the release URL, checksum, and Authenticode signature. If a correctly signed official build is still detected, submit it through the [Microsoft Security Intelligence file submission portal](https://www.microsoft.com/wdsi/filesubmission) as a software developer false positive.
@@ -97,27 +98,48 @@ The Windows setup is deliberately designed to avoid unnecessary suspicious behav
 
 ## Enable Authenticode signing
 
-The release workflow supports [Azure Artifact Signing](https://azure.microsoft.com/products/artifact-signing) with GitHub OIDC. This keeps the certificate private key in Microsoft's managed signing service instead of exporting it into a GitHub secret.
+The `sign-windows` job in [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on an x64 `windows-latest` runner and signs **both** `rayu-windows-x86_64.exe` and `rayu-windows-aarch64.exe` before packaging `.tar.gz`, deltas, and `SHA256SUMS`.
 
-This is a one-time owner setup and may require Azure billing and organization or identity verification:
+### Option A (Recommended, $0): SignPath Foundation (Open Source)
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org). Because SignPath Foundation's open-source certificate already has established Microsoft reputation, signed releases pass Windows 11 Smart App Control without cold-start reputation delays.
+
+1. Ensure MFA is enabled on your GitHub account and verify [CODE_SIGNING_POLICY.md](../CODE_SIGNING_POLICY.md) is pushed to `main`.
+2. Apply at [`https://signpath.org/apply`](https://signpath.org/apply) for `Choeng-Rayu/rayucode-v2` (public MIT repository).
+3. In SignPath, create project `rayucode-v2` with signing policy `release-signing` (manual approval enabled) and an Artifact Configuration (`default`) matching the GitHub Actions zip bundle of both executables:
+   ```xml
+   <?xml version="1.0" encoding="utf-8"?>
+   <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+     <zip-file>
+       <pe-file-set>
+         <include path="*.exe" />
+         <for-each>
+           <authenticode-sign />
+         </for-each>
+       </pe-file-set>
+     </zip-file>
+   </artifact-configuration>
+   ```
+4. Add these GitHub Actions settings in `Choeng-Rayu/rayucode-v2` (**Settings → Secrets and variables → Actions**):
+   - Secret: `SIGNPATH_API_TOKEN`
+   - Variable: `SIGNPATH_ORGANIZATION_ID`
+   - Optional variables (defaults shown): `SIGNPATH_PROJECT_SLUG=rayucode-v2`, `SIGNPATH_SIGNING_POLICY_SLUG=release-signing`, `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG=default`
+   - Variable: `WINDOWS_SIGNING_REQUIRED=true` (enforces fail-closed signing so misconfiguration can never publish unsigned Windows binaries)
+5. Trigger a release and approve the single signing request in SignPath (covers both x64 and ARM64 binaries at once). Confirm `Get-AuthenticodeSignature` reports `Valid` with an RFC 3161 timestamp.
+
+### Option B (Paid alternative): Azure Artifact Signing (GitHub OIDC)
+
+If eligible for [Azure Artifact Signing](https://azure.microsoft.com/products/artifact-signing) (note: individual accounts require US/Canada residency; organization accounts require a registered business in supported regions):
 
 1. Create an Artifact Signing account and a public-trust certificate profile.
-2. Create a Microsoft Entra application or managed identity with a federated credential for `Choeng-Rayu/rayucode` GitHub Actions.
-3. Grant it the **Artifact Signing Certificate Profile Signer** role on the certificate profile.
-4. Add these GitHub Actions secrets:
-   - `AZURE_CLIENT_ID`
-   - `AZURE_TENANT_ID`
-   - `AZURE_SUBSCRIPTION_ID`
-5. Add these GitHub Actions variables:
-   - `WINDOWS_SIGNING_ENDPOINT`, for example `https://eus.codesigning.azure.net/`
-   - `WINDOWS_SIGNING_ACCOUNT`
-   - `WINDOWS_SIGNING_CERTIFICATE_PROFILE`
-6. Push a test tag and confirm the `Sign and publish Windows assets` job signs both executables and that `Get-AuthenticodeSignature` returns `Valid`.
-7. Leave `WINDOWS_SIGNING_REQUIRED` unset or set it to `true`. Signing is required by default for Windows assets, so missing configuration or a signing outage omits Windows from that release while every other successful platform can still publish. Setting it to `false` is an explicit emergency override and is not suitable for an official Windows release.
+2. Create a Microsoft Entra application with a federated OIDC credential for `Choeng-Rayu/rayucode-v2` GitHub Actions and grant it the **Artifact Signing Certificate Profile Signer** role.
+3. Add GitHub Actions secrets: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` (or `AZURE_CLIENT_SECRET` if not using OIDC).
+4. Add GitHub Actions variables: `WINDOWS_SIGNING_ENDPOINT` (e.g. `https://eus.codesigning.azure.net/`), `WINDOWS_SIGNING_ACCOUNT`, `WINDOWS_SIGNING_CERTIFICATE_PROFILE`, and `WINDOWS_SIGNING_REQUIRED=true`.
+5. Trigger a release and confirm `sign-windows` signs both executables via `Azure/artifact-signing-action@v2.0.0` and `Get-AuthenticodeSignature` returns `Valid`.
 
-The workflow applies SHA-256 Authenticode signatures and RFC 3161 timestamps before packaging, checksum generation, and release upload. Both x64 and ARM64 executables are signed on a supported x64 Windows signing runner.
+The workflow applies SHA-256 Authenticode signatures and RFC 3161 timestamps before packaging, checksum generation, and release upload. Both x64 and ARM64 executables are signed on the x64 `windows-latest` `sign-windows` runner and verified with `scripts/verify_public_release.py --check-windows-pe --require-signed`.
 
-Do not describe the Defender and SmartScreen rollout as complete until signing enforcement is active and a public release has a valid signature.
+Do not describe the Defender and SmartScreen rollout as complete until signing enforcement is active (`WINDOWS_SIGNING_REQUIRED=true`) and a public release has a valid signature.
 
 ## Release acceptance checklist
 

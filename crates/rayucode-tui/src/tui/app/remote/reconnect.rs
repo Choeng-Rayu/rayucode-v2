@@ -29,6 +29,21 @@ pub(in crate::tui::app) struct RemoteRunState {
     pub last_dead_server_respawn: Option<Instant>,
 }
 
+impl RemoteRunState {
+    /// Reset per-disconnect bookkeeping after the socket accepts a connection.
+    ///
+    /// `last_dead_server_respawn` is deliberately kept. A replacement daemon
+    /// can accept the connection and then crash while building the first
+    /// History reply; clearing the throttle here turned that into a respawn
+    /// every ~1.6s, taking down every product on the shared daemon each time.
+    pub(in crate::tui::app) fn note_connected(&mut self) {
+        self.disconnect_start = None;
+        self.last_disconnect_reason = None;
+        self.reload_recovery_attempted = false;
+        self.last_reload_pid = None;
+    }
+}
+
 /// Failed attempts before a client concludes the server is gone, not restarting.
 const DEAD_SERVER_RESPAWN_MIN_ATTEMPTS: u32 = 3;
 /// Minimum spacing between replacement-server spawns from one client.
@@ -545,11 +560,7 @@ pub(in crate::tui::app) async fn connect_with_retry(
             if let Some(idx) = state.disconnect_msg_idx.take() {
                 let _ = app.remove_display_message(idx);
             }
-            state.disconnect_start = None;
-            state.last_disconnect_reason = None;
-            state.reload_recovery_attempted = false;
-            state.last_reload_pid = None;
-            state.last_dead_server_respawn = None;
+            state.note_connected();
             Ok(ConnectOutcome::Connected(remote))
         }
         Err(e) => {

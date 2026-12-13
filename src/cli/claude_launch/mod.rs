@@ -36,6 +36,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) interactive: bool,
 }
 
+pub(crate) use desktop::spawn_profile_sync as spawn_desktop_profile_sync;
+
 /// Entry point for every Claude launch flag.
 pub(crate) async fn run(args: Args) -> Result<()> {
     let Some(mode) = args.claude_launch_mode() else {

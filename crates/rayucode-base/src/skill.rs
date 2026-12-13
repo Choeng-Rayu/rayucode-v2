@@ -339,7 +339,11 @@ impl SkillRegistry {
     }
 
     fn apply_disabled_filter(&mut self) {
-        let disabled = &crate::config::Config::load().skills;
+        // Cached config: this runs on every History reply, and reparsing
+        // config.toml there was both wasted work and the deepest stack frame
+        // on that path. `Config::save` invalidates the cache, so toggling a
+        // skill still applies immediately.
+        let disabled = &crate::config::config().skills;
         if disabled.disabled.is_empty() {
             return;
         }

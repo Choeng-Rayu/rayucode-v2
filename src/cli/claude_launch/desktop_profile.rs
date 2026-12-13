@@ -79,7 +79,7 @@ pub(crate) struct Targets {
     pub third_party: Vec<ThirdParty>,
 }
 
-/// One row of the bridge's `/v1/models` catalog.
+/// One `inferenceModels` entry built from the bridge's `/v1/models` catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CatalogRow {
     pub id: String,
@@ -209,7 +209,6 @@ pub(crate) fn uses_bridge(targets: &Targets) -> bool {
 }
 
 /// [`uses_bridge`] for an explicit bridge port.
-#[allow(dead_code)]
 pub(crate) fn uses_bridge_at(targets: &Targets, port: u16) -> bool {
     targets_use_bridge(targets, port)
 }
@@ -325,7 +324,32 @@ fn write_profile(
     auto_mode: bool,
     models: &[CatalogRow],
 ) -> Result<()> {
-    let entries: Vec<Value> = models
+    let entries = inference_entries(models);
+
+    write_object(path, &mut |map| {
+        put(map, "inferenceProvider", json!("gateway"));
+        put(map, "inferenceGatewayBaseUrl", json!(base_url));
+        put(map, "inferenceGatewayApiKey", json!(api_key));
+        put(map, "inferenceGatewayAuthScheme", json!("bearer"));
+        put(map, "deploymentDisplayName", json!(PROFILE_NAME));
+        put(map, "chatTabEnabled", json!(true));
+        if entries.is_empty() {
+            map.remove("inferenceModels");
+        } else {
+            put(map, "inferenceModels", Value::Array(entries.clone()));
+        }
+        put(map, "disableDeploymentModeChooser", json!(true));
+        put(map, "coworkEgressAllowedHosts", json!(EGRESS_HOSTS));
+        put(map, "disableEssentialTelemetry", json!(true));
+        put(map, "disableNonessentialTelemetry", json!(true));
+        put(map, "autoModeEnabled", json!(auto_mode));
+        Ok(())
+    })
+}
+
+/// Profile `inferenceModels` entries for `models`, skipping blank ids.
+fn inference_entries(models: &[CatalogRow]) -> Vec<Value> {
+    models
         .iter()
         .filter_map(|row| {
             let id = row.id.trim();
@@ -347,27 +371,25 @@ fn write_profile(
             }
             Some(Value::Object(entry))
         })
-        .collect();
+        .collect()
+}
 
-    write_object(path, &mut |map| {
-        put(map, "inferenceProvider", json!("gateway"));
-        put(map, "inferenceGatewayBaseUrl", json!(base_url));
-        put(map, "inferenceGatewayApiKey", json!(api_key));
-        put(map, "inferenceGatewayAuthScheme", json!("bearer"));
-        put(map, "deploymentDisplayName", json!(PROFILE_NAME));
-        put(map, "chatTabEnabled", json!(true));
-        if entries.is_empty() {
-            map.remove("inferenceModels");
-        } else {
+/// Replace only the model list of a profile that still routes Claude Desktop
+/// through the Rayu bridge on `port`, so models the gateway adds later reach
+/// the picker without another `rayu --claude-app`. A restored or foreign
+/// profile, or an empty catalog (a failed read), is left untouched.
+pub(crate) fn sync_models(targets: &Targets, port: u16, models: &[CatalogRow]) -> Result<()> {
+    let entries = inference_entries(models);
+    if entries.is_empty() || !targets_use_bridge(targets, port) {
+        return Ok(());
+    }
+    for target in &targets.third_party {
+        patch_existing(&target.profile, &mut |map| {
             put(map, "inferenceModels", Value::Array(entries.clone()));
-        }
-        put(map, "disableDeploymentModeChooser", json!(true));
-        put(map, "coworkEgressAllowedHosts", json!(EGRESS_HOSTS));
-        put(map, "disableEssentialTelemetry", json!(true));
-        put(map, "disableNonessentialTelemetry", json!(true));
-        put(map, "autoModeEnabled", json!(auto_mode));
-        Ok(())
-    })
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn write_meta(path: &Path) -> Result<()> {

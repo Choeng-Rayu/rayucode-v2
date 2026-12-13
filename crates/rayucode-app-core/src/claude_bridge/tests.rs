@@ -275,13 +275,19 @@ impl MockUpstream {
     }
 }
 
-/// Catalog body in the REAL API-key gateway schema.
+/// Catalog body in the REAL API-key gateway schema, covering more than 5
+/// non-Claude models plus real Claude-named models.
 fn catalog_body(extra_tiers: &str) -> String {
     format!(
         r#"{{"object":"list","data":[
             {{"id":"rayu-opus-big","object":"model","owned_by":"rayu","label":"Big Opus","contextWindow":500000,"maxInputTokens":400000,"maxOutputTokens":32000,"supportsTools":true}},
             {{"id":"rayu-sonnet-mid","object":"model","owned_by":"rayu","label":"Mid Sonnet","contextWindow":200000,"maxOutputTokens":8192}},
-            {{"id":"rayu-haiku-small","object":"model","owned_by":"rayu","contextWindow":100000}}
+            {{"id":"rayu-haiku-small","object":"model","owned_by":"rayu","contextWindow":100000}},
+            {{"id":"claude-sonnet-5.5","object":"model","owned_by":"rayu","label":"Sonnet 5.5","contextWindow":200000,"maxOutputTokens":16000}},
+            {{"id":"rayu-extra-four","object":"model","owned_by":"rayu","label":"Extra Four","contextWindow":128000}},
+            {{"id":"rayu-extra-five","object":"model","owned_by":"rayu","label":"Extra Five","contextWindow":128000}},
+            {{"id":"rayu-extra-six","object":"model","owned_by":"rayu","label":"Extra Six","contextWindow":128000}},
+            {{"id":"us.anthropic.claude-opus-4-6","object":"model","owned_by":"rayu","label":"Opus 4.6","contextWindow":200000}}
         ]{extra_tiers}}}"#
     )
 }
@@ -437,7 +443,16 @@ async fn code_models_advertise_only_usable_rows_with_limits_default_and_tiers() 
         .collect();
     assert_eq!(
         ids,
-        ["rayu-opus-big", "rayu-sonnet-mid", "rayu-haiku-small"],
+        [
+            "rayu-opus-big",
+            "rayu-sonnet-mid",
+            "rayu-haiku-small",
+            "claude-sonnet-5.5",
+            "rayu-extra-four",
+            "rayu-extra-five",
+            "rayu-extra-six",
+            "us.anthropic.claude-opus-4-6",
+        ],
         "every catalog row is usable on the API-key route"
     );
     for row in rows {
@@ -455,7 +470,7 @@ async fn code_models_advertise_only_usable_rows_with_limits_default_and_tiers() 
 
     assert_eq!(body["has_more"], false);
     assert_eq!(body["first_id"], "rayu-opus-big");
-    assert_eq!(body["last_id"], "rayu-haiku-small");
+    assert_eq!(body["last_id"], "us.anthropic.claude-opus-4-6");
     // API-key default: first id that is not a cheap tier.
     assert_eq!(body["rayu_default_model"], "rayu-opus-big");
     assert_eq!(body["rayu_tiers"]["opus"], "rayu-opus-big");
@@ -472,12 +487,7 @@ async fn code_models_advertise_only_usable_rows_with_limits_default_and_tiers() 
 async fn desktop_models_use_fixed_route_ids_and_rayu_display_names() {
     let upstream = spawn_upstream(vec![fixed("200 OK", catalog_body(default_tiers()))]);
     let _env = test_env(&upstream.base_url());
-    let mut overrides = std::collections::BTreeMap::new();
-    overrides.insert(
-        "claude-sonnet-4-6".to_string(),
-        "rayu-sonnet-mid".to_string(),
-    );
-    let bridge = start_bridge(Mode::Desktop, overrides).await;
+    let bridge = start_bridge(Mode::Desktop, Default::default()).await;
 
     let body: Value = client()
         .get(bridge.url("/v1/models"))
@@ -497,21 +507,65 @@ async fn desktop_models_use_fixed_route_ids_and_rayu_display_names() {
     assert_eq!(
         ids,
         [
-            "claude-opus-5",
             "claude-sonnet-5",
+            "claude-fable-5",
+            "claude-opus-5",
             "claude-haiku-4-5-20251001",
-            "claude-sonnet-4-6"
+            "claude-sonnet-4-6",
+            "claude-sonnet-5.5",
+            "us.anthropic.claude-opus-4-6",
         ],
-        "Desktop routes follow the fixed slot order, filtered to usable ids"
+        "claude-sonnet-5 first, then the remaining 4 fixed slots, then Claude-named Rayu ids only"
     );
-    let opus = &rows[0];
-    assert_eq!(opus["display_name"], "Big Opus");
-    assert_eq!(opus["anthropic_family_tier"], "opus");
-    assert_eq!(opus["is_family_default"], true);
-    assert_eq!(opus["created_at"], "2026-07-24T00:00:00Z");
-    assert_eq!(opus["max_tokens"], 32_000);
-    assert_eq!(rows[3]["display_name"], "Mid Sonnet");
-    assert_eq!(rows[3]["is_family_default"], false);
+    for blocked in [
+        "rayu-opus-big",
+        "rayu-sonnet-mid",
+        "rayu-haiku-small",
+        "rayu-extra-four",
+        "rayu-extra-five",
+        "rayu-extra-six",
+    ] {
+        assert!(
+            !ids.contains(&blocked),
+            "non-Claude raw id {blocked} must not appear in Desktop /v1/models"
+        );
+    }
+
+    // Slot 0: default model behind claude-sonnet-5.
+    let sonnet = &rows[0];
+    assert_eq!(sonnet["display_name"], "Big Opus");
+    assert_eq!(sonnet["anthropic_family_tier"], "sonnet");
+    assert_eq!(sonnet["is_family_default"], true);
+    assert_eq!(sonnet["created_at"], "2026-06-30T00:00:00Z");
+    assert_eq!(sonnet["max_input_tokens"], 400_000);
+    assert_eq!(sonnet["max_tokens"], 32_000);
+    assert_eq!(sonnet["rayu_model"], "rayu-opus-big");
+
+    // Slot 1: first non-default non-Claude model behind claude-fable-5.
+    assert_eq!(rows[1]["display_name"], "Mid Sonnet");
+    assert_eq!(rows[1]["anthropic_family_tier"], "fable");
+    assert_eq!(rows[1]["is_family_default"], true);
+    assert_eq!(rows[1]["max_input_tokens"], 200_000);
+    assert_eq!(rows[1]["max_tokens"], 8_192);
+    assert_eq!(rows[1]["rayu_model"], "rayu-sonnet-mid");
+
+    // Slot 2: fallback label when Rayu catalog omits display label.
+    assert_eq!(rows[2]["display_name"], "rayu-haiku-small");
+    assert_eq!(rows[2]["rayu_model"], "rayu-haiku-small");
+    assert_eq!(rows[2]["max_input_tokens"], 100_000);
+    assert!(rows[2].get("max_tokens").is_none());
+
+    // Slot 4: claude-sonnet-4-6 is not a family default.
+    assert_eq!(rows[4]["display_name"], "Extra Five");
+    assert_eq!(rows[4]["rayu_model"], "rayu-extra-five");
+    assert_eq!(rows[4]["is_family_default"], false);
+
+    // Claude-named passthrough rows keep their real ids and no tier fields.
+    assert_eq!(rows[5]["display_name"], "Sonnet 5.5");
+    assert_eq!(rows[5]["max_input_tokens"], 200_000);
+    assert_eq!(rows[5]["max_tokens"], 16_000);
+    assert!(rows[5].get("anthropic_family_tier").is_none());
+    assert_eq!(rows[6]["display_name"], "Opus 4.6");
     upstream.join();
 }
 
@@ -609,15 +663,16 @@ async fn code_mode_strips_only_the_rayu_prefix() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desktop_messages_rewrite_only_the_model_field() {
     let request_body = concat!(
-        r#"{"model":"claude-sonnet-5","max_tokens":32,"stream":false,"#,
+        r#"{"model":"claude-fable-5","max_tokens":32,"stream":false,"#,
         r#""system":[{"type":"text","text":"keep me","cache_control":{"type":"ephemeral"}}],"#,
         r#""messages":[{"role":"user","content":"hello"}]}"#
     );
-    let upstream = spawn_upstream(vec![fixed("200 OK", "{\"ok\":true}")]);
+    let upstream = spawn_upstream(vec![
+        fixed("200 OK", catalog_body(default_tiers())),
+        fixed("200 OK", "{\"ok\":true}"),
+    ]);
     let _env = test_env(&upstream.base_url());
-    let mut overrides = std::collections::BTreeMap::new();
-    overrides.insert("claude-sonnet-5".to_string(), "rayu-sonnet-mid".to_string());
-    let bridge = start_bridge(Mode::Desktop, overrides).await;
+    let bridge = start_bridge(Mode::Desktop, Default::default()).await;
 
     let response = client()
         .post(bridge.url("/v1/messages"))
@@ -630,14 +685,45 @@ async fn desktop_messages_rewrite_only_the_model_field() {
     assert_eq!(response.status(), 200);
 
     let requests = upstream.join();
-    let sent = requests[0].body_json();
-    assert_eq!(sent["model"], "rayu-sonnet-mid");
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].line.starts_with("GET /v1/models "));
+    assert!(requests[1].line.starts_with("POST /anthropic/v1/messages"));
+    let sent = requests[1].body_json();
+    assert_eq!(
+        sent["model"], "rayu-sonnet-mid",
+        "claude-fable-5 maps to the first non-default non-Claude catalog model"
+    );
     // Everything else survives untouched, including cache_control.
     assert_eq!(sent["max_tokens"], 32);
     assert_eq!(sent["stream"], false);
     assert_eq!(sent["system"][0]["text"], "keep me");
     assert_eq!(sent["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(sent["messages"][0]["content"], "hello");
+}
+
+/// A Claude-named real Rayu id is forwarded byte-identical, without a catalog
+/// read: the mock gateway scripts exactly one (messages) response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_messages_pass_real_rayu_ids_through_untouched() {
+    let request_body = r#"{"model":"claude-sonnet-5.5","max_tokens":8,"messages":[]}"#;
+    let upstream = spawn_upstream(vec![fixed("200 OK", "{\"ok\":true}")]);
+    let _env = test_env(&upstream.base_url());
+    let bridge = start_bridge(Mode::Desktop, Default::default()).await;
+
+    let response = client()
+        .post(bridge.url("/v1/messages"))
+        .bearer_auth(&bridge.token)
+        .header("content-type", "application/json")
+        .body(request_body)
+        .send()
+        .await
+        .expect("desktop messages request");
+    assert_eq!(response.status(), 200);
+
+    let requests = upstream.join();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].line.starts_with("POST /anthropic/v1/messages"));
+    assert_eq!(requests[0].body, request_body.as_bytes());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -735,7 +821,7 @@ async fn two_catalog_reads_within_the_ttl_hit_the_gateway_once() {
             .expect("models request");
         assert_eq!(response.status(), 200);
         let body: Value = response.json().await.expect("models body");
-        assert_eq!(body["data"].as_array().map(Vec::len), Some(3));
+        assert_eq!(body["data"].as_array().map(Vec::len), Some(8));
     }
 
     let requests = upstream.join();
@@ -743,5 +829,312 @@ async fn two_catalog_reads_within_the_ttl_hit_the_gateway_once() {
         requests.len(),
         1,
         "a fresh shared catalog must satisfy the second /v1/models without a fetch"
+    );
+}
+
+fn catalog_model(id: &str, usable: bool) -> rayucode_provider_rayu_runtime::RayuCatalogModel {
+    rayucode_provider_rayu_runtime::RayuCatalogModel {
+        id: id.to_string(),
+        label: Some(id.to_string()),
+        description: None,
+        context_window: Some(128_000),
+        max_input_tokens: None,
+        max_output_tokens: Some(8_192),
+        credit_multiplier: None,
+        supports_reasoning: None,
+        supports_image: None,
+        supports_tools: None,
+        access_mode: None,
+        access_status: None,
+        requires_policy: None,
+        policy_version: None,
+        policy_title: None,
+        request_url: None,
+        usable,
+    }
+}
+
+fn make_catalog(
+    ids: &[(&str, bool)],
+    default_model: Option<&str>,
+) -> rayucode_provider_rayu_runtime::BridgeCatalog {
+    rayucode_provider_rayu_runtime::BridgeCatalog {
+        models: ids
+            .iter()
+            .map(|(id, usable)| catalog_model(id, *usable))
+            .collect(),
+        default_model: default_model.map(str::to_string),
+        tiers: Default::default(),
+    }
+}
+
+#[test]
+fn desktop_slot_mapping_fills_default_then_non_claude_in_catalog_order_up_to_five() {
+    let _env = test_env("http://127.0.0.1:1");
+    let bridge = Bridge::new(Mode::Desktop, 7645, "tok".to_string(), Default::default())
+        .expect("desktop bridge");
+    let catalog = make_catalog(
+        &[
+            ("deepseek-default", true),
+            ("unusable-model", false),
+            ("minimax-m4", true),
+            ("claude-sonnet-5.5", true),
+            ("glm-5.4", true),
+            ("glm-5.3-flash-cloud", true),
+            ("us.anthropic.claude-opus-4-6", true),
+            ("qwen4-max", true),
+            ("gpt-6.1-sol", true),
+            ("kimi-k3.1-pro", true),
+        ],
+        Some("deepseek-default"),
+    );
+
+    let mapping = bridge.desktop_route_mapping_sync(&catalog);
+    assert_eq!(
+        mapping.len(),
+        5,
+        "capped at the 5 fixed Desktop route slots"
+    );
+    assert_eq!(
+        mapping.get("claude-sonnet-5").map(String::as_str),
+        Some("deepseek-default")
+    );
+    assert_eq!(
+        mapping.get("claude-fable-5").map(String::as_str),
+        Some("minimax-m4")
+    );
+    assert_eq!(
+        mapping.get("claude-opus-5").map(String::as_str),
+        Some("glm-5.4")
+    );
+    assert_eq!(
+        mapping.get("claude-haiku-4-5-20251001").map(String::as_str),
+        Some("glm-5.3-flash-cloud")
+    );
+    assert_eq!(
+        mapping.get("claude-sonnet-4-6").map(String::as_str),
+        Some("qwen4-max")
+    );
+    assert!(
+        !mapping.values().any(|target| target.contains("claude")),
+        "Claude-named models must never take a slot automatically: {mapping:?}"
+    );
+    assert!(
+        !mapping
+            .values()
+            .any(|target| target == "gpt-6.1-sol" || target == "kimi-k3.1-pro"),
+        "models past the 5-slot cap are omitted: {mapping:?}"
+    );
+}
+
+#[test]
+fn desktop_slot_mapping_without_default_fills_sonnet_like_any_other_slot() {
+    let _env = test_env("http://127.0.0.1:1");
+    let bridge = Bridge::new(Mode::Desktop, 7645, "tok".to_string(), Default::default())
+        .expect("desktop bridge");
+    let catalog = make_catalog(&[("m1", true), ("m2", true), ("m3", true)], None);
+
+    let mapping = bridge.desktop_route_mapping_sync(&catalog);
+    assert_eq!(
+        mapping.get("claude-fable-5").map(String::as_str),
+        Some("m1")
+    );
+    assert_eq!(mapping.get("claude-opus-5").map(String::as_str), Some("m2"));
+    assert_eq!(
+        mapping.get("claude-sonnet-5").map(String::as_str),
+        Some("m3")
+    );
+    assert_eq!(mapping.len(), 3);
+}
+
+#[test]
+fn desktop_slot_mapping_overrides_win_and_invalid_entries_are_ignored() {
+    let _env = test_env("http://127.0.0.1:1");
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert("claude-opus-5".to_string(), "kimi-k2.7".to_string());
+    overrides.insert("not-a-slot".to_string(), "minimax-m4".to_string());
+    overrides.insert("claude-fable-5".to_string(), "missing-model".to_string());
+    overrides.insert(
+        "claude-sonnet-4-6".to_string(),
+        "unusable-model".to_string(),
+    );
+    let bridge =
+        Bridge::new(Mode::Desktop, 7645, "tok".to_string(), overrides).expect("desktop bridge");
+    let catalog = make_catalog(
+        &[
+            ("deepseek-default", true),
+            ("unusable-model", false),
+            ("minimax-m4", true),
+            ("glm-5.4", true),
+            ("qwen4-max", true),
+            ("kimi-k2.7", true),
+        ],
+        Some("deepseek-default"),
+    );
+
+    let mapping = bridge.desktop_route_mapping_sync(&catalog);
+    assert_eq!(
+        mapping.get("claude-sonnet-5").map(String::as_str),
+        Some("deepseek-default")
+    );
+    assert_eq!(
+        mapping.get("claude-opus-5").map(String::as_str),
+        Some("kimi-k2.7"),
+        "valid override must win"
+    );
+    assert_eq!(
+        mapping.get("claude-fable-5").map(String::as_str),
+        Some("minimax-m4"),
+        "invalid override target must be ignored so the slot fills normally"
+    );
+    assert_eq!(
+        mapping.get("claude-haiku-4-5-20251001").map(String::as_str),
+        Some("glm-5.4")
+    );
+    assert_eq!(
+        mapping.get("claude-sonnet-4-6").map(String::as_str),
+        Some("qwen4-max"),
+        "unusable override target must be ignored"
+    );
+    assert!(
+        !mapping.contains_key("not-a-slot"),
+        "non-slot override key must be ignored"
+    );
+}
+
+#[test]
+fn desktop_slot_mapping_sticky_persists_across_reorders_and_refills_disappeared_targets() {
+    let env = test_env("http://127.0.0.1:1");
+    let sticky_path = env._config.path().join("claude-desktop-routes.json");
+
+    let initial_catalog = make_catalog(
+        &[
+            ("default-a", true),
+            ("m1", true),
+            ("m2", true),
+            ("m3", true),
+            ("m4", true),
+            ("m5", true),
+        ],
+        Some("default-a"),
+    );
+
+    let bridge1 =
+        Bridge::new(Mode::Desktop, 7645, "tok".to_string(), Default::default()).expect("bridge 1");
+    let first = bridge1.desktop_route_mapping_sync(&initial_catalog);
+    assert_eq!(
+        first.get("claude-sonnet-5").map(String::as_str),
+        Some("default-a")
+    );
+    assert_eq!(first.get("claude-fable-5").map(String::as_str), Some("m1"));
+    assert_eq!(first.get("claude-opus-5").map(String::as_str), Some("m2"));
+    assert_eq!(
+        first.get("claude-haiku-4-5-20251001").map(String::as_str),
+        Some("m3")
+    );
+    assert_eq!(
+        first.get("claude-sonnet-4-6").map(String::as_str),
+        Some("m4")
+    );
+
+    // Persisted JSON has version 1 and excludes claude-sonnet-5.
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sticky_path).expect("sticky file"))
+            .expect("sticky json");
+    assert_eq!(persisted["version"], 1);
+    assert!(persisted["routes"].get("claude-sonnet-5").is_none());
+    assert_eq!(persisted["routes"]["claude-fable-5"], "m1");
+    assert_eq!(persisted["routes"]["claude-opus-5"], "m2");
+
+    // Reload into a fresh Bridge: reorder catalog, prepend new model, and change default.
+    let reordered_catalog = make_catalog(
+        &[
+            ("default-b", true),
+            ("new-top", true),
+            ("m4", true),
+            ("m3", true),
+            ("m2", true),
+            ("m1", true),
+        ],
+        Some("default-b"),
+    );
+    let bridge2 =
+        Bridge::new(Mode::Desktop, 7645, "tok".to_string(), Default::default()).expect("bridge 2");
+    let after_reorder = bridge2.desktop_route_mapping_sync(&reordered_catalog);
+    assert_eq!(
+        after_reorder.get("claude-sonnet-5").map(String::as_str),
+        Some("default-b"),
+        "claude-sonnet-5 always follows the account default"
+    );
+    assert_eq!(
+        after_reorder.get("claude-fable-5").map(String::as_str),
+        Some("m1")
+    );
+    assert_eq!(
+        after_reorder.get("claude-opus-5").map(String::as_str),
+        Some("m2")
+    );
+    assert_eq!(
+        after_reorder
+            .get("claude-haiku-4-5-20251001")
+            .map(String::as_str),
+        Some("m3")
+    );
+    assert_eq!(
+        after_reorder.get("claude-sonnet-4-6").map(String::as_str),
+        Some("m4")
+    );
+
+    // When m2 disappears, only claude-opus-5 refills from the top unused non-Claude candidate.
+    let removed_catalog = make_catalog(
+        &[
+            ("default-b", true),
+            ("new-top", true),
+            ("m4", true),
+            ("m3", true),
+            ("m1", true),
+        ],
+        Some("default-b"),
+    );
+    let after_removal = bridge2.desktop_route_mapping_sync(&removed_catalog);
+    assert_eq!(
+        after_removal.get("claude-fable-5").map(String::as_str),
+        Some("m1")
+    );
+    assert_eq!(
+        after_removal.get("claude-opus-5").map(String::as_str),
+        Some("new-top"),
+        "vacated slot refills with the first unused non-Claude model"
+    );
+    assert_eq!(
+        after_removal
+            .get("claude-haiku-4-5-20251001")
+            .map(String::as_str),
+        Some("m3")
+    );
+    assert_eq!(
+        after_removal.get("claude-sonnet-4-6").map(String::as_str),
+        Some("m4")
+    );
+
+    let updated: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sticky_path).expect("sticky file"))
+            .expect("sticky json");
+    assert_eq!(updated["routes"]["claude-opus-5"], "new-top");
+
+    // A transient empty catalog must not wipe persisted sticky assignments.
+    let empty_catalog = make_catalog(&[], None);
+    assert!(
+        bridge2
+            .desktop_route_mapping_sync(&empty_catalog)
+            .is_empty()
+    );
+    let still_persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sticky_path).expect("sticky file"))
+            .expect("sticky json");
+    assert_eq!(still_persisted["routes"]["claude-opus-5"], "new-top");
+    assert_eq!(
+        bridge2.sticky_slot_target("claude-opus-5").as_deref(),
+        Some("new-top")
     );
 }

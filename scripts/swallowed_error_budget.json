@@ -1,9 +1,9 @@
 {
-  "total": 4189,
+  "total": 4188,
   "totals_by_pattern": {
     "dot_ok": 1664,
     "let_underscore": 1537,
-    "unwrap_or_default": 988
+    "unwrap_or_default": 987
   },
   "tracked_files": {
     "crates/rayucode-agent-runtime/src/lib.rs": {
@@ -2899,7 +2899,7 @@
     "src/cli/claude_launch/desktop.rs": {
       "dot_ok": 2,
       "let_underscore": 0,
-      "unwrap_or_default": 1
+      "unwrap_or_default": 0
     },
     "src/cli/claude_launch/desktop_profile.rs": {
       "dot_ok": 3,
