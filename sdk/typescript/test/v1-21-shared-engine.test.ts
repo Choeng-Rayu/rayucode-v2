@@ -41,6 +41,9 @@ test("shared socket resolvers ignore RAYU_PRODUCT and honor explicit overrides",
     assert.equal(sharedApiSocketPath(), path.join("/run/user/1000", "rayu-api.sock"));
     assert.equal(sharedLegacySocketPath(), path.join("/run/user/1000", "rayu.sock"));
 
+    process.env.RAYU_RUNTIME_DIR = "";
+    assert.equal(sharedRuntimeDir(), "/run/user/1000");
+
     process.env.RAYU_RUNTIME_DIR = "/custom-runtime";
     assert.equal(sharedRuntimeDir(), "/custom-runtime");
     assert.equal(sharedApiSocketPath(), path.join("/custom-runtime", "rayu-api.sock"));

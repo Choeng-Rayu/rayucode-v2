@@ -114,9 +114,7 @@ export function transportEndpoint(socketPath: string): string {
  * verbatim.
  */
 export function sharedRuntimeDir(): string {
-  const explicit = process.env.RAYU_RUNTIME_DIR;
-  if (explicit) return explicit;
-  return baseRuntimeDir();
+  return runtimeDir("cli");
 }
 
 /**

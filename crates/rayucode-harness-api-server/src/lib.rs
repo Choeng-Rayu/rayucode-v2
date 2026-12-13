@@ -181,19 +181,18 @@ async fn daemon_capabilities(socket: &std::path::Path) -> Option<Vec<String>> {
 /// Reuses a fresh cached snapshot for the same socket identity without dialing
 /// a redundant disposable connection. Falls back to a stale snapshot for the
 /// same socket identity if a refresh probe times out while the daemon is busy.
-async fn daemon_capabilities_for_hello(socket: &std::path::Path) -> Vec<String> {
+async fn daemon_capabilities_for_hello(socket: &std::path::Path) -> Option<Vec<String>> {
     let current_id = socket_identity(socket);
     let cached = cached_daemon_capabilities_entry(socket)
         .filter(|entry| entry.identity.is_some() && entry.identity == current_id);
     if let Some(ref entry) = cached
         && entry.fetched_at.elapsed() < DAEMON_CAPS_TTL
     {
-        return entry.caps.clone();
+        return Some(entry.caps.clone());
     }
     daemon_capabilities(socket)
         .await
         .or_else(|| cached.map(|entry| entry.caps))
-        .unwrap_or_default()
 }
 
 #[derive(Clone, Default)]
@@ -1399,6 +1398,29 @@ where
         .with_context(|| format!("connect legacy socket {}", legacy_socket.display()))?;
     let daemon_connected = hello_at.elapsed();
     let daemon_caps = daemon_capabilities_for_hello(&legacy_socket).await;
+    let process_product = rayucode_base::product::Product::current();
+    if daemon_caps.is_none()
+        && upgrade_controller.is_some()
+        && requested_product.is_some_and(|product| product != process_product)
+    {
+        // A failed probe is inconclusive. Advertising the process product here
+        // would send a reconnecting GUI to its legacy isolated daemon.
+        let frame = ServerFrame::reply(
+            reply_to,
+            ApiEvent::Error {
+                code: ErrorCode::Busy,
+                message:
+                    "The Rayu daemon did not answer its capability probe. Retry the connection."
+                        .into(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
+            },
+        );
+        write_json_line(&mut write_half, &frame).await?;
+        return Ok(());
+    }
+    let daemon_caps = daemon_caps.unwrap_or_default();
     timing::log(&format!(
         "hello client={client_name} first_frame={:.1}ms daemon_connect={:.1}ms daemon_caps={:.1}ms",
         timing::ms(pending.connection_age() - hello_at.elapsed()),
@@ -1430,9 +1452,9 @@ where
         .iter()
         .any(|cap| cap == rayucode_harness_api::MULTI_PRODUCT_SESSIONS_CAPABILITY);
     let effective_product = if shared_daemon_supported {
-        requested_product.unwrap_or_else(rayucode_base::product::Product::current)
+        requested_product.unwrap_or(process_product)
     } else {
-        rayucode_base::product::Product::current()
+        process_product
     };
     let upgrade_runtime_supported = upgrade_controller.is_some() && shared_daemon_supported;
     let model_route_presentation = rayucode_harness_api::MODEL_ROUTE_PRESENTATION_CAPABILITY;
@@ -2046,6 +2068,61 @@ mod public_acceptance_tests {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::{UnixListener, UnixStream};
 
+    #[tokio::test]
+    async fn local_product_handshake_distinguishes_unready_daemon_from_legacy_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (upgrade_tx, _upgrade_rx) = tokio::sync::mpsc::channel(1);
+        let controller = std::sync::Arc::new(BridgeUpgradeController::new(upgrade_tx));
+        let (config_tx, _) = tokio::sync::broadcast::channel(4);
+        let product = if rayucode_base::product::Product::current().as_str() == "desktop" {
+            "vscode"
+        } else {
+            "desktop"
+        };
+
+        for legacy in [false, true] {
+            let (client, bridge) = tokio::io::duplex(4096);
+            let (br, bw) = tokio::io::split(bridge);
+            let task = tokio::spawn(run_bridge_stream_inner(
+                br,
+                bw,
+                path.clone(),
+                config_tx.clone(),
+                Some(controller.clone()),
+                DEFAULT_HELLO_HANDSHAKE_TIMEOUT,
+            ));
+            let (cr, mut cw) = tokio::io::split(client);
+            write_json_line(
+                &mut cw,
+                &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"product":product}),
+            ).await.unwrap();
+            let (_native, _) = listener.accept().await.unwrap();
+            let (probe, _) = listener.accept().await.unwrap();
+            let mut probe = BufReader::new(probe);
+            let mut ping = String::new();
+            probe.read_line(&mut ping).await.unwrap();
+            if legacy {
+                write_json_line(probe.get_mut(), &json!({"type":"pong","id":0}))
+                    .await
+                    .unwrap();
+            }
+            drop(probe);
+
+            let mut reader = BufReader::new(cr).lines();
+            let line = reader.next_line().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if legacy {
+                assert_eq!(reply["ev"], "hello_ok");
+            } else {
+                assert_eq!(reply["ev"], "error");
+                assert_eq!(reply["code"], "busy");
+            }
+            task.abort();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn stdio_stream_handshake_ping_and_eof() {
         let path = std::env::temp_dir().join(format!(
@@ -2645,7 +2722,7 @@ mod fragmented_reply_tests {
 
         // Direct probe reports None on timeout while hello reuses the cached snapshot.
         let second = daemon_capabilities_for_hello(&path).await;
-        assert_eq!(second, first);
+        assert_eq!(second, Some(first));
 
         server_task.abort();
         let _ = std::fs::remove_file(path);
@@ -2689,7 +2766,11 @@ mod fragmented_reply_tests {
         });
 
         let first = daemon_capabilities_for_hello(&path).await;
-        assert!(first.iter().any(|c| c == "persistent_control_stream"));
+        assert!(
+            first
+                .as_ref()
+                .is_some_and(|caps| caps.iter().any(|c| c == "persistent_control_stream"))
+        );
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Fresh cache hit must NOT dial a second connection and must be sub-50ms.
@@ -2726,7 +2807,7 @@ mod fragmented_reply_tests {
         });
 
         let third = daemon_capabilities_for_hello(&path).await;
-        assert_eq!(third, vec!["runtime_commands".to_string()]);
+        assert_eq!(third, Some(vec!["runtime_commands".to_string()]));
         server_task2.await.unwrap();
         let _ = std::fs::remove_file(path);
     }

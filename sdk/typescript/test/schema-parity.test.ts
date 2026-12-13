@@ -113,13 +113,18 @@ test("v1.21 shared-engine fields match the Rust schema", () => {
   assert.match(typescript, /ev:\s*"upgrade_runtime_result"[\s\S]*?status:\s*string/);
 });
 
-test("socket path rules match the Rust resolver", async () => {
+test("socket path rules match the Rust resolver", () => {
   const source = fs.readFileSync(path.join(rustCrate, "sockets.rs"), "utf8");
-  for (const key of ["RAYU_RUNTIME_DIR", "XDG_RUNTIME_DIR", "RAYU_API_SOCKET", "RAYU_SOCKET"]) {
-    assert.ok(source.includes(key), `${key} missing from Rust resolver`);
-  }
+  const storage = fs.readFileSync(path.resolve(rustCrate, "../../rayucode-storage/src/lib.rs"), "utf8");
   const sdk = fs.readFileSync(path.resolve(here, "../src/sockets.ts"), "utf8");
-  for (const key of ["RAYU_RUNTIME_DIR", "XDG_RUNTIME_DIR", "RAYU_API_SOCKET", "RAYU_SOCKET"]) {
+  assert.match(source, /runtime_dir_path as runtime_dir/);
+  assert.match(source, /shared_runtime_dir_path as shared_runtime_dir/);
+  for (const key of ["RAYU_RUNTIME_DIR", "XDG_RUNTIME_DIR"]) {
+    assert.ok(storage.includes(key), `${key} missing from Rust runtime directory resolver`);
+    assert.ok(sdk.includes(key), `${key} missing from SDK resolver`);
+  }
+  for (const key of ["RAYU_API_SOCKET", "RAYU_SOCKET"]) {
+    assert.ok(source.includes(key), `${key} missing from Rust socket resolver`);
     assert.ok(sdk.includes(key), `${key} missing from SDK resolver`);
   }
   assert.ok(source.includes("rayu-api.sock") && sdk.includes("rayu-api.sock"));

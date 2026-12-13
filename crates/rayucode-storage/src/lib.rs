@@ -1,4 +1,5 @@
 use anyhow::Result;
+use rayucode_core::product::Product;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io::Write;
@@ -109,7 +110,7 @@ pub(crate) fn test_rayu_home_lock() -> std::sync::MutexGuard<'static, ()> {
 /// - macOS: `$TMPDIR` (per-user, e.g. `/var/folders/xx/.../T/`)
 /// - Fallback: `std::env::temp_dir()`
 ///
-/// Can be overridden with `$RAYU_RUNTIME_DIR`, which is used verbatim.
+/// A nonempty `$RAYU_RUNTIME_DIR` overrides the platform directory verbatim.
 ///
 /// Without an override the directory is scoped to the running product
 /// ([`rayucode_core::product::Product::current`]): the CLI keeps the
@@ -117,15 +118,31 @@ pub(crate) fn test_rayu_home_lock() -> std::sync::MutexGuard<'static, ()> {
 /// subdirectory (`rayu-vscode/`, `rayu-desktop/`). That gives each product
 /// its own daemon and sockets while all of them share `~/.rayu`.
 pub fn runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
-        return PathBuf::from(dir);
+    product_runtime_dir(Product::current(), true)
+}
+
+/// Resolve the current product's runtime directory without creating it.
+pub fn runtime_dir_path() -> PathBuf {
+    product_runtime_dir(Product::current(), false)
+}
+
+/// Resolve the shared runtime directory without creating it or using `RAYU_PRODUCT`.
+pub fn shared_runtime_dir_path() -> PathBuf {
+    product_runtime_dir(Product::Cli, false)
+}
+
+fn product_runtime_dir(product: Product, create: bool) -> PathBuf {
+    if let Some(dir) = std::env::var_os("RAYU_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+        return dir.into();
     }
-    let base = base_runtime_dir();
-    match rayucode_core::product::Product::current().runtime_subdir() {
+    let base = resolve_base_runtime_dir(create);
+    match product.runtime_subdir() {
         None => base,
         Some(subdir) => {
             let dir = base.join(subdir);
-            ensure_private_runtime_dir(&dir);
+            if create {
+                ensure_private_runtime_dir(&dir);
+            }
             dir
         }
     }
@@ -133,17 +150,18 @@ pub fn runtime_dir() -> PathBuf {
 
 /// The platform runtime directory before product scoping.
 pub fn base_runtime_dir() -> PathBuf {
+    resolve_base_runtime_dir(true)
+}
+
+fn resolve_base_runtime_dir(create: bool) -> PathBuf {
     if let Some(dir) = session_runtime_dir() {
         return dir;
     }
     let dir = fallback_runtime_dir();
-    ensure_private_runtime_dir(&dir);
+    if create {
+        ensure_private_runtime_dir(&dir);
+    }
     dir
-}
-
-/// Resolve the same base directory without creating anything when dialing a socket.
-pub fn base_runtime_dir_path() -> PathBuf {
-    session_runtime_dir().unwrap_or_else(fallback_runtime_dir)
 }
 
 fn session_runtime_dir() -> Option<PathBuf> {
