@@ -141,6 +141,9 @@ const PROFILE_SYNC_DELAY: Duration = Duration::from_secs(30);
 /// adds later shows up without re-running `rayu --claude-app`. Does nothing on
 /// Linux, when the bridge is disabled, or while Desktop uses another profile.
 pub(crate) fn spawn_profile_sync() {
+    if crate::product::Product::current() != crate::product::Product::Cli {
+        return;
+    }
     let os = Os::current();
     if ensure_supported(os).is_err() || !crate::config::config().claude_bridge.enabled {
         return;

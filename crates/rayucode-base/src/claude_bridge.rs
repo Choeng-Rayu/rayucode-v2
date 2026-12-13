@@ -24,6 +24,10 @@ pub const HEALTH_PATH: &str = "/_rayu/claude-bridge/health";
 /// Header marking a response as coming from the Rayu Claude bridge.
 pub const HEALTH_HEADER: &str = "x-rayu-claude-bridge";
 
+/// Header advertising which Rayu product credential scope (`cli`, `vscode`, or
+/// `desktop`) the bridge listener reads from.
+pub const HEALTH_PRODUCT_HEADER: &str = "x-rayu-claude-bridge-product";
+
 const HEALTH_HEADER_VALUE: &str = "1";
 
 const TOKEN_FILE: &str = "claude-bridge.token";
@@ -128,11 +132,28 @@ pub fn desktop_base_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// Verify that `base_url` is served by a Rayu Claude bridge.
+/// Verify that `base_url` is served by a Rayu Claude bridge matching the
+/// current process's product credential scope.
 ///
 /// Proxies are disabled: a localhost health check must never travel through an
 /// `HTTP_PROXY` that would answer for the loopback port.
 pub async fn probe(base_url: &str, timeout: Duration) -> Result<()> {
+    probe_for_product(
+        base_url,
+        timeout,
+        rayucode_core::product::Product::current(),
+    )
+    .await
+}
+
+/// Verify that `base_url` is served by a Rayu Claude bridge whose advertised
+/// credential scope matches `expected` (when the bridge advertises one; older
+/// bridges without [`HEALTH_PRODUCT_HEADER`] remain accepted).
+pub async fn probe_for_product(
+    base_url: &str,
+    timeout: Duration,
+    expected: rayucode_core::product::Product,
+) -> Result<()> {
     let url = format!("{}{HEALTH_PATH}", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -145,23 +166,38 @@ pub async fn probe(base_url: &str, timeout: Duration) -> Result<()> {
         .await
         .context("connect to Claude bridge")?;
     let served_by_bridge = response.status() == reqwest::StatusCode::NO_CONTENT
-        && response
-            .headers()
-            .get(HEALTH_HEADER)
-            .and_then(|value| value.to_str().ok())
-            == Some(HEALTH_HEADER_VALUE);
+        && header_str(response.headers(), HEALTH_HEADER) == Some(HEALTH_HEADER_VALUE);
     if !served_by_bridge {
-        let authority = reqwest::Url::parse(&url)
-            .ok()
-            .and_then(|parsed| {
-                parsed
-                    .host_str()
-                    .map(|host| format!("{host}:{}", parsed.port_or_known_default().unwrap_or(0)))
-            })
-            .unwrap_or_else(|| base_url.to_string());
+        let authority = authority_of(&url, base_url);
         bail!("another service is using {authority}");
     }
+    if let Some(advertised) = header_str(response.headers(), HEALTH_PRODUCT_HEADER)
+        .and_then(rayucode_core::product::Product::parse)
+        && advertised != expected
+    {
+        let authority = authority_of(&url, base_url);
+        bail!(
+            "another Rayu daemon (product={}) is using {authority}, but this command expects product={}",
+            advertised.as_str(),
+            expected.as_str()
+        );
+    }
     Ok(())
+}
+
+fn header_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn authority_of(url: &str, fallback: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .host_str()
+                .map(|host| format!("{host}:{}", parsed.port_or_known_default().unwrap_or(0)))
+        })
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// One fixed Claude Desktop route slot.
@@ -367,6 +403,53 @@ mod tests {
         );
         assert!(error.to_string().contains(&addr.to_string()), "{error}");
         server.join().expect("mock service thread");
+    }
+
+    #[tokio::test]
+    async fn probe_for_product_accepts_matching_and_rejects_mismatched_product() {
+        use rayucode_core::product::Product;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for product in ["cli", "vscode"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 204 No Content\r\n{HEALTH_HEADER}: 1\r\n{HEALTH_PRODUCT_HEADER}: {product}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        probe_for_product(
+            &format!("http://{addr}"),
+            Duration::from_secs(2),
+            Product::Cli,
+        )
+        .await
+        .expect("matching product header must pass");
+
+        let error = probe_for_product(
+            &format!("http://{addr}"),
+            Duration::from_secs(2),
+            Product::Cli,
+        )
+        .await
+        .expect_err("mismatched product header must be rejected");
+        assert!(
+            error.to_string().contains("product=vscode"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("product=cli"),
+            "unexpected error: {error}"
+        );
+
+        server.join().expect("mock bridge thread");
     }
 
     #[test]
