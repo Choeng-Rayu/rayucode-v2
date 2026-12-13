@@ -82,6 +82,7 @@ async fn auth_model_first_prompt_e2e_state_space_is_bounded_by_selection_source(
             None,
             Some(auth),
             false,
+            rayucode_core::product::Product::current(),
             &provider,
             &provider,
             &sessions,

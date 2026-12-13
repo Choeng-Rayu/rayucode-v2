@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(clippy::await_holding_lock))]
 
 use super::client_state::{handle_get_history, send_resume_todos, spawn_model_prefetch_update};
+use super::client_writer::write_direct_event;
 use super::swarm::notify_owner_of_unrestored_idle_workers;
 use super::{
     ClientConnectionInfo, ClientDebugState, FileTouchService, SessionInterruptQueues, SwarmEvent,
@@ -533,7 +534,7 @@ fn log_ignored_subscribe_working_dir(session_id: &str, current: &str, reported: 
     ));
 }
 
-fn apply_or_defer_subscribe_working_dir(
+pub(super) fn apply_or_defer_subscribe_working_dir(
     agent: &Arc<Mutex<Agent>>,
     working_dir: &str,
     session_id: &str,
@@ -591,7 +592,7 @@ fn apply_or_defer_subscribe_working_dir(
     });
 }
 
-fn apply_or_defer_subscribe_selfdev(agent: &Arc<Mutex<Agent>>, session_id: &str) {
+pub(super) fn apply_or_defer_subscribe_selfdev(agent: &Arc<Mutex<Agent>>, session_id: &str) {
     if let Ok(mut agent_guard) = agent.try_lock() {
         if !agent_guard.is_canary() {
             agent_guard.set_canary("self-dev");
@@ -1288,6 +1289,8 @@ async fn claim_live_target_agent(
     Some(target)
 }
 
+pub(super) type SwitchCommitHook = Box<dyn FnOnce(&str) + Send>;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_resume_session(
     id: u64,
@@ -1407,7 +1410,7 @@ pub(super) async fn handle_resume_session_with_switch_hook(
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
     supports_pdf_panels: bool,
     supports_turn_identity: bool,
-    mut on_switch_commit: Option<Box<dyn FnOnce(&str) + Send>>,
+    mut on_switch_commit: Option<SwitchCommitHook>,
 ) -> Result<Arc<Mutex<Agent>>> {
     let resume_start = Instant::now();
     let incoming_client_instance_id = client_instance_id.map(str::to_string);
@@ -1454,14 +1457,21 @@ pub(super) async fn handle_resume_session_with_switch_hook(
         drop(resume_guard);
         let old_session_id = client_session_id.clone();
 
-        let conflicting_live_client = {
+        let (incoming_product, conflicting_live_client) = {
             let connections = client_connections.read().await;
-            connections
+            let incoming_product = connections
+                .get(client_connection_id)
+                .map(|info| info.product)
+                .unwrap_or_else(rayucode_core::product::Product::current);
+            let conflict = connections
                 .values()
                 .find(|info| {
-                    info.client_id != client_connection_id && info.session_id == session_id
+                    info.client_id != client_connection_id
+                        && info.session_id == session_id
+                        && !info.is_transient_observer
                 })
-                .cloned()
+                .cloned();
+            (incoming_product, conflict)
         };
         let live_target_busy = live_target_agent.try_lock().is_err();
         crate::logging::info(&format!(
@@ -1510,8 +1520,15 @@ pub(super) async fn handle_resume_session_with_switch_hook(
                 .zip(existing_instance_id)
                 .map(|(incoming, existing)| incoming != existing)
                 .unwrap_or(false);
-            let can_take_over_live_session =
-                allow_session_takeover && client_has_local_history && !distinct_client_instances;
+            // Multi-UI mirroring: two distinct products (e.g. CLI + Desktop or
+            // Desktop + VS Code) coexist on the same live Agent and NEVER
+            // supersede or disconnect each other. Takeover is restricted to a
+            // reconnect from the same product.
+            let same_product = conflict.product == incoming_product;
+            let can_take_over_live_session = same_product
+                && allow_session_takeover
+                && client_has_local_history
+                && !distinct_client_instances;
 
             if can_take_over_live_session {
                 let (disconnect_tx, debug_client_id, transferred_processing, transferred_tool_name) = {
@@ -1575,6 +1592,20 @@ pub(super) async fn handle_resume_session_with_switch_hook(
             client_event_tx.clone(),
         )
         .await;
+        super::session_connections::sync_session_active_products_marker(
+            &session_id,
+            client_connections,
+            swarm_members,
+        )
+        .await;
+        if old_session_id != session_id {
+            super::session_connections::sync_session_active_products_marker(
+                &old_session_id,
+                client_connections,
+                swarm_members,
+            )
+            .await;
+        }
 
         let is_canary = live_target_agent
             .try_lock()
@@ -1672,12 +1703,51 @@ pub(super) async fn handle_resume_session_with_switch_hook(
         return Ok(Arc::clone(live_target_agent));
     }
 
-    let conflicting_live_client = {
+    // Another daemon process (e.g. a legacy pre-v1.21 product-isolated daemon)
+    // is running this session from the shared ~/.rayu store. Loading a second
+    // in-memory copy in a different PID would corrupt the transcript on save,
+    // so refuse only when a foreign PID owns the session. Intra-daemon multi-UI
+    // attaches are handled on the shared live Agent above.
+    if let Some((owner, _owner_pid)) = crate::storage::session_owned_by_other_daemon(&session_id) {
+        drop(resume_guard);
+        let _ = write_direct_event(
+            writer,
+            &ServerEvent::Error {
+                id,
+                message: format!(
+                    "Session '{session_id}' is open in RayuCode {owner}. Close it there to continue it here."
+                ),
+                retry_after_secs: None,
+            },
+        )
+        .await;
+        crate::logging::event_warn(
+            "SESSION_LIFECYCLE",
+            vec![
+                ("phase", "resume_rejected_other_product".to_string()),
+                ("request_id", id.to_string()),
+                ("target_session_id", session_id.clone()),
+                ("owner_product", owner.as_str().to_string()),
+            ],
+        );
+        return Ok(Arc::clone(agent));
+    }
+
+    let (incoming_product, conflicting_live_client) = {
         let connections = client_connections.read().await;
-        connections
+        let incoming_product = connections
+            .get(client_connection_id)
+            .map(|info| info.product)
+            .unwrap_or_else(rayucode_core::product::Product::current);
+        let conflict = connections
             .values()
-            .find(|info| info.client_id != client_connection_id && info.session_id == session_id)
-            .cloned()
+            .find(|info| {
+                info.client_id != client_connection_id
+                    && info.session_id == session_id
+                    && !info.is_transient_observer
+            })
+            .cloned();
+        (incoming_product, conflict)
     };
 
     if let Some(conflict) = conflicting_live_client {
@@ -1691,7 +1761,9 @@ pub(super) async fn handle_resume_session_with_switch_hook(
             .zip(existing_instance_id)
             .map(|(incoming, existing)| incoming != existing)
             .unwrap_or(false);
-        let can_take_over_live_session = allow_session_takeover
+        let same_product = conflict.product == incoming_product;
+        let can_take_over_live_session = same_product
+            && allow_session_takeover
             && (same_client_instance || (client_has_local_history && !distinct_client_instances));
 
         crate::logging::info(&format!(
@@ -2054,6 +2126,20 @@ pub(super) async fn handle_resume_session_with_switch_hook(
                 client_event_tx.clone(),
             )
             .await;
+            super::session_connections::sync_session_active_products_marker(
+                &session_id,
+                client_connections,
+                swarm_members,
+            )
+            .await;
+            if old_session_id != session_id {
+                super::session_connections::sync_session_active_products_marker(
+                    &old_session_id,
+                    client_connections,
+                    swarm_members,
+                )
+                .await;
+            }
             lap("event_sender");
 
             // The runtime and attachment bookkeeping are now published. Do not

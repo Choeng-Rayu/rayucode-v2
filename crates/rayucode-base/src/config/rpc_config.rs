@@ -122,11 +122,8 @@ const TRANSPORT_OPTIONS: &[(&str, &str)] = &[
     ("https", "HTTPS"),
 ];
 
-const COMPRESSION_OPTIONS: &[(&str, &str)] = &[
-    ("auto", "Auto"),
-    ("always", "Always"),
-    ("off", "Off"),
-];
+const COMPRESSION_OPTIONS: &[(&str, &str)] =
+    &[("auto", "Auto"), ("always", "Always"), ("off", "Off")];
 
 const COMPACTION_MODE_OPTIONS: &[(&str, &str)] = &[
     ("reactive", "Reactive"),
@@ -662,6 +659,51 @@ fn field_specs() -> &'static [FieldSpec] {
                 read_fn: |c| json!(c.features.auto_poke),
             },
             FieldSpec {
+                key: "features.todo_gate_digest",
+                section: "features",
+                field: "todo_gate_digest",
+                label: "Todo Gate Digest Summary",
+                description: "Emit structured todo completion digests at turn checkpoints.",
+                kind: RpcConfigFieldKind::Boolean,
+                options: None,
+                nullable: false,
+                int_bounds: None,
+                float_bounds: None,
+                apply_mode: RpcConfigApplyMode::Immediate,
+                default_fn: || json!(false),
+                read_fn: |c| json!(c.features.todo_gate_digest),
+            },
+            FieldSpec {
+                key: "features.todo_gate_diagnostics",
+                section: "features",
+                field: "todo_gate_diagnostics",
+                label: "Todo Gate Diagnostics Verification",
+                description: "Show diagnostic gate findings in todo completion reports.",
+                kind: RpcConfigFieldKind::Boolean,
+                options: None,
+                nullable: false,
+                int_bounds: None,
+                float_bounds: None,
+                apply_mode: RpcConfigApplyMode::Immediate,
+                default_fn: || json!(false),
+                read_fn: |c| json!(c.features.todo_gate_diagnostics),
+            },
+            FieldSpec {
+                key: "features.persist_memory_injections",
+                section: "features",
+                field: "persist_memory_injections",
+                label: "Persist Memory Injections",
+                description: "Persist auto-recalled memory blocks in session history for warm prompt cache prefixes.",
+                kind: RpcConfigFieldKind::Boolean,
+                options: None,
+                nullable: false,
+                int_bounds: None,
+                float_bounds: None,
+                apply_mode: RpcConfigApplyMode::NextTurn,
+                default_fn: || json!(false),
+                read_fn: |c| json!(c.features.persist_memory_injections),
+            },
+            FieldSpec {
                 key: "features.kv_cache_miss_notices",
                 section: "features",
                 field: "kv_cache_miss_notices",
@@ -1140,13 +1182,12 @@ fn build_snapshot(cfg: &Config, path: String, sections: Vec<String>) -> ConfigSn
             continue;
         }
         values.insert(spec.key.to_string(), (spec.read_fn)(cfg));
-        let apply_mode = if change_report::liveness_for_key(spec.key)
-            == change_report::Liveness::NeedsRestart
-        {
-            RpcConfigApplyMode::RestartRequired
-        } else {
-            spec.apply_mode
-        };
+        let apply_mode =
+            if change_report::liveness_for_key(spec.key) == change_report::Liveness::NeedsRestart {
+                RpcConfigApplyMode::RestartRequired
+            } else {
+                spec.apply_mode
+            };
         schema.push(ConfigFieldDescriptor {
             key: spec.key.to_string(),
             section: spec.section.to_string(),
@@ -1288,9 +1329,7 @@ pub fn patch_curated_config(patch: &Map<String, Value>) -> Result<ConfigPatchOut
         Vec::with_capacity(patch.len());
     for (key, value) in patch {
         if is_secret_key_name(key) {
-            bail!(
-                "config key `{key}` is restricted and cannot be read or modified via config RPC"
-            );
+            bail!("config key `{key}` is restricted and cannot be read or modified via config RPC");
         }
         let Some(spec) = spec_for_key(key) else {
             bail!("unknown or unsupported config key `{key}`");
@@ -1321,7 +1360,9 @@ pub fn patch_curated_config(patch: &Map<String, Value>) -> Result<ConfigPatchOut
     for (spec, toml_patch) in &validated {
         match toml_patch {
             ValidatedTomlPatch::Remove => {
-                if let Some(table) = doc.get_mut(spec.section).and_then(|item| item.as_table_mut())
+                if let Some(table) = doc
+                    .get_mut(spec.section)
+                    .and_then(|item| item.as_table_mut())
                 {
                     table.remove(spec.field);
                 }
@@ -1333,13 +1374,11 @@ pub fn patch_curated_config(patch: &Map<String, Value>) -> Result<ConfigPatchOut
                     doc[spec.section] = toml_edit::Item::Table(table);
                 }
                 let table = doc[spec.section].as_table_mut().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "config section `[{}]` is not a TOML table",
-                        spec.section
-                    )
+                    anyhow::anyhow!("config section `[{}]` is not a TOML table", spec.section)
                 })?;
-                if let Some(existing_val) =
-                    table.get_mut(spec.field).and_then(|item| item.as_value_mut())
+                if let Some(existing_val) = table
+                    .get_mut(spec.field)
+                    .and_then(|item| item.as_value_mut())
                 {
                     let decor = existing_val.decor().clone();
                     let mut replacement = new_val.clone();
@@ -1549,8 +1588,16 @@ mod tests {
         let outcome = patch_curated_config(&patch).unwrap();
         assert!(config_path.exists());
         assert!(outcome.requires_restart);
-        assert!(outcome.changed_keys.contains(&"features.check_updates".to_string()));
-        assert!(outcome.changed_keys.contains(&"provider.default_model".to_string()));
+        assert!(
+            outcome
+                .changed_keys
+                .contains(&"features.check_updates".to_string())
+        );
+        assert!(
+            outcome
+                .changed_keys
+                .contains(&"provider.default_model".to_string())
+        );
         assert_eq!(
             outcome.snapshot.values.get("provider.default_model"),
             Some(&json!("claude-sonnet-4-6"))
@@ -1564,7 +1611,10 @@ mod tests {
             cleared.snapshot.values.get("provider.default_model"),
             Some(&Value::Null)
         );
-        assert_eq!(cleared.changed_keys, vec!["provider.default_model".to_string()]);
+        assert_eq!(
+            cleared.changed_keys,
+            vec!["provider.default_model".to_string()]
+        );
         assert!(!cleared.requires_restart);
     }
 
@@ -1580,8 +1630,16 @@ mod tests {
 
         let snap = read_curated_config(Some(&["display".into(), "compaction".into()])).unwrap();
         assert_eq!(snap.sections, vec!["display", "compaction"]);
-        assert!(snap.schema.iter().all(|f| f.section == "display" || f.section == "compaction"));
-        assert!(snap.values.keys().all(|k| k.starts_with("display.") || k.starts_with("compaction.")));
+        assert!(
+            snap.schema
+                .iter()
+                .all(|f| f.section == "display" || f.section == "compaction")
+        );
+        assert!(
+            snap.values
+                .keys()
+                .all(|k| k.starts_with("display.") || k.starts_with("compaction."))
+        );
 
         assert!(read_curated_config(Some(&["providers".into()])).is_err());
         assert!(read_curated_config(Some(&["auth".into()])).is_err());

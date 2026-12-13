@@ -26,15 +26,17 @@ fn with_skill_startup_home(f: impl FnOnce(&std::path::Path)) {
         .map(|key| (key, std::env::var_os(key)))
         .collect(),
     );
+    let rayu_home = home.path().join("rayu-home");
     crate::env::set_var("HOME", home.path());
     crate::env::set_var("USERPROFILE", home.path());
-    crate::env::set_var("RAYU_HOME", home.path().join(".rayu"));
+    crate::env::set_var("RAYU_HOME", &rayu_home);
     crate::env::remove_var("RAYU_SSH_REMOTE");
     crate::env::remove_var("RAYU_RELOAD_FAST_START");
     crate::config::invalidate_config_cache();
-    // RAYU_HOME redirects global home-relative files into its external sandbox.
-    // Exercise the same .agents/skills lookup as a normal unsandboxed home.
-    f(&home.path().join(".rayu/external"));
+    // A non-default RAYU_HOME redirects global home-relative files into its
+    // external sandbox across all platforms (including Windows, where
+    // dirs::home_dir ignores USERPROFILE).
+    f(&rayu_home.join("external"));
 }
 
 fn write_startup_skill(root: &std::path::Path, name: &str) {

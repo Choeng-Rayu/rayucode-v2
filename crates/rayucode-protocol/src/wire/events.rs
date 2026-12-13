@@ -301,6 +301,20 @@ pub enum ServerEvent {
         tokens_per_credit: Option<u64>,
     },
 
+    /// The Rayu gateway automatically switched to an equivalent-capability fallback
+    /// model because the requested model was temporarily unavailable.
+    #[serde(rename = "model_fallback")]
+    ModelFallback {
+        requested_model: String,
+        served_model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        served_model_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Ready-to-display user notification.
+        message: String,
+    },
+
     /// Prompt-shape signature for the API request that will later report token
     /// usage. Remote clients use this to diagnose KV-cache misses.
     #[serde(rename = "kv_cache_request")]
@@ -566,7 +580,11 @@ pub enum ServerEvent {
     /// message. Sent to every other live attachment so each window shows the
     /// prompt (or the auto-poke notice) instead of only the sender seeing it.
     #[serde(rename = "peer_user_message")]
-    PeerUserMessage { content: String },
+    PeerUserMessage {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product: Option<String>,
+    },
 
     /// Error occurred
     #[serde(rename = "error")]
@@ -590,6 +608,9 @@ pub enum ServerEvent {
         /// Authoritative connected non-headless users. None on older daemons.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_connected_session_ids: Option<Vec<String>>,
+        /// Authoritative active interactive products per live session (`session_id -> ["cli", "desktop", "vscode"]`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_active_products: Option<std::collections::HashMap<String, Vec<String>>>,
     },
 
     /// Current state (debug)
@@ -777,6 +798,29 @@ pub enum ServerEvent {
         compacted_remaining: usize,
         #[serde(default)]
         compacted_hidden_prompts: usize,
+    },
+
+    /// Bounded page of rendered conversation history (response to GetHistoryPage).
+    #[serde(rename = "history_page")]
+    HistoryPage {
+        id: u64,
+        session_id: String,
+        messages: Vec<HistoryMessage>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<rayucode_session_types::RenderedImage>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_more: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_before_index: Option<usize>,
+        total_messages: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<SessionActivitySnapshot>,
+        #[serde(default, skip_serializing_if = "snapshot_is_empty")]
+        side_panel: SidePanelSnapshot,
+        #[serde(default, skip_serializing_if = "applets_is_empty")]
+        applets: rayucode_applet_types::AgentApplets,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_changes: Option<rayucode_session_types::FileChangesSnapshot>,
     },
 
     /// Side panel state changed for the active session
@@ -1148,6 +1192,14 @@ pub enum ServerEvent {
         input: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         risk_tier: Option<String>,
+    },
+
+    /// The session's permission mode changed, from this or another attached
+    /// client. Sent only to connections that negotiated `supports_permissions`.
+    #[serde(rename = "permission_mode_changed")]
+    PermissionModeChanged {
+        session_id: String,
+        mode: PermissionMode,
     },
 
     /// A running command is waiting for stdin input from the user

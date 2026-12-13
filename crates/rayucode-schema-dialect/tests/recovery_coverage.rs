@@ -152,32 +152,16 @@ fn no_dialect_treats_an_operational_failure_as_a_schema_rejection() {
     }
 }
 
-/// Runtimes that own a provider request path, and whether each is expected to
-/// recover from a schema rejection.
+/// Active workspace runtimes that own a provider request path, and whether each
+/// is expected to recover from a schema rejection.
 ///
-/// Per-runtime rather than per-dialect, because dialects are shared: the
-/// Antigravity runtime dispatches to the `gemini` dialect too, so a
-/// dialect-keyed check stays green even when the *native* Gemini route loses its
-/// recovery. That flaw was found by unwiring the native route and watching an
-/// earlier version of this test pass anyway.
+/// Third-party provider runtimes (Gemini, Antigravity, OpenAI, OpenRouter,
+/// Anthropic) have been moved to `crates/un-use-provider/` and disconnected from
+/// the workspace; only the active Rayu runtime remains wired here.
 const RUNTIME_RECOVERY_EXPECTATIONS: &[(&str, bool)] = &[
-    ("../rayucode-provider-gemini-runtime/src/lib.rs", true),
-    ("../rayucode-provider-antigravity-runtime/src/lib.rs", true),
-    // Learns without retrying: this path owns its own retry and backoff, so a
-    // second retry inside it would double attempts against a possibly
-    // rate-limited endpoint. Learning still turns "every request fails until a
-    // release" into "one request fails".
-    (
-        "../rayucode-provider-openai-runtime/src/openai_provider_impl.rs",
-        true,
-    ),
-    // Still unhandled. Both forward to upstreams whose rejection texts rayu has
-    // never captured, so there is nothing to write a classifier against yet;
-    // inventing patterns would produce a check that cannot fail. Prevention
-    // covers them (their wire output is pinned by
-    // `every_provider_sends_clean_schemas`), so this is a real but bounded gap.
-    ("../rayucode-provider-openrouter-runtime/src/lib.rs", false),
-    ("../rayucode-provider-anthropic-runtime/src/lib.rs", false),
+    // Rayu forwards to its hosted gateway over Anthropic Messages wire format
+    // and normalizes tool schemas proactively via `ANTHROPIC`.
+    ("../rayucode-provider-rayu-runtime/src/lib.rs", false),
 ];
 
 /// Every runtime's recovery wiring must match what this file claims.

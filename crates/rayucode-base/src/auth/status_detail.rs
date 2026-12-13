@@ -21,9 +21,13 @@ impl AuthStatus {
                 }
             }
             crate::provider_catalog::LoginProviderTarget::Rayu => {
+                let product = self.resolved_product();
                 if self.state_for_provider(provider) == AuthState::Available {
-                    if crate::rayu::has_usable_session() {
-                        "Rayu account session (`~/.rayu/rayu-auth.json`)".to_string()
+                    if crate::rayu::has_usable_session_for(product) {
+                        format!(
+                            "Rayu account session (`{}`)",
+                            crate::rayu::session_path_display_for(product)
+                        )
                     } else {
                         format!("API key (`{}`)", crate::rayu::RAYU_API_KEY_ENV)
                     }

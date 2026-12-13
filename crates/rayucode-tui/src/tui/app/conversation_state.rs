@@ -364,6 +364,27 @@ impl App {
         self.status_notice = Some((text.into(), Instant::now()));
     }
 
+    /// Surfaces a non-blocking, per-turn-deduplicated notice when the Rayu gateway
+    /// automatically fell back to an equivalent-capability model. Never mutates the
+    /// user's selected default model.
+    pub(crate) fn show_model_fallback_notice(
+        &mut self,
+        requested_model: &str,
+        served_model: &str,
+        message: String,
+    ) -> bool {
+        let key = (requested_model.to_string(), served_model.to_string());
+        if self.streaming.model_fallback_notice.as_ref() == Some(&key) {
+            return false;
+        }
+        self.streaming.model_fallback_notice = Some(key);
+        self.set_status_notice(message.clone());
+        self.push_display_message(
+            DisplayMessage::system(message).with_title("Auto Model Fallback"),
+        );
+        true
+    }
+
     /// Drop a status notice whose display window has passed and report whether
     /// that changed the screen.
     ///
@@ -606,6 +627,41 @@ impl App {
         if !enabled {
             self.remote_swarm_members.clear();
         }
+    }
+
+    pub(super) fn permission_mode_status_notice(
+        mode: crate::protocol::PermissionMode,
+    ) -> &'static str {
+        match mode {
+            crate::protocol::PermissionMode::FullManage => {
+                "Mode: Full Manage (no permission prompts)"
+            }
+            crate::protocol::PermissionMode::Plan => {
+                "Mode: Plan (read-only · exit_plan_mode to approve)"
+            }
+            crate::protocol::PermissionMode::Default => "Mode: Ask (confirm edits and commands)",
+            crate::protocol::PermissionMode::AcceptEdits => {
+                "Mode: Auto-edit (confirm commands only)"
+            }
+            crate::protocol::PermissionMode::Orchestrator => {
+                "Mode: Orchestrator (forced swarm delegation)"
+            }
+        }
+    }
+
+    pub(super) fn cycle_permission_mode_local(&mut self) {
+        let next = self.permission_mode.next_cli_mode();
+        self.permission_mode = next;
+        if next == crate::protocol::PermissionMode::Orchestrator {
+            self.set_swarm_feature_enabled(true);
+            if !crate::server::socket_path().exists() {
+                self.set_status_notice(
+                    "Mode: Orchestrator (start rayu server or run without --local for swarm workers)",
+                );
+                return;
+            }
+        }
+        self.set_status_notice(Self::permission_mode_status_notice(next));
     }
 
     pub(super) fn extract_thought_line(text: &str) -> Option<String> {

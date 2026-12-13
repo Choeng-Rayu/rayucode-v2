@@ -6,9 +6,11 @@ mod cloud_env;
 pub(crate) use cloud_env::CloudEnvCommand;
 mod google;
 mod mcp;
+mod skills;
 #[allow(unused_imports)]
 pub(crate) use google::{GoogleAccessTierArg, GoogleLoginArgs};
 pub(crate) use mcp::McpCommand;
+pub(crate) use skills::SkillsCommand;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum TranscriptModeArg {
@@ -124,7 +126,7 @@ pub(crate) struct Args {
     #[arg(long, global = true)]
     pub(crate) provider_profile: Option<String>,
 
-    /// Tool profile to expose to the model: full, minimal/lite, or none.
+    /// Tool profile to expose to the model: full, coding, acp, minimal/lite, or none.
     #[arg(long, global = true)]
     pub(crate) tool_profile: Option<String>,
 
@@ -148,8 +150,60 @@ pub(crate) struct Args {
     #[arg(long, global = true, value_name = "TOKENS")]
     pub(crate) mcp_tools_token_threshold: Option<usize>,
 
+    /// Launch Claude Code against this machine's Rayu bridge.
+    ///
+    /// Starts the shared daemon (which serves an Anthropic-compatible loopback
+    /// endpoint), points Claude Code at it, and execs `claude` with the rest of
+    /// the arguments passed through after `--`.
+    #[arg(
+        long,
+        conflicts_with_all = ["claude_app", "claude_app_restore"]
+    )]
+    pub(crate) claude_code: bool,
+
+    /// Point Claude Desktop at this machine's Rayu bridge.
+    #[arg(
+        long,
+        conflicts_with_all = ["claude_code", "claude_app_restore"]
+    )]
+    pub(crate) claude_app: bool,
+
+    /// Restore Claude Desktop's first-party inference profile.
+    #[arg(
+        long,
+        conflicts_with_all = ["claude_code", "claude_app"]
+    )]
+    pub(crate) claude_app_restore: bool,
+
+    /// Answer yes to launch prompts (install Claude Code, ...).
+    #[arg(short = 'y', long)]
+    pub(crate) yes: bool,
+
+    /// Arguments passed through to `claude` verbatim (requires --claude-code).
+    #[arg(last = true, value_name = "ARGS")]
+    pub(crate) claude_args: Vec<String>,
+
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
+}
+
+impl Args {
+    /// Which Claude launch mode the command line selected, if any.
+    ///
+    /// A subcommand and a launch mode are mutually exclusive: the launch modes
+    /// replace the normal command entirely, so clap cannot express that
+    /// conflict declaratively without also rejecting `--socket X server start`.
+    pub(crate) fn claude_launch_mode(&self) -> Option<super::claude_launch::LaunchMode> {
+        if self.claude_code {
+            Some(super::claude_launch::LaunchMode::Code)
+        } else if self.claude_app {
+            Some(super::claude_launch::LaunchMode::Desktop)
+        } else if self.claude_app_restore {
+            Some(super::claude_launch::LaunchMode::DesktopRestore)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -166,6 +220,12 @@ pub(crate) enum Command {
         action: McpCommand,
     },
 
+    /// List, install, or toggle Agent Skills (including Obsidian Connectors)
+    Skills {
+        #[command(subcommand)]
+        action: SkillsCommand,
+    },
+
     /// Start the agent server (background daemon)
     Serve {
         /// Internal: mark this server as temporary so it can self-clean when its owner exits.
@@ -180,12 +240,24 @@ pub(crate) enum Command {
         #[arg(long, hide = true)]
         temp_idle_timeout_secs: Option<u64>,
 
+        /// Internal: wait up to 5s for a replaced daemon PID to exit before binding (Windows upgrade handoff).
+        #[arg(long = "wait-for-pid", hide = true)]
+        wait_for_pid: Option<u32>,
+
         /// Stable display name for this server in connected clients and session pickers.
         ///
         /// Useful for long-lived remote runtimes, e.g. `fabian`, `john`, or
         /// `mount-cloud-fabian`. Unsafe characters are normalized before use.
         #[arg(long)]
         server_name: Option<String>,
+
+        /// Product this daemon serves: cli (default), vscode or desktop.
+        ///
+        /// Selects that product's Rayu sign-in file and its private runtime
+        /// directory for sockets. Sessions, skills, MCP and configuration in
+        /// ~/.rayu stay shared by every product. Same as RAYU_PRODUCT.
+        #[arg(long, value_parser = parse_product_arg)]
+        product: Option<String>,
     },
 
     /// Run as an Agent Client Protocol (ACP) adapter backed by the Rayu daemon
@@ -286,6 +358,13 @@ pub(crate) enum Command {
         /// Environment variable name to store/use for an OpenAI-compatible API key.
         #[arg(long)]
         api_key_env: Option<String>,
+    },
+
+    /// Log out of Rayu (clear local session, saved API key, and cached catalogs)
+    Logout {
+        /// Optional provider target (`rayu` clears session + saved API key; `rayu-api` clears only saved RAYU_API_KEY).
+        #[arg(value_enum, id = "logout_provider", value_name = "PROVIDER")]
+        provider: Option<ProviderChoice>,
     },
 
     /// Log in to and manage your Rayu account
@@ -659,7 +738,35 @@ pub(crate) enum Command {
         /// Starts the shared daemon if needed; does not create an API socket.
         #[arg(long, conflicts_with = "api_socket")]
         stdio: bool,
+
+        /// Internal: wait up to 5s for a replaced bridge PID to exit before binding (Windows upgrade handoff).
+        #[arg(long = "wait-for-pid", hide = true)]
+        wait_for_pid: Option<u32>,
+
+        /// Product this bridge and its daemon serve: cli (default), vscode or
+        /// desktop. See `rayu serve --product`. Same as RAYU_PRODUCT.
+        #[arg(long, value_parser = parse_product_arg)]
+        product: Option<String>,
     },
+}
+
+/// Accept a canonical product id or legacy alias; store the canonical id.
+fn parse_product_arg(raw: &str) -> Result<String, String> {
+    crate::product::Product::parse(raw)
+        .map(|product| product.as_str().to_string())
+        .ok_or_else(|| format!("unknown product `{raw}` (expected cli, vscode or desktop)"))
+}
+
+impl Args {
+    /// Product requested on the command line by `serve`/`api-bridge`.
+    pub(crate) fn requested_product(&self) -> Option<&str> {
+        match &self.command {
+            Some(Command::Serve { product, .. }) | Some(Command::ApiBridge { product, .. }) => {
+                product.as_deref()
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]

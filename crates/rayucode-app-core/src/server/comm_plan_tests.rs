@@ -488,24 +488,24 @@ async fn worker_proposal_is_lost_when_coordinator_cached_channel_is_closed() {
     assert!(saw_done(&events), "proposer must be acked with Done");
     assert!(error_messages(&events).is_empty(), "no error surfaced");
 
-    // ...but the coordinator's live attachment never receives the structured
-    // proposal event (or its notification): both went to the closed cached
-    // channel and the Err was discarded.
+    // With fanout_session_event, the coordinator's live attachment receives
+    // both the Notification and the structured SwarmPlanProposal even when the
+    // cached primary channel is closed.
     let mut delivered = Vec::new();
     while let Ok(event) = live_rx.try_recv() {
         delivered.push(event);
     }
     assert!(
-        !delivered
+        delivered
             .iter()
             .any(|event| matches!(event, ServerEvent::SwarmPlanProposal { .. })),
-        "expected SwarmPlanProposal to be silently lost on the closed cached \
-         channel; receiving it here means the call site now uses fanout \
-         delivery (update the wiring audit): {delivered:?}"
+        "expected SwarmPlanProposal to be delivered via fanout_session_event: {delivered:?}"
     );
     assert!(
-        delivered.is_empty(),
-        "no event at all should reach the live attachment via this path: {delivered:?}"
+        delivered
+            .iter()
+            .any(|event| matches!(event, ServerEvent::Notification { .. })),
+        "expected Notification to be delivered via fanout_session_event: {delivered:?}"
     );
 
     // The soft-interrupt fallback still fires, so the coordinator gets a
@@ -617,18 +617,24 @@ async fn direct_update_notification_is_lost_on_stale_cached_event_tx() {
     let events = fx.drain_events();
     assert!(saw_done(&events), "direct update should ack: {events:?}");
 
-    // Lossy pin: neither the "Plan updated" Notification (comm_plan.rs raw
-    // send) nor the SwarmPlan broadcast (swarm.rs raw send) reached the live
-    // attachment. Both went to the closed cached channel.
+    // Both the "Plan updated" Notification (comm_plan.rs) and the SwarmPlan
+    // broadcast (swarm.rs) now route through fanout_session_event, so the live
+    // attachment receives them even when the cached primary event_tx is closed.
     let mut delivered = Vec::new();
     while let Ok(event) = live_rx.try_recv() {
         delivered.push(event);
     }
     assert!(
-        delivered.is_empty(),
-        "raw event_tx sends currently bypass live event_txs attachments; if \
-         events now arrive here, the delivery gap was fixed - update this \
-         test and the wiring audit: {delivered:?}"
+        delivered
+            .iter()
+            .any(|event| matches!(event, ServerEvent::Notification { .. })),
+        "expected Plan updated Notification to reach live attachment via fanout: {delivered:?}"
+    );
+    assert!(
+        delivered
+            .iter()
+            .any(|event| matches!(event, ServerEvent::SwarmPlan { .. })),
+        "expected SwarmPlan broadcast to reach live attachment via fanout: {delivered:?}"
     );
 
     // The fallback that does exist for this site: the plan-update text was

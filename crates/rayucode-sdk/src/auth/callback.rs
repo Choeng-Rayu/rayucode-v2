@@ -52,7 +52,10 @@ impl CallbackListener {
     }
 
     pub(super) fn close(&self) {
-        self.listener.lock().unwrap().take();
+        self.listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 
     fn interrupted(flow: &FlowInner) -> bool {
@@ -72,7 +75,7 @@ impl CallbackListener {
                 ));
             }
             let accepted = {
-                let listener = self.listener.lock().unwrap();
+                let listener = self.listener.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(listener) = listener.as_ref() else {
                     return Err(cancelled());
                 };

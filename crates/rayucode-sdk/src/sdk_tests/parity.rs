@@ -47,6 +47,7 @@ const CAPABILITIES: &[Capability] = &[
     cap("soft_interrupt_with_images", "softInterruptWithImages"),
     cap("get_history", "getHistory"),
     cap("get_history_with_images", "getHistoryWithImages"),
+    cap("get_history_page", "getHistoryPage"),
     cap("peek_session", "peekSession"),
     cap("clear", "clear"),
     cap("rewind", "rewind"),
@@ -246,6 +247,11 @@ const TS_ONLY: &[(&str, &str)] = &[
     (
         "importExternalSessions",
         "External session import helper added for Desktop/VS Code; not yet mirrored in Rust SDK",
+    ),
+    (
+        "upgradeRuntime",
+        "v1.21 TS helper that asks the shared daemon for upgrade_runtime_v1; Rust only \
+         negotiates upgrades automatically inside launch and exposes no public method yet",
     ),
 ];
 

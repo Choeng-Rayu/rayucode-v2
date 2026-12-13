@@ -22,7 +22,7 @@ pub(super) fn note_paste() {
 /// Returns true (and consumes the marker) when a bare Enter arrives within the
 /// suppression window after a paste, meaning it belongs to the paste rather
 /// than being a user submit.
-pub(super) fn consume_paste_trailing_enter() -> bool {
+pub(in crate::tui::app) fn consume_paste_trailing_enter() -> bool {
     LAST_PASTE.with(|cell| {
         cell.take()
             .is_some_and(|at| at.elapsed() < PASTE_ENTER_SUPPRESS_WINDOW)

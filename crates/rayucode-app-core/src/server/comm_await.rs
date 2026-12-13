@@ -10,6 +10,39 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, broadcast, mpsc};
 
+async fn find_foreign_swarm_requested_ids(
+    swarm_id: &str,
+    requested_ids: &[String],
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+) -> Vec<String> {
+    if requested_ids.is_empty() {
+        return Vec::new();
+    }
+    let members = swarm_members.read().await;
+    requested_ids
+        .iter()
+        .filter(|session_id| {
+            members
+                .get(session_id.as_str())
+                .is_some_and(|member| member.swarm_id.as_deref() != Some(swarm_id))
+        })
+        .cloned()
+        .collect()
+}
+
+async fn final_response_contains_foreign_member(
+    swarm_id: &str,
+    response_members: &[AwaitedMemberStatus],
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+) -> bool {
+    let members = swarm_members.read().await;
+    response_members.iter().any(|entry| {
+        members
+            .get(&entry.session_id)
+            .is_some_and(|member| member.swarm_id.as_deref() != Some(swarm_id))
+    })
+}
+
 pub(super) async fn awaited_member_statuses(
     req_session_id: &str,
     swarm_id: &str,
@@ -44,6 +77,7 @@ pub(super) async fn awaited_member_statuses(
         .map(|session_id| {
             let (name, status, completion_report) = members
                 .get(session_id)
+                .filter(|member| member.swarm_id.as_deref() == Some(swarm_id))
                 .map(|member| {
                     (
                         member.friendly_name.clone(),
@@ -67,11 +101,14 @@ pub(super) async fn awaited_member_statuses(
         .collect()
 }
 
+const MAX_AWAIT_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+const MAX_ACTIVE_AWAITS_PER_SESSION: usize = 32;
+
 fn short_member_name(member: &AwaitedMemberStatus) -> String {
     member
         .friendly_name
         .clone()
-        .unwrap_or_else(|| member.session_id[..8.min(member.session_id.len())].to_string())
+        .unwrap_or_else(|| rayucode_swarm_core::short_session_id(&member.session_id))
 }
 
 pub(super) fn timeout_summary(member_statuses: &[AwaitedMemberStatus]) -> String {
@@ -292,8 +329,11 @@ pub(super) async fn spawn_or_resume_await_members(
             let is_background = refresh_pending_state(&state)
                 .map(|latest| latest.background)
                 .unwrap_or(state.background);
-            if !is_background && await_members_runtime.retain_open_waiters(&key).await == 0 {
-                await_members_runtime.clear_active(&key).await;
+            if !is_background
+                && await_members_runtime
+                    .clear_active_if_no_open_waiters(&key)
+                    .await
+            {
                 return;
             }
 
@@ -363,6 +403,20 @@ pub(super) async fn handle_comm_await_members(
     };
 
     if let Some(swarm_id) = swarm_id {
+        let foreign_ids =
+            find_foreign_swarm_requested_ids(&swarm_id, &requested_ids, ctx.swarm_members).await;
+        if !foreign_ids.is_empty() {
+            let _ = ctx.client_event_tx.send(ServerEvent::Error {
+                id,
+                message: format!(
+                    "Cannot await session(s) outside your swarm: {}",
+                    foreign_ids.join(", ")
+                ),
+                retry_after_secs: None,
+            });
+            return;
+        }
+
         let key = request_key(
             &req_session_id,
             &swarm_id,
@@ -384,10 +438,18 @@ pub(super) async fn handle_comm_await_members(
 
         if let Some(final_response) = persisted
             .as_ref()
+            .filter(|state| state.swarm_id == swarm_id)
             .and_then(|state| state.final_response.clone())
         {
-            let current_still_satisfies =
-                initial_statuses.is_empty() || mode_satisfied(&initial_statuses, mode.as_deref());
+            let has_foreign = final_response_contains_foreign_member(
+                &swarm_id,
+                &final_response.members,
+                ctx.swarm_members,
+            )
+            .await;
+            let current_still_satisfies = !has_foreign
+                && (initial_statuses.is_empty()
+                    || mode_satisfied(&initial_statuses, mode.as_deref()));
             if current_still_satisfies {
                 let _ = ctx
                     .client_event_tx
@@ -434,11 +496,14 @@ pub(super) async fn handle_comm_await_members(
             return;
         }
 
-        let requested_deadline = SystemTime::now()
+        let clamped_timeout_secs = timeout_secs
+            .unwrap_or(3600)
+            .clamp(1, MAX_AWAIT_TIMEOUT_SECS);
+        let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis() as u64
-            + Duration::from_secs(timeout_secs.unwrap_or(3600)).as_millis() as u64;
+            .as_millis() as u64;
+        let requested_deadline = now_ms.saturating_add(clamped_timeout_secs.saturating_mul(1000));
         let mut state = persisted.unwrap_or_else(|| {
             ensure_pending_state(
                 &key,
@@ -465,14 +530,28 @@ pub(super) async fn handle_comm_await_members(
             save_state(&state);
         }
 
-        let already_expired = state.deadline_unix_ms
-            <= SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
+        let already_expired = state.deadline_unix_ms <= now_ms;
         // A completed generation may still be draining socket waiters while
         // this new one starts. Never share runtime ownership between them.
         let runtime_key = state.dependency_id();
+
+        if !already_expired
+            && !ctx.await_members_runtime.is_active(&runtime_key).await
+            && ctx
+                .await_members_runtime
+                .active_count_for_session(&req_session_id)
+                .await
+                >= MAX_ACTIVE_AWAITS_PER_SESSION
+        {
+            let _ = ctx.client_event_tx.send(ServerEvent::Error {
+                id,
+                message: format!(
+                    "Too many concurrent await_members watchers for session (limit {MAX_ACTIVE_AWAITS_PER_SESSION}). Wait for existing watches to resolve."
+                ),
+                retry_after_secs: Some(5),
+            });
+            return;
+        }
 
         // Background mode: hand off to a detached watcher and answer the tool
         // immediately so the requesting turn stays responsive. Completion is
@@ -507,7 +586,7 @@ pub(super) async fn handle_comm_await_members(
 
             if ctx
                 .await_members_runtime
-                .mark_active_if_new(&runtime_key)
+                .mark_active_for_session_if_new(&runtime_key, &req_session_id)
                 .await
             {
                 publish_await_started_card(&state, &initial_statuses);
@@ -538,12 +617,12 @@ pub(super) async fn handle_comm_await_members(
             return;
         }
 
-        // Blocking mode: register a socket waiter that the watcher resolves.
-        ctx.await_members_runtime
-            .add_waiter(&runtime_key, id, ctx.client_event_tx)
-            .await;
-
+        // Blocking mode: register a socket waiter and claim watcher ownership
+        // atomically under one lock so an exiting watcher cannot orphan it.
         if already_expired {
+            ctx.await_members_runtime
+                .add_waiter(&runtime_key, id, ctx.client_event_tx)
+                .await;
             let summary = timeout_summary(&initial_statuses);
             let _ =
                 persist_final_response(&state, false, initial_statuses.clone(), summary.clone());
@@ -560,7 +639,12 @@ pub(super) async fn handle_comm_await_members(
 
         if ctx
             .await_members_runtime
-            .mark_active_if_new(&runtime_key)
+            .register_waiter_and_claim_active(
+                &runtime_key,
+                &req_session_id,
+                id,
+                ctx.client_event_tx,
+            )
             .await
         {
             spawn_or_resume_await_members(
@@ -720,5 +804,142 @@ pub(super) async fn resume_background_awaits(
             "Resumed {} background swarm await watcher(s) after startup ({} finalized as expired)",
             resumed, expired
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn make_member(
+        session_id: &str,
+        swarm_id: &str,
+        friendly_name: &str,
+        status: &str,
+        report: Option<&str>,
+    ) -> SwarmMember {
+        let (event_tx, _rx) = mpsc::unbounded_channel();
+        SwarmMember {
+            session_id: session_id.to_string(),
+            event_tx,
+            event_txs: HashMap::new(),
+            working_dir: None,
+            swarm_id: Some(swarm_id.to_string()),
+            swarm_enabled: true,
+            status: status.to_string(),
+            detail: None,
+            friendly_name: Some(friendly_name.to_string()),
+            report_back_to_session_id: None,
+            latest_completion_report: report.map(str::to_string),
+            role: "agent".to_string(),
+            joined_at: Instant::now(),
+            last_status_change: Instant::now(),
+            is_headless: true,
+            output_tail: None,
+            todo_progress: None,
+            todo_items: Vec::new(),
+            runtime: crate::protocol::SwarmMemberRuntime::default(),
+            task_label: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn await_members_rejects_foreign_swarm_explicit_ids_without_leaking_report() {
+        let _env_lock = crate::storage::lock_test_env();
+        let home = tempfile::tempdir().expect("tempdir");
+        let prev_home = std::env::var_os("RAYU_HOME");
+        crate::env::set_var("RAYU_HOME", home.path());
+
+        let swarm_members = Arc::new(RwLock::new(HashMap::from([
+            (
+                "coord-a".to_string(),
+                make_member("coord-a", "swarm-a", "eagle", "running", None),
+            ),
+            (
+                "worker-b".to_string(),
+                make_member(
+                    "worker-b",
+                    "swarm-b",
+                    "secret-bear",
+                    "completed",
+                    Some("CONFIDENTIAL SWARM B REPORT"),
+                ),
+            ),
+        ])));
+        let swarms_by_id = Arc::new(RwLock::new(HashMap::from([
+            (
+                "swarm-a".to_string(),
+                HashSet::from(["coord-a".to_string()]),
+            ),
+            (
+                "swarm-b".to_string(),
+                HashSet::from(["worker-b".to_string()]),
+            ),
+        ])));
+        let (swarm_event_tx, _) = broadcast::channel(8);
+        let (client_event_tx, mut client_event_rx) = mpsc::unbounded_channel();
+        let runtime = AwaitMembersRuntime::default();
+
+        handle_comm_await_members(
+            99,
+            "coord-a".to_string(),
+            vec!["completed".to_string()],
+            vec!["worker-b".to_string()],
+            Some("all".to_string()),
+            Some(5),
+            false,
+            false,
+            false,
+            CommAwaitMembersContext {
+                client_event_tx: &client_event_tx,
+                swarm_members: &swarm_members,
+                swarms_by_id: &swarms_by_id,
+                swarm_event_tx: &swarm_event_tx,
+                await_members_runtime: &runtime,
+            },
+        )
+        .await;
+
+        match client_event_rx.recv().await {
+            Some(ServerEvent::Error { id, message, .. }) => {
+                assert_eq!(id, 99);
+                assert!(message.contains("outside your swarm"), "{message}");
+                assert!(!message.contains("CONFIDENTIAL SWARM B REPORT"));
+                assert!(!message.contains("secret-bear"));
+            }
+            other => panic!("expected cross-swarm Error, got {other:?}"),
+        }
+
+        // Direct status lookup also refuses to read foreign-swarm member state.
+        let statuses = awaited_member_statuses(
+            "coord-a",
+            "swarm-a",
+            &["worker-b".to_string()],
+            &["completed".to_string()],
+            &swarm_members,
+            &swarms_by_id,
+        )
+        .await;
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].status, "unknown");
+        assert_eq!(statuses[0].friendly_name, None);
+        assert_eq!(statuses[0].completion_report, None);
+
+        // Cached responses referencing a foreign member are detected and skipped.
+        let tainted = vec![AwaitedMemberStatus {
+            session_id: "worker-b".to_string(),
+            friendly_name: Some("secret-bear".to_string()),
+            status: "completed".to_string(),
+            done: true,
+            completion_report: Some("CONFIDENTIAL SWARM B REPORT".to_string()),
+        }];
+        assert!(final_response_contains_foreign_member("swarm-a", &tainted, &swarm_members).await);
+
+        if let Some(prev) = prev_home {
+            crate::env::set_var("RAYU_HOME", prev);
+        } else {
+            crate::env::remove_var("RAYU_HOME");
+        }
     }
 }

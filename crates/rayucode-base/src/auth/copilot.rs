@@ -513,7 +513,10 @@ fn load_token_from_gh_cli() -> Option<String> {
         return None;
     }
 
-    let output = Command::new("gh").args(["auth", "token"]).output().ok()?;
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token"]);
+    crate::platform::apply_no_console_window(&mut cmd);
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1002,9 +1005,11 @@ pub fn choose_default_model(available_models: &[CopilotModelInfo]) -> String {
             provider: "Copilot".to_string(),
             api_method: "copilot".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         })
         .collect();
     let activation = crate::auth::lifecycle::AuthActivationResult {

@@ -505,7 +505,7 @@ fn save_auth_file_tokens(tokens: &CursorDirectTokens) -> Result<()> {
         refresh_token: tokens.refresh_token.clone(),
     };
     let serialized = serde_json::to_string_pretty(&data)?;
-    std::fs::write(&file_path, format!("{}\n", serialized))
+    crate::storage::write_text_secret(&file_path, &format!("{}\n", serialized))
         .with_context(|| format!("Failed to update {}", file_path.display()))?;
     Ok(())
 }

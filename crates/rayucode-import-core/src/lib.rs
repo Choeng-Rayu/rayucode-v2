@@ -7,7 +7,15 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+pub mod antigravity;
 pub mod repo_ranking;
+
+pub use antigravity::{
+    ANTIGRAVITY_SOURCE, AntigravityConversationMeta, AntigravityEvent, AntigravityTranscript,
+    antigravity_default_title, antigravity_file_uri_to_path, antigravity_session_id_from_path,
+    antigravity_transcript_path, imported_antigravity_session_id,
+    load_antigravity_external_session, parse_antigravity_transcript,
+};
 
 pub type ImportCoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -438,6 +446,79 @@ pub fn collect_recent_files_recursive(root: &Path, extension: &str, limit: usize
 
     let mut heap: BinaryHeap<Reverse<(u64, PathBuf)>> = BinaryHeap::new();
     walk(root, extension, limit, &mut heap);
+    let mut files: Vec<(u64, PathBuf)> = heap.into_iter().map(|entry| entry.0).collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    files.into_iter().map(|(_, path)| path).collect()
+}
+
+/// True when `path` is a Codex rollout transcript (`.jsonl` or zstd-compressed `.jsonl.zst`).
+pub fn is_codex_rollout_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".jsonl") || lower.ends_with(".jsonl.zst")
+}
+
+/// Collect all Codex rollout transcripts (`.jsonl` and `.jsonl.zst`) recursively under `root`.
+pub fn collect_codex_files_recursive(root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if is_codex_rollout_file(&path) {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    files.sort();
+    files
+}
+
+/// Collect up to `limit` most-recently-modified Codex rollout transcripts (`.jsonl` and `.jsonl.zst`).
+pub fn collect_recent_codex_files_recursive(root: &Path, limit: usize) -> Vec<PathBuf> {
+    fn modified_sort_key(path: &Path) -> u64 {
+        path.metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn walk(dir: &Path, limit: usize, out: &mut BinaryHeap<Reverse<(u64, PathBuf)>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, limit, out);
+            } else if is_codex_rollout_file(&path) {
+                let key = (modified_sort_key(&path), path);
+                if out.len() < limit {
+                    out.push(Reverse(key));
+                } else if out.peek().map(|smallest| key > smallest.0).unwrap_or(true) {
+                    out.pop();
+                    out.push(Reverse(key));
+                }
+            }
+        }
+    }
+
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let mut heap: BinaryHeap<Reverse<(u64, PathBuf)>> = BinaryHeap::new();
+    walk(root, limit, &mut heap);
     let mut files: Vec<(u64, PathBuf)> = heap.into_iter().map(|entry| entry.0).collect();
     files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     files.into_iter().map(|(_, path)| path).collect()

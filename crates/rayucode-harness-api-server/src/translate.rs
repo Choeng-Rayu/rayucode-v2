@@ -13,6 +13,17 @@ use rayucode_harness_api::{
     ApiEvent, ErrorCode, ExternalProjectInfo, HistoryMessage, ImportSkipInfo, MessageOrigin,
     MessageVisibility, ModelRouteInfo, ServerFrame, SessionInfo, TextMatch,
 };
+
+pub(super) fn api_error_from_daemon_message(code: ErrorCode, message: String) -> ApiEvent {
+    let gov = rayucode_base::rayu::extract_model_access_error_from_text(&message);
+    ApiEvent::Error {
+        code,
+        message,
+        detail_code: gov.as_ref().map(|g| g.code.clone()),
+        model_code: gov.as_ref().and_then(|g| g.model_code.clone()),
+        request_url: gov.and_then(|g| g.request_url),
+    }
+}
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,6 +148,11 @@ pub struct BridgeState {
     stream_seq: AtomicU64,
     /// Refreshed from an authoritative source-daemon Ping before each list.
     pub user_connected_sessions: std::collections::HashSet<String>,
+    /// Live active products per session (`session_id -> ["cli", "desktop", "vscode"]`)
+    /// from the shared daemon's Ping reply (`multi_product_sessions`).
+    pub session_active_products: std::collections::HashMap<String, Vec<String>>,
+    /// Per-connection client product negotiated in `Hello.product` (`shared_daemon_v1`).
+    pub client_product: Option<rayucode_base::product::Product>,
     pub runtime_commands_supported: bool,
     pub global_runtime_commands_supported: bool,
     pub exact_session_fork_supported: bool,
@@ -145,6 +161,8 @@ pub struct BridgeState {
     /// The daemon accepts soft interrupt ids and per-id cancellation, and
     /// replies to `background_tool` with a result.
     pub soft_interrupt_ids_supported: bool,
+    /// The daemon supports tail-first / paged `get_history_page`.
+    pub history_pagination_supported: bool,
     /// Leftover queue size reported just before the current turn's `done`.
     pending_soft_interrupts_at_done: Option<u32>,
     /// Whether an unannounced transport loss should crash the attached session.
@@ -158,6 +176,10 @@ pub struct BridgeState {
     pub client_name: Option<String>,
     /// Session id assigned by the daemon for this connection.
     pub session_id: Option<String>,
+    /// Last `permission_mode_changed` forwarded to the client, so the reply
+    /// to `set_permission_mode` and the daemon's own broadcast (newer
+    /// daemons send both) surface as a single event.
+    last_permission_mode: Option<(String, rayucode_harness_api::PermissionMode)>,
     /// Legacy id of the in-flight `message` request, so `done` maps to
     /// `turn_done`.
     pending_message_id: Option<u64>,
@@ -243,6 +265,37 @@ pub struct BridgeState {
 }
 
 impl BridgeState {
+    pub(crate) fn active_products_for(&self, session_id: &str) -> Vec<String> {
+        let mut products: BTreeSet<String> = self
+            .session_active_products
+            .get(session_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                rayucode_base::product::Product::parse(p).map(|v| v.as_str().to_string())
+            })
+            .collect();
+        // Merge foreign-PID legacy daemon markers from disk when present so
+        // mixed-version machines show every live product attachment.
+        for disk_product in rayucode_base::storage::session_active_products(session_id) {
+            products.insert(disk_product.as_str().to_string());
+        }
+        // Include this attached connection's own product if it is attached to
+        // `session_id` and no live ping snapshot has captured it yet.
+        if self.session_id.as_deref() == Some(session_id)
+            && let Some(product) = self.client_product
+        {
+            products.insert(product.as_str().to_string());
+        }
+        products.into_iter().collect()
+    }
+
+    fn apply_client_product_field(&self, payload: &mut Value) {
+        if let Some(product) = self.client_product {
+            payload["client_product"] = json!(product.as_str());
+        }
+    }
+
     pub(crate) fn is_attached(&self) -> bool {
         self.session_id.is_some()
     }
@@ -423,6 +476,9 @@ impl BridgeState {
                             "not attached to session `{requested}`; call attach_session first (it is not attached, or does not exist)"
                         )
                     },
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
             ))];
         }
@@ -444,6 +500,9 @@ impl BridgeState {
                     message: format!(
                         "this connection is attached to `{attached}`, not `{requested}`; attach to it first or use another connection"
                     ),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
             ))];
         }
@@ -480,12 +539,14 @@ impl BridgeState {
             let id = self.legacy_id();
             self.pending_simple
                 .push((id, api_id, SimpleKind::GlobalRuntimeCommand));
-            return vec![Outbound::Legacy(json!({
+            let mut legacy = json!({
                 "type": "global_runtime_command",
                 "id": id,
                 "command": command,
                 "args": args
-            }))];
+            });
+            self.apply_client_product_field(&mut legacy);
+            return vec![Outbound::Legacy(legacy)];
         }
 
         if req == "runtime_command" {
@@ -520,9 +581,10 @@ impl BridgeState {
             let id = self.legacy_id();
             self.pending_simple
                 .push((id, api_id, SimpleKind::RuntimeCommand));
-            return vec![Outbound::Legacy(
-                json!({"type": "runtime_command", "id": id, "command": command, "args": args}),
-            )];
+            let mut legacy =
+                json!({"type": "runtime_command", "id": id, "command": command, "args": args});
+            self.apply_client_product_field(&mut legacy);
+            return vec![Outbound::Legacy(legacy)];
         }
         if matches!(req, "configure_tools" | "list_tools" | "tool_result") {
             // Validate the typed surface even though this bridge accepts raw JSON.
@@ -608,11 +670,9 @@ impl BridgeState {
                         api_id,
                         crate::capabilities::rpc_snapshot_to_api_event(snapshot),
                     ))],
-                    Err(err) => Self::error_reply(
-                        api_id,
-                        ErrorCode::InvalidRequest,
-                        &err.to_string(),
-                    ),
+                    Err(err) => {
+                        Self::error_reply(api_id, ErrorCode::InvalidRequest, &err.to_string())
+                    }
                 }
             }
             "patch_config" => {
@@ -647,11 +707,9 @@ impl BridgeState {
                         }
                         out
                     }
-                    Err(err) => Self::error_reply(
-                        api_id,
-                        ErrorCode::InvalidRequest,
-                        &err.to_string(),
-                    ),
+                    Err(err) => {
+                        Self::error_reply(api_id, ErrorCode::InvalidRequest, &err.to_string())
+                    }
                 }
             }
             "archive_session" => {
@@ -743,6 +801,7 @@ impl BridgeState {
                 if let Some(name) = self.client_name.as_deref().filter(|n| !n.is_empty()) {
                     subscribe["client_name"] = json!(name);
                 }
+                self.apply_client_product_field(&mut subscribe);
                 // Sessions rooted inside a rayucode checkout are self-dev
                 // sessions: the daemon only enables the self-dev tools and
                 // prompt when the subscribe says so, and a client that opens
@@ -894,7 +953,26 @@ impl BridgeState {
             "get_history" => {
                 let id = self.legacy_id();
                 self.pending_simple.push((id, api_id, SimpleKind::History));
-                vec![Outbound::Legacy(json!({"type": "get_history", "id": id}))]
+                let limit = request["limit"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok());
+                let before_index = request["before_index"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok());
+                if self.history_pagination_supported && (limit.is_some() || before_index.is_some())
+                {
+                    let mut payload = json!({
+                        "type": "get_history_page",
+                        "id": id,
+                        "limit": limit.unwrap_or(60),
+                    });
+                    if let Some(before) = before_index {
+                        payload["before_index"] = json!(before);
+                    }
+                    vec![Outbound::Legacy(payload)]
+                } else {
+                    vec![Outbound::Legacy(json!({"type": "get_history", "id": id}))]
+                }
             }
             // Answered from the stored record rather than the daemon: the
             // legacy protocol can only speak about the attached session, and
@@ -909,6 +987,9 @@ impl BridgeState {
                         session_id: session_id.to_string(),
                         messages: Self::stored_tail(session_id, limit),
                         images: Vec::new(),
+                        has_more: false,
+                        next_before_index: None,
+                        total_messages: None,
                     },
                 ))]
             }
@@ -942,14 +1023,41 @@ impl BridgeState {
                 let sources: Option<Vec<String>> = request
                     .get("sources")
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
+                // Opt-in sources (Antigravity) are only *discovered* when named,
+                // so older clients never receive an external row they cannot
+                // label or open. Already-imported sessions are ordinary Rayu
+                // sessions and keep using the client's own filter.
+                let discovery_sources =
+                    rayucode_base::import::discovery::api_default_source_filter(sources.as_deref());
                 // A fresh API connection has not received a daemon `state`
                 // snapshot. Start with every persisted record, then merge the
                 // live snapshot so unattached dashboards and global event
                 // subscribers discover complete session state.
+                let include_native_rayu = sources.as_deref().is_none_or(|filter| {
+                    rayucode_base::import::discovery::source_matches_filter("rayu", Some(filter))
+                });
                 let limit = request["limit"].as_u64().map(|limit| limit as usize);
-                let mut ids: BTreeSet<String> =
-                    Self::stored_session_ids(limit).into_iter().collect();
-                let saved_ids: Vec<String> = if limit.is_some() {
+                // When the client explicitly asks for only external source(s) (e.g.
+                // `sources: ["codex"]`), avoid loading hundreds of unrelated native
+                // Rayu sessions just to discard them after filtering; keep only
+                // already-imported sessions whose source matches the filter.
+                let mut ids: BTreeSet<String> = if include_native_rayu {
+                    Self::stored_session_ids(limit).into_iter().collect()
+                } else {
+                    Self::stored_session_ids(None)
+                        .into_iter()
+                        .filter(|id| {
+                            rayucode_base::import::discovery::infer_imported_session_source(id)
+                                .is_some_and(|(src, _)| {
+                                    rayucode_base::import::discovery::source_matches_filter(
+                                        src,
+                                        sources.as_deref(),
+                                    )
+                                })
+                        })
+                        .collect()
+                };
+                let saved_ids: Vec<String> = if limit.is_some() && include_native_rayu {
                     // Bookmarks are how users find old work, so a recency
                     // limit must never hide them from pickers.
                     Self::saved_session_ids()
@@ -957,9 +1065,11 @@ impl BridgeState {
                     Vec::new()
                 };
                 let ids_loaded = list_started.elapsed();
-                ids.extend(self.known_sessions.iter().cloned());
-                if let Some(attached) = self.session_id.clone() {
-                    ids.insert(attached);
+                if include_native_rayu {
+                    ids.extend(self.known_sessions.iter().cloned());
+                    if let Some(attached) = self.session_id.clone() {
+                        ids.insert(attached);
+                    }
                 }
                 if let Some(limit) = limit {
                     let mut recent: Vec<_> = ids.into_iter().collect();
@@ -969,13 +1079,15 @@ impl BridgeState {
                     recent.truncate(limit);
                     ids = recent.into_iter().collect();
                     ids.extend(saved_ids);
-                    if let Some(attached) = self.session_id.clone() {
+                    if include_native_rayu && let Some(attached) = self.session_id.clone() {
                         ids.insert(attached);
                     }
                 }
                 // Connected user clients must remain discoverable even when
                 // their idle session is older than the persisted recency page.
-                ids.extend(self.user_connected_sessions.iter().cloned());
+                if include_native_rayu {
+                    ids.extend(self.user_connected_sessions.iter().cloned());
+                }
                 // Titles are deliberately not cached. A rename is persisted
                 // before `SessionRenamed` is broadcast, and every list call
                 // should reflect that newest canonical value even on another
@@ -1052,8 +1164,11 @@ impl BridgeState {
                             Some((src, ext_id)) => (Some(src.to_string()), Some(ext_id), true),
                             None => (None, None, false),
                         };
+                        let active_products = self.active_products_for(&session_id);
                         SessionInfo {
-                            user_connected: self.user_connected_sessions.contains(&session_id),
+                            user_connected: self.user_connected_sessions.contains(&session_id)
+                                || !active_products.is_empty(),
+                            active_products,
                             edit_stats: None,
                             parent_session_id: None,
                             agent_label: None,
@@ -1097,13 +1212,12 @@ impl BridgeState {
                 rayucode_harness_api::enrich_sessions_from_local_edit_stats(&mut sessions);
 
                 if include_external {
-                    let scan_limit = limit.unwrap_or(
-                        rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT,
-                    );
+                    let scan_limit = limit
+                        .unwrap_or(rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT);
                     let external = self.prefetched_external_sessions.take().unwrap_or_else(|| {
                         rayucode_base::import::discovery::list_external_sessions(
                             scan_limit,
-                            sources.as_deref(),
+                            Some(&discovery_sources),
                         )
                     });
                     sessions = merge_session_infos_with_external(
@@ -1190,9 +1304,11 @@ impl BridgeState {
                 }
                 let id = self.legacy_id();
                 self.pending_simple.push((id, api_id, SimpleKind::Ok));
-                vec![Outbound::Legacy(json!({
+                let mut legacy = json!({
                     "type": "notify_auth_changed", "id": id, "provider": provider
-                }))]
+                });
+                self.apply_client_product_field(&mut legacy);
+                vec![Outbound::Legacy(legacy)]
             }
             "invalidate_usage" => {
                 let legacy_type = match request["provider"].as_str().unwrap_or("") {
@@ -1250,6 +1366,9 @@ impl BridgeState {
                 {
                     return Self::error_reply(api_id, ErrorCode::Internal, &message);
                 }
+                if provider == "rayu" {
+                    rayucode_base::rayu::sync_after_api_key_file_update(configured);
+                }
                 let id = self.legacy_id();
                 self.pending_simple.push((
                     id,
@@ -1259,7 +1378,7 @@ impl BridgeState {
                         configured,
                     },
                 ));
-                vec![Outbound::Legacy(json!({
+                let mut legacy = json!({
                     "type": "notify_auth_changed",
                     "id": id,
                     "provider": provider,
@@ -1268,7 +1387,9 @@ impl BridgeState {
                         "credential_source": "api_key_file",
                         "auth_method": "remote_tui_paste_api_key"
                     }
-                }))]
+                });
+                self.apply_client_product_field(&mut legacy);
+                vec![Outbound::Legacy(legacy)]
             }
             "read_file" => {
                 let session_id = request["session_id"].as_str().unwrap_or("");
@@ -1532,6 +1653,9 @@ impl BridgeState {
                         ApiEvent::Error {
                             code: ErrorCode::InvalidRequest,
                             message: "set_model needs a non-empty `model`".into(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     ))];
                 }
@@ -1551,6 +1675,9 @@ impl BridgeState {
                         ApiEvent::Error {
                             code: ErrorCode::InvalidRequest,
                             message: "set_reasoning_effort needs a non-empty `effort`".into(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     ))];
                 }
@@ -1722,18 +1849,34 @@ impl BridgeState {
             }
             "question_response" => {
                 if !self.supports_user_questions {
-                    return Self::error_reply(api_id, ErrorCode::InvalidRequest, "User questions are not enabled on this connection");
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "User questions are not enabled on this connection",
+                    );
                 }
-                let Ok(rayucode_harness_api::ApiRequest::QuestionResponse { session_id, request_id, response }) =
-                    serde_json::from_value(request.clone())
+                let Ok(rayucode_harness_api::ApiRequest::QuestionResponse {
+                    session_id,
+                    request_id,
+                    response,
+                }) = serde_json::from_value(request.clone())
                 else {
-                    return Self::error_reply(api_id, ErrorCode::InvalidRequest, "Invalid question response");
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "Invalid question response",
+                    );
                 };
                 if self.session_id.as_deref() != Some(&session_id) {
-                    return Self::error_reply(api_id, ErrorCode::InvalidRequest, "Question belongs to another session");
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "Question belongs to another session",
+                    );
                 }
                 let id = self.legacy_id();
-                self.pending_simple.push((id, api_id, SimpleKind::ToolControl));
+                self.pending_simple
+                    .push((id, api_id, SimpleKind::ToolControl));
                 vec![Outbound::Legacy(json!({
                     "type": "question_response", "id": id,
                     "session_id": session_id, "request_id": request_id, "response": response,
@@ -1787,6 +1930,9 @@ impl BridgeState {
                             message: "permission prompts are not enabled on this connection \
                                       (set `supports_permissions: true` in `hello`)"
                                 .into(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     ))];
                 }
@@ -1825,6 +1971,9 @@ impl BridgeState {
                 ApiEvent::Error {
                     code: ErrorCode::UnknownRequest,
                     message: format!("unknown request: {other}"),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
             ))],
         }
@@ -1859,14 +2008,8 @@ impl BridgeState {
             | "conversation_search"
             | "memory"
             | "todo" => "safe",
-            "edit"
-            | "multiedit"
-            | "write"
-            | "patch"
-            | "apply_patch"
-            | "write_excel"
-            | "create_powerpoint"
-            | "save_template" => "bounded",
+            "edit" | "multiedit" | "write" | "patch" | "apply_patch" | "notebook_edit"
+            | "NotebookEdit" | "write_excel" | "create_powerpoint" | "save_template" => "bounded",
             "bash" | "shell" | "run_command" => {
                 let Some(cmd) = input.get("command").and_then(Value::as_str) else {
                     return Some("confirm".into());
@@ -2200,6 +2343,53 @@ impl BridgeState {
     }
 
     /// Translate one legacy server event (raw JSON) into API frames.
+    /// Translate a legacy daemon event while taking ownership of large opaque
+    /// fields (such as `runtime_command_result.data`) instead of deep-cloning
+    /// megabyte `serde_json::Value` trees.
+    pub fn legacy_event_to_api_mut(&mut self, event: &mut Value) -> Vec<ServerFrame> {
+        if event.get("type").and_then(Value::as_str) == Some("runtime_command_result") {
+            let legacy_id = event["id"].as_u64().unwrap_or(0);
+            let (api_id, is_global) =
+                if let Some(api_id) = self.take_simple(legacy_id, SimpleKind::RuntimeCommand) {
+                    (api_id, false)
+                } else if let Some(api_id) =
+                    self.take_simple(legacy_id, SimpleKind::GlobalRuntimeCommand)
+                {
+                    (api_id, true)
+                } else {
+                    return vec![];
+                };
+            let Ok(command) = serde_json::from_value(event["command"].take()) else {
+                return vec![ServerFrame::reply(
+                    api_id,
+                    ApiEvent::Error {
+                        code: ErrorCode::Internal,
+                        message: "Invalid runtime command response".into(),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
+                    },
+                )];
+            };
+            let data = event["data"].take();
+            let message = event["message"].as_str().unwrap_or("").into();
+            return vec![ServerFrame::reply(
+                api_id,
+                ApiEvent::RuntimeCommandResult {
+                    session_id: if is_global {
+                        String::new()
+                    } else {
+                        self.session_id.clone().unwrap_or_default()
+                    },
+                    command,
+                    data,
+                    message,
+                },
+            )];
+        }
+        self.legacy_event_to_api(event)
+    }
+
     pub fn legacy_event_to_api(&mut self, event: &Value) -> Vec<ServerFrame> {
         let mut active_turn_id = self.turn_fence.active_turn_id();
         let mut frames = match event["type"].as_str().unwrap_or("") {
@@ -2252,12 +2442,13 @@ impl BridgeState {
                     if event["type"] == "error" {
                         self.pending_message_id = None;
                         let message = event["message"].as_str().unwrap_or("").to_string();
-                        let code =
-                            crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal);
-                        let mut err_frames = vec![ServerFrame::event(ApiEvent::Error {
-                            code,
-                            message,
-                        })];
+                        let code = crate::capabilities::classify_daemon_error(
+                            &message,
+                            ErrorCode::Internal,
+                        );
+                        let mut err_frames = vec![ServerFrame::event(
+                            api_error_from_daemon_message(code, message),
+                        )];
                         self.stamp_stream_frames(&mut err_frames, active_turn_id.as_deref());
                         return err_frames;
                     }
@@ -2276,7 +2467,7 @@ impl BridgeState {
                         crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal);
                     return vec![ServerFrame::reply(
                         api_id,
-                        ApiEvent::Error { code, message },
+                        api_error_from_daemon_message(code, message),
                     )];
                 }
                 if self.pending_control_done_ids.contains(&id)
@@ -2340,23 +2531,25 @@ impl BridgeState {
         let kind = event["type"].as_str().unwrap_or("");
         if kind == "runtime_command_result" {
             let legacy_id = event["id"].as_u64().unwrap_or(0);
-            let (api_id, is_global) = if let Some(api_id) =
-                self.take_simple(legacy_id, SimpleKind::RuntimeCommand)
-            {
-                (api_id, false)
-            } else if let Some(api_id) =
-                self.take_simple(legacy_id, SimpleKind::GlobalRuntimeCommand)
-            {
-                (api_id, true)
-            } else {
-                return vec![];
-            };
+            let (api_id, is_global) =
+                if let Some(api_id) = self.take_simple(legacy_id, SimpleKind::RuntimeCommand) {
+                    (api_id, false)
+                } else if let Some(api_id) =
+                    self.take_simple(legacy_id, SimpleKind::GlobalRuntimeCommand)
+                {
+                    (api_id, true)
+                } else {
+                    return vec![];
+                };
             let Ok(command) = serde_json::from_value(event["command"].clone()) else {
                 return vec![ServerFrame::reply(
                     api_id,
                     ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: "Invalid runtime command response".into(),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     },
                 )];
             };
@@ -2426,6 +2619,9 @@ impl BridgeState {
                     Err(error) => ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: format!("invalid daemon tools response: {error}"),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -2438,8 +2634,11 @@ impl BridgeState {
                 }
                 let mut payload = event.clone();
                 payload["ev"] = json!(kind);
-                serde_json::from_value::<ApiEvent>(payload).ok()
-                    .map(ServerFrame::event).into_iter().collect()
+                serde_json::from_value::<ApiEvent>(payload)
+                    .ok()
+                    .map(ServerFrame::event)
+                    .into_iter()
+                    .collect()
             }
             "permission_request" => {
                 if !self.supports_permissions
@@ -2478,14 +2677,15 @@ impl BridgeState {
                     .as_str()
                     .map(str::to_string)
                     .unwrap_or_else(|| session(self));
-                if session_id.is_empty() || self.session_id.as_deref() != Some(session_id.as_str())
-                {
+                let matches_current = self.session_id.as_deref() == Some(session_id.as_str());
+                let matches_pending_attach = matches!(
+                    &self.pending_attach_id,
+                    Some((_, _, Some(target))) if target == &session_id
+                );
+                if session_id.is_empty() || (!matches_current && !matches_pending_attach) {
                     return vec![];
                 }
-                vec![ServerFrame::event(ApiEvent::PermissionModeChanged {
-                    session_id,
-                    mode,
-                })]
+                self.permission_mode_frame(session_id, mode)
             }
             "tool_call" => {
                 // A custom call is an execution request, not a tool-start update.
@@ -2596,11 +2796,14 @@ impl BridgeState {
                             .entry(session_id.clone())
                             .or_insert_with(|| dir.clone());
                     }
+                    let active_products = self.active_products_for(&session_id);
                     let mut frames = vec![ServerFrame::reply(
                         api_id,
                         ApiEvent::Attached {
                             session: SessionInfo {
-                                user_connected: self.user_connected_sessions.contains(&session_id),
+                                user_connected: self.user_connected_sessions.contains(&session_id)
+                                    || !active_products.is_empty(),
+                                active_products,
                                 edit_stats: None,
                                 parent_session_id: None,
                                 agent_label: None,
@@ -2632,10 +2835,11 @@ impl BridgeState {
                                 save_label: metadata
                                     .as_ref()
                                     .and_then(PersistedSessionMetadata::save_label),
-                                source: rayucode_base::import::discovery::infer_imported_session_source(
-                                    &session_id,
-                                )
-                                .map(|(src, _)| src.to_string()),
+                                source:
+                                    rayucode_base::import::discovery::infer_imported_session_source(
+                                        &session_id,
+                                    )
+                                    .map(|(src, _)| src.to_string()),
                                 external_session_id:
                                     rayucode_base::import::discovery::infer_imported_session_source(
                                         &session_id,
@@ -2680,13 +2884,33 @@ impl BridgeState {
                     vec![]
                 }
             }
+            "peer_user_message" => {
+                let content = event["content"].as_str().unwrap_or("").to_string();
+                let product = event["product"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if content.trim().is_empty() {
+                    vec![]
+                } else {
+                    self.observed_turn_active = true;
+                    vec![ServerFrame::event(ApiEvent::PeerUserMessage {
+                        session_id: session(self),
+                        content,
+                        product,
+                    })]
+                }
+            }
             "text_delta" => {
                 let text = event["text"].as_str().unwrap_or("").to_string();
                 let message_id = if text.is_empty() {
                     self.text_message_id.clone()
                 } else {
                     let id = self.text_message_id();
-                    self.text_attempt.last_mut().unwrap().1.push_str(&text);
+                    if let Some((_, buf, _)) = self.text_attempt.last_mut() {
+                        buf.push_str(&text);
+                    }
                     Some(id)
                 };
                 vec![ServerFrame::event(ApiEvent::TextDelta {
@@ -2795,6 +3019,24 @@ impl BridgeState {
                     _ => vec![],
                 }
             }
+            // The daemon sends `todos` on attach and whenever the attached
+            // session's list is saved, including saves made outside this
+            // client's turn (swarm lane mirroring, plan sync). Forward it as
+            // the same `todo_state` snapshot `get_todo_state` returns, so
+            // bridge clients stay as current as the TUI.
+            "todos" => {
+                let session_id = event["session_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .or(self.session_id.as_deref());
+                match session_id.map(|id| (id, Self::todo_home(id))) {
+                    Some((session_id, Ok(home))) => vec![ServerFrame::event(ApiEvent::TodoState {
+                        session_id: session_id.to_string(),
+                        state: rayucode_todo_policy::store::load_snapshot(&home, session_id),
+                    })],
+                    _ => vec![],
+                }
+            }
             "file_changes_state" => {
                 let take_pending_file_changes = |state: &mut Self| {
                     event["id"]
@@ -2822,6 +3064,9 @@ impl BridgeState {
                                     message: format!(
                                         "invalid daemon file_changes_state response: {error}"
                                     ),
+                                    detail_code: None,
+                                    model_code: None,
+                                    request_url: None,
                                 },
                             )],
                             None => vec![],
@@ -2864,6 +3109,9 @@ impl BridgeState {
                     Err(error) => ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: format!("invalid daemon file_change_diff response: {error}"),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -2883,6 +3131,9 @@ impl BridgeState {
                         message: format!(
                             "invalid daemon file_change_action_result response: {error}"
                         ),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -2921,6 +3172,51 @@ impl BridgeState {
                     turn_credits,
                     billable_tokens: event["billable_tokens"].as_u64(),
                     tokens_per_credit: event["tokens_per_credit"].as_u64(),
+                })]
+            }
+            "model_fallback" => {
+                let requested_model = event["requested_model"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let served_model = event["served_model"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if requested_model.is_empty() || served_model.is_empty() {
+                    return vec![];
+                }
+                let served_model_label = event["served_model_label"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let reason = event["reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let message = event["message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        rayucode_harness_api::format_model_fallback_notice(
+                            &requested_model,
+                            &served_model,
+                            served_model_label.as_deref(),
+                        )
+                    });
+                vec![ServerFrame::event(ApiEvent::ModelFallback {
+                    session_id: session(self),
+                    requested_model,
+                    served_model,
+                    served_model_label,
+                    reason,
+                    message,
                 })]
             }
             "kv_cache_miss" => vec![ServerFrame::event(ApiEvent::KvCacheMiss {
@@ -3041,11 +3337,10 @@ impl BridgeState {
             })],
             "context_message_added" => {
                 let id = event["id"].as_u64().unwrap_or(0);
-                if self
+                if let Some((_, api_id)) = self
                     .pending_no_reply_message_id
-                    .is_some_and(|(legacy_id, _)| legacy_id == id)
+                    .take_if(|(legacy_id, _)| *legacy_id == id)
                 {
-                    let (_, api_id) = self.pending_no_reply_message_id.take().unwrap();
                     vec![ServerFrame::reply(api_id, ApiEvent::Ok)]
                 } else {
                     vec![]
@@ -3053,23 +3348,25 @@ impl BridgeState {
             }
             "split_response" => {
                 let id = event["id"].as_u64().unwrap_or(0);
-                if !self
+                let Some((_, api_id)) = self
                     .pending_fork_id
-                    .is_some_and(|(legacy_id, _)| legacy_id == id)
-                {
+                    .take_if(|(legacy_id, _)| *legacy_id == id)
+                else {
                     return vec![];
-                }
-                let (_, api_id) = self.pending_fork_id.take().unwrap();
+                };
                 let session_id = event["new_session_id"]
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
                 let metadata = Self::resolve_session_metadata(&session_id);
+                let active_products = self.active_products_for(&session_id);
                 vec![ServerFrame::reply(
                     api_id,
                     ApiEvent::SessionForked {
                         session: SessionInfo {
-                            user_connected: self.user_connected_sessions.contains(&session_id),
+                            user_connected: self.user_connected_sessions.contains(&session_id)
+                                || !active_products.is_empty(),
+                            active_products,
                             edit_stats: None,
                             parent_session_id: None,
                             agent_label: None,
@@ -3193,7 +3490,10 @@ impl BridgeState {
                                         && !trimmed.starts_with("Earlier conversation compacted"))
                                     || (role == "user"
                                         && (trimmed.starts_with("[System reminder:")
-                                            || trimmed.starts_with("<system-reminder>")));
+                                            || trimmed.starts_with("<system-reminder>")
+                                            || trimmed.starts_with(
+                                                "[Older tool screenshot omitted from history to bound transcript size:",
+                                            )));
                                 let (origin, visibility) = if is_internal {
                                     (
                                         Some(MessageOrigin::EngineInternal),
@@ -3237,6 +3537,9 @@ impl BridgeState {
                         session_id: session(self),
                         messages,
                         images,
+                        has_more: false,
+                        next_before_index: None,
+                        total_messages: None,
                     },
                 )];
                 // A snapshot requested before newer stream/terminal events must
@@ -3253,6 +3556,105 @@ impl BridgeState {
                 }
                 // Correlation establishes ownership, but reject a conflicting
                 // explicit session id rather than hydrating the wrong panel.
+                if event["session_id"]
+                    .as_str()
+                    .is_none_or(|sid| Some(sid) == self.session_id.as_deref())
+                {
+                    frames.extend(Self::side_panel_frame(&session(self), &event["side_panel"]));
+                    frames.extend(Self::applet_frame(&session(self), &event["applets"]));
+                    frames.extend(Self::file_changes_frame(
+                        &session(self),
+                        &event["file_changes"],
+                    ));
+                }
+                frames
+            }
+            "history_page" => {
+                let id = event["id"].as_u64().unwrap_or(0);
+                let Some(api_id) = self.take_simple(id, SimpleKind::History) else {
+                    return vec![];
+                };
+                let mut messages: Vec<HistoryMessage> = event["messages"]
+                    .as_array()
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .map(|m| {
+                                let role = m["role"].as_str().unwrap_or("").to_string();
+                                let content = m["content"].as_str().unwrap_or("").to_string();
+                                let trimmed = content.trim_start();
+                                let is_internal = m["is_engine_internal"].as_bool() == Some(true)
+                                    || (role == "system"
+                                        && !trimmed.starts_with("Earlier conversation compacted"))
+                                    || (role == "user"
+                                        && (trimmed.starts_with("[System reminder:")
+                                            || trimmed.starts_with("<system-reminder>")
+                                            || trimmed.starts_with(
+                                                "[Older tool screenshot omitted from history to bound transcript size:",
+                                            )));
+                                let (origin, visibility) = if is_internal {
+                                    (
+                                        Some(MessageOrigin::EngineInternal),
+                                        Some(MessageVisibility::Hidden),
+                                    )
+                                } else if role == "user" {
+                                    (
+                                        Some(MessageOrigin::UserTyped),
+                                        Some(MessageVisibility::Visible),
+                                    )
+                                } else {
+                                    (None, Some(MessageVisibility::Visible))
+                                };
+                                HistoryMessage {
+                                    response_stats: serde_json::from_value(
+                                        m["response_stats"].clone(),
+                                    )
+                                    .unwrap_or(None),
+                                    role,
+                                    content,
+                                    tool: Self::history_tool(m),
+                                    origin,
+                                    visibility,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if history_activity == Some(true) {
+                    let start = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
+                    for message in &mut messages[start..] {
+                        message.response_stats = None;
+                    }
+                }
+                let images = serde_json::from_value(event["images"].clone()).unwrap_or_default();
+                let has_more = event["has_more"].as_bool().unwrap_or(false);
+                let next_before_index = event["next_before_index"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok());
+                let total_messages = event["total_messages"]
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok());
+                let mut frames = vec![ServerFrame::reply(
+                    api_id,
+                    ApiEvent::History {
+                        session_id: session(self),
+                        messages,
+                        images,
+                        has_more,
+                        next_before_index,
+                        total_messages,
+                    },
+                )];
+                let fresh_activity =
+                    self.pending_activity_snapshots.remove(&id) == Some(self.activity_version);
+                if fresh_activity && let Some(active) = history_activity {
+                    self.observed_turn_active = active;
+                    frames.push(ServerFrame::event(ApiEvent::SessionStatus {
+                        session_id: session(self),
+                        status: if active { "running" } else { "idle" }.into(),
+                        pending_soft_interrupts: None,
+                    }));
+                }
                 if event["session_id"]
                     .as_str()
                     .is_none_or(|sid| Some(sid) == self.session_id.as_deref())
@@ -3299,13 +3701,13 @@ impl BridgeState {
                 // Relayed as a real error so a client sees a failed request
                 // instead of a silent no-op that leaves the picker wrong.
                 if let Some(error) = event["error"].as_str() {
-                    let frame = ApiEvent::Error {
-                        code: crate::capabilities::classify_daemon_error(
+                    let frame = api_error_from_daemon_message(
+                        crate::capabilities::classify_daemon_error(
                             error,
                             ErrorCode::InvalidRequest,
                         ),
-                        message: error.to_string(),
-                    };
+                        error.to_string(),
+                    );
                     return match reply_to {
                         Some(api_id) => vec![ServerFrame::reply(api_id, frame)],
                         None => vec![],
@@ -3380,6 +3782,9 @@ impl BridgeState {
                                 ErrorCode::InvalidRequest,
                             ),
                             message: error.to_string(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     )],
                     None => std::iter::once(ServerFrame::reply(api_id, ApiEvent::Ok))
@@ -3406,6 +3811,9 @@ impl BridgeState {
                                 ErrorCode::InvalidRequest,
                             ),
                             message,
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     )];
                 }
@@ -3469,16 +3877,82 @@ impl BridgeState {
             // body is the markdown the TUI renders. The API refuses to make
             // clients re-derive a progress bar from prose, so the two shapes
             // that matter (a progress tick and a task finishing) are parsed
-            // into one typed event and everything else is dropped.
+            // into one typed event. Swarm-scoped inter-agent messages and
+            // worker completion reports are forwarded as `swarm_message`.
             "notification" => {
                 let message = event["message"].as_str().unwrap_or("");
-                match parse_background_notification(message) {
-                    Some(mut progress) => {
-                        progress.session_id = session(self);
-                        vec![ServerFrame::event(progress.into_event())]
-                    }
-                    None => vec![],
+                if let Some(mut progress) = parse_background_notification(message) {
+                    progress.session_id = session(self);
+                    return vec![ServerFrame::event(progress.into_event())];
                 }
+                let notif_type = &event["notification_type"];
+                let notif_kind = notif_type["kind"].as_str().unwrap_or("");
+                let scope = notif_type["scope"].as_str().unwrap_or("");
+                if notif_kind == "message"
+                    && matches!(
+                        scope,
+                        "dm" | "cross_swarm_dm" | "broadcast" | "channel" | "swarm"
+                    )
+                {
+                    let from_session = event["from_session"].as_str().unwrap_or("").to_string();
+                    let from_name = event["from_name"].as_str().map(str::to_string);
+                    let channel = notif_type["channel"].as_str().map(str::to_string);
+                    let tldr = notif_type["tldr"].as_str().map(str::to_string);
+                    let attached_session = session(self);
+                    let is_direct = matches!(scope, "dm" | "cross_swarm_dm" | "swarm");
+                    let derived_kind = if scope == "swarm"
+                        && (message.to_ascii_lowercase().contains("completed")
+                            || message.to_ascii_lowercase().contains("finished")
+                            || message.to_ascii_lowercase().contains("output"))
+                    {
+                        "completion".to_string()
+                    } else if scope == "dm" && message.starts_with("Cross-swarm DM") {
+                        "cross_swarm_dm".to_string()
+                    } else {
+                        scope.to_string()
+                    };
+                    let timestamp_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    return vec![ServerFrame::event(ApiEvent::SwarmMessage {
+                        session_id: attached_session.clone(),
+                        swarm_id: event["swarm_id"].as_str().map(str::to_string),
+                        seq: event["seq"].as_u64(),
+                        kind: derived_kind,
+                        from_session,
+                        from_name,
+                        to_session: if is_direct && !attached_session.is_empty() {
+                            Some(attached_session)
+                        } else {
+                            None
+                        },
+                        to_name: None,
+                        channel,
+                        tldr,
+                        message: message.to_string(),
+                        timestamp_ms,
+                    })];
+                }
+                vec![]
+            }
+            "swarm_status" => {
+                let members = event["members"].as_array().cloned().unwrap_or_default();
+                let subagents = event["subagents"].as_array().cloned().unwrap_or_default();
+                let swarm_id = event["swarm_id"].as_str().map(str::to_string).or_else(|| {
+                    members.iter().find_map(|member| {
+                        member["runtime"]["swarm_id"]
+                            .as_str()
+                            .or_else(|| member["swarm_id"].as_str())
+                            .map(str::to_string)
+                    })
+                });
+                vec![ServerFrame::event(ApiEvent::SwarmStatus {
+                    session_id: session(self),
+                    swarm_id,
+                    members,
+                    subagents,
+                })]
             }
             "ack" => {
                 let id = event["id"].as_u64().unwrap_or(0);
@@ -3507,10 +3981,14 @@ impl BridgeState {
                     SimpleKind::Ok | SimpleKind::ToolControl => {
                         vec![ServerFrame::reply(api_id, ApiEvent::Ok)]
                     }
-                    SimpleKind::SetPermissionMode { session_id, mode } => vec![
-                        ServerFrame::reply(api_id, ApiEvent::Ok),
-                        ServerFrame::event(ApiEvent::PermissionModeChanged { session_id, mode }),
-                    ],
+                    SimpleKind::SetPermissionMode { session_id, mode } => {
+                        let mut frames = vec![ServerFrame::reply(api_id, ApiEvent::Ok)];
+                        // The caller's own change is always confirmed; only
+                        // the daemon's follow-up broadcast is deduplicated.
+                        self.last_permission_mode = None;
+                        frames.extend(self.permission_mode_frame(session_id, mode));
+                        frames
+                    }
                     SimpleKind::Credential {
                         provider,
                         configured,
@@ -3556,6 +4034,9 @@ impl BridgeState {
                         ApiEvent::Error {
                             code,
                             message: event["message"].as_str().unwrap_or("").to_string(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         },
                     )];
                 }
@@ -3590,10 +4071,10 @@ impl BridgeState {
                         .position(|(legacy_id, _, _)| *legacy_id == id)
                         .map(|index| self.pending_simple.remove(index).1)
                 });
-                let frame_event = ApiEvent::Error {
-                    code: crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal),
+                let frame_event = api_error_from_daemon_message(
+                    crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal),
                     message,
-                };
+                );
                 let mut frames = vec![match reply_to {
                     Some(api_id) => ServerFrame::reply(api_id, frame_event),
                     None => ServerFrame::event(frame_event),
@@ -3733,11 +4214,14 @@ impl BridgeState {
                         provider: route["provider"].as_str()?.to_string(),
                         api_method: route["api_method"].as_str()?.to_string(),
                         available: route["available"].as_bool().unwrap_or(false),
+                        presentation: serde_json::from_value(route["presentation"].clone())
+                            .unwrap_or(None),
                         detail: route["detail"].as_str().unwrap_or("").to_string(),
                         usage: serde_json::from_value(route["usage"].clone()).unwrap_or(None),
                         supported_efforts: Vec::new(),
                         default_effort: None,
                         context_window: route["context_window"].as_u64(),
+                        access: serde_json::from_value(route["access"].clone()).unwrap_or(None),
                     };
                     crate::capabilities::enrich_model_route(&mut info);
                     Some(info)
@@ -3987,11 +4471,10 @@ impl BridgeState {
     }
 
     fn rayu_home() -> Option<std::path::PathBuf> {
-        std::env::var_os("RAYU_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".rayu"))
-            })
+        // Same resolution as the engine (`RAYU_HOME`, then `RAYU_CONFIG_DIR`,
+        // then `~/.rayu`), or the bridge reads todos and indexes from a
+        // different directory than the daemon writes them to.
+        rayucode_base::storage::rayu_dir().ok()
     }
 
     fn recent_session_index_path() -> Option<std::path::PathBuf> {
@@ -4373,12 +4856,38 @@ impl BridgeState {
         )
     }
 
+    /// Emit `permission_mode_changed` unless the same mode was just reported
+    /// for the same session.
+    fn permission_mode_frame(
+        &mut self,
+        session_id: String,
+        mode: rayucode_harness_api::PermissionMode,
+    ) -> Vec<ServerFrame> {
+        if self
+            .last_permission_mode
+            .as_ref()
+            .is_some_and(|(last_session, last_mode)| {
+                *last_session == session_id && *last_mode == mode
+            })
+        {
+            return vec![];
+        }
+        self.last_permission_mode = Some((session_id.clone(), mode));
+        vec![ServerFrame::event(ApiEvent::PermissionModeChanged {
+            session_id,
+            mode,
+        })]
+    }
+
     fn error_reply(api_id: u64, code: ErrorCode, message: &str) -> Vec<Outbound> {
         vec![Outbound::Reply(ServerFrame::reply(
             api_id,
             ApiEvent::Error {
                 code,
                 message: message.to_string(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
         ))]
     }
@@ -4517,6 +5026,7 @@ fn merge_session_infos_with_external(
         } else {
             SessionInfo {
                 user_connected: false,
+                active_products: Vec::new(),
                 edit_stats: None,
                 session_id: record.session_id,
                 parent_session_id: None,
@@ -4555,13 +5065,39 @@ fn merge_session_infos_with_external(
     });
 
     if let Some(limit) = limit {
-        let mut kept_non_saved = 0usize;
+        // Apply per-source-group budgets so heavy native Rayu histories never
+        // crowd out Codex, Claude Code, Antigravity, Cursor, OpenCode, or Pi
+        // sessions from the unified listing. When a caller explicitly filters
+        // out native `rayu`, each requested external source gets the full `limit`.
+        let include_native_rayu =
+            sources.is_none_or(|filter| source_matches_filter("rayu", Some(filter)));
+        let external_bucket_limit = if include_native_rayu {
+            limit.min(100)
+        } else {
+            limit
+        };
+        let mut kept_by_bucket: BTreeMap<&'static str, usize> = BTreeMap::new();
         out.retain(|session| {
             if session.saved || session.user_connected {
                 return true;
             }
-            if kept_non_saved < limit {
-                kept_non_saved += 1;
+            let bucket = match session.source.as_deref().unwrap_or("rayu") {
+                "claude_code" | "claude_desktop" => "claude",
+                "codex" | "codex_desktop" => "codex",
+                "cursor" => "cursor",
+                "opencode" => "opencode",
+                "pi" => "pi",
+                "antigravity" => "antigravity",
+                _ => "rayu",
+            };
+            let cap = if bucket == "rayu" {
+                limit
+            } else {
+                external_bucket_limit
+            };
+            let count = kept_by_bucket.entry(bucket).or_insert(0);
+            if *count < cap {
+                *count += 1;
                 true
             } else {
                 false
@@ -4590,6 +5126,7 @@ fn external_summary_to_session_info(
     };
     SessionInfo {
         user_connected: false,
+        active_products: Vec::new(),
         edit_stats: None,
         session_id,
         parent_session_id: None,
@@ -4621,10 +5158,13 @@ pub fn list_external_projects_reply(api_id: u64, request: &Value) -> ServerFrame
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // Opt-in sources (Antigravity) are only listed when the client names them.
+    let requested = source.map(|s| vec![s.to_string()]);
+    let sources = rayucode_base::import::discovery::api_default_source_filter(requested.as_deref());
 
-    let projects = rayucode_base::import::discovery::list_external_projects(
+    let projects = rayucode_base::import::discovery::list_external_projects_for_sources(
         rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT,
-        source,
+        Some(&sources),
     )
     .into_iter()
     .map(|project| {
@@ -4664,17 +5204,22 @@ pub fn import_external_sessions_reply(api_id: u64, request: &Value) -> ServerFra
             ApiEvent::Error {
                 code: ErrorCode::InvalidRequest,
                 message: "Invalid import_external_sessions request".to_string(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
         );
     };
 
     let discovery_items: Vec<rayucode_base::import::discovery::ImportExternalItem> = items
         .into_iter()
-        .map(|item| rayucode_base::import::discovery::ImportExternalItem {
-            source: item.source,
-            external_session_id: item.external_session_id,
-            external_path: item.external_path,
-        })
+        .map(
+            |item| rayucode_base::import::discovery::ImportExternalItem {
+                source: item.source,
+                external_session_id: item.external_session_id,
+                external_path: item.external_path,
+            },
+        )
         .collect();
 
     let outcome = rayucode_base::import::discovery::import_external_sessions(
@@ -4691,6 +5236,7 @@ pub fn import_external_sessions_reply(api_id: u64, request: &Value) -> ServerFra
             let updated_at_ms = Some(record.session.updated_at.timestamp_millis());
             SessionInfo {
                 user_connected: false,
+                active_products: Vec::new(),
                 edit_stats: None,
                 transcript_bytes: BridgeState::transcript_bytes(&session_id),
                 saved: record.session.saved,

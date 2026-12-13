@@ -62,6 +62,22 @@ export type SlashInvocation =
       text: string;
     };
 
+const SWARM_RUNTIME_SUBCOMMANDS = new Set([
+  "status",
+  "show",
+  "stats",
+  "list",
+  "board",
+  "on",
+  "off",
+  "toggle",
+  "spawn",
+  "stop",
+  "resume",
+  "dm",
+  "broadcast",
+]);
+
 function normalizeCanonicalName(name: string): string {
   return name.trim().replace(/^[/\$]+/, "").toLowerCase();
 }
@@ -109,14 +125,24 @@ function splitSlashArgs(rawArgs: string): string[] {
   return args;
 }
 
-function buildApiRequestParams(req: string, rawArgs: string): Record<string, unknown> {
+function buildApiRequestParams(
+  req: string,
+  rawArgs: string,
+  slashName?: string,
+): Record<string, unknown> {
   switch (req) {
     case "set_model":
       return rawArgs ? { model: rawArgs } : {};
     case "set_reasoning_effort":
       return rawArgs ? { effort: rawArgs } : {};
-    case "set_permission_mode":
+    case "set_permission_mode": {
+      if (slashName && normalizeCanonicalName(slashName) === "orchestrator") {
+        return rawArgs
+          ? { mode: "orchestrator", prompt: rawArgs }
+          : { mode: "orchestrator" };
+      }
       return rawArgs ? { mode: rawArgs } : {};
+    }
     case "rename_session":
       return rawArgs ? { title: rawArgs } : {};
     case "set_session_saved":
@@ -193,15 +219,25 @@ export function parseSlashInvocation(
           req: dispatch.req,
           slashName: matchedCommand.name,
           rawArgs,
-          params: buildApiRequestParams(dispatch.req, rawArgs),
+          params: buildApiRequestParams(dispatch.req, rawArgs, matchedCommand.name),
         };
       }
       if (dispatch.kind === "runtime_command") {
+        const args = rawArgs ? splitSlashArgs(rawArgs) : [];
+        // `/swarm <free-text goal>` (including the "Launch Swarm" quick-action chip)
+        // is a coordination prompt for the agent, not a control subcommand.
+        if (
+          dispatch.command === "swarm" &&
+          args.length > 0 &&
+          !SWARM_RUNTIME_SUBCOMMANDS.has(args[0]!.toLowerCase())
+        ) {
+          return plain;
+        }
         return {
           kind: "runtime_command",
           command: dispatch.command,
           slashName: matchedCommand.name,
-          args: rawArgs ? splitSlashArgs(rawArgs) : [],
+          args,
           rawArgs,
         };
       }

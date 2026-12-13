@@ -387,7 +387,7 @@ fn observe_bus_subagent_status_at(
         .clone()
         .filter(|t| !t.trim().is_empty())
         .or_else(|| stub.short_name.clone())
-        .unwrap_or_else(|| event.session_id[..8.min(event.session_id.len())].to_string());
+        .unwrap_or_else(|| rayucode_swarm_core::short_session_id(&event.session_id));
     let lower_title = title.to_ascii_lowercase();
     let kind = if lower_title.contains("review") {
         "review"
@@ -464,6 +464,41 @@ fn record_bus_only_subagent_at(
         entry.item.live_status = Some(parse_live_status(status_text, entry.started_at, now));
     }
     notify_changed();
+}
+
+/// Return active and retained-terminal subagents across all sessions, pruning
+/// entries past the 60s retention window.
+pub(crate) fn list_all() -> Vec<SubagentActivityItem> {
+    list_all_at(Instant::now())
+}
+
+fn list_all_at(now: Instant) -> Vec<SubagentActivityItem> {
+    let mut map = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let _ = prune_locked(&mut map, now);
+
+    let mut items: Vec<SubagentActivityItem> = map
+        .values()
+        .map(|entry| {
+            let mut item = entry.item.clone();
+            if let Some(live) = item.live_status.as_mut() {
+                let end = entry.finished_at.unwrap_or(now);
+                live.elapsed_ms = end
+                    .saturating_duration_since(entry.started_at)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
+            }
+            item
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        let a_active = a.status == "running";
+        let b_active = b.status == "running";
+        b_active
+            .cmp(&a_active)
+            .then_with(|| b.started_at_ms.cmp(&a.started_at_ms))
+            .then_with(|| a.subagent_id.cmp(&b.subagent_id))
+    });
+    items
 }
 
 /// Return active and retained-terminal subagents whose parent belongs to
@@ -618,10 +653,8 @@ mod tests {
 
         // Strictly past BUS_ONLY_STALE_TTL after last heartbeat -> transitions out
         // of "running" (no longer inflates active_agents) and enters retention.
-        let stale = list_for_parents_at(
-            &parents,
-            t_hb + BUS_ONLY_STALE_TTL + Duration::from_secs(5),
-        );
+        let stale =
+            list_for_parents_at(&parents, t_hb + BUS_ONLY_STALE_TTL + Duration::from_secs(5));
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].status, "completed");
 

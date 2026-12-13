@@ -151,6 +151,10 @@ impl MultiProvider {
                     std::env::var_os("RAYU_HOME").map(|value| value.into_encoded_bytes()),
                     crate::config::config_reload_generation(),
                     crate::rayu::other_providers_enabled(),
+                    self.resolved_client_product().as_str(),
+                    ProviderRegistry::new(self)
+                        .compatible_profile(RAYU_PROFILE_ID)
+                        .and_then(|runtime| runtime.catalog_sharing_identity()),
                 ),
                 Self::provider_key(active),
                 self.model(),

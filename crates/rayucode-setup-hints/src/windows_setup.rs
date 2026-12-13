@@ -19,24 +19,35 @@ fn detect_terminal() -> &'static str {
     }
 }
 
+fn apply_no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 fn is_alacritty_installed() -> bool {
-    std::process::Command::new("where")
-        .arg("alacritty")
+    let mut cmd = std::process::Command::new("where");
+    cmd.arg("alacritty")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stderr(std::process::Stdio::null());
+    apply_no_window(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn is_winget_available() -> bool {
-    std::process::Command::new("where")
-        .arg("winget")
+    let mut cmd = std::process::Command::new("where");
+    cmd.arg("winget")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stderr(std::process::Stdio::null());
+    apply_no_window(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 pub(super) fn find_alacritty_path() -> Option<String> {
@@ -55,10 +66,10 @@ pub(super) fn find_alacritty_path() -> Option<String> {
             return Some(p);
         }
     }
-    let output = std::process::Command::new("where")
-        .arg("alacritty")
-        .output()
-        .ok()?;
+    let mut where_cmd = std::process::Command::new("where");
+    where_cmd.arg("alacritty");
+    apply_no_window(&mut where_cmd);
+    let output = where_cmd.output().ok()?;
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         if let Some(line) = stdout.lines().next() {
@@ -184,9 +195,10 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
 
 fn stop_windows_hotkey_listeners() {
     let script = render_stop_windows_hotkey_listeners_script(std::process::id());
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output();
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", &script]);
+    apply_no_window(&mut cmd);
+    let _ = cmd.output();
 }
 
 fn render_startup_shortcut_script(shortcut_path: &Path, exe_path: &Path) -> String {
@@ -220,9 +232,10 @@ fn create_startup_shortcut(exe_path: &Path) -> Result<()> {
     let shortcut_path = startup_shortcut_path();
     let script = render_startup_shortcut_script(&shortcut_path, exe_path);
 
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()?;
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", &script]);
+    apply_no_window(&mut cmd);
+    let output = cmd.output()?;
     if !output.status.success() {
         anyhow::bail!(
             "Failed to create startup shortcut: {}",
@@ -1078,21 +1091,22 @@ pub(super) fn create_windows_desktop_shortcut(state: &mut SetupHintsState) -> Re
     let ps_script = format!(
         r#"
 $shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut("{shortcut_path}")
-$shortcut.TargetPath = "{target}"
-$shortcut.Arguments = '{args}'
-$shortcut.Description = "rayu - AI coding agent"
+$shortcut = $shell.CreateShortcut({shortcut_path})
+$shortcut.TargetPath = {target}
+$shortcut.Arguments = {args}
+$shortcut.Description = 'rayu - AI coding agent'
 $shortcut.Save()
-Write-Output "OK"
+Write-Output 'OK'
 "#,
-        shortcut_path = shortcut_path,
-        target = target,
-        args = args,
+        shortcut_path = ps_single_quote(&shortcut_path),
+        target = ps_single_quote(&target),
+        args = ps_single_quote(&args),
     );
 
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps_script])
-        .output()?;
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", &ps_script]);
+    apply_no_window(&mut cmd);
+    let output = cmd.output()?;
 
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);

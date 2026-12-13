@@ -9,9 +9,9 @@ use crate::file_changes::{
     FileChangeActionKind, FileChangeConflict, FileChangeDiffPayload, FileChangeEntrySummary,
     FileChangeHunk, FileChangeKind, FileChangeStatus, FileChangesSnapshot,
 };
-use crate::tui::markdown;
 use crate::tui::ui::file_changes_card::{left_truncate_path, right_truncate_cells};
-use crate::tui::ui_diff::{diff_add_color, diff_del_color, tint_span_with_diff_color};
+use crate::tui::ui_diff::{diff_add_color, diff_del_color};
+use crate::tui::ui_structured_diff::{render_hunk_lines, rows_from_file_change_hunks};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 use rayucode_tui_style::theme::{
@@ -87,7 +87,11 @@ impl FileReviewOverlayState {
         self.selected_path = Some(snap.files[self.selected_index].path.clone());
     }
 
-    pub fn select_index(&mut self, snapshot: Option<&FileChangesSnapshot>, idx: usize) -> Option<String> {
+    pub fn select_index(
+        &mut self,
+        snapshot: Option<&FileChangesSnapshot>,
+        idx: usize,
+    ) -> Option<String> {
         let snap = snapshot?;
         if snap.files.is_empty() {
             return None;
@@ -105,7 +109,11 @@ impl FileReviewOverlayState {
         Some(path)
     }
 
-    pub fn step_selection(&mut self, snapshot: Option<&FileChangesSnapshot>, delta: isize) -> Option<String> {
+    pub fn step_selection(
+        &mut self,
+        snapshot: Option<&FileChangesSnapshot>,
+        delta: isize,
+    ) -> Option<String> {
         let snap = snapshot?;
         if snap.files.is_empty() {
             return None;
@@ -183,7 +191,6 @@ pub(crate) fn clear_overlay_layout() {
     #[cfg(test)]
     {
         TEST_OVERLAY_LAYOUT.with(|state| *state.borrow_mut() = OverlayLayoutRegistry::default());
-        return;
     }
     #[cfg(not(test))]
     {
@@ -198,7 +205,6 @@ fn store_overlay_layout(layout: OverlayLayoutRegistry) {
     #[cfg(test)]
     {
         TEST_OVERLAY_LAYOUT.with(|state| *state.borrow_mut() = layout);
-        return;
     }
     #[cfg(not(test))]
     {
@@ -278,68 +284,15 @@ fn kind_badge(kind: FileChangeKind) -> (&'static str, Color) {
 }
 
 /// Build syntax-highlighted unified diff lines from hunks using the shared
-/// `markdown::highlight_line` + `ui_diff::tint_span_with_diff_color` pipeline.
+/// `ui_structured_diff` pipeline (stateful VS Code highlighting + theme row
+/// backgrounds + word-level diff highlights).
 pub(crate) fn build_highlighted_hunk_lines(
     hunks: &[FileChangeHunk],
     file_ext: Option<&str>,
+    fill_width: Option<usize>,
 ) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    let max_line = hunks
-        .iter()
-        .map(|h| {
-            h.old_start
-                .saturating_add(h.old_lines)
-                .max(h.new_start.saturating_add(h.new_lines))
-        })
-        .max()
-        .unwrap_or(1);
-    let num_w = max_line.to_string().len().max(3);
-    let blank_num = " ".repeat(num_w);
-
-    for hunk in hunks {
-        out.push(Line::from(Span::styled(
-            hunk.header.clone(),
-            Style::default()
-                .fg(file_link_color())
-                .add_modifier(Modifier::BOLD),
-        )));
-
-        let mut old_ln = hunk.old_start;
-        let mut new_ln = hunk.new_start;
-        for raw in &hunk.lines {
-            let line = raw.trim_end_matches(['\r', '\n']);
-            if let Some(rest) = line.strip_prefix('+') {
-                let prefix = format!("{blank_num} {:>num_w$} │+", new_ln);
-                new_ln += 1;
-                let mut spans = vec![Span::styled(prefix, Style::default().fg(diff_add_color()))];
-                for span in markdown::highlight_line(rest, file_ext) {
-                    spans.push(tint_span_with_diff_color(span, diff_add_color()));
-                }
-                out.push(Line::from(spans));
-            } else if let Some(rest) = line.strip_prefix('-') {
-                let prefix = format!("{:>num_w$} {blank_num} │-", old_ln);
-                old_ln += 1;
-                let mut spans = vec![Span::styled(prefix, Style::default().fg(diff_del_color()))];
-                for span in markdown::highlight_line(rest, file_ext) {
-                    spans.push(tint_span_with_diff_color(span, diff_del_color()));
-                }
-                out.push(Line::from(spans));
-            } else if let Some(rest) = line.strip_prefix(' ') {
-                let prefix = format!("{:>num_w$} {:>num_w$} │ ", old_ln, new_ln);
-                old_ln += 1;
-                new_ln += 1;
-                let mut spans = vec![Span::styled(prefix, Style::default().fg(dim_color()))];
-                spans.extend(markdown::highlight_line(rest, file_ext));
-                out.push(Line::from(spans));
-            } else {
-                out.push(Line::from(Span::styled(
-                    line.to_string(),
-                    Style::default().fg(dim_color()),
-                )));
-            }
-        }
-    }
-    out
+    let rows = rows_from_file_change_hunks(hunks, None);
+    render_hunk_lines(&rows, file_ext, true, fill_width)
 }
 
 /// Render the full-screen File Review Overlay.
@@ -425,7 +378,14 @@ pub(crate) fn draw_file_review_overlay(
             width: inner.width,
             height: 1,
         };
-        draw_toolbar_row(frame, toolbar_area, snapshot, selected, overlay, &mut registry);
+        draw_toolbar_row(
+            frame,
+            toolbar_area,
+            snapshot,
+            selected,
+            overlay,
+            &mut registry,
+        );
         y += 1;
     }
 
@@ -726,7 +686,10 @@ fn draw_conflict_banner(
     } else {
         String::new()
     };
-    let text = format!(" ⚠ Conflict ({}{}): {}", first.display_path, extra, first.reason);
+    let text = format!(
+        " ⚠ Conflict ({}{}): {}",
+        first.display_path, extra, first.reason
+    );
     let left_budget = (area.width as usize).saturating_sub(pill_w + 2);
     let fitted = right_truncate_cells(&text, left_budget);
     let fitted_w = UnicodeWidthStr::width(fitted.as_str());
@@ -802,7 +765,8 @@ fn draw_file_list(
         let stats_w = UnicodeWidthStr::width(stats.as_str());
         let prefix = if is_selected { "▸" } else { " " };
         // `▸✓M <path> <stats>`
-        let fixed_w = 1 + 1 + UnicodeWidthStr::width(badge) + 1 + stats_w + usize::from(stats_w > 0) + 1;
+        let fixed_w =
+            1 + 1 + UnicodeWidthStr::width(badge) + 1 + stats_w + usize::from(stats_w > 0) + 1;
         let path_budget = (area.width as usize).saturating_sub(fixed_w).max(4);
         let path_str = left_truncate_path(&entry.display_path, path_budget);
         let used = 1
@@ -903,13 +867,19 @@ fn draw_diff_pane(
                 Style::default().fg(dim_color()),
             )));
         } else {
-            diff_lines.extend(build_highlighted_hunk_lines(&payload.hunks, file_ext));
+            diff_lines.extend(build_highlighted_hunk_lines(
+                &payload.hunks,
+                file_ext,
+                Some(area.width as usize),
+            ));
         }
     } else {
         if overlay.loading_path.as_deref() == Some(entry.path.as_str()) {
             diff_lines.push(Line::from(Span::styled(
                 " Loading full diff…",
-                Style::default().fg(dim_color()).add_modifier(Modifier::ITALIC),
+                Style::default()
+                    .fg(dim_color())
+                    .add_modifier(Modifier::ITALIC),
             )));
         }
         if entry.is_binary {
@@ -918,7 +888,11 @@ fn draw_diff_pane(
                 Style::default().fg(dim_color()),
             )));
         } else if !entry.preview_hunks.is_empty() {
-            diff_lines.extend(build_highlighted_hunk_lines(&entry.preview_hunks, file_ext));
+            diff_lines.extend(build_highlighted_hunk_lines(
+                &entry.preview_hunks,
+                file_ext,
+                Some(area.width as usize),
+            ));
             if entry.preview_truncated {
                 diff_lines.push(Line::from(Span::styled(
                     " … preview truncated while full diff loads",
@@ -1054,11 +1028,7 @@ mod tests {
 
             let buf = terminal.backend().buffer();
             let full: String = (0..24)
-                .map(|y| {
-                    (0..width)
-                        .map(|x| buf[(x, y)].symbol())
-                        .collect::<String>()
-                })
+                .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(full.contains("File Changes Review"), "width={width}");

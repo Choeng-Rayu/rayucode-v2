@@ -570,12 +570,13 @@ fn find_wezterm_gui_binary() -> Option<String> {
     }
 
     for bin in &["wezterm-gui", "wezterm"] {
-        if let Ok(output) = Command::new("where")
+        let mut where_cmd = Command::new("where");
+        where_cmd
             .arg(bin)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        {
+            .stderr(Stdio::null());
+        crate::platform::apply_no_console_window(&mut where_cmd);
+        if let Ok(output) = where_cmd.output() {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if let Some(line) = stdout.lines().next() {
@@ -671,21 +672,14 @@ pub fn spawn_resume_in_new_terminal_with_context(
     }
 
     let wezterm_gui = find_wezterm_gui_binary();
-    let alacritty_available = Command::new("where")
-        .arg("alacritty")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let wt_available = std::env::var("WT_SESSION").is_ok()
-        || Command::new("where")
-            .arg("wt")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+    let where_exists = |bin: &str| {
+        let mut cmd = Command::new("where");
+        cmd.arg(bin).stdout(Stdio::null()).stderr(Stdio::null());
+        crate::platform::apply_no_console_window(&mut cmd);
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    };
+    let alacritty_available = where_exists("alacritty");
+    let wt_available = std::env::var("WT_SESSION").is_ok() || where_exists("wt");
 
     for term in resume_terminal_candidates_windows() {
         let status = match term.as_str() {
@@ -799,21 +793,14 @@ pub fn spawn_selfdev_in_new_terminal_with_context(
     }
 
     let wezterm_gui = find_wezterm_gui_binary();
-    let alacritty_available = Command::new("where")
-        .arg("alacritty")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let wt_available = std::env::var("WT_SESSION").is_ok()
-        || Command::new("where")
-            .arg("wt")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+    let where_exists = |bin: &str| {
+        let mut cmd = Command::new("where");
+        cmd.arg(bin).stdout(Stdio::null()).stderr(Stdio::null());
+        crate::platform::apply_no_console_window(&mut cmd);
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    };
+    let alacritty_available = where_exists("alacritty");
+    let wt_available = std::env::var("WT_SESSION").is_ok() || where_exists("wt");
 
     for term in resume_terminal_candidates_windows() {
         let status = match term.as_str() {

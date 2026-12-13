@@ -166,11 +166,163 @@ fn test_handle_server_event_session_renamed_updates_remote_title() {
         Some("Release planning")
     );
     assert_eq!(app.session.display_title(), Some("Release planning"));
+    assert_eq!(
+        crate::tui::TuiState::custom_session_title(&app).as_deref(),
+        Some("Release planning")
+    );
     assert!(app.display_messages().iter().any(|message| {
         message
             .content
             .contains("Renamed session to Release planning")
     }));
+
+    // Verify the rendered top input bar displays the renamed session beside the model.
+    app.remote_provider_model = Some("claude-sonnet-4-5".to_string());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
+    let render_lines = |app: &App, terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>| {
+        terminal
+            .draw(|frame| crate::tui::ui::draw(frame, app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = render_lines(&app, &mut terminal);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Sonnet 4.5") && row.contains("Release planning")),
+        "expected top input bar to show model and renamed session name:\n{}",
+        rows.join("\n")
+    );
+
+    // Clearing the rename removes the badge from the top input bar.
+    app.handle_server_event(
+        crate::protocol::ServerEvent::SessionRenamed {
+            session_id: "session_remote_rename".to_string(),
+            title: None,
+            display_title: "Generated title".to_string(),
+        },
+        &mut remote,
+    );
+    assert!(crate::tui::TuiState::custom_session_title(&app).is_none());
+    let cleared_rows = render_lines(&app, &mut terminal);
+    assert!(
+        cleared_rows
+            .iter()
+            .any(|row| row.contains("Sonnet 4.5") && !row.contains("Release planning")),
+        "expected top input bar to drop cleared session name:\n{}",
+        cleared_rows.join("\n")
+    );
+
+    // Switching to another session via History clears the prior session's custom title.
+    app.session.rename_title(Some("Old session".to_string()));
+    assert_eq!(
+        crate::tui::TuiState::custom_session_title(&app).as_deref(),
+        Some("Old session")
+    );
+    app.handle_server_event(
+        crate::protocol::ServerEvent::History {
+            id: 2,
+            session_id: "session_other_unrenamed".to_string(),
+            messages: vec![],
+            messages_base_count: None,
+            images_unchanged: false,
+            images: vec![],
+            provider_name: None,
+            provider_model: None,
+            subagent_model: None,
+            agent_model_overrides: Default::default(),
+            autoreview_enabled: None,
+            autojudge_enabled: None,
+            available_models: vec![],
+            available_model_routes: vec![],
+            mcp_servers: vec![],
+            skills: vec![],
+            total_tokens: None,
+            all_sessions: vec![],
+            client_count: None,
+            is_canary: None,
+            server_version: None,
+            server_name: None,
+            server_icon: None,
+            server_has_update: None,
+            was_interrupted: None,
+            reload_recovery: None,
+            connection_type: None,
+            status_detail: None,
+            upstream_provider: None,
+            resolved_credential: None,
+            provider_oauth_email: None,
+            provider_oauth_account_label: None,
+            reasoning_effort: None,
+            service_tier: None,
+            available_service_tiers: None,
+            compaction_mode: crate::config::CompactionMode::default(),
+            activity: None,
+            token_usage_totals: None,
+            side_panel: Default::default(),
+            file_changes: None,
+            applets: Default::default(),
+        },
+        &mut remote,
+    );
+    assert!(
+        crate::tui::TuiState::custom_session_title(&app).is_none(),
+        "switching sessions must not leak the previous session's custom title"
+    );
+
+    // Remote /clear sends ServerEvent::SessionId (not History); it must also clear
+    // the previous session's renamed title and request a redraw.
+    app.session.rename_title(Some("Before clear".to_string()));
+    assert_eq!(
+        crate::tui::TuiState::custom_session_title(&app).as_deref(),
+        Some("Before clear")
+    );
+    let cleared_redraw = app.handle_server_event(
+        crate::protocol::ServerEvent::SessionId {
+            session_id: "session_after_clear".to_string(),
+        },
+        &mut remote,
+    );
+    assert!(cleared_redraw, "clearing a custom title on SessionId must trigger redraw");
+    assert!(
+        crate::tui::TuiState::custom_session_title(&app).is_none(),
+        "ServerEvent::SessionId on /clear must not leak the previous session's custom title"
+    );
+}
+
+#[test]
+fn test_centered_mode_footer_displays_permission_mode_pill() {
+    let mut app = create_test_app();
+    app.centered = true;
+    app.permission_mode = crate::protocol::PermissionMode::Plan;
+    app.push_display_message(DisplayMessage::assistant("Hello"));
+
+    for width in [60u16, 80, 100] {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 14)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::ui::draw(frame, &app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Plan Mode"),
+            "centered mode footer must display active permission mode at width {width}:\n{rendered}"
+        );
+    }
 }
 
 #[test]
@@ -1205,6 +1357,68 @@ fn test_handle_post_connect_requests_client_reload_after_server_reload_even_with
     } else {
         crate::env::remove_var("RAYU_HOME");
     }
+}
+
+#[test]
+fn test_handle_post_connect_skips_redundant_client_reload_after_stale_server_self_reload() {
+    use std::time::{Duration, SystemTime};
+
+    let mut app = create_test_app();
+    // Already running the latest binary (mtime newer than anything on disk).
+    app.client_binary_mtime = Some(SystemTime::now() + Duration::from_secs(3600));
+    app.reloading_stale_server_to_match_client = true;
+    let unique_session = format!("session_deferred_stale_{}", std::process::id());
+    app.pending_reload_session_id = Some(unique_session.clone());
+    assert_eq!(
+        app.reconnect_target_session_id().as_deref(),
+        Some(unique_session.as_str()),
+        "reconnect_target_session_id must preserve deferred stale-server session id"
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let mut terminal = ratatui::Terminal::new(backend).expect("failed to create terminal");
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+
+    // A stale server's SessionId arriving while History is deferred must NOT
+    // stamp `remote_session_id` (otherwise reconnect claims local_history=true
+    // based only on the stale-server system banner).
+    let sid_redraw = app.handle_server_event(
+        crate::protocol::ServerEvent::SessionId {
+            session_id: unique_session.clone(),
+        },
+        &mut remote,
+    );
+    assert!(!sid_redraw);
+    assert!(
+        app.remote_session_id.is_none(),
+        "stale server SessionId must not populate remote_session_id while reload is pending"
+    );
+
+    let mut state = super::remote::RemoteRunState {
+        reconnect_attempts: 1,
+        server_reload_in_progress: true,
+        ..Default::default()
+    };
+
+    let outcome = rt
+        .block_on(super::remote::handle_post_connect(
+            &mut app,
+            &mut terminal,
+            &mut remote,
+            &mut state,
+            Some(unique_session.as_str()),
+        ))
+        .expect("post connect should succeed");
+
+    assert!(
+        matches!(outcome, super::remote::PostConnectOutcome::Ready),
+        "already-updated client must NOT re-exec a second time after reloading an older server"
+    );
+    assert!(app.reload_requested.is_none());
+    assert!(!app.should_quit);
+    assert!(!app.reloading_stale_server_to_match_client);
 }
 
 include!("token_usage_streaming.rs");

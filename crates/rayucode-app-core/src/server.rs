@@ -471,8 +471,9 @@ pub use self::state::{
 };
 use self::state::{
     SessionInterruptQueues, fanout_live_client_event, fanout_session_event,
-    queue_soft_interrupt_for_session, register_background_tool_signal,
-    register_session_event_sender, register_session_interrupt_queue, remove_background_tool_signal,
+    queue_soft_interrupt_for_session, queue_soft_interrupt_for_session_with_reminder,
+    register_background_tool_signal, register_session_event_sender,
+    register_session_interrupt_queue, remove_background_tool_signal,
     remove_session_interrupt_queue, rename_background_tool_signal, rename_session_interrupt_queue,
     unregister_session_event_sender,
 };
@@ -559,6 +560,8 @@ pub struct Server {
     socket_path: PathBuf,
     debug_socket_path: PathBuf,
     gateway_config_override: Option<crate::gateway::GatewayConfig>,
+    /// Test/dev override for the Claude bridge listeners.
+    claude_bridge_config_override: Option<crate::config::ClaudeBridgeConfig>,
     /// Server identity for multi-server support
     identity: ServerIdentity,
     /// Broadcast channel for streaming events to all subscribers
@@ -671,6 +674,7 @@ impl Server {
             socket_path: socket_path(),
             debug_socket_path: debug_socket_path(),
             gateway_config_override: None,
+            claude_bridge_config_override: None,
             identity,
             event_tx,
             sessions,
@@ -716,6 +720,16 @@ impl Server {
 
     pub fn with_gateway_config(mut self, gateway_config: crate::gateway::GatewayConfig) -> Self {
         self.gateway_config_override = Some(gateway_config);
+        self
+    }
+
+    /// Override the `[claude_bridge]` config for this server (tests, or a
+    /// launcher that wants fixed ports).
+    pub fn with_claude_bridge_config(
+        mut self,
+        claude_bridge: crate::config::ClaudeBridgeConfig,
+    ) -> Self {
+        self.claude_bridge_config_override = Some(claude_bridge);
         self
     }
 
@@ -839,7 +853,11 @@ impl Server {
 
             let previous_status = session.status.clone();
             let provider = self.provider.fork();
-            let registry = crate::tool::Registry::new(provider.clone()).await;
+            let registry = crate::tool::Registry::new_for_working_dir(
+                provider.clone(),
+                session.working_dir.as_deref().map(std::path::Path::new),
+            )
+            .await;
             if session.is_canary {
                 registry.register_selfdev_tools().await;
             }
@@ -1197,11 +1215,21 @@ impl Server {
 
         // Spawn WebSocket gateway for iOS/web clients (if enabled)
         self.spawn_gateway(runtime.clone()).await;
+        // Loopback Claude Code / Claude Desktop bridge (if enabled)
+        self.spawn_claude_bridge(runtime.clone()).await;
+        // Register this daemon's socket for cross-product discovery (Telegram
+        // routing across CLI / Desktop / VS Code) for every non-temporary daemon,
+        // even when launched with a product-specific socket path.
+        if lifecycle::temporary_server_policy_from_env().is_none() {
+            crate::storage::register_product_socket(&self.socket_path);
+        }
         if telegram_bridge::enabled(&self.socket_path) {
             let _ = runtime
                 .spawn_background_task(telegram_bridge::run(
                     self.socket_path.clone(),
                     Arc::clone(&self.sessions),
+                    Arc::clone(&self.client_connections),
+                    Arc::clone(&self.swarm_state.members),
                     self.identity.name.clone(),
                 ))
                 .await;
@@ -1263,16 +1291,26 @@ impl Server {
             .await;
         });
 
-        // On SIGTERM: log, unregister, let in-flight session saves finish, exit.
+        // On SIGTERM: log, unregister, let in-flight session saves finish,
+        // clean up sockets/metadata/held daemon lock, and exit.
         #[cfg(unix)]
         {
             let sigterm_server_name = self.identity.name.clone();
+            let sigterm_socket_path = self.socket_path.clone();
+            let sigterm_debug_socket_path = self.debug_socket_path.clone();
             tokio::spawn(async move {
                 use tokio::signal::unix::{SignalKind, signal};
                 if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
                     sigterm.recv().await;
+                    crate::logging::info("Server received SIGTERM, shutting down gracefully");
                     let _ = crate::registry::unregister_server(&sigterm_server_name).await;
+                    crate::storage::unregister_product_socket(std::process::id());
                     lifecycle::drain_session_saves_before_exit().await;
+                    crate::transport::remove_socket(&sigterm_socket_path);
+                    crate::transport::remove_socket(&sigterm_debug_socket_path);
+                    lifecycle::cleanup_temporary_metadata(&sigterm_socket_path);
+                    let _ = std::fs::remove_file(format!("{}.hash", sigterm_socket_path.display()));
+                    socket::cleanup_held_daemon_lock();
                     std::process::exit(0);
                 }
             });
@@ -1356,7 +1394,11 @@ impl Server {
         // silent with no tool in flight and notify their owner once.
         if let Some(stall_after) = swarm_watchdog::stall_after() {
             let wd_swarm_members = Arc::clone(&self.swarm_state.members);
+            let wd_swarms_by_id = Arc::clone(&self.swarm_state.swarms_by_id);
             let wd_swarm_coordinators = Arc::clone(&self.swarm_state.coordinators);
+            let wd_event_history = Arc::clone(&self.event_history);
+            let wd_event_counter = Arc::clone(&self.event_counter);
+            let wd_swarm_event_tx = self.swarm_event_tx.clone();
             let wd_sessions = Arc::clone(&self.sessions);
             let wd_soft_interrupt_queues = Arc::clone(&self.soft_interrupt_queues);
             tokio::spawn(async move {
@@ -1367,7 +1409,11 @@ impl Server {
                     interval.tick().await;
                     swarm_watchdog::sweep_stalled_workers(
                         &wd_swarm_members,
+                        &wd_swarms_by_id,
                         &wd_swarm_coordinators,
+                        &wd_event_history,
+                        &wd_event_counter,
+                        &wd_swarm_event_tx,
                         &wd_sessions,
                         &wd_soft_interrupt_queues,
                     )
@@ -1827,6 +1873,7 @@ impl Server {
                                     idle_duration / 60
                                 ));
                                 let _ = crate::registry::unregister_server(&idle_server_name).await;
+                                crate::storage::unregister_product_socket(std::process::id());
                                 std::process::exit(EXIT_IDLE_TIMEOUT);
                             }
                         }
@@ -2396,6 +2443,10 @@ impl Server {
 
         let main_listener = Listener::bind(&self.socket_path)?;
         let debug_listener = Listener::bind(&self.debug_socket_path)?;
+        // Immediately lock down socket permissions right after bind so there is
+        // no window during startup GC/prewarm where other local users can connect.
+        let _ = crate::platform::set_permissions_owner_only(&self.socket_path);
+        let _ = crate::platform::set_permissions_owner_only(&self.debug_socket_path);
 
         #[cfg(unix)]
         {
@@ -2453,11 +2504,10 @@ impl Server {
             ));
         }
 
-        // Restrict socket files to owner-only so other local users cannot connect.
+        // Re-assert owner-only permissions and capture startup snapshot after
+        // startup housekeeping finishes (chmod ctime is part of the startup hint).
         let _ = crate::platform::set_permissions_owner_only(&self.socket_path);
         let _ = crate::platform::set_permissions_owner_only(&self.debug_socket_path);
-        // chmod changes the socket's ctime, which is part of the startup hint
-        // generation guard. Capture only after the listener is finalized.
         account_usage::initialize_startup_snapshot(&self.socket_path, &self.identity.id);
 
         // Set logging context for this server
@@ -2548,6 +2598,94 @@ impl Server {
             .await;
         if listener_spawned {
             let _ = listener_runtime.spawn_gateway_accept_loop(client_rx).await;
+        }
+    }
+
+    /// Start the loopback Claude Code / Claude Desktop bridge listeners.
+    ///
+    /// A bind failure (another process on the port) is a warning, never a
+    /// startup failure: the daemon is still fully usable without the bridge.
+    async fn spawn_claude_bridge(&self, runtime: ServerRuntime) {
+        let config = match &self.claude_bridge_config_override {
+            Some(override_config) => override_config.clone(),
+            None => crate::config::config().claude_bridge.clone(),
+        };
+        if !config.enabled {
+            return;
+        }
+        // Unit/startup tests build real servers; they must never grab the fixed
+        // 7644/7645 ports. An explicit override (used by the bridge's own tests)
+        // opts back in on port 0, which binds an ephemeral port.
+        if cfg!(test) && self.claude_bridge_config_override.is_none() {
+            return;
+        }
+        // An isolated daemon (`RAYU_TEMP_SERVER`, used by every e2e/one-shot
+        // server) is not the user's long-lived daemon: it must not take the
+        // shared bridge ports away from it.
+        if self.claude_bridge_config_override.is_none()
+            && lifecycle::temporary_server_policy_from_env().is_some()
+        {
+            return;
+        }
+
+        let token = match crate::claude_bridge::load_or_create_token() {
+            Ok(token) => token,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "Claude bridge disabled: could not create its auth token: {error}"
+                ));
+                return;
+            }
+        };
+
+        let listeners = [
+            (crate::claude_bridge::Mode::Code, config.port),
+            (crate::claude_bridge::Mode::Desktop, config.desktop_port),
+        ];
+        for (mode, port) in listeners {
+            let listener = match crate::claude_bridge::bind(port) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    crate::logging::warn(&format!(
+                        "Claude bridge ({}) not started on port {port}: {error}",
+                        mode.as_str()
+                    ));
+                    continue;
+                }
+            };
+            let bound_port = listener
+                .local_addr()
+                .map(|addr| addr.port())
+                .unwrap_or(port);
+            let bridge = match crate::claude_bridge::Bridge::new(
+                mode,
+                bound_port,
+                token.clone(),
+                config.desktop_routes.clone(),
+            ) {
+                Ok(bridge) => bridge,
+                Err(error) => {
+                    crate::logging::warn(&format!(
+                        "Claude bridge ({}) not started: {error}",
+                        mode.as_str()
+                    ));
+                    continue;
+                }
+            };
+            crate::logging::info(&format!(
+                "Claude bridge ({}) listening on 127.0.0.1:{bound_port}",
+                mode.as_str()
+            ));
+            let spawned = runtime
+                .spawn_background_task(async move {
+                    if let Err(error) = crate::claude_bridge::serve(bridge, listener).await {
+                        crate::logging::error(&format!("Claude bridge error: {error}"));
+                    }
+                })
+                .await;
+            if !spawned {
+                crate::logging::warn("Claude bridge listener task could not be spawned");
+            }
         }
     }
 }

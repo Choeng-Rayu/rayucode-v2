@@ -157,8 +157,12 @@ impl Agent {
 }
 
 impl Agent {
+    /// Returns true only when the trailing contiguous `Role::User` suffix
+    /// contains a `ToolResult` block (skipping trailing non-continuation
+    /// `<system-reminder>` messages such as ephemeral memory injections, and
+    /// stopping immediately at the first `Role::Assistant` or plain user prose).
     pub(super) fn messages_end_with_tool_result(messages: &[Message]) -> bool {
-        messages.iter().rev().any(|message| {
+        for message in messages.iter().rev() {
             if !matches!(message.role, Role::User) {
                 return false;
             }
@@ -169,23 +173,20 @@ impl Agent {
             {
                 return true;
             }
-            message.content.iter().any(|block| match block {
-                ContentBlock::Text { text, .. } => {
-                    let trimmed = text.trim();
-                    trimmed.starts_with("<system-reminder>")
-                        // The empty-post-tool continuation is itself a
-                        // User-role `<system-reminder>`. Counting it would let the
-                        // injected instruction keep this predicate true on its own,
-                        // so every later whitespace-only response appends another
-                        // continuation and spends another call, with no tool result
-                        // anywhere near.
-                        && !trimmed.starts_with(
-                            Self::EMPTY_POST_TOOL_CONTINUATION_PREFIX
-                        )
-                }
-                _ => false,
-            })
-        })
+            let is_ephemeral_reminder = !message.content.is_empty()
+                && message.content.iter().all(|block| match block {
+                    ContentBlock::Text { text, .. } => {
+                        let trimmed = text.trim();
+                        trimmed.starts_with("<system-reminder>")
+                            && !trimmed.starts_with(Self::EMPTY_POST_TOOL_CONTINUATION_PREFIX)
+                    }
+                    _ => false,
+                });
+            if !is_ephemeral_reminder {
+                return false;
+            }
+        }
+        false
     }
 }
 

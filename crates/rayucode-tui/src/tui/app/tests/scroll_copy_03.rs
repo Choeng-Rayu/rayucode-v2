@@ -581,46 +581,113 @@ fn test_scroll_down_past_bottom_does_not_accumulate_phantom_offset() {
 }
 
 #[test]
-fn test_scroll_acceleration_multiplier_scales_with_flick_speed() {
+fn test_scroll_acceleration_ramps_gently_like_claude_code() {
     use std::time::Duration;
-    // A fast flick (short gap between wheel events) gets a subtle 2x boost; a
-    // slow, deliberate notch stays at 1x for precise positioning.
-    assert_eq!(App::scroll_acceleration_multiplier(Duration::from_millis(10)), 2);
-    assert_eq!(App::scroll_acceleration_multiplier(Duration::from_millis(100)), 1);
-    assert_eq!(App::scroll_acceleration_multiplier(Duration::from_millis(200)), 1);
-    assert_eq!(App::scroll_acceleration_multiplier(Duration::from_secs(5)), 1);
+    // Deliberate notches (> 40ms gap) always stay at 1 row/event.
+    let (accel, rows) = App::next_mouse_scroll_intent(1.0, 1, None, false);
+    assert_eq!((accel, rows), (1.0, 1));
+    let (accel, rows) =
+        App::next_mouse_scroll_intent(2.5, 1, Some(Duration::from_millis(100)), false);
+    assert_eq!((accel, rows), (1.0, 1));
+
+    // A 3-event terminal detent arriving rapidly (<= 40ms) stays 1+1+1 = 3 rows total
+    // instead of spiking immediately to 3+5+5 = 13 rows.
+    let mut accel = 1.0;
+    let mut detent_rows = Vec::new();
+    for i in 0..3 {
+        let gap = (i > 0).then_some(Duration::from_millis(2));
+        let (next, step) = App::next_mouse_scroll_intent(accel, 1, gap, false);
+        accel = next;
+        detent_rows.push(step);
+    }
+    assert_eq!(detent_rows, vec![1, 1, 1], "3-event wheel detent = 3 rows");
+
+    // Reversing direction immediately resets the ramp back to base (1 row).
+    let (rev_accel, rev_rows) =
+        App::next_mouse_scroll_intent(3.0, 1, Some(Duration::from_millis(5)), true);
+    assert_eq!((rev_accel, rev_rows), (1.0, 1));
+}
+
+#[test]
+fn test_enqueue_mouse_scroll_ramps_across_rapid_events_and_resets_on_reverse() {
+    // Regression: draining the 1-line queue clears `mouse_scroll_target = None`,
+    // which must NOT reset `mouse_scroll_accel` on rapid same-target flicks.
+    let _render_lock = scroll_render_test_lock();
+    let (mut app, mut terminal) = create_scroll_test_app(80, 20, 0, 80);
+    app.auto_scroll_paused = true;
+    app.scroll_offset = 60;
+    let _ = render_and_snap(&app, &mut terminal);
+
+    // 3 rapid same-direction wheel events (1 mouse detent) move exactly 3 rows.
+    for _ in 0..3 {
+        app.enqueue_mouse_scroll(super::MouseScrollTarget::Chat, -1);
+    }
+    assert_eq!(app.scroll_offset, 57, "3-event detent must move 3 rows");
+    assert_eq!(app.mouse_scroll_queue, 0);
+    assert!(
+        app.mouse_scroll_accel > 1.25,
+        "accel should persist across 1-line queue drains, got {}",
+        app.mouse_scroll_accel
+    );
+
+    // Continuing a rapid flick ramps above 1 line/event (queuing smooth excess).
+    for _ in 0..5 {
+        app.enqueue_mouse_scroll(super::MouseScrollTarget::Chat, -1);
+    }
+    assert!(
+        app.mouse_scroll_accel >= 2.5,
+        "rapid sustained flick must ramp accel, got {}",
+        app.mouse_scroll_accel
+    );
+    assert!(
+        app.mouse_scroll_queue < 0,
+        "ramped events should queue excess lines for smooth drain"
+    );
+
+    // Reversing direction immediately clears queued upward momentum and resets accel.
+    app.enqueue_mouse_scroll(super::MouseScrollTarget::Chat, 1);
+    assert_eq!(app.mouse_scroll_accel, 1.0);
+    assert_eq!(app.mouse_scroll_queue, 0);
 }
 
 #[test]
 fn test_fast_flick_enqueues_more_lines_than_a_slow_notch() {
     use std::time::Duration;
-    // "Scroll power": the lines committed per wheel notch scale with flick speed
-    // (shorter inter-event gap => bigger multiplier => more lines), capped so the
-    // hardest flick stays controllable. Shared by the chat and /resume preview.
-    let fast = App::scroll_intent_lines(App::scroll_acceleration_multiplier(Duration::from_millis(10)));
-    let slow =
-        App::scroll_intent_lines(App::scroll_acceleration_multiplier(Duration::from_millis(400)));
-    assert!(fast > slow, "a fast flick commits more lines than a slow notch ({fast} > {slow})");
-    assert_eq!(slow, 3, "a deliberate notch uses the base intent");
-    // Even a maximum-velocity multiplier stays within the controllable cap.
-    assert!(App::scroll_intent_lines(8) <= 5, "intent is capped");
+    // Sustained rapid flicks (<= 40ms gap) ramp smoothly from 1 -> 2 -> 3 rows/event
+    // and cap at 3 so scrolling stays controllable.
+    let mut accel = 1.0;
+    let mut max_step = 0;
+    for i in 0..12 {
+        let gap = (i > 0).then_some(Duration::from_millis(10));
+        let (next, step) = App::next_mouse_scroll_intent(accel, 1, gap, false);
+        accel = next;
+        max_step = max_step.max(step);
+    }
+    let (_, slow) =
+        App::next_mouse_scroll_intent(1.0, 1, Some(Duration::from_millis(400)), false);
+    assert!(
+        max_step > slow,
+        "a sustained fast flick ramps above a deliberate notch ({max_step} > {slow})"
+    );
+    assert_eq!(slow, 1, "a deliberate notch uses the 1-line base intent");
+    assert_eq!(max_step, 3, "sustained flick intent is capped at 3 lines");
 }
 
 #[test]
 fn test_momentum_drain_decelerates_to_one_line() {
-    // The drain rate eases out: a large queue glides several lines per frame,
-    // decelerating to a single line as it empties (natural momentum decay).
+    // The drain rate eases out: a queued burst drains 2 lines/frame,
+    // decelerating to 1 line as the queue empties (natural stop).
     let mut app = create_test_app();
-    app.mouse_scroll_queue = 40;
+    app.mouse_scroll_queue = 10;
     let big = app.mouse_scroll_drain_amount();
-    app.mouse_scroll_queue = 4;
+    app.mouse_scroll_queue = 2;
     let small = app.mouse_scroll_drain_amount();
     app.mouse_scroll_queue = 1;
     let tail = app.mouse_scroll_drain_amount();
     app.mouse_scroll_queue = 0;
     let empty = app.mouse_scroll_drain_amount();
 
-    assert!(big > small, "large momentum should drain faster ({big} > {small})");
+    assert!(big > small, "queued burst should drain faster ({big} > {small})");
     assert_eq!(tail, 1, "the last line should drain one at a time");
     let _ = empty;
 }

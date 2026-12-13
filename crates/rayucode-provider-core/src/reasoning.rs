@@ -67,7 +67,10 @@ pub fn inferred_reasoning_efforts(
     provider_name: Option<&str>,
     model_name: Option<&str>,
 ) -> Vec<&'static str> {
-    let provider = provider_name.unwrap_or_default().trim().to_ascii_lowercase();
+    let provider = provider_name
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     let model = model_name.unwrap_or_default().trim().to_ascii_lowercase();
 
     // Providers that do not dispatch `set_reasoning_effort` in `MultiProvider`

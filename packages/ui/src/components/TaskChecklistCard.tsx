@@ -146,39 +146,46 @@ export function TaskChecklistCard({
 }: TaskChecklistCardProps) {
   const summary = useMemo(() => summarizeTodoProgress(todos), [todos]);
   const incompleteCount = summary.inProgress + summary.pending;
+  const allCancelled =
+    summary.total > 0 &&
+    !summary.allCompleted &&
+    summary.inProgress === 0 &&
+    summary.pending === 0 &&
+    summary.cancelled === summary.total;
+  const allFinished = summary.allCompleted || allCancelled;
 
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   const [dismissed, setDismissed] = useState(false);
 
   const prevSessionIdRef = useRef(sessionId);
-  const prevAllCompletedRef = useRef(summary.allCompleted);
+  const prevAllFinishedRef = useRef(allFinished);
   const prevIncompleteCountRef = useRef(incompleteCount);
 
   useEffect(() => {
     if (prevSessionIdRef.current !== sessionId) {
       prevSessionIdRef.current = sessionId;
-      prevAllCompletedRef.current = summary.allCompleted;
+      prevAllFinishedRef.current = allFinished;
       prevIncompleteCountRef.current = incompleteCount;
       setUserExpanded(null);
       setDismissed(false);
     }
-  }, [sessionId, summary.allCompleted, incompleteCount]);
+  }, [sessionId, allFinished, incompleteCount]);
 
   useEffect(() => {
-    if (!summary.allCompleted) {
+    if (!allFinished) {
       setDismissed(false);
       if (
-        prevAllCompletedRef.current ||
+        prevAllFinishedRef.current ||
         (prevIncompleteCountRef.current === 0 && incompleteCount > 0)
       ) {
         setUserExpanded(null);
       }
-    } else if (!prevAllCompletedRef.current && summary.allCompleted) {
+    } else if (!prevAllFinishedRef.current && allFinished) {
       setUserExpanded(false);
     }
-    prevAllCompletedRef.current = summary.allCompleted;
+    prevAllFinishedRef.current = allFinished;
     prevIncompleteCountRef.current = incompleteCount;
-  }, [summary.allCompleted, incompleteCount]);
+  }, [allFinished, incompleteCount]);
 
   const stageLabel = useMemo(() => {
     if (summary.activeItem?.stage !== undefined) {
@@ -200,13 +207,16 @@ export function TaskChecklistCard({
     return null;
   }, [summary.activeItem, todos]);
 
-  if (todos.length === 0 || (dismissed && summary.allCompleted)) {
+  if (todos.length === 0 || (dismissed && allFinished)) {
     return null;
   }
 
-  const expanded = userExpanded ?? defaultExpanded ?? !summary.allCompleted;
+  const expanded = userExpanded ?? defaultExpanded ?? !allFinished;
   const taskWord = summary.completed === 1 ? "task" : "tasks";
-  const progressCounter = `${summary.completed}/${summary.activeTotal}`;
+  const cancelledWord = summary.cancelled === 1 ? "task" : "tasks";
+  const progressCounter = allCancelled
+    ? `${summary.cancelled} cancelled`
+    : `${summary.completed}/${summary.activeTotal}`;
 
   return (
     <section
@@ -233,6 +243,8 @@ export function TaskChecklistCard({
           <span className="flex min-w-0 flex-1 items-center gap-2">
             {summary.allCompleted ? (
               <CheckCircleIcon className="size-3.5 shrink-0 text-brand-text" />
+            ) : allCancelled ? (
+              <CancelledCircleIcon className="size-3.5 shrink-0 text-muted-ink" />
             ) : (
               <ChecklistIcon className="size-3.5 shrink-0 text-brand-text" />
             )}
@@ -240,6 +252,10 @@ export function TaskChecklistCard({
             {summary.allCompleted ? (
               <span className="truncate text-xs font-medium text-ink">
                 Completed {summary.completed} {taskWord}
+              </span>
+            ) : allCancelled ? (
+              <span className="truncate text-xs font-medium text-muted-ink">
+                Cancelled {summary.cancelled} {cancelledWord}
               </span>
             ) : !expanded && summary.activeItem ? (
               <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-ink">
@@ -296,11 +312,13 @@ export function TaskChecklistCard({
           </span>
         </button>
 
-        {summary.allCompleted && (
+        {allFinished && (
           <button
             type="button"
             data-testid="task-checklist-dismiss"
-            aria-label="Dismiss completed tasks"
+            aria-label={
+              allCancelled ? "Dismiss cancelled tasks" : "Dismiss completed tasks"
+            }
             onClick={() => setDismissed(true)}
             className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-muted-ink transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
@@ -368,7 +386,16 @@ export function TaskChecklistCard({
                   )}
 
                   <div className="min-w-0 flex-1">
-                    <div className={textClass}>{item.content}</div>
+                    <div className="flex items-start gap-1.5">
+                      <div className={`min-w-0 flex-1 ${textClass}`}>
+                        {item.content}
+                      </div>
+                      {item.group && (
+                        <span className="shrink-0 rounded bg-inset px-1.5 py-0.5 font-mono text-[10px] text-muted-ink">
+                          {item.group}
+                        </span>
+                      )}
+                    </div>
                     {showActiveForm && (
                       <div className="mt-0.5 truncate text-[11px] text-muted-ink">
                         {item.activeForm}

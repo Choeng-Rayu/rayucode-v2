@@ -7,6 +7,44 @@
 - `prototype/` is the frozen HTML/CSS visual golden baseline shared by RayuCode Desktop and VS Code, codified in root `DESIGN.md`.
 - **Both RayuCode Desktop (`desktop/`) and RayuCode for VS Code (`vscode/`) have moved permanently to `Choeng-Rayu/rayucode-app`.** Do not add or duplicate Electron/Desktop or VS Code extension UI code inside `rayucode-v2`; release engine/SDK updates here and bump `engine.json` in `Choeng-Rayu/rayucode-app`.
 
+## Multi-Product Engine Contract (`docs/ECOSYSTEM.md`)
+
+The Rust engine here ships to three products at once: the CLI/TUI, RayuCode
+Desktop, and RayuCode for VS Code (both clients live in `Choeng-Rayu/rayucode-app`
+and pin an engine release in `engine.json`). Users run mixed versions, so a
+change is done only when all three keep working with older and newer peers.
+The engine also talks to three hosted services: `rayu-backend` (NestJS, accounts,
+auth, billing, `RAYU_API_URL`), `rayu-gateway-rust` (LLM provider gateway,
+`RAYU_GATEWAY_URL`), and `rayu-web` (Next.js site and CLI login, `RAYU_WEB_URL`).
+Read `docs/ECOSYSTEM.md` before touching any contract surface.
+
+Before finishing an engine change, check:
+
+1. **Products affected:** CLI/TUI, Desktop, VS Code. Name them in the commit body.
+2. **Protocol** (`crates/rayucode-harness-api*`, `crates/rayucode-protocol`,
+   `crates/rayucode-sdk`): additive only, new fields optional with serde
+   defaults, `API_VERSION_MINOR` bumped in Rust and `sdk/typescript/src/protocol.ts`,
+   new behavior gated by `Capabilities`, schema snapshot tests updated.
+3. **Shared TS packages** (`sdk/typescript`, `packages/*`): `npm run check:ts` passes.
+4. **CLI flags clients spawn** (`rayu api-bridge`, `rayu serve`): added, never renamed or removed.
+5. **Service calls** (`crates/rayucode-base/src/rayu/*`, `crates/rayucode-provider-rayu-runtime`):
+   bearer tokens only to validated base URLs, `x-rayu-client` kept, shape
+   changes coordinated with backend/gateway.
+6. **Release** (`release.yml`): all 6 targets, `SHA256SUMS`, `engine-released` dispatch intact.
+7. **Follow-up:** note whether `rayucode-app` needs an `engine.json` bump.
+
+**Contract hook.** `scripts/hooks/engine-contract-check.sh` adds this checklist to
+the tool result whenever an agent edits a contract file. It does nothing
+outside this repo. Enable it once per machine:
+
+```toml
+# ~/.rayu/config.toml
+[hooks]
+post_tool_feedback = ["/home/<you>/rayu/rayucode-v2/scripts/hooks/engine-contract-check.sh"]
+```
+
+Tests: `bash scripts/hooks/test_engine_contract_check.sh`.
+
 ## Shared UI & Design Token Rules (`DESIGN.md`, `packages/ui/`)
 
 Every coordinator, sub-agent, and swarm worker touching shared UI (`packages/ui/`) MUST follow these binding rules:
@@ -74,9 +112,10 @@ Every coordinator, sub-agent, and swarm worker touching shared UI (`packages/ui/
 - `~/.local/bin/rayu` is the launcher symlink used from `PATH`.
 - `~/.rayu/builds/current/rayu` is the active local/source-build channel; self-dev builds and `scripts/install_release.sh` point the launcher here.
 - `~/.rayu/builds/stable/rayu` is the stable release channel; `scripts/install.sh` installs this and points the launcher here.
-- `~/.rayu/builds/versions/<version>/rayu` stores immutable binaries.
+- `~/.rayu/builds/versions/<version>/rayu` is the **unified shared binary store** used by CLI, RayuCode Desktop, and RayuCode for VS Code (coordinated via `<builds_dir>/install.lock`, with owner-only `.sha256` verification manifests and `managed-binary.json` for `upgrade_runtime_v1`).
 - `~/.rayu/builds/canary/rayu` still exists for canary/testing flows, but it is not the primary self-dev install path.
-- On Windows, the equivalents are `%LOCALAPPDATA%\\rayu\\bin\\rayu.exe` for the launcher, `%LOCALAPPDATA%\\rayu\\builds\\stable\\rayu.exe` for stable, and `%LOCALAPPDATA%\\rayu\\builds\\versions\\<version>\\rayu.exe` for immutable installs; `scripts/install.ps1` currently installs the stable channel.
+- On Windows, the equivalents are `%LOCALAPPDATA%\\rayu\\bin\\rayu.exe` for the launcher, `%LOCALAPPDATA%\\rayu\\builds\\stable\\rayu.exe` for stable, and `%LOCALAPPDATA%\\rayu\\builds\\versions\\<version>\\rayu.exe` for immutable shared installs (overridden by `$RAYU_HOME/builds` when set); `scripts/install.ps1` currently installs the stable channel.
+- In protocol v1.21+ (`shared_daemon_v1`), CLI, Desktop, and VS Code attach to one shared `rayu serve` (`base_runtime_dir()/rayu.sock`) and one shared `rayu api-bridge` (`base_runtime_dir()/rayu-api.sock`), passing per-connection `Hello.product` (`cli`, `desktop`, `vscode`) for independent Rayu sign-in (`~/.rayu/rayu-auth.json`, `~/.rayu/auth/desktop.json`, `~/.rayu/auth/vscode.json`) and live multi-UI session mirroring. Legacy `--product` / `RAYU_PRODUCT` isolated sockets remain supported for `< v1.21` fallback.
 - Ensure `~/.local/bin` is **before** `~/.cargo/bin` in `PATH`.
 
 ## Verifying a change at runtime

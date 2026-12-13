@@ -29,6 +29,162 @@ fn path_to_pipe_name(path: &Path) -> String {
     format!(r"\\.\pipe\{}-{}", stem, &hash[..16])
 }
 
+/// Owner-only protected DACL (`SECURITY_ATTRIBUTES`) for local Windows named
+/// pipes so only the current Windows user SID can connect (SEC-2).
+struct OwnerOnlyPipeSecurity {
+    _token_user: Vec<usize>,
+    acl: *mut windows_sys::Win32::Security::ACL,
+    descriptor: windows_sys::Win32::Security::SECURITY_DESCRIPTOR,
+}
+
+impl OwnerOnlyPipeSecurity {
+    fn new() -> io::Result<Self> {
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL};
+        use windows_sys::Win32::Security::Authorization::{
+            EXPLICIT_ACCESS_W, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+            TRUSTEE_W,
+        };
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, InitializeSecurityDescriptor, SE_DACL_PROTECTED,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+            TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut token = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let built = (|| -> io::Result<Self> {
+            let mut needed = 0u32;
+            unsafe {
+                GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+            }
+            if needed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let word = std::mem::size_of::<usize>();
+            let mut token_user = vec![0usize; (needed as usize).div_ceil(word)];
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    token_user.as_mut_ptr().cast::<c_void>(),
+                    needed,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let user = unsafe { &*(token_user.as_ptr().cast::<TOKEN_USER>()) };
+            let trustee = TRUSTEE_W {
+                pMultipleTrustee: null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: user.User.Sid.cast::<u16>(),
+            };
+            let access = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: GENERIC_ALL,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: 0,
+                Trustee: trustee,
+            };
+            let mut acl = null_mut();
+            let acl_status = unsafe { SetEntriesInAclW(1, &access, null(), &mut acl) };
+            if acl_status != 0 {
+                return Err(io::Error::from_raw_os_error(acl_status as i32));
+            }
+            let mut descriptor: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+            let descriptor_ptr = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+            if unsafe { InitializeSecurityDescriptor(descriptor_ptr, 1) } == 0 {
+                unsafe {
+                    windows_sys::Win32::Foundation::LocalFree(acl.cast::<c_void>());
+                }
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { SetSecurityDescriptorDacl(descriptor_ptr, 1, acl, 0) } == 0
+                || unsafe {
+                    SetSecurityDescriptorControl(
+                        descriptor_ptr,
+                        SE_DACL_PROTECTED,
+                        SE_DACL_PROTECTED,
+                    )
+                } == 0
+            {
+                unsafe {
+                    windows_sys::Win32::Foundation::LocalFree(acl.cast::<c_void>());
+                }
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                _token_user: token_user,
+                acl,
+                descriptor,
+            })
+        })();
+
+        unsafe {
+            CloseHandle(token);
+        }
+        built
+    }
+
+    fn as_security_attributes(&mut self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                as u32,
+            lpSecurityDescriptor: (&mut self.descriptor
+                as *mut windows_sys::Win32::Security::SECURITY_DESCRIPTOR)
+                .cast::<std::ffi::c_void>(),
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl Drop for OwnerOnlyPipeSecurity {
+    fn drop(&mut self) {
+        if !self.acl.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::LocalFree(self.acl.cast::<std::ffi::c_void>());
+            }
+        }
+    }
+}
+
+fn create_owner_only_pipe(pipe_name: &str, first_instance: bool) -> io::Result<NamedPipeServer> {
+    let mut security = OwnerOnlyPipeSecurity::new()?;
+    let mut attrs = security.as_security_attributes();
+    let mut opts = ServerOptions::new();
+    opts.reject_remote_clients(true);
+    if first_instance {
+        opts.first_pipe_instance(true);
+    }
+    unsafe {
+        opts.create_with_security_attributes_raw(
+            pipe_name,
+            (&mut attrs as *mut windows_sys::Win32::Security::SECURITY_ATTRIBUTES)
+                .cast::<std::ffi::c_void>(),
+        )
+    }
+}
+
+/// On Windows, the named pipe itself enforces owner-only access via its
+/// protected DACL and `reject_remote_clients(true)` (SEC-2).
+pub fn verify_peer_same_uid(_stream: &Stream) -> io::Result<()> {
+    Ok(())
+}
+
+/// On Windows, named pipes live in the kernel pipe namespace rather than a
+/// filesystem directory, so directory-mode validation is a no-op.
+pub fn verify_private_socket_dir(_socket_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Listener wraps a Windows named pipe server, providing an accept loop
 /// that matches the UnixListener interface.
 pub struct Listener {
@@ -39,31 +195,15 @@ pub struct Listener {
 impl Listener {
     pub fn bind(path: &Path) -> io::Result<Self> {
         let pipe_name = path_to_pipe_name(path);
-        match ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&pipe_name)
-        {
-            Ok(server) => Ok(Self {
-                pipe_name,
-                current_server: server,
-            }),
-            Err(e)
-                if e.raw_os_error()
-                    == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32) =>
-            {
-                eprintln!(
-                    "[windows] Named pipe {} busy (access denied), retrying without first_pipe_instance",
-                    pipe_name
-                );
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                let server = ServerOptions::new().create(&pipe_name)?;
-                Ok(Self {
-                    pipe_name,
-                    current_server: server,
-                })
-            }
-            Err(e) => Err(e),
-        }
+        // Fail closed when `first_pipe_instance(true)` returns
+        // ERROR_ACCESS_DENIED: another live process or user already owns this
+        // pipe name, so silently joining without `first_pipe_instance` would
+        // risk pipe squatting / MITM (SEC-2).
+        let server = create_owner_only_pipe(&pipe_name, true)?;
+        Ok(Self {
+            pipe_name,
+            current_server: server,
+        })
     }
 
     pub async fn accept(&mut self) -> io::Result<(Stream, PipeAddr)> {
@@ -71,7 +211,7 @@ impl Listener {
 
         let connected = std::mem::replace(
             &mut self.current_server,
-            ServerOptions::new().create(&self.pipe_name)?,
+            create_owner_only_pipe(&self.pipe_name, false)?,
         );
 
         Ok((Stream::Server(connected), PipeAddr))
@@ -120,9 +260,7 @@ impl Stream {
         static PAIR_COUNTER: AtomicU64 = AtomicU64::new(0);
         let counter = PAIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pipe_name = format!(r"\\.\pipe\rayu-pair-{}-{}", std::process::id(), counter);
-        let server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&pipe_name)?;
+        let server = create_owner_only_pipe(&pipe_name, true)?;
         let client = ClientOptions::new().open(&pipe_name)?;
 
         // The client connected when we opened it above, but the server must

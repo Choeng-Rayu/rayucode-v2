@@ -28,10 +28,8 @@ const MAX_OUTPUT_LEN: usize = 30000;
 const DEFAULT_TIMEOUT_MS: u64 = 120000;
 const PROGRESS_MARKER_PREFIX: &str = "RAYU_PROGRESS ";
 const CHECKPOINT_MARKER_PREFIX: &str = "RAYU_CHECKPOINT ";
-const BASH_TOOL_DESCRIPTION: &str =
-    "Run bash. Prefer agentgrep/rg. Include hidden/ignored with --hidden --no-ignore.";
-const WINDOWS_SHELL_TOOL_DESCRIPTION: &str =
-    "Run a Windows cmd.exe command (compatibility name `bash`). Use cmd.exe syntax, not Bash.";
+const BASH_TOOL_DESCRIPTION: &str = "Run non-interactive bash (120s default, 600s max). Prefer agentgrep/rg: use `agentgrep` first. Use `rg --hidden --no-ignore` for hidden/ignored files. Use `read` for files and `edit`/`apply_patch`/`write` for edits. Quote spaced paths and use `$RAYU_SCRATCH_DIR` for temp files. Set `run_in_background: true` and wait with `bg` for long commands. Get authorization for destructive shortcuts and `--no-verify`.";
+const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run a non-interactive Windows cmd.exe command (compatibility name `bash`; default timeout 120s, max 600s). Use cmd.exe syntax, not Bash. Prefer dedicated tools (`read`, `agentgrep`, `edit`, `apply_patch`, `write`) over shell file manipulation, and use `run_in_background: true` with `bg action=\"wait\"` instead of sleep loops.";
 
 #[cfg(unix)]
 fn shell_single_quote(value: &str) -> String {
@@ -605,7 +603,6 @@ fn spawn_detached_progress_follower(task_id: String, output_file: std::path::Pat
     });
 }
 
-#[cfg(not(windows))]
 fn tool_scratch_dir() -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("RAYU_SCRATCH_DIR")
         .filter(|value| !value.is_empty())
@@ -619,29 +616,54 @@ fn tool_scratch_dir() -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-/// Every bash command is non-interactive: stdin is /dev/null (callers that
-/// pipe stdin drop it immediately), common tools are told not to prompt, and
-/// on unix the command runs in its own session with no controlling terminal so
+/// Every bash command is non-interactive: stdin is null (callers that pipe
+/// stdin drop it immediately), common tools are told not to prompt, and on
+/// unix the command runs in its own session with no controlling terminal so
 /// prompts that open /dev/tty directly (sudo, ssh, git credentials) fail fast
 /// instead of hanging. The agent sees the failure and reruns non-interactively.
-const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
+const NON_INTERACTIVE_ENV_COMMON: &[(&str, &str)] = &[
     ("GIT_TERMINAL_PROMPT", "0"),
-    ("GIT_ASKPASS", "true"),
     ("SSH_ASKPASS_REQUIRE", "never"),
     ("GCM_INTERACTIVE", "never"),
-    ("DEBIAN_FRONTEND", "noninteractive"),
-    ("PAGER", "cat"),
-    ("GIT_PAGER", "cat"),
-    ("SYSTEMD_PAGER", ""),
     ("NPM_CONFIG_YES", "true"),
     ("PIP_NO_INPUT", "1"),
 ];
 
-#[cfg(not(windows))]
+/// Unix-only non-interactive env vars (`true` and `cat` are POSIX binaries
+/// absent on stock Windows `cmd.exe`, and `DEBIAN_FRONTEND`/`SYSTEMD_PAGER`
+/// are Unix-specific).
+const NON_INTERACTIVE_ENV_UNIX: &[(&str, &str)] = &[
+    ("GIT_ASKPASS", "true"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("SYSTEMD_PAGER", ""),
+];
+
+/// Windows-only pager suppression: empty strings disable paging in Git, `gh`,
+/// `aws`, and similar CLIs without attempting to spawn a POSIX `cat` binary.
+const NON_INTERACTIVE_ENV_WINDOWS: &[(&str, &str)] = &[
+    ("PAGER", ""),
+    ("GIT_PAGER", ""),
+    ("GH_PAGER", ""),
+    ("AWS_PAGER", ""),
+];
+
+fn non_interactive_env_entries(is_windows: bool) -> Vec<(&'static str, &'static str)> {
+    let mut entries = NON_INTERACTIVE_ENV_COMMON.to_vec();
+    if is_windows {
+        entries.extend_from_slice(NON_INTERACTIVE_ENV_WINDOWS);
+    } else {
+        entries.extend_from_slice(NON_INTERACTIVE_ENV_UNIX);
+    }
+    entries
+}
+
 fn configure_non_interactive(command: &mut TokioCommand) {
     command.stdin(Stdio::null());
-    command.envs(NON_INTERACTIVE_ENV.iter().copied());
+    command.envs(non_interactive_env_entries(cfg!(windows)));
     command.env_remove("SSH_ASKPASS");
+    #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
             // New session: no controlling tty, own process group (so group
@@ -652,10 +674,11 @@ fn configure_non_interactive(command: &mut TokioCommand) {
     }
 }
 
-#[cfg(not(windows))]
 fn configure_tool_scratch(command: &mut TokioCommand) {
     if let Some(dir) = tool_scratch_dir() {
-        command.env("TMPDIR", &dir).env("RAYU_SCRATCH_DIR", dir);
+        #[cfg(not(windows))]
+        command.env("TMPDIR", &dir);
+        command.env("RAYU_SCRATCH_DIR", dir);
     }
 }
 
@@ -664,29 +687,57 @@ fn kill_process_group_pid(pid: u32) {
     let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
 }
 
-/// Kill a tokio child and (on Unix, where `build_shell_command` runs in its own
-/// session via `setsid`) its entire process group so descendants cannot survive.
-fn kill_tokio_child(child: &mut tokio::process::Child) {
+/// Kill an entire child process tree without blocking the Tokio runtime.
+async fn kill_process_group_pid_async(pid: u32) {
     #[cfg(unix)]
     {
-        if let Some(pid) = child.id() {
-            kill_process_group_pid(pid);
-        } else {
-            let _ = child.start_kill();
-        }
+        kill_process_group_pid(pid);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = child.start_kill();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::platform::signal_detached_process_group(pid, 0);
+        })
+        .await;
     }
 }
 
-#[cfg(unix)]
+/// Synchronous drop-path tree kill. On Windows, `signal_detached_process_group`
+/// runs `taskkill.exe /T /F` and may poll briefly, so offload it to a short OS
+/// thread rather than stalling a Tokio worker thread.
+fn kill_process_group_pid_on_drop(pid: u32) {
+    #[cfg(unix)]
+    {
+        kill_process_group_pid(pid);
+    }
+    #[cfg(windows)]
+    {
+        if std::thread::Builder::new()
+            .name("rayu-bash-kill-tree".to_string())
+            .spawn(move || {
+                let _ = crate::platform::signal_detached_process_group(pid, 0);
+            })
+            .is_err()
+        {
+            let _ = crate::platform::signal_detached_process_group(pid, 0);
+        }
+    }
+}
+
+/// Kill a tokio child and its entire descendant tree (process group via
+/// `setsid` on Unix; `taskkill /PID <pid> /T /F` on Windows) so descendants
+/// cannot survive timeouts or cancellations.
+async fn kill_tokio_child_async(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        kill_process_group_pid_async(pid).await;
+    }
+    let _ = child.start_kill();
+}
+
 struct ProcessGroupKillGuard {
     pid: Option<u32>,
 }
 
-#[cfg(unix)]
 impl ProcessGroupKillGuard {
     fn new(pid: Option<u32>) -> Self {
         Self { pid }
@@ -697,41 +748,62 @@ impl ProcessGroupKillGuard {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ProcessGroupKillGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
-            kill_process_group_pid(pid);
+            kill_process_group_pid_on_drop(pid);
         }
     }
 }
 
+struct AbortOnDropGuard {
+    abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+impl AbortOnDropGuard {
+    fn new(abort_handle: tokio::task::AbortHandle) -> Self {
+        Self {
+            abort_handle: Some(abort_handle),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.abort_handle = None;
+    }
+}
+
+impl Drop for AbortOnDropGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.abort_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn decode_lossy_line(buf: &mut Vec<u8>) -> String {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    let line = String::from_utf8_lossy(buf).into_owned();
+    buf.clear();
+    line
+}
+
 fn build_shell_command(cmd_str: &str) -> TokioCommand {
     #[cfg(windows)]
-    {
-        let mut cmd = TokioCommand::new("cmd.exe");
-        // cmd.exe does not use the standard C runtime argument-decoding rules.
-        // Passing the command through `arg` makes Rust escape nested quotes for
-        // CommandLineToArgvW, which can corrupt commands such as:
-        //
-        //     gh issue create --title "text with spaces"
-        //
-        // Tokio's `raw_arg` is specifically provided for `cmd.exe /C`. Wrap the
-        // full command in the outer quotes expected by cmd so its inner quotes
-        // reach child programs intact. `/D` disables AutoRun hooks and `/S`
-        // selects the documented quote handling used with this form.
-        cmd.args(["/D", "/S", "/C"])
-            .raw_arg(format!("\"{cmd_str}\""));
-        cmd
-    }
+    let mut cmd = crate::platform::build_windows_cmd_shell_tokio(cmd_str);
     #[cfg(not(windows))]
-    {
+    let mut cmd = {
         let mut cmd = TokioCommand::new("bash");
         cmd.arg("-c").arg(cmd_str);
-        configure_tool_scratch(&mut cmd);
-        configure_non_interactive(&mut cmd);
         cmd
-    }
+    };
+    configure_tool_scratch(&mut cmd);
+    configure_non_interactive(&mut cmd);
+    cmd
 }
 
 fn configure_background_command_stdio(command: &mut TokioCommand) {
@@ -763,7 +835,7 @@ fn build_detached_shell_wrapper(command: &str) -> StdCommand {
             r#"eval "$RAYU_RELOAD_DETACH_COMMAND"; status=$?; printf '\n--- Command finished with exit code: %s ---\n' "$status"; exit "$status""#,
         )
         .env("RAYU_RELOAD_DETACH_COMMAND", command)
-        .envs(NON_INTERACTIVE_ENV.iter().copied())
+        .envs(non_interactive_env_entries(false))
         .env_remove("SSH_ASKPASS");
     if let Some(dir) = tool_scratch_dir() {
         cmd.env("TMPDIR", &dir).env("RAYU_SCRATCH_DIR", dir);
@@ -771,10 +843,30 @@ fn build_detached_shell_wrapper(command: &str) -> StdCommand {
     cmd
 }
 
+fn truncate_tail_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut start = value.len() - max_bytes;
+    while start < value.len() && !value.is_char_boundary(start) {
+        start += 1;
+    }
+    &value[start..]
+}
+
 fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
     if output.len() > MAX_OUTPUT_LEN {
-        output = truncate_str(&output, MAX_OUTPUT_LEN).to_string();
-        output.push_str("\n... (output truncated)");
+        // Preserve head + tail so test summaries and final diagnostics at the
+        // end of stdout/stderr survive truncation instead of getting cut off.
+        const HEAD_BYTES: usize = 12_000;
+        const TAIL_BYTES: usize = MAX_OUTPUT_LEN - HEAD_BYTES;
+        let head = truncate_str(&output, HEAD_BYTES);
+        let tail = truncate_tail_utf8(&output, TAIL_BYTES);
+        let omitted = output.len().saturating_sub(head.len() + tail.len());
+        output = format!(
+            "{}\n\n... (output truncated: {} bytes omitted from middle) ...\n\n{}",
+            head, omitted, tail
+        );
     }
 
     if let Some(code) = exit_code.filter(|code| *code != 0) {
@@ -974,16 +1066,21 @@ impl BashTool {
         command.envs(crate::session_env::session_env(&ctx.session_id));
         command
             .env("RAYU_SESSION_ID", &ctx.session_id)
-            .kill_on_drop(true)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // On Windows, leave `kill_on_drop` off so `ProcessGroupKillGuard` can
+        // run `taskkill /PID <pid> /T /F` while `cmd.exe` is still alive;
+        // terminating `cmd.exe` first would orphan its descendants.
+        #[cfg(not(windows))]
+        command.kill_on_drop(true);
 
         if let Some(ref dir) = ctx.working_dir {
             command.current_dir(dir);
         }
         let mut child = command.spawn()?;
-        #[cfg(unix)]
         let child_pid = child.id();
+        let mut process_group_guard = ProcessGroupKillGuard::new(child_pid);
 
         let stdin_handle = child.stdin.take();
         use super::bash_progress::{BashPreview, PreviewReader};
@@ -1030,6 +1127,7 @@ impl BashTool {
                 drop(stdin_handle);
 
                 let status = child.wait().await?;
+                process_group_guard.disarm();
 
                 let stdout = stdout_task.await.unwrap_or_default();
                 let stderr = stderr_task.await.unwrap_or_default();
@@ -1047,21 +1145,28 @@ impl BashTool {
                 let output = format_command_output(output, status.code());
                 Ok(ToolOutput::new(output).with_title(title_for_work))
             });
+        // If `execute_foreground` is cancelled/dropped before handing off to
+        // background adoption, abort `work_handle` so its `ProcessGroupKillGuard`
+        // terminates the entire process group instead of detaching an orphan.
+        let mut work_abort_guard = AbortOnDropGuard::new(work_handle.abort_handle());
 
         match tokio::time::timeout(timeout_duration, &mut work_handle).await {
-            Ok(join_result) => match join_result {
-                Ok(Ok(output)) => Ok(output),
-                Ok(Err(e)) => Err(anyhow::anyhow!("Command failed: {}", e)),
-                Err(join_err) => Err(anyhow::anyhow!("Command task panicked: {}", join_err)),
-            },
+            Ok(join_result) => {
+                work_abort_guard.disarm();
+                match join_result {
+                    Ok(Ok(output)) => Ok(output),
+                    Ok(Err(e)) => Err(anyhow::anyhow!("Command failed: {}", e)),
+                    Err(join_err) => Err(anyhow::anyhow!("Command task panicked: {}", join_err)),
+                }
+            }
             Err(_) if params.kill_on_timeout => {
-                // Hard kill requested: terminate the entire process group so
-                // child processes (e.g. `sleep` inside `bash -c`) cannot
-                // continue writing after timeout, briefly allow `child.wait()`
-                // to reap the killed child cleanly, then return exit code 124.
-                #[cfg(unix)]
+                // Hard kill requested: terminate the entire process tree so
+                // child processes (e.g. `sleep` inside `bash -c`, or `cargo`
+                // under `cmd.exe`) cannot continue writing after timeout,
+                // briefly allow `child.wait()` to reap the killed child
+                // cleanly, then return exit code 124.
                 if let Some(pid) = child_pid {
-                    kill_process_group_pid(pid);
+                    kill_process_group_pid_async(pid).await;
                 }
                 if tokio::time::timeout(Duration::from_millis(200), &mut work_handle)
                     .await
@@ -1070,16 +1175,15 @@ impl BashTool {
                     work_handle.abort();
                     let _ = work_handle.await;
                 }
+                work_abort_guard.disarm();
                 let msg = timeout_message(timeout_ms);
-                Ok(
-                    ToolOutput::new(format_command_output(msg, Some(124)))
-                        .with_title(title)
-                        .with_metadata(json!({
-                            "timed_out": true,
-                            "exit_code": 124,
-                            "timeout_ms": timeout_ms,
-                        })),
-                )
+                Ok(ToolOutput::new(format_command_output(msg, Some(124)))
+                    .with_title(title)
+                    .with_metadata(json!({
+                        "timed_out": true,
+                        "exit_code": 124,
+                        "timeout_ms": timeout_ms,
+                    })))
             }
             Err(_) => {
                 // Timed out, but the command is still running. Instead of killing
@@ -1087,6 +1191,7 @@ impl BashTool {
                 // as a background-task card, and the agent is told where to find it.
                 let display_name =
                     summarize_background_command(params.intent.as_deref(), &params.command);
+                work_abort_guard.disarm();
                 let info = crate::background::global()
                     .adopt_with_options(
                         "bash",
@@ -1177,13 +1282,19 @@ impl BashTool {
 
         let mut child = crate::platform::spawn_detached(&mut cmd)?;
         let pid = child.id();
+        // Ensure a dropped/aborted tool future kills the detached process group
+        // unless ownership was explicitly handed off to the background manager
+        // or the child has already exited.
+        let mut process_group_guard = ProcessGroupKillGuard::new(Some(pid));
         let shutdown_signal = ctx.graceful_shutdown_signal.clone();
         let preview = super::bash_progress::BashPreview::new(&ctx.tool_call_id);
 
         loop {
             if let Some(status) = child.try_wait()? {
-                let output = tokio::fs::read_to_string(&info.output_file)
+                process_group_guard.disarm();
+                let output = tokio::fs::read(&info.output_file)
                     .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .unwrap_or_default();
                 let _ = tokio::fs::remove_file(&info.output_file).await;
                 let _ = tokio::fs::remove_file(&info.status_file).await;
@@ -1201,8 +1312,10 @@ impl BashTool {
                 if params.kill_on_timeout {
                     kill_process_group_pid(pid);
                     let _ = child.wait();
-                    let mut output = tokio::fs::read_to_string(&info.output_file)
+                    process_group_guard.disarm();
+                    let mut output = tokio::fs::read(&info.output_file)
                         .await
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                         .unwrap_or_default();
                     let _ = tokio::fs::remove_file(&info.output_file).await;
                     let _ = tokio::fs::remove_file(&info.status_file).await;
@@ -1238,6 +1351,7 @@ impl BashTool {
                         params.wake,
                     )
                     .await;
+                process_group_guard.disarm();
                 if let Some(dir) = ctx.working_dir.as_ref() {
                     let _ = manager
                         .set_working_dir(&info.task_id, dir.display().to_string())
@@ -1284,57 +1398,74 @@ impl BashTool {
                     })));
             }
 
-            if shutdown_signal
-                .as_ref()
-                .map(|signal| signal.is_set())
-                .unwrap_or(false)
-            {
-                manager
-                    .register_detached_task(
-                        &info,
-                        "bash",
-                        Some(display_name.clone()),
-                        &ctx.session_id,
-                        pid,
-                        &started_at,
-                        params.notify,
-                        params.wake,
-                    )
-                    .await;
-                if let Some(dir) = ctx.working_dir.as_ref() {
-                    let _ = manager
-                        .set_working_dir(&info.task_id, dir.display().to_string())
-                        .await;
+            if let Some(signal) = shutdown_signal.as_ref() {
+                if signal.is_user_cancel() {
+                    kill_process_group_pid(pid);
+                    let _ = child.wait();
+                    process_group_guard.disarm();
+                    let _ = tokio::fs::remove_file(&info.output_file).await;
+                    let _ = tokio::fs::remove_file(&info.status_file).await;
+                    anyhow::bail!("Command interrupted by user");
                 }
-                spawn_detached_progress_follower(info.task_id.clone(), info.output_file.clone());
-                let output = format!(
-                    "Command continued in background due to reload.\n\nTask ID: {}\nOutput file: {}\nStatus file: {}\n\n{BACKGROUND_WAIT_GUIDANCE}",
-                    info.task_id,
-                    info.output_file.display(),
-                    info.status_file.display(),
-                );
-                return Ok(ToolOutput::new(output)
-                    .with_title(
-                        params
-                            .intent
-                            .clone()
-                            .unwrap_or_else(|| params.command.clone()),
-                    )
-                    .with_metadata(json!({
-                        "background": true,
-                        "task_id": info.task_id,
-                        "output_file": info.output_file.to_string_lossy(),
-                        "status_file": info.status_file.to_string_lossy(),
-                        "reload_persisted": true,
-                        "pid": pid,
-                    })));
+                if signal.is_reload() {
+                    manager
+                        .register_detached_task(
+                            &info,
+                            "bash",
+                            Some(display_name.clone()),
+                            &ctx.session_id,
+                            pid,
+                            &started_at,
+                            params.notify,
+                            params.wake,
+                        )
+                        .await;
+                    process_group_guard.disarm();
+                    if let Some(dir) = ctx.working_dir.as_ref() {
+                        let _ = manager
+                            .set_working_dir(&info.task_id, dir.display().to_string())
+                            .await;
+                    }
+                    spawn_detached_progress_follower(
+                        info.task_id.clone(),
+                        info.output_file.clone(),
+                    );
+                    let output = format!(
+                        "Command continued in background due to reload.\n\nTask ID: {}\nOutput file: {}\nStatus file: {}\n\n{BACKGROUND_WAIT_GUIDANCE}",
+                        info.task_id,
+                        info.output_file.display(),
+                        info.status_file.display(),
+                    );
+                    return Ok(ToolOutput::new(output)
+                        .with_title(
+                            params
+                                .intent
+                                .clone()
+                                .unwrap_or_else(|| params.command.clone()),
+                        )
+                        .with_metadata(json!({
+                            "background": true,
+                            "task_id": info.task_id,
+                            "output_file": info.output_file.to_string_lossy(),
+                            "status_file": info.status_file.to_string_lossy(),
+                            "reload_persisted": true,
+                            "pid": pid,
+                        })));
+                }
             }
 
             if let Some(preview) = &preview {
                 // This advisory read never changes the command's final output.
                 let _ = preview.sample_file(&info.output_file).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(signal) = shutdown_signal.as_ref() {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    _ = signal.notified() => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 
@@ -1369,8 +1500,10 @@ impl BashTool {
 					cmd.envs(cloud_environment);
 					cmd.envs(session_environment);
 					cmd.env("RAYU_SESSION_ID", &session_id_env);
-					// build_shell_command runs the child in its own session
-					// (setsid), so it is already its own process group leader.
+					// On Windows, leave `kill_on_drop` off so
+					// `ProcessGroupKillGuard` can walk `cmd.exe`'s live child
+					// tree with `taskkill /T /F` before the shell exits.
+                    #[cfg(not(windows))]
                     cmd.kill_on_drop(true);
                     configure_background_command_stdio(&mut cmd);
                     if let Some(ref dir) = working_dir {
@@ -1379,7 +1512,6 @@ impl BashTool {
                     let mut child = cmd
                         .spawn()
                         .map_err(|e| anyhow::anyhow!("Failed to spawn command: {}", e))?;
-                    #[cfg(unix)]
                     let mut process_group_guard = ProcessGroupKillGuard::new(child.id());
 
                     // Stream output to file
@@ -1389,53 +1521,87 @@ impl BashTool {
 
                     // Read stdout and stderr truly concurrently using select!
                     // Sequential reads can deadlock if the unread pipe fills up.
+                    // Use `read_until(b'\n', ...)` with persistent byte buffers
+                    // instead of `BufReader::lines()` so invalid UTF-8 bytes
+                    // never stop draining the pipe (which would truncate output
+                    // or deadlock a noisy child) and `select!` remains cancel-safe.
                     let stdout = child.stdout.take();
                     let stderr = child.stderr.take();
 
-                    let mut stdout_lines = stdout.map(|s| BufReader::new(s).lines());
-                    let mut stderr_lines = stderr.map(|s| BufReader::new(s).lines());
-                    let mut stdout_done = stdout_lines.is_none();
-                    let mut stderr_done = stderr_lines.is_none();
+                    let mut stdout_reader = stdout.map(BufReader::new);
+                    let mut stderr_reader = stderr.map(BufReader::new);
+                    let mut stdout_buf = Vec::new();
+                    let mut stderr_buf = Vec::new();
+                    let mut stdout_done = stdout_reader.is_none();
+                    let mut stderr_done = stderr_reader.is_none();
                     let timeout_sleep = timeout_duration.map(tokio::time::sleep);
                     tokio::pin!(timeout_sleep);
                     let mut timed_out = false;
 
-	                    while !stdout_done || !stderr_done {
-	                        tokio::select! {
-	                            _ = async {
-	                                match timeout_sleep.as_mut().as_pin_mut() {
-	                                    Some(sleep) => sleep.await,
-	                                    None => std::future::pending().await,
-	                                }
-	                            }, if timeout_duration.is_some() => {
-	                                timed_out = true;
-	                                kill_tokio_child(&mut child);
-	                                break;
-	                            }
-                            line = async {
-                                match stdout_lines.as_mut() {
-                                    Some(r) => r.next_line().await,
+                    while !stdout_done || !stderr_done {
+                        tokio::select! {
+                            _ = async {
+                                match timeout_sleep.as_mut().as_pin_mut() {
+                                    Some(sleep) => sleep.await,
+                                    None => std::future::pending().await,
+                                }
+                            }, if timeout_duration.is_some() => {
+                                timed_out = true;
+                                kill_tokio_child_async(&mut child).await;
+                                break;
+                            }
+                            res = async {
+                                match stdout_reader.as_mut() {
+                                    Some(r) => r.read_until(b'\n', &mut stdout_buf).await,
                                     None => std::future::pending().await,
                                 }
                             }, if !stdout_done => {
-                                match line {
-                                    Ok(Some(line)) => {
+                                match res {
+                                    Ok(0) => {
+                                        if !stdout_buf.is_empty() {
+                                            let line = decode_lossy_line(&mut stdout_buf);
+                                            handle_background_output_line(&output_path, &mut file, &line, false).await;
+                                        }
+                                        stdout_done = true;
+                                    }
+                                    Ok(_) => {
+                                        let line = decode_lossy_line(&mut stdout_buf);
                                         handle_background_output_line(&output_path, &mut file, &line, false).await;
                                     }
-                                    _ => { stdout_done = true; }
+                                    Err(_) => {
+                                        if !stdout_buf.is_empty() {
+                                            let line = decode_lossy_line(&mut stdout_buf);
+                                            handle_background_output_line(&output_path, &mut file, &line, false).await;
+                                        }
+                                        stdout_done = true;
+                                    }
                                 }
                             }
-                            line = async {
-                                match stderr_lines.as_mut() {
-                                    Some(r) => r.next_line().await,
+                            res = async {
+                                match stderr_reader.as_mut() {
+                                    Some(r) => r.read_until(b'\n', &mut stderr_buf).await,
                                     None => std::future::pending().await,
                                 }
                             }, if !stderr_done => {
-                                match line {
-                                    Ok(Some(line)) => {
+                                match res {
+                                    Ok(0) => {
+                                        if !stderr_buf.is_empty() {
+                                            let line = decode_lossy_line(&mut stderr_buf);
+                                            handle_background_output_line(&output_path, &mut file, &line, true).await;
+                                        }
+                                        stderr_done = true;
+                                    }
+                                    Ok(_) => {
+                                        let line = decode_lossy_line(&mut stderr_buf);
                                         handle_background_output_line(&output_path, &mut file, &line, true).await;
                                     }
-                                    _ => { stderr_done = true; }
+                                    Err(_) => {
+                                        if !stderr_buf.is_empty() {
+                                            let line = decode_lossy_line(&mut stderr_buf);
+                                            handle_background_output_line(&output_path, &mut file, &line, true).await;
+                                        }
+                                        stderr_done = true;
+                                    }
                                 }
                             }
                         }
@@ -1443,7 +1609,6 @@ impl BashTool {
 
                     if timed_out {
                         let _ = child.wait().await;
-                        #[cfg(unix)]
                         process_group_guard.disarm();
                         let msg = timeout_message(timeout_ms.unwrap_or_default());
                         let timeout_line = format!("\n--- {} ---\n", msg);
@@ -1452,7 +1617,6 @@ impl BashTool {
                     }
 
                     let status = child.wait().await?;
-                    #[cfg(unix)]
                     process_group_guard.disarm();
                     let exit_code = status.code();
 

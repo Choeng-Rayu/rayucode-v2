@@ -992,13 +992,30 @@ fn test_filter_mode_cycles_through_requested_session_sources() {
     cursor.provider_key = Some("cursor".to_string());
     cursor.source = SessionSource::Cursor;
 
-    let mut picker = SessionPicker::new(vec![saved, claude_code, codex, pi, opencode, cursor]);
+    let mut antigravity = make_session(
+        "imported_antigravity_agy-demo",
+        "antigravity",
+        false,
+        SessionStatus::Closed,
+    );
+    antigravity.provider_key = Some("antigravity".to_string());
+    antigravity.source = SessionSource::Antigravity;
+
+    let mut picker = SessionPicker::new(vec![
+        saved,
+        claude_code,
+        codex,
+        pi,
+        opencode,
+        cursor,
+        antigravity,
+    ]);
     picker.all_sessions[0].working_dir = Some("/work/project".to_string());
     picker.set_current_dir(Some("/work/project/".to_string()));
     picker.rebuild_items();
 
     assert_eq!(picker.filter_mode, SessionFilterMode::All);
-    assert_eq!(picker.visible_sessions.len(), 6);
+    assert_eq!(picker.visible_sessions.len(), 7);
 
     picker.cycle_filter_mode();
     assert_eq!(picker.filter_mode, SessionFilterMode::Cloud);
@@ -1080,8 +1097,17 @@ fn test_filter_mode_cycles_through_requested_session_sources() {
     );
 
     picker.cycle_filter_mode();
+    assert_eq!(picker.filter_mode, SessionFilterMode::Antigravity);
+    assert_eq!(picker.visible_sessions.len(), 1);
+    assert!(
+        picker
+            .visible_session_iter()
+            .all(SessionPicker::session_is_antigravity)
+    );
+
+    picker.cycle_filter_mode();
     assert_eq!(picker.filter_mode, SessionFilterMode::All);
-    assert_eq!(picker.visible_sessions.len(), 6);
+    assert_eq!(picker.visible_sessions.len(), 7);
 }
 
 #[test]
@@ -1977,14 +2003,15 @@ fn test_preview_structured_messages_stay_left_aligned() {
             );
             let cache = picker.preview_cache.as_ref().unwrap();
             assert!(
-                cache.wrapped_lines.iter().all(|line| !line_text(line)
-                    .contains("Verify structured preview alignment")
-                    && !line_text(line).contains("echo alignment")),
-                "preview keeps tool output and commands in details"
+                cache
+                    .wrapped_lines
+                    .iter()
+                    .all(|line| !line_text(line).contains("Verify structured preview alignment")),
+                "preview keeps todo detail bodies compact"
             );
             for needle in [
                 "Reviewing the weak points",
-                "Check structured preview alignment",
+                "Bash(echo alignment)",
                 // Successful background notices render as one compact line.
                 "Background task alignment-task",
             ] {
@@ -2760,6 +2787,26 @@ fn preview_without_search_has_no_highlight_and_scrolls_to_bottom() {
         !any_highlight,
         "no search means no highlight color in preview"
     );
+}
+
+#[test]
+fn session_picker_handle_paste_sanitizes_search_query_and_ignores_when_inactive() {
+    let session = make_session("session_abc123", "alpha", false, SessionStatus::Closed);
+    let mut picker = SessionPicker::new(vec![session]);
+
+    // Pasting while not in search mode must not mutate search_query.
+    assert!(!picker.handle_paste("session_abc123\n"));
+    assert!(picker.search_query.is_empty());
+
+    // Enter search mode and paste a session ID with a trailing Windows CRLF.
+    picker
+        .handle_overlay_key(KeyCode::Char('/'), KeyModifiers::empty())
+        .unwrap();
+    assert!(picker.search_active);
+    assert!(picker.handle_paste("  session_abc123\r\n"));
+    assert_eq!(picker.search_query, "session_abc123");
+    assert!(picker.search_edit_pending);
+    assert!(picker.search_active, "paste must not submit or exit search");
 }
 
 #[path = "session_picker_scope_tests.rs"]

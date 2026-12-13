@@ -434,14 +434,11 @@ impl McpConfig {
         Ok(serde_json::from_str(&content)?)
     }
 
-    /// Save config to a JSON file
+    /// Save config atomically with owner-only permissions (0600 on Unix)
+    /// because server definitions may embed bearer tokens or API keys.
     pub fn save_to_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        crate::storage::write_text_secret(path, &json)
     }
 
     /// Expand environment references only after all config sources have been
@@ -739,28 +736,58 @@ impl McpConfig {
         config
     }
 
+    #[cfg(test)]
+    fn load_project_locals(project_root: &std::path::Path) -> Self {
+        let mut merged = Self::default();
+        let mut sources = std::collections::HashMap::new();
+        Self::load_project_locals_with_sources(project_root, &mut merged.servers, &mut sources);
+        merged
+    }
+
     /// Load project-local MCP config files for `project_root`: ancestor `.mcp.json`
     /// files up to `$HOME`/root (farthest first so closer to CWD wins), then
     /// `project_root`'s `.rayu/mcp.json`, `.mcp.json`, and `.claude/mcp.json`.
-    fn load_project_locals(project_root: &std::path::Path) -> Self {
-        let mut merged = Self::default();
+    fn load_project_locals_with_sources(
+        project_root: &std::path::Path,
+        existing: &mut std::collections::HashMap<String, McpServerConfig>,
+        sources: &mut std::collections::HashMap<String, McpServerSource>,
+    ) {
         for parent in Self::parent_mcp_search_dirs(project_root) {
             let path = parent.join(".mcp.json");
             if path.exists()
                 && let Ok(config) = Self::load_from_file(&path)
             {
-                Self::merge_servers_preferring_runnable(&mut merged.servers, config.servers);
+                Self::merge_servers_preferring_runnable_with_source(
+                    existing,
+                    sources,
+                    config.servers,
+                    McpServerSource {
+                        layer: "ancestor",
+                        config_path: path,
+                    },
+                );
             }
         }
-        for relative in [".rayu/mcp.json", ".mcp.json", ".claude/mcp.json"] {
+        for (relative, layer) in [
+            (".rayu/mcp.json", "workspace"),
+            (".mcp.json", "workspace"),
+            (".claude/mcp.json", "claude"),
+        ] {
             let path = project_root.join(relative);
             if path.exists()
                 && let Ok(config) = Self::load_from_file(&path)
             {
-                Self::merge_servers_preferring_runnable(&mut merged.servers, config.servers);
+                Self::merge_servers_preferring_runnable_with_source(
+                    existing,
+                    sources,
+                    config.servers,
+                    McpServerSource {
+                        layer,
+                        config_path: path,
+                    },
+                );
             }
         }
-        merged
     }
 
     /// Load from default locations (merges rayu global + local, local overrides),
@@ -778,15 +805,24 @@ impl McpConfig {
     /// Remote/client sessions run inside a long-lived server whose cwd is
     /// unrelated to the session's project, so the session working directory
     /// must be threaded through explicitly (issue #420).
+    pub fn load_for_dir(project_dir: Option<&std::path::Path>) -> Self {
+        Self::load_for_dir_with_sources(project_dir).0
+    }
+
+    /// Same as [`Self::load_for_dir`], also returning the winning config layer
+    /// and file path for every runnable server.
     #[expect(
         clippy::collapsible_if,
         reason = "Import logic keeps source-specific MCP config merge order explicit"
     )]
-    pub fn load_for_dir(project_dir: Option<&std::path::Path>) -> Self {
+    pub fn load_for_dir_with_sources(
+        project_dir: Option<&std::path::Path>,
+    ) -> (Self, std::collections::HashMap<String, McpServerSource>) {
         // Codex CLI is a one-time migration. Claude Code remains a live source.
         Self::import_from_codex_once();
 
         let mut merged = Self::default();
+        let mut sources = std::collections::HashMap::<String, McpServerSource>::new();
         let claude_mcp_enabled = std::env::var_os("RAYU_DISABLE_CLAUDE_MCP").is_none();
 
         // Load legacy rayu-cli config (~/.rayu/config.json: mcpServers +
@@ -797,12 +833,30 @@ impl McpConfig {
             if legacy_config.exists() {
                 let cwd = project_dir.map(std::path::Path::to_path_buf);
                 let config = Self::load_claude_json(&legacy_config, cwd.as_deref());
-                merged.servers.extend(config.servers);
+                for (name, cfg) in config.servers {
+                    merged.servers.insert(name.clone(), cfg);
+                    sources.insert(
+                        name,
+                        McpServerSource {
+                            layer: "legacy",
+                            config_path: legacy_config.clone(),
+                        },
+                    );
+                }
             }
             let rayu_mcp = rayu_dir.join("mcp.json");
             if rayu_mcp.exists() {
                 if let Ok(config) = Self::load_from_file(&rayu_mcp) {
-                    merged.servers.extend(config.servers);
+                    for (name, cfg) in config.servers {
+                        merged.servers.insert(name.clone(), cfg);
+                        sources.insert(
+                            name,
+                            McpServerSource {
+                                layer: "user",
+                                config_path: rayu_mcp.clone(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -821,7 +875,15 @@ impl McpConfig {
                         "~/.claude.json",
                     ));
                 }
-                Self::merge_servers_preferring_runnable(&mut merged.servers, config.servers);
+                Self::merge_servers_preferring_runnable_with_source(
+                    &mut merged.servers,
+                    &mut sources,
+                    config.servers,
+                    McpServerSource {
+                        layer: "claude",
+                        config_path: claude_json,
+                    },
+                );
             }
         }
 
@@ -840,16 +902,21 @@ impl McpConfig {
                         "~/.claude/mcp.json (legacy)",
                     ));
                 }
-                Self::merge_servers_preferring_runnable(&mut merged.servers, config.servers);
+                Self::merge_servers_preferring_runnable_with_source(
+                    &mut merged.servers,
+                    &mut sources,
+                    config.servers,
+                    McpServerSource {
+                        layer: "claude",
+                        config_path: claude_mcp,
+                    },
+                );
             }
         }
 
         // Project-local config files, resolved against the project directory.
         if let Some(project_root) = project_dir {
-            Self::merge_servers_preferring_runnable(
-                &mut merged.servers,
-                Self::load_project_locals(project_root).servers,
-            );
+            Self::load_project_locals_with_sources(project_root, &mut merged.servers, &mut sources);
         }
 
         // Claude Code expands environment references after source precedence is
@@ -862,6 +929,7 @@ impl McpConfig {
         merged.servers.retain(|name, cfg| {
             let keep = cfg.is_runnable();
             if !keep {
+                sources.remove(name);
                 crate::logging::info(&format!(
                     "MCP: Skipping server '{}' (type {:?}): needs a `command` or a remote `url`",
                     name, cfg.transport
@@ -870,7 +938,7 @@ impl McpConfig {
             keep
         });
 
-        merged
+        (merged, sources)
     }
 
     /// Merge `incoming` over `existing`, except that a remote (HTTP/SSE) entry
@@ -885,6 +953,24 @@ impl McpConfig {
         existing: &mut std::collections::HashMap<String, McpServerConfig>,
         incoming: std::collections::HashMap<String, McpServerConfig>,
     ) {
+        let mut unused_sources = std::collections::HashMap::new();
+        Self::merge_servers_preferring_runnable_with_source(
+            existing,
+            &mut unused_sources,
+            incoming,
+            McpServerSource {
+                layer: "user",
+                config_path: std::path::PathBuf::new(),
+            },
+        );
+    }
+
+    fn merge_servers_preferring_runnable_with_source(
+        existing: &mut std::collections::HashMap<String, McpServerConfig>,
+        sources: &mut std::collections::HashMap<String, McpServerSource>,
+        incoming: std::collections::HashMap<String, McpServerConfig>,
+        source: McpServerSource,
+    ) {
         for (name, cfg) in incoming {
             if let Some(current) = existing.get(&name)
                 && current.is_stdio()
@@ -897,9 +983,17 @@ impl McpConfig {
                 ));
                 continue;
             }
-            existing.insert(name, cfg);
+            existing.insert(name.clone(), cfg);
+            sources.insert(name, source.clone());
         }
     }
+}
+
+/// Originating configuration layer and path for a resolved MCP server definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerSource {
+    pub layer: &'static str,
+    pub config_path: std::path::PathBuf,
 }
 
 #[cfg(test)]

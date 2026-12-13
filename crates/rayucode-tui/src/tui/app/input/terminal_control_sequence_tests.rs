@@ -61,7 +61,10 @@ fn strips_character_by_character_bare_reports_at_cursor() {
     );
     assert_eq!(type_stream("hi[<65;50;24M[<64;50;24M there"), "hi there");
     assert_eq!(type_stream("[200~pasted[201~"), "pasted");
-    assert_eq!(type_stream("let x: [u8; 4] = [1, 2, 3, 4];"), "let x: [u8; 4] = [1, 2, 3, 4];");
+    assert_eq!(
+        type_stream("let x: [u8; 4] = [1, 2, 3, 4];"),
+        "let x: [u8; 4] = [1, 2, 3, 4];"
+    );
     assert_eq!(type_stream("foo[12;40]bar"), "foo[12;40]bar");
 }
 

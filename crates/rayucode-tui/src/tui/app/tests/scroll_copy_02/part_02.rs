@@ -301,13 +301,12 @@ fn assert_rendered_expand_badge_shortcut_expands_to_full_diff(
 
     let rendered = render_and_snap(&app, &mut terminal);
     assert!(
-        !rendered.contains("+20 -20"),
-        "compact tool rows show no diff counts:
-{rendered}"
+        rendered.contains("+20 -20") && rendered.contains("old line 0"),
+        "inline diff mode renders structured diff directly in main chat:\n{rendered}"
     );
     assert!(
-        !rendered.contains("old line 0"),
-        "compact transcript hides diff bodies"
+        !rendered.contains("new line 19"),
+        "large inline diff starts folded before expanding:\n{rendered}"
     );
     assert!(
         rendered.contains("⇧E] expand"),
@@ -533,8 +532,8 @@ fn test_expand_badge_is_available_for_hidden_diff_in_full_inline_mode() {
 
     let rendered = render_and_snap(&app, &mut terminal);
     assert!(
-        rendered.contains("⇧E] expand") && !rendered.contains("new line 0"),
-        "the compact row opens the diff in details:\n{rendered}"
+        rendered.contains("⇧E] expand") && rendered.contains("new line 0"),
+        "full inline mode shows the structured diff and keeps the details shortcut:\n{rendered}"
     );
 }
 

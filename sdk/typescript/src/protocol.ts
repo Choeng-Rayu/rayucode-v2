@@ -8,11 +8,34 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 16;
+export const API_VERSION_MINOR = 21;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
 export const FRAME_FIDELITY_CAPABILITY = "frame_fidelity_v1";
+export const MODEL_ACCESS_GOVERNANCE_CAPABILITY = "model_access_governance";
+export const MODEL_ROUTE_PRESENTATION_CAPABILITY = "model_route_presentation";
+export const PERSISTENT_CONTROL_STREAM_CAPABILITY = "persistent_control_stream";
+export const HISTORY_PAGINATION_CAPABILITY = "history_pagination";
+export const SHARED_DAEMON_CAPABILITY = "shared_daemon_v1";
+export const MULTI_PRODUCT_SESSIONS_CAPABILITY = "multi_product_sessions";
+export const UPGRADE_RUNTIME_CAPABILITY = "upgrade_runtime_v1";
+/**
+ * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
+ * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
+ * configuration), and a refusal to resume a session that is live in another
+ * product. Advertised with a `product:<id>` capability naming the product.
+ */
+export const PRODUCT_ISOLATION_CAPABILITY = "product_isolation";
+export const PRODUCT_CAPABILITY_PREFIX = "product:";
+
+/** The product named by a bridge's capabilities, if it advertises one. */
+export function productFromCapabilities(
+  capabilities: readonly string[] | undefined,
+): string | undefined {
+  const cap = capabilities?.find((c) => c.startsWith(PRODUCT_CAPABILITY_PREFIX));
+  return cap?.slice(PRODUCT_CAPABILITY_PREFIX.length) || undefined;
+}
 
 export type CommandCategory =
   | "session"
@@ -234,6 +257,8 @@ export interface SessionInfo {
   status: string;
   /** Whether a user client is attached. Omitted by older servers, meaning false. */
   user_connected?: boolean;
+  /** Canonical products currently attached to this live session (`"cli"`, `"desktop"`, `"vscode"`). */
+  active_products?: string[];
   /** Approximate size of the stored transcript, in bytes. */
   transcript_bytes?: number;
   /** Whether the user pinned/saved this session. */
@@ -246,7 +271,7 @@ export interface SessionInfo {
   last_active_at_ms?: number;
   archived?: boolean;
   archived_at_ms?: number;
-  /** Origin coding agent (e.g. "rayu", "claude_code", "claude_desktop", "codex", "codex_desktop", "cursor", "opencode", "pi"). */
+  /** Origin coding agent (e.g. "rayu", "claude_code", "claude_desktop", "codex", "codex_desktop", "cursor", "opencode", "pi", "antigravity"). Antigravity is returned only when requested in `sources` (capability `external_sessions_antigravity`). */
   source?:
     | "rayu"
     | "claude_code"
@@ -256,6 +281,7 @@ export interface SessionInfo {
     | "cursor"
     | "opencode"
     | "pi"
+    | "antigravity"
     | string;
   /** Session identifier in the source external coding agent. */
   external_session_id?: string;
@@ -321,12 +347,28 @@ export function compareModelUsage(a?: ModelUsage | null, b?: ModelUsage | null):
     || (b.last_selected_unix_secs ?? -1) - (a.last_selected_unix_secs ?? -1);
 }
 
+export interface ModelAccessInfo {
+  access_mode?: string;
+  access_status?: string;
+  requires_policy?: boolean;
+  policy_version?: number;
+  policy_title?: string;
+  request_url?: string;
+}
+
+export interface ModelRoutePresentation {
+  label: string;
+  detail: string;
+}
+
 export interface ModelRouteInfo {
   model: string;
   provider: string;
   api_method: string;
   available: boolean;
   detail: string;
+  /** Display-only metadata. Use model and route fields to select the model. */
+  presentation?: ModelRoutePresentation;
   usage?: ModelUsage;
   /** Reasoning effort stops supported by this route (excluding TUI-only `swarm*` sentinels). */
   supported_efforts?: string[];
@@ -334,6 +376,8 @@ export interface ModelRouteInfo {
   default_effort?: string;
   /** Effective context window in tokens, when known. */
   context_window?: number;
+  /** Per-model access/policy governance metadata when supplied by the runtime. */
+  access?: ModelAccessInfo;
 }
 
 export interface TextMatch {
@@ -522,6 +566,7 @@ export type ApiRequest =
       min_version: number;
       max_version: number;
       client: string;
+      product?: string;
       supports_user_response?: boolean;
       supports_permissions?: boolean;
       supports_user_questions?: boolean;
@@ -532,6 +577,7 @@ export type ApiRequest =
       limit?: number;
       include_external?: boolean;
       sources?: string[];
+      force_refresh?: boolean;
     }
   | { req: "list_external_projects"; source?: string }
   | {
@@ -574,7 +620,7 @@ export type ApiRequest =
       /** Opaque id echoed in `soft_interrupt_injected` and accepted by a filtered cancel. */
       client_id?: string;
     }
-  | { req: "get_history"; session_id: string }
+  | { req: "get_history"; session_id: string; limit?: number; before_index?: number }
   | { req: "peek_session"; session_id: string; limit?: number }
   | { req: "clear"; session_id: string }
   | { req: "rewind"; session_id: string; message_index: number }
@@ -645,6 +691,8 @@ export type ApiRequest =
   | { req: "get_config"; sections?: string[] }
   /** Validate and atomically patch curated fields in `~/.rayu/config.toml`. */
   | { req: "patch_config"; patch: Record<string, unknown> }
+  /** Request an idle-only safe upgrade of the shared local daemon and bridge. */
+  | { req: "upgrade_runtime"; candidate: string }
   | { req: "ping" };
 
 /** Markdown/PDF panel state, shared with the native runtime. */
@@ -700,7 +748,14 @@ export type ApiEvent =
   | { ev: "hello_ok"; version: number; minor_version?: number; server: string; capabilities?: string[] }
   | { ev: "ok" }
   | { ev: "runtime_command_result"; session_id: string; command: RuntimeCommand; data: unknown; message: string }
-  | { ev: "error"; code: ErrorCode; message: string }
+  | {
+      ev: "error";
+      code: ErrorCode;
+      message: string;
+      detail_code?: string;
+      model_code?: string;
+      request_url?: string;
+    }
   | { ev: "sessions"; sessions: SessionInfo[] }
   | { ev: "external_projects"; projects: ExternalProjectInfo[] }
   | {
@@ -710,7 +765,15 @@ export type ApiEvent =
     }
   | { ev: "attached"; session: SessionInfo }
   | { ev: "session_forked"; session: SessionInfo }
-  | { ev: "history"; session_id: string; messages: HistoryMessage[]; images?: RenderedImage[] }
+  | {
+      ev: "history";
+      session_id: string;
+      messages: HistoryMessage[];
+      images?: RenderedImage[];
+      has_more?: boolean;
+      next_before_index?: number;
+      total_messages?: number;
+    }
   | {
       ev: "capabilities";
       commands: CommandDescriptor[];
@@ -773,6 +836,15 @@ export type ApiEvent =
       billable_tokens?: number;
       tokens_per_credit?: number;
     }
+  | {
+      ev: "model_fallback";
+      session_id: string;
+      requested_model: string;
+      served_model: string;
+      served_model_label?: string;
+      reason?: string;
+      message: string;
+    }
   | { ev: "context_cap_changed"; session_id: string; max_context_tokens: number | null; effective_budget: number }
   | {
       ev: "kv_cache_miss";
@@ -820,6 +892,28 @@ export type ApiEvent =
       percent?: number;
       summary: string;
       done?: boolean;
+    }
+  | {
+      ev: "swarm_status";
+      session_id: string;
+      swarm_id?: string;
+      members?: unknown[];
+      subagents?: unknown[];
+    }
+  | {
+      ev: "swarm_message";
+      session_id: string;
+      swarm_id?: string;
+      seq?: number;
+      kind: string;
+      from_session: string;
+      from_name?: string;
+      to_session?: string;
+      to_name?: string;
+      channel?: string;
+      tldr?: string;
+      message: string;
+      timestamp_ms: number;
     }
   | { ev: "message_accepted"; session_id: string }
   | {
@@ -900,6 +994,18 @@ export type ApiEvent =
       ev: "question_closed";
       session_id: string;
       request_id: string;
+    }
+  | {
+      ev: "peer_user_message";
+      session_id: string;
+      content: string;
+      product?: string;
+    }
+  | {
+      ev: "upgrade_runtime_result";
+      status: string;
+      message: string;
+      version?: string;
     };
 
 /**
@@ -972,6 +1078,7 @@ export const KNOWN_EVENT_KINDS = [
   "tool_done",
   "token_usage",
   "rayu_credits",
+  "model_fallback",
   "context_cap_changed",
   "kv_cache_miss",
   "turn_done",
@@ -1000,6 +1107,10 @@ export const KNOWN_EVENT_KINDS = [
   "todo_state",
   "compacted",
   "session_renamed",
+  "peer_user_message",
+  "upgrade_runtime_result",
+  "swarm_status",
+  "swarm_message",
 ] as const;
 
 /** Every request tag the SDK can send. */
@@ -1061,6 +1172,7 @@ export const KNOWN_REQUEST_KINDS = [
   "get_capabilities",
   "get_config",
   "patch_config",
+  "upgrade_runtime",
   "ping",
 ] as const;
 

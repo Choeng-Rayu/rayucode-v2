@@ -18,7 +18,7 @@ use super::info_widget;
 use super::markdown;
 use super::ui_diff::{
     DiffLineKind, ParsedDiffLine, collect_diff_lines, diff_add_color, diff_change_counts_for_tool,
-    diff_del_color, generate_diff_lines_from_tool_input, tint_span_with_diff_color,
+    diff_del_color, generate_diff_lines_from_tool_input,
 };
 use super::visual_debug::{
     self, FrameCaptureBuilder, ImageRegionCapture, InfoWidgetCapture, MarginsCapture,
@@ -87,6 +87,7 @@ mod overlays;
 pub(crate) mod panel_image_preview;
 #[path = "ui_pinned.rs"]
 mod pinned_ui;
+pub(crate) use pinned_ui::linked_code_visual_row_for_line;
 #[path = "ui_prepare.rs"]
 pub(crate) mod prepare;
 #[path = "ui_smoothness.rs"]
@@ -136,7 +137,9 @@ use file_diff_ui::{
 pub(crate) use header::capitalize;
 use inline_ui::{draw_inline_ui, inline_ui_height};
 pub(crate) use layout_support::{SIDE_PANEL_DISMISSED_HINT, side_panel_restore_area};
-pub(crate) use layout_support::{draw_side_panel_markdown, side_panel_dismiss_area};
+pub(crate) use layout_support::{
+    draw_side_panel_markdown, side_panel_dismiss_area, side_panel_open_editor_area,
+};
 pub(crate) use memory_estimates::{debug_memory_profile, debug_side_panel_memory_profile};
 use memory_estimates::{estimate_prepared_chat_frame_bytes, estimate_prepared_messages_bytes};
 #[cfg(test)]
@@ -1049,12 +1052,16 @@ fn update_prompt_entry_animation(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct ToolRowsKey {
     expanded: bool,
+    expanded_tool_outputs_version: u64,
+    theme_preset_id: u8,
 }
 
 impl ToolRowsKey {
     fn new(app: &dyn TuiState) -> Self {
         Self {
             expanded: app.transcript_view().is_some(),
+            expanded_tool_outputs_version: app.expanded_tool_outputs_version(),
+            theme_preset_id: rayucode_tui_style::active_theme_cache_key(),
         }
     }
 }
@@ -1793,6 +1800,23 @@ fn last_chat_frame_state() -> &'static Mutex<Option<Arc<PreparedChatFrame>>> {
 #[cfg(not(test))]
 fn last_layout_state() -> &'static Mutex<Option<LayoutSnapshot>> {
     LAST_LAYOUT.get_or_init(|| Mutex::new(None))
+}
+
+/// Shared side-pane width formula used both when laying out the right rail
+/// and when pre-computing wrapped `:line` scroll offsets before the first draw.
+pub(crate) fn compute_side_pane_width(available_width: u16, pane_ratio: u8) -> Option<u16> {
+    const MIN_DIFF_WIDTH: u16 = 30;
+    const MIN_CHAT_WIDTH: u16 = 20;
+    let effective_ratio = pane_ratio.clamp(25, 100) as u32;
+    let max_diff = available_width.saturating_sub(MIN_CHAT_WIDTH);
+    if max_diff < MIN_DIFF_WIDTH {
+        return None;
+    }
+    Some(
+        (((available_width as u32 * effective_ratio) / 100) as u16)
+            .max(MIN_DIFF_WIDTH)
+            .min(max_diff),
+    )
 }
 
 pub fn record_layout_snapshot(
@@ -2832,6 +2856,52 @@ pub(crate) fn link_target_from_screen_with_state(
     target.or_else(|| link_target_from_screen(column, row))
 }
 
+/// Hit-test per-tool inline expand/collapse controls (Bash output and inline diffs).
+pub(crate) fn tool_toggle_target_from_screen(column: u16, row: u16) -> Option<String> {
+    let point = copy_point_from_screen(column, row)?;
+    if point.pane != crate::tui::CopySelectionPane::Chat {
+        return None;
+    }
+    let snapshot = copy_snapshot_for_pane(point.pane)?;
+    match &snapshot.data {
+        CopyViewportData::ChatFrame { prepared } => prepared
+            .tool_toggles
+            .iter()
+            .find(|toggle| {
+                toggle.abs_line == point.abs_line
+                    && point.column >= toggle.col_start
+                    && point.column < toggle.col_start.saturating_add(toggle.col_width)
+            })
+            .map(|toggle| toggle.tool_key.clone()),
+        _ => None,
+    }
+}
+
+/// Hit-test clickable file paths registered across assistant prose, inline code,
+/// tool headers, and inline diff headers.
+pub(crate) fn file_link_target_from_screen(
+    column: u16,
+    row: u16,
+) -> Option<(String, Option<usize>)> {
+    let point = copy_point_from_screen(column, row)?;
+    if point.pane != crate::tui::CopySelectionPane::Chat {
+        return None;
+    }
+    let snapshot = copy_snapshot_for_pane(point.pane)?;
+    match &snapshot.data {
+        CopyViewportData::ChatFrame { prepared } => prepared
+            .file_links
+            .iter()
+            .find(|link| {
+                link.abs_line == point.abs_line
+                    && point.column >= link.col_start
+                    && point.column < link.col_start.saturating_add(link.col_width)
+            })
+            .map(|link| (link.path.clone(), link.line_number)),
+        _ => None,
+    }
+}
+
 /// Short OAuth link labels resolve against the source card, not a printed URL.
 pub(crate) fn oauth_login_link_message_from_screen(column: u16, row: u16) -> Option<usize> {
     let point = copy_point_from_screen(column, row)?;
@@ -3156,6 +3226,18 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         return;
     }
 
+    if !question_active && let Some(overlay) = app.pop_messages_overlay() {
+        overlays::draw_pop_messages_overlay(frame, area, overlay);
+        finalize_frame_metrics(
+            app,
+            total_start,
+            Duration::ZERO,
+            total_start.elapsed(),
+            None,
+        );
+        return;
+    }
+
     if !question_active && let Some(scroll) = app.help_scroll() {
         overlays::draw_help_overlay(frame, area, scroll, app);
         finalize_frame_metrics(
@@ -3404,14 +3486,8 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let needs_side_pane = has_right_side_pane_content && !side_panel_fullscreen;
 
     let (chat_area, diff_pane_area) = if needs_side_pane {
-        const MIN_DIFF_WIDTH: u16 = 30;
-        const MIN_CHAT_WIDTH: u16 = 20;
-        let effective_ratio = app.diagram_pane_ratio().clamp(25, 100) as u32;
-        let max_diff = chat_area.width.saturating_sub(MIN_CHAT_WIDTH);
-        if max_diff >= MIN_DIFF_WIDTH {
-            let diff_width = (((chat_area.width as u32 * effective_ratio) / 100) as u16)
-                .max(MIN_DIFF_WIDTH)
-                .min(max_diff);
+        if let Some(diff_width) = compute_side_pane_width(chat_area.width, app.diagram_pane_ratio())
+        {
             let new_chat_width = chat_area.width.saturating_sub(diff_width);
             let chat = Rect {
                 x: chat_area.x,
@@ -3665,6 +3741,21 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let queued_height = reserve_rows(pending_count.min(3) as u16);
     let swarm_strip_height = reserve_rows(swarm_strip_lines.len() as u16);
     let notification_height = reserve_rows(input_ui::notification_height(app, chat_area.width));
+    let pop_message_callout_height = if !question_active
+        && !app.is_replay()
+        && !secondary_render_active()
+        && app.login_input_hint().is_none()
+        && app.inline_ui_state().is_none()
+        && !app.terminal_clear_collapsed()
+        && available_height >= 12
+    {
+        reserve_rows(input_ui::pop_message_callout_height(
+            app,
+            chat_area.width.saturating_sub(chat_left_inset),
+        ))
+    } else {
+        0
+    };
     let composer_rules_height = if !question_active
         && available_height >= 10
         && app.login_input_hint().is_none()
@@ -3681,6 +3772,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         + queued_height
         + swarm_strip_height
         + notification_height
+        + pop_message_callout_height
         + inline_block_height
         + inline_ui_gap_height
         + blocker_height
@@ -3871,6 +3963,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             Constraint::Length(above_todo_height),
             Constraint::Length(todo_height),
             Constraint::Length(below_todo_height),
+            Constraint::Length(pop_message_callout_height),
             Constraint::Length(composer_height),
             Constraint::Length(overscroll_height),
         ])
@@ -3878,7 +3971,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             height: chat_area.height.saturating_sub(footer_height),
             ..chat_area
         });
-    let composer_area = chunks[10];
+    let composer_area = chunks[11];
     let (turn_status, blocker_area) = if question_active {
         (chunks[9], chunks[7])
     } else {
@@ -4149,6 +4242,16 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         frame.render_widget(Paragraph::new(blocker_lines), blocker_area);
     }
 
+    if pop_message_callout_height > 0 {
+        clear_area(frame, chunks[10]);
+        let callout_area = Rect {
+            x: chunks[10].x.saturating_add(task_inset),
+            width: chunks[10].width.saturating_sub(task_inset),
+            ..chunks[10]
+        };
+        input_ui::draw_pop_message_callout(frame, app, callout_area);
+    }
+
     let model_in_composer =
         has_composer_rules && input_ui::draw_composer_rules(frame, app, composer_area);
     if question_active {
@@ -4160,7 +4263,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     }
 
     if overscroll_height > 0 {
-        input_ui::draw_overscroll_status(frame, app, chunks[11], model_in_composer);
+        input_ui::draw_overscroll_status(frame, app, chunks[12], model_in_composer);
     }
 
     if donut_height > 0 {

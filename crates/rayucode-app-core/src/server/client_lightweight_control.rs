@@ -51,7 +51,9 @@ pub(super) async fn handle_cancel_background_task(
         ),
         Err(error) => (
             false,
-            Some(format!("Failed to cancel background task {task_id}: {error}")),
+            Some(format!(
+                "Failed to cancel background task {task_id}: {error}"
+            )),
         ),
     };
     let _ = client_event_tx.send(ServerEvent::BackgroundTaskCancelled {
@@ -136,13 +138,71 @@ async fn ensure_lightweight_swarm_member(
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
     swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
 ) {
-    if !crate::config::config().features.swarm {
+    if !crate::config::config().features.swarm
+        && crate::tool::permission_modes::effective_mode(session_id)
+            != Some(crate::protocol::PermissionMode::Orchestrator)
+    {
         return;
     }
 
-    // Fast path: already registered (the normal TUI/attached case).
-    if swarm_members.read().await.contains_key(session_id) {
+    // Fast path: check under a read lock first so normal comm requests never
+    // contend on a global write lock or nest `sessions` + `swarm_members` locks.
+    const LIGHTWEIGHT_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+    const LIGHTWEIGHT_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+    let (already_present, needs_refresh_or_reap) = {
+        let members = swarm_members.read().await;
+        let present = members.get(session_id);
+        let self_needs_refresh = present.is_some_and(|member| {
+            member.is_headless
+                && member.event_txs.is_empty()
+                && member.last_status_change.elapsed() >= LIGHTWEIGHT_REFRESH_INTERVAL
+        });
+        let any_expired = members.values().any(|member| {
+            member.session_id != session_id
+                && member.is_headless
+                && member.event_txs.is_empty()
+                && member.status == "ready"
+                && member.last_status_change.elapsed() >= LIGHTWEIGHT_IDLE_TTL
+        });
+        (present.is_some(), self_needs_refresh || any_expired)
+    };
+    if already_present && !needs_refresh_or_reap {
         return;
+    }
+
+    if needs_refresh_or_reap {
+        // Snapshot live session IDs before taking `swarm_members.write()` so
+        // `sessions` and `swarm_members` are acquired strictly sequentially.
+        let live_session_ids: HashSet<String> = {
+            let live_sessions = sessions.read().await;
+            live_sessions.keys().cloned().collect()
+        };
+        let now = std::time::Instant::now();
+        let mut members = swarm_members.write().await;
+        for member in members.values_mut() {
+            if member.session_id == session_id {
+                if member.is_headless
+                    && member.event_txs.is_empty()
+                    && !live_session_ids.contains(session_id)
+                {
+                    member.last_status_change = now;
+                }
+                continue;
+            }
+            if member.is_headless
+                && member.event_txs.is_empty()
+                && !live_session_ids.contains(&member.session_id)
+                && member.status == "ready"
+                && member.last_status_change.elapsed() >= LIGHTWEIGHT_IDLE_TTL
+            {
+                member.status = "stopped".to_string();
+                member.detail = Some("lightweight session expired after idle timeout".to_string());
+                member.last_status_change = now;
+            }
+        }
+        if members.contains_key(session_id) {
+            return;
+        }
     }
 
     // A session hosted by this server owns its membership through
@@ -371,12 +431,37 @@ pub(super) async fn handle_lightweight_control_request(
             .await;
         }
         Request::NotifyAuthChanged {
-            id, provider, auth, ..
+            id,
+            provider,
+            auth,
+            client_product,
+            ..
         } => {
+            let resolved_product = match client_product
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => rayucode_core::product::Product::current(),
+                Some(raw) => match rayucode_core::product::Product::parse(raw) {
+                    Some(product) => product,
+                    None => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: format!("Invalid client_product '{raw}'"),
+                            retry_after_secs: None,
+                        });
+                        drop(client_event_tx);
+                        let _ = event_handle.await;
+                        return Ok(());
+                    }
+                },
+            };
             super::provider_control::handle_unbound_notify_auth_changed(
                 id,
                 provider,
                 auth,
+                resolved_product,
                 provider_template,
                 sessions,
                 &client_event_tx,
@@ -676,6 +761,8 @@ pub(super) async fn handle_lightweight_control_request(
             model,
             effort,
             label,
+            reassign,
+            permission_mode,
         } => {
             let spawn_mode = match parse_swarm_spawn_mode(id, spawn_mode, &client_event_tx) {
                 Some(spawn_mode) => spawn_mode,
@@ -685,6 +772,7 @@ pub(super) async fn handle_lightweight_control_request(
                 id,
                 req_session_id,
                 lane_id,
+                reassign.unwrap_or(false),
                 working_dir,
                 initial_message,
                 request_nonce,
@@ -692,6 +780,7 @@ pub(super) async fn handle_lightweight_control_request(
                 model,
                 effort,
                 label,
+                permission_mode,
                 &client_event_tx,
                 sessions,
                 global_session_id,
@@ -875,6 +964,7 @@ pub(super) async fn handle_lightweight_control_request(
                 target_session,
                 sessions,
                 swarm_members,
+                swarm_coordinators,
                 &client_event_tx,
             )
             .await;
@@ -1074,12 +1164,9 @@ pub(super) async fn handle_lightweight_control_request(
                 await_members_runtime: await_members_runtime.clone(),
                 ambient_runner: super::project_activity::current_ambient_runner(),
             };
-            let snapshot = super::project_activity::build_snapshot(
-                &activity_ctx,
-                session_id.as_deref(),
-                None,
-            )
-            .await;
+            let snapshot =
+                super::project_activity::build_snapshot(&activity_ctx, session_id.as_deref(), None)
+                    .await;
             let _ = client_event_tx.send(ServerEvent::ProjectActivitySnapshot {
                 id: Some(id),
                 snapshot,
@@ -1097,10 +1184,8 @@ pub(super) async fn handle_lightweight_control_request(
                 };
                 let snapshot =
                     super::project_activity::build_snapshot(&activity_ctx, None, None).await;
-                let _ = client_event_tx.send(ServerEvent::ProjectActivitySnapshot {
-                    id: None,
-                    snapshot,
-                });
+                let _ = client_event_tx
+                    .send(ServerEvent::ProjectActivitySnapshot { id: None, snapshot });
             }
             let _ = client_event_tx.send(ServerEvent::Done { id });
         }
@@ -1114,8 +1199,7 @@ pub(super) async fn handle_lightweight_control_request(
                     await_members_runtime: await_members_runtime.clone(),
                     ambient_runner: super::project_activity::current_ambient_runner(),
                 };
-                let payload =
-                    super::session_peek::build_peek_payload(&target, &activity_ctx).await;
+                let payload = super::session_peek::build_peek_payload(&target, &activity_ctx).await;
                 let _ = client_event_tx.send(ServerEvent::SessionPeek { payload });
             }
             let _ = client_event_tx.send(ServerEvent::Done { id });
@@ -1123,7 +1207,32 @@ pub(super) async fn handle_lightweight_control_request(
         Request::CancelBackgroundTask { id, task_id } => {
             handle_cancel_background_task(id, task_id, &client_event_tx).await;
         }
-        Request::GlobalRuntimeCommand { id, command, args } => {
+        Request::GlobalRuntimeCommand {
+            id,
+            command,
+            args,
+            client_product,
+        } => {
+            let resolved_product = match client_product
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => rayucode_core::product::Product::current(),
+                Some(raw) => match rayucode_core::product::Product::parse(raw) {
+                    Some(product) => product,
+                    None => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: format!("Invalid client_product '{raw}'"),
+                            retry_after_secs: None,
+                        });
+                        drop(client_event_tx);
+                        let _ = event_handle.await;
+                        return Ok(());
+                    }
+                },
+            };
             let swarm_ctx = super::runtime_commands::SwarmControlContext {
                 sessions,
                 global_session_id,
@@ -1133,6 +1242,7 @@ pub(super) async fn handle_lightweight_control_request(
                 swarms_by_id,
                 swarm_coordinators,
                 swarm_plans,
+                shared_context,
                 channel_subscriptions,
                 channel_subscriptions_by_session,
                 event_history,
@@ -1142,10 +1252,11 @@ pub(super) async fn handle_lightweight_control_request(
                 client_connections,
                 swarm_mutation_runtime,
             };
-            super::runtime_commands::handle_global_runtime_command(
+            super::runtime_commands::handle_global_runtime_command_for(
                 id,
                 &command,
                 &args,
+                resolved_product,
                 &swarm_ctx,
                 &client_event_tx,
             )

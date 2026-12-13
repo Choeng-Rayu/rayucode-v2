@@ -136,6 +136,7 @@ async fn notify_auth_changed_clears_renewed_claude_login_failure() {
         Some("claude".to_string()),
         None,
         false,
+        rayucode_core::product::Product::current(),
         &provider,
         &provider,
         &sessions,

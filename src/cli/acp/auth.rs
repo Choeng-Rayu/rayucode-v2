@@ -112,12 +112,14 @@ pub(super) async fn execute_authenticate(params: &Value) -> std::result::Result<
     match method_id {
         AUTH_METHOD_RAYU_API_KEY | "api_key" | "api-key" => {
             if let Some(key) = extract_api_key(params) {
-                crate::rayu::save_api_key(&key)
-                    .map_err(|err| (JSONRPC_INVALID_PARAMS, err.to_string()))?;
-                crate::env::set_var(crate::rayu::RAYU_API_KEY_ENV, &key);
+                if !key.starts_with("rayu_sk_live_") {
+                    return Err((
+                        JSONRPC_INVALID_PARAMS,
+                        "Rayu API keys start with 'rayu_sk_live_'.".to_string(),
+                    ));
+                }
                 let verdict = crate::rayu::validate_api_key(&key).await;
                 if matches!(verdict, crate::rayu::ApiKeyVerdict::Invalid) {
-                    let _ = crate::rayu::clear_saved_api_key();
                     return Err((
                         JSONRPC_AUTH_REQUIRED,
                         crate::rayu::api_key_verdict_message(verdict)
@@ -125,6 +127,9 @@ pub(super) async fn execute_authenticate(params: &Value) -> std::result::Result<
                             .to_string(),
                     ));
                 }
+                crate::rayu::activate_api_key(&key)
+                    .map_err(|err| (JSONRPC_INVALID_PARAMS, err.to_string()))?;
+                crate::env::set_var(crate::rayu::RAYU_API_KEY_ENV, &key);
                 return Ok(());
             }
             if crate::rayu::has_credentials() {

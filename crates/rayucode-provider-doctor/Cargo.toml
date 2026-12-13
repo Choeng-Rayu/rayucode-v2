@@ -27,13 +27,6 @@ tokio = { version = "1", features = ["time"] }
 # (auth, provider runtimes, provider_catalog, live_tests). Feature unification
 # in the root binary re-enables embeddings/bedrock there.
 rayucode-base = { path = "../rayucode-base", default-features = false }
-rayucode-provider-gemini-runtime = { path = "../rayucode-provider-gemini-runtime" }
-rayucode-provider-anthropic-runtime = { path = "../rayucode-provider-anthropic-runtime" }
-rayucode-provider-openai-runtime = { path = "../rayucode-provider-openai-runtime" }
-rayucode-provider-openrouter-runtime = { path = "../rayucode-provider-openrouter-runtime" }
-rayucode-provider-cursor-runtime = { path = "../rayucode-provider-cursor-runtime" }
-rayucode-provider-antigravity-runtime = { path = "../rayucode-provider-antigravity-runtime" }
-rayucode-provider-copilot-runtime = { path = "../rayucode-provider-copilot-runtime" }
 rayucode-provider-rayu-runtime.workspace = true
 
 [dev-dependencies]

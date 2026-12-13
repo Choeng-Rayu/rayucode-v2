@@ -57,6 +57,26 @@ fn user_home_path_uses_external_dir_under_rayu_home() {
     }
 }
 
+#[test]
+fn user_home_path_uses_real_home_when_rayu_home_is_canonical_dot_rayu() {
+    let _guard = lock_test_env();
+    let prev_home = std::env::var_os("RAYU_HOME");
+    let Some(real_home) = dirs::home_dir() else {
+        return;
+    };
+    let canonical_rayu = real_home.join(".rayu");
+    crate::env::set_var("RAYU_HOME", &canonical_rayu);
+
+    let resolved = user_home_path(".codex/sessions").expect("resolve user home path");
+    assert_eq!(resolved, real_home.join(".codex").join("sessions"));
+
+    if let Some(prev_home) = prev_home {
+        crate::env::set_var("RAYU_HOME", prev_home);
+    } else {
+        crate::env::remove_var("RAYU_HOME");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn validate_external_auth_file_rejects_symlink() {

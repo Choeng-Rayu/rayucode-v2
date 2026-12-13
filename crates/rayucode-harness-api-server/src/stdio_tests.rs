@@ -32,6 +32,7 @@ async fn stdio_stream_handshake_ping_and_eof_release_daemon_connection() {
                 supports_user_response: false,
                 supports_user_questions: false,
                 supports_permissions: false,
+                product: None,
             },
         ),
     )

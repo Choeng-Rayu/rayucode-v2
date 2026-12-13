@@ -31,13 +31,25 @@ impl ActiveDictation {
         }
         #[cfg(not(unix))]
         {
+            let pid = {
+                let guard = self.child.lock().await;
+                guard.as_ref().and_then(|child| child.id())
+            };
+            // Terminate the entire Windows process tree (`cmd.exe` + recorder
+            // descendant) before killing the wrapper handle so the microphone
+            // recorder does not remain orphaned.
+            if let Some(pid) = pid {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::platform::signal_detached_process_group(pid, 0);
+                })
+                .await;
+            }
             let mut guard = self.child.lock().await;
             let Some(child) = guard.as_mut() else {
                 return Ok(());
             };
-            child
-                .start_kill()
-                .map_err(|e| format!("failed to stop dictation: {}", e))
+            let _ = child.start_kill();
+            Ok(())
         }
     }
 }
@@ -263,6 +275,10 @@ async fn wait_for_dictation_exit(
                 }
                 #[cfg(not(unix))]
                 {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::platform::signal_detached_process_group(_pid, 0);
+                    })
+                    .await;
                     let mut guard = child.lock().await;
                     if let Some(process) = guard.as_mut() {
                         let _ = process.start_kill();
@@ -494,9 +510,7 @@ fn strip_ansi(text: &str) -> String {
 fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(command);
-        cmd
+        crate::platform::build_windows_cmd_shell_tokio(command)
     }
 
     #[cfg(not(windows))]

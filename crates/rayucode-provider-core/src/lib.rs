@@ -189,6 +189,19 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// Bind this provider instance to a specific Rayu client product (`cli`,
+    /// `desktop`, `vscode`) on a shared multi-product daemon.
+    ///
+    /// Providers that maintain per-product auth/catalog state (such as `RayuProvider`
+    /// and `MultiProvider`) override this so each connection/session authenticates
+    /// and bills under its own product without mutating process-global state.
+    fn set_client_product(&self, _product: rayucode_core::product::Product) {}
+
+    /// Effective Rayu client product for this provider instance.
+    fn client_product(&self) -> rayucode_core::product::Product {
+        rayucode_core::product::Product::current()
+    }
+
     /// Bind this runtime to a saved OAuth account without changing the global login.
     /// Implementations must preserve the binding through credential refresh and forks.
     fn set_oauth_account(&self, label: Option<&str>) -> Result<()> {
@@ -938,6 +951,53 @@ pub struct NativeCompactionResult {
     pub usage: Option<SimpleCompletionUsage>,
 }
 
+/// Governance & access metadata attached to a hosted model route (e.g. Rayu
+/// restricted/uncensored models requiring team approval or policy acceptance).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelAccessMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_policy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_url: Option<String>,
+}
+
+impl ModelAccessMetadata {
+    /// Whether this route is blocked by a restricted-model permission or policy gate.
+    pub fn is_governance_locked(&self) -> bool {
+        matches!(
+            self.access_status.as_deref(),
+            Some(
+                "request_required"
+                    | "request_pending"
+                    | "request_rejected"
+                    | "policy_acceptance_required"
+                    | "identity_verification_required"
+                    | "permission_required"
+                    | "denied"
+            )
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.access_mode.is_none()
+            && self.access_status.is_none()
+            && self.requires_policy.is_none()
+            && self.policy_version.is_none()
+            && self.policy_title.is_none()
+            && self.request_url.is_none()
+    }
+}
+
+pub use rayucode_session_types::ModelRoutePresentation;
+
 /// A single route to access a model: model + provider + API method
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelRoute {
@@ -947,9 +1007,13 @@ pub struct ModelRoute {
     pub available: bool,
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<ModelRoutePresentation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cheapness: Option<RouteCheapnessEstimate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<rayucode_usage_types::ModelUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ModelAccessMetadata>,
 }
 
 /// Exact runtime identity for a selected model route.

@@ -137,10 +137,10 @@ fn short_path(path: &str) -> String {
 pub fn timeline_record_commit_if_changed() {
     std::thread::spawn(|| {
         use std::process::Command;
-        let output = Command::new("git")
-            .args(["log", "-1", "--no-color", "--pretty=format:%h\x1f%s"])
-            .output()
-            .ok();
+        let mut cmd = Command::new("git");
+        cmd.args(["log", "-1", "--no-color", "--pretty=format:%h\x1f%s"]);
+        crate::platform::apply_no_console_window(&mut cmd);
+        let output = cmd.output().ok();
         let Some(output) = output else {
             return;
         };

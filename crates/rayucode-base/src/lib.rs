@@ -27,6 +27,7 @@ pub mod browser_detect;
 pub mod bus;
 pub mod cache_invalidation;
 pub mod cache_tracker;
+pub mod claude_bridge;
 pub mod claude_live;
 pub mod client_focus;
 pub mod client_input;
@@ -115,4 +116,5 @@ pub mod util;
 pub mod voice_intent;
 #[cfg(not(feature = "embeddings"))]
 pub use embedding_stub as embedding;
+pub use rayucode_core::product;
 pub use rayucode_core::{terminal_eprint, terminal_eprintln, terminal_print, terminal_println};

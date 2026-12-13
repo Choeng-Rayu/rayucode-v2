@@ -5,7 +5,7 @@
 import net from "node:net";
 import { EventEmitter } from "node:events";
 import { NdjsonDecoder, encodeFrame } from "./framing.js";
-import { apiSocketPath, transportEndpoint } from "./sockets.js";
+import { apiSocketPath, transportEndpoint, type RayuProduct } from "./sockets.js";
 import { launchInstance, type LaunchOptions, type LaunchedInstance } from "./launch.js";
 import { HarnessError } from "./errors.js";
 import { ToolCallbacks, prepareTools, type SessionToolsOptions, type ToolResult } from "./tools.js";
@@ -169,6 +169,8 @@ export interface ConnectOptions {
   socketPath?: string;
   /** Client identity sent in the handshake, e.g. "my-app/1.0". */
   clientName?: string;
+  /** Canonical product identity declared in `hello` (`"cli"`, `"vscode"`, `"desktop"`). */
+  product?: RayuProduct;
   /** Enable only when this client renders user_response tool calls inline. */
   supportsUserResponse?: boolean;
   /** Enable when this client renders interactive permission_request prompts. */
@@ -309,6 +311,8 @@ export class RayucodeClient extends EventEmitter {
 
   /** Set when this client owns a private instance, so `close()` stops it. */
   private instance?: LaunchedInstance;
+  /** Shared shutdown promise so repeated/concurrent `close()` calls all await completion. */
+  private closePromise?: Promise<void>;
 
   /** State directory of the instance this client launched, if any. */
   get instanceHome(): string | undefined {
@@ -368,6 +372,7 @@ export class RayucodeClient extends EventEmitter {
         min_version: API_VERSION_MAJOR,
         max_version: API_VERSION_MAJOR,
         client: clientName,
+        ...(options.product ? { product: options.product } : {}),
         supports_user_response: options.supportsUserResponse ?? false,
         ...(options.supportsPermissions ? { supports_permissions: true } : {}),
         ...(options.supportsUserQuestions ? { supports_user_questions: true } : {}),
@@ -509,6 +514,7 @@ export class RayucodeClient extends EventEmitter {
       limit?: number;
       includeExternal?: boolean;
       sources?: string[];
+      forceRefresh?: boolean;
     } = {},
   ): Promise<SessionInfo[]> {
     const frame = await this.expectReply(
@@ -518,6 +524,7 @@ export class RayucodeClient extends EventEmitter {
         limit: options.limit,
         include_external: options.includeExternal,
         sources: options.sources,
+        ...(options.forceRefresh ? { force_refresh: true } : {}),
       },
       "sessions",
     );
@@ -860,11 +867,40 @@ export class RayucodeClient extends EventEmitter {
   async getHistoryWithImages(
     sessionId: string,
   ): Promise<{ messages: HistoryMessage[]; images: RenderedImage[] }> {
+    const page = await this.getHistoryPage(sessionId);
+    return { messages: page.messages, images: page.images };
+  }
+
+  /**
+   * Fetch conversation history, optionally bounded to a tail-first or older page
+   * (`limit`, `beforeIndex`) when the bridge advertises `history_pagination`.
+   */
+  async getHistoryPage(
+    sessionId: string,
+    options: { limit?: number; beforeIndex?: number } = {},
+  ): Promise<{
+    messages: HistoryMessage[];
+    images: RenderedImage[];
+    hasMore: boolean;
+    nextBeforeIndex?: number;
+    totalMessages?: number;
+  }> {
     const frame = await this.expectReply(
-      { req: "get_history", session_id: sessionId },
+      {
+        req: "get_history",
+        session_id: sessionId,
+        ...(options.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options.beforeIndex !== undefined ? { before_index: options.beforeIndex } : {}),
+      },
       "history",
     );
-    return { messages: frame.messages ?? [], images: frame.images ?? [] };
+    return {
+      messages: frame.messages ?? [],
+      images: frame.images ?? [],
+      hasMore: Boolean(frame.has_more),
+      nextBeforeIndex: frame.next_before_index,
+      totalMessages: frame.total_messages,
+    };
   }
 
   async peekSession(sessionId: string, limit?: number): Promise<HistoryMessage[]> {
@@ -1838,17 +1874,39 @@ export class RayucodeClient extends EventEmitter {
   }
 
   /**
+   * Request an idle-only safe upgrade of the shared local daemon and bridge to
+   * a verified binary inside the shared builds store (`upgrade_runtime_v1`).
+   */
+  async upgradeRuntime(
+    candidate: string,
+  ): Promise<{ status: string; message: string; version?: string }> {
+    const frame = await this.expectReply(
+      { req: "upgrade_runtime", candidate },
+      "upgrade_runtime_result",
+    );
+    return {
+      status: frame.status,
+      message: frame.message,
+      ...(frame.version !== undefined ? { version: frame.version } : {}),
+    };
+  }
+
+  /**
    * Disconnect, and stop the instance if this client launched one.
    *
    * Returns a promise so a launched instance can be awaited to a stop; for a
    * plain `connect()` client it resolves immediately and can be ignored.
    */
   close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
     this.toolCallbacks.close();
     this.transport.close();
     const instance = this.instance;
     this.instance = undefined;
-    return instance ? instance.shutdown() : Promise.resolve();
+    this.closePromise = instance ? instance.shutdown() : Promise.resolve();
+    return this.closePromise;
   }
 }
 

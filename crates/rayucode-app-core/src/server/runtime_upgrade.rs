@@ -2,7 +2,11 @@
 use crate::protocol::ServerEvent;
 use crate::runtime_activity::ActivityGate;
 use anyhow::{Context, Result, bail, ensure};
-use std::path::{Path, PathBuf};
+use rayucode_build_support::{
+    VerifiedUpgradeCandidate, parse_strict_semver, reverify_managed_upgrade_candidate,
+    verify_managed_upgrade_candidate,
+};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,77 +16,12 @@ use tokio::sync::{Mutex, OwnedRwLockWriteGuard};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REPORT_BYTES: u64 = 64 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileIdentity {
-    len: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    dev_inode: (u64, u64),
-}
-
-fn identity(path: &Path) -> Result<FileIdentity> {
-    let meta = std::fs::metadata(path)?;
-    ensure!(meta.is_file(), "candidate is not a regular file");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // This is a local, same-user operation, not an arbitrary shell command.
-        let uid = unsafe { libc::geteuid() };
-        ensure!(
-            meta.uid() == uid || meta.uid() == 0,
-            "candidate has a different owner"
-        );
-        ensure!(
-            meta.mode() & 0o022 == 0,
-            "candidate is group/world writable"
-        );
-        ensure!(meta.mode() & 0o111 != 0, "candidate is not executable");
-    }
-    Ok(FileIdentity {
-        len: meta.len(),
-        modified: meta.modified()?,
-        #[cfg(unix)]
-        dev_inode: {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        },
-    })
-}
-
-fn validate_path(candidate: &Path) -> Result<(PathBuf, FileIdentity)> {
-    use std::io::Read;
-    ensure!(
-        candidate.is_absolute(),
-        "candidate must be an explicit absolute local path"
-    );
-    let path = candidate
-        .canonicalize()
-        .context("candidate does not exist")?;
-    let metadata = identity(&path)?;
-    // Never interpret a script, launcher, URL or directory supplied as a binary.
-    let mut magic = [0_u8; 4];
-    std::fs::File::open(&path)?.read_exact(&mut magic)?;
-    ensure!(
-        matches!(
-            magic,
-            [0x7f, b'E', b'L', b'F']
-                | [0xcf, 0xfa, 0xed, 0xfe]
-                | [0xfe, 0xed, 0xfa, 0xcf]
-                | [0xca, 0xfe, 0xba, 0xbe]
-                | [0xbe, 0xba, 0xfe, 0xca]
-        ),
-        "candidate is not a supported native executable"
-    );
-    Ok((path, metadata))
+fn validate_path(candidate: &Path) -> Result<VerifiedUpgradeCandidate> {
+    verify_managed_upgrade_candidate(candidate)
 }
 
 fn strict_version(value: &str) -> Result<(u64, u64, u64)> {
-    let mut parts = value.trim_start_matches('v').split('.');
-    let major = parts.next().context("missing version major")?.parse()?;
-    let minor = parts.next().context("missing version minor")?.parse()?;
-    let patch = parts.next().context("missing version patch")?.parse()?;
-    ensure!(parts.next().is_none(), "invalid version");
-    Ok((major, minor, patch))
+    parse_strict_semver(value)
 }
 
 fn remove_runtime_identity(command: &mut std::process::Command) {
@@ -152,9 +91,15 @@ async fn probe_version(path: &Path) -> Result<String> {
 }
 
 struct PreparedUpgrade {
-    path: PathBuf,
-    identity: FileIdentity,
+    verified: VerifiedUpgradeCandidate,
     _idle: OwnedRwLockWriteGuard<()>,
+}
+
+impl PreparedUpgrade {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn path(&self) -> &Path {
+        &self.verified.path
+    }
 }
 
 enum UpgradeDecision {
@@ -164,8 +109,7 @@ enum UpgradeDecision {
 }
 
 fn reserve_upgrade(
-    path: PathBuf,
-    metadata: FileIdentity,
+    verified: VerifiedUpgradeCandidate,
     version: &str,
     current: &str,
     gate: &ActivityGate,
@@ -176,23 +120,25 @@ fn reserve_upgrade(
     let Some(idle) = gate.try_idle() else {
         return Ok(UpgradeDecision::Busy);
     };
-    ensure!(
-        identity(&path)? == metadata,
-        "candidate changed during validation"
-    );
+    reverify_managed_upgrade_candidate(&verified).context("candidate changed during validation")?;
     Ok(UpgradeDecision::Ready(PreparedUpgrade {
-        path,
-        identity: metadata,
+        verified,
         _idle: idle,
     }))
 }
 
 async fn prepare_upgrade(candidate: &Path) -> Result<UpgradeDecision> {
-    let (path, metadata) = validate_path(candidate)?;
-    let version = probe_version(&path).await?;
+    // SEC-1: strictly verify allowlisted store location, owner/mode, non-symlink
+    // ancestry, executable magic, and SHA-256 digest BEFORE spawning any probe.
+    let verified = validate_path(candidate)?;
+    let version = probe_version(&verified.path).await?;
+    ensure!(
+        strict_version(&version)? == strict_version(&verified.version)?,
+        "candidate reported version {version} does not match directory version {}",
+        verified.version
+    );
     reserve_upgrade(
-        path,
-        metadata,
+        verified,
         &version,
         rayucode_build_meta::update_semver(),
         crate::runtime_activity::global(),
@@ -217,7 +163,7 @@ pub(super) async fn handle(
     sessions: &super::SessionAgents,
 ) -> Result<()> {
     use super::client_writer::write_direct_event;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (candidate, sessions);
         return write_direct_event(
@@ -230,7 +176,7 @@ pub(super) async fn handle(
         )
         .await;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let prepared = match prepare_upgrade(Path::new(candidate)).await {
             Ok(UpgradeDecision::Ready(prepared)) => prepared,
@@ -238,7 +184,7 @@ pub(super) async fn handle(
             Ok(UpgradeDecision::Busy) => return write_direct_event(writer, &status(id, "busy", "Runtime upgrade deferred: active turns or background tools are still running. Existing work was not interrupted.")).await,
             Err(error) => return write_direct_event(writer, &status(id, "invalid", format!("Runtime upgrade deferred: {error:#}"))).await,
         };
-        // Freeze the session index and reserve every idle agent until exec.
+        // Freeze the session index and reserve every idle agent until exec/handoff.
         // This also catches autonomous/session-control work outside a model
         // turn. Never wait for an agent lock or checkpoint an active agent.
         let delivery_checkpoint = match crate::bus::Bus::global().runtime_delivery_checkpoint() {
@@ -264,10 +210,8 @@ pub(super) async fn handle(
                 .await;
             }
         };
-        ensure!(
-            identity(&prepared.path)? == prepared.identity,
-            "candidate changed before exec"
-        );
+        reverify_managed_upgrade_candidate(&prepared.verified)
+            .context("candidate changed before exec")?;
         // Bound the exclusive interval even if the requesting client stops reading.
         tokio::time::timeout(
             Duration::from_millis(500),
@@ -283,27 +227,50 @@ pub(super) async fn handle(
         .await??;
         let request_id = crate::id::new_id("packaged_upgrade");
         super::write_reload_state(&request_id, "packaged", super::ReloadPhase::Starting, None);
-        let mut command = std::process::Command::new(&prepared.path);
+        let mut command = std::process::Command::new(&prepared.verified.path);
         command
             .args(["--no-update", "serve", "--socket"])
             .arg(super::socket_path());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command
+                .args(["--wait-for-pid", &std::process::id().to_string()])
+                .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
+        }
         remove_runtime_identity(&mut command);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // Do not unlink sockets first. CLOEXEC closes their listeners on success
-        // and the new server removes stale paths. On exec failure the old runtime
-        // remains reachable. No checkpoint signals or task aborts are used here.
+        // Do not unlink sockets first. On Unix CLOEXEC closes their listeners on
+        // success and the new server removes stale paths. On Windows the detached
+        // replacement waits for this PID to exit so the named pipe releases cleanly.
+        #[cfg(unix)]
         let replacement =
             replace_after_delivery_checkpoint(&mut command, delivery_checkpoint, &prepared);
+        #[cfg(windows)]
+        let replacement =
+            spawn_windows_after_delivery_checkpoint(&mut command, delivery_checkpoint, &prepared);
         // No deferred or failed response may retain the exclusive activity,
         // session-index, or agent reservations while waiting for a client.
         drop(_idle_agents);
         drop(_session_index);
         drop(prepared);
+        #[cfg(windows)]
+        if let Ok(None) = replacement {
+            std::process::exit(0);
+        }
         let error = match replacement {
+            #[cfg(unix)]
             Ok(error) => error,
+            #[cfg(windows)]
+            Ok(Some(error)) => error,
+            #[cfg(windows)]
+            Ok(None) => unreachable!("handled above"),
             Err(error) => {
                 super::write_reload_state(
                     &request_id,
@@ -340,10 +307,8 @@ fn replace_after_delivery_checkpoint(
     checkpoint: usize,
     prepared: &PreparedUpgrade,
 ) -> Result<std::io::Error> {
-    ensure!(
-        identity(&prepared.path)? == prepared.identity,
-        "candidate changed while notifying the client"
-    );
+    reverify_managed_upgrade_candidate(&prepared.verified)
+        .context("candidate changed while notifying the client")?;
     let _publication = crate::bus::Bus::global()
         .try_runtime_delivery_idle(checkpoint)
         .context("completion events are still queued or being delivered")?;
@@ -351,6 +316,23 @@ fn replace_after_delivery_checkpoint(
     // publish bus events, so use raw exec while holding the publication fence.
     use std::os::unix::process::CommandExt;
     Ok(command.exec())
+}
+
+#[cfg(windows)]
+fn spawn_windows_after_delivery_checkpoint(
+    command: &mut std::process::Command,
+    checkpoint: usize,
+    prepared: &PreparedUpgrade,
+) -> Result<Option<std::io::Error>> {
+    reverify_managed_upgrade_candidate(&prepared.verified)
+        .context("candidate changed while notifying the client")?;
+    let _publication = crate::bus::Bus::global()
+        .try_runtime_delivery_idle(checkpoint)
+        .context("completion events are still queued or being delivered")?;
+    match command.spawn() {
+        Ok(_child) => Ok(None),
+        Err(error) => Ok(Some(error)),
+    }
 }
 
 type SessionIndex = std::collections::HashMap<String, Arc<Mutex<crate::agent::Agent>>>;

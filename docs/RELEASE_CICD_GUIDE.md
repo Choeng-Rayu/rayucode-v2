@@ -20,7 +20,6 @@ Because `Choeng-Rayu/rayucode-v2` is **public**, no external Personal Access Tok
 ### Optional Build Variables in `Choeng-Rayu/rayucode-v2`
 Under **Settings → Secrets and variables → Actions → Variables**:
 - `RAYU_FALLBACK_MODEL` — defaults to `deepseek-v4.1-flash-1017-cloud`
-- `ENABLE_OTHER_PROVIDER` — defaults to `false`
 
 ## Supported Release Matrix (6 Native Targets)
 

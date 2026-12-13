@@ -27,6 +27,14 @@ class MockSessionClient extends EventEmitter implements SessionClientLike {
   }
 }
 
+class DetachableMockSessionClient extends MockSessionClient {
+  detachedSessions: string[] = [];
+
+  async detachSession(sessionId: string): Promise<void> {
+    this.detachedSessions.push(sessionId);
+  }
+}
+
 describe("SessionSocketPool", () => {
   it("keeps running session socket alive when switching to other sessions", async () => {
     let counter = 0;
@@ -192,5 +200,130 @@ describe("SessionSocketPool", () => {
       { ev: "credential_updated", provider: "rayu" },
     ]);
     expect(sessionFrames).toEqual([]);
+  });
+
+  it("evicts an idle session socket explicitly while keeping active turns and pinned control sockets safe", async () => {
+    let counter = 0;
+    const evicted: string[] = [];
+    const pool = new SessionSocketPool<DetachableMockSessionClient>({
+      dialClient: async () => new DetachableMockSessionClient(`sock-${++counter}`),
+      onClientEvicted: (sid) => evicted.push(sid),
+    });
+
+    const idle = await pool.dialFreshClient();
+    pool.register("sess-idle", idle);
+    pool.setFocusedSession("sess-idle");
+
+    const active = await pool.dialFreshClient();
+    pool.register("sess-active", active);
+    pool.markTurnActive("sess-active");
+
+    const pinned = await pool.dialFreshClient();
+    pool.pinClient(pinned);
+    pool.register("sess-pinned", pinned);
+
+    // Active turn is protected from explicit eviction.
+    expect(pool.evictSession("sess-active")).toBe(false);
+    expect(pool.has("sess-active")).toBe(true);
+    expect(active.closed).toBe(false);
+
+    // Idle focused session is evicted and detached/closed.
+    expect(pool.evictSession("sess-idle")).toBe(true);
+    expect(pool.has("sess-idle")).toBe(false);
+    expect(pool.getFocusedSession()).toBeNull();
+    expect(idle.detachedSessions).toEqual(["sess-idle"]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(idle.closed).toBe(true);
+
+    // Pinned primary socket is unbound and detached, never closed.
+    expect(pool.evictSession("sess-pinned")).toBe(true);
+    expect(pool.has("sess-pinned")).toBe(false);
+    expect(pinned.detachedSessions).toEqual(["sess-pinned"]);
+    expect(pinned.closed).toBe(false);
+
+    expect(evicted).toEqual(["sess-idle", "sess-pinned"]);
+  });
+
+  it("serializes operations within the same session while running distinct sessions concurrently", async () => {
+    const pool = new SessionSocketPool<MockSessionClient>({
+      dialClient: async () => new MockSessionClient("sock"),
+    });
+    const order: string[] = [];
+    let releaseA1!: () => void;
+    const gateA1 = new Promise<void>((resolve) => {
+      releaseA1 = resolve;
+    });
+
+    const opA1 = pool.runSerializedForSession("sess-a", async () => {
+      order.push("a1:start");
+      await gateA1;
+      order.push("a1:end");
+    });
+    const opA2 = pool.runSerializedForSession("sess-a", async () => {
+      order.push("a2:start");
+    });
+    const opB1 = pool.runSerializedForSession("sess-b", async () => {
+      order.push("b1:run");
+    });
+
+    await opB1;
+    // Session B must finish without waiting for Session A's gate, while A2 waits behind A1.
+    expect(order).toEqual(["a1:start", "b1:run"]);
+    releaseA1();
+    await Promise.all([opA1, opA2]);
+    expect(order).toEqual(["a1:start", "b1:run", "a1:end", "a2:start"]);
+  });
+
+  it("never hands the same unbound reuseCandidate to two concurrent acquireForSession calls", async () => {
+    let counter = 0;
+    const pool = new SessionSocketPool<MockSessionClient>({
+      dialClient: async () => new MockSessionClient(`fresh-${++counter}`),
+    });
+    const sharedCandidate = new MockSessionClient("shared-control");
+
+    const [a, b] = await Promise.all([
+      pool.acquireForSession("sess-a", sharedCandidate),
+      pool.acquireForSession("sess-b", sharedCandidate),
+    ]);
+
+    expect(a.client).toBe(sharedCandidate);
+    expect(b.client).not.toBe(sharedCandidate);
+    expect(b.client.id).toBe("fresh-1");
+  });
+
+  it("marks a session active on peer_user_message so mirrored peer turns are protected from eviction", async () => {
+    let counter = 0;
+    const emitted: HarnessFrameLike[] = [];
+    const pool = new SessionSocketPool<MockSessionClient>({
+      maxIdleClients: 1,
+      dialClient: async () => new MockSessionClient(`sock-${++counter}`),
+      onFrame: (frame) => emitted.push(frame),
+    });
+
+    const mirrored = await pool.acquireForSession("sess-mirror");
+    pool.register("sess-mirror", mirrored.client);
+    mirrored.client.emitFrame({
+      ev: "peer_user_message",
+      content: "hello from CLI",
+      product: "cli",
+    });
+
+    expect(pool.getActiveTurnSessionIds()).toEqual(["sess-mirror"]);
+    expect(emitted.at(-1)).toEqual({
+      ev: "peer_user_message",
+      content: "hello from CLI",
+      product: "cli",
+      session_id: "sess-mirror",
+    });
+
+    // Opening another session must NOT evict sess-mirror while peer turn is active.
+    const other = await pool.acquireForSession("sess-other");
+    pool.register("sess-other", other.client);
+    pool.setFocusedSession("sess-other");
+    expect(mirrored.client.closed).toBe(false);
+
+    mirrored.client.emitFrame({ ev: "turn_done" });
+    expect(pool.getActiveTurnSessionIds()).toEqual([]);
+    expect(mirrored.client.closed).toBe(true);
   });
 });

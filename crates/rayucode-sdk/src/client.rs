@@ -28,12 +28,28 @@ use std::sync::mpsc::{
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+/// One page of conversation history returned by [`RayucodeClient::get_history_page`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryPage {
+    pub messages: Vec<HistoryMessage>,
+    pub images: Vec<rayucode_harness_api::RenderedImage>,
+    pub has_more: bool,
+    pub next_before_index: Option<usize>,
+    pub total_messages: Option<usize>,
+}
+
 /// How a client reaches the harness.
 pub struct ConnectOptions {
     /// Defaults to the resolved harness API socket path.
     pub socket_path: Option<std::path::PathBuf>,
     /// Client identity sent in the handshake, e.g. "my-app/1.0".
     pub client_name: String,
+    /// Canonical client product (`"cli"`, `"vscode"`, or `"desktop"`).
+    ///
+    /// `None` omits the field, which makes the shared daemon attribute the
+    /// connection to the bridge process product — the pre-v1.21 behaviour.
+    /// Set it to give this client its own sign-in, caches, and session badges.
+    pub product: Option<String>,
     /// How long a request waits for its reply. `None` disables the timeout.
     pub request_timeout: Option<Duration>,
     /// Start the daemon and bridge if they are not already listening.
@@ -52,6 +68,7 @@ impl Default for ConnectOptions {
         Self {
             socket_path: None,
             client_name: concat!("rayucode-sdk-rs/", env!("CARGO_PKG_VERSION")).to_string(),
+            product: None,
             request_timeout: Some(Duration::from_secs(30)),
             ensure_runtime: true,
             supports_user_response: false,
@@ -419,6 +436,7 @@ impl RayucodeClient {
         let connect = ConnectOptions {
             socket_path: None,
             client_name: options.client_name.clone(),
+            product: None,
             supports_user_response: options.supports_user_response,
             supports_user_questions: options.supports_user_questions,
             request_timeout: options.request_timeout,
@@ -469,6 +487,7 @@ impl RayucodeClient {
         let instance = Arc::new(launch_instance(&options)?);
         let connect = ConnectOptions {
             socket_path: Some(instance.socket_path.clone()),
+            product: None,
             supports_user_response: false,
             supports_user_questions: options.supports_user_questions,
             client_name: options.client_name.clone(),
@@ -553,6 +572,7 @@ impl RayucodeClient {
                 min_version: API_VERSION_MAJOR,
                 max_version: API_VERSION_MAJOR,
                 client: options.client_name.clone(),
+                product: options.product.clone(),
                 supports_user_response: options.supports_user_response,
                 supports_user_questions: options.supports_user_questions,
                 supports_permissions: false,
@@ -569,7 +589,9 @@ impl RayucodeClient {
                 client.capabilities = capabilities;
                 Ok(client)
             }
-            ApiEvent::Error { code, message } => Err(Error::new(ErrorKind::Harness(code), message)),
+            ApiEvent::Error { code, message, .. } => {
+                Err(Error::new(ErrorKind::Harness(code), message))
+            }
             other => Err(Error::new(
                 ErrorKind::HandshakeFailed,
                 format!("unexpected reply to hello: {other:?}"),
@@ -673,7 +695,9 @@ impl RayucodeClient {
     fn request_ok(&self, request: ApiRequest) -> Result<ServerFrame> {
         let frame = self.request(request)?;
         match frame.event {
-            ApiEvent::Error { code, message } => Err(Error::new(ErrorKind::Harness(code), message)),
+            ApiEvent::Error { code, message, .. } => {
+                Err(Error::new(ErrorKind::Harness(code), message))
+            }
             _ => Ok(frame),
         }
     }
@@ -749,6 +773,7 @@ impl RayucodeClient {
                 limit: None,
                 include_external: false,
                 sources: None,
+                force_refresh: false,
             })?
             .event
         {
@@ -765,6 +790,7 @@ impl RayucodeClient {
                 limit: Some(limit),
                 include_external: false,
                 sources: None,
+                force_refresh: false,
             })?
             .event
         {
@@ -1005,15 +1031,38 @@ impl RayucodeClient {
         Vec<HistoryMessage>,
         Vec<rayucode_harness_api::RenderedImage>,
     )> {
+        let page = self.get_history_page(session_id, None, None)?;
+        Ok((page.messages, page.images))
+    }
+
+    pub fn get_history_page(
+        &self,
+        session_id: &str,
+        limit: Option<u32>,
+        before_index: Option<usize>,
+    ) -> Result<HistoryPage> {
         match self
             .request_ok(ApiRequest::GetHistory {
                 session_id: session_id.to_string(),
+                limit,
+                before_index,
             })?
             .event
         {
             ApiEvent::History {
-                messages, images, ..
-            } => Ok((messages, images)),
+                messages,
+                images,
+                has_more,
+                next_before_index,
+                total_messages,
+                ..
+            } => Ok(HistoryPage {
+                messages,
+                images,
+                has_more,
+                next_before_index,
+                total_messages,
+            }),
             other => Err(unexpected("history", &other)),
         }
     }
@@ -1831,7 +1880,7 @@ impl RayucodeClient {
                     text_stream.finish(&mut result);
                     return Ok(result);
                 }
-                ApiEvent::Error { code, message } => {
+                ApiEvent::Error { code, message, .. } => {
                     return Err(Error::new(ErrorKind::Harness(code), message));
                 }
                 _ => {}
@@ -1985,6 +2034,7 @@ fn event_session(event: &ApiEvent) -> Option<&str> {
         | FileChangeActionResult { session_id, .. }
         | TokenUsage { session_id, .. }
         | RayuCredits { session_id, .. }
+        | ModelFallback { session_id, .. }
         | ContextCapChanged { session_id, .. }
         | KvCacheMiss { session_id, .. }
         | TurnDone { session_id, .. }

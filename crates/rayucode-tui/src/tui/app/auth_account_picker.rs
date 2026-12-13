@@ -404,8 +404,10 @@ impl App {
                 provider,
                 api_method,
                 available: true,
+                presentation: None,
                 detail,
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action,
             selected_option: 0,
@@ -638,6 +640,7 @@ impl App {
                         "saved".to_string()
                     },
                     available: true,
+                    presentation: None,
                     detail: format!(
                         "{} - {} - {} - plan {}",
                         email,
@@ -646,6 +649,7 @@ impl App {
                         plan
                     ),
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: crate::tui::PickerAction::Account(
                     crate::tui::AccountPickerAction::Switch {
@@ -698,8 +702,10 @@ impl App {
                         "saved".to_string()
                     },
                     available: true,
+                    presentation: None,
                     detail: format!("{} - {} - acct {}", email, status, account_id),
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: crate::tui::PickerAction::Account(
                     crate::tui::AccountPickerAction::Switch {
@@ -726,8 +732,10 @@ impl App {
                 provider: "Claude".to_string(),
                 api_method: "new".to_string(),
                 available: true,
+                presentation: None,
                 detail: format!("create {}", next_claude),
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Add {
                 provider_id: "claude".to_string(),
@@ -750,8 +758,10 @@ impl App {
                 provider: "OpenAI".to_string(),
                 api_method: "new".to_string(),
                 available: true,
+                presentation: None,
                 detail: format!("create {}", next_openai),
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Add {
                 provider_id: "openai".to_string(),
@@ -780,12 +790,14 @@ impl App {
                 provider: "Claude".to_string(),
                 api_method: "replace".to_string(),
                 available: !claude_accounts.is_empty(),
+                presentation: None,
                 detail: if claude_accounts.is_empty() {
                     "no saved accounts yet".to_string()
                 } else {
                     format!("refresh {}", replace_claude)
                 },
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Replace {
                 provider_id: "claude".to_string(),
@@ -815,12 +827,14 @@ impl App {
                 provider: "OpenAI".to_string(),
                 api_method: "replace".to_string(),
                 available: !openai_accounts.is_empty(),
+                presentation: None,
                 detail: if openai_accounts.is_empty() {
                     "no saved accounts yet".to_string()
                 } else {
                     format!("refresh {}", replace_openai)
                 },
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Replace {
                 provider_id: "openai".to_string(),
@@ -905,6 +919,7 @@ impl App {
                         "saved".to_string()
                     },
                     available: true,
+                    presentation: None,
                     detail: format!(
                         "{} - {} - {} - plan {}",
                         email,
@@ -913,6 +928,7 @@ impl App {
                         plan
                     ),
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: crate::tui::PickerAction::Account(
                     crate::tui::AccountPickerAction::Switch {
@@ -939,8 +955,10 @@ impl App {
                 provider: "Claude".to_string(),
                 api_method: "new".to_string(),
                 available: true,
+                presentation: None,
                 detail: format!("create {}", next_label),
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Add {
                 provider_id: "claude".to_string(),
@@ -969,12 +987,14 @@ impl App {
                 provider: "Claude".to_string(),
                 api_method: "replace".to_string(),
                 available: !accounts.is_empty(),
+                presentation: None,
                 detail: if accounts.is_empty() {
                     "no saved accounts yet".to_string()
                 } else {
                     format!("refresh {}", replace_target)
                 },
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Replace {
                 provider_id: "claude".to_string(),
@@ -1040,8 +1060,10 @@ impl App {
                         "saved".to_string()
                     },
                     available: true,
+                    presentation: None,
                     detail: format!("{} - {} - acct {}", email, status, account_id),
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: crate::tui::PickerAction::Account(
                     crate::tui::AccountPickerAction::Switch {
@@ -1068,8 +1090,10 @@ impl App {
                 provider: "OpenAI".to_string(),
                 api_method: "new".to_string(),
                 available: true,
+                presentation: None,
                 detail: format!("create {}", next_label),
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Add {
                 provider_id: "openai".to_string(),
@@ -1098,12 +1122,14 @@ impl App {
                 provider: "OpenAI".to_string(),
                 api_method: "replace".to_string(),
                 available: !accounts.is_empty(),
+                presentation: None,
                 detail: if accounts.is_empty() {
                     "no saved accounts yet".to_string()
                 } else {
                     format!("refresh {}", replace_target)
                 },
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Replace {
                 provider_id: "openai".to_string(),

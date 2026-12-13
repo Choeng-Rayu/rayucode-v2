@@ -130,6 +130,7 @@ impl App {
     }
 
     pub(super) fn finish_turn_footer(&mut self, outcome: TurnFooterOutcome) {
+        self.streaming.model_fallback_notice = None;
         self.sync_turn_footer_round();
         let started = self.turn_footer_started();
         if started.is_some() && self.turn_footer.finished_for == started {

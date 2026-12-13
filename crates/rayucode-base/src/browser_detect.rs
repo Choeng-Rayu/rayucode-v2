@@ -496,15 +496,15 @@ pub fn system_default_browser_id() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let output = std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
-                "/v",
-                "ProgId",
-            ])
-            .output()
-            .ok()?;
+        let mut cmd = std::process::Command::new("reg");
+        cmd.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            "/v",
+            "ProgId",
+        ]);
+        crate::platform::apply_no_console_window(&mut cmd);
+        let output = cmd.output().ok()?;
         let text = String::from_utf8_lossy(&output.stdout);
         text.lines()
             .find(|line| line.contains("ProgId"))

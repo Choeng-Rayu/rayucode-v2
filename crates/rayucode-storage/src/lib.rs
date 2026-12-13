@@ -80,11 +80,14 @@ static SECRET_HARDEN_STATE: LazyLock<Mutex<SecretHardenState>> =
 
 mod active_pids;
 pub use active_pids::{
-    SessionCounts, SessionPresence, StreamingGuard, active_pids_dir, active_session_ids,
-    find_active_session_id_by_pid, internal_pids_dir, mark_streaming, prune_active_pids_owned_by,
-    register_active_pid, session_counts, session_is_internal, session_presence,
-    set_session_internal, streaming_pids_dir, streaming_session_ids, unmark_streaming,
-    unregister_active_pid, user_session_counts, user_session_presence,
+    SessionCounts, SessionPresence, StreamingGuard, active_pids_dir, active_products_dir,
+    active_session_ids, find_active_session_id_by_pid, internal_pids_dir, live_product_sessions,
+    mark_streaming, product_socket_for, product_sockets_dir, prune_active_pids_owned_by,
+    register_active_pid, register_product_socket, register_session_active_products,
+    session_active_products, session_counts, session_is_internal, session_owned_by_other_daemon,
+    session_owned_by_other_product, session_owner_product, session_presence, set_session_internal,
+    streaming_pids_dir, streaming_session_ids, unmark_streaming, unregister_active_pid,
+    unregister_product_socket, user_session_counts, user_session_presence,
 };
 
 mod session_lease;
@@ -106,11 +109,32 @@ pub(crate) fn test_rayu_home_lock() -> std::sync::MutexGuard<'static, ()> {
 /// - macOS: `$TMPDIR` (per-user, e.g. `/var/folders/xx/.../T/`)
 /// - Fallback: `std::env::temp_dir()`
 ///
-/// Can be overridden with `$RAYU_RUNTIME_DIR`.
+/// Can be overridden with `$RAYU_RUNTIME_DIR`, which is used verbatim.
+///
+/// Without an override the directory is scoped to the running product
+/// ([`rayucode_core::product::Product::current`]): the CLI keeps the
+/// platform directory itself, while VS Code and Desktop get a private
+/// subdirectory (`rayu-vscode/`, `rayu-desktop/`). That gives each product
+/// its own daemon and sockets while all of them share `~/.rayu`.
 pub fn runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
+    let base = base_runtime_dir();
+    match rayucode_core::product::Product::current().runtime_subdir() {
+        None => base,
+        Some(subdir) => {
+            let dir = base.join(subdir);
+            ensure_private_runtime_dir(&dir);
+            dir
+        }
+    }
+}
+
+/// The platform runtime directory before product scoping. Use this only for
+/// machine-wide sockets that every product must find in one place (for
+/// example the companion app), never for the daemon or API sockets.
+pub fn base_runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
@@ -243,11 +267,14 @@ pub fn app_config_dir() -> Result<PathBuf> {
     Ok(config_dir.join("rayucode"))
 }
 
-/// Resolve a path under the user's home directory, but sandbox it under
-/// `$RAYU_HOME/external/` when `RAYU_HOME` is set.
+/// Resolve a path under the user's home directory, sandboxing it under
+/// `$RAYU_HOME/external/` only when `RAYU_HOME` redirects away from the user's
+/// real `~/.rayu` directory.
 ///
-/// This keeps external provider auth files isolated during tests and sandboxed
-/// runs without changing default on-disk locations for normal users.
+/// This keeps external provider auth and session files isolated during tests
+/// and sandboxed runs while allowing clients that explicitly pass the user's
+/// canonical `~/.rayu` as `RAYU_HOME` (such as RayuCode Desktop) to discover
+/// real `~/.claude`, `~/.codex`, and `~/.gemini/antigravity-cli` stores.
 pub fn user_home_path(relative: impl AsRef<Path>) -> Result<PathBuf> {
     let relative = relative.as_ref();
     if relative.is_absolute() {
@@ -257,8 +284,13 @@ pub fn user_home_path(relative: impl AsRef<Path>) -> Result<PathBuf> {
         );
     }
 
-    if let Ok(path) = std::env::var("RAYU_HOME") {
-        return Ok(PathBuf::from(path).join("external").join(relative));
+    if running_with_sandboxed_home()
+        && let Ok(path) = std::env::var("RAYU_HOME")
+    {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed).join("external").join(relative));
+        }
     }
 
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("No home directory"))?;
@@ -511,9 +543,11 @@ pub fn upsert_env_file_value(path: &Path, env_key: &str, value: Option<&str>) ->
     let mut replaced = false;
     for line in existing.lines() {
         if line.starts_with(&prefix) {
-            replaced = true;
-            if let Some(value) = value {
-                lines.push(format!("{}={}", env_key, value));
+            if !replaced {
+                replaced = true;
+                if let Some(value) = value {
+                    lines.push(format!("{}={}", env_key, value));
+                }
             }
         } else {
             lines.push(line.to_string());
@@ -580,10 +614,26 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
     let tmp_path = path.with_extension(format!("tmp.{}.{}", pid, nonce));
 
     let result = (|| -> Result<()> {
-        let file = std::fs::File::create(&tmp_path)?;
-        if secret {
-            rayucode_core::fs::set_permissions_owner_only(&tmp_path)?;
-        }
+        let file = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                if secret {
+                    opts.mode(0o600);
+                }
+                opts.open(&tmp_path)?
+            }
+            #[cfg(not(unix))]
+            {
+                let file = std::fs::File::create(&tmp_path)?;
+                if secret {
+                    rayucode_core::fs::set_permissions_owner_only(&tmp_path)?;
+                }
+                file
+            }
+        };
         let mut writer = std::io::BufWriter::new(file);
         writer.write_all(bytes)?;
         let file = writer
@@ -814,5 +864,25 @@ mod env_file_tests {
             std::fs::read_to_string(&path).expect("unchanged env"),
             "SAFE_KEY=safe-value\n"
         );
+    }
+
+    #[test]
+    fn env_upsert_deduplicates_existing_key_lines_and_hardens_secret_file() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("dup.env");
+        std::fs::write(&path, "A=1\nRAYU_API_KEY=old1\nB=2\nRAYU_API_KEY=old2\n").unwrap();
+
+        upsert_env_file_value(&path, "RAYU_API_KEY", Some("new_val")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "A=1\nRAYU_API_KEY=new_val\nB=2\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret env file should be 0600");
+        }
     }
 }

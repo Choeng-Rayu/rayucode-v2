@@ -332,6 +332,8 @@ mod transcript_routing_tests {
             session_id: session_id.to_string(),
             client_instance_id: None,
             debug_client_id: Some(debug_client_id.to_string()),
+            product: rayucode_core::product::Product::current(),
+            is_transient_observer: false,
             connected_at: last_seen,
             last_seen,
             is_processing: false,

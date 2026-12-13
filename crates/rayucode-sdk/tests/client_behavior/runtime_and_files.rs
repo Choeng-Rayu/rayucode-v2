@@ -62,6 +62,9 @@ fn runtime_commands_preserve_an_old_bridge_rejection_without_retrying() {
             ApiEvent::Error {
                 code: ErrorCode::UnknownRequest,
                 message: "Upgrade the runtime host with rayu server reload".into(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
             writer,
         );
@@ -96,10 +99,12 @@ fn ga_runtime_and_file_methods_map_requests_and_typed_replies() {
             provider: "anthropic".to_string(),
             api_method: "messages".to_string(),
             available: true,
+            presentation: None,
             detail: "ready".to_string(),
             supported_efforts: Vec::new(),
             default_effort: None,
             context_window: None,
+            access: None,
         },
         ModelRouteInfo {
             usage: None,
@@ -107,10 +112,12 @@ fn ga_runtime_and_file_methods_map_requests_and_typed_replies() {
             provider: "google".to_string(),
             api_method: "generate_content".to_string(),
             available: true,
+            presentation: None,
             detail: "ready".to_string(),
             supported_efforts: Vec::new(),
             default_effort: None,
             context_window: None,
+            access: None,
         },
     ];
     let reply_routes = routes.clone();
@@ -468,10 +475,20 @@ fn file_change_methods_and_stream_filtering_roundtrip() {
         .expect("forced undo");
     assert!(forced_resp.ok);
 
-    assert!(client.keep_file_change("s1", Some("/repo/src/lib.rs")).unwrap().ok);
+    assert!(
+        client
+            .keep_file_change("s1", Some("/repo/src/lib.rs"))
+            .unwrap()
+            .ok
+    );
     assert!(client.keep_file_change("s1", None).unwrap().ok);
     assert!(client.undo_file_change("s1", None, false).unwrap().ok);
-    assert!(client.redo_file_change("s1", Some("/repo/src/lib.rs"), false).unwrap().ok);
+    assert!(
+        client
+            .redo_file_change("s1", Some("/repo/src/lib.rs"), false)
+            .unwrap()
+            .ok
+    );
     assert!(client.redo_file_change("s1", None, true).unwrap().ok);
 
     assert_eq!(

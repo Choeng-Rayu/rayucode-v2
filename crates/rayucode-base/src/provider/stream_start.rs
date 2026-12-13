@@ -48,6 +48,7 @@ async fn await_stream_start(mut stream: EventStream) -> Result<EventStream> {
             | StreamEvent::StatusDetail { .. }
             | StreamEvent::ServiceTier { .. }
             | StreamEvent::RayuCharge(_)
+            | StreamEvent::ModelFallback { .. }
             | StreamEvent::SessionId(_)
             | StreamEvent::UpstreamProvider { .. } => false,
             _ => true,

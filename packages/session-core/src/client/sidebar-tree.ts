@@ -6,7 +6,8 @@ export type SessionSourceId =
   | "codex_desktop"
   | "cursor"
   | "opencode"
-  | "pi";
+  | "pi"
+  | "antigravity";
 
 export type SessionSourceFilter =
   | "all"
@@ -15,7 +16,8 @@ export type SessionSourceFilter =
   | "codex"
   | "cursor"
   | "opencode"
-  | "pi";
+  | "pi"
+  | "antigravity";
 
 export function normalizeSessionSource(raw?: string | null): SessionSourceId {
   const normalized = raw?.trim().toLowerCase().replace(/[\s-]+/g, "_") ?? "";
@@ -37,6 +39,9 @@ export function normalizeSessionSource(raw?: string | null): SessionSourceId {
       return "opencode";
     case "pi":
       return "pi";
+    case "antigravity":
+    case "agy":
+      return "antigravity";
     case "rayu":
     case "rayucode":
     default:
@@ -60,6 +65,8 @@ export function sessionSourceToFilterGroup(
       return "opencode";
     case "pi":
       return "pi";
+    case "antigravity":
+      return "antigravity";
     case "rayu":
     default:
       return "rayu";
@@ -82,9 +89,58 @@ export function formatSessionSourceLabel(source?: string | null): string {
       return "OpenCode";
     case "pi":
       return "Pi";
+    case "antigravity":
+      return "Antigravity";
     case "rayu":
     default:
       return "RayuCode";
+  }
+}
+
+export type ActiveProductId = "cli" | "desktop" | "vscode";
+
+const ACTIVE_PRODUCT_ORDER: readonly ActiveProductId[] = [
+  "cli",
+  "desktop",
+  "vscode",
+];
+
+export function normalizeActiveProduct(
+  raw?: string | null
+): ActiveProductId | null {
+  const normalized = raw?.trim().toLowerCase() ?? "";
+  if (
+    normalized === "cli" ||
+    normalized === "desktop" ||
+    normalized === "vscode"
+  ) {
+    return normalized;
+  }
+  return null;
+}
+
+export function normalizeActiveProducts(
+  raw?: readonly string[] | null
+): ActiveProductId[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const seen = new Set<ActiveProductId>();
+  for (const entry of raw) {
+    const normalized = normalizeActiveProduct(entry);
+    if (normalized) {
+      seen.add(normalized);
+    }
+  }
+  return ACTIVE_PRODUCT_ORDER.filter((product) => seen.has(product));
+}
+
+export function formatActiveProductLabel(product: ActiveProductId): string {
+  switch (product) {
+    case "cli":
+      return "CLI";
+    case "desktop":
+      return "Desktop";
+    case "vscode":
+      return "VS Code";
   }
 }
 
@@ -107,6 +163,7 @@ export interface SidebarSessionLike {
   status?: string;
   archived?: boolean;
   isLive?: boolean;
+  activeProducts?: ActiveProductId[];
   needsAttention?: boolean;
   messageCount?: number;
   source?: string | null;
@@ -376,6 +433,7 @@ export function deriveSidebarTree<TSession extends SidebarSessionLike>(
     cursor: 0,
     opencode: 0,
     pi: 0,
+    antigravity: 0,
   };
 
   for (const session of activeSessions) {

@@ -1013,6 +1013,27 @@ fn focus_query_text_falls_back_when_all_stripped() {
 }
 
 #[test]
+fn focus_query_text_preserves_multiline_user_prompt_and_ignores_tool_only_user_turn() {
+    let raw = "\
+User:\n\
+Fix the parser crash in crates/parser/src/lib.rs\n\
+when handling nested brackets\n\
+and add a regression test.\n\
+Assistant:\n\
+Let me inspect the parser.\n\
+User:\n\
+[Result: fn parse() {}]";
+
+    let focused = super::focus_query_text(raw);
+    assert!(
+        focused.starts_with(
+            "Fix the parser crash in crates/parser/src/lib.rs\nwhen handling nested brackets\nand add a regression test."
+        ),
+        "all lines of the latest substantive user prompt must anchor the query: {focused}"
+    );
+}
+
+#[test]
 fn jev_recall_prefilter_bounds_candidates_and_keeps_relevant_memories() {
     let mut entries: Vec<MemoryEntry> = (0..2000)
         .map(|i| {

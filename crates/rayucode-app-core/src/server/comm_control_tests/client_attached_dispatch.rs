@@ -37,6 +37,8 @@ async fn assign_task_to_client_attached_session_skips_server_side_run() {
             session_id: worker.to_string(),
             client_instance_id: None,
             debug_client_id: None,
+            product: rayucode_core::product::Product::current(),
+            is_transient_observer: false,
             connected_at: Instant::now(),
             last_seen: Instant::now(),
             is_processing: false,

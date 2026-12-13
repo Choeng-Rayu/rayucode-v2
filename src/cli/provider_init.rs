@@ -25,6 +25,9 @@ pub enum ProviderChoice {
     /// Rayu (RayuCode) hosted models: account session or RAYU_API_KEY.
     #[value(alias = "rayucode")]
     Rayu,
+    /// Rayu (RayuCode) hosted models authenticated explicitly via RAYU_API_KEY.
+    #[value(name = "rayu-api", alias = "rayu-key", alias = "rayu-apikey")]
+    RayuApi,
     /// Native Claude (Anthropic OAuth/API). `claude-subprocess` is kept as a
     /// hidden alias for old scripts; the Claude Code CLI subprocess transport
     /// has been removed.
@@ -158,6 +161,7 @@ impl ProviderChoice {
     pub fn as_arg_value(&self) -> &'static str {
         match self {
             Self::Rayu => "rayu",
+            Self::RayuApi => "rayu-api",
             Self::Claude => "claude",
             Self::AnthropicApi => "anthropic-api",
             Self::Openai => "openai",
@@ -499,7 +503,12 @@ pub fn profile_for_choice(choice: &ProviderChoice) -> Option<OpenAiCompatiblePro
 
 #[allow(deprecated)]
 pub fn login_provider_for_choice(choice: &ProviderChoice) -> Option<LoginProviderDescriptor> {
-    if !crate::rayu::other_providers_enabled() && !matches!(choice, ProviderChoice::Rayu) {
+    if matches!(choice, ProviderChoice::RayuApi) {
+        return Some(crate::provider_catalog::RAYU_LOGIN_PROVIDER);
+    }
+    if !crate::rayu::other_providers_enabled()
+        && !matches!(choice, ProviderChoice::Rayu | ProviderChoice::RayuApi)
+    {
         return None;
     }
     PROVIDER_CHOICE_LOGIN_PROVIDERS
@@ -1426,18 +1435,18 @@ pub async fn login_and_bootstrap_provider(
         LoginProviderTarget::Cursor => {
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "cursor");
-            Arc::new(rayucode_provider_cursor_runtime::CursorCliProvider::new())
+            instantiate_archived_runtime(crate::provider::external::CURSOR_RUNTIME)?
         }
         LoginProviderTarget::Copilot => Arc::new(provider::MultiProvider::new()),
         LoginProviderTarget::Gemini => {
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "gemini");
-            Arc::new(rayucode_provider_gemini_runtime::GeminiProvider::new())
+            instantiate_archived_runtime(crate::provider::external::GEMINI_RUNTIME)?
         }
         LoginProviderTarget::Antigravity => {
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "antigravity");
-            Arc::new(rayucode_provider_antigravity_runtime::AntigravityProvider::new())
+            instantiate_archived_runtime(crate::provider::external::ANTIGRAVITY_RUNTIME)?
         }
         LoginProviderTarget::Google => {
             anyhow::bail!("Google login cannot be used as a model provider bootstrap");
@@ -1445,6 +1454,11 @@ pub async fn login_and_bootstrap_provider(
     };
 
     Ok(runtime)
+}
+
+fn instantiate_archived_runtime(key: &str) -> Result<Arc<dyn provider::Provider>> {
+    crate::provider::external::instantiate_external_provider(key)
+        .ok_or_else(|| anyhow::anyhow!("{}", crate::rayu::other_providers_disabled_message()))
 }
 
 pub async fn init_provider(
@@ -1534,7 +1548,10 @@ async fn init_provider_with_model_policy(
         {
             anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
         }
-        if !matches!(choice, ProviderChoice::Auto | ProviderChoice::Rayu) {
+        if !matches!(
+            choice,
+            ProviderChoice::Auto | ProviderChoice::Rayu | ProviderChoice::RayuApi
+        ) {
             anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
         }
     }
@@ -1562,12 +1579,15 @@ async fn init_provider_with_model_policy(
             output::stderr_info(message);
         }
     };
-    if !matches!(choice, ProviderChoice::Auto | ProviderChoice::Rayu) {
+    if !matches!(
+        choice,
+        ProviderChoice::Auto | ProviderChoice::Rayu | ProviderChoice::RayuApi
+    ) {
         super::startup::require_cli_auth_gate()?;
     }
 
     let provider: Arc<dyn provider::Provider> = match choice {
-        ProviderChoice::Rayu => {
+        ProviderChoice::Rayu | ProviderChoice::RayuApi => {
             init_notice("Using Rayu hosted models (Rayu account or RAYU_API_KEY)");
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "rayu");
@@ -1605,7 +1625,7 @@ async fn init_provider_with_model_policy(
             init_notice("Using Cursor native HTTPS provider (experimental)");
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "cursor");
-            Arc::new(rayucode_provider_cursor_runtime::CursorCliProvider::new())
+            instantiate_archived_runtime(crate::provider::external::CURSOR_RUNTIME)?
         }
         ProviderChoice::Copilot => {
             ensure_copilot_auth_allowed_for_explicit_choice()?;
@@ -1624,7 +1644,7 @@ async fn init_provider_with_model_policy(
             }
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "gemini");
-            Arc::new(rayucode_provider_gemini_runtime::GeminiProvider::new())
+            instantiate_archived_runtime(crate::provider::external::GEMINI_RUNTIME)?
         }
         ProviderChoice::GrokBuild => {
             init_notice("Using Grok Build subscription (Grok CLI login, direct HTTPS)");
@@ -1704,7 +1724,7 @@ async fn init_provider_with_model_policy(
             init_notice("Using Antigravity provider (experimental)");
             clear_initial_model_provider();
             crate::env::set_var("RAYU_ACTIVE_PROVIDER", "antigravity");
-            Arc::new(rayucode_provider_antigravity_runtime::AntigravityProvider::new())
+            instantiate_archived_runtime(crate::provider::external::ANTIGRAVITY_RUNTIME)?
         }
         ProviderChoice::Google => {
             init_notice(
@@ -1730,13 +1750,12 @@ async fn init_provider_with_model_policy(
             let auto_detect_start = std::time::Instant::now();
             let mut availability = detect_auto_provider_flags().await;
 
-            let reviewed_external_auth = if crate::rayu::other_providers_enabled()
-                && !availability.has_any_provider()
-            {
-                maybe_run_external_auth_auto_import_flow().await?.is_some()
-            } else {
-                false
-            };
+            let reviewed_external_auth =
+                if crate::rayu::other_providers_enabled() && !availability.has_any_provider() {
+                    maybe_run_external_auth_auto_import_flow().await?.is_some()
+                } else {
+                    false
+                };
 
             if reviewed_external_auth {
                 availability = detect_auto_provider_flags().await;

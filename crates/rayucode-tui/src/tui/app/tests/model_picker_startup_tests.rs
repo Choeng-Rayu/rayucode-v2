@@ -97,9 +97,11 @@ fn test_large_remote_model_picker_builds_off_ui_thread_then_caches() {
             provider: "OpenRouter".to_string(),
             api_method: "openrouter".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         })
         .collect();
 

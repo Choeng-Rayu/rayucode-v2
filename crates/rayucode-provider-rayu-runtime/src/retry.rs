@@ -57,6 +57,9 @@ const TRANSIENT_REASONS: &[&str] = &[
     "priority_capacity",
     "limiter_unavailable",
     "body_capacity",
+    "audio_capacity",
+    // The gateway's global in-flight valve (`error.type: gateway_capacity`).
+    "gateway_capacity",
 ];
 
 /// Whether a parsed gateway 429/503 is a short capacity wait worth retrying.
@@ -121,6 +124,40 @@ pub(crate) struct CapacityError {
     retry_after: Option<rayucode_provider_core::retry_after::RetryAfter>,
 }
 
+/// Upstream/edge 5xx proxy faults (Cloudflare/Traefik/gateway) eligible for
+/// bounded replay before any output reaches the consumer.
+pub(crate) fn is_transient_gateway_status(
+    status: u16,
+    parsed: &rayucode_base::rayu::ParsedRayuError,
+) -> bool {
+    if !matches!(status, 502 | 504 | 520..=524) {
+        return false;
+    }
+    if parsed.rayu_custom || parsed.transient == Some(false) {
+        return false;
+    }
+    true
+}
+
+/// Wraps a [`rayucode_base::rayu::RayuGatewayError`] for transient upstream
+/// statuses (`502`, `504`, Cloudflare `520..=524`) so `open_with_retry` and
+/// `State::replay` can replay it within `MAX_ATTEMPTS` while preserving the
+/// underlying [`rayucode_base::rayu::RayuGatewayError`] on the error chain.
+#[derive(Debug)]
+pub(crate) struct TransientGatewayError(pub(crate) rayucode_base::rayu::RayuGatewayError);
+
+impl std::fmt::Display for TransientGatewayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for TransientGatewayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl CapacityError {
     pub(crate) fn new(
         message: String,
@@ -168,8 +205,12 @@ const HTTP_STATUS_ERROR_PREFIX: &str = "Rayu gateway request failed (HTTP";
 /// sent as an SSE `error` event when the provider stream breaks or stalls.
 const GATEWAY_UPSTREAM_ENDED: &str = "ended the response unexpectedly";
 
-/// Whether a send/stream error is a transient transport fault worth replaying.
+/// Whether a send/stream error is a transient transport or upstream-proxy fault
+/// worth replaying within `MAX_ATTEMPTS`.
 pub(crate) fn is_retryable_error(error: &anyhow::Error) -> bool {
+    if error.chain().any(|e| e.is::<TransientGatewayError>()) {
+        return true;
+    }
     if error
         .chain()
         .any(|e| e.is::<rayucode_base::rayu::RayuGatewayError>() || e.is::<CapacityError>())
@@ -245,12 +286,16 @@ impl State {
     /// Replays the request. Returns the terminal error when replay is no
     /// longer possible.
     async fn replay(&mut self, mut cause: String) -> Option<anyhow::Error> {
+        let mut skip_backoff = false;
         loop {
-            rayucode_base::logging::warn(&format!(
-                "Rayu gateway stream failed (attempt {}/{MAX_ATTEMPTS}, partial_output={}); replaying request: {cause}",
-                self.attempt, self.saw_output
-            ));
-            tokio::time::sleep(backoff(self.attempt)).await;
+            if !skip_backoff {
+                rayucode_base::logging::warn(&format!(
+                    "Rayu gateway stream failed (attempt {}/{MAX_ATTEMPTS}, partial_output={}); replaying request: {cause}",
+                    self.attempt, self.saw_output
+                ));
+                tokio::time::sleep(backoff(self.attempt)).await;
+            }
+            skip_backoff = false;
             self.attempt += 1;
             match (self.open)().await {
                 Ok(stream) => {
@@ -285,9 +330,17 @@ impl State {
                         return Some(error);
                     }
                     self.capacity_spent += wait;
+                    rayucode_base::logging::warn(&format!(
+                        "Rayu gateway at capacity during replay; retrying in {:.1}s (waited {:.1}s of {}s): {}",
+                        wait.as_secs_f64(),
+                        self.capacity_spent.as_secs_f64(),
+                        CAPACITY_BUDGET.as_secs(),
+                        error.to_string().lines().next().unwrap_or("")
+                    ));
                     tokio::time::sleep(wait).await;
-                    // Retry the same attempt number after the wait.
+                    // Retry the same attempt number immediately after the capacity wait.
                     self.attempt -= 1;
+                    skip_backoff = true;
                     cause = format!("{error:#}");
                 }
                 Err(error) => return Some(error),

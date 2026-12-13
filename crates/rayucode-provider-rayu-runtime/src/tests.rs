@@ -976,18 +976,75 @@ async fn a_429_before_output_is_retried() {
 async fn http_status_errors_are_not_transport_retried() {
     let test = test_env();
     let (address, server) = spawn_mock(vec![(
-        "504 Gateway Timeout",
-        r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
+        "400 Bad Request",
+        r#"{"error":{"message":"invalid timeout option"}}"#.to_string(),
     )]);
     let provider = api_key_provider(&test, address);
     let error = match provider.complete(&user_message("hi"), &[], "", None).await {
         Err(error) => error,
-        Ok(_) => panic!("a 504 must surface"),
+        Ok(_) => panic!("a 400 must surface"),
+    };
+    let shown = format!("{error:#}");
+    assert!(shown.contains("request_id: rv2_"), "{shown}");
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn transient_502_bad_gateway_retries_and_succeeds() {
+    let test = test_env();
+    let (address, server) = spawn_mock(vec![
+        ("502 Bad Gateway", "error code: 502".to_string()),
+        ("200 OK", complete_sse("recovered after 502")),
+    ]);
+    let provider = api_key_provider(&test, address);
+    let stream = provider
+        .complete(&user_message("hi"), &[], "", None)
+        .await
+        .unwrap();
+    let items: Vec<_> = stream.collect().await;
+    let events: Vec<StreamEvent> = items.into_iter().map(|item| item.unwrap()).collect();
+    assert_eq!(text_after_rollback(&events), "recovered after 502");
+    let captured = server.join().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        captured[0].header("x-rayu-logical-request-id"),
+        captured[1].header("x-rayu-logical-request-id"),
+        "502 retry reuses logical request id"
+    );
+}
+
+#[tokio::test]
+async fn transient_504_exhausts_bounded_attempts_and_preserves_gateway_error() {
+    let test = test_env();
+    let (address, server) = spawn_mock(vec![
+        (
+            "504 Gateway Timeout",
+            r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
+        ),
+        (
+            "504 Gateway Timeout",
+            r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
+        ),
+        (
+            "504 Gateway Timeout",
+            r#"{"error":{"message":"upstream timeout"}}"#.to_string(),
+        ),
+    ]);
+    let provider = api_key_provider(&test, address);
+    let error = match provider.complete(&user_message("hi"), &[], "", None).await {
+        Err(error) => error,
+        Ok(_) => panic!("exhausted 504 must surface"),
     };
     let shown = format!("{error:#}");
     assert!(shown.contains("HTTP 504"), "{shown}");
     assert!(shown.contains("request_id: rv2_"), "{shown}");
-    assert_eq!(server.join().unwrap().len(), 1);
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<rayucode_base::rayu::RayuGatewayError>()),
+        "RayuGatewayError must remain downcastable on the error chain"
+    );
+    assert_eq!(server.join().unwrap().len(), retry::MAX_ATTEMPTS as usize);
 }
 
 #[tokio::test]
@@ -1168,6 +1225,9 @@ async fn rayu_reasoning_effort_session_id_split_system_and_model_detail_end_to_e
         ds.detail,
         "Credits x0.5(discount 30%) · rayu-hosted · DeepSeek-V4.1-flash:lastest · 1M ctx"
     );
+    let presentation = ds.presentation.as_ref().unwrap();
+    assert_eq!(presentation.label, "DeepSeek-V4.1-flash:lastest");
+    assert_eq!(presentation.detail, "Credits x0.5(discount 30%) · 1M ctx");
 
     // Reasoning effort works end-to-end on reasoning-capable models.
     assert!(provider.available_efforts().contains(&"high"));
@@ -1249,7 +1309,8 @@ async fn rayu_reasoning_effort_session_id_split_system_and_model_detail_end_to_e
 }
 
 #[tokio::test]
-async fn rayu_provider_uses_admin_max_input_tokens_for_context_budget_while_keeping_context_label() {
+async fn rayu_provider_uses_admin_max_input_tokens_for_context_budget_while_keeping_context_label()
+{
     let test = test_env();
     test.env.set("RAYU_API_KEY", "rayu_sk_live_limits_test");
     let models_body = r#"{"object":"list","data":[
@@ -1427,8 +1488,7 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_plan.contains("not available on your current Rayu plan")
-            && err_plan.contains("/plans"),
+        err_plan.contains("not available on your current Rayu plan") && err_plan.contains("/plans"),
         "{err_plan}"
     );
 
@@ -1439,8 +1499,7 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_weekly.contains("use all credits")
-            && err_weekly.contains("one-way until weekly reset"),
+        err_weekly.contains("use all credits") && err_weekly.contains("one-way until weekly reset"),
         "{err_weekly}"
     );
 
@@ -1611,4 +1670,143 @@ async fn gateway_headers_honor_client_product_and_401_refresh_distinguishes_outa
     );
     assert!(!rayucode_base::rayu::has_usable_session());
     assert_eq!(server3.join().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn shared_daemon_forks_isolate_product_tokens_headers_and_catalogs() {
+    let test = test_env();
+    let write_user = |product: rayucode_core::product::Product, id: i64, token: &str| {
+        rayucode_base::rayu::write_session_for(
+            product,
+            &rayucode_base::rayu::RayuSession {
+                access_token: token.into(),
+                refresh_token: format!("refresh-{id}"),
+                expires_at: now_ms() + 3_600_000,
+                user: rayucode_base::rayu::RayuSessionUser {
+                    id,
+                    email: Some(format!("user{id}@example.invalid")),
+                    display_name: None,
+                    avatar_url: None,
+                    role: "user".into(),
+                },
+            },
+        )
+        .unwrap();
+    };
+    write_user(
+        rayucode_core::product::Product::Desktop,
+        101,
+        "jwt-desktop-101",
+    );
+    write_user(
+        rayucode_core::product::Product::Vscode,
+        202,
+        "jwt-vscode-202",
+    );
+
+    // Mock 2 entitlements fetches + 2 gateway completions (Desktop then VS Code).
+    let (addr, server) = spawn_mock_with_headers(vec![
+        (
+            "200 OK",
+            "",
+            r#"{"allowedModels":[{"code":"desktop-pro-model","label":"Desktop Pro"}]}"#.to_string(),
+        ),
+        (
+            "200 OK",
+            "",
+            r#"{"allowedModels":[{"code":"vscode-lite-model","label":"VS Code Lite"}]}"#
+                .to_string(),
+        ),
+        ("200 OK", "", complete_sse("desktop ok")),
+        ("200 OK", "", complete_sse("vscode ok")),
+    ]);
+    test.env.set("RAYU_API_URL", format!("http://{addr}"));
+    test.env.set("RAYU_GATEWAY_URL", format!("http://{addr}"));
+
+    let root = RayuProvider::new();
+    let desktop = root.fork();
+    let vscode = root.fork();
+    let cli = root.fork();
+    desktop.set_client_product(rayucode_core::product::Product::Desktop);
+    vscode.set_client_product(rayucode_core::product::Product::Vscode);
+    cli.set_client_product(rayucode_core::product::Product::Cli);
+
+    assert_ne!(
+        desktop.catalog_sharing_identity(),
+        vscode.catalog_sharing_identity()
+    );
+    assert_ne!(
+        desktop.catalog_sharing_identity(),
+        cli.catalog_sharing_identity()
+    );
+
+    desktop.prefetch_models().await.unwrap();
+    vscode.prefetch_models().await.unwrap();
+    assert_eq!(
+        desktop.available_models_display(),
+        vec!["desktop-pro-model"]
+    );
+    assert_eq!(vscode.available_models_display(), vec!["vscode-lite-model"]);
+    assert!(cli.available_models_display().is_empty());
+
+    // Stream completions from both forked handles sharing the same Arc<CatalogCache>.
+    let d_stream = desktop
+        .complete(&user_message("hi desktop"), &[], "", None)
+        .await
+        .unwrap();
+    let d_events: Vec<StreamEvent> = d_stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(text_after_rollback(&d_events), "desktop ok");
+
+    let v_stream = vscode
+        .complete(&user_message("hi vscode"), &[], "", None)
+        .await
+        .unwrap();
+    let v_events: Vec<StreamEvent> = v_stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(text_after_rollback(&v_events), "vscode ok");
+
+    // Signed-out CLI must fail without inheriting Desktop or VS Code tokens.
+    let cli_err = cli
+        .complete(&user_message("hi cli"), &[], "", None)
+        .await
+        .err()
+        .expect("signed-out CLI must fail");
+    assert!(
+        cli_err.to_string().contains("No Rayu") || cli_err.to_string().contains("No Rayu models"),
+        "{cli_err}"
+    );
+
+    let captured = server.join().unwrap();
+    assert_eq!(captured.len(), 4);
+    assert_eq!(
+        captured[0].header("authorization"),
+        Some("Bearer jwt-desktop-101")
+    );
+    assert_eq!(
+        captured[1].header("authorization"),
+        Some("Bearer jwt-vscode-202")
+    );
+    assert_eq!(
+        captured[2].header("authorization"),
+        Some("Bearer jwt-desktop-101")
+    );
+    assert_eq!(captured[2].header("x-rayu-client"), Some("studio"));
+    assert_eq!(
+        captured[3].header("authorization"),
+        Some("Bearer jwt-vscode-202")
+    );
+    assert_eq!(captured[3].header("x-rayu-client"), Some("rayucode"));
+
+    // Invalidating Desktop's catalog on logout must leave VS Code's memory catalog intact.
+    desktop.on_auth_changed();
+    assert_eq!(vscode.available_models_display(), vec!["vscode-lite-model"]);
 }

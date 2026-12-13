@@ -92,7 +92,7 @@ done
 [[ -s "$W/port" ]] || fail "provider startup timed out"
 PORT=$(cat "$W/port")
 
-MODEL_ENV=("RAYU_OPENAI_COMPAT_API_BASE=http://127.0.0.1:$PORT/v1" OPENAI_COMPAT_API_KEY=x RAYU_OPENAI_COMPAT_DEFAULT_MODEL=fake-model RAYU_NO_TELEMETRY=1 RAYU_NO_AUTO_UPDATE=1)
+MODEL_ENV=("RAYU_GATEWAY_URL=http://127.0.0.1:$PORT" "RAYU_API_URL=http://127.0.0.1:$PORT/api" "RAYU_API_KEY=rayu_sk_live_acceptance_agent_key" RAYU_NO_TELEMETRY=1 RAYU_NO_AUTO_UPDATE=1)
 
 {
   printf '#!/usr/bin/env bash\n'
@@ -110,8 +110,9 @@ exec bwrap --die-with-parent \
   --setenv RAYU_RUNTIME_DIR /home/cloud/runtime --setenv XDG_RUNTIME_DIR /home/cloud/runtime \
   --setenv RAYU_TEST_WORKSPACE "$WORKSPACE" \
   --setenv RAYU_NO_AUTO_UPDATE 1 --setenv RAYU_NON_INTERACTIVE 1 --setenv RAYU_NO_TELEMETRY 1 \
-  --setenv RAYU_OPENAI_COMPAT_API_BASE "http://127.0.0.1:$MODEL_PORT/v1" \
-  --setenv OPENAI_COMPAT_API_KEY x --setenv RAYU_OPENAI_COMPAT_DEFAULT_MODEL fake-model \
+  --setenv RAYU_GATEWAY_URL "http://127.0.0.1:$MODEL_PORT" \
+  --setenv RAYU_API_URL "http://127.0.0.1:$MODEL_PORT/api" \
+  --setenv RAYU_API_KEY rayu_sk_live_acceptance_agent_key \
   --unshare-pid --unshare-ipc --unshare-uts --hostname cloud-e2e \
   bash -c "$1"
 EOF
@@ -122,7 +123,7 @@ export PATH="$W:$PATH"
 export RAYU_HOME=$W/local-home RAYU_CLOUD_TRANSPORT=cloud-transport RAYU_CLOUD_HOST_LABEL=laptop-e2e
 export "${MODEL_ENV[@]}"
 unset RAYU_SESSION_ID RAYU_SOCKET
-RUN=(timeout --kill-after=5s 90s "$RAYU_BIN" --no-update --no-selfdev --provider openai-compatible --model fake-model)
+RUN=(timeout --kill-after=5s 90s "$RAYU_BIN" --no-update --no-selfdev --provider rayu --model fake-model)
 CLOUD() { timeout --kill-after=5s 90s "$W/cloud-transport" "$1"; }
 
 mkdir -p "$REPO"; cd "$REPO"; git init -q -b main
@@ -152,7 +153,7 @@ fi
 [[ $(wc -l < "$W/model.log") == "$REQS_BEFORE" ]] || fail "blocked run contacted provider"
 
 echo "== cloud turn (continues the same conversation)"
-CLOUD "cd $REPO_Q && rayu --no-update --no-selfdev --provider openai-compatible --model fake-model --resume $SID run --json 'continue the task'" > "$W/t2.json"
+CLOUD "cd $REPO_Q && rayu --no-update --no-selfdev --provider rayu --model fake-model --resume $SID run --json 'continue the task'" > "$W/t2.json"
 if grep -q 'saw_cloud_notice=True' "$W/t2.json"; then
   pass "cloud model saw the migration notice"
 else

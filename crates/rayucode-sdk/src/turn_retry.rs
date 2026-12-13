@@ -467,7 +467,7 @@ impl TurnRetry {
                 self.suppressed = false;
                 self.cancel_pending()
             }
-            ApiEvent::Error { code, message } => self.observe_error(*code, message, now),
+            ApiEvent::Error { code, message, .. } => self.observe_error(*code, message, now),
             _ => RetryDecision::None,
         }
     }

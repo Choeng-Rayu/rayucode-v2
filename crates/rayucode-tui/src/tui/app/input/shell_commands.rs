@@ -3,9 +3,7 @@ use super::*;
 pub(super) fn build_input_shell_command(command: &str) -> std::process::Command {
     #[cfg(windows)]
     {
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.arg("/C").arg(command);
-        cmd
+        crate::platform::build_windows_cmd_shell_std(command)
     }
 
     #[cfg(not(windows))]

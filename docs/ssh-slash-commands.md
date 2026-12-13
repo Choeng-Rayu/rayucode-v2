@@ -57,6 +57,7 @@ A blocked command must not silently execute against the laptop.
 | --- | --- | --- |
 | `/help`, `/?`, `/commands` | UI | Help overlay and command topics describe the build, not proof of VM capability. |
 | `/model`, `/models` | Wire + UI | Server catalog picker and explicit model selection. `/model refresh` requests a fresh server catalog. |
+| `/telegram-bot`, `/disconnect-telegram`, `/telegram-remote-uninstall` | Blocked | Telegram bot linking, disconnection, and remote-uninstall controls stay local-only in SSH mode; connect to the host directly to manage Telegram for that machine. |
 | `/refresh-model-list` | Wire | Refresh provider catalogs on the server. |
 | `/provider-test-coverage`, `/model-status` | Runtime | Read persisted verification evidence from the VM, not the laptop. |
 | `/agents`, `/subagent-model`, `/subagent` | Runtime | Session/global role policy and daemon-side swarm spawn. No local headed terminal is opened. |
@@ -94,6 +95,7 @@ A blocked command must not silently execute against the laptop.
 | `/overnight` | Runtime | Daemon-owned coordinator, status, log, review and cancellation scoped to the attached session. |
 | `/context`, `/skills`, `/info` | Runtime | Server-owned context, skills and session data. Remote skill invocation also remains available. |
 | `/version`, `/changelog` | UI | Client build/changelog information. Version display labels cached server version separately. |
+| `/notifications`, `/announcements` | UI | Open the client announcements/notifications overlay in the displaying terminal. |
 | `/reset`, `/usage` | Runtime | Fetch host provider usage and review host-account-pinned quota resets. Reset consumption requires an explicit reviewed confirmation and never uses laptop credentials. |
 | `/subscribe`, `/hosted` | UI | Hosted-model information only. Login continues through the dedicated remote login bridge. |
 | `/subscription` | Runtime | VM subscription credentials and live account state when configured. |
@@ -103,6 +105,7 @@ A blocked command must not silently execute against the laptop.
 | `/config`, `/log` | Runtime | Host config view/init/set and host log markers. Config output redacts sensitive fields. `edit` offers command-based editing rather than launching a local editor. |
 | `/open`, `/file` | Runtime | View bounded UTF-8 host files. Credential locations, private keys, device/process files and oversized files are refused. |
 | `/diff` | UI | Changes rendering mode only, not a filesystem diff request. |
+| `/changes`, `/keep`, `/undo`, `/redo` | Wire + UI | Inspect and apply tracked session file changes on the attached daemon via wire requests (`GetFileChanges`, `GetFileChangeDiff`, `FileChangeAction`), without touching laptop files. |
 | `/onboarding-preview`, `/update-sim` | UI | UI-only client previews, no real authentication, downloads, installation or restart. |
 | `/onboarding-sim` | Blocked | The full onboarding rehearsal is not yet audited for SSH credential/import isolation. |
 | `/reload`, `/restart` | Runtime | Request graceful remote daemon reload using an available host binary, not a destructive laptop restart. |

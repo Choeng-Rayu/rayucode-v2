@@ -626,6 +626,8 @@ pub struct AgentStatusSnapshot {
     pub provider_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
 }
 
 /// Lightweight swarm plan graph summary for planner-friendly reads.
@@ -969,6 +971,7 @@ impl Request {
             Request::ClientDebugResponse { id, .. } => *id,
             Request::Subscribe { id, .. } | Request::PrepareDisconnect { id } => *id,
             Request::GetHistory { id } => *id,
+            Request::GetHistoryPage { id, .. } => *id,
             Request::GetModelCatalog { id, .. } => *id,
             Request::GetCompactedHistory { id, .. } => *id,
             Request::Reload { id, .. } => *id,
@@ -982,7 +985,7 @@ impl Request {
             Request::VoiceActivity { id, .. } => *id,
             Request::InputShell { id, .. } => *id,
             Request::CycleModel { id, .. } => *id,
-            Request::RefreshModels { id } => *id,
+            Request::RefreshModels { id, .. } => *id,
             Request::SetModel { id, .. } => *id,
             Request::SetContextCap { id, .. } => *id,
             Request::SetRoute { id, .. } => *id,

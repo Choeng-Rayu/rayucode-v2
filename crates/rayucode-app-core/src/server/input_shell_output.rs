@@ -3,9 +3,7 @@ use super::*;
 pub(super) fn build_input_shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.arg("/C").arg(command);
-        cmd
+        crate::platform::build_windows_cmd_shell_tokio(command)
     }
 
     #[cfg(not(windows))]

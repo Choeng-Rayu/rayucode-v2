@@ -455,6 +455,18 @@ impl Config {
                 _ => {}
             }
         }
+        if let Ok(v) = std::env::var("RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => self.agents.swarm_allow_cross_swarm_wake = true,
+                "0" | "false" | "no" | "off" => self.agents.swarm_allow_cross_swarm_wake = false,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("RAYU_PROJECT_PROMPT_TRUST") {
+            if let Some(parsed) = ProjectPromptTrustMode::parse(&v) {
+                self.security.project_prompt_trust = parsed;
+            }
+        }
         if let Ok(v) = std::env::var("RAYU_MEMORY_JEV_PROVIDER") {
             self.agents.memory_jev_provider = v.trim().to_ascii_lowercase();
         }
@@ -573,6 +585,29 @@ impl Config {
             && let Ok(parsed) = v.trim().parse::<u64>()
         {
             self.hooks.post_tool_feedback_timeout_ms = parsed;
+        }
+        hook_env_override(
+            &mut self.hooks.session_start_context,
+            "RAYU_HOOK_SESSION_START_CONTEXT",
+        );
+        hook_env_override(
+            &mut self.hooks.turn_start_context,
+            "RAYU_HOOK_TURN_START_CONTEXT",
+        );
+        if let Ok(v) = std::env::var("RAYU_HOOK_CONTEXT_TIMEOUT_MS")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            self.hooks.context_timeout_ms = parsed;
+        }
+        if let Ok(v) = std::env::var("RAYU_AUTO_BACKGROUND_TIMEOUT_MS")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            self.tools.auto_background_timeout_ms = parsed;
+        }
+        if let Ok(v) = std::env::var("RAYU_SKILLS_AUTO_ACTIVATE")
+            && let Some(mode) = crate::config::SkillAutoActivateMode::parse(&v)
+        {
+            self.skills.auto_activate = mode;
         }
         if let Ok(v) = std::env::var("RAYU_HOOK_PRE_TOOL_TIMEOUT_MS") {
             if let Ok(parsed) = v.trim().parse::<u64>() {
@@ -816,6 +851,23 @@ impl Config {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 self.gateway.bind_addr = trimmed.to_string();
+            }
+        }
+
+        // Loopback Claude Code / Desktop bridge
+        if let Ok(v) = std::env::var("RAYU_CLAUDE_BRIDGE_ENABLED") {
+            if let Some(parsed) = parse_env_bool(&v) {
+                self.claude_bridge.enabled = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("RAYU_CLAUDE_BRIDGE_PORT") {
+            if let Ok(parsed) = v.trim().parse::<u16>() {
+                self.claude_bridge.port = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("RAYU_CLAUDE_BRIDGE_DESKTOP_PORT") {
+            if let Ok(parsed) = v.trim().parse::<u16>() {
+                self.claude_bridge.desktop_port = parsed;
             }
         }
 

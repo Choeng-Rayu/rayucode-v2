@@ -216,6 +216,7 @@ pub(super) async fn start_processing_message(
         mut system_reminder,
         active_skill,
         server_failover,
+        client_product,
         question_client,
         permission_client,
     } = message;
@@ -225,20 +226,6 @@ pub(super) async fn start_processing_message(
             client_session_id
         ));
         let _ = client_event_tx.send(ServerEvent::Reloading { new_socket: None });
-        return None;
-    }
-
-    if crate::rayu::auth_gate_active() {
-        if let Err(err) = client_event_tx.send(ServerEvent::Error {
-            id,
-            message: crate::rayu::auth_gate_error_message().to_string(),
-            retry_after_secs: None,
-        }) {
-            crate::logging::debug(&format!(
-                "Failed to send Rayu auth gate error for session {}: {}",
-                client_session_id, err
-            ));
-        }
         return None;
     }
 
@@ -263,6 +250,30 @@ pub(super) async fn start_processing_message(
                 return None;
             }
         };
+
+    // Enforce per-product Rayu auth gate (`SEC-6`): interactive turns strictly
+    // use the calling UI product's sign-in so a signed-out VS Code cannot
+    // piggyback on Desktop's sign-in; Telegram turns use the paired Telegram
+    // account's product sign-in.
+    let effective_turn_product = if telegram_generation.is_some() {
+        crate::telegram_remote::linked_turn_product().unwrap_or(client_product)
+    } else {
+        client_product
+    };
+
+    if crate::rayu::auth_gate_active_for(effective_turn_product) {
+        if let Err(err) = client_event_tx.send(ServerEvent::Error {
+            id,
+            message: crate::rayu::auth_gate_error_message().to_string(),
+            retry_after_secs: None,
+        }) {
+            crate::logging::debug(&format!(
+                "Failed to send Rayu auth gate error for session {}: {}",
+                client_session_id, err
+            ));
+        }
+        return None;
+    }
     // Serialize recovery acceptance with the agent lock across connections.
     // A stale History frame may submit the same reminder after its first turn.
     let mut agent_guard = if telegram_generation.is_some() {
@@ -288,22 +299,21 @@ pub(super) async fn start_processing_message(
                 });
                 return None;
             }
-            Err(_) => match tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                agent.lock(),
-            )
-            .await
-            {
-                Ok(guard) => guard,
-                Err(_) => {
-                    let _ = client_event_tx.send(ServerEvent::Error {
-                        id,
-                        message: "Already processing a message".to_string(),
-                        retry_after_secs: None,
-                    });
-                    return None;
+            Err(_) => {
+                match tokio::time::timeout(std::time::Duration::from_millis(250), agent.lock())
+                    .await
+                {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: "Already processing a message".to_string(),
+                            retry_after_secs: None,
+                        });
+                        return None;
+                    }
                 }
-            },
+            }
         }
     };
     let turn_lease = match agent_guard.claim_server_turn() {
@@ -317,6 +327,12 @@ pub(super) async fn start_processing_message(
             return None;
         }
     };
+    // Bind the shared Agent's provider handle strictly to the turn-triggering
+    // product under the turn lease so gateway requests, 401 refreshes, and
+    // `x-rayu-client` attribution belong exclusively to `effective_turn_product`.
+    agent_guard
+        .provider_handle()
+        .set_client_product(effective_turn_product);
     let reminder_already_delivered = match system_reminder.as_deref() {
         Some(reminder) => {
             match super::super::reload_recovery::is_delivered_continuation(
@@ -440,39 +456,86 @@ pub(super) async fn start_processing_message(
         let event_tx = tx.clone();
         let mut stop_reason = crate::protocol::TurnStopReason::Failure;
         let question_session = telegram_session.clone();
+        // Box the inner turn future before wrapping it in task-local scopes and
+        // `catch_unwind` so each wrapper holds a pointer instead of duplicating
+        // the large provider-loop state machine on a 2 MiB Tokio worker stack.
+        let turn_lease_ref = &turn_lease;
+        let inner_turn: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<()>> + Send + '_>,
+        > = if telegram_generation.is_some() {
+            Box::pin(async move {
+                let mut guard = agent.lock().await;
+                super::process_reserved_message_streaming_mpsc(
+                    &mut guard,
+                    turn_lease_ref,
+                    &content,
+                    images,
+                    system_reminder,
+                    event_tx,
+                )
+                .await
+            })
+        } else {
+            Box::pin(async move {
+                super::super::turn_failover::process_reserved_message_with_server_failover(
+                    agent,
+                    turn_lease_ref,
+                    &content,
+                    images,
+                    system_reminder,
+                    event_tx,
+                    server_failover,
+                )
+                .await
+            })
+        };
+        let telegram_read_only_mode = if telegram_generation.is_some() {
+            match crate::tool::permission_modes::mode(&question_session) {
+                Some(
+                    mode @ (crate::protocol::PermissionMode::Plan
+                    | crate::protocol::PermissionMode::Orchestrator),
+                ) => Some(mode),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let turn = crate::telegram_remote::scope(
             telegram_session,
             telegram_generation,
-            crate::hooks::with_client_terminal_env(client_terminal_env, async {
-                if telegram_generation.is_some() {
-                    let mut guard = agent.lock().await;
-                    super::process_reserved_message_streaming_mpsc(
-                        &mut guard,
-                        &turn_lease,
-                        &content,
-                        images,
-                        system_reminder,
-                        event_tx,
-                    )
-                    .await
-                } else {
-                    super::super::turn_failover::process_reserved_message_with_server_failover(
-                        agent,
-                        &turn_lease,
-                        &content,
-                        images,
-                        system_reminder,
-                        event_tx,
-                        server_failover,
-                    )
-                    .await
-                }
-            }),
+            crate::hooks::with_client_terminal_env(client_terminal_env, inner_turn),
         );
         let result = match std::panic::AssertUnwindSafe(crate::tool::permission_gate::scope(
             &question_session,
-            permission_client,
-            crate::tool::ask_user_question::scope(&question_session, question_client, turn),
+            permission_client.clone(),
+            async {
+                if let Some(connection) = permission_client.as_ref() {
+                    crate::tool::permission_modes::register_prompter(&question_session, connection);
+                }
+                // Workers spawned during this turn inherit the mode it enforces.
+                crate::tool::permission_gate::observe_turn_mode(&question_session);
+                // Boxed so this extra async layer does not add another copy
+                // of the (large) turn future to the polling stack.
+                if let Some(read_only_mode) = telegram_read_only_mode {
+                    Box::pin(crate::tool::permission_gate::scope_detached_with_mode(
+                        &question_session,
+                        Some(read_only_mode),
+                        crate::tool::ask_user_question::scope(
+                            &question_session,
+                            question_client,
+                            turn,
+                        ),
+                    ))
+                    .await
+                } else {
+                    Box::pin(crate::tool::ask_user_question::scope(
+                        &question_session,
+                        question_client,
+                        turn,
+                    ))
+                    .await
+                }
+            },
         ))
         .catch_unwind()
         .await
@@ -557,7 +620,30 @@ pub(super) async fn start_processing_message(
         drop(turn_lease);
     });
     *state.task = crate::runtime_activity::spawn_session(client_session_id, task);
-    state.task.is_some().then_some(fallback_handle)
+    if state.task.is_none() {
+        *state.client_is_processing = false;
+        *state.message_id = None;
+        *state.session_id = None;
+        update_member_status(
+            client_session_id,
+            "ready",
+            None,
+            swarm.members,
+            swarm.swarms_by_id,
+            Some(swarm.event_history),
+            Some(swarm.event_counter),
+            Some(swarm.event_tx),
+        )
+        .await;
+        let _ = client_event_tx.send(ServerEvent::Error {
+            id,
+            message: "Server is shutting down or temporarily unable to start a new turn"
+                .to_string(),
+            retry_after_secs: None,
+        });
+        return None;
+    }
+    Some(fallback_handle)
 }
 
 pub(super) async fn cancel_processing_message(

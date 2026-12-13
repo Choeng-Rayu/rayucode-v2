@@ -201,7 +201,7 @@ async fn runtime_command_writes_control_request_without_prompt() {
         .unwrap();
     let request: Request = serde_json::from_str(&line).unwrap();
     assert!(
-        matches!(request, Request::RuntimeCommand { id: wire_id, command, args: wire_args }
+        matches!(request, Request::RuntimeCommand { id: wire_id, command, args: wire_args, .. }
         if wire_id == id && command == "subagent_model" && wire_args == args)
     );
     assert_eq!(remote.next_request_id_for_test(), id + 1);
@@ -460,6 +460,7 @@ async fn detached_auth_changed_notification_sends_provider_hint() {
             provider: Some(provider),
             auth: None,
             prefer_strongest: false,
+            ..
         } if provider == "azure-openai"
     ));
 }

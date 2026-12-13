@@ -12,6 +12,7 @@ pub enum SessionSource {
     Pi,
     OpenCode,
     Cursor,
+    Antigravity,
 }
 
 impl SessionSource {
@@ -24,6 +25,7 @@ impl SessionSource {
             Self::Pi => Some("π Pi"),
             Self::OpenCode => Some("◌ OpenCode"),
             Self::Cursor => Some("▮ Cursor"),
+            Self::Antigravity => Some("△ Antigravity"),
         }
     }
 }
@@ -54,6 +56,7 @@ pub enum SessionFilterMode {
     Pi,
     OpenCode,
     Cursor,
+    Antigravity,
     /// External CLI transcripts (Codex and/or Claude Code) shown together.
     /// Used by the first-run onboarding "continue where you left off" picker so
     /// it surfaces every external CLI the user is logged into, not just one.
@@ -73,7 +76,8 @@ impl SessionFilterMode {
             Self::Codex => Self::Pi,
             Self::Pi => Self::OpenCode,
             Self::OpenCode => Self::Cursor,
-            Self::Cursor => Self::All,
+            Self::Cursor => Self::Antigravity,
+            Self::Antigravity => Self::All,
             // ExternalClis is an onboarding-only composite filter, not part of
             // the user-facing cycle; treat it as a no-op anchor.
             Self::ExternalClis => Self::All,
@@ -82,7 +86,7 @@ impl SessionFilterMode {
 
     pub fn previous(self) -> Self {
         match self {
-            Self::All => Self::Cursor,
+            Self::All => Self::Antigravity,
             Self::Cloud => Self::All,
             Self::CurrentDir => Self::Cloud,
             Self::CatchUp => Self::CurrentDir,
@@ -93,6 +97,7 @@ impl SessionFilterMode {
             Self::Pi => Self::Codex,
             Self::OpenCode => Self::Pi,
             Self::Cursor => Self::OpenCode,
+            Self::Antigravity => Self::Cursor,
             Self::ExternalClis => Self::All,
         }
     }
@@ -110,6 +115,7 @@ impl SessionFilterMode {
             Self::Pi => Some("π Pi"),
             Self::OpenCode => Some("◌ OpenCode"),
             Self::Cursor => Some("▮ Cursor"),
+            Self::Antigravity => Some("△ Antigravity"),
             Self::ExternalClis => Some("🧠 Codex + 🧵 Claude Code + π Pi + ◌ OpenCode + ▮ Cursor"),
         }
     }
@@ -267,6 +273,12 @@ pub fn session_is_cursor(source: SessionSource, provider_key: Option<&str>) -> b
         .unwrap_or(false)
 }
 
+/// Imported Antigravity transcripts only. `provider_key == "antigravity"` is
+/// also Rayu's own Antigravity model provider, so the key alone is not enough.
+pub fn session_is_antigravity(source: SessionSource, id: &str) -> bool {
+    source == SessionSource::Antigravity || id.starts_with("imported_antigravity_")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +297,7 @@ mod tests {
             SessionFilterMode::Pi,
             SessionFilterMode::OpenCode,
             SessionFilterMode::Cursor,
+            SessionFilterMode::Antigravity,
         ];
         for (index, mode) in cycle.iter().copied().enumerate() {
             let next = cycle[(index + 1) % cycle.len()];

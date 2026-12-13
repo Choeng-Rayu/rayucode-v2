@@ -38,6 +38,7 @@ pub(crate) async fn send(input: Value, ctx: &ToolContext) -> Result<ToolOutput> 
         "send_media",
         &serde_json::json!({ "path": path, "destination": "Linked Telegram chat" }),
         &ctx.session_id,
+        ctx.working_dir.as_deref(),
     )
     .await?;
     let link = super::load()?

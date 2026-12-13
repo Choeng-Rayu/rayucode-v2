@@ -441,6 +441,7 @@ fn format_status_snapshot_includes_activity_and_metadata() {
         }),
         provider_name: None,
         provider_model: None,
+        permission_mode: Some(crate::protocol::PermissionMode::FullManage),
     });
 
     assert!(
@@ -455,6 +456,7 @@ fn format_status_snapshot_includes_activity_and_metadata() {
     );
     assert!(output.output.contains("Activity: busy (bash)"));
     assert!(output.output.contains("Swarm: swarm-test"));
+    assert!(output.output.contains("Permissions: full_manage"));
     assert!(
         output.output.contains(
             "Meta: headless · attachments=0 · active=3s ago · status_age=7s · joined=42s"

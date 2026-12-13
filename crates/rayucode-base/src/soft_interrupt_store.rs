@@ -12,6 +12,8 @@ struct PersistedSoftInterrupt {
     source: PersistedSoftInterruptSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    system_reminder: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -20,6 +22,7 @@ enum PersistedSoftInterruptSource {
     User,
     System,
     BackgroundTask,
+    SwarmPeer,
 }
 
 impl From<SoftInterruptSource> for PersistedSoftInterruptSource {
@@ -28,6 +31,7 @@ impl From<SoftInterruptSource> for PersistedSoftInterruptSource {
             SoftInterruptSource::User => Self::User,
             SoftInterruptSource::System => Self::System,
             SoftInterruptSource::BackgroundTask => Self::BackgroundTask,
+            SoftInterruptSource::SwarmPeer => Self::SwarmPeer,
         }
     }
 }
@@ -38,6 +42,7 @@ impl From<PersistedSoftInterruptSource> for SoftInterruptSource {
             PersistedSoftInterruptSource::User => Self::User,
             PersistedSoftInterruptSource::System => Self::System,
             PersistedSoftInterruptSource::BackgroundTask => Self::BackgroundTask,
+            PersistedSoftInterruptSource::SwarmPeer => Self::SwarmPeer,
         }
     }
 }
@@ -50,6 +55,7 @@ impl From<SoftInterruptMessage> for PersistedSoftInterrupt {
             urgent: value.urgent,
             source: value.source.into(),
             client_id: value.client_id,
+            system_reminder: value.system_reminder,
         }
     }
 }
@@ -62,6 +68,7 @@ impl From<PersistedSoftInterrupt> for SoftInterruptMessage {
             urgent: value.urgent,
             source: value.source.into(),
             client_id: value.client_id,
+            system_reminder: value.system_reminder,
         }
     }
 }

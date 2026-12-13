@@ -66,6 +66,19 @@ pub fn pending() -> Vec<Approval> {
         .collect()
 }
 
+fn open_decisions_lock() -> Result<std::fs::File> {
+    let dir = dir()?;
+    crate::storage::ensure_dir(&dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(dir.join("decisions.lock"))?)
+}
+
 pub fn decide(
     id: &str,
     approved: bool,
@@ -73,12 +86,7 @@ pub fn decide(
     message: Option<String>,
     generation: Option<uuid::Uuid>,
 ) -> Result<()> {
-    let guard = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir()?.join("decisions.lock"))?;
+    let guard = open_decisions_lock()?;
     guard.lock()?;
     let mut approval = read(id)?;
     ensure!(
@@ -100,15 +108,10 @@ pub fn decide(
 }
 
 pub fn remove(id: &str) {
-    let (Ok(dir), Ok(path)) = (dir(), path(id)) else {
+    let Ok(path) = path(id) else {
         return;
     };
-    if let Ok(guard) = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join("decisions.lock"))
+    if let Ok(guard) = open_decisions_lock()
         && guard.lock().is_ok()
     {
         let _ = std::fs::remove_file(path);

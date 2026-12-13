@@ -100,12 +100,14 @@ fn command_suggestions_overlay_rect(
     Some(Rect::new(input_area.x, y, input_area.width, height))
 }
 
-/// Whether the command palette is active for the current composer state.
+/// Whether the command/mention palette is active for the current composer state.
 fn command_suggestions_active(app: &dyn TuiState, suggestions: &[(String, &'static str)]) -> bool {
     let mode = composer_mode(app.input(), app.is_remote_mode());
+    let mention_active =
+        app::active_file_mention_before_cursor(app.input(), app.cursor_pos()).is_some();
     !suggestions.is_empty()
         && matches!(mode, ComposerMode::SlashCommand | ComposerMode::Chat)
-        && (matches!(mode, ComposerMode::SlashCommand) || !app.is_processing())
+        && (matches!(mode, ComposerMode::SlashCommand) || mention_active || !app.is_processing())
 }
 
 /// Draw the Ctrl+R reverse prompt-history search overlay. Reuses the
@@ -256,9 +258,13 @@ pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiS
     frame.render_widget(Paragraph::new(lines), rect);
 }
 
-/// Extract the slash-command portion of the typed input that should be matched
-/// against suggestion command tokens for highlighting purposes.
-fn command_suggestion_needle(input: &str) -> Option<String> {
+/// Extract the active slash-command or `@` file/folder mention query that
+/// should be matched against suggestion labels for character highlighting.
+fn command_suggestion_needle(input: &str, cursor_pos: usize) -> Option<String> {
+    if let Some(mention) = app::active_file_mention_before_cursor(input, cursor_pos) {
+        let needle = mention.highlight_needle();
+        return (!needle.is_empty()).then_some(needle);
+    }
     let trimmed = input.trim_start();
     if !trimmed.starts_with('/') {
         return None;
@@ -1002,10 +1008,12 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         return;
     }
     if app.question_active() {
-        let line = Line::styled(
-            "Waiting for your answer",
-            Style::default().fg(accent_color()),
-        );
+        let prompt_label = if app.permission_prompt_active() {
+            "Waiting for permission approval"
+        } else {
+            "Waiting for your answer"
+        };
+        let line = Line::styled(prompt_label, Style::default().fg(accent_color()));
         frame.render_widget(
             Paragraph::new(super::truncate_line_with_ellipsis_to_width(
                 &line,
@@ -1317,7 +1325,10 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         app.is_processing() || has_build_progress,
     );
     let line = if line.width() == 0 && !app.is_processing() && !has_build_progress {
-        Line::styled("Rayu ready enjoy your coding bro", Style::default().fg(dim_color()))
+        Line::styled(
+            "Rayu ready enjoy your coding bro",
+            Style::default().fg(dim_color()),
+        )
     } else {
         line
     };
@@ -1704,6 +1715,313 @@ pub(super) fn draw_notification(frame: &mut Frame, app: &dyn TuiState, area: Rec
     frame.render_widget(Paragraph::new(notification_lines(app, area.width)), area);
 }
 
+fn pop_message_tone_color(tone: &str) -> Color {
+    match tone {
+        "warning" => rayucode_tui_style::theme::warning_color(),
+        "danger" => rayucode_tui_style::theme::error_color(),
+        _ => rayucode_tui_style::theme::brand_color(),
+    }
+}
+
+/// Strip light Markdown syntax into clean single-space plain paragraphs for the
+/// compact inline CLI callout (full details remain readable in `/notifications`).
+pub(crate) fn strip_pop_message_markdown(body: &str) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut in_code_fence = false;
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = if in_code_fence {
+            trimmed.to_string()
+        } else {
+            let line = trimmed
+                .trim_start_matches('#')
+                .trim_start()
+                .trim_start_matches('>')
+                .trim_start();
+            let (bullet_prefix, rest) = if let Some(after) = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .or_else(|| line.strip_prefix("+ "))
+            {
+                ("• ", after)
+            } else {
+                ("", line)
+            };
+            let stripped = strip_inline_markdown_tokens(rest);
+            if stripped.is_empty() {
+                String::new()
+            } else if bullet_prefix.is_empty() {
+                stripped
+            } else {
+                format!("{bullet_prefix}{stripped}")
+            }
+        };
+        if !cleaned.is_empty() {
+            paragraphs.push(cleaned);
+        }
+    }
+    paragraphs
+}
+
+fn strip_inline_markdown_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Skip markdown images ![alt](url) -> alt
+        if chars[i] == '!'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '['
+            && let Some((label, next_i)) = parse_md_link(&chars, i + 1)
+        {
+            out.push_str(&label);
+            i = next_i;
+            continue;
+        }
+        // Convert markdown links [label](url) -> label
+        if chars[i] == '['
+            && let Some((label, next_i)) = parse_md_link(&chars, i)
+        {
+            out.push_str(&label);
+            i = next_i;
+            continue;
+        }
+        // Strip formatting delimiters **, ~~, *, `
+        if chars[i] == '*' || chars[i] == '`' || chars[i] == '~' {
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_md_link(chars: &[char], open_bracket: usize) -> Option<(String, usize)> {
+    let mut j = open_bracket + 1;
+    while j < chars.len() && chars[j] != ']' {
+        j += 1;
+    }
+    if j + 1 >= chars.len() || chars[j + 1] != '(' {
+        return None;
+    }
+    let label: String = chars[open_bracket + 1..j].iter().collect();
+    let mut k = j + 2;
+    while k < chars.len() && chars[k] != ')' {
+        k += 1;
+    }
+    if k >= chars.len() {
+        return None;
+    }
+    Some((label, k + 1))
+}
+
+fn wrap_plain_text(text: &str, max_width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_w = word.width();
+        if current.is_empty() {
+            if word_w <= max_width {
+                current.push_str(word);
+                current_w = word_w;
+            } else {
+                // Hard-split oversized tokens (e.g. long URLs) cleanly by display width.
+                let mut chunk = String::new();
+                let mut chunk_w = 0usize;
+                for ch in word.chars() {
+                    let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if chunk_w + ch_w > max_width && !chunk.is_empty() {
+                        lines.push(std::mem::take(&mut chunk));
+                        chunk_w = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_w += ch_w;
+                }
+                if !chunk.is_empty() {
+                    current = chunk;
+                    current_w = chunk_w;
+                }
+            }
+        } else if current_w + 1 + word_w <= max_width {
+            current.push(' ');
+            current.push_str(word);
+            current_w += 1 + word_w;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+            current_w = word_w;
+            if current_w > max_width {
+                let overflow = std::mem::take(&mut current);
+                current_w = 0;
+                for piece in wrap_plain_text(&overflow, max_width) {
+                    if !current.is_empty() {
+                        lines.push(std::mem::take(&mut current));
+                    }
+                    current_w = piece.width();
+                    current = piece;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn pop_message_callout_lines(app: &dyn TuiState, width: u16) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthStr;
+    let Some(callout) = app.active_pop_message_callout() else {
+        return Vec::new();
+    };
+    if width < 16 {
+        return Vec::new();
+    }
+    let content_width = usize::from(width.saturating_sub(4));
+    let bar_style = Style::default().fg(pop_message_tone_color(&callout.message.tone));
+    let dim_style = Style::default().fg(dim_color());
+    let make_bar = || Span::styled(" ┃ ", bar_style);
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+
+    // Title row (bold primary text + optional queue counter)
+    if let Some(title) = callout
+        .message
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let counter = if callout.total_unseen > 1 {
+            format!("  (1/{})", callout.total_unseen)
+        } else {
+            String::new()
+        };
+        let title_budget = content_width.saturating_sub(counter.width());
+        let title_line = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+            &Line::from(Span::styled(
+                title.to_string(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            title_budget,
+        );
+        let mut spans = vec![make_bar()];
+        spans.extend(title_line.spans);
+        if !counter.is_empty() {
+            spans.push(Span::styled(counter, dim_style));
+        }
+        out.push(Line::from(spans));
+    }
+
+    // Body rows (clean wrapped plain text, capped at 4 lines inline)
+    const MAX_INLINE_BODY_LINES: usize = 4;
+    let mut wrapped_body = Vec::new();
+    for paragraph in strip_pop_message_markdown(&callout.message.body) {
+        wrapped_body.extend(wrap_plain_text(&paragraph, content_width));
+    }
+    let truncated = wrapped_body.len() > MAX_INLINE_BODY_LINES;
+    for (idx, line_text) in wrapped_body
+        .into_iter()
+        .take(MAX_INLINE_BODY_LINES)
+        .enumerate()
+    {
+        let rendered = if truncated && idx == MAX_INLINE_BODY_LINES - 1 {
+            let ellipsized = if line_text.ends_with('…') {
+                line_text
+            } else if line_text.width() < content_width {
+                format!("{line_text}…")
+            } else {
+                let target_w = content_width.saturating_sub(1);
+                let mut prefix = String::new();
+                let mut w = 0usize;
+                for ch in line_text.chars() {
+                    let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if w + cw > target_w {
+                        break;
+                    }
+                    prefix.push(ch);
+                    w += cw;
+                }
+                format!("{}…", prefix.trim_end())
+            };
+            Line::from(vec![make_bar(), Span::raw(ellipsized)])
+        } else {
+            let style = if out.is_empty() && idx == 0 {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![make_bar(), Span::styled(line_text, style)])
+        };
+        out.push(rendered);
+    }
+
+    // Optional CTA link row
+    let has_cta = callout.message.cta_label.is_some() && callout.message.cta_url.is_some();
+    if let (Some(label), Some(url)) = (
+        callout.message.cta_label.as_deref(),
+        callout.message.cta_url.as_deref(),
+    ) {
+        let cta_line = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+            &Line::from(vec![
+                Span::styled(format!("{label}: "), bar_style),
+                Span::styled(url.to_string(), dim_style),
+            ]),
+            content_width,
+        );
+        let mut spans = vec![make_bar()];
+        spans.extend(cta_line.spans);
+        out.push(Line::from(spans));
+    }
+
+    // Footer dismiss hint
+    let hint = if callout.total_unseen > 1 || truncated || has_cta {
+        "esc to dismiss · /notifications for all"
+    } else {
+        "esc to dismiss"
+    };
+    let hint_line = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+        &Line::from(Span::styled(hint, dim_style)),
+        content_width,
+    );
+    let mut hint_spans = vec![make_bar()];
+    hint_spans.extend(hint_line.spans);
+    out.push(Line::from(hint_spans));
+
+    out
+}
+
+pub(super) fn pop_message_callout_height(app: &dyn TuiState, width: u16) -> u16 {
+    pop_message_callout_lines(app, width)
+        .len()
+        .try_into()
+        .unwrap_or(0)
+}
+
+pub(super) fn draw_pop_message_callout(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let lines = pop_message_callout_lines(app, area.width);
+    if !lines.is_empty() {
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
 /// Draw the session status line, pinned directly below the input. Shows the
 /// directory, branch, git status, context usage, access method, provider, and
 /// model, compacting facts step by step as the terminal narrows.
@@ -1752,6 +2070,29 @@ pub(super) fn draw_overscroll_status(
 
     let mut facts_area = area;
     let centered = app.centered_mode();
+    let mode = app.permission_mode();
+    let activity_summary = app.project_activity_summary();
+    let has_return_session = app.has_session_return_target();
+    let activity_badge_width: u16 =
+        rayucode_tui_render::agent_activity::render_activity_footer_badge_tiers(
+            &activity_summary,
+            has_return_session,
+            usize::from(area.width),
+        )
+        .first()
+        .map(|spans| {
+            spans
+                .iter()
+                .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+                .sum::<usize>()
+                .saturating_add(3)
+        })
+        .unwrap_or(0) as u16;
+    let extra_facts_reserve: u16 = if activity_badge_width > 0 {
+        activity_badge_width.saturating_add(if has_return_session { 32 } else { 0 })
+    } else {
+        0
+    };
     let hint = if !app.display_messages().is_empty() {
         crate::tui::keybind::transcript_toggle_key_label().map(|key| format!("{key} details"))
     } else if app.input().is_empty() && !app.is_processing() {
@@ -1764,26 +2105,89 @@ pub(super) fn draw_overscroll_status(
         && !super::secondary_render_active()
         && app.login_input_hint().is_none()
         && app.inline_ui_state().is_none()
-        && let Some(hint) = hint
+        && (hint.is_some() || mode != crate::protocol::PermissionMode::FullManage)
+        && let Some((left_line, left_width)) = footer_left_line(
+            mode,
+            hint.as_deref(),
+            area.width.saturating_sub(extra_facts_reserve),
+        )
     {
-        let hint_width = unicode_width::UnicodeWidthStr::width(hint.as_str()) as u16;
-        if area.width >= hint_width + 40 {
-            frame.render_widget(
-                Paragraph::new(hint).style(Style::default().fg(dim_color())),
-                Rect::new(area.x, area.y, hint_width, 1),
-            );
-            facts_area.x += hint_width + 2;
-            facts_area.width -= hint_width + 2;
-        }
+        frame.render_widget(
+            Paragraph::new(left_line),
+            Rect::new(area.x, area.y, left_width, 1),
+        );
+        facts_area.x += left_width + 2;
+        facts_area.width = facts_area.width.saturating_sub(left_width + 2);
     }
-    let activity_summary = app.project_activity_summary();
-    let has_return_session = app.has_session_return_target();
-    let spans = overscroll_fit_facts_with_activity(
-        &facts,
-        &activity_summary,
-        has_return_session,
-        usize::from(facts_area.width),
-    );
+    let show_centered_mode = centered
+        && !app.is_replay()
+        && !super::secondary_render_active()
+        && app.login_input_hint().is_none()
+        && app.inline_ui_state().is_none()
+        && (hint.is_some() || mode != crate::protocol::PermissionMode::FullManage);
+    let spans = if show_centered_mode {
+        let (mode_label, mode_style) = permission_mode_footer_label(mode);
+        let dim = Style::default().fg(dim_color());
+        let total = usize::from(facts_area.width);
+        let min_facts_reserve = usize::from(extra_facts_reserve).saturating_add(27);
+        let span_width = |list: &[Span<'_>]| -> usize {
+            list.iter()
+                .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+                .sum()
+        };
+        let full_prefix = vec![
+            Span::styled(mode_label, mode_style),
+            Span::styled(" · Shift+Tab", dim),
+        ];
+        let short_prefix = vec![Span::styled(mode_label, mode_style)];
+        if let Some((mut prefix, pw)) = [full_prefix, short_prefix]
+            .into_iter()
+            .map(|prefix| {
+                let width = span_width(&prefix);
+                (prefix, width)
+            })
+            .find(|(_, pw)| pw + 3 + min_facts_reserve <= total)
+        {
+            let fitted = overscroll_fit_facts_with_activity(
+                &facts,
+                &activity_summary,
+                has_return_session,
+                total.saturating_sub(pw + 3),
+            );
+            if !fitted.is_empty() {
+                prefix.push(Span::styled(" · ", dim));
+                prefix.extend(fitted);
+            }
+            prefix
+        } else {
+            let fitted = overscroll_fit_facts_with_activity(
+                &facts,
+                &activity_summary,
+                has_return_session,
+                total,
+            );
+            let facts_width = span_width(&fitted);
+            let sep_w = if facts_width > 0 { 3 } else { 0 };
+            let short = vec![Span::styled(mode_label, mode_style)];
+            if span_width(&short) + sep_w + facts_width <= total {
+                let mut out = short;
+                if !fitted.is_empty() {
+                    out.push(Span::styled(" · ", dim));
+                    out.extend(fitted);
+                }
+                out
+            } else {
+                fitted
+            }
+        }
+    } else {
+        overscroll_fit_facts_with_activity(
+            &facts,
+            &activity_summary,
+            has_return_session,
+            usize::from(facts_area.width),
+        )
+    };
     let alignment = if centered {
         Alignment::Center
     } else {
@@ -1820,9 +2224,8 @@ fn overscroll_fit_facts_with_activity(
         return overscroll_fit_facts(facts, max_width).0;
     }
 
-    let span_width = |spans: &[Span<'static>]| -> usize {
-        spans.iter().map(|s| s.content.width()).sum()
-    };
+    let span_width =
+        |spans: &[Span<'static>]| -> usize { spans.iter().map(|s| s.content.width()).sum() };
     let sep = || Span::styled(" │ ", Style::default().fg(rgb(90, 90, 105)));
     const SEP_W: usize = 3;
 
@@ -2531,47 +2934,243 @@ pub(super) fn composer_input_area(area: Rect, show_rules: bool) -> Rect {
 /// Draw the REPL composer rules outside the editable and selection area.
 /// Returns whether the active model was rendered in the top rule.
 pub(super) fn draw_composer_rules(frame: &mut Frame, app: &dyn TuiState, area: Rect) -> bool {
-    let border = if composer_mode(app.input(), app.is_remote_mode()).is_shell() {
+    let mode = app.permission_mode();
+    let border_color = if composer_mode(app.input(), app.is_remote_mode()).is_shell() {
         shell_mode_color()
     } else {
-        rayucode_tui_style::theme::prompt_border_color()
+        permission_mode_border_color(mode)
     };
-    let border = Style::default().fg(border);
+    let border = Style::default().fg(border_color);
     let width = usize::from(area.width);
     let model = app.provider_model();
-    let top = composer_top_rule(&model, width, border);
-    let model_shown = top.spans.len() > 1;
+    let session_title = app.custom_session_title();
+    let (top, model_shown) = composer_top_rule(&model, session_title.as_deref(), width, border);
     frame.render_widget(top, Rect::new(area.x, area.y, area.width, 1));
     frame.render_widget(
-        Line::from(Span::styled("─".repeat(width), border)),
+        Span::styled("─".repeat(width), border),
         Rect::new(area.x, area.bottom() - 1, area.width, 1),
     );
     model_shown
 }
 
-fn composer_top_rule(model: &str, width: usize, border: Style) -> Line<'static> {
-    let model = model.trim();
-    if width < 8 || model.is_empty() || overscroll_is_placeholder(model) {
-        return Line::from(Span::styled("─".repeat(width), border));
+fn permission_mode_border_color(mode: crate::protocol::PermissionMode) -> Color {
+    match mode {
+        crate::protocol::PermissionMode::Plan => rgb(90, 195, 220),
+        crate::protocol::PermissionMode::Orchestrator => rgb(186, 130, 255),
+        crate::protocol::PermissionMode::AcceptEdits => rgb(110, 210, 140),
+        crate::protocol::PermissionMode::Default | crate::protocol::PermissionMode::FullManage => {
+            rayucode_tui_style::theme::prompt_border_color()
+        }
     }
-    let model = session_facts::pretty_model(model)
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .collect::<String>();
-    let label = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
-        &Line::from(Span::styled(model, Style::default().fg(dim_color()))),
-        width - 5,
+}
+
+fn permission_mode_footer_label(mode: crate::protocol::PermissionMode) -> (&'static str, Style) {
+    match mode {
+        crate::protocol::PermissionMode::FullManage => {
+            ("» Full Manage", Style::default().fg(dim_color()))
+        }
+        crate::protocol::PermissionMode::Plan => {
+            ("⏸ Plan Mode", Style::default().fg(rgb(90, 195, 220)).bold())
+        }
+        crate::protocol::PermissionMode::Default => {
+            ("Ask", Style::default().fg(rgb(255, 193, 7)).bold())
+        }
+        crate::protocol::PermissionMode::AcceptEdits => (
+            "⏵⏵ Auto-edit",
+            Style::default().fg(rgb(110, 210, 140)).bold(),
+        ),
+        crate::protocol::PermissionMode::Orchestrator => (
+            "✦ Orchestrator",
+            Style::default().fg(rgb(186, 130, 255)).bold(),
+        ),
+    }
+}
+
+/// Build the left-aligned footer spans (`<mode> · Shift+Tab · <hint>`) displayed
+/// in the pinned footer row alongside right-aligned session facts.
+fn footer_left_line(
+    mode: crate::protocol::PermissionMode,
+    hint: Option<&str>,
+    total_width: u16,
+) -> Option<(Line<'static>, u16)> {
+    let (mode_label, mode_style) = permission_mode_footer_label(mode);
+    let dim = Style::default().fg(dim_color());
+
+    let mut candidates: Vec<(Line<'static>, u16)> = Vec::with_capacity(4);
+    if let Some(hint_text) = hint {
+        candidates.push((
+            Line::from(vec![
+                Span::styled(mode_label, mode_style),
+                Span::styled(format!(" · Shift+Tab · {hint_text}"), dim),
+            ]),
+            30,
+        ));
+        candidates.push((
+            Line::from(vec![
+                Span::styled(mode_label, mode_style),
+                Span::styled(format!(" · {hint_text}"), dim),
+            ]),
+            30,
+        ));
+    }
+    candidates.push((
+        Line::from(vec![
+            Span::styled(mode_label, mode_style),
+            Span::styled(" · Shift+Tab", dim),
+        ]),
+        28,
+    ));
+    candidates.push((Line::from(Span::styled(mode_label, mode_style)), 27));
+
+    for (line, min_facts_width) in candidates {
+        let line_width = line.width() as u16;
+        if line_width > 0 && total_width >= line_width.saturating_add(min_facts_width) {
+            return Some((line, line_width));
+        }
+    }
+    None
+}
+
+fn sanitize_rule_text(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn composer_session_badge_style() -> Style {
+    Style::default()
+        .fg(accent_color())
+        .add_modifier(Modifier::REVERSED)
+}
+
+/// Build a `" {title} "` pill span fitting within `max_cells` display cells
+/// (including the 1-cell padding on each side). Returns `None` if `max_cells < 3`.
+fn fit_session_badge_span(title: &str, max_cells: usize) -> Option<Span<'static>> {
+    if max_cells < 3 {
+        return None;
+    }
+    let inner_budget = max_cells - 2;
+    let fitted = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+        &Line::from(title.to_string()),
+        inner_budget,
     );
-    if label.width() == 0 {
-        return Line::from(Span::styled("─".repeat(width), border));
+    let inner: String = fitted
+        .spans
+        .into_iter()
+        .map(|s| s.content.into_owned())
+        .collect();
+    if inner.trim().is_empty() {
+        return None;
     }
-    let mut rule = vec![Span::styled(
-        format!("{} ", "─".repeat(width - label.width() - 4)),
-        border,
-    )];
-    rule.extend(label.spans);
-    rule.push(Span::styled(" ──", border));
-    Line::from(rule)
+    Some(Span::styled(
+        format!(" {inner} "),
+        composer_session_badge_style(),
+    ))
+}
+
+fn composer_top_rule(
+    model: &str,
+    session_title: Option<&str>,
+    width: usize,
+    border: Style,
+) -> (Line<'static>, bool) {
+    if width < 8 {
+        return (Line::from(Span::styled("─".repeat(width), border)), false);
+    }
+
+    let model_trimmed = model.trim();
+    let model_clean = if model_trimmed.is_empty() || overscroll_is_placeholder(model_trimmed) {
+        None
+    } else {
+        let cleaned = session_facts::pretty_model(model_trimmed)
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+
+    let title_clean = session_title
+        .map(sanitize_rule_text)
+        .filter(|s| !s.is_empty());
+
+    match (model_clean, title_clean) {
+        (None, None) => (Line::from(Span::styled("─".repeat(width), border)), false),
+        (Some(model_text), None) => {
+            let raw_spans = vec![Span::styled(model_text, Style::default().fg(dim_color()))];
+            let label = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+                &Line::from(raw_spans),
+                width - 5,
+            );
+            if label.width() == 0 {
+                return (Line::from(Span::styled("─".repeat(width), border)), false);
+            }
+            let mut rule = vec![Span::styled(
+                format!("{} ", "─".repeat(width - label.width() - 4)),
+                border,
+            )];
+            rule.extend(label.spans);
+            rule.push(Span::styled(" ──", border));
+            (Line::from(rule), true)
+        }
+        (None, Some(title_text)) => {
+            let max_badge = width.saturating_sub(4);
+            let Some(badge) = fit_session_badge_span(&title_text, max_badge) else {
+                return (Line::from(Span::styled("─".repeat(width), border)), false);
+            };
+            let leading = width.saturating_sub(badge.width() + 3);
+            let mut rule = vec![Span::styled(format!("{} ", "─".repeat(leading)), border)];
+            rule.push(badge);
+            rule.push(Span::styled("──", border));
+            (Line::from(rule), false)
+        }
+        (Some(model_text), Some(title_text)) => {
+            // Mirror the Node CLI top input bar:
+            // `─...─ <dim model> <reversed-badge session-title>──`
+            let max_pair = width.saturating_sub(5);
+            if max_pair < 6 {
+                return composer_top_rule(model, None, width, border);
+            }
+            let model_full = Line::from(Span::styled(model_text, Style::default().fg(dim_color())));
+            let model_full_w = model_full.width();
+            let badge_full_w = Line::from(title_text.as_str()).width() + 2;
+
+            let (model_budget, badge_budget) = if model_full_w + badge_full_w <= max_pair {
+                (model_full_w, badge_full_w)
+            } else {
+                let half = max_pair / 2;
+                let m_budget = model_full_w
+                    .min(half.max(max_pair.saturating_sub(badge_full_w)))
+                    .max(1);
+                let b_budget = max_pair.saturating_sub(m_budget);
+                if b_budget < 3 {
+                    return composer_top_rule(model, None, width, border);
+                }
+                (m_budget, b_budget)
+            };
+
+            let model_label = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+                &model_full,
+                model_budget,
+            );
+            let Some(badge) = fit_session_badge_span(&title_text, badge_budget) else {
+                return composer_top_rule(model, None, width, border);
+            };
+            if model_label.width() == 0 {
+                return composer_top_rule("", Some(&title_text), width, border);
+            }
+            let used = 1 + model_label.width() + 1 + badge.width() + 2;
+            let leading = width.saturating_sub(used);
+            let mut rule = vec![Span::styled(format!("{} ", "─".repeat(leading)), border)];
+            rule.extend(model_label.spans);
+            rule.push(Span::raw(" "));
+            rule.push(badge);
+            rule.push(Span::styled("──", border));
+            (Line::from(rule), true)
+        }
+    }
 }
 
 pub(super) fn draw_input(
@@ -3182,6 +3781,7 @@ fn wrap_input_text_with_ghost<'a>(
         })
         .collect();
     let pasted_ranges = find_pasted_text_tag_ranges(input, pasted_attached);
+    let mention_ranges = app::find_file_mention_char_ranges(input);
     let cursor_char_pos = crate::tui::core::byte_offset_to_char_index(input, cursor_pos);
     let wrapped_segments = wrap_input_segments(input, line_width);
     let mut lines: Vec<Line> = Vec::new();
@@ -3238,6 +3838,8 @@ fn wrap_input_text_with_ghost<'a>(
                     rgb(255, 193, 7)
                 };
                 Style::default().fg(color).bold()
+            } else if mention_ranges.iter().any(|range| range.contains(&position)) {
+                Style::default().fg(rgb(130, 210, 170)).bold()
             } else {
                 Style::default()
             };

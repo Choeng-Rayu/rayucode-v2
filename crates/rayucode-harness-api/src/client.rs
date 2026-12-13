@@ -175,10 +175,21 @@ impl<R: BufRead, W: Write> HarnessClient<R, W> {
 
     /// Perform the version handshake. Must be called first.
     pub fn hello(&mut self, client_name: &str) -> Result<ServerFrame, FrameError> {
+        self.hello_with_product(client_name, None)
+    }
+
+    /// Perform the version handshake declaring a canonical client product
+    /// (`"cli"`, `"vscode"`, or `"desktop"`).
+    pub fn hello_with_product(
+        &mut self,
+        client_name: &str,
+        product: Option<&str>,
+    ) -> Result<ServerFrame, FrameError> {
         self.send(ApiRequest::Hello {
             min_version: API_VERSION_MAJOR,
             max_version: API_VERSION_MAJOR,
             client: client_name.to_string(),
+            product: product.map(str::to_string),
             supports_user_response: false,
             supports_user_questions: false,
             supports_permissions: false,

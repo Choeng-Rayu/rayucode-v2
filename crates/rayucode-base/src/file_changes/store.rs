@@ -169,8 +169,9 @@ fn store_blob(session_dir: &Path, bytes: &[u8]) -> Result<String> {
     if let Err(err) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
         if !target.exists() {
-            return Err(err)
-                .with_context(|| format!("failed to persist file-change blob {}", target.display()));
+            return Err(err).with_context(|| {
+                format!("failed to persist file-change blob {}", target.display())
+            });
         }
     }
     Ok(hash)
@@ -496,7 +497,11 @@ fn build_edit_step(
     }
 }
 
-fn recompute_entry_diff(session_dir: &Path, entry: &mut TrackedFileEntry, after_bytes: Option<&[u8]>) {
+fn recompute_entry_diff(
+    session_dir: &Path,
+    entry: &mut TrackedFileEntry,
+    after_bytes: Option<&[u8]>,
+) {
     if entry.is_binary || !entry.undoable {
         entry.additions = 0;
         entry.deletions = 0;
@@ -641,9 +646,7 @@ pub fn record_mutation(record: FileMutationRecord<'_>) -> Result<FileChangesSnap
         let display_path = compute_display_path(&canon_path, record.working_dir);
 
         let canon_old = record.old_path.map(normalize_path);
-        let canon_old_str = canon_old
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string());
+        let canon_old_str = canon_old.as_ref().map(|p| p.to_string_lossy().to_string());
         let old_display_path = canon_old
             .as_ref()
             .map(|p| compute_display_path(p, record.working_dir));
@@ -675,9 +678,12 @@ pub fn record_mutation(record: FileMutationRecord<'_>) -> Result<FileChangesSnap
         } else {
             None
         };
-        let after_mode = record
-            .after_mode
-            .or_else(|| record.after_existed.then(|| read_unix_mode(&canon_path)).flatten());
+        let after_mode = record.after_mode.or_else(|| {
+            record
+                .after_existed
+                .then(|| read_unix_mode(&canon_path))
+                .flatten()
+        });
 
         let step = build_edit_step(
             turn_id,
@@ -799,8 +805,7 @@ pub fn record_mutation(record: FileMutationRecord<'_>) -> Result<FileChangesSnap
             None
         };
 
-        let undoable = !step_over_cap
-            && (!record.before_existed || baseline_blob_sha256.is_some());
+        let undoable = !step_over_cap && (!record.before_existed || baseline_blob_sha256.is_some());
         let kind = classify_kind(
             record.before_existed,
             record.after_existed,
@@ -1013,8 +1018,7 @@ fn write_restored_bytes(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create parent dir {}", parent.display()))?;
     }
-    std::fs::write(path, bytes)
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    std::fs::write(path, bytes).with_context(|| format!("failed to write {}", path.display()))?;
     apply_unix_mode(path, mode);
     Ok(())
 }
@@ -1048,10 +1052,9 @@ fn undo_single_entry(
             entry.updated_at_ms = now_ms();
             return Ok(());
         }
-        let disk_hash = disk_sha256(current_path)
-            .map_err(|e| make_conflict(entry, e.to_string()))?;
-        if !force
-            && (disk_hash != entry.expected_post_sha256 || entry.has_interleaved_manual_edits)
+        let disk_hash =
+            disk_sha256(current_path).map_err(|e| make_conflict(entry, e.to_string()))?;
+        if !force && (disk_hash != entry.expected_post_sha256 || entry.has_interleaved_manual_edits)
         {
             return Err(make_conflict(
                 entry,
@@ -1066,9 +1069,10 @@ fn undo_single_entry(
     }
 
     // Baseline existed — load baseline bytes.
-    let baseline_hash = entry.baseline_blob_sha256.as_deref().ok_or_else(|| {
-        make_conflict(entry, "Baseline snapshot blob is missing for this file")
-    })?;
+    let baseline_hash = entry
+        .baseline_blob_sha256
+        .as_deref()
+        .ok_or_else(|| make_conflict(entry, "Baseline snapshot blob is missing for this file"))?;
     let baseline_bytes = load_blob(session_dir, baseline_hash)
         .map_err(|e| make_conflict(entry, format!("Failed to load baseline snapshot: {e}")))?;
 
@@ -1100,8 +1104,7 @@ fn undo_single_entry(
         };
         let disk_hash = disk_bytes.as_deref().map(sha256_hex);
 
-        if force
-            || (disk_hash == entry.expected_post_sha256 && !entry.has_interleaved_manual_edits)
+        if force || (disk_hash == entry.expected_post_sha256 && !entry.has_interleaved_manual_edits)
         {
             write_restored_bytes(old_path, &baseline_bytes, entry.baseline_mode)
                 .map_err(|e| make_conflict(entry, e.to_string()))?;
@@ -1269,7 +1272,10 @@ fn redo_single_entry(
             let old_path = Path::new(old_path_str);
             if old_path != current_path && old_path.exists() {
                 std::fs::remove_file(old_path).map_err(|e| {
-                    make_conflict(entry, format!("Failed to remove original path on redo: {e}"))
+                    make_conflict(
+                        entry,
+                        format!("Failed to remove original path on redo: {e}"),
+                    )
                 })?;
             }
         }

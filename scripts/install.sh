@@ -492,6 +492,10 @@ termux_patched_elf=0
 if [ "$IS_TERMUX" = true ] && [ "$IS_WINDOWS" = false ]; then
   termux_prefix="${PREFIX:-/data/data/com.termux/files/usr}"
   termux_glibc_dir="$termux_prefix/glibc/lib"
+  termux_glibc_repo_present=0
+  if [ -f "$termux_prefix/etc/apt/sources.list.d/glibc.list" ] || [ -f "$termux_prefix/etc/apt/sources.list.d/glibc.sources" ]; then
+    termux_glibc_repo_present=1
+  fi
   case "$ARCH" in
     aarch64|arm64) termux_glibc_linker="$termux_glibc_dir/ld-linux-aarch64.so.1" ;;
     x86_64)        termux_glibc_linker="$termux_glibc_dir/ld-linux-x86-64.so.2" ;;
@@ -500,25 +504,81 @@ if [ "$IS_TERMUX" = true ] && [ "$IS_WINDOWS" = false ]; then
     if [ "${RAYU_TERMUX_SKIP_PKG:-0}" != "1" ] && command -v pkg >/dev/null 2>&1; then
       if [ ! -x "$termux_glibc_linker" ] || [ ! -f "$termux_glibc_dir/libgcc_s.so.1" ] || ! command -v patchelf >/dev/null 2>&1; then
         info "Termux detected: installing glibc runtime (glibc-repo, glibc, gcc-libs-glibc, patchelf)..."
-        DEBIAN_FRONTEND=noninteractive pkg install -y glibc-repo </dev/null >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive pkg install -y glibc gcc-libs-glibc patchelf </dev/null || true
+        if [ "${TERMUX_APP_PACKAGE_MANAGER:-}" = "pacman" ] && command -v pacman >/dev/null 2>&1; then
+          pacman -Sy --noconfirm --needed glibc-repo </dev/null || true
+          pacman -Sy --noconfirm --needed glibc gcc-libs-glibc patchelf </dev/null || true
+        else
+          termux_repo_log=""
+          if [ "$termux_glibc_repo_present" -eq 0 ]; then
+            if ! termux_repo_log="$(DEBIAN_FRONTEND=noninteractive pkg install -y glibc-repo </dev/null 2>&1)"; then
+              # Stale package lists can prevent finding glibc-repo on first run; refresh and retry once.
+              DEBIAN_FRONTEND=noninteractive pkg update -y </dev/null >/dev/null 2>&1 || true
+              termux_repo_log="$(DEBIAN_FRONTEND=noninteractive pkg install -y glibc-repo </dev/null 2>&1 || true)"
+            fi
+          fi
+          if [ -f "$termux_prefix/etc/apt/sources.list.d/glibc.list" ] || [ -f "$termux_prefix/etc/apt/sources.list.d/glibc.sources" ]; then
+            termux_glibc_repo_present=1
+            # Termux `pkg install` skips `apt update` for 20 minutes after pkgcache.bin
+            # was touched, so installing `glibc-repo` immediately followed by
+            # `pkg install glibc` misses the newly added glibc.list index unless we
+            # explicitly refresh APT lists here.
+            if command -v apt-get >/dev/null 2>&1; then
+              if ! termux_update_log="$(DEBIAN_FRONTEND=noninteractive apt-get update </dev/null 2>&1)"; then
+                warn "Termux apt-get update reported an error: $(printf '%s' "$termux_update_log" | tail -n 3 | tr '\n' ' ')"
+              fi
+              DEBIAN_FRONTEND=noninteractive apt-get install -y \
+                -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                glibc gcc-libs-glibc patchelf </dev/null || true
+              # If patchelf failed to resolve from the main mirror, still install
+              # glibc + gcc-libs-glibc so the ld-linux wrapper fallback works.
+              if [ ! -x "$termux_glibc_linker" ]; then
+                DEBIAN_FRONTEND=noninteractive apt-get install -y \
+                  -o Dpkg::Options::="--force-confdef" \
+                  -o Dpkg::Options::="--force-confold" \
+                  glibc gcc-libs-glibc </dev/null || true
+              fi
+            else
+              DEBIAN_FRONTEND=noninteractive pkg update -y </dev/null || true
+              DEBIAN_FRONTEND=noninteractive pkg install -y glibc gcc-libs-glibc patchelf </dev/null || true
+            fi
+          else
+            if [ -n "$termux_repo_log" ]; then
+              warn "Could not install Termux glibc-repo: $(printf '%s' "$termux_repo_log" | tail -n 3 | tr '\n' ' ')"
+            fi
+            warn "Termux glibc-repo source list ($termux_prefix/etc/apt/sources.list.d/glibc.list) is missing. If you installed Termux from Google Play Store, switch to F-Droid or GitHub Releases (https://github.com/termux/termux-app/releases)."
+          fi
+        fi
       fi
     fi
 
     if [ ! -x "$termux_glibc_linker" ]; then
+      if [ "$termux_glibc_repo_present" -eq 0 ] && [ "${TERMUX_APP_PACKAGE_MANAGER:-}" != "pacman" ]; then
+        err "Termux requires the glibc dynamic linker ($termux_glibc_linker) to run RayuCode binaries (Android Bionic cannot load glibc binaries directly).
+  glibc-repo could not be installed from your current Termux repositories.
+  Note: The Google Play Store build of Termux is deprecated and lacks glibc-repo; install Termux from F-Droid or https://github.com/termux/termux-app/releases.
+  On official Termux, run:
+    pkg update && pkg install -y glibc-repo && apt update && pkg install -y glibc gcc-libs-glibc patchelf
+  Then re-run:
+    curl -fsSL https://rayucode.com/install | bash"
+      fi
       err "Termux requires the glibc dynamic linker ($termux_glibc_linker) to run RayuCode binaries (Android Bionic cannot load glibc binaries directly).
   Run:
-    pkg install -y glibc-repo && pkg install -y glibc gcc-libs-glibc patchelf
+    pkg install -y glibc-repo && apt update && pkg install -y glibc gcc-libs-glibc patchelf
   Then re-run:
     curl -fsSL https://rayucode.com/install | bash"
     fi
 
     if [ ! -f "$termux_glibc_dir/libgcc_s.so.1" ]; then
-      warn "Termux glibc library libgcc_s.so.1 was not found in $termux_glibc_dir. If rayu fails to start, run: pkg install -y gcc-libs-glibc"
+      warn "Termux glibc library libgcc_s.so.1 was not found in $termux_glibc_dir. If rayu fails to start, run: apt update && pkg install -y gcc-libs-glibc"
     fi
 
+    termux_elf_target="$dest_version_dir/$bin_name"
+    if [ -f "$dest_version_dir/$bin_name.bin" ]; then
+      termux_elf_target="$dest_version_dir/$bin_name.bin"
+    fi
     if command -v patchelf >/dev/null 2>&1; then
-      patchelf --set-interpreter "$termux_glibc_linker" --set-rpath "$termux_glibc_dir" "$dest_version_dir/$bin_name" \
+      patchelf --set-interpreter "$termux_glibc_linker" --set-rpath "$termux_glibc_dir" "$termux_elf_target" \
         || err "Failed to patch rayu ELF interpreter/rpath for Termux glibc"
       termux_patched_elf=1
       info "Patched Termux glibc ELF interpreter & rpath: $termux_glibc_linker"
@@ -567,7 +627,7 @@ fi
 if [ "$IS_TERMUX" = true ] && [ "$IS_WINDOWS" = false ]; then
   if ! "$launcher_path" --version </dev/null >/dev/null 2>&1; then
     err "Installed rayu binary failed to start on Termux. Ensure glibc packages are installed:
-  pkg install -y glibc-repo && pkg install -y glibc gcc-libs-glibc patchelf
+  pkg install -y glibc-repo && apt update && pkg install -y glibc gcc-libs-glibc patchelf
 Then re-run:
   curl -fsSL https://rayucode.com/install | bash"
   fi

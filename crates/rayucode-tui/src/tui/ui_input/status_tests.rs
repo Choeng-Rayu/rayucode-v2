@@ -5,19 +5,106 @@ use ratatui::style::Modifier;
 fn repl_composer_rule_fits_the_model_in_display_cells() {
     let model = "local/模型名稱很長";
     for width in 0..=40 {
-        let rule = composer_top_rule(model, width, Style::default());
+        let (rule, _) = composer_top_rule(model, None, width, Style::default());
         assert_eq!(rule.width(), width, "{rule}");
         assert!(!rule.to_string().contains('\n'));
     }
     assert!(
-        composer_top_rule(model, 12, Style::default())
+        composer_top_rule(model, None, 12, Style::default())
+            .0
             .to_string()
             .contains('…')
     );
     assert_eq!(
-        composer_top_rule("connecting…", 12, Style::default()).to_string(),
+        composer_top_rule("connecting…", None, 12, Style::default())
+            .0
+            .to_string(),
         "─".repeat(12)
     );
+}
+
+#[test]
+fn repl_composer_top_rule_displays_renamed_session_beside_model_and_fits_all_widths() {
+    let model = "claude-sonnet-4-5";
+    let title = "Release planning";
+    let (rule, model_shown) = composer_top_rule(model, Some(title), 72, Style::default());
+    assert!(model_shown);
+    assert_eq!(rule.width(), 72, "{rule}");
+    let rendered = rule.to_string();
+    assert!(rendered.starts_with('─'), "{rendered:?}");
+    assert!(rendered.contains("Sonnet 4.5"), "{rendered:?}");
+    assert!(rendered.contains(" Release planning "), "{rendered:?}");
+    assert!(rendered.ends_with(" ──"), "{rendered:?}");
+    assert!(
+        rule.spans
+            .iter()
+            .any(|s| s.content.contains("Release planning")
+                && s.style.add_modifier.contains(Modifier::REVERSED)),
+        "renamed session badge should stand out with reversed highlight"
+    );
+
+    // Placeholder model still shows the renamed session badge without claiming model_shown.
+    let (connecting_rule, connecting_model_shown) =
+        composer_top_rule("connecting…", Some(title), 40, Style::default());
+    assert!(!connecting_model_shown);
+    assert_eq!(connecting_rule.width(), 40);
+    assert!(connecting_rule.to_string().contains(" Release planning "));
+
+    // Unicode + control chars fit every terminal width without panicking or overflowing.
+    let cjk_title = "修復\n認證\t流程很長的名字";
+    for width in 0..=80 {
+        let (rule, _) =
+            composer_top_rule("local/模型名稱", Some(cjk_title), width, Style::default());
+        assert_eq!(rule.width(), width, "width={width}: {rule}");
+        assert!(!rule.to_string().contains('\n'));
+    }
+}
+
+#[test]
+fn footer_left_line_shows_mode_shift_tab_and_details_hint_and_compacts_cleanly() {
+    use crate::protocol::PermissionMode;
+    for (mode, expected) in [
+        (PermissionMode::FullManage, "Full Manage"),
+        (PermissionMode::Plan, "Plan Mode"),
+        (PermissionMode::Default, "Ask"),
+        (PermissionMode::AcceptEdits, "Auto-edit"),
+        (PermissionMode::Orchestrator, "Orchestrator"),
+    ] {
+        let (line, line_width) = footer_left_line(mode, Some("Ctrl+O details"), 100)
+            .expect("wide footer fits full line");
+        assert_eq!(line.width(), usize::from(line_width));
+        let rendered = line.to_string();
+        assert!(
+            rendered
+                .chars()
+                .all(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) <= 1),
+            "footer mode label should use single-cell glyphs without wide emoji gaps: {rendered:?}"
+        );
+        assert!(
+            rendered.contains(expected)
+                && rendered.contains("Shift+Tab")
+                && rendered.contains("Ctrl+O details"),
+            "expected {expected:?}, Shift+Tab, and Ctrl+O details in footer: {rendered:?}"
+        );
+    }
+
+    // Medium width compacts gracefully while still showing mode and hint.
+    let (medium, _) =
+        footer_left_line(PermissionMode::FullManage, Some("Ctrl+O details"), 60).unwrap();
+    let medium_text = medium.to_string();
+    assert!(medium_text.contains("Full Manage"), "{medium_text:?}");
+    assert!(medium_text.contains("Ctrl+O details"), "{medium_text:?}");
+
+    // Every width leaves room for right-aligned facts or returns None when ultra-narrow.
+    for width in 0..=120u16 {
+        if let Some((line, line_width)) =
+            footer_left_line(PermissionMode::Orchestrator, Some("Ctrl+O details"), width)
+        {
+            assert_eq!(line.width(), usize::from(line_width));
+            assert!(line_width + 27 <= width, "width={width}, left={line_width}");
+        }
+    }
+    assert!(footer_left_line(PermissionMode::Orchestrator, Some("Ctrl+O details"), 12).is_none());
 }
 
 #[test]
@@ -1016,9 +1103,12 @@ fn pasted_text_pills_warn_when_unbacked_and_ignore_malformed_tags() {
     assert_eq!(unbacked_span.style.fg, Some(rgb(255, 193, 7)));
 
     // Malformed tags remain plain unstyled text.
-    assert!(lines[0].spans.iter().any(|s| {
-        s.content.contains("[Pasted text #]") && s.style == Style::default()
-    }));
+    assert!(
+        lines[0]
+            .spans
+            .iter()
+            .any(|s| { s.content.contains("[Pasted text #]") && s.style == Style::default() })
+    );
 }
 
 #[test]

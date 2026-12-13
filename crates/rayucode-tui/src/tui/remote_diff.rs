@@ -51,9 +51,12 @@ impl RemoteDiffTracker {
         if show_diffs_enabled()
             && matches!(
                 crate::tui::ui::tools_ui::canonical_tool_name(name),
-                "edit" | "write" | "multiedit"
+                "edit" | "write" | "multiedit" | "notebook_edit"
             )
-            && let Some(file_path) = input.get("file_path").and_then(|v| v.as_str())
+            && let Some(file_path) = input
+                .get("file_path")
+                .or_else(|| input.get("notebook_path"))
+                .and_then(|v| v.as_str())
         {
             let resolved = resolve_diff_path(file_path);
             let original = std::fs::read_to_string(&resolved).unwrap_or_default();

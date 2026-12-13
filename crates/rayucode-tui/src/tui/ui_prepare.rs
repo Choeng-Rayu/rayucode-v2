@@ -2,9 +2,17 @@
 mod assistant_aux;
 use assistant_aux::*;
 
-use super::messages::{render_compact_tool_message, render_expanded_tool_message};
+use super::messages::{render_compact_tool_message_with_links, render_expanded_tool_message};
 use super::*;
 use crate::tui::ui::{self, WrappedLineMap};
+use rayucode_tui_messages::{PreparedFileLink, PreparedToolToggle};
+
+fn resolve_working_dir(app: &dyn TuiState) -> Option<std::path::PathBuf> {
+    app.working_dir()
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::current_dir().ok())
+}
 
 /// Auxiliary render data for an assistant message that is otherwise recomputed
 /// by re-parsing markdown on every body rebuild. Building the body misses its
@@ -164,10 +172,12 @@ fn todo_change_lines(
     if tools_ui::canonical_tool_name(&tc.name) != "todo" {
         return Vec::new();
     }
-    let Some(next) = super::todo_changes::todos_from_tool_input(tc) else {
+    let prev = super::todo_changes::previous_todos(messages, abs_idx);
+    let Some(next) = super::todo_changes::todos_from_tool_input(tc)
+        .or_else(|| super::todo_changes::apply_display_patch(prev.as_deref(), tc))
+    else {
         return Vec::new();
     };
-    let prev = super::todo_changes::previous_todos(messages, abs_idx);
     super::todo_changes::render_todo_change_lines(prev.as_deref(), &next, width)
 }
 
@@ -250,6 +260,8 @@ fn empty_prepared_messages() -> PreparedMessages {
         image_regions: Vec::new(),
         edit_tool_ranges: Vec::new(),
         copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
         message_boundaries: Vec::new(),
         mermaid_pending_epoch: None,
     }
@@ -466,7 +478,22 @@ fn prepare_active_batch_progress(
         if app.centered_mode() {
             super::left_pad_lines_to_block_width(&mut lines, width, block_width);
         }
-        return wrap_lines_with_map(lines, &[], &[], &[], &[], &[], width, &[], &[], &[]);
+        return wrap_lines_with_map(
+            lines,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            width,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+        );
     }
     let Some(progress) = active_batch_progress(app) else {
         return empty_prepared_messages();
@@ -568,7 +595,22 @@ fn prepare_active_batch_progress(
         super::left_pad_lines_to_block_width(&mut lines, width, block_width);
     }
 
-    wrap_lines_with_map(lines, &[], &[], &[], &[], &[], width, &[], &[], &[])
+    wrap_lines_with_map(
+        lines,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        width,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+        &[],
+    )
 }
 
 pub(super) fn prepare_messages(
@@ -884,6 +926,8 @@ fn prepare_messages_inner(
             image_regions: Vec::new(),
             edit_tool_ranges: Vec::new(),
             copy_targets: Vec::new(),
+            file_links: Vec::new(),
+            tool_toggles: Vec::new(),
             message_boundaries: Vec::new(),
             mermaid_pending_epoch: None,
         });
@@ -919,6 +963,8 @@ fn prepare_messages_inner(
             image_regions: Vec::new(),
             edit_tool_ranges: Vec::new(),
             copy_targets: Vec::new(),
+            file_links: Vec::new(),
+            tool_toggles: Vec::new(),
             message_boundaries: Vec::new(),
             mermaid_pending_epoch: None,
         })
@@ -999,6 +1045,8 @@ fn prepare_todo_blockers(app: &dyn TuiState, width: u16, prefix_blank: bool) -> 
         image_regions: Vec::new(),
         edit_tool_ranges: Vec::new(),
         copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
         message_boundaries: Vec::new(),
         mermaid_pending_epoch: None,
     }
@@ -1363,6 +1411,7 @@ struct BodyRenderCtx<'a> {
     inline_images_visible: bool,
     messages: &'a [DisplayMessage],
     swarm_members: Vec<crate::protocol::SwarmMemberStatus>,
+    working_dir: Option<std::path::PathBuf>,
 }
 
 /// Render saved history through the live dispatcher and wrapping pipeline.
@@ -1440,6 +1489,7 @@ fn prepare_history_preview_bounded(
             inline_images_visible: false,
             messages,
             swarm_members: Vec::new(),
+            working_dir: None,
         };
         let mut acc = BodyAcc::default();
         for (idx, msg) in messages.iter().enumerate() {
@@ -1460,6 +1510,10 @@ fn prepare_history_preview_bounded(
             width,
             &acc.edit_tool_line_ranges,
             &acc.copy_targets,
+            &acc.file_links,
+            &acc.tool_toggles,
+            &acc.assistant_line_ranges,
+            ctx.working_dir.as_deref(),
             &acc.segments,
         ))
     })
@@ -1483,6 +1537,9 @@ struct BodyAcc {
     user_prompt_texts: Vec<String>,
     edit_tool_line_ranges: Vec<(usize, String, usize, usize, bool)>,
     copy_targets: Vec<RawCopyTarget>,
+    file_links: Vec<PreparedFileLink>,
+    tool_toggles: Vec<PreparedToolToggle>,
+    assistant_line_ranges: Vec<std::ops::Range<usize>>,
     /// One entry per rendered message, in order: `(msg_hash, lines_len_after,
     /// raw_len_after, user_prompt_len_after)`. `lines_len_after` counts any
     /// separator blank pushed at the start of that message, so truncating the
@@ -1610,6 +1667,7 @@ fn render_message_into(
             }
         }
         "assistant" => {
+            let assistant_start_line = acc.lines.len();
             let content_width = width.saturating_sub(4);
             let cached =
                 get_cached_message_lines(msg, content_width, diff_mode, render_assistant_message);
@@ -1673,6 +1731,10 @@ fn render_message_into(
                     ));
                 }
             }
+            if acc.lines.len() > assistant_start_line {
+                acc.assistant_line_ranges
+                    .push(assistant_start_line..acc.lines.len());
+            }
         }
         "meta" => {
             let raw_line = acc.raw_plain_lines.len();
@@ -1720,12 +1782,24 @@ fn render_message_into(
                     raw,
                 )
             } else {
-                get_cached_message_lines(
+                let tool_key = tools_ui::tool_expand_key(msg);
+                let tool_expanded = ctx.app.is_some_and(|app| app.is_tool_expanded(&tool_key));
+                let rendered = render_compact_tool_message_with_links(
                     msg,
                     width,
-                    crate::config::DiffDisplayMode::Off,
-                    render_compact_tool_message,
-                )
+                    diff_mode,
+                    tool_expanded,
+                    ctx.working_dir.as_deref(),
+                );
+                for mut link in rendered.file_links {
+                    link.abs_line += tool_start_line;
+                    acc.file_links.push(link);
+                }
+                for mut toggle in rendered.tool_toggles {
+                    toggle.abs_line += tool_start_line;
+                    acc.tool_toggles.push(toggle);
+                }
+                rendered.lines
             };
             let copy_target = tool_message_copy_target(msg, cached.len()).or_else(|| {
                 if expanded_tools {
@@ -1763,28 +1837,8 @@ fn render_message_into(
             if let Some(ref tc) = msg.tool_data {
                 let is_edit_tool = tools_ui::is_edit_tool_name(&tc.name);
                 if is_edit_tool {
-                    let file_path = tc
-                        .input
-                        .get("file_path")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            tc.input
-                                .get("patch_text")
-                                .and_then(|v| v.as_str())
-                                .and_then(|patch_text| {
-                                    match tools_ui::edit_render_name(&tc.name, &tc.input) {
-                                        "apply_patch" => {
-                                            tools_ui::extract_apply_patch_primary_file(patch_text)
-                                        }
-                                        "patch" => {
-                                            tools_ui::extract_unified_patch_primary_file(patch_text)
-                                        }
-                                        _ => None,
-                                    }
-                                })
-                        })
-                        .unwrap_or_else(|| "unknown".to_string());
+                    let file_path =
+                        tools_ui::edit_tool_file_path(tc).unwrap_or_else(|| "unknown".to_string());
                     let expandable =
                         !expanded_tools && messages::edit_tool_has_inline_diff(tc, &msg.content);
                     acc.edit_tool_line_ranges.push((
@@ -2041,6 +2095,7 @@ pub(super) fn prepare_body_incremental(
         inline_images_visible: app.inline_images_visible(),
         messages,
         swarm_members: app.swarm_members_for_transcript(),
+        working_dir: resolve_working_dir(app),
     };
 
     let mut acc = BodyAcc {
@@ -2064,6 +2119,10 @@ pub(super) fn prepare_body_incremental(
         width,
         &acc.edit_tool_line_ranges,
         &acc.copy_targets,
+        &acc.file_links,
+        &acc.tool_toggles,
+        &acc.assistant_line_ranges,
+        ctx.working_dir.as_deref(),
         &acc.segments,
     );
 
@@ -2159,6 +2218,26 @@ pub(super) fn prepare_body_incremental(
                 ..target
             }),
     );
+    prepared.file_links.extend(
+        new_wrapped
+            .file_links
+            .into_iter()
+            .map(|link| PreparedFileLink {
+                abs_line: link.abs_line + prev_len,
+                ..link
+            }),
+    );
+    prepared
+        .tool_toggles
+        .extend(
+            new_wrapped
+                .tool_toggles
+                .into_iter()
+                .map(|toggle| PreparedToolToggle {
+                    abs_line: toggle.abs_line + prev_len,
+                    ..toggle
+                }),
+        );
     prepared
         .message_boundaries
         .extend(
@@ -2223,6 +2302,8 @@ pub(super) fn truncate_prepared_to_boundary(prepared: &mut PreparedMessages, kee
         .edit_tool_ranges
         .retain(|r| r.start_line < wrapped_len);
     prepared.copy_targets.retain(|t| t.start_line < wrapped_len);
+    prepared.file_links.retain(|l| l.abs_line < wrapped_len);
+    prepared.tool_toggles.retain(|t| t.abs_line < wrapped_len);
 
     // The pending-mermaid placeholder may have lived in the dropped tail;
     // recompute so a stale-positive stamp cannot force rebuilds forever.
@@ -2368,6 +2449,7 @@ pub(super) fn prepare_body_prepended(
         inline_images_visible: app.inline_images_visible(),
         messages,
         swarm_members: app.swarm_members_for_transcript(),
+        working_dir: resolve_working_dir(app),
     };
 
     // The head sits at the very top of the transcript, so it starts with the
@@ -2387,6 +2469,10 @@ pub(super) fn prepare_body_prepended(
         width,
         &acc.edit_tool_line_ranges,
         &acc.copy_targets,
+        &acc.file_links,
+        &acc.tool_toggles,
+        &acc.assistant_line_ranges,
+        ctx.working_dir.as_deref(),
         &acc.segments,
     );
 
@@ -2528,6 +2614,36 @@ pub(super) fn prepare_body_prepended(
     }
 
     {
+        let mut links = head.file_links;
+        links.extend(
+            prepared
+                .file_links
+                .iter()
+                .filter(|link| link.abs_line >= cut_wrapped)
+                .map(|link| PreparedFileLink {
+                    abs_line: shift_wrapped(link.abs_line),
+                    ..link.clone()
+                }),
+        );
+        prepared.file_links = links;
+    }
+
+    {
+        let mut toggles = head.tool_toggles;
+        toggles.extend(
+            prepared
+                .tool_toggles
+                .iter()
+                .filter(|toggle| toggle.abs_line >= cut_wrapped)
+                .map(|toggle| PreparedToolToggle {
+                    abs_line: shift_wrapped(toggle.abs_line),
+                    ..toggle.clone()
+                }),
+        );
+        prepared.tool_toggles = toggles;
+    }
+
+    {
         let mut boundaries = head.message_boundaries;
         boundaries.extend(prepared.message_boundaries[drop_msgs..].iter().map(|b| {
             MessageBoundary {
@@ -2644,6 +2760,11 @@ fn prepare_streaming_cached(
     }
 
     let mut prepared = wrap_lines(lines, &[], &[], &[], width);
+    if let Some(dir) = resolve_working_dir(app) {
+        let links =
+            crate::tui::ui_file_links::linkify_rendered_lines(&mut prepared.wrapped_lines, &dir);
+        prepared.file_links = links;
+    }
     stamp_mermaid_pending(&mut prepared, mermaid_epoch_before);
     prepared
 }
@@ -2678,6 +2799,7 @@ pub(super) fn prepare_body(
         inline_images_visible: app.inline_images_visible(),
         messages,
         swarm_members: app.swarm_members_for_transcript(),
+        working_dir: resolve_working_dir(app),
     };
     let ctx_ms = images_start.elapsed().as_millis() - images_ms;
 
@@ -2744,6 +2866,10 @@ pub(super) fn prepare_body(
         width,
         &acc.edit_tool_line_ranges,
         &acc.copy_targets,
+        &acc.file_links,
+        &acc.tool_toggles,
+        &acc.assistant_line_ranges,
+        ctx.working_dir.as_deref(),
         &acc.segments,
     );
     let wrap_ms = wrap_start.elapsed().as_millis();
@@ -2873,6 +2999,8 @@ fn wrap_lines(
         image_regions,
         edit_tool_ranges: Vec::new(),
         copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
         message_boundaries: Vec::new(),
         mermaid_pending_epoch: None,
     }
@@ -2902,6 +3030,10 @@ fn wrap_lines_with_map(
     width: u16,
     edit_ranges: &[(usize, String, usize, usize, bool)],
     copy_ranges: &[RawCopyTarget],
+    raw_file_links: &[PreparedFileLink],
+    raw_tool_toggles: &[PreparedToolToggle],
+    assistant_line_ranges: &[std::ops::Range<usize>],
+    working_dir: Option<&std::path::Path>,
     segments: &[(u64, usize, usize, usize)],
 ) -> PreparedMessages {
     let full_width = width.saturating_sub(1) as usize;
@@ -3028,6 +3160,54 @@ fn wrap_lines_with_map(
         });
     }
 
+    let mut file_links: Vec<PreparedFileLink> = raw_file_links
+        .iter()
+        .filter_map(|link| {
+            let abs_line = raw_to_wrapped.get(link.abs_line).copied()?;
+            Some(PreparedFileLink {
+                abs_line,
+                col_start: link.col_start,
+                col_width: link.col_width,
+                path: link.path.clone(),
+                line_number: link.line_number,
+            })
+        })
+        .collect();
+
+    let tool_toggles: Vec<PreparedToolToggle> = raw_tool_toggles
+        .iter()
+        .filter_map(|toggle| {
+            let abs_line = raw_to_wrapped.get(toggle.abs_line).copied()?;
+            Some(PreparedToolToggle {
+                abs_line,
+                col_start: toggle.col_start,
+                col_width: toggle.col_width,
+                tool_key: toggle.tool_key.clone(),
+            })
+        })
+        .collect();
+
+    if let Some(dir) = working_dir {
+        for range in assistant_line_ranges {
+            let w_start = raw_to_wrapped.get(range.start).copied().unwrap_or(0);
+            let w_end = raw_to_wrapped
+                .get(range.end)
+                .copied()
+                .unwrap_or(wrapped_lines.len())
+                .min(wrapped_lines.len());
+            if w_start < w_end {
+                let mut found = crate::tui::ui_file_links::linkify_rendered_lines(
+                    &mut wrapped_lines[w_start..w_end],
+                    dir,
+                );
+                for link in &mut found {
+                    link.abs_line += w_start;
+                }
+                file_links.extend(found);
+            }
+        }
+    }
+
     shrink_wrapped_lines(&mut wrapped_lines);
     let wrapped_plain_lines = Arc::new(wrapped_lines.iter().map(ui::line_plain_text).collect());
 
@@ -3065,6 +3245,8 @@ fn wrap_lines_with_map(
         image_regions,
         edit_tool_ranges,
         copy_targets,
+        file_links,
+        tool_toggles,
         message_boundaries,
         mermaid_pending_epoch: None,
     }

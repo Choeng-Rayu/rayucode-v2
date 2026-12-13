@@ -14,7 +14,6 @@ use super::{GoogleCredentials, GoogleService};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 /// Default display name and id prefix for a project created by setup.
@@ -100,10 +99,16 @@ impl GcloudStatus {
     }
 }
 
+fn gcloud_command(args: &[&str]) -> Result<std::process::Command> {
+    let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    crate::platform::build_stdio_command_std("gcloud", &owned, None, None)
+        .with_context(|| format!("failed to prepare gcloud {}", args.join(" ")))
+}
+
 fn gcloud_output(args: &[&str]) -> Result<std::process::Output> {
-    Command::new("gcloud")
-        .args(args)
-        .arg("--quiet")
+    let mut full_args: Vec<&str> = args.to_vec();
+    full_args.push("--quiet");
+    gcloud_command(&full_args)?
         .output()
         .with_context(|| format!("failed to run gcloud {}", args.join(" ")))
 }
@@ -115,9 +120,8 @@ fn non_empty(value: &[u8]) -> Option<String> {
 
 /// Detect `gcloud`, its signed-in account, and default project.
 pub fn gcloud_status() -> GcloudStatus {
-    let installed = Command::new("gcloud")
-        .arg("--version")
-        .output()
+    let installed = gcloud_command(&["--version"])
+        .and_then(|mut cmd| cmd.output().map_err(anyhow::Error::from))
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !installed {

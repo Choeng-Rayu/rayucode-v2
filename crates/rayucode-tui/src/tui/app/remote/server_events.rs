@@ -165,16 +165,117 @@ pub(in crate::tui::app) fn handle_server_event(
     remote: &mut impl RemoteEventState,
 ) -> bool {
     match &event {
-        ServerEvent::QuestionRequest { session_id, request_id, questions, .. } if !questions.is_empty() => {
+        ServerEvent::PermissionModeChanged { session_id, mode } => {
+            let matches_current = session_id.is_empty()
+                || app.remote_session_id.is_none()
+                || app
+                    .remote_session_id
+                    .as_deref()
+                    .is_some_and(|sid| sid == session_id)
+                || app.session.id == *session_id;
+            if matches_current {
+                let changed = app.permission_mode != *mode;
+                app.permission_mode = *mode;
+                if *mode == crate::protocol::PermissionMode::Orchestrator {
+                    app.set_swarm_feature_enabled(true);
+                }
+                if changed {
+                    app.set_status_notice(App::permission_mode_status_notice(*mode));
+                }
+            }
+            return true;
+        }
+        ServerEvent::PermissionRequest {
+            session_id,
+            request_id,
+            tool_name,
+            description,
+            risk_tier,
+            input,
+            ..
+        } => {
+            app.wake_idle_hibernation_for("permission");
+            let prompt = super::super::permission_dialog::PendingPermissionPrompt {
+                session_id: session_id.clone(),
+                request_id: request_id.clone(),
+                tool_name: tool_name.clone(),
+                description: description.clone(),
+                risk_tier: risk_tier.clone(),
+                input_preview:
+                    super::super::permission_dialog::PendingPermissionPrompt::format_input_preview(
+                        input,
+                    ),
+            };
+            if let Some(dialog) = &mut app.permission_dialog {
+                dialog.enqueue(prompt);
+            } else {
+                app.permission_dialog = Some(
+                    super::super::permission_dialog::PermissionDialog::new(prompt),
+                );
+            }
+            return true;
+        }
+        ServerEvent::Ack { id }
+            if app
+                .permission_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.submitted == Some(*id)) =>
+        {
+            app.last_stream_activity = Some(Instant::now());
+            let keep_open = app
+                .permission_dialog
+                .as_mut()
+                .is_some_and(|dialog| dialog.advance());
+            if !keep_open {
+                app.permission_dialog = None;
+            }
+            return true;
+        }
+        ServerEvent::Error { id, message, .. }
+            if app
+                .permission_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.submitted == Some(*id)) =>
+        {
+            let stale_or_closed = message.contains("Unknown or closed permission request")
+                || message.contains("Permission request was cancelled")
+                || message.contains("Permission request belongs to another session");
+            if stale_or_closed {
+                let keep_open = app
+                    .permission_dialog
+                    .as_mut()
+                    .is_some_and(|dialog| dialog.advance());
+                if !keep_open {
+                    app.permission_dialog = None;
+                }
+            } else if let Some(dialog) = &mut app.permission_dialog {
+                dialog.submitted = None;
+                dialog.error = Some(message.clone());
+            }
+            return true;
+        }
+        ServerEvent::QuestionRequest {
+            session_id,
+            request_id,
+            questions,
+            ..
+        } if !questions.is_empty() => {
             app.wake_idle_hibernation_for("question");
             app.question_dialog = Some(super::super::question::QuestionDialog::new(
-                session_id.clone(), request_id.clone(), questions.clone(),
+                session_id.clone(),
+                request_id.clone(),
+                questions.clone(),
             ));
             return true;
         }
-        ServerEvent::QuestionClosed { session_id, request_id, reason } => {
-            if app.question_dialog.as_ref().is_some_and(|dialog| dialog.session_id == *session_id && dialog.request_id == *request_id)
-                && let Some(dialog) = app.question_dialog.take()
+        ServerEvent::QuestionClosed {
+            session_id,
+            request_id,
+            reason,
+        } => {
+            if app.question_dialog.as_ref().is_some_and(|dialog| {
+                dialog.session_id == *session_id && dialog.request_id == *request_id
+            }) && let Some(dialog) = app.question_dialog.take()
             {
                 // Resume the stream watchdog with a fresh budget after the
                 // human wait, even if the next provider call starts slowly.
@@ -185,7 +286,12 @@ pub(in crate::tui::app) fn handle_server_event(
             }
             return true;
         }
-        ServerEvent::Error { id, message, .. } if app.question_dialog.as_ref().is_some_and(|dialog| dialog.submitted == Some(*id)) => {
+        ServerEvent::Error { id, message, .. }
+            if app
+                .question_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.submitted == Some(*id)) =>
+        {
             if let Some(dialog) = &mut app.question_dialog {
                 dialog.submitted = None;
                 dialog.error = Some(message.clone());
@@ -336,12 +442,26 @@ pub(in crate::tui::app) fn handle_server_event(
     // Unscoped control errors belong to specific client requests (rewind, split,
     // clear, feature/model/session controls) and must surface cleanly without
     // disturbing any active scoped turn or falling into prompt-retry handlers.
+    let mut clear_completed = false;
     if terminal && identity.is_none() {
         if let ServerEvent::Done { id } = &event {
             remote.finish_split_request(*id);
             remote.finish_subagent_request(*id);
+            if remote.finish_clear_request(*id) {
+                // `/clear` replaces the session with a brand-new empty session
+                // via `SessionId` + `Done` (no `History` frame). Unblock the
+                // history gate so the new session accepts prompts immediately
+                // even if the prior connection had not yet received History.
+                remote.mark_history_loaded();
+                app.clear_remote_history_wait();
+                app.clear_remote_startup_phase();
+                app.pending_reload_reconnect_status = None;
+                app.pending_reload_session_id = None;
+                clear_completed = true;
+            }
             remote.finish_control_request(*id);
         } else if let ServerEvent::Error { id, message, .. } = &event {
+            remote.finish_clear_request(*id);
             if app.pending_agent_model_request_id == Some(*id) {
                 return handle_server_event_inner(app, event, remote);
             }
@@ -441,9 +561,9 @@ pub(in crate::tui::app) fn handle_server_event(
                 return true;
             }
         }
-        return false;
+        return clear_completed;
     }
-    let redraw = handle_server_event_inner(app, event, remote);
+    let redraw = handle_server_event_inner(app, event, remote) || clear_completed;
     if let Some(identity) = identity
         && terminal
     {
@@ -615,6 +735,7 @@ fn handle_server_event_inner(
             | ServerEvent::BatchProgress { .. }
             | ServerEvent::TokenUsage { .. }
             | ServerEvent::RayuCredits { .. }
+            | ServerEvent::ModelFallback { .. }
             | ServerEvent::KvCacheRequest { .. }
             | ServerEvent::ConnectionType { .. }
             | ServerEvent::ConnectionPhase { .. }
@@ -856,6 +977,12 @@ fn handle_server_event_inner(
             .streaming
             .streaming_rayu_credits
             .sync_turn_total(turn_credits),
+        ServerEvent::ModelFallback {
+            requested_model,
+            served_model,
+            message,
+            ..
+        } => app.show_model_fallback_notice(&requested_model, &served_model, message),
         ServerEvent::TokenUsage {
             input,
             output,
@@ -1202,6 +1329,7 @@ fn handle_server_event_inner(
             not_queued,
         } => app.finish_soft_interrupt_recovery(id, &cancelled, &not_queued),
         ServerEvent::Interrupted => {
+            app.permission_dialog = None;
             if app.is_processing {
                 app.finish_turn_footer(crate::tui::TurnFooterOutcome::Interrupted);
             }
@@ -1338,6 +1466,7 @@ fn handle_server_event_inner(
                     return true;
                 }
                 app.deferred_stream_done_id = None;
+                app.permission_dialog = None;
                 let turn_duration_secs = app.display_turn_duration_secs();
                 app.remember_terminal_title_work();
                 if completes_resumed_turn {
@@ -1588,6 +1717,9 @@ fn handle_server_event_inner(
                     title: None,
                     tool_data: None,
                 });
+                if app.maybe_open_model_access_dialog_from_error(&message) {
+                    app.set_status_notice("Model access action required");
+                }
             }
             app.is_processing = false;
             app.status = ProcessingStatus::Idle;
@@ -1792,14 +1924,52 @@ fn handle_server_event_inner(
                 // that is known to work), instead of leaving the user to run
                 // /login or /model manually.
                 app.offer_fallback_after_error_with_payload(&message, failed_fallback_payload);
-                let _ = app.schedule_turn_end_followups();
+                // Do not immediately fire auto-poke back into a gateway/upstream
+                // 5xx or transport failure whose provider & remote retry budgets
+                // have already been exhausted.
+                let lower_err = message.to_ascii_lowercase();
+                let exhausted_gateway_err = lower_err.contains("rayu gateway upstream error")
+                    || lower_err.contains("failed to send rayu gateway request")
+                    || lower_err.contains("http 502")
+                    || lower_err.contains("http 503")
+                    || lower_err.contains("http 504")
+                    || lower_err.contains("http 520")
+                    || lower_err.contains("http 522")
+                    || lower_err.contains("http 524");
+                if !exhausted_gateway_err {
+                    let _ = app.schedule_turn_end_followups();
+                }
                 return true;
             }
             true
         }
         ServerEvent::SessionId { session_id } => {
-            if app.remote_session_id.as_deref() != Some(session_id.as_str()) {
+            if !remote.has_loaded_history() && app.reloading_stale_server_to_match_client {
+                // History was intentionally deferred while reloading an older
+                // server. Do not stamp `remote_session_id` from the stale
+                // server's SessionId frame; only remember it as a fallback
+                // reload target if none was captured yet.
+                if !session_id.is_empty() && app.pending_reload_session_id.is_none() {
+                    app.pending_reload_session_id = Some(session_id);
+                }
+                return false;
+            }
+            let prev_session_id = app.remote_session_id.clone();
+            let prev_custom_title = app.session.custom_title.clone();
+            let session_changed = prev_session_id.as_deref() != Some(session_id.as_str());
+            if session_changed {
                 app.remote_available_service_tiers = None;
+                if prev_session_id.is_some() || app.session.id != session_id {
+                    if !crate::tui::is_ssh_remote()
+                        && let Ok(stub) = crate::session::Session::load_startup_stub(&session_id)
+                    {
+                        app.session.custom_title = stub.custom_title;
+                        app.session.title = stub.title;
+                    } else {
+                        app.session.custom_title = None;
+                        app.session.title = None;
+                    }
+                }
             }
             remote.set_session_id(session_id.clone());
             app.cloud_environment_session_changed(&session_id);
@@ -1807,7 +1977,7 @@ fn handle_server_event_inner(
             crate::set_current_session(&session_id);
             app.note_client_focus(true);
             app.update_terminal_title();
-            false
+            app.session.custom_title != prev_custom_title
         }
         ServerEvent::SessionCloseRequested { reason } => {
             app.push_display_message(DisplayMessage::system(format!(
@@ -1940,6 +2110,13 @@ fn handle_server_event_inner(
             file_changes,
             ..
         } => {
+            if app
+                .remote_session_id
+                .as_deref()
+                .is_some_and(|existing| existing != session_id.as_str())
+            {
+                app.permission_dialog = None;
+            }
             if let Some(base_count) = messages_base_count {
                 // Delta History: the server verified our advertised prefix and
                 // sent only the messages after it. Rebuild the full list so the
@@ -2022,6 +2199,7 @@ fn handle_server_event_inner(
                 app.remote_server_icon = server_icon.clone();
                 app.remote_server_has_update = server_has_update;
                 app.pending_server_reload = true;
+                app.reloading_stale_server_to_match_client = client_detected_stale;
                 // Remember the session the server told us about *before* bailing
                 // out. We deliberately return below without assigning
                 // `app.remote_session_id` (history stays deferred until after the
@@ -2082,6 +2260,8 @@ fn handle_server_event_inner(
             remote.set_session_id(session_id.clone());
             app.cloud_environment_session_changed(&session_id);
             app.remote_session_id = Some(session_id.clone());
+            let prev_pending_reload_session_id = app.pending_reload_session_id.take();
+            app.reloading_stale_server_to_match_client = false;
             history_laps.push(("pre_set_session", history_lap.elapsed().as_millis()));
             history_lap = Instant::now();
             crate::set_current_session(&session_id);
@@ -2103,6 +2283,17 @@ fn handle_server_event_inner(
                 app.pinned_todos_checked_at = None;
                 app.remote_available_service_tiers = None;
                 app.usage_reset.openai_quota_rejected = false;
+                if prev_session_id.is_some() || app.session.id != session_id {
+                    if !crate::tui::is_ssh_remote()
+                        && let Ok(stub) = crate::session::Session::load_startup_stub(&session_id)
+                    {
+                        app.session.custom_title = stub.custom_title;
+                        app.session.title = stub.title;
+                    } else {
+                        app.session.custom_title = None;
+                        app.session.title = None;
+                    }
+                }
             }
             // The initial history snapshot predates an early Message sent on
             // the same ordered connection, including hidden reload continuations
@@ -2468,10 +2659,8 @@ fn handle_server_event_inner(
                         ));
                         drop(messages);
                     } else {
-                        let mut restored_messages: Vec<DisplayMessage> = messages
-                            .into_iter()
-                            .map(display_history_message)
-                            .collect();
+                        let mut restored_messages: Vec<DisplayMessage> =
+                            messages.into_iter().map(display_history_message).collect();
                         super::super::remote_notifications::normalize_swarm_delivery_messages(
                             &mut restored_messages,
                         );
@@ -2582,16 +2771,26 @@ fn handle_server_event_inner(
             // instead of flashing for a moment and disappearing.
             app.reapply_pending_startup_notice_if_cleared();
 
-            let should_consume_pending_reload_status = match app
-                .pending_reload_reconnect_status
-                .as_ref()
-            {
-                Some(PendingReloadReconnectStatus::AwaitingHistory {
-                    session_id: Some(expected),
-                }) => expected == &session_id,
-                Some(PendingReloadReconnectStatus::AwaitingHistory { session_id: None }) => true,
-                _ => false,
-            };
+            let (should_consume_pending_reload_status, fell_back_from_missing_reload_session) =
+                match app.pending_reload_reconnect_status.as_ref() {
+                    Some(PendingReloadReconnectStatus::AwaitingHistory {
+                        session_id: Some(expected),
+                    }) if expected == &session_id => (true, false),
+                    Some(PendingReloadReconnectStatus::AwaitingHistory {
+                        session_id: Some(expected),
+                    }) if app.resume_session_id.as_deref() == Some(expected.as_str())
+                        || prev_session_id.as_deref() == Some(expected.as_str())
+                        || prev_pending_reload_session_id.as_deref() == Some(expected.as_str()) =>
+                    {
+                        // The previous unsaved session did not survive server
+                        // reload and the daemon attached a fresh session.
+                        (true, true)
+                    }
+                    Some(PendingReloadReconnectStatus::AwaitingHistory { session_id: None }) => {
+                        (true, false)
+                    }
+                    _ => (false, false),
+                };
             let pending_reload_reconnect_status = if should_consume_pending_reload_status {
                 app.pending_reload_reconnect_status.take()
             } else {
@@ -2625,15 +2824,19 @@ fn handle_server_event_inner(
                     ));
                 }
             } else if pending_reload_reconnect_status.is_some() {
-                let message = match was_interrupted {
-                    Some(false) => {
-                        "Reload complete - no continuation needed because the previous response had already finished."
-                    }
-                    Some(true) => {
-                        "Reload complete - no continuation queued because no recovery directive was available for the interrupted turn."
-                    }
-                    None => {
-                        "Reload complete - no continuation needed because the server did not report an interrupted turn."
+                let message = if fell_back_from_missing_reload_session {
+                    "Reload complete - attached to a fresh session."
+                } else {
+                    match was_interrupted {
+                        Some(false) => {
+                            "Reload complete - no continuation needed because the previous response had already finished."
+                        }
+                        Some(true) => {
+                            "Reload complete - no continuation queued because no recovery directive was available for the interrupted turn."
+                        }
+                        None => {
+                            "Reload complete - no continuation needed because the server did not report an interrupted turn."
+                        }
                     }
                 };
                 crate::logging::info(&format!(
@@ -2669,10 +2872,8 @@ fn handle_server_event_inner(
             if !app.accept_recent_history_response(id) {
                 return false;
             }
-            let mut restored_messages: Vec<_> = messages
-                .into_iter()
-                .map(display_history_message)
-                .collect();
+            let mut restored_messages: Vec<_> =
+                messages.into_iter().map(display_history_message).collect();
             if !app.recent_history_page_contains_visible_tail(
                 &mut restored_messages,
                 compacted_visible,
@@ -2924,11 +3125,15 @@ fn handle_server_event_inner(
                 app.push_display_message(DisplayMessage::error(
                     crate::tui::app::model_context::model_switch_failure_message(&err, true),
                 ));
-                app.set_status_notice(if account_switch_failed {
-                    "Account switch failed"
+                if app.maybe_open_model_access_dialog_from_error(&err) {
+                    app.set_status_notice("Model access action required");
                 } else {
-                    "Model switch failed"
-                });
+                    app.set_status_notice(if account_switch_failed {
+                        "Account switch failed"
+                    } else {
+                        "Model switch failed"
+                    });
+                }
             } else {
                 // ModelChanged predates capability metadata. Fetch the typed
                 // History catalog after a successful model/account switch.
@@ -2989,7 +3194,8 @@ fn handle_server_event_inner(
                 // not discard the newer target used to anchor the next cycle.
                 // Persist the daemon's label, never the optimistic target.
                 if crate::rayu::other_providers_enabled()
-                    && resolved_credential == Some(rayucode_provider_core::ResolvedCredential::Oauth)
+                    && resolved_credential
+                        == Some(rayucode_provider_core::ResolvedCredential::Oauth)
                 {
                     let method = match acknowledged_provider {
                         Some(rayucode_provider_core::ActiveProvider::Claude) => {
@@ -3021,6 +3227,29 @@ fn handle_server_event_inner(
                 app.remote_reasoning_effort = reasoning_effort;
                 app.invalidate_model_picker_cache();
                 app.persist_remote_header_hint();
+                let display_model = if model_actually_changed
+                    && app.remote_provider_name.as_deref().is_some_and(|provider| {
+                        provider.eq_ignore_ascii_case(crate::rayu::RAYU_PROVIDER_DISPLAY_NAME)
+                    }) {
+                    let route = app.remote_model_options.iter().find(|route| {
+                        route.model == model
+                            && route.api_method == crate::rayu::RAYU_ROUTE_API_METHOD
+                    });
+                    route
+                        .and_then(|route| route.presentation.as_ref())
+                        .map_or_else(
+                            || {
+                                rayucode_session_types::ModelRoutePresentation::from_legacy_rayu(
+                                    &model,
+                                    route.map_or("", |route| route.detail.as_str()),
+                                )
+                                .label
+                            },
+                            |presentation| presentation.label.clone(),
+                        )
+                } else {
+                    model.clone()
+                };
                 if model_actually_changed && !app.auth_catalog_refresh_pending {
                     let is_oauth = app.remote_resolved_credential
                         == Some(rayucode_provider_core::ResolvedCredential::Oauth);
@@ -3042,11 +3271,11 @@ fn handle_server_event_inner(
                     };
                     app.push_display_message(DisplayMessage::system(format!(
                         "✓ Switched to model: {}{}{}",
-                        model, suffix, retrying
+                        display_model, suffix, retrying
                     )));
                 }
                 if model_actually_changed {
-                    app.set_status_notice(format!("Model → {}", model));
+                    app.set_status_notice(format!("Model → {}", display_model));
                 } else if account_actually_changed || account_switch_acknowledged {
                     let label = crate::tui::TuiState::startup_oauth_account_label(app);
                     app.set_status_notice(match label {
@@ -3119,6 +3348,11 @@ fn handle_server_event_inner(
                 explicit_refresh_summary_shown = true;
             }
             let outcome = app.replace_remote_model_catalog_snapshot(model_catalog_snapshot);
+            let mut promoted_access_select = false;
+            if let Some((_, ready)) = app.pending_model_access_select.as_mut() {
+                *ready = true;
+                promoted_access_select = true;
+            }
             if !outcome.catalog_changed {
                 // Exact duplicate of the catalog we already hold. Shared-server
                 // bus chatter rebroadcasts this frequently; skip the cache
@@ -3126,7 +3360,7 @@ fn handle_server_event_inner(
                 // catalog noise cannot stall the input line. An explicit
                 // user-requested refresh still repaints so its summary message
                 // appears immediately.
-                return explicit_refresh_summary_shown;
+                return explicit_refresh_summary_shown || promoted_access_select;
             }
             app.remote_model_catalog_generation =
                 app.remote_model_catalog_generation.saturating_add(1);
@@ -3725,7 +3959,7 @@ fn handle_server_event_inner(
             app.set_status_notice("⌨ Interactive terminal detected (command will timeout)");
             true
         }
-        ServerEvent::PeerUserMessage { content } => {
+        ServerEvent::PeerUserMessage { content, .. } => {
             app.handle_peer_user_message(&content);
             true
         }

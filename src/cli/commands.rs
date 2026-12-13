@@ -2886,10 +2886,15 @@ async fn wait_for_cold_cache_mcp_tools(registry: &crate::tool::Registry) {
 }
 
 fn run_command_auto_poke_max_turns() -> Option<usize> {
-    std::env::var("RAYU_RUN_AUTO_POKE_MAX_TURNS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
+    const DEFAULT_HEADLESS_AUTO_POKE_MAX_TURNS: usize = 12;
+    match std::env::var("RAYU_RUN_AUTO_POKE_MAX_TURNS") {
+        Ok(value) => match value.trim().parse::<usize>() {
+            Ok(0) => None, // Explicit 0 opts into unbounded follow-ups
+            Ok(n) => Some(n),
+            Err(_) => Some(DEFAULT_HEADLESS_AUTO_POKE_MAX_TURNS),
+        },
+        Err(_) => Some(DEFAULT_HEADLESS_AUTO_POKE_MAX_TURNS),
+    }
 }
 
 fn run_command_auto_poke_limit_reached(turns_completed: usize, max_turns: Option<usize>) -> bool {

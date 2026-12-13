@@ -170,10 +170,11 @@ fn ssh_back_and_alt_b_interleave_with_dashboard_in_unified_lifo_order() {
             report_back_to_session_id: Some("ses_A".into()),
             ..Default::default()
         };
-        app.activity_dashboard.apply_snapshot(ProjectActivitySnapshot {
-            my_swarm_members: vec![member_a, member_b],
-            ..Default::default()
-        });
+        app.activity_dashboard
+            .apply_snapshot(ProjectActivitySnapshot {
+                my_swarm_members: vec![member_a, member_b],
+                ..Default::default()
+            });
         app.open_activity_dashboard(ActivityTab::All);
         app.activity_dashboard.pending_actions.clear();
         // Composer holding `/login` must NOT hijack Enter while dashboard is open (Bug #12).
@@ -193,7 +194,10 @@ fn ssh_back_and_alt_b_interleave_with_dashboard_in_unified_lifo_order() {
         .await
         .unwrap();
         assert!(!app.activity_dashboard.open);
-        assert_eq!(app.input, "/login", "dashboard Enter must not trigger SSH /login");
+        assert_eq!(
+            app.input, "/login",
+            "dashboard Enter must not trigger SSH /login"
+        );
         app.input.clear();
         super::flush_pending_activity_dashboard_actions(&mut app, &mut remote).await;
         assert!(matches!(
@@ -249,7 +253,9 @@ fn ssh_back_and_alt_b_interleave_with_dashboard_in_unified_lifo_order() {
         assert_eq!(app.session_return_stack, vec!["ses_A"]);
 
         // 4. Typing `/back` over SSH now pops A (originally pushed by dashboard Enter!).
-        handle_command(&mut app, &mut remote, "/back").await.unwrap();
+        handle_command(&mut app, &mut remote, "/back")
+            .await
+            .unwrap();
         assert!(matches!(
             read_request(&mut reader).await,
             Request::ResumeSession { session_id, .. } if session_id == "ses_A"
@@ -276,13 +282,18 @@ fn ssh_back_and_alt_b_interleave_with_dashboard_in_unified_lifo_order() {
         app.activity_dashboard.pending_actions.clear();
         assert!(app.handle_activity_dashboard_key(KeyCode::Char('b'), KeyModifiers::ALT));
         assert!(!app.activity_dashboard.open);
-        assert!(app.activity_dashboard.pending_actions.iter().any(|a| matches!(
-            a,
-            crate::tui::app::activity_dashboard::DashboardRemoteAction::SwitchSession {
-                target_session_id,
-                ..
-            } if target_session_id == "ses_A"
-        )));
+        assert!(
+            app.activity_dashboard
+                .pending_actions
+                .iter()
+                .any(|a| matches!(
+                    a,
+                    crate::tui::app::activity_dashboard::DashboardRemoteAction::SwitchSession {
+                        target_session_id,
+                        ..
+                    } if target_session_id == "ses_A"
+                ))
+        );
         assert!(!app.has_session_return_target());
     });
 }

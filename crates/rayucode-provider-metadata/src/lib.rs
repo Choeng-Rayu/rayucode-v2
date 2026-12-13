@@ -169,9 +169,8 @@ pub fn login_providers() -> &'static [LoginProviderDescriptor] {
 }
 
 /// Returns `true` when `input` matches a built-in non-Rayu login provider id/alias
-/// or OpenAI-compatible profile id (regardless of whether `ENABLE_OTHER_PROVIDER`
-/// is enabled). Used to reject explicit third-party provider prefixes cleanly in
-/// Rayu-only builds.
+/// or OpenAI-compatible profile id. Used to reject explicit third-party provider
+/// prefixes cleanly in Rayu-only builds.
 pub fn is_known_other_provider_id(input: &str) -> bool {
     let Some(normalized) = normalize_provider_input(input) else {
         return false;
@@ -946,11 +945,11 @@ mod tests {
         ] {
             assert!(
                 resolve_login_provider(blocked).is_none(),
-                "{blocked} should be hidden when ENABLE_OTHER_PROVIDER=false"
+                "{blocked} should be hidden in Rayu-only mode"
             );
             assert!(
                 resolve_login_provider_loose(blocked).is_none(),
-                "{blocked} should not loose-resolve when ENABLE_OTHER_PROVIDER=false"
+                "{blocked} should not loose-resolve in Rayu-only mode"
             );
         }
     }

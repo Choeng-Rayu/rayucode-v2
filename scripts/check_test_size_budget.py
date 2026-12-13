@@ -33,6 +33,8 @@ def is_test_rust_file(path: Path) -> bool:
     if path.suffix != ".rs":
         return False
     parts = rel.split("/")
+    if "un-use-provider" in parts:
+        return False
     if parts[0] == "tests" or any(
         part == "tests" or part.endswith("_tests") or part.endswith("_test") or part.startswith("tests_")
         for part in parts

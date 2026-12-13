@@ -309,6 +309,8 @@ async fn spawn_target_creates_one_child_session_and_runs_task() {
         permission_mode: None,
         last_run_at: None,
         last_status: None,
+        last_session_id: None,
+        last_error: None,
     };
 
     let runner = AmbientRunnerHandle::new(Arc::new(crate::safety::SafetySystem::new()));
@@ -332,5 +334,56 @@ async fn spawn_target_creates_one_child_session_and_runs_task() {
             && message
                 .content_preview()
                 .contains("Spawned session handled task.")
+    }));
+}
+
+#[tokio::test]
+async fn test_deliver_standalone_scheduled_item_creates_session_and_runs() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let _home = EnvVarGuard::set_path("RAYU_HOME", temp.path());
+
+    let provider = StreamingTestProvider::default();
+    provider.queue_response(vec![
+        StreamEvent::TextDelta("Standalone automation completed.".to_string()),
+        StreamEvent::MessageEnd { stop_reason: None },
+    ]);
+    let provider: Arc<dyn Provider> = Arc::new(provider);
+    let item = ScheduledItem {
+        id: "sched_standalone_test".to_string(),
+        scheduled_for: chrono::Utc::now(),
+        context: "Generate daily release notes".to_string(),
+        priority: Priority::Normal,
+        target: ScheduleTarget::Standalone,
+        created_by_session: String::new(),
+        created_at: chrono::Utc::now(),
+        working_dir: Some(temp.path().display().to_string()),
+        task_description: Some("Daily release notes".to_string()),
+        relevant_files: Vec::new(),
+        git_branch: None,
+        additional_context: None,
+        enabled: true,
+        recurrence: None,
+        permission_mode: Some("default".to_string()),
+        last_run_at: None,
+        last_status: None,
+        last_session_id: None,
+        last_error: None,
+    };
+
+    let runner = AmbientRunnerHandle::new(Arc::new(crate::safety::SafetySystem::new()));
+    let session_id = runner
+        .deliver_scheduled_direct_item(&provider, &item)
+        .await
+        .expect("standalone scheduled task should succeed")
+        .expect("standalone scheduled task should return created session id");
+
+    let session = Session::load(&session_id).expect("load standalone session");
+    assert_eq!(session.working_dir, item.working_dir);
+    assert!(session.messages.iter().any(|message| {
+        message.role == Role::Assistant
+            && message
+                .content_preview()
+                .contains("Standalone automation completed.")
     }));
 }

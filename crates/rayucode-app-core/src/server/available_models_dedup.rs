@@ -43,8 +43,10 @@ pub(super) fn available_models_dedup_key(event: &ServerEvent) -> String {
                 api_method,
                 available,
                 detail,
+                presentation,
                 usage,
                 cheapness,
+                access,
             } = route;
             (
                 model,
@@ -52,8 +54,10 @@ pub(super) fn available_models_dedup_key(event: &ServerEvent) -> String {
                 api_method,
                 available,
                 strip_relative_age_text(detail),
+                presentation,
                 usage,
                 cheapness,
+                access,
             )
         })
         .collect();

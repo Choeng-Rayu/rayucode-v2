@@ -41,6 +41,9 @@ pub struct LoginOptions {
     pub openai_compatible_api_key: Option<String>,
     pub openai_compatible_api_key_env: Option<String>,
     pub openai_compatible_default_model: Option<String>,
+    /// Explicitly target Rayu API key setup (`rayu login rayu-api`) without
+    /// ever prompting for or opening browser OAuth.
+    pub rayu_api_key_only: bool,
 }
 
 impl LoginOptions {
@@ -212,11 +215,17 @@ struct ScriptableAuthSuccess {
 pub async fn run_login(
     choice: &ProviderChoice,
     account_label: Option<&str>,
-    options: LoginOptions,
+    mut options: LoginOptions,
 ) -> Result<()> {
     options.validate()?;
+    if matches!(choice, ProviderChoice::RayuApi) {
+        options.rayu_api_key_only = true;
+    }
     if !crate::rayu::other_providers_enabled() {
-        if !matches!(choice, ProviderChoice::Auto | ProviderChoice::Rayu) {
+        if !matches!(
+            choice,
+            ProviderChoice::Auto | ProviderChoice::Rayu | ProviderChoice::RayuApi
+        ) {
             anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
         }
         return Box::pin(run_login_provider(
@@ -571,7 +580,7 @@ fn maybe_persist_default_provider_after_login(
 
 /// Best-effort: tell a running rayu server that on-disk auth has changed so it
 /// can hot-initialize any newly-configured providers. No-op if no server is running.
-async fn notify_running_server_auth_changed_best_effort(provider: Option<&str>) {
+pub(super) async fn notify_running_server_auth_changed_best_effort(provider: Option<&str>) {
     let Ok(mut client) = crate::server::Client::connect().await else {
         crate::logging::auth_event(
             "auth_changed_notify_skipped",

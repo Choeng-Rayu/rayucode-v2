@@ -40,6 +40,7 @@ fn session(id: &str) -> SessionInfo {
     SessionInfo {
         edit_stats: None,
         user_connected: false,
+        active_products: Vec::new(),
         parent_session_id: None,
         agent_label: None,
         swarm_status: None,
@@ -171,6 +172,9 @@ fn an_error_frame_becomes_a_typed_failure() {
             ApiEvent::Error {
                 code: rayucode_harness_api::ErrorCode::UnknownSession,
                 message: "no such session".to_string(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
             writer,
         );
@@ -416,6 +420,9 @@ fn an_error_mid_turn_fails_the_run_instead_of_hanging() {
                 ApiEvent::Error {
                     code: rayucode_harness_api::ErrorCode::Internal,
                     message: "provider exploded".to_string(),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
                 writer,
             );
@@ -512,10 +519,12 @@ fn model_switch_preserves_identity_and_catalog_events_around_the_reply() {
                     provider: "openai-api".into(),
                     api_method: "responses".into(),
                     available: true,
+                    presentation: None,
                     detail: "ready".into(),
                     supported_efforts: Vec::new(),
                     default_effort: None,
                     context_window: None,
+                    access: None,
                 }],
             },
             writer,
@@ -546,6 +555,9 @@ fn model_switch_refusal_is_a_typed_error_not_a_success() {
             ApiEvent::Error {
                 code: rayucode_harness_api::ErrorCode::InvalidRequest,
                 message: "provider credential is missing".into(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
             writer,
         );
@@ -861,6 +873,9 @@ fn session_tool_methods_propagate_harness_errors() {
             ApiEvent::Error {
                 code: rayucode_sdk::api::ErrorCode::UnknownRequest,
                 message: "session tools unavailable".into(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
             },
             writer,
         );
@@ -1063,6 +1078,9 @@ fn set_session_env_rejects_correlated_error_then_accepts_valid_map() {
                 ApiEvent::Error {
                     code: rayucode_harness_api::ErrorCode::Internal,
                     message: "Invalid session environment".into(),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 }
             } else {
                 ApiEvent::Ok
@@ -1158,6 +1176,9 @@ fn failure_callback_receives_structured_stop_before_error() {
                 ApiEvent::Error {
                     code: rayucode_harness_api::ErrorCode::Internal,
                     message: "Caught runtime panic".into(),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
                 writer,
             );

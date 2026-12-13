@@ -111,6 +111,8 @@ fn scheduled_live_delivery_case(todo_review: bool) {
                 permission_mode: None,
                 last_run_at: None,
                 last_status: None,
+                last_session_id: None,
+                last_error: None,
             };
             runner
                 .deliver_scheduled_direct_item(&provider, &item)

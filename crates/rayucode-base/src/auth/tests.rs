@@ -167,8 +167,9 @@ fn full_and_fast_auth_status_match_for_shared_probe_fields() {
     );
     AuthStatus::invalidate_cache();
 
-    let (full, _) = build_auth_status_uncached(AuthProbeMode::Full);
-    let (fast, _) = build_auth_status_uncached(AuthProbeMode::Fast);
+    let product = rayucode_core::product::Product::current();
+    let (full, _) = build_auth_status_uncached(AuthProbeMode::Full, product);
+    let (fast, _) = build_auth_status_uncached(AuthProbeMode::Fast, product);
 
     assert_auth_status_shared_fields_match(&full, &fast);
     assert_eq!(full.rayu, AuthState::Available);
@@ -221,8 +222,9 @@ fn full_and_fast_auth_status_document_cursor_cli_exception() {
     crate::env::set_var("RAYU_CURSOR_CLI_PATH", &mock_cli);
     AuthStatus::invalidate_cache();
 
-    let (full, _) = build_auth_status_uncached(AuthProbeMode::Full);
-    let (fast, _) = build_auth_status_uncached(AuthProbeMode::Fast);
+    let product = rayucode_core::product::Product::current();
+    let (full, _) = build_auth_status_uncached(AuthProbeMode::Full, product);
+    let (fast, _) = build_auth_status_uncached(AuthProbeMode::Fast, product);
 
     // Since 203c5cc95 (native Cursor auth), neither full nor fast auth treats an
     // authenticated cursor-agent CLI session as usable credentials.
@@ -456,11 +458,14 @@ fn auth_status_check_fast_ignores_expired_full_cache() {
         ))
         .expect("stale cache timestamp");
 
-    *AUTH_STATUS_CACHE.write().expect("auth cache lock") =
-        Some((stale_status, stale_when, auth_cache_home_key()));
-    *AUTH_STATUS_FAST_CACHE
+    AUTH_STATUS_CACHE.write().expect("auth cache lock").insert(
+        auth_cache_key_for(rayucode_core::product::Product::current()),
+        (stale_status, stale_when),
+    );
+    AUTH_STATUS_FAST_CACHE
         .write()
-        .expect("fast auth cache lock") = None;
+        .expect("fast auth cache lock")
+        .clear();
 
     let status = AuthStatus::check_fast();
     assert_ne!(

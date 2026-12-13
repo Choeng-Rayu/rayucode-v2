@@ -4,12 +4,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub mod file_changes;
+mod model_presentation;
 mod title;
 mod transcription;
 pub use file_changes::{
     FileChangeActionKind, FileChangeActionResponse, FileChangeConflict, FileChangeDiffPayload,
     FileChangeEntrySummary, FileChangeHunk, FileChangeKind, FileChangeStatus, FileChangesSnapshot,
 };
+pub use model_presentation::{MODEL_ROUTE_PRESENTATION_CAPABILITY, ModelRoutePresentation};
+pub use rayucode_message_types::format_model_fallback_notice;
 pub use rayucode_message_types::rayu_credits::{
     self, MICRO_CREDITS_PER_CREDIT, RayuCreditsAccumulator, RayuRequestCharge, format_rayu_credits,
     format_rayu_credits_exact, rayu_credits_label, rayu_credits_tooltip,
@@ -47,6 +50,10 @@ pub enum ResumeTarget {
         session_id: String,
         session_path: String,
     },
+    AntigravitySession {
+        session_id: String,
+        session_path: String,
+    },
 }
 
 impl ResumeTarget {
@@ -58,6 +65,7 @@ impl ResumeTarget {
             Self::PiSession { session_path } => session_path,
             Self::OpenCodeSession { session_id, .. } => session_id,
             Self::CursorSession { session_id, .. } => session_id,
+            Self::AntigravitySession { session_id, .. } => session_id,
         }
     }
 }

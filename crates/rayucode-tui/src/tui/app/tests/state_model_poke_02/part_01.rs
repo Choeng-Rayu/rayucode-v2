@@ -347,7 +347,7 @@ fn test_mouse_scroll_help_overlay_updates_help_scroll() {
         scroll_only,
         "help overlay mouse wheel should be scroll-only"
     );
-    assert_eq!(app.help_scroll, Some(8));
+    assert_eq!(app.help_scroll, Some(6));
 
     let scroll_only = app.handle_mouse_event(MouseEvent {
         kind: MouseEventKind::ScrollUp,
@@ -363,7 +363,7 @@ fn test_mouse_scroll_help_overlay_updates_help_scroll() {
 #[test]
 fn test_mouse_scroll_changelog_overlay_updates_changelog_scroll() {
     let mut app = create_test_app();
-    app.changelog_scroll = Some(2);
+    app.changelog_scroll = Some(1);
 
     let scroll_only = app.handle_mouse_event(MouseEvent {
         kind: MouseEventKind::ScrollUp,
@@ -386,7 +386,7 @@ fn test_mouse_scroll_changelog_overlay_updates_changelog_scroll() {
     });
 
     assert!(scroll_only);
-    assert_eq!(app.changelog_scroll, Some(3));
+    assert_eq!(app.changelog_scroll, Some(1));
 }
 
 #[test]
@@ -1350,9 +1350,11 @@ fn configure_test_remote_models_with_openai_recommendations(app: &mut App) {
             provider: "OpenAI".to_string(),
             api_method: "openai-oauth".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         })
         .collect();
     app.remote_model_options.push(crate::provider::ModelRoute {
@@ -1360,18 +1362,22 @@ fn configure_test_remote_models_with_openai_recommendations(app: &mut App) {
         provider: "Anthropic".to_string(),
         api_method: "claude-oauth".to_string(),
         available: true,
+        presentation: None,
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     });
     app.remote_model_options.push(crate::provider::ModelRoute {
         model: "claude-opus-4-8".to_string(),
         provider: "Anthropic".to_string(),
         api_method: "claude-api".to_string(),
         available: true,
+        presentation: None,
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     });
     for api_method in ["claude-oauth", "claude-api"] {
         app.remote_model_options.push(crate::provider::ModelRoute {
@@ -1379,9 +1385,11 @@ fn configure_test_remote_models_with_openai_recommendations(app: &mut App) {
             provider: "Anthropic".to_string(),
             api_method: api_method.to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 }
@@ -1397,27 +1405,33 @@ fn configure_test_remote_openrouter_provider_routes(app: &mut App) {
             provider: "auto".to_string(),
             api_method: "openrouter".to_string(),
             available: true,
+            presentation: None,
             detail: "→ Fireworks".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         },
         crate::provider::ModelRoute {
             model: "anthropic/claude-sonnet-4".to_string(),
             provider: "Fireworks".to_string(),
             api_method: "openrouter".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         },
         crate::provider::ModelRoute {
             model: "anthropic/claude-sonnet-4".to_string(),
             provider: "OpenAI".to_string(),
             api_method: "openrouter".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         },
     ];
 }

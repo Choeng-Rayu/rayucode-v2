@@ -72,6 +72,9 @@ fn context_cap_returns_budget_clears_and_preserves_errors() {
                 ApiEvent::Error {
                     code: ErrorCode::UnknownSession,
                     message: "no such session".into(),
+                    detail_code: None,
+                    model_code: None,
+                    request_url: None,
                 },
             ),
         )

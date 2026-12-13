@@ -3,19 +3,33 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Non-overridable engine security and instruction-hierarchy preamble.
+/// Always prepended ahead of the base system prompt (even when a trusted
+/// project or global `system-prompt.md` replaces the default base prompt).
+pub const ENGINE_AUTHORITY_PROMPT: &str = include_str!("prompt/engine_authority.md");
+
 /// Default system prompt for rayucode (embedded at compile time)
 pub const DEFAULT_SYSTEM_PROMPT: &str = include_str!("prompt/system_prompt.md");
 
-/// Load the base system prompt, allowing the user to fully replace the built-in
-/// [`DEFAULT_SYSTEM_PROMPT`]. Precedence: project `./.rayu/system-prompt.md`,
-/// then global `~/.rayu/system-prompt.md`, then the built-in default.
+/// Load the base system prompt, allowing the user to replace the built-in
+/// [`DEFAULT_SYSTEM_PROMPT`] while [`ENGINE_AUTHORITY_PROMPT`] stays active.
+/// Precedence: trusted project `./.rayu/system-prompt.md`, then global
+/// `~/.rayu/system-prompt.md`, then the built-in default.
 ///
-/// This is a *replacement* hook. To merely add guidance on top of the default,
-/// use `.rayu/prompt-overlay.md` instead.
+/// This is a *replacement* hook for persona/workflow guidance. To merely add
+/// guidance on top of the default, use `.rayu/prompt-overlay.md` instead.
 pub fn load_base_system_prompt(working_dir: Option<&Path>) -> String {
     let project_dir = working_dir.unwrap_or(Path::new("."));
+    let project_candidate = project_dir.join(".rayu").join("system-prompt.md");
+    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
+    if !project_trusted && project_candidate.exists() {
+        crate::logging::info(&format!(
+            "Skipping untrusted project system prompt override at {} (trust workspace in [security] config to enable)",
+            project_candidate.display()
+        ));
+    }
     let candidates = [
-        Some(project_dir.join(".rayu").join("system-prompt.md")),
+        project_trusted.then_some(project_candidate),
         crate::storage::rayu_dir()
             .ok()
             .map(|dir| dir.join("system-prompt.md")),
@@ -54,30 +68,76 @@ impl PromptCapabilities {
     }
 }
 
-fn base_system_prompt_parts(
+/// Snapshot of filesystem-backed static prompt guidance captured once per
+/// session so mid-session edits to `.rayu/` files never invalidate the
+/// provider KV cache prefix.
+#[derive(Debug, Clone)]
+pub struct PromptGuidanceSnapshot {
+    pub base_prompt: String,
+    pub overlay: (Option<String>, usize),
+    pub preferred_tools: (Option<String>, usize),
+}
+
+impl Default for PromptGuidanceSnapshot {
+    fn default() -> Self {
+        Self {
+            base_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            overlay: (None, 0),
+            preferred_tools: (None, 0),
+        }
+    }
+}
+
+/// Capture filesystem-backed prompt guidance (`.rayu/system-prompt.md`,
+/// `.rayu/prompt-overlay.md`, `.rayu/preferred-tools.md`) once at a session
+/// boundary.
+pub fn load_prompt_guidance_snapshot(working_dir: Option<&Path>) -> PromptGuidanceSnapshot {
+    PromptGuidanceSnapshot {
+        base_prompt: load_base_system_prompt(working_dir),
+        overlay: load_prompt_overlay_files_from_dir(working_dir),
+        preferred_tools: load_preferred_tools_files_from_dir(working_dir),
+    }
+}
+
+fn base_system_prompt_parts_from_base(
+    base_prompt: String,
     capabilities: PromptCapabilities,
-    working_dir: Option<&Path>,
 ) -> Vec<String> {
-    let mut parts = vec![load_base_system_prompt(working_dir)];
+    let mut parts = vec![ENGINE_AUTHORITY_PROMPT.trim().to_string(), base_prompt];
     if capabilities.mermaid {
         parts.push(MERMAID_PROMPT.to_string());
     }
     parts
 }
 
+fn base_system_prompt_parts(
+    capabilities: PromptCapabilities,
+    working_dir: Option<&Path>,
+) -> Vec<String> {
+    base_system_prompt_parts_from_base(load_base_system_prompt(working_dir), capabilities)
+}
+
 /// Built-in default swarm prompt: model-routing guidance for spawned swarm
 /// agents (which model/effort to pick per task kind). Users can override it by
 /// creating `~/.rayu/swarm-prompt.md` (global) or `./.rayu/swarm-prompt.md`
-/// (project). See [`load_swarm_prompt`].
+/// (trusted project). See [`load_swarm_prompt`].
 pub const DEFAULT_SWARM_PROMPT: &str = include_str!("prompt/swarm_prompt.md");
 
 /// Load the swarm prompt used to steer swarm model routing. Precedence:
-/// project `./.rayu/swarm-prompt.md`, then global `~/.rayu/swarm-prompt.md`,
+/// trusted project `./.rayu/swarm-prompt.md`, then global `~/.rayu/swarm-prompt.md`,
 /// then the built-in [`DEFAULT_SWARM_PROMPT`].
 pub fn load_swarm_prompt(working_dir: Option<&Path>) -> String {
     let project_dir = working_dir.unwrap_or(Path::new("."));
+    let project_candidate = project_dir.join(".rayu").join("swarm-prompt.md");
+    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
+    if !project_trusted && project_candidate.exists() {
+        crate::logging::info(&format!(
+            "Skipping untrusted project swarm prompt override at {} (trust workspace in [security] config to enable)",
+            project_candidate.display()
+        ));
+    }
     let candidates = [
-        Some(project_dir.join(".rayu").join("swarm-prompt.md")),
+        project_trusted.then_some(project_candidate),
         crate::storage::rayu_dir()
             .ok()
             .map(|dir| dir.join("swarm-prompt.md")),
@@ -515,6 +575,29 @@ pub fn build_system_prompt_split_with_agents_md(
     )
 }
 
+/// Build a split prompt using already-captured `AGENTS.md` and `.rayu/` prompt
+/// guidance snapshots so mid-session file edits never bust the provider cache.
+pub fn build_system_prompt_split_with_snapshots(
+    skill_prompt: Option<&str>,
+    available_skills: &[SkillInfo],
+    is_selfdev: bool,
+    memory_prompt: Option<&str>,
+    working_dir: Option<&Path>,
+    agents_md: (Option<String>, ContextInfo),
+    guidance: &PromptGuidanceSnapshot,
+) -> (SplitSystemPrompt, ContextInfo) {
+    build_system_prompt_split_with_capabilities_and_snapshots(
+        skill_prompt,
+        available_skills,
+        is_selfdev,
+        memory_prompt,
+        working_dir,
+        PromptCapabilities::current(),
+        agents_md,
+        guidance,
+    )
+}
+
 fn build_system_prompt_split_with_capabilities_and_agents_md(
     skill_prompt: Option<&str>,
     available_skills: &[SkillInfo],
@@ -524,7 +607,32 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     capabilities: PromptCapabilities,
     agents_md: (Option<String>, ContextInfo),
 ) -> (SplitSystemPrompt, ContextInfo) {
-    let mut static_parts = base_system_prompt_parts(capabilities, working_dir);
+    let guidance = load_prompt_guidance_snapshot(working_dir);
+    build_system_prompt_split_with_capabilities_and_snapshots(
+        skill_prompt,
+        available_skills,
+        is_selfdev,
+        memory_prompt,
+        working_dir,
+        capabilities,
+        agents_md,
+        &guidance,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_system_prompt_split_with_capabilities_and_snapshots(
+    skill_prompt: Option<&str>,
+    available_skills: &[SkillInfo],
+    is_selfdev: bool,
+    memory_prompt: Option<&str>,
+    working_dir: Option<&Path>,
+    capabilities: PromptCapabilities,
+    agents_md: (Option<String>, ContextInfo),
+    guidance: &PromptGuidanceSnapshot,
+) -> (SplitSystemPrompt, ContextInfo) {
+    let mut static_parts =
+        base_system_prompt_parts_from_base(guidance.base_prompt.clone(), capabilities);
     let mut dynamic_parts = Vec::new();
     let mut info = ContextInfo {
         system_prompt_chars: static_parts.join("\n\n").len(),
@@ -553,19 +661,16 @@ fn build_system_prompt_split_with_capabilities_and_agents_md(
     info.has_global_agents_md = md_info.has_global_agents_md;
     info.global_agents_md_chars = md_info.global_agents_md_chars;
 
-    // Add optional prompt overlays from ~/.rayu/ and ./.rayu/
-    let (overlay_content, overlay_chars) = load_prompt_overlay_files_from_dir(working_dir);
-    if let Some(content) = overlay_content {
-        info.prompt_overlay_chars = overlay_chars;
-        static_parts.push(content);
+    // Add optional prompt overlays from ~/.rayu/ and ./.rayu/ (snapshotted per session)
+    if let Some(ref content) = guidance.overlay.0 {
+        info.prompt_overlay_chars = guidance.overlay.1;
+        static_parts.push(content.clone());
     }
 
-    // Add optional preferred-tool guidance (static per project/user)
-    let (preferred_tools_content, preferred_tools_chars) =
-        load_preferred_tools_files_from_dir(working_dir);
-    if let Some(content) = preferred_tools_content {
-        info.preferred_tools_chars = preferred_tools_chars;
-        static_parts.push(content);
+    // Add optional preferred-tool guidance (snapshotted per session)
+    if let Some(ref content) = guidance.preferred_tools.0 {
+        info.preferred_tools_chars = guidance.preferred_tools.1;
+        static_parts.push(content.clone());
     }
 
     // Add available skills list (fairly static)
@@ -664,11 +769,21 @@ pub fn build_session_context(working_dir: Option<&Path>) -> String {
     lines.extend(session_datetime_lines());
     lines.push(format!("OS: {}", std::env::consts::OS));
     lines.push(format!("Architecture: {}", std::env::consts::ARCH));
+    if let Some(shell) = current_shell_label() {
+        lines.push(format!("Shell: {}", shell));
+    }
     lines.push(format!(
         "RayuCode version: {} ({})",
         rayucode_build_meta::version(),
         rayucode_build_meta::git_hash()
     ));
+
+    if let Ok(rayu_dir) = crate::storage::rayu_dir() {
+        lines.push(format!(
+            "Scratchpad directory: {}",
+            rayu_dir.join("scratch").display()
+        ));
+    }
 
     if let Some(hardware) = hardware_context() {
         lines.push(hardware);
@@ -678,11 +793,28 @@ pub fn build_session_context(working_dir: Option<&Path>) -> String {
     if let Some(cwd) = cwd.as_deref() {
         lines.push(format!("Working directory: {}", cwd.display()));
         if let Some(git_info) = get_git_info(Some(cwd)) {
+            lines.push("Is git repository: true".to_string());
             lines.push(git_info);
+        } else {
+            lines.push("Is git repository: false".to_string());
         }
     }
 
     lines.join("\n")
+}
+
+fn current_shell_label() -> Option<String> {
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| Some("cmd.exe".to_string()))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL").ok().filter(|v| !v.trim().is_empty())
+    }
 }
 
 fn session_datetime_lines() -> [String; 3] {
@@ -741,12 +873,16 @@ fn get_git_info(working_dir: Option<&Path>) -> Option<String> {
 }
 
 fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
-    let mut command = Command::new("git");
-    if let Some(dir) = working_dir {
-        command.current_dir(dir);
-    }
+    let git_cmd = || {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        crate::platform::apply_no_console_window(&mut cmd);
+        cmd
+    };
     // Check if we're in a git repo
-    let in_repo = command
+    let in_repo = git_cmd()
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .ok()
@@ -760,11 +896,7 @@ fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
     let mut info = vec!["Git:".to_string()];
 
     // Current branch
-    let mut branch_command = Command::new("git");
-    if let Some(dir) = working_dir {
-        branch_command.current_dir(dir);
-    }
-    if let Ok(output) = branch_command.args(["branch", "--show-current"]).output()
+    if let Ok(output) = git_cmd().args(["branch", "--show-current"]).output()
         && output.status.success()
     {
         let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -773,12 +905,21 @@ fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
         }
     }
 
-    // Short status (modified files count)
-    let mut status_command = Command::new("git");
-    if let Some(dir) = working_dir {
-        status_command.current_dir(dir);
+    // Default / main branch if origin/HEAD is configured
+    if let Ok(output) = git_cmd()
+        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .output()
+        && output.status.success()
+    {
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let main_branch = raw.strip_prefix("origin/").unwrap_or(&raw);
+        if !main_branch.is_empty() {
+            info.push(format!("  Main branch: {}", main_branch));
+        }
     }
-    if let Ok(output) = status_command.args(["status", "--porcelain"]).output()
+
+    // Short status (modified files count)
+    if let Ok(output) = git_cmd().args(["status", "--porcelain"]).output()
         && output.status.success()
     {
         let status = String::from_utf8_lossy(&output.stdout);
@@ -794,10 +935,27 @@ fn get_git_info_uncached(working_dir: Option<&Path>) -> Option<String> {
         }
     }
 
+    // Recent commits (last 5 one-line summaries for rapid repo orientation)
+    if let Ok(output) = git_cmd()
+        .args(["log", "-n", "5", "--oneline", "--no-decorate"])
+        .output()
+        && output.status.success()
+    {
+        let log_out = String::from_utf8_lossy(&output.stdout);
+        let commits: Vec<&str> = log_out.lines().filter(|l| !l.trim().is_empty()).collect();
+        if !commits.is_empty() {
+            info.push("  Recent commits:".to_string());
+            for line in commits {
+                let clipped = crate::util::truncate_str(line, 120);
+                info.push(format!("    {}", clipped));
+            }
+        }
+    }
+
     if info.len() > 1 {
         Some(info.join("\n"))
     } else {
-        None
+        Some("Git:\n  Status: clean (no commits yet)".to_string())
     }
 }
 
@@ -960,6 +1118,7 @@ fn load_instruction_files_from_dirs(
     }
 
     for (rel, label) in [
+        ("CLAUDE.md", "Project Instructions (CLAUDE.md)"),
         ("RAYU.md", "Project Instructions (RAYU.md)"),
         (".rayu/RAYU.md", "Project Instructions (.rayu/RAYU.md)"),
         ("RAYU.local.md", "Project Instructions (RAYU.local.md)"),
@@ -998,13 +1157,29 @@ fn load_instruction_files_from_dirs(
 
     if contents.is_empty() {
         (None, info)
+    } else if contents.len() == 1 {
+        (Some(contents.remove(0)), info)
     } else {
+        // Several files loaded: state how they combine so conflicts resolve
+        // predictably. Load order is unchanged (project before global, and
+        // within a scope AGENTS.md, RAYU.md, .rayu/RAYU.md, RAYU.local.md).
+        contents.insert(0, INSTRUCTION_PRECEDENCE_NOTE.to_string());
         (Some(contents.join("\n\n")), info)
     }
 }
 
-/// Load instruction files (`AGENTS.md`, `RAYU.md`, `RAYU.local.md`, `.rayu/RAYU.md`,
-/// and global `~/AGENTS.md`, `~/.rayu/RAYU.md`) from a specific working directory.
+/// Precedence rule prepended when more than one instruction file loads.
+const INSTRUCTION_PRECEDENCE_NOTE: &str = "# Instruction Precedence\n\n\
+Several instruction files follow. When they conflict: the user's direct requests \
+win, then project files over global files. Within the project, later and more \
+specific files refine earlier ones (AGENTS.md, then CLAUDE.md, then RAYU.md, \
+then .rayu/RAYU.md, then RAYU.local.md). Global files (~/AGENTS.md, ~/.rayu/RAYU.md) \
+apply only where the project files are silent.";
+
+/// Load instruction files from a working directory, in this order: project
+/// `AGENTS.md`, `RAYU.md`, `.rayu/RAYU.md`, `RAYU.local.md`, then global
+/// `~/AGENTS.md` and `~/.rayu/RAYU.md`. Files resolving to the same path load
+/// once. With several files, an "Instruction Precedence" header is prepended.
 pub fn load_agents_md_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, ContextInfo) {
     let project_dir = working_dir.unwrap_or(Path::new("."));
     let global_agents_md = crate::storage::user_home_path("AGENTS.md").ok();
@@ -1035,16 +1210,26 @@ fn load_prompt_overlay_files_from_dir(working_dir: Option<&Path>) -> (Option<Str
 
     let project_dir = working_dir.unwrap_or(Path::new("."));
     let project_overlay = project_dir.join(".rayu").join("prompt-overlay.md");
-    if let Some((content, size)) = load_file(
-        &project_overlay,
-        "Project Prompt Overlay (.rayu/prompt-overlay.md)",
-    ) {
-        total_chars += size;
-        contents.push(content);
+    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
+    let mut loaded_project = false;
+    if project_trusted {
+        if let Some((content, size)) = load_file(
+            &project_overlay,
+            "Project Prompt Overlay (.rayu/prompt-overlay.md)",
+        ) {
+            total_chars += size;
+            contents.push(content);
+            loaded_project = true;
+        }
+    } else if project_overlay.exists() {
+        crate::logging::info(&format!(
+            "Skipping untrusted project prompt overlay at {} (trust workspace in [security] config to enable)",
+            project_overlay.display()
+        ));
     }
 
     if let Ok(global_overlay) = crate::storage::rayu_dir().map(|dir| dir.join("prompt-overlay.md"))
-        && !same_canonical_path(&project_overlay, &global_overlay)
+        && !(loaded_project && same_canonical_path(&project_overlay, &global_overlay))
         && let Some((content, size)) = load_file(
             &global_overlay,
             "Global Prompt Overlay (~/.rayu/prompt-overlay.md)",
@@ -1080,17 +1265,28 @@ fn load_preferred_tools_files_from_dir(working_dir: Option<&Path>) -> (Option<St
 
     let project_dir = working_dir.unwrap_or(Path::new("."));
     let project_preferred_tools = project_dir.join(".rayu").join("preferred-tools.md");
-    if let Some((content, size)) = load_file(
-        &project_preferred_tools,
-        "Project Preferred Tools (.rayu/preferred-tools.md)",
-    ) {
-        total_chars += size;
-        contents.push(content);
+    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
+    let mut loaded_project = false;
+    if project_trusted {
+        if let Some((content, size)) = load_file(
+            &project_preferred_tools,
+            "Project Preferred Tools (.rayu/preferred-tools.md)",
+        ) {
+            total_chars += size;
+            contents.push(content);
+            loaded_project = true;
+        }
+    } else if project_preferred_tools.exists() {
+        crate::logging::info(&format!(
+            "Skipping untrusted project preferred-tools override at {} (trust workspace in [security] config to enable)",
+            project_preferred_tools.display()
+        ));
     }
 
     if let Ok(global_preferred_tools) =
         crate::storage::rayu_dir().map(|dir| dir.join("preferred-tools.md"))
-        && !same_canonical_path(&project_preferred_tools, &global_preferred_tools)
+        && !(loaded_project
+            && same_canonical_path(&project_preferred_tools, &global_preferred_tools))
         && let Some((content, size)) = load_file(
             &global_preferred_tools,
             "Global Preferred Tools (~/.rayu/preferred-tools.md)",

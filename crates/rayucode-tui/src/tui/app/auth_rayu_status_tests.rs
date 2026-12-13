@@ -153,8 +153,14 @@ fn credits_lines_render_team_pacing_windows_and_daily_turns() {
         joined.contains("Team extra credits: 450.00 remaining"),
         "{joined}"
     );
-    assert!(joined.contains("Session window: 40.00 / 100.00 used"), "{joined}");
-    assert!(joined.contains("Weekly window: 120.00 / 300.00 used"), "{joined}");
+    assert!(
+        joined.contains("Session window: 40.00 / 100.00 used"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("Weekly window: 120.00 / 300.00 used"),
+        "{joined}"
+    );
     assert!(joined.contains("Daily turns: 25 / 100 used"), "{joined}");
     assert!(!joined.to_ascii_lowercase().contains("billing"));
 }

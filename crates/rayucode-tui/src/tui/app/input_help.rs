@@ -32,9 +32,7 @@ impl App {
             "model" if other_providers => {
                 "/model\nOpen model picker.\n\n/model <name>\nSwitch model.\n\n/model <name>@<provider>\nPin OpenRouter routing (@auto clears pin)."
             }
-            "model" => {
-                "/model\nOpen model picker.\n\n/model <name>\nSwitch Rayu model."
-            }
+            "model" => "/model\nOpen model picker.\n\n/model <name>\nSwitch Rayu model.",
             "provider-test-coverage"
             | "provider test coverage"
             | "model-status"
@@ -153,7 +151,6 @@ impl App {
             "goals" => {
                 "/goals\nOpen the goals overview in the side panel.\n\n/goals resume\nResume the most relevant active goal for this session/project.\n\n/goals show <id>\nOpen a specific goal in the side panel."
             }
-            "swarm" => "/swarm\nOpen the Project Activity Dashboard on the My Swarm tab.\n\n/swarm [on|off|status]\nEnable, disable, or inspect swarm features for this session.",
             "overnight" => {
                 "/overnight <hours>[h|m] [mission]\nStart one overnight coordinator with a target wake/report time. The coordinator prioritizes verifiable, low-risk work, maintains structured logs, updates review notes, and generates a review HTML page.\n\n/overnight status\nShow the latest overnight run status.\n\n/overnight log\nShow recent overnight events.\n\n/overnight review\nOpen the generated review page.\n\n/overnight cancel\nRequest cancellation after the current coordinator turn reaches a safe boundary."
             }
@@ -212,14 +209,15 @@ impl App {
             "usage" if other_providers => {
                 "/usage [provider]\nFetch and display usage limits for connected providers. Pass a provider (claude, openai, copilot, cursor, gemini, ...) to show a card for just that provider. This command only reports real connected-provider usage windows and reset times."
             }
-            "usage" => {
-                "/usage\nFetch and display usage limits for your connected Rayu account."
-            }
+            "usage" => "/usage\nFetch and display usage limits for your connected Rayu account.",
             "rayu" => {
                 "/login rayu\nSign in to your Rayu account in the browser and connect Rayu hosted models with a live catalog.\n\n/account rayu status\nShow the signed-in account, plan, and remaining credits.\n\n/account rayu manage\nOpen your Rayu dashboard in the browser.\n\n/account rayu logout\nClear the local Rayu session and caches."
             }
             "version" => "/version\nShow rayu version/build details.",
             "changelog" => "/changelog\nShow recent changes embedded in this build.",
+            "notifications" | "announcements" => {
+                "/notifications\nOpen active system announcements from RayuCode (alias: /announcements).\n\nUse n/p or ←/→ to switch announcements, j/k or scroll to read, o/Enter to open a link, r to refresh, and Esc/q to close."
+            }
             "quit" => "/quit\nExit rayu.",
             "config" => {
                 "/config\nShow active configuration.\n\n/config init\nCreate default config file.\n\n/config edit\nOpen config in $EDITOR."

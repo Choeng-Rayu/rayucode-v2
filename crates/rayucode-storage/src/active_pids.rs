@@ -62,6 +62,7 @@ pub fn register_active_pid(session_id: &str, pid: u32) {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(dir.join(session_id), pid.to_string());
     }
+    register_active_product(session_id, pid);
 }
 
 /// Remove the active-PID record for `session_id`, if present.
@@ -69,9 +70,378 @@ pub fn unregister_active_pid(session_id: &str) {
     if let Some(dir) = active_pids_dir() {
         let _ = std::fs::remove_file(dir.join(session_id));
     }
+    if let Some(dir) = active_products_dir() {
+        let _ = std::fs::remove_file(dir.join(session_id));
+    }
     // A closed session is never streaming, and its internal flag is moot.
     unmark_streaming(session_id);
     set_session_internal(session_id, false);
+}
+
+/// Directory holding, per live session, which product's process owns it
+/// (`~/.rayu/active_products/<session_id>` containing `<product> <pid>`).
+///
+/// CLI, VS Code and Desktop each run their own daemon over the same shared
+/// `~/.rayu/sessions`. A transcript is one linear log, so only one daemon may
+/// run turns for a session at a time; this marker lets a second product see
+/// the session is live elsewhere instead of loading a second, diverging copy.
+/// It is a sidecar so the long-standing `active_pids` format stays exactly as
+/// older readers expect.
+pub fn active_products_dir() -> Option<PathBuf> {
+    rayu_dir().ok().map(|d| d.join("active_products"))
+}
+
+fn write_active_product_atomic(dir: &std::path::Path, session_id: &str, content: &str) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let _ = rayucode_core::fs::set_directory_permissions_owner_only(dir);
+    let target = dir.join(session_id);
+    if let Ok(existing) = std::fs::symlink_metadata(&target)
+        && existing.file_type().is_symlink()
+    {
+        return;
+    }
+    let nonce: u64 = rand::random();
+    let tmp = dir.join(format!(
+        ".{session_id}.tmp.{}.{nonce:016x}",
+        std::process::id()
+    ));
+    let write_ok = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        drop(file);
+        #[cfg(not(unix))]
+        {
+            let _ = rayucode_core::fs::set_permissions_owner_only(&tmp);
+        }
+        if let Ok(existing) = std::fs::symlink_metadata(&target)
+            && existing.file_type().is_symlink()
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to overwrite symlinked active_products entry",
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&target);
+        }
+        std::fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if write_ok.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn register_active_product(session_id: &str, pid: u32) {
+    register_session_active_products(
+        session_id,
+        pid,
+        &[rayucode_core::product::Product::current()],
+    );
+}
+
+/// Record the owning daemon PID and all currently attached interactive products
+/// for `session_id` in `~/.rayu/active_products/<session_id>`.
+///
+/// Format is strictly backward compatible with older readers:
+/// `<primary_product> <pid>[ <extra_product>...]`
+/// Old readers parse tokens 0 and 1 (`<primary_product>` and `<pid>`); newer
+/// readers also parse any trailing attached product ids.
+pub fn register_session_active_products(
+    session_id: &str,
+    pid: u32,
+    products: &[rayucode_core::product::Product],
+) {
+    if !is_plain_file_name(session_id) {
+        return;
+    }
+    let Some(dir) = active_products_dir() else {
+        return;
+    };
+    let mut deduped: Vec<rayucode_core::product::Product> = Vec::with_capacity(products.len());
+    for &product in products {
+        if !deduped.contains(&product) {
+            deduped.push(product);
+        }
+    }
+    if deduped.is_empty() {
+        deduped.push(rayucode_core::product::Product::current());
+    }
+    let mut parts = Vec::with_capacity(deduped.len() + 1);
+    parts.push(deduped[0].as_str().to_string());
+    parts.push(pid.to_string());
+    for extra in &deduped[1..] {
+        parts.push(extra.as_str().to_string());
+    }
+    write_active_product_atomic(&dir, session_id, &parts.join(" "));
+}
+
+/// A session id usable as one file name inside `active_products/` (SEC-8).
+fn is_plain_file_name(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id != "."
+        && session_id != ".."
+        && !session_id.contains(['/', '\\', '\0'])
+        && !session_id
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn read_active_product_record(
+    session_id: &str,
+) -> Option<(
+    rayucode_core::product::Product,
+    u32,
+    Vec<rayucode_core::product::Product>,
+)> {
+    if !is_plain_file_name(session_id) {
+        return None;
+    }
+    let dir = active_products_dir()?;
+    if std::fs::symlink_metadata(&dir)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        return None;
+    }
+    let path = dir.join(session_id);
+    if std::fs::symlink_metadata(&path)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut parts = raw.split_whitespace();
+    let primary = rayucode_core::product::Product::parse(parts.next()?)?;
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    if !process_is_running(pid) {
+        return None;
+    }
+    let mut products = vec![primary];
+    for extra in parts {
+        if let Some(parsed) = rayucode_core::product::Product::parse(extra)
+            && !products.contains(&parsed)
+        {
+            products.push(parsed);
+        }
+    }
+    products.sort_by_key(|p| p.as_str());
+    Some((primary, pid, products))
+}
+
+/// The product whose live process owns `session_id`, when that is a product
+/// other than the running one. `None` when the session is not live, is owned
+/// by this product, or its owner has exited (stale markers are ignored).
+pub fn session_owned_by_other_product(session_id: &str) -> Option<rayucode_core::product::Product> {
+    let product = session_owner_product(session_id)?;
+    if product == rayucode_core::product::Product::current() {
+        return None;
+    }
+    Some(product)
+}
+
+/// The foreign live daemon (`pid != std::process::id()`) that owns `session_id`,
+/// if any. Returns `None` when the session is not live, is owned by THIS daemon
+/// process (allowing multi-UI mirroring inside the shared daemon), or its owner
+/// exited.
+pub fn session_owned_by_other_daemon(
+    session_id: &str,
+) -> Option<(rayucode_core::product::Product, u32)> {
+    let (primary, pid, _) = read_active_product_record(session_id)?;
+    if pid == std::process::id() {
+        return None;
+    }
+    Some((primary, pid))
+}
+
+/// The product whose live process owns `session_id` (including the current
+/// product), or `None` when the session is not live or its owner exited.
+pub fn session_owner_product(session_id: &str) -> Option<rayucode_core::product::Product> {
+    read_active_product_record(session_id).map(|(primary, _, _)| primary)
+}
+
+/// All live products attached to `session_id` (canonical sorted order), or
+/// empty when the session is not live or its owner exited.
+pub fn session_active_products(session_id: &str) -> Vec<rayucode_core::product::Product> {
+    read_active_product_record(session_id)
+        .map(|(_, _, products)| products)
+        .unwrap_or_default()
+}
+
+/// Live `(session_id, product)` entries across all running product daemons.
+pub fn live_product_sessions() -> Vec<(String, rayucode_core::product::Product)> {
+    let Some(dir) = active_products_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(product) = session_owner_product(&name) {
+            out.push((name, product));
+        }
+    }
+    out
+}
+
+/// Directory storing per-product daemon socket metadata
+/// (`~/.rayu/product_sockets/<product>.json`). Kept separate from plain-text
+/// `active_products/<session_id>` so older binaries keep full compatibility
+/// while newer daemons can route cross-product Telegram turns and commands to
+/// whichever product daemon owns a live session.
+pub fn product_sockets_dir() -> Option<PathBuf> {
+    rayu_dir().ok().map(|d| d.join("product_sockets"))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProductSocketRecord {
+    product: String,
+    pid: u32,
+    socket_path: PathBuf,
+}
+
+/// Record the running product daemon's internal socket path in
+/// `~/.rayu/product_sockets/<product>.json` (0o700 dir, 0o600 file).
+pub fn register_product_socket(socket_path: &std::path::Path) {
+    let Some(dir) = product_sockets_dir() else {
+        return;
+    };
+    let product = rayucode_core::product::Product::current();
+    let path = dir.join(format!("{}.json", product.as_str()));
+    let record = ProductSocketRecord {
+        product: product.as_str().to_string(),
+        pid: std::process::id(),
+        socket_path: socket_path.to_path_buf(),
+    };
+    let _ = crate::write_json_secret(&path, &record);
+}
+
+/// Remove the running product's socket registry file if it is still owned by
+/// `expected_pid`, avoiding races with a replacement daemon.
+pub fn unregister_product_socket(expected_pid: u32) {
+    let Some(dir) = product_sockets_dir() else {
+        return;
+    };
+    let product = rayucode_core::product::Product::current();
+    let path = dir.join(format!("{}.json", product.as_str()));
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_str::<ProductSocketRecord>(&raw) else {
+        return;
+    };
+    if record.pid == expected_pid {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Verify that `socket_path` is a real local socket owned by the current user
+/// (and not a symlink or another user's socket).
+fn is_trusted_socket_path(socket_path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let Ok(meta) = std::fs::symlink_metadata(socket_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+        meta.file_type().is_socket()
+    }
+    #[cfg(not(unix))]
+    {
+        socket_path.exists()
+    }
+}
+
+/// Candidate default socket locations for `product` when a live session exists
+/// for that product but its `product_sockets/<product>.json` record is absent
+/// or stale.
+fn fallback_socket_candidates(product: rayucode_core::product::Product) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(rayu_home) = rayu_dir()
+        && product == rayucode_core::product::Product::Desktop
+    {
+        candidates.push(
+            rayu_home
+                .join("desktop-instance")
+                .join("run")
+                .join("rayu.sock"),
+        );
+    }
+    let base = crate::base_runtime_dir();
+    let default_dir = match product.runtime_subdir() {
+        Some(subdir) => base.join(subdir),
+        None => base,
+    };
+    candidates.push(default_dir.join("rayu.sock"));
+    candidates
+}
+
+#[cfg(unix)]
+fn socket_accepts_connection(socket_path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+}
+
+#[cfg(not(unix))]
+fn socket_accepts_connection(socket_path: &std::path::Path) -> bool {
+    socket_path.exists()
+}
+
+/// Resolve the live daemon socket path for `product`, if its registered PID is
+/// still alive and its socket path is reachable (or if a live session for that
+/// product exists and its canonical default socket accepts connections).
+pub fn product_socket_for(product: rayucode_core::product::Product) -> Option<PathBuf> {
+    if let Some(dir) = product_sockets_dir()
+        && let Ok(raw) = std::fs::read_to_string(dir.join(format!("{}.json", product.as_str())))
+        && let Ok(record) = serde_json::from_str::<ProductSocketRecord>(&raw)
+        && rayucode_core::product::Product::parse(&record.product) == Some(product)
+        && process_is_running(record.pid)
+        && is_trusted_socket_path(&record.socket_path)
+        && socket_accepts_connection(&record.socket_path)
+    {
+        return Some(record.socket_path);
+    }
+
+    // Fallback: only probe canonical product sockets when this RAYU_HOME has a
+    // live session recorded for `product` (prevents probing unrelated host
+    // sockets in sandboxed tests or when the product isn't running here).
+    let has_live_session = live_product_sessions()
+        .into_iter()
+        .any(|(_, owner)| owner == product);
+    if !has_live_session {
+        return None;
+    }
+
+    fallback_socket_candidates(product)
+        .into_iter()
+        .find(|candidate| is_trusted_socket_path(candidate) && socket_accepts_connection(candidate))
 }
 
 /// Remove every active-PID marker owned by `pid`, returning
@@ -545,6 +915,174 @@ mod tests {
             .expect("restore write access");
         assert_eq!(prune_active_pids_owned_by(me), (1, 0));
 
+        rayucode_core::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn live_session_of_another_product_is_reported_and_stale_ones_are_not() {
+        use rayucode_core::product::{Product, RAYU_PRODUCT_ENV};
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        rayucode_core::env::set_var("RAYU_HOME", temp.path());
+
+        // The CLI daemon (this process) owns the session.
+        rayucode_core::env::remove_var(RAYU_PRODUCT_ENV);
+        register_active_pid("session_shared", std::process::id());
+        assert_eq!(session_owned_by_other_product("session_shared"), None);
+
+        // Desktop sees it as live in the CLI.
+        rayucode_core::env::set_var(RAYU_PRODUCT_ENV, "desktop");
+        assert_eq!(
+            session_owned_by_other_product("session_shared"),
+            Some(Product::Cli)
+        );
+
+        // A dead owner never blocks.
+        let dir = active_products_dir().unwrap();
+        std::fs::write(dir.join("session_stale"), "cli 999999").unwrap();
+        assert_eq!(session_owned_by_other_product("session_stale"), None);
+
+        // Closing the session clears the marker.
+        unregister_active_pid("session_shared");
+        assert_eq!(session_owned_by_other_product("session_shared"), None);
+
+        rayucode_core::env::remove_var(RAYU_PRODUCT_ENV);
+        rayucode_core::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn multi_product_active_markers_preserve_legacy_prefix_and_reject_symlinks() {
+        use rayucode_core::product::Product;
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        rayucode_core::env::set_var("RAYU_HOME", temp.path());
+
+        let me = std::process::id();
+        register_session_active_products(
+            "session_mirrored",
+            me,
+            &[Product::Desktop, Product::Vscode, Product::Desktop],
+        );
+        // Legacy readers still parse token 0 (`desktop`) and token 1 (`<pid>`).
+        let raw = std::fs::read_to_string(active_products_dir().unwrap().join("session_mirrored"))
+            .unwrap();
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        assert_eq!(tokens[0], "desktop");
+        assert_eq!(tokens[1], me.to_string());
+        assert_eq!(
+            session_active_products("session_mirrored"),
+            vec![Product::Desktop, Product::Vscode]
+        );
+        // Same PID -> not owned by another daemon (allows multi-UI mirroring).
+        assert_eq!(session_owned_by_other_daemon("session_mirrored"), None);
+
+        // Foreign live PID (parent pid or init pid 1 on Unix) IS reported as another daemon.
+        #[cfg(unix)]
+        {
+            let other_live_pid = unsafe { libc::getppid() as u32 };
+            if other_live_pid > 0 && other_live_pid != me {
+                register_session_active_products(
+                    "session_foreign",
+                    other_live_pid,
+                    &[Product::Vscode],
+                );
+                assert_eq!(
+                    session_owned_by_other_daemon("session_foreign"),
+                    Some((Product::Vscode, other_live_pid))
+                );
+            }
+        }
+
+        // Traversal / invalid session IDs and symlinks are ignored (SEC-8).
+        register_session_active_products("../escape", me, &[Product::Cli]);
+        assert!(session_active_products("../escape").is_empty());
+        #[cfg(unix)]
+        {
+            let victim = temp.path().join("victim");
+            std::fs::write(&victim, "original").unwrap();
+            let link = active_products_dir().unwrap().join("session_symlink");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            register_session_active_products("session_symlink", me, &[Product::Cli]);
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+            assert!(session_active_products("session_symlink").is_empty());
+        }
+
+        rayucode_core::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn product_socket_registry_tracks_live_owners_and_guards_pid() {
+        use rayucode_core::product::{Product, RAYU_PRODUCT_ENV};
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        rayucode_core::env::set_var("RAYU_HOME", temp.path());
+
+        let desktop_sock = temp.path().join("desktop with spaces").join("rayu.sock");
+        std::fs::create_dir_all(desktop_sock.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        let _listener = std::os::unix::net::UnixListener::bind(&desktop_sock).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&desktop_sock, "").unwrap();
+
+        rayucode_core::env::set_var(RAYU_PRODUCT_ENV, "desktop");
+        register_product_socket(&desktop_sock);
+        assert_eq!(
+            product_socket_for(Product::Desktop),
+            Some(desktop_sock.clone())
+        );
+
+        // Wrong PID must not clobber the active daemon's socket record.
+        unregister_product_socket(std::process::id().wrapping_add(1));
+        assert_eq!(
+            product_socket_for(Product::Desktop),
+            Some(desktop_sock.clone())
+        );
+
+        // Matching PID removes it cleanly.
+        unregister_product_socket(std::process::id());
+        assert_eq!(product_socket_for(Product::Desktop), None);
+
+        // Regular files (non-sockets) are rejected on Unix.
+        #[cfg(unix)]
+        {
+            let fake_file = temp.path().join("fake.sock");
+            std::fs::write(&fake_file, "").unwrap();
+            register_product_socket(&fake_file);
+            assert_eq!(product_socket_for(Product::Desktop), None);
+            unregister_product_socket(std::process::id());
+        }
+
+        // Canonical Desktop fallback under RAYU_HOME/desktop-instance/run/rayu.sock
+        // resolves when a live Desktop session exists even without product_sockets/*.json,
+        // or when the primary record points to an unresponsive/stale socket.
+        #[cfg(unix)]
+        {
+            let fallback_sock = temp
+                .path()
+                .join("desktop-instance")
+                .join("run")
+                .join("rayu.sock");
+            std::fs::create_dir_all(fallback_sock.parent().unwrap()).unwrap();
+            let _fallback_listener =
+                std::os::unix::net::UnixListener::bind(&fallback_sock).unwrap();
+            register_active_pid("session_desktop_fallback", std::process::id());
+            assert_eq!(
+                product_socket_for(Product::Desktop),
+                Some(fallback_sock.clone())
+            );
+
+            // A dead primary socket (listener dropped) falls through to the live fallback.
+            let dead_primary = temp.path().join("dead-primary.sock");
+            {
+                let _dead_listener = std::os::unix::net::UnixListener::bind(&dead_primary).unwrap();
+            }
+            register_product_socket(&dead_primary);
+            assert_eq!(product_socket_for(Product::Desktop), Some(fallback_sock));
+            unregister_product_socket(std::process::id());
+            unregister_active_pid("session_desktop_fallback");
+        }
+
+        rayucode_core::env::remove_var(RAYU_PRODUCT_ENV);
         rayucode_core::env::remove_var("RAYU_HOME");
     }
 }

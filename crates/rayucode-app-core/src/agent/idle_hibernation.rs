@@ -207,6 +207,7 @@ mod tests {
             urgent: false,
             source: SoftInterruptSource::User,
             client_id: None,
+            system_reminder: None,
         });
         assert!(agent.hibernate_idle_caches().is_none());
         queue.lock().unwrap().clear();

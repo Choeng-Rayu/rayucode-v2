@@ -330,6 +330,7 @@ where
 
 pub(in crate::tui::app) mod newline;
 mod paste_guard;
+pub(in crate::tui::app) use paste_guard::consume_paste_trailing_enter;
 #[cfg(test)]
 pub(in crate::tui::app) use paste_guard::expire_for_test as paste_guard_expire_for_test;
 use paste_guard::load_dropped_image;
@@ -355,8 +356,25 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
     // handled by explicit clipboard shortcuts instead (Ctrl+V/Alt+V/Cmd+V smart-paste).
     if let Some(paths) = parse_dropped_paths(&text) {
         let item_count = paths.len();
+        let has_existing_text = !app.input.trim().is_empty();
+        let quote_for_context = item_count > 1 || has_existing_text;
+        let needs_leading_space = app
+            .input
+            .get(..app.cursor_pos)
+            .and_then(|before| before.chars().next_back())
+            .is_some_and(|ch| !ch.is_whitespace());
+        let needs_trailing_space = app
+            .input
+            .get(app.cursor_pos..)
+            .and_then(|after| after.chars().next())
+            .is_some_and(|ch| !ch.is_whitespace());
+        if needs_leading_space {
+            insert_input_text(app, " ");
+        }
+
         let mut image_count = 0;
         let mut file_count = 0;
+        let mut folder_count = 0;
 
         for (index, path) in paths.into_iter().enumerate() {
             if index > 0 {
@@ -371,24 +389,21 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
                 );
                 image_count += 1;
             } else {
-                insert_input_text(app, &format_dropped_path(&path, item_count > 1));
-                file_count += 1;
+                let is_dir = path.is_dir();
+                insert_input_text(app, &format_dropped_path(&path, quote_for_context));
+                if is_dir {
+                    folder_count += 1;
+                } else {
+                    file_count += 1;
+                }
             }
         }
 
-        let notice = match (image_count, file_count) {
-            (images, 0) => format!(
-                "Dropped {images} image{}",
-                if images == 1 { "" } else { "s" }
-            ),
-            (0, files) => format!("Dropped {files} file{}", if files == 1 { "" } else { "s" }),
-            (images, files) => format!(
-                "Dropped {images} image{} and {files} file{}",
-                if images == 1 { "" } else { "s" },
-                if files == 1 { "" } else { "s" }
-            ),
-        };
-        app.set_status_notice(notice);
+        if needs_trailing_space {
+            insert_input_text(app, " ");
+        }
+
+        app.set_status_notice(format_dropped_notice(image_count, file_count, folder_count));
     } else if let Some(url) = super::extract_image_url(&text) {
         crate::logging::info(&format!("Downloading image from pasted URL: {}", url));
         app.set_status_notice("Downloading image...");
@@ -410,9 +425,35 @@ pub(super) fn handle_paste(app: &mut App, text: String) {
     }
 }
 
+fn trim_redundant_windows_trailing_backslash(value: &str) -> &str {
+    let mut trimmed = value;
+    while trimmed.ends_with('\\') && !trimmed.ends_with(":\\") && trimmed != "\\\\" {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    trimmed
+}
+
 fn format_dropped_path(path: &std::path::Path, quote_for_batch: bool) -> String {
+    format_dropped_path_for_platform(path, quote_for_batch, cfg!(windows))
+}
+
+fn format_dropped_path_for_platform(
+    path: &std::path::Path,
+    quote_for_batch: bool,
+    windows_paths: bool,
+) -> String {
     let value = path.to_string_lossy();
-    if quote_for_batch
+    if windows_paths {
+        // Windows paths use `\` as a literal separator and cannot contain `"`.
+        // Never double backslashes, and only quote multi-item paths when
+        // whitespace or `'` would split tokens.
+        let cleaned = trim_redundant_windows_trailing_backslash(&value);
+        if quote_for_batch && cleaned.chars().any(|ch| ch.is_whitespace() || ch == '\'') {
+            format!("\"{cleaned}\"")
+        } else {
+            cleaned.to_string()
+        }
+    } else if quote_for_batch
         && value
             .chars()
             .any(|ch| ch.is_whitespace() || matches!(ch, '\\' | '\'' | '"'))
@@ -477,26 +518,61 @@ fn attach_dropped_images(app: &mut App) -> bool {
     true
 }
 
-pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
-    if crate::tui::is_ssh_remote() {
-        return None;
+fn format_dropped_notice(images: usize, files: usize, folders: usize) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if images > 0 {
+        parts.push(format!(
+            "{images} image{}",
+            if images == 1 { "" } else { "s" }
+        ));
     }
-    let trimmed = text.trim();
-    let literal_path = PathBuf::from(trimmed);
-    if literal_path.is_file() {
-        return Some(vec![literal_path]);
+    if files > 0 {
+        parts.push(format!("{files} file{}", if files == 1 { "" } else { "s" }));
     }
+    if folders > 0 {
+        parts.push(format!(
+            "{folders} folder{}",
+            if folders == 1 { "" } else { "s" }
+        ));
+    }
+    match parts.as_slice() {
+        [only] => format!("Dropped {only}"),
+        [first, second] => format!("Dropped {first} and {second}"),
+        [first, second, third] => format!("Dropped {first}, {second}, and {third}"),
+        _ => "Dropped items".to_string(),
+    }
+}
 
+fn is_dropped_path(path: &std::path::Path) -> bool {
+    path.is_file() || (path.is_dir() && path.is_absolute() && path.file_name().is_some())
+}
+
+fn tokenize_dropped_paths(trimmed: &str, windows_paths: bool) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut token = String::new();
     let mut quote = None;
     let mut escaped = false;
-    for ch in trimmed.chars() {
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
         if escaped {
             token.push(ch);
             escaped = false;
-        } else if ch == '\\' && quote != Some('\'') {
+        } else if !windows_paths && ch == '\\' && quote.is_none() {
             escaped = true;
+        } else if !windows_paths && ch == '\\' && quote == Some('"') {
+            if matches!(chars.peek(), Some('"' | '\\'))
+                && let Some(next_ch) = chars.next()
+            {
+                token.push(next_ch);
+            } else {
+                token.push('\\');
+            }
+        } else if windows_paths && ch == '\'' && quote == Some('\'') && chars.peek() == Some(&'\'')
+        {
+            // PowerShell escapes an embedded apostrophe inside single-quoted
+            // dropped paths as `''`.
+            chars.next();
+            token.push('\'');
         } else if matches!(ch, '\'' | '"') {
             if quote == Some(ch) {
                 quote = None;
@@ -522,16 +598,33 @@ pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
     if tokens.is_empty() {
         return None;
     }
+    Some(tokens)
+}
+
+pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
+    if crate::tui::is_ssh_remote() {
+        return None;
+    }
+    let trimmed = text.trim();
+    let literal_path = PathBuf::from(trimmed);
+    if is_dropped_path(&literal_path) {
+        return Some(vec![literal_path]);
+    }
+
+    let tokens = tokenize_dropped_paths(trimmed, cfg!(windows))?;
 
     tokens
         .into_iter()
         .map(|token| {
-            let path = if token.starts_with("file://") {
+            let path = if token
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+            {
                 url::Url::parse(&token).ok()?.to_file_path().ok()?
             } else {
                 PathBuf::from(token)
             };
-            path.is_file().then_some(path)
+            is_dropped_path(&path).then_some(path)
         })
         .collect()
 }
@@ -604,25 +697,25 @@ fn expand_matching_paste(app: &mut App, text: &str) -> bool {
     };
 
     let numbered = paste_placeholder(content_index + 1, text);
-    let (placeholder_start, placeholder_len) =
-        if let Some(pos) = app.input.rfind(numbered.as_str()) {
-            (pos, numbered.len())
-        } else {
-            let legacy = legacy_paste_placeholder(text);
-            let newer_same_legacy = app.pasted_contents[content_index + 1..]
-                .iter()
-                .filter(|content| !content.is_empty() && legacy_paste_placeholder(content) == legacy)
-                .count();
-            let Some(pos) = app
-                .input
-                .rmatch_indices(legacy.as_str())
-                .map(|(position, _)| position)
-                .nth(newer_same_legacy)
-            else {
-                return false;
-            };
-            (pos, legacy.len())
+    let (placeholder_start, placeholder_len) = if let Some(pos) = app.input.rfind(numbered.as_str())
+    {
+        (pos, numbered.len())
+    } else {
+        let legacy = legacy_paste_placeholder(text);
+        let newer_same_legacy = app.pasted_contents[content_index + 1..]
+            .iter()
+            .filter(|content| !content.is_empty() && legacy_paste_placeholder(content) == legacy)
+            .count();
+        let Some(pos) = app
+            .input
+            .rmatch_indices(legacy.as_str())
+            .map(|(position, _)| position)
+            .nth(newer_same_legacy)
+        else {
+            return false;
         };
+        (pos, legacy.len())
+    };
 
     app.follow_chat_bottom_for_typing();
     app.remember_input_undo_state();
@@ -2586,9 +2679,7 @@ pub(super) fn handle_pre_control_shortcuts(
 
     // Project Activity Dashboard: Alt+N toggles globally regardless of spawn mode or pin_todos.
     if app.toggle_keys.swarm_panel_focus.matches(code, modifiers) {
-        app.toggle_activity_dashboard(
-            rayucode_tui_render::activity_dashboard::ActivityTab::All,
-        );
+        app.toggle_activity_dashboard(rayucode_tui_render::activity_dashboard::ActivityTab::All);
         return true;
     }
     {
@@ -2889,6 +2980,8 @@ pub(super) fn handle_scroll_overlay_key(app: &mut App, code: KeyCode) -> Result<
         app.handle_commit_log_key(code)?;
     } else if app.changelog_scroll.is_some() {
         app.handle_changelog_key(code)?;
+    } else if app.pop_messages.is_overlay_open() {
+        app.handle_pop_messages_overlay_key(code);
     } else if app.help_scroll.is_some() {
         app.handle_help_key(code)?;
     } else if app.model_status_scroll.is_some() {
@@ -3114,6 +3207,8 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
                 } else {
                     app.set_status_notice("Interrupting...");
                 }
+            } else if app.dismiss_active_pop_message() {
+                // Inline admin announcement dismissed and persisted.
             } else {
                 app.follow_chat_bottom();
                 clear_input_for_escape(app);
@@ -3319,6 +3414,19 @@ impl App {
             return Ok(());
         }
 
+        if self.model_access_dialog.is_some()
+            && !(modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c'))
+        {
+            let action = self
+                .model_access_dialog
+                .as_mut()
+                .and_then(|dialog| dialog.handle_key(KeyEvent::new(code, modifiers)));
+            if let Some(action) = action {
+                self.apply_model_access_dialog_action_local(action);
+            }
+            return Ok(());
+        }
+
         if handle_modal_key(self, code, modifiers)? {
             return Ok(());
         }
@@ -3334,7 +3442,7 @@ impl App {
         self.observe_known_hotkey(code, modifiers, false);
 
         if code == KeyCode::BackTab {
-            self.cycle_model_favorite_hotkey();
+            self.cycle_permission_mode_local();
             return Ok(());
         }
 
@@ -3717,6 +3825,10 @@ impl App {
         {
             return;
         }
+        if let Some(picker_cell) = self.session_picker_overlay.as_ref() {
+            picker_cell.borrow_mut().handle_paste(&text);
+            return;
+        }
         handle_paste(self, text);
     }
 
@@ -3912,6 +4024,7 @@ impl App {
         self.streaming.streaming_cache_read_tokens = None;
         self.streaming.streaming_cache_creation_tokens = None;
         self.streaming.streaming_rayu_credits.reset();
+        self.streaming.model_fallback_notice = None;
         self.streaming.streaming_context_stale = false;
         self.streaming.streaming_usage_call_reset_pending = false;
         self.kv_cache.current_api_usage_recorded = false;

@@ -113,7 +113,7 @@ fn stored_message_renders_visible_message(msg: &super::StoredMessage) -> bool {
     }
 
     msg.content.iter().any(|block| match block {
-        ContentBlock::Text { text, .. } => !text.is_empty(),
+        ContentBlock::Text { text, .. } => !text.is_empty() && !is_attached_image_label_text(text),
         ContentBlock::ToolResult { .. } => true,
         _ => false,
     })
@@ -292,13 +292,19 @@ fn parse_attached_image_label(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// True when `text` is exactly an attached-image label message (the synthetic
-/// "[Attached image associated with the preceding tool result: ...]" text that
-/// follows tool-result images). UIs use this to keep user-prompt ordinals
-/// consistent between live transcripts (which never show these) and rendered
-/// history (which does).
+fn is_omitted_tool_screenshot_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("[Older tool screenshot omitted from history to bound transcript size:")
+        && trimmed.ends_with(']')
+}
+
+/// True when `text` is a synthetic tool-image placeholder message: either an
+/// attached-image label (`[Attached image associated with the preceding tool result: ...]`)
+/// or a decayed screenshot omission notice (`[Older tool screenshot omitted from history ...]`).
+/// UIs and history paging use this to keep user-prompt ordinals consistent
+/// between live transcripts (which never show these) and rendered history.
 pub fn is_attached_image_label_text(text: &str) -> bool {
-    parse_attached_image_label(text).is_some()
+    parse_attached_image_label(text).is_some() || is_omitted_tool_screenshot_text(text)
 }
 
 pub fn render_images(session: &Session) -> Vec<RenderedImage> {
@@ -563,6 +569,12 @@ pub fn render_messages_and_images_with_compacted_history(
                         {
                             image.label = Some(label);
                         }
+                        continue;
+                    }
+                    // Tool-screenshot decay replaces older `ContentBlock::Image`
+                    // blocks inside tool-result user envelopes with a synthetic
+                    // omission notice. Never surface it as a user prompt.
+                    if is_omitted_tool_screenshot_text(t) {
                         continue;
                     }
                     text.push_str(t);

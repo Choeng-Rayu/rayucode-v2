@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
@@ -7,10 +7,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::protocol::{Request, ServerEvent};
 use super::question;
-use rayucode_tool_types::questions::QuestionResponse;
+use crate::protocol::{Request, ServerEvent};
 use crate::transport::{ReadHalf, WriteHalf};
+use rayucode_tool_types::questions::QuestionResponse;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 const MESSAGE_LIMIT: usize = 3800;
@@ -18,7 +18,16 @@ const MESSAGE_LIMIT: usize = 3800;
 pub(super) enum Control {
     Cancel,
     Answer(String),
-    Question { request_id: String, response: QuestionResponse },
+    Question {
+        request_id: String,
+        response: QuestionResponse,
+    },
+}
+
+pub(super) struct RemoteSessionInfo {
+    pub provider_name: Option<String>,
+    pub provider_model: Option<String>,
+    pub available_model_routes: Vec<rayucode_provider_core::ModelRoute>,
 }
 
 struct Socket {
@@ -27,6 +36,15 @@ struct Socket {
 }
 
 impl Socket {
+    async fn connect(socket: &Path) -> Result<Self> {
+        let stream = super::super::connect_socket(socket).await?;
+        let (reader, writer) = stream.into_split();
+        Ok(Self {
+            lines: BufReader::new(reader).lines(),
+            writer,
+        })
+    }
+
     async fn call(&mut self, request: Request) -> Result<()> {
         let mut line = serde_json::to_vec(&request)?;
         line.push(b'\n');
@@ -45,6 +63,227 @@ impl Socket {
     }
 }
 
+fn subscribe_request(session: String) -> Request {
+    Request::Subscribe {
+        id: 1,
+        system_prompt: None,
+        supports_pdf_panels: false,
+        supports_user_response: false,
+        supports_user_questions: true,
+        supports_permissions: false,
+        default_permission_mode: None,
+        supports_server_failover: false,
+        supports_turn_identity: false,
+        supports_bash_progress: false,
+        working_dir: None,
+        selfdev: None,
+        target_session_id: Some(session),
+        client_instance_id: None,
+        client_has_local_history: false,
+        history_base: None,
+        allow_session_takeover: false,
+        crash_on_disconnect: false,
+        continue_on_disconnect: false,
+        terminal_env: Vec::new(),
+        client_name: Some("rayu-telegram".into()),
+        client_product: None,
+    }
+}
+
+fn contains_telegram_bot_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b':' {
+            continue;
+        }
+        // Look backwards for >= 5 ASCII digits (Telegram bot user ID) bounded
+        // by start-of-string, non-alphanumeric, or `/bot`.
+        let mut digit_start = idx;
+        while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+            digit_start -= 1;
+        }
+        let digit_len = idx - digit_start;
+        if digit_len < 5 {
+            continue;
+        }
+        let valid_prefix = digit_start == 0
+            || !bytes[digit_start - 1].is_ascii_alphanumeric()
+            || (digit_start >= 4
+                && text[digit_start - 4..digit_start].eq_ignore_ascii_case("/bot"));
+        if !valid_prefix {
+            continue;
+        }
+        // Look forwards for >= 20 BotFather secret characters (`[A-Za-z0-9_-]`).
+        let secret_len = bytes[idx + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            .count();
+        if secret_len >= 20 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn sanitize_error_for_telegram(raw: &str) -> String {
+    let compact: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = compact.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        return "Check the local Rayu session for details.".into();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("bearer ")
+        || lower.contains("rayu_sk_")
+        || lower.contains("sk-ant-")
+        || lower.contains("sk-proj-")
+        || lower.contains("sk-live-")
+        || lower.contains("aiza")
+        || lower.contains("ghp_")
+        || lower.contains("github_pat_")
+        || lower.contains("x-api-key")
+        || lower.contains("authorization:")
+        || contains_telegram_bot_token(&trimmed)
+    {
+        return "Authentication error on the local Rayu host. Check local sign-in status.".into();
+    }
+    let truncated: String = trimmed.chars().take(240).collect();
+    if trimmed.chars().count() > 240 {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+/// Inspect provider/model/routes for a session live in another product daemon.
+pub(super) async fn fetch_remote_session_info(
+    socket: &Path,
+    session: &str,
+) -> Result<RemoteSessionInfo> {
+    let mut client = Socket::connect(socket).await?;
+    client.call(subscribe_request(session.to_owned())).await?;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match client.event().await? {
+                ServerEvent::History {
+                    session_id,
+                    provider_name,
+                    provider_model,
+                    available_model_routes,
+                    ..
+                } if session_id == session => {
+                    return Ok(RemoteSessionInfo {
+                        provider_name,
+                        provider_model,
+                        available_model_routes,
+                    });
+                }
+                ServerEvent::SessionId { session_id } if session_id != session => {
+                    bail!("Selected session is no longer available on this daemon.");
+                }
+                ServerEvent::Error { id: 1, message, .. } => {
+                    bail!("{}", sanitize_error_for_telegram(&message));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await?
+}
+
+/// Send `Request::Cancel` to an active turn running on `session` (whether
+/// started from CLI, Desktop, VS Code, or Telegram).
+pub(super) async fn cancel_remote_turn(socket: &Path, session: &str) -> Result<()> {
+    let mut client = Socket::connect(socket).await?;
+    client.call(subscribe_request(session.to_owned())).await?;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match client.event().await? {
+                ServerEvent::SessionId { session_id } if session_id == session => return Ok(()),
+                ServerEvent::SessionId { .. } => {
+                    bail!("Selected session is no longer available on this daemon.");
+                }
+                ServerEvent::Error { id: 1, message, .. } => {
+                    bail!("{}", sanitize_error_for_telegram(&message));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await??;
+    client.call(Request::Cancel { id: 2 }).await?;
+    let _ = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match client.event().await {
+                Ok(ServerEvent::Ack { id: 2 })
+                | Ok(ServerEvent::Interrupted)
+                | Ok(ServerEvent::Error { id: 2, .. })
+                | Err(_) => return,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    Ok(())
+}
+
+/// Apply a structured route switch to a session live in another product daemon.
+pub(super) async fn set_remote_route(
+    socket: &Path,
+    session: &str,
+    selection: crate::provider::RouteSelection,
+) -> Result<String> {
+    let mut client = Socket::connect(socket).await?;
+    client.call(subscribe_request(session.to_owned())).await?;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match client.event().await? {
+                ServerEvent::SessionId { session_id } if session_id == session => return Ok(()),
+                ServerEvent::SessionId { .. } => {
+                    bail!("Selected session is no longer available on this daemon.");
+                }
+                ServerEvent::Error { id: 1, message, .. } => {
+                    bail!("{}", sanitize_error_for_telegram(&message));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await??;
+    client
+        .call(Request::SetRoute {
+            id: 2,
+            selection,
+            automatic_failover: false,
+        })
+        .await?;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match client.event().await? {
+                ServerEvent::ModelChanged {
+                    id: 2,
+                    model,
+                    error,
+                    ..
+                } => {
+                    if let Some(error) = error {
+                        bail!("{}", sanitize_error_for_telegram(&error));
+                    }
+                    return Ok(model);
+                }
+                ServerEvent::Error { id: 2, message, .. } => {
+                    bail!("{}", sanitize_error_for_telegram(&message));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await?
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     socket: &Path,
     transport: &Transport,
@@ -55,43 +294,19 @@ pub(super) async fn run(
     images: Vec<(String, String)>,
     mut control: mpsc::Receiver<Control>,
     questions: mpsc::UnboundedSender<question::Event>,
+    session_working_dir: Option<PathBuf>,
 ) -> Result<()> {
-    let stream = super::super::connect_socket(socket).await?;
-    let (reader, writer) = stream.into_split();
-    let mut client = Socket {
-        lines: BufReader::new(reader).lines(),
-        writer,
-    };
-    client
-        .call(Request::Subscribe {
-            id: 1,
-            system_prompt: None,
-            supports_pdf_panels: false,
-            supports_user_response: false,
-            supports_user_questions: true,
-            supports_permissions: false,
-            supports_server_failover: false,
-            supports_turn_identity: false,
-            supports_bash_progress: false,
-            working_dir: None,
-            selfdev: None,
-            target_session_id: Some(session.clone()),
-            client_instance_id: None,
-            client_has_local_history: false,
-            history_base: None,
-            allow_session_takeover: false,
-            crash_on_disconnect: false,
-            continue_on_disconnect: false,
-            terminal_env: Vec::new(),
-            client_name: Some("rayu-telegram".into()),
-        })
-        .await?;
+    let mut client = Socket::connect(socket).await?;
+    client.call(subscribe_request(session.clone())).await?;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match client.event().await? {
                 ServerEvent::SessionId { session_id } if session_id == session => return Ok(()),
-                ServerEvent::Error { id: 1, .. } => {
-                    bail!("Rayu could not attach to the selected session")
+                ServerEvent::SessionId { .. } => {
+                    bail!("Selected session is no longer available on this daemon.");
+                }
+                ServerEvent::Error { id: 1, message, .. } => {
+                    bail!("{}", sanitize_error_for_telegram(&message))
                 }
                 _ => {}
             }
@@ -111,8 +326,14 @@ pub(super) async fn run(
     let mut cancel_requested = false;
     let mut timer = tokio::time::interval(Duration::from_millis(1400));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut typing_timer = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(4),
+        Duration::from_secs(4),
+    );
+    typing_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let deadline = tokio::time::sleep(TURN_TIMEOUT);
     tokio::pin!(deadline);
+    let _ = transport.typing(chat).await;
     client
         .call(Request::Message {
             id: 2,
@@ -155,6 +376,11 @@ pub(super) async fn run(
                     crate::logging::warn(&format!("Telegram stream update delayed: {error}"));
                 }
             }
+            _ = typing_timer.tick(), if accepted => {
+                if !output.changed {
+                    let _ = transport.typing(chat).await;
+                }
+            }
             event = client.event() => {
                 match event? {
                     ServerEvent::RuntimeCommandResult { id: 2, command, .. } if command == "telegram_turn_accepted" => {
@@ -170,21 +396,33 @@ pub(super) async fn run(
                             return Ok(());
                         }
                         output.flush(transport, chat).await?;
-                        bail!("Rayu could not complete the turn. Check the local session for details.");
+                        bail!("{}", sanitize_error_for_telegram(&message));
+                    }
+                    ServerEvent::Reloading { .. } => {
+                        let _ = output.flush(transport, chat).await;
+                        transport.send(chat, "Rayu daemon is reloading. Send your message again once it restarts.", None).await?;
+                        return Ok(());
                     }
                     _ if !accepted => {},
                     ServerEvent::TextDelta { text } => {
                         output.text.push_str(&text);
                         output.changed = true;
-                        if output.text.encode_utf16().count() >= MESSAGE_LIMIT {
-                            if let Err(error) = output.flush(transport, chat).await {
-                                crate::logging::warn(&format!("Telegram stream update delayed: {error}"));
-                            }
+                        if output.text.encode_utf16().count() >= MESSAGE_LIMIT
+                            && let Err(error) = output.flush(transport, chat).await
+                        {
+                            crate::logging::warn(&format!("Telegram stream update delayed: {error}"));
                         }
                     }
-                    ServerEvent::TurnStopped { reason: crate::protocol::TurnStopReason::Interrupted, .. } => {
+                    ServerEvent::TurnStopped { reason, .. } => {
                         output.flush(transport, chat).await?;
-                        transport.send(chat, "Turn interrupted.", None).await?;
+                        let notice = match reason {
+                            crate::protocol::TurnStopReason::Interrupted => "Turn interrupted.",
+                            crate::protocol::TurnStopReason::LimitReached => "Turn stopped: usage or turn limit reached.",
+                            crate::protocol::TurnStopReason::ProviderGuardrail => "Turn stopped by provider safety guardrail.",
+                            crate::protocol::TurnStopReason::Crash => "Turn stopped unexpectedly on the host.",
+                            crate::protocol::TurnStopReason::Failure | crate::protocol::TurnStopReason::Unknown => "Turn stopped due to an error. Check the local session for details.",
+                        };
+                        transport.send(chat, notice, None).await?;
                         return Ok(());
                     }
                     ServerEvent::Done { id: 2 } => {
@@ -220,7 +458,14 @@ pub(super) async fn run(
                         }
                     }
                     ServerEvent::GeneratedImage { path, .. } => {
-                        if let Err(error) = send_generated(transport, chat, &path).await {
+                        if let Err(error) = send_generated(
+                            transport,
+                            chat,
+                            &path,
+                            session_working_dir.as_deref(),
+                        )
+                        .await
+                        {
                             crate::logging::warn(&format!("Telegram generated image delivery: {error}"));
                         }
                     }
@@ -231,7 +476,12 @@ pub(super) async fn run(
     }
 }
 
-async fn send_generated(transport: &Transport, chat: i64, path: &str) -> Result<()> {
+async fn send_generated(
+    transport: &Transport,
+    chat: i64,
+    path: &str,
+    session_working_dir: Option<&Path>,
+) -> Result<()> {
     if matches!(transport.mode, Mode::Hosted { .. }) {
         transport
             .send(
@@ -242,10 +492,17 @@ async fn send_generated(transport: &Transport, chat: i64, path: &str) -> Result<
             .await?;
         return Ok(());
     }
-    let root = std::env::current_dir()?
-        .join(".rayu/generated-images")
-        .canonicalize()?;
-    let path = Path::new(path).canonicalize()?;
+    let base_dir = match session_working_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    let root = base_dir.join(".rayu/generated-images").canonicalize()?;
+    let candidate = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        base_dir.join(path)
+    };
+    let path = candidate.canonicalize()?;
     ensure!(
         path.parent() == Some(&root) && path.is_file(),
         "Image is outside the generated image directory"
@@ -282,13 +539,14 @@ impl Output {
             if !chunk.trim().is_empty() {
                 if let Some(message) = self.message {
                     if let Err(error) = transport.edit(chat, message, chunk).await {
-                        if !error
-                            .downcast_ref::<PollFailure>()
-                            .is_some_and(|failure| failure.status == 400)
-                        {
+                        let poll_failure = error.downcast_ref::<PollFailure>();
+                        if poll_failure.is_some_and(PollFailure::is_message_not_modified) {
+                            // Content already matches Telegram's message; do not duplicate.
+                        } else if poll_failure.is_some_and(|failure| failure.status == 400) {
+                            self.message = Some(transport.send(chat, chunk, None).await?);
+                        } else {
                             return Err(error);
                         }
-                        self.message = Some(transport.send(chat, chunk, None).await?);
                     }
                 } else {
                     self.message = Some(transport.send(chat, chunk, None).await?);
@@ -324,5 +582,39 @@ mod tests {
     fn chunks_use_utf16_units_without_splitting_emoji() {
         assert_eq!(chunk_end("a🙂b", 2), 1);
         assert_eq!(chunk_end("a🙂b", 3), 5);
+    }
+
+    #[test]
+    fn sanitize_error_for_telegram_strips_controls_and_redacts_secrets() {
+        assert_eq!(
+            sanitize_error_for_telegram("  Model\n\tbusy  "),
+            "Model busy"
+        );
+        assert!(
+            sanitize_error_for_telegram("Failed with Bearer secret-token-xyz")
+                .contains("Authentication error")
+        );
+        assert!(
+            sanitize_error_for_telegram("rayu_sk_live_12345 rejected")
+                .contains("Authentication error")
+        );
+        assert!(
+            sanitize_error_for_telegram(
+                "Failed https://api.telegram.org/bot123456:ABCDEF1234567890abcdef1234/getUpdates"
+            )
+            .contains("Authentication error")
+        );
+        assert!(
+            sanitize_error_for_telegram("invalid token 123456:ABCDEF1234567890abcdef1234")
+                .contains("Authentication error")
+        );
+        assert_eq!(
+            sanitize_error_for_telegram("Missing file /home/user/bot-project/main.rs"),
+            "Missing file /home/user/bot-project/main.rs"
+        );
+        let long = "x".repeat(300);
+        let out = sanitize_error_for_telegram(&long);
+        assert!(out.ends_with("..."));
+        assert!(out.len() <= 243);
     }
 }

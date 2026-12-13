@@ -19,6 +19,7 @@ export { HarnessError } from "./errors.js";
 export {
   launchInstance,
   inheritCredentials,
+  inheritCredentialsForProduct,
   userRayuHome,
   userAppConfigDir,
 } from "./launch.js";

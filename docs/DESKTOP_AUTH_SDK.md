@@ -34,6 +34,14 @@
 
 ## Runtime and compatibility
 
+Desktop has its own Rayu account sign-in. Launch the engine with
+`--product desktop` (TS SDK: `LaunchOptions.product = "desktop"`), which
+stores the session in `~/.rayu/auth/desktop.json`, uses the
+`rayu-desktop` runtime dir, and redeems codes at `/desktop/token`. Do not
+link or copy `rayu-auth.json`. That file is the CLI's sign-in. Check for
+`product_isolation` in `Capabilities` before relying on any of this,
+because older daemons do not advertise it.
+
 `AuthOptions` selects a trusted local executable, `RAYU_HOME`, and the **daemon**
 socket (not the harness API socket). Defaults use `RAYU_BIN` or `rayu` on PATH,
 inherit the credential home, and use the normal daemon socket. The client is

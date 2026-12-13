@@ -240,6 +240,8 @@ async fn spawn_assignment_session(ctx: &ToolContext, params: &CommunicateInput) 
         effort: None,
         label: None,
         lane_id: None,
+        reassign: None,
+        permission_mode: None,
     };
 
     match send_request(spawn_request).await {
@@ -544,11 +546,12 @@ pub struct CommunicateTool {
 }
 
 impl CommunicateTool {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::new_for_working_dir(None)
     }
 
-    fn new_for_working_dir(working_dir: Option<&std::path::Path>) -> Self {
+    pub(crate) fn new_for_working_dir(working_dir: Option<&std::path::Path>) -> Self {
         const BASE_DESCRIPTION: &str =
             "Coordinate agents: spawn todo-lane workers, message them, and manage plans.";
         let swarm_prompt = crate::prompt::load_swarm_prompt(working_dir);
@@ -667,6 +670,13 @@ struct CommunicateInput {
     /// active phase.
     #[serde(default, alias = "stage")]
     phase: Option<u32>,
+    /// Explicitly reassign a lane already owned by another live worker.
+    #[serde(default)]
+    reassign: Option<bool>,
+    /// Internal-only worker permission mode pin (honored only under
+    /// `ToolExecutionMode::Direct`, e.g. `/review` and `/judge` read-only workers).
+    #[serde(default)]
+    permission_mode: Option<crate::protocol::PermissionMode>,
 }
 
 impl CommunicateInput {
@@ -853,6 +863,9 @@ impl Tool for CommunicateTool {
                 "delivery": {
                     "type": "string",
                     "enum": ["notify", "interrupt", "wake"]
+                },
+                "reassign": {
+                    "type": "boolean"
                 },
             }
         });
@@ -1394,7 +1407,7 @@ impl Tool for CommunicateTool {
                         },
                     );
                     if updated != todos {
-                        crate::todo::save_todos(&ctx.session_id, &updated)?;
+                        crate::todo::save_todos_and_publish(&ctx.session_id, &updated)?;
                     }
                     let seeded_count =
                         crate::todo::stages::lane_todos_for_worker(&updated, &lane_id).len();
@@ -1405,7 +1418,7 @@ impl Tool for CommunicateTool {
                     session_id: ctx.session_id.clone(),
                     working_dir: params.working_dir.clone(),
                     initial_message: params.spawn_initial_message(),
-                    request_nonce: None,
+                    request_nonce: Some(fresh_spawn_request_nonce(&ctx)),
                     spawn_mode: params.spawn_mode.clone(),
                     model: params.spawn_model(),
                     // Worker effort is not agent-controlled: the server applies
@@ -1413,6 +1426,10 @@ impl Tool for CommunicateTool {
                     effort: None,
                     label: Some(label),
                     lane_id: Some(lane_id.clone()),
+                    reassign: params.reassign,
+                    permission_mode: (ctx.execution_mode == super::ToolExecutionMode::Direct)
+                        .then_some(params.permission_mode)
+                        .flatten(),
                 };
 
                 match send_request(request).await {
@@ -1891,8 +1908,8 @@ impl Tool for CommunicateTool {
                 {
                     session_ids.push(target_session);
                 }
-                let timeout_minutes = params.timeout_minutes.unwrap_or(60);
-                let timeout_secs = timeout_minutes * 60;
+                let timeout_minutes = params.timeout_minutes.unwrap_or(60).clamp(1, 24 * 60);
+                let timeout_secs = timeout_minutes.saturating_mul(60);
                 // Public member waits are always asynchronous. The blocking
                 // CommAwaitMembers protocol remains available internally, but agents must not park an entire
                 // turn waiting on a worker or a long-lived socket.

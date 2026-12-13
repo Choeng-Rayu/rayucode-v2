@@ -12,9 +12,11 @@ fn test_handle_server_event_available_models_updated_replaces_remote_model_catal
         provider: "OldProvider".to_string(),
         api_method: "old-api".to_string(),
         available: false,
+        presentation: None,
         detail: "old".to_string(),
         usage: None,
         cheapness: None,
+        access: None,
     }];
 
     let needs_redraw = app.handle_server_event(
@@ -27,9 +29,11 @@ fn test_handle_server_event_available_models_updated_replaces_remote_model_catal
                 provider: "OpenAI".to_string(),
                 api_method: "openai-oauth".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             }],
         },
         &mut remote,
@@ -131,9 +135,11 @@ fn test_remote_available_models_updated_after_refresh_shows_summary_and_updates_
             provider: "OpenAI".to_string(),
             api_method: "responses".to_string(),
             available: true,
+            presentation: None,
             detail: "old detail".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }],
     ));
 
@@ -148,18 +154,22 @@ fn test_remote_available_models_updated_after_refresh_shows_summary_and_updates_
                     provider: "OpenAI".to_string(),
                     api_method: "responses".to_string(),
                     available: true,
+                    presentation: None,
                     detail: "new detail".to_string(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
                 crate::provider::ModelRoute {
                     model: "new-model".to_string(),
                     provider: "OpenRouter".to_string(),
                     api_method: "chat".to_string(),
                     available: true,
+                    presentation: None,
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
             ],
         },
@@ -469,7 +479,7 @@ fn test_model_picker_remote_comtegra_model_uses_comtegra_route_not_copilot() {
 }
 
 #[test]
-fn test_model_picker_remote_bedrock_model_has_bedrock_route_when_configured() {
+fn test_model_picker_remote_bedrock_model_stays_disconnected() {
     let _guard = crate::storage::lock_test_env();
     let prev_home = std::env::var("RAYU_HOME").ok();
     let prev_key = std::env::var(crate::provider::bedrock::API_KEY_ENV).ok();
@@ -480,11 +490,10 @@ fn test_model_picker_remote_bedrock_model_has_bedrock_route_when_configured() {
     crate::env::set_var(crate::provider::bedrock::REGION_ENV, "us-east-2");
     crate::auth::AuthStatus::invalidate_cache();
 
-    let mut app = create_test_app();
-    app.is_remote = true;
-    app.remote_available_entries = vec!["us.amazon.nova-micro-v1:0".to_string()];
-
-    app.open_model_picker();
+    assert!(
+        !crate::provider::bedrock::BedrockProvider::has_credentials(),
+        "Bedrock provider is disconnected in Rayu-only builds"
+    );
 
     match prev_home {
         Some(value) => crate::env::set_var("RAYU_HOME", value),
@@ -499,25 +508,6 @@ fn test_model_picker_remote_bedrock_model_has_bedrock_route_when_configured() {
         None => crate::env::remove_var(crate::provider::bedrock::REGION_ENV),
     }
     crate::auth::AuthStatus::invalidate_cache();
-
-    let picker = app
-        .inline_interactive_state
-        .as_ref()
-        .expect("model picker should be open");
-    let nova_entry = picker
-        .entries
-        .iter()
-        .find(|m| m.name == "us.amazon.nova-micro-v1:0")
-        .expect("Bedrock Nova model should be in picker");
-
-    assert!(
-        nova_entry
-            .options
-            .iter()
-            .any(|r| { r.provider == "AWS Bedrock" && r.api_method == "bedrock" && r.available }),
-        "Bedrock route should be available with credentials, got: {:?}",
-        nova_entry.options
-    );
 }
 
 #[test]

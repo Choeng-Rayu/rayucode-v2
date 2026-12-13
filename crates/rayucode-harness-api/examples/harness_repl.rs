@@ -122,6 +122,7 @@ fn run_demo() {
                         session: rayucode_harness_api::SessionInfo {
                             edit_stats: None,
                             user_connected: false,
+                            active_products: vec![],
                             parent_session_id: None,
                             agent_label: None,
                             swarm_status: None,

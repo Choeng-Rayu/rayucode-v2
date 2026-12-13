@@ -20,7 +20,7 @@ pub(crate) fn edited_paths_from_tool_call(name: &str, input: &serde_json::Value)
         return Vec::new();
     }
     let mut out = Vec::new();
-    for key in ["file_path", "path"] {
+    for key in ["file_path", "notebook_path", "path"] {
         if let Some(p) = input.get(key).and_then(|v| v.as_str()) {
             out.push(p.to_string());
         }
@@ -775,6 +775,20 @@ mod tests {
         assert_eq!(
             edited_paths_from_tool_call("write", &json!({"file_path": "b.rs"})),
             ["b.rs"]
+        );
+        assert_eq!(
+            edited_paths_from_tool_call(
+                "notebook_edit",
+                &json!({"notebook_path": "notebooks/demo.ipynb", "cell_id": "cell-0", "new_source": "x = 1"})
+            ),
+            ["notebooks/demo.ipynb"]
+        );
+        assert_eq!(
+            edited_paths_from_tool_call(
+                "NotebookEdit",
+                &json!({"notebook_path": "notebooks/alt.ipynb", "cell_id": "cell-1", "new_source": "x = 2"})
+            ),
+            ["notebooks/alt.ipynb"]
         );
         let codex = "*** Begin Patch\n*** Update File: x/c.rs\n@@\n-a\n+b\n*** Add File: d.rs\n+x\n*** End Patch";
         assert_eq!(

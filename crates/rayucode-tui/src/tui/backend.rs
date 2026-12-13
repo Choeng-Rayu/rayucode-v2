@@ -267,6 +267,7 @@ pub struct RemoteConnection {
     pending_control_requests: std::sync::Mutex<std::collections::VecDeque<u64>>,
     pending_split_request_ids: std::sync::Mutex<std::collections::HashSet<u64>>,
     pending_subagent_request_ids: std::sync::Mutex<std::collections::HashSet<u64>>,
+    pending_clear_request_ids: std::sync::Mutex<std::collections::HashSet<u64>>,
     // Bootstrap Done is not turn completion. Retain ids for duplicate acks.
     control_done_ids: std::sync::Mutex<std::collections::VecDeque<u64>>,
     request_timings: super::cloud_latency::RequestTimings,
@@ -335,16 +336,18 @@ pub(crate) fn is_remote_write_disconnect_error(
         return true;
     }
     if error.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
-            matches!(
-                io_err.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::NotConnected
-                    | std::io::ErrorKind::UnexpectedEof
-            )
-        })
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::UnexpectedEof
+                )
+            })
     }) {
         return true;
     }
@@ -369,6 +372,9 @@ pub(crate) trait RemoteEventState {
     }
 
     fn finish_subagent_request(&mut self, _id: u64) -> bool {
+        false
+    }
+    fn finish_clear_request(&mut self, _id: u64) -> bool {
         false
     }
 
@@ -498,6 +504,7 @@ impl RemoteConnection {
             pending_control_requests: Default::default(),
             pending_split_request_ids: Default::default(),
             pending_subagent_request_ids: Default::default(),
+            pending_clear_request_ids: Default::default(),
             control_done_ids: Default::default(),
             request_timings: Default::default(),
             tool_diff: RemoteDiffTracker::default(),
@@ -533,7 +540,8 @@ impl RemoteConnection {
             supports_pdf_panels: false,
             supports_user_response: false,
             supports_user_questions: true,
-            supports_permissions: false,
+            supports_permissions: true,
+            default_permission_mode: Some(crate::protocol::PermissionMode::FullManage),
             supports_server_failover: false,
             supports_turn_identity: true,
             supports_bash_progress: true,
@@ -553,6 +561,7 @@ impl RemoteConnection {
                 crate::terminal_launch::snapshot_client_terminal_env()
             },
             client_name: None,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         })
         .await?;
         let subscribe_ms = subscribe_start.elapsed().as_millis();
@@ -694,7 +703,7 @@ impl RemoteConnection {
             | Request::Compact { id }
             | Request::ResumeAllSessions { id }
             | Request::PersistSession { id }
-            | Request::RefreshModels { id }
+            | Request::RefreshModels { id, .. }
             | Request::CycleModel { id, .. }
             | Request::SetReasoningEffort { id, .. }
             | Request::SetServiceTier { id, .. }
@@ -734,6 +743,16 @@ impl RemoteConnection {
                 subagent_ids.clear();
             }
             subagent_ids.insert(*id);
+        }
+        if let Request::Clear { id } = &request {
+            let mut clear_ids = self
+                .pending_clear_request_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if clear_ids.len() >= 256 {
+                clear_ids.clear();
+            }
+            clear_ids.insert(*id);
         }
         let json = serde_json::to_string(&request)? + "\n";
         let interrupt_log = self.interrupt_request_log_fields(&request, interrupt_trigger);
@@ -910,6 +929,7 @@ impl RemoteConnection {
             id,
             command: command.to_string(),
             args,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         })
         .await?;
         self.pending_runtime_commands.insert(id);
@@ -947,6 +967,14 @@ impl RemoteConnection {
     /// Consume a tracked `Request::RunSubagent` ID on completion or failure.
     pub fn finish_subagent_request(&mut self, id: u64) -> bool {
         self.pending_subagent_request_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+    }
+
+    /// Consume a tracked `Request::Clear` ID on completion or failure.
+    pub fn finish_clear_request(&mut self, id: u64) -> bool {
+        self.pending_clear_request_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id)
@@ -1174,6 +1202,7 @@ impl RemoteConnection {
             client_has_local_history: false,
             allow_session_takeover,
             client_name: None,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         };
         self.next_request_id += 1;
         self.send_request(request).await?;
@@ -1352,6 +1381,7 @@ impl RemoteConnection {
     pub async fn refresh_models(&mut self) -> Result<()> {
         let request = Request::RefreshModels {
             id: self.next_request_id,
+            client_product: Some(crate::product::Product::current().as_str().to_string()),
         };
         self.next_request_id += 1;
         self.send_request(request).await
@@ -1573,8 +1603,41 @@ impl RemoteConnection {
         let id = self.next_request_id;
         self.next_request_id += 1;
         self.send_request(Request::QuestionResponse {
-            id, session_id: session_id.into(), request_id: request_id.into(), response,
-        }).await?;
+            id,
+            session_id: session_id.into(),
+            request_id: request_id.into(),
+            response,
+        })
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn set_permission_mode(
+        &mut self,
+        mode: crate::protocol::PermissionMode,
+    ) -> Result<u64> {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.send_request(Request::SetPermissionMode { id, mode })
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn send_permission_response(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        decision: crate::protocol::PermissionDecision,
+    ) -> Result<u64> {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.send_request(Request::PermissionResponse {
+            id,
+            session_id: session_id.into(),
+            request_id: request_id.into(),
+            decision,
+        })
+        .await?;
         Ok(id)
     }
 
@@ -1955,6 +2018,7 @@ impl RemoteConnection {
             pending_control_requests: Default::default(),
             pending_split_request_ids: Default::default(),
             pending_subagent_request_ids: Default::default(),
+            pending_clear_request_ids: Default::default(),
             control_done_ids: Default::default(),
             request_timings: Default::default(),
             tool_diff: RemoteDiffTracker::default(),

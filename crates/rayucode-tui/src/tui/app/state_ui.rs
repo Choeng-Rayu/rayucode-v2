@@ -260,6 +260,9 @@ impl App {
         self.invalidate_side_pane_images_signature();
         self.expanded_images.clear();
         self.expanded_images_version = self.expanded_images_version.wrapping_add(1);
+        self.expanded_tool_ids.clear();
+        self.expanded_tool_outputs_version = self.expanded_tool_outputs_version.wrapping_add(1);
+        self.side_panel_highlight_lines.clear();
     }
 
     /// Bump the display-messages version without rescanning the transcript to
@@ -1054,8 +1057,31 @@ impl App {
                 }
             });
 
-            // Accept new connections
-            while let Ok((stream, _)) = listener.accept().await {
+            struct DebugSocketCleanup {
+                broadcast: tokio::task::AbortHandle,
+                socket_path: std::path::PathBuf,
+            }
+            impl Drop for DebugSocketCleanup {
+                fn drop(&mut self) {
+                    self.broadcast.abort();
+                    let _ = std::fs::remove_file(&self.socket_path);
+                }
+            }
+            let _cleanup = DebugSocketCleanup {
+                broadcast: broadcast_handle.abort_handle(),
+                socket_path: socket_path.clone(),
+            };
+
+            // Accept new connections without exiting on transient accept errors
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        crate::logging::warn(&format!("TUI debug socket accept error: {error}"));
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let (_, writer) = stream.into_split();
                 let mut writer = writer;
 
@@ -1065,9 +1091,6 @@ impl App {
                     clients.lock().await.push(writer);
                 }
             }
-
-            broadcast_handle.abort();
-            let _ = std::fs::remove_file(&socket_path);
         })
     }
 
@@ -1843,7 +1866,10 @@ fn build_skills_report(app: &App) -> String {
     }
 
     out.push_str("\nActivate a skill by typing its slash command (e.g. /optimization).\n");
-    out.push_str("Manage skills with the skill_manage tool (list/load/read/reload).\n");
+    out.push_str("Manage skills with the skill_manage tool (list/load/read/reload) or `rayu skills install <source>`.\n");
+    out.push_str(
+        "Obsidian Connectors come from https://obsidian.md/help/connectors (`rayu skills install obsidian`).\n",
+    );
     out.push_str(
         "NVIDIA CUDA-X skills come from the official catalog at https://github.com/NVIDIA/skills.\n",
     );
@@ -1912,6 +1938,11 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
     if trimmed == "/changelog" {
         app.changelog_scroll = Some(0);
         app.set_status_notice("Changelog");
+        return true;
+    }
+
+    if trimmed == "/notifications" || trimmed == "/announcements" {
+        app.open_pop_messages_overlay();
         return true;
     }
 

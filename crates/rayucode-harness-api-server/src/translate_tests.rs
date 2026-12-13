@@ -56,6 +56,9 @@ fn session_mutations_correlate_interleaved_terminals_after_receipt() {
                         ApiEvent::Error {
                             code: ErrorCode::Internal,
                             message: "Invalid session environment".into(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
                         }
                     }
                 )],
@@ -187,6 +190,9 @@ fn fallible_controls_wait_for_terminal_reply_without_settling_concurrent_turn() 
                             ApiEvent::Error {
                                 code: expected_code,
                                 message: error.into(),
+                                detail_code: None,
+                                model_code: None,
+                                request_url: None,
                             }
                         }
                     )],
@@ -1485,7 +1491,7 @@ fn stateful_requests_before_attach_are_refused_locally() {
         };
         assert_eq!(frame.reply_to, Some(7));
         match &frame.event {
-            ApiEvent::Error { code, message } => {
+            ApiEvent::Error { code, message, .. } => {
                 assert_eq!(*code, ErrorCode::UnknownSession, "{req}");
                 assert!(
                     message.contains("session_does_not_exist"),
@@ -1513,7 +1519,7 @@ fn requests_for_another_session_do_not_hit_the_attached_one() {
         panic!("clear for another session must not reach the daemon");
     };
     match &frame.event {
-        ApiEvent::Error { code, message } => {
+        ApiEvent::Error { code, message, .. } => {
             assert_eq!(*code, ErrorCode::UnknownSession);
             assert!(message.contains("s1") && message.contains("some_other_session"));
         }
@@ -1732,7 +1738,7 @@ fn a_rejected_model_change_fails_the_request() {
         [frame] => {
             assert_eq!(frame.reply_to, Some(4));
             match &frame.event {
-                ApiEvent::Error { code, message } => {
+                ApiEvent::Error { code, message, .. } => {
                     assert_eq!(*code, ErrorCode::InvalidRequest);
                     assert_eq!(message, "unknown model");
                 }
@@ -2676,6 +2682,69 @@ fn credential_provisioning_normalizes_gemini_and_supports_rayu() {
         "RAYU_API_KEY=rayu-secret\n"
     );
 
+    // Setting a Rayu API key via alias `rayu-api` clears any prior OAuth session
+    // and account caches so the runtime immediately switches to the API key.
+    let session_path = home.path.join("rayu-auth.json");
+    let entitlements_path = home.path.join("rayu-entitlements.json");
+    std::fs::write(
+        &session_path,
+        r#"{"accessToken":"old-jwt","refreshToken":"old-rt","expiresAt":9999999999999,"user":{"id":1,"email":"a@b.test","displayName":"A","avatarUrl":null,"role":"user"}}"#,
+    )
+    .unwrap();
+    std::fs::write(&entitlements_path, "{}").unwrap();
+
+    let outbound = state.api_request_to_legacy(&json!({
+        "req": "set_api_key",
+        "id": 80,
+        "provider": "rayu-api",
+        "api_key": "rayu_sk_live_bridge_switch"
+    }));
+    let [Outbound::Legacy(notify)] = outbound.as_slice() else {
+        panic!("rayu-api set_api_key should notify the daemon: {outbound:?}");
+    };
+    assert_eq!(notify["provider"], "rayu");
+    assert_eq!(
+        std::fs::read_to_string(config.join("rayu.env")).unwrap(),
+        "RAYU_API_KEY=rayu_sk_live_bridge_switch\n"
+    );
+    assert!(
+        !session_path.exists(),
+        "set_api_key(rayu-api) must clear prior OAuth session file"
+    );
+    assert!(
+        !entitlements_path.exists(),
+        "set_api_key(rayu-api) must clear stale account caches"
+    );
+
+    // Clearing the Rayu API key removes RAYU_API_KEY and apikey state while preserving
+    // any separate OAuth session file.
+    std::fs::write(
+        &session_path,
+        r#"{"accessToken":"fresh-jwt","refreshToken":"fresh-rt","expiresAt":9999999999999,"user":{"id":1,"email":"a@b.test","displayName":"A","avatarUrl":null,"role":"user"}}"#,
+    )
+    .unwrap();
+    let apikey_state = home.path.join("rayu-apikey-state.json");
+    std::fs::write(&apikey_state, "{}").unwrap();
+    let outbound = state.api_request_to_legacy(&json!({
+        "req": "clear_api_key",
+        "id": 81,
+        "provider": "rayu-api"
+    }));
+    let [Outbound::Legacy(notify)] = outbound.as_slice() else {
+        panic!("rayu-api clear_api_key should notify the daemon: {outbound:?}");
+    };
+    assert_eq!(notify["provider"], "rayu");
+    assert!(
+        !std::fs::read_to_string(config.join("rayu.env"))
+            .unwrap()
+            .contains("RAYU_API_KEY=")
+    );
+    assert!(!apikey_state.exists());
+    assert!(
+        session_path.exists(),
+        "clear_api_key(rayu-api) must not remove a separate OAuth session"
+    );
+
     let event = only_reply_event(state.api_request_to_legacy(&json!({
         "req": "set_api_key",
         "id": 9,
@@ -2919,6 +2988,31 @@ fn route_availability_changes_are_broadcast_without_polling() {
             matches!(&frames[1].event, ApiEvent::RuntimeInfo { routes, .. }
             if routes.len() == 1 && routes[0].available == available)
         );
+    }
+}
+
+#[test]
+fn model_picker_presentation_reaches_runtime_info_with_the_original_identity() {
+    let mut state = state_with_session();
+    for label in ["Mini Max M4", "MiniMax M4"] {
+        let frames = state.legacy_event_to_api(&json!({
+            "type": "available_models_updated", "provider_model": "minimax-m4",
+            "available_models": ["minimax-m4"],
+            "available_model_routes": [{
+                "model": "minimax-m4", "provider": "Rayu", "api_method": "rayu",
+                "available": true, "detail": "legacy detail",
+                "presentation": {"label": label, "detail": "Credits x3 · 1M ctx"}
+            }]
+        }));
+        let ApiEvent::RuntimeInfo { routes, .. } = &frames[1].event else {
+            panic!("expected a runtime catalog update");
+        };
+        assert_eq!(routes[0].model, "minimax-m4");
+        assert_eq!(routes[0].api_method, "rayu");
+        assert_eq!(routes[0].detail, "legacy detail");
+        let presentation = routes[0].presentation.as_ref().unwrap();
+        assert_eq!(presentation.label, label);
+        assert_eq!(presentation.detail, "Credits x3 · 1M ctx");
     }
 }
 
@@ -4164,6 +4258,74 @@ fn todo_state_is_served_from_the_session_home_and_acked() {
     }
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A todo save the client did not trigger (swarm lane mirror, plan sync)
+/// reaches the daemon connection as `todos`. Bridge clients must see it as
+/// the same full `todo_state` snapshot `get_todo_state` serves, so Desktop and
+/// VS Code stay as current as the TUI without polling.
+#[test]
+fn daemon_todos_push_is_forwarded_as_todo_state_from_the_engine_home() {
+    let _lock = crate::translate::rayu_home_test_lock();
+    let home = std::env::temp_dir().join(format!("bridge-todo-push-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("todos")).unwrap();
+    std::fs::write(
+        home.join("todos/s1.json"),
+        r#"[{"content":"lane work","status":"in_progress","priority":"high","id":"w1","group":"parser","assigned_to":"session_worker"}]"#,
+    )
+    .unwrap();
+    let previous_home = std::env::var_os("RAYU_HOME");
+    let previous_config = std::env::var_os("RAYU_CONFIG_DIR");
+    // Only RAYU_CONFIG_DIR points at the store: the engine honors it, so the
+    // bridge must too.
+    unsafe {
+        std::env::remove_var("RAYU_HOME");
+        std::env::set_var("RAYU_CONFIG_DIR", &home);
+    }
+
+    let mut state = state_with_session();
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "todos", "session_id": "s1", "payload": "{\"todos\":[]}",
+    }));
+    let [
+        ServerFrame {
+            event:
+                ApiEvent::TodoState {
+                    session_id,
+                    state: snapshot,
+                },
+            ..
+        },
+    ] = &frames[..]
+    else {
+        panic!("expected one todo_state frame, got {frames:?}");
+    };
+    assert_eq!(session_id, "s1");
+    assert_eq!(snapshot.todos.len(), 1);
+    assert_eq!(
+        snapshot.todos[0].assigned_to.as_deref(),
+        Some("session_worker")
+    );
+    assert_eq!(snapshot.todos[0].group.as_deref(), Some("parser"));
+
+    // An unsafe session id never becomes a path.
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "todos", "session_id": "../escape", "payload": "{}",
+    }));
+    assert!(frames.is_empty(), "{frames:?}");
+
+    unsafe {
+        match previous_home {
+            Some(value) => std::env::set_var("RAYU_HOME", value),
+            None => std::env::remove_var("RAYU_HOME"),
+        }
+        match previous_config {
+            Some(value) => std::env::set_var("RAYU_CONFIG_DIR", value),
+            None => std::env::remove_var("RAYU_CONFIG_DIR"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
 #[test]
 fn context_cap_requests_reply_broadcast_and_validate() {
     let mut state = state_with_session();
@@ -4271,18 +4433,22 @@ fn rayu_credits_translation_falls_back_to_credits_when_turn_credits_absent_or_in
     ] {
         let frames = state.legacy_event_to_api(&event);
         assert_eq!(frames.len(), 1, "expected one frame for {event}");
-        assert!(matches!(
-            &frames[0].event,
-            ApiEvent::RayuCredits {
-                session_id,
-                credits,
-                turn_credits,
-                billable_tokens: None,
-                tokens_per_credit: None,
-            } if session_id == "s1"
-                && (*credits - 1.25).abs() < 1e-9
-                && (*turn_credits - 1.25).abs() < 1e-9
-        ), "unexpected frame for {event}: {:?}", frames[0].event);
+        assert!(
+            matches!(
+                &frames[0].event,
+                ApiEvent::RayuCredits {
+                    session_id,
+                    credits,
+                    turn_credits,
+                    billable_tokens: None,
+                    tokens_per_credit: None,
+                } if session_id == "s1"
+                    && (*credits - 1.25).abs() < 1e-9
+                    && (*turn_credits - 1.25).abs() < 1e-9
+            ),
+            "unexpected frame for {event}: {:?}",
+            frames[0].event
+        );
     }
 }
 
@@ -4322,6 +4488,53 @@ fn rayu_credits_translation_forwards_full_payload_and_serializes_to_api_wire() {
         "turn_credits": 0.5,
     }));
     let wire = serde_json::to_value(&minimal[0]).unwrap();
+    assert!(wire.get("billable_tokens").is_none() && wire.get("tokens_per_credit").is_none());
+}
+
+#[test]
+fn model_fallback_translation_forwards_payload_and_formats_default_message() {
+    let mut state = state_with_session();
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "model_fallback",
+        "requested_model": "claude-opus-4-6",
+        "served_model": "claude-sonnet-4-6",
+        "served_model_label": "Claude Sonnet 4.6",
+        "reason": "provider_error",
+    }));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        frames[0].event,
+        ApiEvent::ModelFallback {
+            session_id: "s1".into(),
+            requested_model: "claude-opus-4-6".into(),
+            served_model: "claude-sonnet-4-6".into(),
+            served_model_label: Some("Claude Sonnet 4.6".into()),
+            reason: Some("provider_error".into()),
+            message: "Model \"claude-opus-4-6\" is temporarily unavailable — Rayu automatically switched to \"Claude Sonnet 4.6\" (equivalent capability) for this response.".into(),
+        }
+    );
+    let wire = serde_json::to_value(&frames[0]).unwrap();
+    assert_eq!(wire["ev"], "model_fallback");
+    let decoded: rayucode_harness_api::ServerFrame = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.event, frames[0].event);
+
+    // Malformed event missing requested/served model is dropped safely.
+    assert!(
+        state
+            .legacy_event_to_api(&json!({"type": "model_fallback", "requested_model": ""}))
+            .is_empty()
+    );
+}
+
+#[test]
+fn rayu_credits_minimal_fields_remain_omitted() {
+    let mut state = state_with_session();
+    let minimal = state.legacy_event_to_api(&json!({
+        "type": "rayu_credits",
+        "credits": 0.5,
+        "turn_credits": 0.5,
+    }));
+    let wire = serde_json::to_value(&minimal[0]).unwrap();
     assert!(
         !wire.as_object().unwrap().contains_key("billable_tokens"),
         "absent billable_tokens must be omitted: {wire}"
@@ -4351,13 +4564,37 @@ fn response_stats_rayu_credits_roundtrips_and_old_payloads_still_parse() {
 fn set_permission_mode_translates_and_acks() {
     let mut state = state_with_session();
     for (wire_mode, expected_legacy, expected_enum) in [
-        ("default", "default", rayucode_harness_api::PermissionMode::Default),
-        ("acceptEdits", "accept_edits", rayucode_harness_api::PermissionMode::AcceptEdits),
-        ("accept_edits", "accept_edits", rayucode_harness_api::PermissionMode::AcceptEdits),
+        (
+            "default",
+            "default",
+            rayucode_harness_api::PermissionMode::Default,
+        ),
+        (
+            "acceptEdits",
+            "accept_edits",
+            rayucode_harness_api::PermissionMode::AcceptEdits,
+        ),
+        (
+            "accept_edits",
+            "accept_edits",
+            rayucode_harness_api::PermissionMode::AcceptEdits,
+        ),
         ("plan", "plan", rayucode_harness_api::PermissionMode::Plan),
-        ("fullManage", "full_manage", rayucode_harness_api::PermissionMode::FullManage),
-        ("full_manage", "full_manage", rayucode_harness_api::PermissionMode::FullManage),
-        ("orchestrator", "orchestrator", rayucode_harness_api::PermissionMode::Orchestrator),
+        (
+            "fullManage",
+            "full_manage",
+            rayucode_harness_api::PermissionMode::FullManage,
+        ),
+        (
+            "full_manage",
+            "full_manage",
+            rayucode_harness_api::PermissionMode::FullManage,
+        ),
+        (
+            "orchestrator",
+            "orchestrator",
+            rayucode_harness_api::PermissionMode::Orchestrator,
+        ),
     ] {
         let out = state.api_request_to_legacy(&json!({
             "id": 77,
@@ -4383,6 +4620,47 @@ fn set_permission_mode_translates_and_acks() {
             }
         );
     }
+}
+
+#[test]
+fn daemon_mode_broadcast_dedupes_against_ack_but_reports_peer_changes() {
+    let mut state = state_with_session();
+    let out = state.api_request_to_legacy(&json!({
+        "id": 5, "req": "set_permission_mode", "session_id": "s1", "mode": "plan",
+    }));
+    let [Outbound::Legacy(legacy)] = out.as_slice() else {
+        panic!("expected legacy request, got {out:?}");
+    };
+    assert_eq!(
+        state
+            .legacy_event_to_api(&json!({"type": "ack", "id": legacy["id"]}))
+            .len(),
+        2
+    );
+    // The daemon echoes the same change to this connection: no duplicate.
+    let echo = state.legacy_event_to_api(
+        &json!({"type": "permission_mode_changed", "session_id": "s1", "mode": "plan"}),
+    );
+    assert!(echo.is_empty(), "duplicate mode frame: {echo:?}");
+    // A change made by another client on the same session is reported.
+    let peer = state.legacy_event_to_api(
+        &json!({"type": "permission_mode_changed", "session_id": "s1", "mode": "full_manage"}),
+    );
+    assert_eq!(
+        peer.into_iter().map(|f| f.event).collect::<Vec<_>>(),
+        vec![ApiEvent::PermissionModeChanged {
+            session_id: "s1".into(),
+            mode: rayucode_harness_api::PermissionMode::FullManage,
+        }]
+    );
+    // Broadcasts for other sessions are not this connection's.
+    assert!(
+        state
+            .legacy_event_to_api(
+                &json!({"type": "permission_mode_changed", "session_id": "s2", "mode": "plan"})
+            )
+            .is_empty()
+    );
 }
 
 #[test]
@@ -4491,6 +4769,35 @@ fn permission_request_and_response_roundtrip() {
     }));
     assert!(other_mode.is_empty());
 
+    // During target-aware attach_session, Subscribe emits permission_mode_changed
+    // for the target before State establishes self.session_id; it must be forwarded.
+    let mut attaching = BridgeState::default();
+    attaching.supports_permissions = true;
+    let _ = attaching.api_request_to_legacy(&json!({
+        "v": 1, "id": 77, "req": "attach_session", "session_id": "s_orch_attach"
+    }));
+    assert_eq!(attaching.session_id, None);
+    let attach_mode = attaching.legacy_event_to_api(&json!({
+        "type": "permission_mode_changed",
+        "session_id": "s_orch_attach",
+        "mode": "orchestrator",
+    }));
+    assert_eq!(attach_mode.len(), 1);
+    assert_eq!(
+        attach_mode[0].event,
+        ApiEvent::PermissionModeChanged {
+            session_id: "s_orch_attach".into(),
+            mode: rayucode_harness_api::PermissionMode::Orchestrator,
+        }
+    );
+    // Unrelated session's mode change during pending attach stays filtered out.
+    let unrelated_during_attach = attaching.legacy_event_to_api(&json!({
+        "type": "permission_mode_changed",
+        "session_id": "s_other",
+        "mode": "plan",
+    }));
+    assert!(unrelated_during_attach.is_empty());
+
     // Hardened fallback risk_tier classifier covers catastrophic, command substitution,
     // destructive find flags, newlines/backgrounding, and strict word boundaries.
     for (cmd, expected) in [
@@ -4549,12 +4856,18 @@ fn permission_request_and_response_roundtrip() {
     // v1.14 runtime commands roundtrip through the bridge.
     state.runtime_commands_supported = true;
     for (cmd_str, expected_cmd) in [
-        ("background", rayucode_harness_api::RuntimeCommand::Background),
+        (
+            "background",
+            rayucode_harness_api::RuntimeCommand::Background,
+        ),
         ("mcp", rayucode_harness_api::RuntimeCommand::Mcp),
         ("telegram", rayucode_harness_api::RuntimeCommand::Telegram),
         ("features", rayucode_harness_api::RuntimeCommand::Features),
         ("doctor", rayucode_harness_api::RuntimeCommand::Doctor),
-        ("session_search", rayucode_harness_api::RuntimeCommand::SessionSearch),
+        (
+            "session_search",
+            rayucode_harness_api::RuntimeCommand::SessionSearch,
+        ),
         ("schedules", rayucode_harness_api::RuntimeCommand::Schedules),
         ("ambient", rayucode_harness_api::RuntimeCommand::Ambient),
     ] {
@@ -4955,6 +5268,9 @@ fn file_change_errors_correlate_without_disrupting_active_turn() {
                     ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: expected_msg.into(),
+                        detail_code: None,
+                        model_code: None,
+                        request_url: None,
                     }
                 )],
                 "scoped={scoped}, req={req}"
@@ -5082,7 +5398,9 @@ fn clear_rotates_bridge_session_id_and_preserves_subsequent_requests_and_permiss
         "id": clear_legacy_id,
     }));
     assert!(
-        done_frames.iter().any(|f| f.reply_to == Some(60) && matches!(f.event, ApiEvent::Ok)),
+        done_frames
+            .iter()
+            .any(|f| f.reply_to == Some(60) && matches!(f.event, ApiEvent::Ok)),
         "expected Ok reply to clear, got {done_frames:?}"
     );
 
@@ -5145,7 +5463,9 @@ fn scoped_fork_error_and_unmatched_split_response_do_not_hang_caller() {
         "message": "fork failed",
     }));
     assert!(
-        err_frames.iter().any(|f| f.reply_to == Some(70) && matches!(f.event, ApiEvent::Error { .. })),
+        err_frames
+            .iter()
+            .any(|f| f.reply_to == Some(70) && matches!(f.event, ApiEvent::Error { .. })),
         "expected correlated error reply for fork_session, got {err_frames:?}"
     );
 }
@@ -5182,7 +5502,9 @@ fn control_error_reply_for_simple_kind_does_not_clear_active_turn() {
         "message": "cap busy",
     }));
     assert!(
-        cap_err.iter().any(|f| f.reply_to == Some(81) && matches!(f.event, ApiEvent::Error { .. })),
+        cap_err
+            .iter()
+            .any(|f| f.reply_to == Some(81) && matches!(f.event, ApiEvent::Error { .. })),
         "expected correlated Error reply for set_context_cap, got {cap_err:?}"
     );
 
@@ -5193,7 +5515,9 @@ fn control_error_reply_for_simple_kind_does_not_clear_active_turn() {
         "text": " still alive",
     }));
     assert!(
-        more_delta.iter().any(|f| matches!(&f.event, ApiEvent::TextDelta { text, .. } if text == " still alive")),
+        more_delta.iter().any(
+            |f| matches!(&f.event, ApiEvent::TextDelta { text, .. } if text == " still alive")
+        ),
         "active turn text_delta must continue after simple control error: {more_delta:?}"
     );
 }
@@ -5206,7 +5530,10 @@ fn global_runtime_commands_are_sessionless_and_capability_gated() {
     assert!(matches!(
         &output[..],
         [Outbound::Reply(ServerFrame {
-            event: ApiEvent::Error { code: ErrorCode::UnknownRequest, .. },
+            event: ApiEvent::Error {
+                code: ErrorCode::UnknownRequest,
+                ..
+            },
             ..
         })]
     ));
@@ -5233,11 +5560,16 @@ fn global_runtime_commands_are_sessionless_and_capability_gated() {
     ));
 
     // Session-only command must be rejected on global_runtime_command
-    let bad = state.api_request_to_legacy(&json!({"id": 902, "req": "global_runtime_command", "command": "context"}));
+    let bad = state.api_request_to_legacy(
+        &json!({"id": 902, "req": "global_runtime_command", "command": "context"}),
+    );
     assert!(matches!(
         &bad[..],
         [Outbound::Reply(ServerFrame {
-            event: ApiEvent::Error { code: ErrorCode::InvalidRequest, .. },
+            event: ApiEvent::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            },
             ..
         })]
     ));
@@ -5257,7 +5589,10 @@ fn fork_session_forwards_exact_boundary_fields_when_supported() {
     assert!(matches!(
         &gated[..],
         [Outbound::Reply(ServerFrame {
-            event: ApiEvent::Error { code: ErrorCode::UnknownRequest, .. },
+            event: ApiEvent::Error {
+                code: ErrorCode::UnknownRequest,
+                ..
+            },
             ..
         })]
     ));
@@ -5270,4 +5605,132 @@ fn fork_session_forwards_exact_boundary_fields_when_supported() {
     assert_eq!(legacy["type"], "split");
     assert_eq!(legacy["up_to_message_index"], 2);
     assert_eq!(legacy["up_to_message_id"], "m3");
+}
+
+#[test]
+fn swarm_status_and_swarm_notifications_translate_without_breaking_background_progress() {
+    let mut state = state_with_session();
+
+    // 1. Live swarm_status translates to ApiEvent::SwarmStatus with swarm_id, members, and subagents
+    let status_frames = state.legacy_event_to_api(&json!({
+        "type": "swarm_status",
+        "members": [
+            {
+                "session_id": "worker-1",
+                "friendly_name": "worker-1",
+                "status": "running",
+                "runtime": { "swarm_id": "swm_live" }
+            }
+        ],
+        "subagents": [
+            {
+                "subagent_id": "sub_1",
+                "parent_session_id": "s1",
+                "kind": "subagent",
+                "label": "Audit API",
+                "status": "running"
+            }
+        ]
+    }));
+    assert_eq!(status_frames.len(), 1);
+    match &status_frames[0].event {
+        ApiEvent::SwarmStatus {
+            session_id,
+            swarm_id,
+            members,
+            subagents,
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(swarm_id.as_deref(), Some("swm_live"));
+            assert_eq!(members.len(), 1);
+            assert_eq!(subagents.len(), 1);
+        }
+        other => panic!("expected SwarmStatus, got {other:?}"),
+    }
+
+    // 2. Swarm DM notification translates to ApiEvent::SwarmMessage
+    let dm_frames = state.legacy_event_to_api(&json!({
+        "type": "notification",
+        "from_session": "worker-1",
+        "from_name": "worker-1",
+        "notification_type": {
+            "kind": "message",
+            "scope": "dm",
+            "tldr": "Tests pass"
+        },
+        "message": "DM from worker-1: All 6 retry tests pass."
+    }));
+    assert_eq!(dm_frames.len(), 1);
+    match &dm_frames[0].event {
+        ApiEvent::SwarmMessage {
+            session_id,
+            kind,
+            from_session,
+            from_name,
+            to_session,
+            tldr,
+            message,
+            ..
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(kind, "dm");
+            assert_eq!(from_session, "worker-1");
+            assert_eq!(from_name.as_deref(), Some("worker-1"));
+            assert_eq!(to_session.as_deref(), Some("s1"));
+            assert_eq!(tldr.as_deref(), Some("Tests pass"));
+            assert!(message.contains("All 6 retry tests pass."));
+        }
+        other => panic!("expected SwarmMessage, got {other:?}"),
+    }
+
+    // 3. Background activity notification is NOT misrouted into SwarmMessage
+    let bg_frames = state.legacy_event_to_api(&json!({
+        "type": "notification",
+        "from_session": "s1",
+        "notification_type": {
+            "kind": "message",
+            "scope": "background_activity"
+        },
+        "message": "Background build idle"
+    }));
+    assert!(bg_frames.is_empty());
+}
+
+#[test]
+fn history_marks_decayed_tool_screenshot_placeholders_internal_and_hidden() {
+    let mut state = state_with_session();
+    let out = state.api_request_to_legacy(&json!({
+        "req": "get_history",
+        "id": 42
+    }));
+    let [Outbound::Legacy(legacy)] = out.as_slice() else {
+        panic!("expected legacy history request, got {out:?}");
+    };
+    let legacy_id = legacy["id"].as_u64().unwrap();
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "history",
+        "id": legacy_id,
+        "session_id": state.session_id,
+        "messages": [
+            { "role": "user", "content": "First prompt" },
+            {
+                "role": "user",
+                "content": "[Older tool screenshot omitted from history to bound transcript size: media_type=image/png, original_base64_chars=12345. Rely on adjacent tool text, or take a new screenshot if visual details are needed.]"
+            },
+            { "role": "assistant", "content": "First answer" }
+        ],
+        "images": []
+    }));
+    assert!(!frames.is_empty());
+    match &frames[0].event {
+        ApiEvent::History { messages, .. } => {
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[0].origin, Some(MessageOrigin::UserTyped));
+            assert_eq!(messages[0].visibility, Some(MessageVisibility::Visible));
+            assert_eq!(messages[1].origin, Some(MessageOrigin::EngineInternal));
+            assert_eq!(messages[1].visibility, Some(MessageVisibility::Hidden));
+            assert_eq!(messages[2].visibility, Some(MessageVisibility::Visible));
+        }
+        other => panic!("expected History event, got {other:?}"),
+    }
 }

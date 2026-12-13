@@ -244,7 +244,7 @@ impl Tool for AgentGrepTool {
     }
 
     fn description(&self) -> &str {
-        "Search code and file names. Defaults to grep mode when mode is omitted."
+        "Fast workspace search for code, files, and symbols. Modes: `grep` (default, literal search unless `regex: true`), `find` (match file paths), `outline` (symbols in one file), `trace` (relationship DSL). Use `paths_only: true` for fast file discovery and `path`/`glob`/`type` to narrow scope. Prefer `agentgrep` over `bash` `grep`/`find`."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -509,9 +509,14 @@ fn enrich_resource_limit_error(
         if !offenders.is_empty() {
             let formatted: Vec<String> = offenders
                 .iter()
-                .map(|(path, bytes)| format!("{} ({:.1} MiB)", path, *bytes as f64 / (1024.0 * 1024.0)))
+                .map(|(path, bytes)| {
+                    format!("{} ({:.1} MiB)", path, *bytes as f64 / (1024.0 * 1024.0))
+                })
                 .collect();
-            out.push_str(&format!("\nOversized file(s) found: {}.", formatted.join(", ")));
+            out.push_str(&format!(
+                "\nOversized file(s) found: {}.",
+                formatted.join(", ")
+            ));
         }
     }
     out.push_str(

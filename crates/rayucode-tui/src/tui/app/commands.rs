@@ -721,6 +721,36 @@ fn launch_manual_subagent(app: &mut App, spec: ManualSubagentSpec) {
     let registry = app.registry.clone();
     let session_id = app.session.id.clone();
     let working_dir = app.session.working_dir.clone();
+    let resolved_model = spec
+        .model
+        .clone()
+        .or_else(|| app.session.subagent_model.clone())
+        .or_else(|| crate::config::config().agents.swarm_model.clone());
+    let swarm_input = if let Some(target_sid) = spec
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        serde_json::json!({
+            "action": "message",
+            "to_session": target_sid,
+            "message": spec.prompt,
+            "wake": true,
+        })
+    } else {
+        let label = if spec.subagent_type.trim().is_empty() {
+            "subagent"
+        } else {
+            spec.subagent_type.trim()
+        };
+        serde_json::json!({
+            "action": "spawn",
+            "label": label,
+            "prompt": spec.prompt,
+            "model": resolved_model,
+        })
+    };
     let tool_call_for_task = tool_call.clone();
     tokio::spawn(async move {
         Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
@@ -744,13 +774,7 @@ fn launch_manual_subagent(app: &mut App, spec: ManualSubagentSpec) {
         };
 
         let start = Instant::now();
-        let result = registry
-            .execute(
-                &tool_call_for_task.name,
-                tool_call_for_task.input.clone(),
-                ctx,
-            )
-            .await;
+        let result = registry.execute("swarm", swarm_input, ctx).await;
         let duration_ms = start.elapsed().as_millis() as u64;
 
         let (output, is_error, title, status) = match result {
@@ -1534,9 +1558,10 @@ fn git_command_repo_dir(app: &App) -> Result<PathBuf, String> {
 }
 
 fn run_git_command(repo_dir: &std::path::Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(repo_dir)
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(repo_dir);
+    crate::platform::apply_no_console_window(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|error| format!("Failed to run git {}: {}", args.join(" "), error))?;
 
@@ -1975,49 +2000,6 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
     }
 
     if handle_goals_command(app, trimmed) {
-        return true;
-    }
-
-    if trimmed == "/swarm status" {
-        let default_enabled = crate::config::config().features.swarm;
-        app.push_display_message(DisplayMessage::system(format!(
-            "Swarm feature: {} (config default: {})",
-            if app.swarm_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            },
-            if default_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        )));
-        return true;
-    }
-
-    if trimmed == "/swarm on" {
-        app.set_swarm_feature_enabled(true);
-        app.set_status_notice("Swarm: ON");
-        app.push_display_message(DisplayMessage::system(
-            "Swarm feature enabled for this session.".to_string(),
-        ));
-        return true;
-    }
-
-    if trimmed == "/swarm off" {
-        app.set_swarm_feature_enabled(false);
-        app.set_status_notice("Swarm: OFF");
-        app.push_display_message(DisplayMessage::system(
-            "Swarm feature disabled for this session.".to_string(),
-        ));
-        return true;
-    }
-
-    if trimmed.starts_with("/swarm ") {
-        app.push_display_message(DisplayMessage::error(
-            "Usage: /swarm [on|off|status]".to_string(),
-        ));
         return true;
     }
 
@@ -3179,19 +3161,14 @@ pub(super) fn handle_swarm_prompt_command(app: &mut App, trimmed: &str) -> bool 
         }
     };
 
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "nano".to_string());
-    let mut parts = editor.split_whitespace();
-    let Some(bin) = parts.next() else {
-        app.push_display_message(DisplayMessage::error(
-            "$VISUAL/$EDITOR is empty; cannot open the swarm prompt.".to_string(),
-        ));
-        return true;
+    let editor = default_visual_or_editor();
+    let mut command = match build_editor_command(&editor, &path) {
+        Ok(command) => command,
+        Err(error) => {
+            app.push_display_message(DisplayMessage::error(error));
+            return true;
+        }
     };
-    let extra: Vec<&str> = parts.collect();
-    let mut command = std::process::Command::new(bin);
-    command.args(&extra).arg(&path);
     match run_interactive_editor(&mut command) {
         Ok(status) if status.success() => {
             app.push_display_message(DisplayMessage::system(format!(
@@ -3215,6 +3192,135 @@ pub(super) fn handle_swarm_prompt_command(app: &mut App, trimmed: &str) -> bool 
         ))),
     }
     true
+}
+
+pub(super) fn default_editor_for_platform(is_windows: bool) -> &'static str {
+    if is_windows { "notepad" } else { "nano" }
+}
+
+pub(super) fn default_visual_or_editor() -> String {
+    std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| default_editor_for_platform(cfg!(windows)).to_string())
+}
+
+pub(super) fn parse_editor_command_line(
+    raw: &str,
+    windows_paths: bool,
+) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            token.push(ch);
+            escaped = false;
+        } else if !windows_paths && ch == '\\' && quote.is_none() {
+            escaped = true;
+        } else if !windows_paths && ch == '\\' && quote == Some('"') {
+            if matches!(chars.peek(), Some('"' | '\\'))
+                && let Some(next_ch) = chars.next()
+            {
+                token.push(next_ch);
+            } else {
+                token.push('\\');
+            }
+        } else if matches!(ch, '"' | '\'') {
+            if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_none() {
+                quote = Some(ch);
+            } else {
+                token.push(ch);
+            }
+        } else if ch.is_whitespace() && quote.is_none() {
+            if !token.is_empty() {
+                tokens.push(std::mem::take(&mut token));
+            }
+        } else {
+            token.push(ch);
+        }
+    }
+    if escaped || quote.is_some() {
+        return None;
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    let mut iter = tokens.into_iter();
+    let program = iter.next()?;
+    Some((program, iter.collect()))
+}
+
+pub(super) fn build_editor_command(
+    editor_raw: &str,
+    file_path: &std::path::Path,
+) -> Result<std::process::Command, String> {
+    build_editor_command_at_line(editor_raw, file_path, None)
+}
+
+pub(super) fn build_editor_command_at_line(
+    editor_raw: &str,
+    file_path: &std::path::Path,
+    line: Option<usize>,
+) -> Result<std::process::Command, String> {
+    let Some((program, mut args)) = parse_editor_command_line(editor_raw, cfg!(windows)) else {
+        return Err(
+            "$VISUAL/$EDITOR is empty or has unbalanced quotes; cannot launch editor.".to_string(),
+        );
+    };
+    let line = line.filter(|&l| l >= 1);
+    let bin = std::path::Path::new(&program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&program)
+        .to_ascii_lowercase();
+    let bin = bin
+        .strip_suffix(".exe")
+        .or_else(|| bin.strip_suffix(".cmd"))
+        .or_else(|| bin.strip_suffix(".bat"))
+        .unwrap_or(&bin);
+
+    let file_str = file_path.to_string_lossy().into_owned();
+    if let Some(line_num) = line {
+        match bin {
+            "code" | "code-insiders" | "codium" | "cursor" | "windsurf" => {
+                args.push("--goto".to_string());
+                args.push(format!("{file_str}:{line_num}"));
+            }
+            "zed" | "subl" | "sublime_text" | "idea" | "pycharm" | "rustrover" => {
+                args.push(format!("{file_str}:{line_num}"));
+            }
+            "vim" | "nvim" | "vi" | "nano" | "emacs" | "emacsclient" | "hx" | "helix" | "less"
+            | "micro" | "joe" | "kak" => {
+                args.push(format!("+{line_num}"));
+                args.push(file_str);
+            }
+            _ => {
+                args.push(file_str);
+            }
+        }
+    } else {
+        args.push(file_str);
+    }
+
+    #[cfg(windows)]
+    {
+        crate::platform::build_interactive_command_std(&program, &args, None)
+            .map_err(|error| format!("Failed to prepare editor '{}': {}", editor_raw, error))
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = std::process::Command::new(&program);
+        command.args(&args);
+        Ok(command)
+    }
 }
 
 /// Run a terminal editor without letting it fight Rayu's raw-mode event loop.
@@ -3739,40 +3845,32 @@ pub(super) fn handle_config_command(app: &mut App, trimmed: &str) -> bool {
                 return true;
             }
 
-            let editor = std::env::var("EDITOR").unwrap_or_else(|_| "nano".to_string());
-            // $EDITOR may contain arguments (e.g. "zed --wait" or "code -w"), so
-            // split on whitespace and use the first token as the binary, passing
-            // the rest as leading args before the file path. Report spawn errors
-            // instead of swallowing them so the user is not left confused.
-            let mut parts = editor.split_whitespace();
-            match parts.next() {
-                Some(bin) => {
-                    let extra: Vec<&str> = parts.collect();
-                    let mut command = std::process::Command::new(bin);
-                    command.args(&extra).arg(&path);
-                    match run_interactive_editor(&mut command) {
-                        Ok(status) if status.success() => {
-                            app.push_display_message(DisplayMessage::system(format!(
-                                "Edited config in {}:\n{}\n\n*Restart rayu after editing for changes to take effect.*",
-                                editor,
-                                path.display()
-                            )));
-                            app.set_status_notice("Edited config");
-                        }
-                        Ok(status) => app.push_display_message(DisplayMessage::error(format!(
-                            "Editor '{}' exited with status {}",
-                            editor, status
-                        ))),
-                        Err(e) => app.push_display_message(DisplayMessage::error(format!(
-                            "Failed to launch editor '{}': {}",
-                            editor, e
-                        ))),
+            let editor = std::env::var("EDITOR")
+                .unwrap_or_else(|_| default_editor_for_platform(cfg!(windows)).to_string());
+            // $EDITOR may contain arguments (e.g. "zed --wait", "code -w", or a
+            // quoted Windows path with spaces), and on Windows CLI shims such as
+            // `code.cmd` need PATHEXT resolution via `build_editor_command`.
+            match build_editor_command(&editor, &path) {
+                Ok(mut command) => match run_interactive_editor(&mut command) {
+                    Ok(status) if status.success() => {
+                        app.push_display_message(DisplayMessage::system(format!(
+                            "Edited config in {}:\n{}\n\n*Restart rayu after editing for changes to take effect.*",
+                            editor,
+                            path.display()
+                        )));
+                        app.set_status_notice("Edited config");
                     }
-                }
-                None => {
-                    app.push_display_message(DisplayMessage::error(
-                        "$EDITOR is set to an empty value; cannot open config.".to_string(),
-                    ));
+                    Ok(status) => app.push_display_message(DisplayMessage::error(format!(
+                        "Editor '{}' exited with status {}",
+                        editor, status
+                    ))),
+                    Err(e) => app.push_display_message(DisplayMessage::error(format!(
+                        "Failed to launch editor '{}': {}",
+                        editor, e
+                    ))),
+                },
+                Err(error) => {
+                    app.push_display_message(DisplayMessage::error(error));
                 }
             }
         }

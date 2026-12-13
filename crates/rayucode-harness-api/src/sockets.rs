@@ -13,10 +13,34 @@
 use std::path::PathBuf;
 
 /// Runtime directory holding the daemon and API sockets.
+///
+/// `RAYU_RUNTIME_DIR` is used verbatim. Otherwise the platform directory is
+/// scoped to the running product exactly like `rayucode-storage::runtime_dir`:
+/// CLI at the top level, VS Code in `rayu-vscode/`, Desktop in
+/// `rayu-desktop/` (selected by `RAYU_PRODUCT`, legacy aliases accepted).
 pub fn runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
+    let base = base_runtime_dir();
+    match product_runtime_subdir(std::env::var("RAYU_PRODUCT").ok().as_deref()) {
+        Some(subdir) => base.join(subdir),
+        None => base,
+    }
+}
+
+/// Per-product runtime subdirectory for a raw `RAYU_PRODUCT` value. Kept in
+/// lockstep with `rayucode_core::product::Product::runtime_subdir`; this crate
+/// stays dependency-light, so the mapping is repeated here and pinned by a test.
+pub fn product_runtime_subdir(product: Option<&str>) -> Option<&'static str> {
+    match product?.trim().to_ascii_lowercase().as_str() {
+        "vscode" | "rayucode" | "vs-code" => Some("rayu-vscode"),
+        "desktop" | "studio" => Some("rayu-desktop"),
+        _ => None,
+    }
+}
+
+fn base_runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
@@ -63,6 +87,35 @@ fn sanitize(raw: String) -> String {
     }
 }
 
+/// Canonical shared runtime directory holding the unified daemon and API
+/// sockets across CLI, Desktop, and VS Code (v1.21+).
+///
+/// `RAYU_RUNTIME_DIR` wins verbatim (for private SDK instances and tests).
+/// Otherwise returns the platform runtime directory directly without product
+/// subdirectories.
+pub fn shared_runtime_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
+        return PathBuf::from(dir);
+    }
+    base_runtime_dir()
+}
+
+/// Path of the unified shared harness API socket. `RAYU_API_SOCKET` overrides it.
+pub fn shared_api_socket_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("RAYU_API_SOCKET") {
+        return PathBuf::from(custom);
+    }
+    shared_runtime_dir().join("rayu-api.sock")
+}
+
+/// Path of the unified shared internal daemon socket. `RAYU_SOCKET` overrides it.
+pub fn shared_legacy_socket_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("RAYU_SOCKET") {
+        return PathBuf::from(custom);
+    }
+    shared_runtime_dir().join("rayu.sock")
+}
+
 /// Path of the versioned harness API socket. `RAYU_API_SOCKET` overrides it.
 pub fn api_socket_path() -> PathBuf {
     if let Ok(custom) = std::env::var("RAYU_API_SOCKET") {
@@ -94,6 +147,23 @@ mod tests {
         let api = runtime_dir().join("rayu-api.sock");
         let legacy = runtime_dir().join("rayu.sock");
         assert_eq!(api.parent(), legacy.parent());
+    }
+
+    #[test]
+    fn product_subdirs_match_canonical_ids_and_aliases() {
+        assert_eq!(product_runtime_subdir(None), None);
+        assert_eq!(product_runtime_subdir(Some("cli")), None);
+        assert_eq!(product_runtime_subdir(Some("bogus")), None);
+        assert_eq!(product_runtime_subdir(Some("vscode")), Some("rayu-vscode"));
+        assert_eq!(
+            product_runtime_subdir(Some("rayucode")),
+            Some("rayu-vscode")
+        );
+        assert_eq!(
+            product_runtime_subdir(Some(" Desktop ")),
+            Some("rayu-desktop")
+        );
+        assert_eq!(product_runtime_subdir(Some("studio")), Some("rayu-desktop"));
     }
 
     #[test]

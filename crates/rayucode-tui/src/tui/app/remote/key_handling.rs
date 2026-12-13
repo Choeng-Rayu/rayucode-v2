@@ -648,6 +648,13 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
                 app.push_display_message(DisplayMessage::error("Usage: /model <name>"));
                 return Ok(());
             }
+            if let Some((locked_code, access)) =
+                app.find_governance_locked_route_for_model(model_name)
+            {
+                app.open_model_access_dialog_for_route(&locked_code, &access);
+                app.set_status_notice("Model access action required");
+                return Ok(());
+            }
             app.upstream_provider = None;
             app.cancel_pending_provider_failover("Provider auto-switch canceled");
             remote.set_model(model_name).await?;
@@ -1212,6 +1219,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             remote.clear().await?;
             app.clear_provider_messages();
             app.clear_display_messages();
+            app.pending_prompt_before_history = None;
             app.queued_messages.clear();
             app.queued_commands.clear();
             app.pasted_contents.clear();
@@ -1244,6 +1252,9 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             app.swarm_plan_swarm_id = None;
             super::super::commands_review::clear_side_panel_for_new_session(app);
             app.clear_file_changes_state();
+            app.session.custom_title = None;
+            app.session.title = None;
+            app.update_terminal_title();
             app.is_processing = false;
             app.status = ProcessingStatus::Idle;
             app.set_status_notice("Session cleared");
@@ -1314,69 +1325,6 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
         }
 
         if app_mod::commands::handle_goals_command(app, trimmed) {
-            return Ok(());
-        }
-
-        if trimmed == "/swarm status" {
-            let default_enabled = crate::config::config().features.swarm;
-            app.push_display_message(DisplayMessage::system(format!(
-                "Swarm feature: {} (config default: {})",
-                if app.swarm_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                if default_enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            )));
-            return Ok(());
-        }
-
-        if trimmed == "/swarm on" {
-            if app.is_processing {
-                app.push_display_message(DisplayMessage::error(
-                    "Cannot toggle swarm while a turn is processing. Wait for the turn to finish or press Esc.".to_string(),
-                ));
-                app.set_status_notice("Turn in progress");
-                return Ok(());
-            }
-            remote
-                .set_feature(crate::protocol::FeatureToggle::Swarm, true)
-                .await?;
-            app.set_swarm_feature_enabled(true);
-            app.set_status_notice("Swarm: ON");
-            app.push_display_message(DisplayMessage::system(
-                "Swarm feature enabled for this session.".to_string(),
-            ));
-            return Ok(());
-        }
-
-        if trimmed == "/swarm off" {
-            if app.is_processing {
-                app.push_display_message(DisplayMessage::error(
-                    "Cannot toggle swarm while a turn is processing. Wait for the turn to finish or press Esc.".to_string(),
-                ));
-                app.set_status_notice("Turn in progress");
-                return Ok(());
-            }
-            remote
-                .set_feature(crate::protocol::FeatureToggle::Swarm, false)
-                .await?;
-            app.set_swarm_feature_enabled(false);
-            app.set_status_notice("Swarm: OFF");
-            app.push_display_message(DisplayMessage::system(
-                "Swarm feature disabled for this session.".to_string(),
-            ));
-            return Ok(());
-        }
-
-        if trimmed.starts_with("/swarm ") {
-            app.push_display_message(DisplayMessage::error(
-                "Usage: /swarm [on|off|status]".to_string(),
-            ));
             return Ok(());
         }
 
@@ -2108,8 +2056,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
                             ),
                         ));
 
-                        send_remote_command_prompt(app, remote, prompt, "start /refactor")
-                            .await?;
+                        send_remote_command_prompt(app, remote, prompt, "start /refactor").await?;
                     }
                 }
             }

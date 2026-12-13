@@ -171,7 +171,7 @@ pub(crate) fn slash_command_palette_may_be_visible(
     input: &str,
     has_suggestions: impl FnOnce() -> bool,
 ) -> bool {
-    is_slash_command_input(input) && has_suggestions()
+    (is_slash_command_input(input) || super::has_file_mention_candidate(input)) && has_suggestions()
 }
 
 /// Statuses whose full status line starts with the primary green circular spinner.

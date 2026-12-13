@@ -141,7 +141,11 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     if out.as_os_str().is_empty() {
-        return PathBuf::from("/");
+        return if path.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(".")
+        };
     }
     out
 }
@@ -189,6 +193,13 @@ pub fn is_catastrophic_target(path: &Path, ctx: &RiskContext) -> bool {
         .any(|sub| path == home.join(sub))
 }
 
+/// True when a filename glob sweeps essentially every entry in its parent
+/// directory (`*`, `.*`, `*.*`, `?*`, `**`, etc.).
+fn is_broad_directory_sweep_glob(name: &str) -> bool {
+    let trimmed = name.trim_start_matches('.');
+    !trimmed.is_empty() && trimmed.chars().all(|c| matches!(c, '*' | '?' | '.'))
+}
+
 /// Classify one resolved target, returning a finding when it is notable.
 pub fn classify_target(
     expanded: &Path,
@@ -201,15 +212,41 @@ pub fn classify_target(
     if (raw.contains('*') || raw.contains('?'))
         && !expand_known_prefix(raw, ctx).contains(['$', '`'])
     {
-        // A bare `/*` or `~/*` is catastrophic in effect even though no single
-        // resolved path is protected.
-        if let Some(parent_of_glob) = expanded.parent()
-            && is_catastrophic_target(parent_of_glob, ctx)
-            && expanded.file_name().is_some_and(|n| n == "*")
-        {
+        // Any glob under a recursively-protected path (e.g. `~/.ssh/id_*`,
+        // `~/.aws/cred*`, `/etc/*.conf`) is categorically catastrophic even if
+        // the working directory is `$HOME`.
+        if is_catastrophic_target(expanded, ctx) {
             return Some(RiskFinding {
                 level: RiskLevel::Catastrophic,
-                reason: "would destroy the entire contents of a protected directory".to_string(),
+                reason: "targets a protected system or home path that must never be \
+                         destroyed"
+                    .to_string(),
+                target: Some(raw.to_string()),
+            });
+        }
+        // A broad glob directly inside a protected directory (`/*`, `~/*`,
+        // `~/.*`, `~/?*`) is catastrophic in effect even though no single
+        // resolved path is protected; narrower globs directly inside a
+        // protected directory must still require confirmation even when
+        // `working_dir` equals that protected directory (e.g. `cwd = ~`).
+        if let Some(parent_of_glob) = expanded.parent()
+            && is_catastrophic_target(parent_of_glob, ctx)
+        {
+            if expanded
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_broad_directory_sweep_glob)
+            {
+                return Some(RiskFinding {
+                    level: RiskLevel::Catastrophic,
+                    reason: "would destroy the entire contents of a protected directory"
+                        .to_string(),
+                    target: Some(raw.to_string()),
+                });
+            }
+            return Some(RiskFinding {
+                level: RiskLevel::Confirm,
+                reason: "glob targets entries directly inside a protected directory".to_string(),
                 target: Some(raw.to_string()),
             });
         }

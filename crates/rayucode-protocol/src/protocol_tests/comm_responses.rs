@@ -233,11 +233,13 @@ fn test_comm_status_response_roundtrip() -> Result<()> {
             }),
             provider_name: None,
             provider_model: None,
+            permission_mode: Some(PermissionMode::FullManage),
         },
     };
 
     let json = encode_event(&event);
     assert!(json.contains("\"type\":\"comm_status_response\""));
+    assert!(json.contains("\"permission_mode\":\"full_manage\""));
     let decoded = parse_event_json(json.trim())?;
     let ServerEvent::CommStatusResponse { id, snapshot } = decoded else {
         return Err(anyhow!("expected CommStatusResponse"));
@@ -245,6 +247,7 @@ fn test_comm_status_response_roundtrip() -> Result<()> {
     assert_eq!(id, 57);
     assert_eq!(snapshot.session_id, "sess-peer");
     assert_eq!(snapshot.friendly_name.as_deref(), Some("bear"));
+    assert_eq!(snapshot.permission_mode, Some(PermissionMode::FullManage));
     assert_eq!(
         snapshot
             .activity

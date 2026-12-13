@@ -30,6 +30,57 @@ fn bare_enter_immediately_after_paste_does_not_submit() {
     assert!(app.input.is_empty(), "later Enter should submit normally");
 }
 
+#[test]
+fn remote_bare_enter_immediately_after_paste_does_not_submit() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let mut app = create_test_app();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut remote = rt.block_on(async { crate::tui::backend::RemoteConnection::dummy() });
+    app.handle_paste("hello remote\n".to_string());
+    assert_eq!(app.input, "hello remote\n");
+
+    rt.block_on(app.handle_remote_key(KeyCode::Enter, KeyModifiers::NONE, &mut remote))
+        .unwrap();
+    assert_eq!(
+        app.input, "hello remote\n",
+        "stray post-paste Enter in remote mode must not submit"
+    );
+    assert!(app.queued_messages.is_empty());
+
+    // A later human-timed Enter submits normally (deferred until history loads).
+    crate::tui::app::input::paste_guard_expire_for_test();
+    rt.block_on(app.handle_remote_key(KeyCode::Enter, KeyModifiers::NONE, &mut remote))
+        .unwrap();
+    assert!(
+        app.input.is_empty(),
+        "later Enter in remote mode should submit normally"
+    );
+}
+
+#[test]
+fn disconnected_remote_bare_enter_immediately_after_paste_does_not_queue() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let mut app = create_test_app();
+    app.handle_paste("hello offline\n".to_string());
+    assert_eq!(app.input, "hello offline\n");
+
+    crate::tui::app::remote::handle_disconnected_key(&mut app, KeyCode::Enter, KeyModifiers::NONE)
+        .unwrap();
+    assert_eq!(
+        app.input, "hello offline\n",
+        "stray post-paste Enter while disconnected must not queue"
+    );
+    assert!(app.queued_messages.is_empty());
+
+    crate::tui::app::input::paste_guard_expire_for_test();
+    crate::tui::app::remote::handle_disconnected_key(&mut app, KeyCode::Enter, KeyModifiers::NONE)
+        .unwrap();
+    assert!(app.input.is_empty());
+    assert_eq!(app.queued_messages, vec!["hello offline\n".to_string()]);
+}
+
 // Keymap-independent multi-line input: a trailing backslash makes Enter insert
 // a newline instead of submitting.
 //

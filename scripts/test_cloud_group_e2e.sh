@@ -9,6 +9,8 @@ if [[ ${1:-} != --isolated ]]; then
   exec env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 HOME="$W/home" \
     TMPDIR="$W/tmp" XDG_RUNTIME_DIR="$W/runtime" RAYU_RUNTIME_DIR="$W/runtime" \
     RAYU_HOME="$W/home/.rayu" RAYU_NO_AUTO_UPDATE=1 RAYU_NO_TELEMETRY=1 \
+    RAYU_API_KEY="rayu_sk_live_acceptance_group_key" \
+    RAYU_GATEWAY_URL="http://127.0.0.1:1" RAYU_API_URL="http://127.0.0.1:1/api" \
     RAYU_NON_INTERACTIVE=1 W="$W" RAYU_BIN="$BINARY" bash "$SCRIPT" --isolated
 fi
 RUNTIME=$(mktemp -d /tmp/rcg.XXXXXX)
@@ -74,6 +76,8 @@ run_remote() {
     --setenv PATH /usr/local/bin:/usr/bin:/bin --setenv HOME "$W/home" \
     --setenv RAYU_HOME "$W/home/.rayu" --setenv RAYU_NO_AUTO_UPDATE 1 \
     --setenv RAYU_NO_TELEMETRY 1 --setenv RAYU_NON_INTERACTIVE 1 \
+    --setenv RAYU_API_KEY rayu_sk_live_acceptance_group_key \
+    --setenv RAYU_GATEWAY_URL http://127.0.0.1:1 --setenv RAYU_API_URL http://127.0.0.1:1/api \
     --setenv RAYU_RUNTIME_DIR "$RUNTIME/cloud" --setenv XDG_RUNTIME_DIR "$RUNTIME/cloud" \
     --setenv RAYU_SOCKET "$RUNTIME/cloud/cloud.sock" \
     --chdir / bash -c "$1"
@@ -151,7 +155,10 @@ for sid in ['group-root','group-worker','independent']:
     assert (cloud/'todos'/f'{sid}.json').read_bytes()==(local/'todos'/f'{sid}.json').read_bytes()
     assert not json.loads((cloud/'session_leases'/f'{sid}.json').read_text()).get('away_host')
 assert not (cloud/'sessions'/'excluded.json').exists()
-swarm=json.loads((state/'fixture-swarm.json').read_text())
+import hashlib
+swarm_hash=hashlib.sha256(b'fixture-swarm').hexdigest()[:16]
+swarm=json.loads((state/f'fixture-swarm_{swarm_hash}.json').read_text())
+assert swarm['swarm_id']=='fixture-swarm',swarm
 assert swarm['coordinator_session_id']=='group-root',swarm
 assert {'group-root','group-worker'}=={m['session_id'] for m in swarm['members']},swarm
 assert swarm['plan']['version']==7,swarm

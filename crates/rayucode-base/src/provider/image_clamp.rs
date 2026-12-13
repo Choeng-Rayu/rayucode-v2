@@ -264,7 +264,8 @@ fn clamp_total_request_image_bytes(
 
     // Shrink the largest images first so small icons/thumbnails remain crisp.
     entries.sort_by(|a, b| b.2.cmp(&a.2));
-    let per_image_target = (request_byte_target / entries.len()).max(REQUEST_IMAGE_MIN_PER_IMAGE_TARGET);
+    let per_image_target =
+        (request_byte_target / entries.len()).max(REQUEST_IMAGE_MIN_PER_IMAGE_TARGET);
     let mut changed = false;
 
     for (mi, bi, original_len) in entries {
@@ -956,11 +957,13 @@ mod tests {
                 _ => None,
             })
             .sum();
-        assert!(before_total > 1_200_000, "test fixture should be >1.2MB base64");
+        assert!(
+            before_total > 1_200_000,
+            "test fixture should be >1.2MB base64"
+        );
 
-        let clamped =
-            clamp_outbound_images_with_request_budget(&messages, 1_000_000, 800_000)
-                .expect("combined multi-image payload must be clamped");
+        let clamped = clamp_outbound_images_with_request_budget(&messages, 1_000_000, 800_000)
+            .expect("combined multi-image payload must be clamped");
         let remaining_images: Vec<&String> = clamped[0]
             .content
             .iter()
@@ -969,7 +972,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(remaining_images.len(), 6, "all 6 images should remain visible");
+        assert_eq!(
+            remaining_images.len(),
+            6,
+            "all 6 images should remain visible"
+        );
         let after_total: usize = remaining_images.iter().map(|d| d.len()).sum();
         assert!(
             after_total <= 800_000,

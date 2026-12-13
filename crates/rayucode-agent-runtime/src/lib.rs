@@ -11,6 +11,10 @@ pub struct SoftInterruptMessage {
     /// Opaque caller-supplied id. Echoed in the injection event and used to
     /// cancel this one message while it is still queued.
     pub client_id: Option<String>,
+    /// Optional trusted engine reminder delivered alongside `content` as a
+    /// separate `<system-reminder>` block so untrusted peer/background payloads
+    /// are never concatenated with engine directives.
+    pub system_reminder: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +22,7 @@ pub enum SoftInterruptSource {
     User,
     System,
     BackgroundTask,
+    SwarmPeer,
 }
 
 /// Thread-safe soft interrupt queue that can be accessed without holding the agent lock.

@@ -3,6 +3,37 @@ use serde::{Deserialize, Serialize};
 pub const CAPABILITIES_CAPABILITY: &str = "capabilities_v1";
 pub const CONFIG_CAPABILITY: &str = "config_v1";
 pub const FRAME_FIDELITY_CAPABILITY: &str = "frame_fidelity_v1";
+/// The bridge honors `--product`/`RAYU_PRODUCT`: its daemon uses that
+/// product's own Rayu sign-in and runtime sockets while sharing `~/.rayu`
+/// (sessions, skills, MCP, configuration) with every other product, and it
+/// refuses to resume a session that is live in another product's daemon.
+/// Advertised together with [`product_capability`] naming the product.
+pub const PRODUCT_ISOLATION_CAPABILITY: &str = "product_isolation";
+/// Prefix of the capability naming the product a bridge serves.
+pub const PRODUCT_CAPABILITY_PREFIX: &str = "product:";
+/// Bridge surfaces per-model access/policy governance metadata on `ModelRouteInfo`
+/// and structured `detail_code`/`model_code`/`request_url` fields on `ApiEvent::Error`.
+pub const MODEL_ACCESS_GOVERNANCE_CAPABILITY: &str = "model_access_governance";
+/// Daemon keeps unattached control connections alive across lightweight control requests
+/// (eliminating disposable socket churn for `global_runtime_command`, auth notifications, etc.).
+pub const PERSISTENT_CONTROL_STREAM_CAPABILITY: &str = "persistent_control_stream";
+/// Daemon and bridge support tail-first / paged `get_history` (`limit`, `before_index`)
+/// returning `has_more`, `next_before_index`, and `total_messages`.
+pub const HISTORY_PAGINATION_CAPABILITY: &str = "history_pagination";
+/// One shared daemon and API bridge serve CLI, Desktop, and VS Code while
+/// resolving Rayu sign-in, refresh, and billing per connection `product`.
+pub const SHARED_DAEMON_CAPABILITY: &str = "shared_daemon_v1";
+/// Multiple UIs can attach to the same live session simultaneously, mirroring
+/// prompts (`peer_user_message`) and surfacing `SessionInfo.active_products`.
+pub const MULTI_PRODUCT_SESSIONS_CAPABILITY: &str = "multi_product_sessions";
+/// Local API bridge supports idle-only safe `upgrade_runtime` against verified
+/// binaries inside the shared builds store.
+pub const UPGRADE_RUNTIME_CAPABILITY: &str = "upgrade_runtime_v1";
+
+/// Capability string naming `product` (`cli`, `vscode` or `desktop`).
+pub fn product_capability(product: &str) -> String {
+    format!("{PRODUCT_CAPABILITY_PREFIX}{product}")
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

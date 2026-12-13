@@ -18,9 +18,11 @@ impl UsageProvider {
                 provider: "OpenAI".into(),
                 api_method: "openai-api-key".into(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect()
     }

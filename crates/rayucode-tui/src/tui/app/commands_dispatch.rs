@@ -14,7 +14,6 @@ use super::App;
 /// display preferences intentionally stay on the client, never on the VM.
 pub(super) fn ssh_presentation_command(input: &str) -> bool {
     super::transcript_inspection::is_transcript_view_command(input)
-        || input.trim() == "/swarm"
         || matches!(
             input.split_whitespace().next().unwrap_or(""),
             "/cancel"
@@ -44,6 +43,8 @@ pub(super) fn ssh_presentation_command(input: &str) -> bool {
                 | "/clear-view"
                 | "/version"
                 | "/changelog"
+                | "/notifications"
+                | "/announcements"
                 | "/hotkeys"
                 | "/update-sim"
                 | "/onboarding-preview"
@@ -75,7 +76,10 @@ pub(super) fn handle_ssh_presentation_command(app: &mut App, input: &str) -> boo
         app.clear_view_keep_context();
         return true;
     }
-    if matches!(input, "/version" | "/changelog") {
+    if matches!(
+        input,
+        "/version" | "/changelog" | "/notifications" | "/announcements"
+    ) {
         return super::state_ui::handle_info_command(app, input);
     }
     if matches!(
@@ -522,6 +526,8 @@ mod tests {
             "/clear-view",
             "/version",
             "/changelog",
+            "/notifications",
+            "/announcements",
             "/hotkeys",
             "/update-sim reset",
             "/onboarding-preview status",
@@ -540,7 +546,6 @@ mod tests {
             "/support",
             "/activity",
             "/bg",
-            "/swarm",
         ] {
             assert!(super::ssh_presentation_command(command), "{command}");
             assert!(!super::ssh_unsupported_command(command), "{command}");
@@ -555,6 +560,7 @@ mod tests {
             "/model",
             "/compact",
             "/git",
+            "/swarm",
             "/swarm on",
             "/swarm off",
             "/swarm status",

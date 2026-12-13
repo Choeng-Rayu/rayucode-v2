@@ -167,20 +167,22 @@ script: version, git hash/date/tag, semver, changelog. Its own package version i
 unrelated to rayu's, so it parses the root `Cargo.toml` for the base semver. It
 intentionally uses no `rerun-if-changed`, so git state cannot loop the build.
 
-This crate is also where `ENABLE_OTHER_PROVIDER` resolves.
+This crate is also where compile-time `RAYU_FALLBACK_MODEL` resolves. Production
+binaries are unconditionally Rayu-only (`rayu::other_providers_enabled()` is
+always `false`).
 
 ## Current uncommitted work (as of this pass)
 
 The working tree is mid-change, 56 modified files plus new untracked ones:
 
-- **`ENABLE_OTHER_PROVIDER` compile-time switch.** Build-time flag (process env,
-  falling back to workspace `.env`) exposed as `rayu::other_providers_enabled()`.
-  When false the binary is Rayu-only: `login_providers()` returns one entry,
-  `openai_compatible_profiles()` is empty, the catalog scheduler no-ops, SSH
-  account import is gated, and user-facing guidance rewrites to Rayu-only text.
-  `is_known_other_provider_id` lets an explicit `--provider claude` fail with a
-  real explanation instead of "unknown provider". `ScopedOtherProvidersGuard`
-  makes both modes testable from one build.
+- **Rayu-only build mode.** Production binaries are unconditionally Rayu-only
+  (`rayu::other_providers_enabled()` returns `false` with no compile-time
+  toggle): `login_providers()` returns one entry, `openai_compatible_profiles()`
+  is empty, the catalog scheduler no-ops, SSH account import is gated, and
+  user-facing guidance shows Rayu-only text. `is_known_other_provider_id` lets
+  an explicit `--provider claude` fail with a clear Rayu-only explanation
+  instead of "unknown provider". `ScopedOtherProvidersGuard` keeps legacy
+  unit tests isolated in the test harness.
 - **`RayuCredits` server event**: credits, turn_credits, and optional
   billable_tokens / tokens_per_credit, omitted from the wire when absent.
 - **Browser-safe TypeScript SDK entrypoint** (`sdk/typescript/src/browser.ts`):

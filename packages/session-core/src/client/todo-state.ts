@@ -12,6 +12,7 @@ export interface SessionTodoItem {
   group?: string;
   stage?: number;
   blockedReason?: string;
+  assignedTo?: string;
 }
 
 export interface TodoProgressSummary {
@@ -119,12 +120,16 @@ export function normalizeTodoItem(raw: unknown): SessionTodoItem | null {
     nonEmptyString(record.blockedReason) ??
     nonEmptyString(record.blocked_reason);
 
+  const assignedTo =
+    nonEmptyString(record.assignedTo) ?? nonEmptyString(record.assigned_to);
+
   const item: SessionTodoItem = { content, status };
   if (id !== undefined) item.id = id;
   if (activeForm !== undefined) item.activeForm = activeForm;
   if (group !== undefined) item.group = group;
   if (stage !== undefined) item.stage = stage;
   if (blockedReason !== undefined) item.blockedReason = blockedReason;
+  if (assignedTo !== undefined) item.assignedTo = assignedTo;
   return item;
 }
 

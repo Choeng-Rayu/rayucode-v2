@@ -38,7 +38,9 @@ pub(super) async fn handle_remote_key_internal(
     // Never intercept Enter when the full-screen Activity Dashboard owns input.
     if code == KeyCode::Enter
         && crate::tui::is_ssh_remote()
-        && !(app.activity_dashboard.open && app.question_dialog.is_none())
+        && !(app.activity_dashboard.open
+            && app.question_dialog.is_none()
+            && app.permission_dialog.is_none())
     {
         let input = app.input.clone();
         if app.handle_ssh_login_command(input.trim()) {
@@ -324,13 +326,8 @@ pub(super) async fn handle_remote_key_internal(
                         app_mod::commands::poke_triggered_display_message(incomplete_count),
                     ));
 
-                    if super::send_remote_command_prompt(
-                        app,
-                        remote,
-                        poke_msg,
-                        "send poke message",
-                    )
-                    .await?
+                    if super::send_remote_command_prompt(app, remote, poke_msg, "send poke message")
+                        .await?
                     {
                         app.visible_turn_started = Some(Instant::now());
                     }
@@ -372,9 +369,7 @@ pub(super) async fn handle_remote_key_internal(
 
     // Project Activity Dashboard: Alt+N toggles globally regardless of spawn mode or pin_todos.
     if app.toggle_keys.swarm_panel_focus.matches(code, modifiers) {
-        app.toggle_activity_dashboard(
-            rayucode_tui_render::activity_dashboard::ActivityTab::All,
-        );
+        app.toggle_activity_dashboard(rayucode_tui_render::activity_dashboard::ActivityTab::All);
         return Ok(());
     }
     {
@@ -445,8 +440,8 @@ pub(super) async fn handle_remote_key_internal(
             KeyCode::Char('b') => {
                 if app.has_session_return_target() {
                     if crate::tui::is_ssh_remote() {
-                        let _ =
-                            super::super::ssh_sessions::handle_command(app, remote, "/back").await?;
+                        let _ = super::super::ssh_sessions::handle_command(app, remote, "/back")
+                            .await?;
                     } else {
                         app.trigger_session_return();
                     }
@@ -583,7 +578,13 @@ pub(super) async fn handle_remote_key_internal(
     }
 
     if code == KeyCode::BackTab {
-        app.cycle_model_favorite_hotkey();
+        let next = app.permission_mode.next_cli_mode();
+        app.permission_mode = next;
+        if next == crate::protocol::PermissionMode::Orchestrator {
+            app.swarm_enabled = true;
+        }
+        remote.set_permission_mode(next).await?;
+        app.set_status_notice(App::permission_mode_status_notice(next));
         return Ok(());
     }
 
@@ -857,6 +858,10 @@ pub(super) async fn handle_remote_key_internal(
             app.autocomplete();
         }
         KeyCode::Enter => {
+            // Stray post-paste Enter from some terminals is not a submit (#544).
+            if input::consume_paste_trailing_enter() {
+                return Ok(());
+            }
             submit_remote_enter_input(app, remote).await?;
         }
         KeyCode::Up | KeyCode::PageUp => {
@@ -901,6 +906,8 @@ pub(super) async fn handle_remote_key_internal(
                 } else {
                     app.set_status_notice("Interrupting...");
                 }
+            } else if app.dismiss_active_pop_message() {
+                // Inline admin announcement dismissed and persisted.
             } else {
                 app.follow_chat_bottom();
                 input::clear_input_for_escape(app);

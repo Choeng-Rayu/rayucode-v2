@@ -20,19 +20,52 @@ pub const RAYU_CACHE_NAMESPACE: &str = "rayu";
 
 /// Resolve the `X-Rayu-Client` product header sent to the Rayu gateway.
 ///
-/// Mirrors `rayu-gateway-rust`'s `auth::request_attribution` (`cli`, `rayucode`,
-/// `studio`, `api`) and legacy `rayu-cli`'s `resolveRayuClientProduct`: defaults
-/// to `"cli"` for terminal usage and honors `RAYU_CLIENT_PRODUCT` when spawned
-/// by VS Code (`rayucode`) or Desktop (`studio`).
+/// Mirrors `rayu-gateway-rust`'s `auth::request_attribution` and legacy
+/// `rayu-cli`'s `resolveRayuClientProduct`. Resolution:
+/// 1. `RAYU_CLIENT_PRODUCT` (attribution override; ACP sets it per client),
+///    `api` passes through, any product id or alias maps to its product;
+/// 2. otherwise the process product (`RAYU_PRODUCT`, set by `--product`);
+/// 3. otherwise `cli`.
+///
+/// The wire values stay the ones every deployed gateway understands
+/// (`cli`, `rayucode` for VS Code, `studio` for Desktop). Newer gateways also
+/// accept the canonical `vscode`/`desktop` ids as aliases, so the wire value
+/// can switch once no supported gateway predates them.
 pub fn client_product() -> &'static str {
-    let Ok(raw) = std::env::var(RAYU_CLIENT_PRODUCT_ENV) else {
-        return "cli";
+    use rayucode_core::product::Product;
+    let product = match std::env::var(RAYU_CLIENT_PRODUCT_ENV) {
+        Ok(raw) if raw.trim().eq_ignore_ascii_case("api") => return "api",
+        Ok(raw) => Product::parse(&raw).unwrap_or(Product::Cli),
+        Err(_) => Product::current(),
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "rayucode" => "rayucode",
-        "studio" => "studio",
-        "api" => "api",
-        _ => "cli",
+    product_wire_id(product)
+}
+
+/// Resolve the `X-Rayu-Client` product header for a specific connection product
+/// on the shared daemon. Honors an explicit `RAYU_CLIENT_PRODUCT=api` override,
+/// otherwise uses `product_wire_id(product)` without consulting process-global
+/// `RAYU_PRODUCT`.
+pub fn client_product_for(product: rayucode_core::product::Product) -> &'static str {
+    if let Ok(raw) = std::env::var(RAYU_CLIENT_PRODUCT_ENV) {
+        if raw.trim().eq_ignore_ascii_case("api") {
+            return "api";
+        }
+        if product == rayucode_core::product::Product::current()
+            && let Some(override_product) = rayucode_core::product::Product::parse(&raw)
+        {
+            return product_wire_id(override_product);
+        }
+    }
+    product_wire_id(product)
+}
+
+/// Gateway wire id for a product. See [`client_product`].
+pub fn product_wire_id(product: rayucode_core::product::Product) -> &'static str {
+    use rayucode_core::product::Product;
+    match product {
+        Product::Cli => "cli",
+        Product::Vscode => "rayucode",
+        Product::Desktop => "studio",
     }
 }
 
@@ -41,28 +74,45 @@ mod apikey;
 mod error;
 mod login;
 mod onboarding;
+mod pop_messages;
 mod refresh;
 mod session;
 mod urls;
 
 pub use api::{
-    RayuApiKeyLimits, RayuCredits, RayuEntitlements, RayuMe, RayuModelEntry, RayuTeamCredits,
-    fetch_credits, fetch_entitlements, fetch_me, gateway_credential, has_credentials,
+    RayuApiKeyLimits, RayuCredits, RayuEntitlements, RayuMe, RayuModelAcceptanceDetail,
+    RayuModelAccessDetail, RayuModelAccessModel, RayuModelAccessRequestDetail, RayuModelEntry,
+    RayuModelPolicyDetail, RayuTeamCredits, accept_model_policy, accept_model_policy_for,
+    cancel_model_access_request, cancel_model_access_request_for, fetch_credits, fetch_credits_for,
+    fetch_entitlements, fetch_entitlements_for, fetch_me, fetch_me_for, fetch_model_access_detail,
+    fetch_model_access_detail_for, gateway_credential, gateway_credential_for, has_credentials,
+    has_credentials_for, model_request_url,
 };
 pub use apikey::{
-    ApiKeyVerdict, api_key_verdict_message, clear_apikey_state, clear_saved_api_key,
-    configured_api_key, ensure_api_key_validated_once, has_api_key, has_validated_api_key,
-    relaunch_api_key_issue, save_api_key, validate_api_key,
+    ApiKeyVerdict, activate_api_key, api_key_verdict_message, clear_apikey_state,
+    clear_saved_api_key, configured_api_key, ensure_api_key_validated_once, has_api_key,
+    has_env_api_key, has_saved_api_key, has_validated_api_key, logout_api_key,
+    relaunch_api_key_issue, save_api_key, sync_after_api_key_file_update, validate_api_key,
 };
 pub use error::{
-    ParsedRayuError, RAYU_LIMIT_HEADER, RayuAuthKind, RayuErrorContext, RayuErrorKind,
-    RayuGatewayError, extract_rayu_limit_header, format_reset_eta, is_rayu_account_wide_failure,
-    is_self_contained_rayu_guidance, sanitize_custom_error_message,
+    ModelAccessErrorInfo, ParsedRayuError, RAYU_LIMIT_HEADER, RayuAuthKind, RayuErrorContext,
+    RayuErrorKind, RayuGatewayError, extract_model_access_error_from_anyhow,
+    extract_model_access_error_from_text, extract_rayu_limit_header, format_reset_eta,
+    is_rayu_account_wide_failure, is_self_contained_rayu_guidance, sanitize_custom_error_message,
 };
-pub use login::{PreparedRayuLogin, RayuLoginOptions, exchange_callback_url, login};
+pub use login::{
+    PreparedRayuLogin, RayuLoginOptions, exchange_callback_url, exchange_callback_url_for, login,
+    login_for,
+};
 pub use onboarding::{has_completed_first_run_onboarding, mark_first_run_onboarding_completed};
+pub use pop_messages::{
+    RayuPopMessage, fetch_active_pop_messages, fetch_active_pop_messages_from,
+    filter_unseen_pop_messages, is_safe_pop_message_url, mark_pop_message_id_seen,
+    mark_pop_message_ids_seen_at, read_seen_pop_message_ids, read_seen_pop_message_ids_from,
+    resolve_pop_message_url, seen_pop_messages_path,
+};
 pub use rayucode_build_meta::{
-    DEFAULT_FALLBACK_MODEL, ENABLE_OTHER_PROVIDER, default_fallback_model, other_providers_enabled,
+    DEFAULT_FALLBACK_MODEL, default_fallback_model, other_providers_enabled,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use rayucode_build_meta::{
@@ -70,22 +120,33 @@ pub use rayucode_build_meta::{
     scoped_default_fallback_model_for_tests, scoped_other_providers_enabled_for_tests,
 };
 pub(crate) use refresh::telegram_access_token;
-pub use refresh::{access_token, refresh_access_token};
+pub use refresh::{access_token, access_token_for, refresh_access_token, refresh_access_token_for};
 pub use session::{
-    RayuSession, RayuSessionUser, clear_session, has_usable_session, logout, read_session,
-    write_session,
+    RayuSession, RayuSessionUser, clear_session, clear_session_for, find_session_for_account,
+    has_usable_session, has_usable_session_for, logout, logout_for, read_session, read_session_for,
+    session_path, session_path_display, session_path_display_for, session_path_for, write_session,
+    write_session_for,
 };
 pub use urls::{
     account_url, api_base, api_keys_url, config_dir, gateway_base, pricing_url, web_base,
 };
 
-/// Error guidance shown whenever a non-Rayu provider is requested in a build
-/// compiled with `ENABLE_OTHER_PROVIDER=false`.
-pub fn other_providers_disabled_message() -> &'static str {
-    "Other providers are disabled in this build (ENABLE_OTHER_PROVIDER=false). Use Rayu authentication ('rayu login --provider rayu' / '/login rayu') or RAYU_API_KEY, or recompile with ENABLE_OTHER_PROVIDER=true."
+/// Whether a login/logout provider argument explicitly targets the Rayu API
+/// key (`RAYU_API_KEY`) flow rather than Rayu browser OAuth.
+pub fn is_rayu_api_key_alias(arg: &str) -> bool {
+    matches!(
+        arg.trim().to_ascii_lowercase().as_str(),
+        "rayu-api" | "rayu-key" | "rayu-apikey" | "api-key"
+    )
 }
 
-/// Returns `Err` when third-party / non-Rayu providers are disabled at compile time.
+/// Error guidance shown whenever a non-Rayu provider is requested in this
+/// Rayu-only build.
+pub fn other_providers_disabled_message() -> &'static str {
+    "Only the Rayu provider is supported in this build. Use Rayu authentication ('rayu login --provider rayu' / '/login rayu') or set RAYU_API_KEY."
+}
+
+/// Returns `Err` when third-party / non-Rayu providers are disabled.
 pub fn require_other_providers_enabled() -> anyhow::Result<()> {
     if !other_providers_enabled() {
         anyhow::bail!("{}", other_providers_disabled_message());
@@ -137,8 +198,8 @@ pub fn preferred_fallback_model() -> Option<String> {
 
 /// Whether first-install / pre-provider Rayu authentication enforcement is active.
 ///
-/// When compiled with `ENABLE_OTHER_PROVIDER=false`, Rayu authentication is always
-/// required because no other provider is available in the build.
+/// In production Rayu-only builds (`!other_providers_enabled()`), Rayu
+/// authentication is always required because no other provider is compiled in.
 ///
 /// Otherwise honors `USE_RAYU_OAUTH`: `0`/`false`/`off`/`no` disables;
 /// `1`/`true`/`yes`/`on` enables. Defaults to `true` in production binaries and
@@ -160,9 +221,16 @@ pub fn auth_gate_enabled() -> bool {
     !crate::auth::running_in_test_harness()
 }
 
-/// Whether the Rayu auth gate currently blocks third-party providers and turns.
+/// Whether the Rayu auth gate currently blocks third-party providers and turns
+/// for the running process product.
 pub fn auth_gate_active() -> bool {
-    auth_gate_enabled() && !has_credentials()
+    auth_gate_active_for(rayucode_core::product::Product::current())
+}
+
+/// Whether the Rayu auth gate currently blocks third-party providers and turns
+/// for `product` on a shared multi-product daemon.
+pub fn auth_gate_active_for(product: rayucode_core::product::Product) -> bool {
+    auth_gate_enabled() && !has_credentials_for(product)
 }
 
 /// Clear guidance shown whenever a command, provider choice, or turn is gated
@@ -178,7 +246,13 @@ pub fn auth_gate_error_message() -> &'static str {
 /// Returns `Err` with actionable sign-in instructions when [`auth_gate_active`]
 /// is true.
 pub fn require_auth_gate() -> anyhow::Result<()> {
-    if auth_gate_active() {
+    require_auth_gate_for(rayucode_core::product::Product::current())
+}
+
+/// Returns `Err` with actionable sign-in instructions when
+/// [`auth_gate_active_for`] is true for `product`.
+pub fn require_auth_gate_for(product: rayucode_core::product::Product) -> anyhow::Result<()> {
+    if auth_gate_active_for(product) {
         anyhow::bail!("{}", auth_gate_error_message());
     }
     Ok(())
@@ -226,6 +300,7 @@ pub(super) mod test_support {
         "RAYU_API_KEY",
         "RAYU_FALLBACK_MODEL",
         "RAYU_CLIENT_PRODUCT",
+        "RAYU_PRODUCT",
         "USE_RAYU_OAUTH",
     ];
 

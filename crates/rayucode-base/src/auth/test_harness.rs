@@ -1,19 +1,21 @@
 pub(super) fn is_test_harness_path(path: &str) -> bool {
-    let path = path.replace('\\', "/");
-    // Preserve detection for the default target tree, including custom runners.
-    if path.contains("/target/") && path.contains("/deps/") {
-        return true;
+    rayucode_build_meta::is_cargo_test_harness_path(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_test_harness_path;
+
+    #[test]
+    fn recognizes_cargo_build_dir_test_harness_paths() {
+        assert!(is_test_harness_path(
+            "/work/target/debug/build/rayucode/0123456789abcdef/out/e2e-0123456789abcdef"
+        ));
+        assert!(is_test_harness_path(
+            r"C:\build-cache\x86_64-pc-windows-msvc\debug\build\rayucode\0123456789abcdef\out\e2e-0123456789abcdef.exe"
+        ));
+        assert!(!is_test_harness_path(
+            "/work/target/debug/build/rayucode/0123456789abcdef/out/rayu"
+        ));
     }
-    let mut components = path.rsplit('/');
-    let Some(filename) = components.next() else {
-        return false;
-    };
-    if components.next() != Some("deps") {
-        return false;
-    }
-    let stem = filename.strip_suffix(".exe").unwrap_or(filename);
-    let Some((name, hash)) = stem.rsplit_once('-') else {
-        return false;
-    };
-    !name.is_empty() && hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }

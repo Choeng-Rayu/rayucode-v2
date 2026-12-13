@@ -2214,7 +2214,6 @@ async fn mcp_exposure_modes_select_eager_or_fixed_definitions() {
         .map(|tool| tool.name)
         .collect();
     assert_eq!(auto_deferred_names, stable_auto_names);
-    assert!(auto_deferred.mcp_late_register_resolved);
 }
 
 #[tokio::test]
@@ -2252,7 +2251,6 @@ async fn deferred_mcp_surface_ignores_late_per_tool_registration() {
         before, after,
         "fixed deferred surface must stay cache-stable"
     );
-    assert!(agent.mcp_late_register_resolved);
     assert!(!after.iter().any(|name| name.starts_with("mcp__")));
 }
 
@@ -2277,7 +2275,6 @@ async fn auto_mode_never_changes_the_tool_list_for_late_mcp_tools() {
             }) as Arc<dyn crate::tool::Tool>,
         )
         .await;
-    agent.unlock_tools_if_needed("mcp");
 
     let after = agent.tool_definitions().await;
     assert_eq!(
@@ -2285,7 +2282,6 @@ async fn auto_mode_never_changes_the_tool_list_for_late_mcp_tools() {
         serde_json::to_string(&after).unwrap(),
         "late MCP registration and the mcp tool must not change the cached tool list"
     );
-    assert!(agent.mcp_late_register_resolved);
 }
 
 /// Reproduction for #206: MCP tools that register on the registry *after* the
@@ -2353,81 +2349,53 @@ async fn mcp_tools_registered_after_lock_are_visible_to_agent() {
     );
 }
 
-/// The intentional, MCP-driven prompt-cache miss must happen at most ONCE per
-/// locked snapshot. After the first late-registered `mcp__*` tool is picked up
-/// (the one accepted miss), a *second* MCP tool that registers even later must
-/// NOT trigger another rebuild — otherwise a server that connects in waves would
-/// thrash the provider prompt cache. Guards the `mcp_late_register_resolved`
-/// one-shot flag (#206 follow-up).
 #[tokio::test]
-async fn mcp_late_registration_rebuild_happens_at_most_once() {
+async fn eager_mcp_tracks_each_catalog_change() {
     let _guard = crate::storage::lock_test_env();
     let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
     let registry = Registry::new(provider.clone()).await;
-    let mut agent = Agent::new(provider, registry);
-    // The late-registration rebuild (#206) only exists in explicit eager
-    // mode; every other mode keeps the tool list fixed for cache stability.
+    let mut agent = Agent::new(provider, registry.clone());
     agent.mcp_tools_mode = crate::config::McpToolsMode::Eager;
-
-    // First turn locks the snapshot with no MCP tools yet.
     let _ = agent.tool_definitions().await;
 
-    // First MCP tool arrives -> one accepted rebuild exposes it.
-    agent
-        .registry
-        .register(
-            "mcp__test__first".to_string(),
-            Arc::new(FakeMcpTool {
-                name: "mcp__test__first".to_string(),
-            }) as Arc<dyn crate::tool::Tool>,
-        )
-        .await;
-    let after_first = agent.tool_definitions().await;
-    assert!(
-        after_first.iter().any(|t| t.name == "mcp__test__first"),
-        "first late MCP tool must be picked up by the one accepted rebuild"
-    );
-    assert!(
-        agent.mcp_late_register_resolved,
-        "one-shot guard must latch after the accepted rebuild"
-    );
+    let first = "mcp__test__first";
+    let second = "mcp__test__second";
+    for name in [first, second] {
+        registry
+            .register(name.into(), Arc::new(FakeMcpTool { name: name.into() }))
+            .await;
+        assert!(
+            agent
+                .tool_definitions()
+                .await
+                .iter()
+                .any(|tool| tool.name == name)
+        );
+    }
+    let updated = || {
+        Arc::new(VerboseFakeMcpTool {
+            name: first.into(),
+            description: "updated tool".into(),
+        })
+    };
+    registry.register(first.into(), updated()).await;
+    let definitions = agent.tool_definitions().await;
+    let tool = definitions.iter().find(|tool| tool.name == first).unwrap();
+    assert_eq!(tool.description, "updated tool");
+    assert_eq!(tool.input_schema["properties"]["value"]["type"], "string");
 
-    // A SECOND MCP tool registers even later (server connected in a second
-    // wave). The one-shot guard means we do NOT rebuild again, so the snapshot
-    // stays cache-stable and this tool is intentionally not surfaced until the
-    // tool list is explicitly unlocked.
-    agent
-        .registry
-        .register(
-            "mcp__test__second".to_string(),
-            Arc::new(FakeMcpTool {
-                name: "mcp__test__second".to_string(),
-            }) as Arc<dyn crate::tool::Tool>,
-        )
-        .await;
-    let after_second = agent.tool_definitions().await;
-    let names: Vec<String> = after_second.iter().map(|t| t.name.clone()).collect();
-    assert!(
-        names.iter().any(|n| n == "mcp__test__first"),
-        "previously surfaced MCP tool must remain"
+    registry.register(first.into(), updated()).await;
+    assert_eq!(
+        serde_json::to_value(agent.tool_definitions().await).unwrap(),
+        serde_json::to_value(definitions).unwrap(),
     );
+    registry.unregister(second).await;
     assert!(
-        !names.iter().any(|n| n == "mcp__test__second"),
-        "second-wave MCP tool must NOT trigger a second cache-busting rebuild"
-    );
-
-    // An explicit unlock (e.g. the `mcp` reload tool) re-arms the one-shot guard
-    // and lets the next snapshot pick up everything currently registered.
-    agent.unlock_tools();
-    assert!(
-        !agent.mcp_late_register_resolved,
-        "explicit unlock must re-arm the one-shot guard"
-    );
-    let after_unlock = agent.tool_definitions().await;
-    let unlocked_names: Vec<String> = after_unlock.iter().map(|t| t.name.clone()).collect();
-    assert!(
-        unlocked_names.iter().any(|n| n == "mcp__test__second"),
-        "after explicit unlock, the second-wave MCP tool must finally surface"
+        !agent
+            .tool_definitions()
+            .await
+            .iter()
+            .any(|tool| tool.name == second)
     );
 }
 
@@ -3314,4 +3282,160 @@ async fn resume_heals_stale_credential_route_after_credential_type_change() {
         "claude-oauth:claude-sonnet-5",
         "workers inheriting the healed session must target the live credential"
     );
+}
+
+/// Engine skill auto-activation: matched once per session, explicit skills
+/// win, user-only skills never match, and the system prompt stays stable.
+#[test]
+fn skill_auto_activation_injects_once_and_respects_explicit_skills() {
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => crate::env::set_var(key, value),
+                    None => crate::env::remove_var(key),
+                }
+            }
+            crate::config::invalidate_config_cache();
+        }
+    }
+    let _restore = RestoreEnv(vec![
+        ("RAYU_HOME", std::env::var_os("RAYU_HOME")),
+        (
+            "RAYU_SKILLS_AUTO_ACTIVATE",
+            std::env::var_os("RAYU_SKILLS_AUTO_ACTIVATE"),
+        ),
+    ]);
+    crate::env::set_var("RAYU_HOME", home.path());
+    crate::env::set_var("RAYU_SKILLS_AUTO_ACTIVATE", "on");
+    crate::config::invalidate_config_cache();
+
+    let project = tempfile::tempdir().unwrap();
+    let write_skill = |name: &str, frontmatter: &str| {
+        let dir = project.path().join(".rayu/skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\n{frontmatter}---\n\nBody of {name}.\n"),
+        )
+        .unwrap();
+    };
+    write_skill(
+        "free-port",
+        "description: Find and release whatever holds a TCP port (address already in use)\n",
+    );
+    write_skill(
+        "grill-me",
+        "description: A relentless interview to grill a plan or design\ndisable-model-invocation: true\n",
+    );
+    write_skill(
+        "defuddle",
+        "description: Extract clean Markdown from HTML pages\n",
+    );
+
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let mut agent = Agent::new_with_initial_working_dir(
+        provider,
+        Registry::empty(),
+        Some(project.path().to_str().unwrap()),
+    );
+    let prompt_before = agent.build_system_prompt_split(None).static_part;
+    let count = |agent: &Agent, needle: &str| {
+        transcript_texts(agent)
+            .into_iter()
+            .filter(|text| text.contains(needle))
+            .count()
+    };
+
+    agent.maybe_auto_activate_skill("server fails: address already in use on port 3000");
+    assert_eq!(count(&agent, "Auto-activated skill: `free-port`"), 1);
+    assert_eq!(count(&agent, "Body of free-port."), 1);
+
+    // Same request again: never injected twice.
+    agent.maybe_auto_activate_skill("address already in use again on the same port");
+    assert_eq!(count(&agent, "Auto-activated skill: `free-port`"), 1);
+
+    // User-only skill is never auto-activated, even when named.
+    agent.maybe_auto_activate_skill("grill me relentlessly on this plan and design");
+    assert_eq!(count(&agent, "Body of grill-me."), 0);
+
+    // An explicit / client-selected skill suppresses matching.
+    agent.active_skill = Some("defuddle".to_string());
+    agent.maybe_auto_activate_skill("extract this HTML page as clean markdown");
+    assert_eq!(count(&agent, "Auto-activated skill: `defuddle`"), 0);
+    agent.active_skill = None;
+
+    // A restored session (fresh in-memory set) must not re-inject.
+    agent.auto_activated_skills.clear();
+    agent.skill_autoload_scan_index = 0;
+    agent.maybe_auto_activate_skill("address already in use on port 8080 now");
+    assert_eq!(count(&agent, "Auto-activated skill: `free-port`"), 1);
+
+    // All of this lives in the transcript; the cached prefix is unchanged.
+    assert_eq!(
+        agent.build_system_prompt_split(None).static_part,
+        prompt_before
+    );
+}
+
+#[test]
+fn skill_auto_activation_suggest_mode_and_off_mode() {
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let previous_home = std::env::var_os("RAYU_HOME");
+    let previous_mode = std::env::var_os("RAYU_SKILLS_AUTO_ACTIVATE");
+    crate::env::set_var("RAYU_HOME", home.path());
+
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().join(".rayu/skills/free-port");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: free-port\ndescription: Find and release whatever holds a TCP port (address already in use)\n---\n\nBody of free-port.\n",
+    )
+    .unwrap();
+    let new_agent = || {
+        let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+        Agent::new_with_initial_working_dir(
+            provider,
+            Registry::empty(),
+            Some(project.path().to_str().unwrap()),
+        )
+    };
+
+    crate::env::set_var("RAYU_SKILLS_AUTO_ACTIVATE", "suggest");
+    crate::config::invalidate_config_cache();
+    let mut agent = new_agent();
+    agent.maybe_auto_activate_skill("address already in use on port 3000");
+    let texts = transcript_texts(&agent);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Suggested skill: `free-port`"))
+    );
+    assert!(!texts.iter().any(|t| t.contains("Body of free-port.")));
+
+    crate::env::set_var("RAYU_SKILLS_AUTO_ACTIVATE", "off");
+    crate::config::invalidate_config_cache();
+    let mut agent = new_agent();
+    agent.maybe_auto_activate_skill("address already in use on port 3000");
+    assert!(
+        !transcript_texts(&agent)
+            .iter()
+            .any(|t| t.contains("free-port"))
+    );
+
+    for (key, value) in [
+        ("RAYU_HOME", previous_home),
+        ("RAYU_SKILLS_AUTO_ACTIVATE", previous_mode),
+    ] {
+        match value {
+            Some(value) => crate::env::set_var(key, value),
+            None => crate::env::remove_var(key),
+        }
+    }
+    crate::config::invalidate_config_cache();
 }

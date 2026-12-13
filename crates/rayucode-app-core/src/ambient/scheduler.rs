@@ -186,8 +186,7 @@ impl AdaptiveScheduler {
 
     /// Core interval calculation following the algorithm in AMBIENT_MODE.md.
     pub fn calculate_interval(&self, rate_limit_info: Option<&RateLimitInfo>) -> Duration {
-        let max = Duration::from_secs(self.config.max_interval_minutes as u64 * 60);
-        let min = Duration::from_secs(self.config.min_interval_minutes as u64 * 60);
+        let (min, max) = self.interval_bounds();
 
         // If no rate limit info, fall back to max interval.
         let info = match rate_limit_info {
@@ -220,10 +219,15 @@ impl AdaptiveScheduler {
         let user_projected = user_rate * window_remaining_minutes;
 
         // Ambient budget = (remaining - user_projected) * (1 - reserve)
-        let ambient_fraction = 1.0 - self.config.user_budget_reserve as f64;
+        let reserve = self.config.user_budget_reserve as f64;
+        let ambient_fraction = if reserve.is_finite() {
+            (1.0 - reserve).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let ambient_budget = (tokens_remaining - user_projected) * ambient_fraction;
 
-        if ambient_budget <= 0.0 {
+        if !ambient_budget.is_finite() || ambient_budget <= 0.0 {
             // No headroom — wait until window resets.
             return self.apply_backoff(max);
         }
@@ -232,6 +236,7 @@ impl AdaptiveScheduler {
         let tokens_per_cycle = self
             .usage_log
             .avg_tokens_per_ambient_cycle(5)
+            .filter(|avg| avg.is_finite() && *avg > 0.0)
             .unwrap_or(10_000.0); // conservative default
 
         let cycles_available = ambient_budget / tokens_per_cycle;
@@ -242,8 +247,14 @@ impl AdaptiveScheduler {
             window_remaining_secs
         };
 
-        let interval = Duration::from_secs_f64(interval_secs);
-        self.apply_backoff(interval.clamp(min, max))
+        let interval = if !interval_secs.is_finite() || interval_secs >= max.as_secs_f64() {
+            max
+        } else if interval_secs <= 0.0 {
+            min
+        } else {
+            Duration::from_secs_f64(interval_secs).clamp(min, max)
+        };
+        self.apply_backoff(interval)
     }
 
     /// Returns `true` if the scheduler thinks ambient should pause (user active).
@@ -268,9 +279,16 @@ impl AdaptiveScheduler {
 
     // -- internal --
 
+    fn interval_bounds(&self) -> (Duration, Duration) {
+        let min =
+            Duration::from_secs(u64::from(self.config.min_interval_minutes).saturating_mul(60));
+        let max =
+            Duration::from_secs(u64::from(self.config.max_interval_minutes).saturating_mul(60));
+        (min, max.max(min))
+    }
+
     fn apply_backoff(&self, interval: Duration) -> Duration {
-        let min = Duration::from_secs(self.config.min_interval_minutes as u64 * 60);
-        let max = Duration::from_secs(self.config.max_interval_minutes as u64 * 60);
+        let (min, max) = self.interval_bounds();
         let adjusted = interval.saturating_mul(self.backoff_multiplier);
         adjusted.clamp(min, max)
     }
@@ -493,5 +511,58 @@ mod tests {
         log.prune();
         assert_eq!(log.records.len(), 1);
         assert_eq!(log.records[0].total_tokens(), 200);
+    }
+
+    #[test]
+    fn test_scheduler_handles_extreme_inputs_without_panicking() {
+        // Inverted min/max bounds must not panic in clamp().
+        let inverted = AdaptiveScheduler {
+            usage_log: UsageLog {
+                records: vec![make_record(UsageSource::Ambient, 0, 5)],
+                path: PathBuf::from("/tmp/test_extreme.json"),
+                unsaved_count: 0,
+            },
+            config: AmbientSchedulerConfig {
+                min_interval_minutes: 30,
+                max_interval_minutes: 10,
+                user_budget_reserve: f32::NAN,
+                pause_on_active_session: true,
+            },
+            backoff_multiplier: 1,
+            user_active: false,
+        };
+        let info = RateLimitInfo {
+            limit_tokens: Some(1_000_000),
+            remaining_tokens: Some(1),
+            limit_requests: None,
+            remaining_requests: None,
+            reset_at: Some(Utc::now() + ChronoDuration::days(3650)),
+        };
+        assert_eq!(
+            inverted.calculate_interval(Some(&info)),
+            Duration::from_secs(30 * 60)
+        );
+
+        // Zero-token ambient history + tiny remaining budget + huge window must
+        // clamp cleanly to max without dividing by zero or overflowing Duration.
+        let huge_window = AdaptiveScheduler {
+            usage_log: UsageLog {
+                records: vec![make_record(UsageSource::Ambient, 0, 5)],
+                path: PathBuf::from("/tmp/test_extreme2.json"),
+                unsaved_count: 0,
+            },
+            config: AmbientSchedulerConfig {
+                min_interval_minutes: 5,
+                max_interval_minutes: 60,
+                user_budget_reserve: 0.999_999,
+                pause_on_active_session: true,
+            },
+            backoff_multiplier: 1,
+            user_active: false,
+        };
+        assert_eq!(
+            huge_window.calculate_interval(Some(&info)),
+            Duration::from_secs(60 * 60)
+        );
     }
 }

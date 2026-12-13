@@ -5,6 +5,7 @@ mod turn;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,18 +15,24 @@ static BRIDGE_POLLING_ACTIVE: AtomicBool = AtomicBool::new(false);
 use anyhow::{Result, ensure};
 use rayucode_base::telegram::remote::{Callback, Delivery, Message, Mode, PollFailure, Transport};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 
-use super::SessionAgents;
+use super::{ClientConnectionInfo, SessionAgents, SwarmMember};
 use crate::safety::telegram as permissions;
 use crate::telegram_remote::{self, Cursor, Link};
 use turn::Control;
 
-const HELP: &str = "/sessions — choose a session\n/status — show the selected session\n/model — choose a model\n/provider — inspect providers\n/connect — set up a provider on the host\n/interrupt — cancel the current Telegram turn\n/stop — disconnect Telegram";
+const HELP: &str = "/sessions — choose a session\n/status — show the selected session\n/model — choose a model\n/provider — inspect providers\n/connect — set up a provider on the host\n/interrupt — cancel the current turn\n/disconnect — unlink Telegram from this host";
 const INBOUND_WAIT: Duration = Duration::from_secs(2);
 
-pub(super) async fn run(socket: PathBuf, sessions: SessionAgents, server_name: String) {
+pub(super) async fn run(
+    socket: PathBuf,
+    sessions: SessionAgents,
+    client_connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+    swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
+    server_name: String,
+) {
     BRIDGE_TASK_SPAWNED.store(true, Ordering::Relaxed);
     loop {
         let outcome = async {
@@ -33,13 +40,27 @@ pub(super) async fn run(socket: PathBuf, sessions: SessionAgents, server_name: S
                 BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
                 return Ok(());
             };
+            if link.expired() || !link.active_account() {
+                // Never hold `telegram-remote.poll.lock` when this daemon
+                // cannot authenticate for the active link (or pairing expired),
+                // so a signed-in product daemon can take leadership promptly.
+                BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
+                return Ok(());
+            }
             let Some(_leader) = telegram_remote::claim_polling()? else {
                 BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
                 return Ok(());
             };
             BRIDGE_POLLING_ACTIVE.store(true, Ordering::Relaxed);
-            let res =
-                Bridge::run(socket.clone(), sessions.clone(), link, server_name.clone()).await;
+            let res = Bridge::run(
+                socket.clone(),
+                sessions.clone(),
+                client_connections.clone(),
+                swarm_members.clone(),
+                link,
+                server_name.clone(),
+            )
+            .await;
             BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
             res
         }
@@ -51,20 +72,28 @@ pub(super) async fn run(socket: PathBuf, sessions: SessionAgents, server_name: S
     }
 }
 
-/// True when a Telegram polling loop is active either inside this daemon process
-/// or in another daemon sharing the same `RAYU_HOME` (indicated by the advisory
-/// `telegram-remote.poll.lock` file being held).
+/// True when a Telegram polling loop is actively polling either inside this
+/// daemon process or in another daemon sharing the same `RAYU_HOME` (indicated
+/// by the advisory `telegram-remote.poll.lock` file being held).
 pub(super) fn is_polling_active_or_spawned() -> bool {
-    if BRIDGE_POLLING_ACTIVE.load(Ordering::Relaxed) || BRIDGE_TASK_SPAWNED.load(Ordering::Relaxed) {
+    if BRIDGE_POLLING_ACTIVE.load(Ordering::Relaxed) {
         return true;
     }
-    matches!(telegram_remote::claim_polling(), Ok(None))
+    if matches!(telegram_remote::claim_polling(), Ok(None)) {
+        return true;
+    }
+    // When no link is configured yet, report true if the background poller task
+    // is alive and ready to claim leadership as soon as pairing begins.
+    let has_configured_link = telegram_remote::load().ok().flatten().is_some();
+    !has_configured_link && BRIDGE_TASK_SPAWNED.load(Ordering::Relaxed)
 }
 
 struct Bridge {
     socket: PathBuf,
     server_name: String,
     sessions: SessionAgents,
+    client_connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+    swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
     link: Link,
     transport: Transport,
     outbound: JoinSet<Result<()>>,
@@ -72,6 +101,7 @@ struct Bridge {
     question_events: Option<mpsc::UnboundedReceiver<question::Event>>,
     question: Option<question::Card>,
     shown: HashMap<String, Option<ApprovalCard>>,
+    resolved_outcomes: HashMap<String, &'static str>,
     album: Vec<Message>,
     album_at: Option<tokio::time::Instant>,
     cursor: Cursor,
@@ -90,6 +120,8 @@ impl Bridge {
     async fn run(
         socket: PathBuf,
         sessions: SessionAgents,
+        client_connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
+        swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
         mut link: Link,
         server_name: String,
     ) -> Result<()> {
@@ -102,32 +134,67 @@ impl Bridge {
         }
         let transport = Transport::new(link.mode.clone())?;
         if matches!(link.mode, Mode::Hosted { .. }) {
-            let remote = transport.link().await?;
-            let owner = remote
-                .chat_id
-                .as_deref()
-                .filter(|_| remote.linked)
-                .and_then(|id| id.parse::<i64>().ok())
-                .filter(|id| *id > 0);
-            match (link.owner, owner) {
-                (None, Some(owner)) => {
-                    link.owner = Some(owner);
-                    if !telegram_remote::replace(Some(link.generation), Some(&link))? {
-                        return Ok(());
-                    }
-                    transport
-                        .send(
-                            owner,
-                            "Rayu is linked. Use /sessions to choose a session.",
-                            None,
-                        )
-                        .await?;
-                }
-                (None, None) => return Ok(()),
-                (Some(local), Some(remote)) if local == remote => {}
-                (Some(_), _) => {
-                    telegram_remote::replace(Some(link.generation), None)?;
+            // Keep holding `poll.lock` (and `BRIDGE_POLLING_ACTIVE = true`)
+            // while waiting for the user to scan the QR code and tap Start in
+            // Telegram. Dropping the lock every 2s caused `bridge_running` to
+            // flap false during QR pairing and let another daemon race for it.
+            let mut backoff_secs = 2u64;
+            loop {
+                let Some(latest) = telegram_remote::load()?.filter(|current| {
+                    current.generation == link.generation
+                        && !current.expired()
+                        && current.active_account()
+                }) else {
                     return Ok(());
+                };
+                link = latest;
+                match transport.link().await {
+                    Ok(remote) => {
+                        backoff_secs = 2;
+                        let owner = remote
+                            .chat_id
+                            .as_deref()
+                            .filter(|_| remote.linked)
+                            .and_then(|id| id.parse::<i64>().ok())
+                            .filter(|id| *id > 0);
+                        match (link.owner, owner) {
+                            (None, Some(owner)) => {
+                                link.owner = Some(owner);
+                                link.clear_pending_pairing();
+                                if !telegram_remote::replace(Some(link.generation), Some(&link))? {
+                                    return Ok(());
+                                }
+                                let _ = transport
+                                    .send(
+                                        owner,
+                                        "Rayu is linked. Use /sessions to choose a session.",
+                                        None,
+                                    )
+                                    .await;
+                                break;
+                            }
+                            (None, None) => {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                            (Some(local), Some(remote)) if local == remote => break,
+                            (Some(_), _) => {
+                                telegram_remote::replace(Some(link.generation), None)?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let wait = error
+                            .downcast_ref::<PollFailure>()
+                            .and_then(|failure| failure.retry_after)
+                            .unwrap_or(backoff_secs)
+                            .clamp(2, 60);
+                        crate::logging::warn(&format!(
+                            "Telegram hosted link check paused: {error}"
+                        ));
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        backoff_secs = (backoff_secs * 2).min(30);
+                    }
                 }
             }
         }
@@ -136,6 +203,8 @@ impl Bridge {
             socket,
             server_name,
             sessions,
+            client_connections,
+            swarm_members,
             link,
             transport,
             outbound: JoinSet::new(),
@@ -143,6 +212,7 @@ impl Bridge {
             question_events: None,
             question: None,
             shown: HashMap::new(),
+            resolved_outcomes: HashMap::new(),
             album: Vec::new(),
             album_at: None,
             cursor,
@@ -152,6 +222,19 @@ impl Bridge {
             uninstall: None,
         };
         bridge.service().await
+    }
+
+    fn sync_link_from_disk(&mut self, generation: uuid::Uuid) -> Result<bool> {
+        let Some(latest) = telegram_remote::load()?.filter(|link| {
+            link.generation == generation && !link.expired() && link.active_account()
+        }) else {
+            return Ok(false);
+        };
+        if self.link.selected != latest.selected {
+            self.link.selected = latest.selected;
+            self.model_choices.clear();
+        }
+        Ok(true)
     }
 
     async fn service(&mut self) -> Result<()> {
@@ -167,14 +250,8 @@ impl Bridge {
             tokio::select! {
                 result = &mut polling => return result,
                 _ = clock.tick() => {
-                    let Some(latest) = telegram_remote::load()?.filter(|link| {
-                        link.generation == generation && !link.expired() && link.active_account()
-                    }) else {
+                    if !self.sync_link_from_disk(generation)? {
                         return Ok(());
-                    };
-                    if self.link.selected != latest.selected {
-                        self.link.selected = latest.selected;
-                        self.model_choices.clear();
                     }
                     if self.album_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(900)) {
                         self.finish_album().await?;
@@ -189,12 +266,12 @@ impl Bridge {
                     }
                 }
                 Some(Batch { linked, updates, cursor, ack }) = updates_rx.recv() => {
-                    if !linked || !telegram_remote::load()?.is_some_and(|link| link.generation == generation) {
+                    if !linked || !self.sync_link_from_disk(generation)? {
                         return Ok(());
                     }
                     self.cursor = cursor;
                     for delivery in updates {
-                        if !telegram_remote::load()?.is_some_and(|link| link.generation == generation && link.active_account()) {
+                        if !self.sync_link_from_disk(generation)? {
                             return Ok(());
                         }
                         if delivery.id <= self.cursor.after {
@@ -240,7 +317,11 @@ impl Bridge {
                             Ok(Ok(())) => {}
                             Ok(Err(error)) => {
                                 crate::logging::warn(&format!("Telegram turn: {error}"));
-                                let _ = self.transport.send(chat, "The Telegram turn ended early. Check the local Rayu session.", None).await;
+                                let detail = turn::sanitize_error_for_telegram(&error.to_string());
+                                let _ = self
+                                    .transport
+                                    .send(chat, &format!("Telegram turn failed: {detail}"), None)
+                                    .await;
                             }
                             Err(error) => crate::logging::warn(&format!("Telegram turn task ended: {error}")),
                         }
@@ -260,25 +341,36 @@ impl Bridge {
                     self.handle_message(message).await?;
                 }
             } else if message.chat.admits(message.from.as_ref(), message.chat.id)
-                && let Some(code) = message.text.as_deref().and_then(|text| {
-                    text.strip_prefix("/start ")
-                        .or_else(|| text.strip_prefix("/link "))
-                })
-                && self.link.accepts_code(code)
+                && let Some(code) = message.text.as_deref().and_then(parse_pairing_command)
             {
                 let chat = message.chat.id;
-                self.link.owner = Some(chat);
-                self.link.pending = None;
-                if telegram_remote::replace(Some(self.link.generation), Some(&self.link))? {
-                    self.transport
-                        .send(
-                            chat,
-                            "Rayu is linked. Use /sessions to choose a session.",
-                            None,
-                        )
-                        .await?;
-                } else {
-                    self.link.owner = None;
+                if self.link.accepts_code(code) {
+                    self.link.owner = Some(chat);
+                    self.link.clear_pending_pairing();
+                    if telegram_remote::replace(Some(self.link.generation), Some(&self.link))? {
+                        self.transport
+                            .send(
+                                chat,
+                                "Rayu is linked. Use /sessions to choose a session.",
+                                None,
+                            )
+                            .await?;
+                    } else {
+                        self.link.owner = None;
+                    }
+                } else if self.link.pending.is_some() {
+                    let burned = self.link.record_failed_code_attempt();
+                    let _ = telegram_remote::replace(Some(self.link.generation), Some(&self.link));
+                    if burned {
+                        let _ = self
+                            .transport
+                            .send(
+                                chat,
+                                "Pairing code invalidated after too many invalid attempts. Generate a new pairing link on the host.",
+                                None,
+                            )
+                            .await;
+                    }
                 }
             }
         } else if let Some(callback) = update.callback_query
@@ -327,7 +419,7 @@ impl Bridge {
                     self.say(chat, "Telegram is disconnecting from this Rayu host.").await?;
                     telegram_remote::disconnect(&self.link).await
                 }
-                "/cancel" | "/interrupt" => self.control(chat, Control::Cancel).await,
+                "/cancel" | "/interrupt" => self.interrupt(chat).await,
                 "/answer" if !arg.is_empty() && self.question_text(chat, arg).await? => Ok(()),
                 "/answer" if !arg.is_empty() => self.answer(chat, arg).await,
                 "/answer" => self.say(chat, "Usage: /answer followed by your answer.").await,
@@ -363,7 +455,10 @@ impl Bridge {
         };
         if data.starts_with("question:") {
             if let Some(card) = &mut self.question
-                && callback.message.as_ref().is_some_and(|message| message.message_id == card.message_id)
+                && callback
+                    .message
+                    .as_ref()
+                    .is_some_and(|message| message.message_id == card.message_id)
             {
                 let action = card.callback(data);
                 self.question_action(chat, action).await?;
@@ -372,6 +467,16 @@ impl Bridge {
         }
         if let Some(session) = data.strip_prefix("session:") {
             return self.select(chat, session).await;
+        }
+        if let Some(raw_idx) = data.strip_prefix("session_idx:") {
+            if let Ok(index) = raw_idx.parse::<usize>()
+                && let Some(session) = self.session_choices.get(index).cloned()
+            {
+                return self.select(chat, &session).await;
+            }
+            return self
+                .say(chat, "That session picker expired. Open /sessions again.")
+                .await;
         }
         if let Some(raw) = data.strip_prefix("model:") {
             if let Some((menu, index)) = raw.split_once(':')
@@ -409,18 +514,24 @@ impl Bridge {
                     .say(chat, "This permission request has already closed.")
                     .await;
             }
-            let outcome = permissions::decide(
-                id,
-                decision == "allow",
-                "telegram",
-                None,
-                Some(self.link.generation),
-            );
+            let approved = decision == "allow";
+            let outcome =
+                permissions::decide(id, approved, "telegram", None, Some(self.link.generation));
+            if outcome.is_ok() {
+                self.resolved_outcomes.insert(
+                    id.to_owned(),
+                    if approved {
+                        "✅ Approved."
+                    } else {
+                        "❌ Denied."
+                    },
+                );
+            }
             return self
                 .say(
                     chat,
                     if outcome.is_ok() {
-                        "Decision recorded."
+                        if approved { "Approved." } else { "Denied." }
                     } else {
                         "This permission request has already closed."
                     },
@@ -457,7 +568,9 @@ impl Bridge {
                     .say(chat, "Incorrect uninstall confirmation code.")
                     .await;
             }
-            let pending = self.uninstall.take().expect("checked pending confirmation");
+            let Some(pending) = self.uninstall.take() else {
+                return Ok(());
+            };
             let guard = telegram_remote::file_lock("telegram-remote.uninstall.lock")?;
             guard.try_lock()?;
             if !self.outbound.is_empty()
@@ -491,6 +604,7 @@ impl Bridge {
             let _ = telegram_remote::replace(Some(self.link.generation), None);
             super::lifecycle::drain_session_saves_before_exit().await;
             let _ = crate::registry::unregister_server(&self.server_name).await;
+            crate::storage::unregister_product_socket(std::process::id());
             super::socket::cleanup_socket_pair(&self.socket);
             super::socket::cleanup_held_daemon_lock();
             std::process::exit(0);
@@ -575,6 +689,45 @@ impl Bridge {
         .await
     }
 
+    async fn interrupt(&self, chat: i64) -> Result<()> {
+        if let Some(send) = &self.control
+            && send.try_send(Control::Cancel).is_ok()
+        {
+            return Ok(());
+        }
+        let Some(selected) = self.link.selected.as_deref() else {
+            return self.say(chat, "No turn is currently running.").await;
+        };
+        let has_local_turn = crate::turn_cancel_registry::has_active_turn(selected);
+        let has_streaming_marker = crate::storage::streaming_session_ids()
+            .iter()
+            .any(|id| id == selected);
+        if !has_local_turn && !has_streaming_marker {
+            return self
+                .say(chat, "No active turn is running on the selected session.")
+                .await;
+        }
+        match self.resolve_session_socket(selected).await {
+            Ok(socket) => match turn::cancel_remote_turn(&socket, selected).await {
+                Ok(()) => {
+                    self.say(chat, "Interrupt signal sent to the selected session.")
+                        .await
+                }
+                Err(error) => {
+                    self.say(
+                        chat,
+                        &format!(
+                            "Could not interrupt the selected session: {}",
+                            turn::sanitize_error_for_telegram(&error.to_string())
+                        ),
+                    )
+                    .await
+                }
+            },
+            Err(error) => self.say(chat, &error.to_string()).await,
+        }
+    }
+
     async fn control(&self, chat: i64, control: Control) -> Result<()> {
         match &self.control {
             Some(send) if send.try_send(control).is_ok() => Ok(()),
@@ -587,22 +740,65 @@ impl Bridge {
         Ok(())
     }
 
+    async fn resolve_session_socket(&self, session_id: &str) -> Result<PathBuf> {
+        if self.sessions.read().await.contains_key(session_id) {
+            return Ok(self.socket.clone());
+        }
+        // Only fall back to another product's legacy socket when a different
+        // live daemon PID owns the session; sessions belonging to this shared
+        // daemon (regardless of client product) always route locally.
+        if let Some((owner, _pid)) = crate::storage::session_owned_by_other_daemon(session_id) {
+            if let Some(remote_socket) = crate::storage::product_socket_for(owner) {
+                return Ok(remote_socket);
+            }
+            anyhow::bail!(
+                "Session is currently open in {}, but its daemon socket could not be reached. Bring {} online or pick another session with /sessions.",
+                product_badge(owner),
+                product_badge(owner)
+            );
+        }
+        Ok(self.socket.clone())
+    }
+
+    async fn resolve_session_working_dir(&self, session_id: &str) -> Option<PathBuf> {
+        if let Some(agent) = self.sessions.read().await.get(session_id).cloned()
+            && let Ok(guard) = agent.try_lock()
+            && let Some(dir) = guard.working_dir()
+        {
+            return Some(PathBuf::from(dir));
+        }
+        let id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::session::Session::load_startup_stub(&id)
+                .ok()
+                .and_then(|session| session.working_dir.map(PathBuf::from))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn eligible(&self, id: &str) -> bool {
         if !safe_session_id(id) {
             return false;
         }
         let agent = self.sessions.read().await.get(id).cloned();
-        if let Some(agent) = agent
-            && let Ok(agent) = agent.try_lock()
-        {
-            return SessionRow::new(agent.session_for_history(), true).is_some();
+        if let Some(agent) = agent {
+            if let Ok(agent) = agent.try_lock() {
+                return SessionRow::new(agent.session_for_history(), true, None).is_some();
+            }
+            // Busy mid-turn unsaved session: never reject just because try_lock contended.
+            return !crate::storage::session_is_internal(id);
         }
+        let live_other = crate::storage::session_owner_product(id).is_some()
+            && !crate::storage::session_is_internal(id);
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            crate::session::Session::load_startup_stub(&id)
-                .ok()
-                .is_some_and(|session| SessionRow::new(&session, false).is_some())
-        })
+        tokio::task::spawn_blocking(
+            move || match crate::session::Session::load_startup_stub(&id) {
+                Ok(session) => SessionRow::new(&session, live_other, None).is_some(),
+                Err(_) => live_other && !crate::session::session_exists(&id),
+            },
+        )
         .await
         .unwrap_or(false)
     }
@@ -650,7 +846,8 @@ impl Bridge {
         self.session_choices = sessions.iter().take(12).map(|row| row.id.clone()).collect();
         let buttons: Vec<_> = sessions.iter().take(self.session_choices.len()).enumerate().map(|(index, row)| {
             let title: String = row.title.chars().take(44).collect();
-            json!([{ "text": format!("{}. {title}", index + 1), "callback_data": format!("session:{}", row.id) }])
+            let callback_data = session_picker_callback_data(index, &row.id);
+            json!([{ "text": format!("{}. {title}", index + 1), "callback_data": callback_data }])
         }).collect();
         self.transport
             .send(
@@ -670,17 +867,35 @@ impl Bridge {
             "running"
         };
         let target = self.selected_agent().await;
-        let current_model = target
-            .as_ref()
-            .and_then(|agent| agent.try_lock().ok())
-            .map(|agent| {
-                format!(
-                    "\nProvider: {}\nModel: {}",
-                    agent.provider_name(),
-                    agent.provider_model()
-                )
-            })
-            .unwrap_or_default();
+        let current_model = if let Some(agent) = target.as_ref() {
+            agent
+                .try_lock()
+                .ok()
+                .map(|agent| {
+                    format!(
+                        "\nProvider: {}\nModel: {}",
+                        agent.provider_name(),
+                        agent.provider_model()
+                    )
+                })
+                .unwrap_or_default()
+        } else if let Some(selected_id) = self.link.selected.as_deref() {
+            match self.resolve_session_socket(selected_id).await {
+                Ok(socket) => match turn::fetch_remote_session_info(&socket, selected_id).await {
+                    Ok(info) => match (info.provider_name, info.provider_model) {
+                        (Some(provider), Some(model)) => {
+                            format!("\nProvider: {provider}\nModel: {model}")
+                        }
+                        (None, Some(model)) => format!("\nModel: {model}"),
+                        _ => String::new(),
+                    },
+                    Err(_) => String::new(),
+                },
+                Err(_) => String::new(),
+            }
+        } else {
+            String::new()
+        };
         self.say(chat, &format!("Rayu is linked.\nSession: {selected}\nTelegram turn: {state}{current_model}\nDevice: rayu-{device}", device = self.link.generation.simple())).await
     }
 
@@ -691,22 +906,38 @@ impl Bridge {
         self.sessions.read().await.get(selected).cloned()
     }
 
-    async fn models(&mut self, chat: i64, provider: Option<&str>) -> Result<()> {
-        let Some(agent) = self.selected_agent().await else {
-            return self
-                .say(
-                    chat,
-                    "Select an open session with /sessions to change its model.",
-                )
-                .await;
+    async fn load_selected_model_state(
+        &self,
+    ) -> std::result::Result<(String, Vec<rayucode_provider_core::ModelRoute>), String> {
+        let Some(selected) = self.link.selected.as_deref() else {
+            return Err("Select an open session with /sessions to change its model.".into());
         };
-        let (current, mut routes) = match agent.try_lock() {
-            Ok(agent) => (agent.provider_model(), agent.model_routes()),
-            Err(_) => {
-                return self
-                    .say(chat, "The session is busy. Try again after the turn.")
-                    .await;
-            }
+        if let Some(agent) = self.selected_agent().await {
+            return match agent.try_lock() {
+                Ok(agent) => Ok((agent.provider_model(), agent.model_routes())),
+                Err(_) => Err("The session is busy. Try again after the turn.".into()),
+            };
+        }
+        let socket = match self.resolve_session_socket(selected).await {
+            Ok(socket) => socket,
+            Err(error) => return Err(error.to_string()),
+        };
+        match turn::fetch_remote_session_info(&socket, selected).await {
+            Ok(info) => Ok((
+                info.provider_model.unwrap_or_else(|| "default".into()),
+                info.available_model_routes,
+            )),
+            Err(error) => Err(format!(
+                "Could not inspect the selected session: {}",
+                turn::sanitize_error_for_telegram(&error.to_string())
+            )),
+        }
+    }
+
+    async fn models(&mut self, chat: i64, provider: Option<&str>) -> Result<()> {
+        let (current, mut routes) = match self.load_selected_model_state().await {
+            Ok(data) => data,
+            Err(message) => return self.say(chat, &message).await,
         };
         routes.retain(|route| route.available);
         let providers = provider == Some("");
@@ -749,20 +980,13 @@ impl Bridge {
     }
 
     async fn model(&self, chat: i64, name: &str) -> Result<()> {
-        let Some(agent) = self.selected_agent().await else {
-            return self.say(chat, "Select an open session first.").await;
+        let (_, routes) = match self.load_selected_model_state().await {
+            Ok(data) => data,
+            Err(message) => return self.say(chat, &message).await,
         };
-        let route = match agent.try_lock() {
-            Ok(agent) => agent
-                .model_routes()
-                .into_iter()
-                .find(|route| route.available && route.model == name),
-            Err(_) => {
-                return self
-                    .say(chat, "The session is busy. Try again after the turn.")
-                    .await;
-            }
-        };
+        let route = routes
+            .into_iter()
+            .find(|route| route.available && route.model == name);
         if let Some(route) = route {
             self.apply_route(
                 chat,
@@ -783,20 +1007,26 @@ impl Bridge {
         chat: i64,
         selection: crate::provider::RouteSelection,
     ) -> Result<()> {
-        let Some(agent) = self.selected_agent().await else {
+        let Some(selected) = self.link.selected.as_deref() else {
             return self.say(chat, "Select an open session first.").await;
         };
-        let status = match agent.try_lock() {
-            Ok(mut agent) => match agent.set_route_selection(&selection) {
-                Ok(()) => {
-                    agent.reset_provider_session();
-                    format!("Model: {}", agent.provider_model())
-                }
-                Err(_) => {
-                    "This route is unavailable. Use /connect to configure providers locally.".into()
-                }
-            },
-            Err(_) => "The session is busy. Try again after the turn.".into(),
+        if let Some(agent) = self.selected_agent().await
+            && agent.try_lock().is_err()
+        {
+            return self
+                .say(chat, "The session is busy. Try again after the turn.")
+                .await;
+        }
+        let socket = match self.resolve_session_socket(selected).await {
+            Ok(socket) => socket,
+            Err(error) => return self.say(chat, &error.to_string()).await,
+        };
+        let status = match turn::set_remote_route(&socket, selected, selection).await {
+            Ok(model) => format!("Model: {model}"),
+            Err(error) => format!(
+                "Could not switch model: {}",
+                turn::sanitize_error_for_telegram(&error.to_string())
+            ),
         };
         self.say(chat, &status).await
     }
@@ -814,11 +1044,29 @@ impl Bridge {
             if pending.iter().any(|entry| &entry.request.id == id) {
                 return true;
             }
-            closed_cards.extend(card.take());
+            if let Some(card) = card.take() {
+                closed_cards.push((id.clone(), card));
+            }
             false
         });
-        for card in closed_cards {
-            let text = format!("{}\n\nRequest closed.", card.text);
+        for (id, card) in closed_cards {
+            let outcome = self
+                .resolved_outcomes
+                .remove(&id)
+                .or_else(|| {
+                    permissions::read(&id)
+                        .ok()
+                        .and_then(|approval| approval.decision)
+                        .map(|decision| {
+                            if decision.approved {
+                                "✅ Approved."
+                            } else {
+                                "❌ Denied."
+                            }
+                        })
+                })
+                .unwrap_or("Request closed.");
+            let text = format!("{}\n\n{outcome}", card.text);
             if let Err(error) = self.transport.edit(chat, card.message_id, &text).await {
                 crate::logging::warn(&format!("Could not close Telegram approval card: {error}"));
             }
@@ -920,15 +1168,28 @@ impl Bridge {
         if content.trim().is_empty() {
             content = "Please look at the attached images.".into();
         }
+        let socket = match self.resolve_session_socket(&session).await {
+            Ok(socket) => socket,
+            Err(error) => return self.say(chat, &error.to_string()).await,
+        };
         let (tx, rx) = mpsc::channel(8);
         let (question_tx, question_rx) = mpsc::unbounded_channel();
         self.question_events = Some(question_rx);
         let transport = Transport::new(self.link.mode.clone())?;
         let generation = self.link.generation;
-        let socket = self.socket.clone();
+        let working_dir = self.resolve_session_working_dir(&session).await;
         self.outbound.spawn(async move {
             turn::run(
-                &socket, &transport, chat, generation, session, content, images, rx, question_tx,
+                &socket,
+                &transport,
+                chat,
+                generation,
+                session,
+                content,
+                images,
+                rx,
+                question_tx,
+                working_dir,
             )
             .await
         });
@@ -937,7 +1198,9 @@ impl Bridge {
     }
 
     async fn question_text(&mut self, chat: i64, text: &str) -> Result<bool> {
-        let Some(card) = &mut self.question else { return Ok(false) };
+        let Some(card) = &mut self.question else {
+            return Ok(false);
+        };
         let action = card.text(text);
         if matches!(action, question::Action::Ignore) {
             return Ok(false);
@@ -947,16 +1210,25 @@ impl Bridge {
     }
 
     async fn question_action(&mut self, chat: i64, action: question::Action) -> Result<()> {
-        let Some(card) = &mut self.question else { return Ok(()) };
+        let Some(card) = &mut self.question else {
+            return Ok(());
+        };
         match action {
             question::Action::Ignore => {}
             question::Action::Redraw => {
                 let (text, buttons) = card.render();
-                self.transport.edit_with_buttons(chat, card.message_id, &text, buttons).await?;
+                self.transport
+                    .edit_with_buttons(chat, card.message_id, &text, buttons)
+                    .await?;
             }
             question::Action::Submit(response) => {
-                let Some(control) = &self.control else { return Ok(()) };
-                control.try_send(Control::Question { request_id: card.request_id.clone(), response })?;
+                let Some(control) = &self.control else {
+                    return Ok(());
+                };
+                control.try_send(Control::Question {
+                    request_id: card.request_id.clone(),
+                    response,
+                })?;
                 card.submitting = true;
             }
         }
@@ -966,7 +1238,10 @@ impl Bridge {
     async fn render_question_event(&mut self, chat: i64, event: question::Event) -> Result<()> {
         use question::Event;
         match event {
-            Event::Open { request_id, questions } => {
+            Event::Open {
+                request_id,
+                questions,
+            } => {
                 let mut card = question::Card::new(request_id, questions);
                 let (text, buttons) = card.render();
                 match self.transport.send(chat, &text, Some(buttons)).await {
@@ -984,11 +1259,18 @@ impl Bridge {
                 }
             }
             Event::Close { request_id, reason } => {
-                if self.question.as_ref().is_some_and(|card| card.request_id == request_id) {
+                if self
+                    .question
+                    .as_ref()
+                    .is_some_and(|card| card.request_id == request_id)
+                {
                     self.close_question(chat, reason).await;
                 }
             }
-            Event::Rejected { request_id, message } => {
+            Event::Rejected {
+                request_id,
+                message,
+            } => {
                 if let Some(card) = &mut self.question
                     && card.request_id == request_id
                 {
@@ -1000,7 +1282,11 @@ impl Bridge {
         Ok(())
     }
 
-    async fn close_question(&mut self, chat: i64, reason: rayucode_tool_types::questions::QuestionCloseReason) {
+    async fn close_question(
+        &mut self,
+        chat: i64,
+        reason: rayucode_tool_types::questions::QuestionCloseReason,
+    ) {
         use rayucode_tool_types::questions::QuestionCloseReason;
         if let Some(card) = self.question.take() {
             let text = match reason {
@@ -1015,16 +1301,12 @@ impl Bridge {
     }
 
     async fn session_rows(&self) -> Result<Vec<SessionRow>> {
-        let live: Vec<_> = self.sessions.read().await.values().cloned().collect();
-        let mut live_rows = Vec::new();
-        for agent in live {
-            if let Ok(agent) = agent.try_lock()
-                && let Some(row) = SessionRow::new(agent.session_for_history(), true)
-            {
-                live_rows.push(row);
-            }
-        }
-        tokio::task::spawn_blocking(move || recent_rows(live_rows)).await?
+        eligible_sessions_with_connections(
+            Some(&self.sessions),
+            Some(&self.client_connections),
+            Some(&self.swarm_members),
+        )
+        .await
     }
 
     async fn snapshot(&self, registered: &mut bool) -> Result<()> {
@@ -1067,18 +1349,23 @@ struct Confirmation {
     plan: telegram_remote::uninstall::Plan,
 }
 
-struct SessionRow {
-    id: String,
-    title: String,
-    cwd: String,
-    attached: bool,
-    status: String,
-    started_at: i64,
-    updated_at: i64,
+pub(super) struct SessionRow {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub attached: bool,
+    pub status: String,
+    pub product: Option<String>,
+    pub started_at: i64,
+    pub updated_at: i64,
 }
 
 impl SessionRow {
-    fn new(session: &crate::session::Session, attached: bool) -> Option<Self> {
+    fn new(
+        session: &crate::session::Session,
+        attached: bool,
+        product: Option<String>,
+    ) -> Option<Self> {
         if !safe_session_id(&session.id) || session.is_debug || session.parent_id.is_some() {
             return None;
         }
@@ -1094,13 +1381,154 @@ impl SessionRow {
                 .collect(),
             attached,
             status: session.status.display().chars().take(24).collect(),
+            product,
             started_at: session.created_at.timestamp_millis().max(0),
             updated_at: session.updated_at.timestamp_millis(),
         })
     }
 }
 
+/// Build the unified, eligible session list across all running products (CLI,
+/// Desktop, VS Code) plus recent saved Rayu sessions on disk. Shared by
+/// `/sessions` in Telegram, Mini App snapshots, and `telegram sessions`.
+pub(super) async fn eligible_sessions(sessions: Option<&SessionAgents>) -> Result<Vec<SessionRow>> {
+    eligible_sessions_with_connections(sessions, None, None).await
+}
+
+fn format_products_badge(products: &[rayucode_core::product::Product]) -> Option<String> {
+    if products.is_empty() {
+        return None;
+    }
+    if products.len() == 1 && products[0] == rayucode_core::product::Product::current() {
+        return None;
+    }
+    let labels: Vec<&'static str> = products.iter().map(|p| product_badge(*p)).collect();
+    Some(labels.join(", "))
+}
+
+pub(super) async fn eligible_sessions_with_connections(
+    sessions: Option<&SessionAgents>,
+    client_connections: Option<&Arc<RwLock<HashMap<String, ClientConnectionInfo>>>>,
+    swarm_members: Option<&Arc<RwLock<HashMap<String, SwarmMember>>>>,
+) -> Result<Vec<SessionRow>> {
+    let mut live_rows = Vec::new();
+    let live_active_map = if let Some(connections) = client_connections {
+        let guard = connections.read().await;
+        if let Some(members) = swarm_members {
+            let members_guard = members.read().await;
+            super::session_connections::session_active_products_map(&guard, &members_guard)
+        } else {
+            let empty_members = HashMap::new();
+            super::session_connections::session_active_products_map(&guard, &empty_members)
+        }
+    } else {
+        HashMap::new()
+    };
+    if let Some(sessions) = sessions {
+        let live: Vec<(String, _)> = sessions
+            .read()
+            .await
+            .iter()
+            .map(|(id, agent)| (id.clone(), Arc::clone(agent)))
+            .collect();
+        for (id, agent) in live {
+            if let Ok(agent) = agent.try_lock() {
+                let mut products: Vec<rayucode_core::product::Product> = live_active_map
+                    .get(&id)
+                    .map(|raw| {
+                        raw.iter()
+                            .filter_map(|p| rayucode_core::product::Product::parse(p))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if products.is_empty() {
+                    products = crate::storage::session_active_products(&id);
+                }
+                if products.is_empty() {
+                    products.push(rayucode_core::product::Product::current());
+                }
+                let primary_product = products.first().map(|p| p.as_str().to_string());
+                if let Some(mut row) =
+                    SessionRow::new(agent.session_for_history(), true, primary_product)
+                {
+                    if let Some(badge) = format_products_badge(&products) {
+                        row.title = format!("[{badge}] {}", row.title)
+                            .chars()
+                            .take(180)
+                            .collect();
+                    }
+                    live_rows.push(row);
+                }
+            }
+        }
+    }
+    tokio::task::spawn_blocking(move || recent_rows(live_rows)).await?
+}
+
+fn parse_pairing_command(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let (cmd, rest) = trimmed.split_once(char::is_whitespace)?;
+    let cmd = cmd.split('@').next().unwrap_or(cmd);
+    if !matches!(cmd, "/start" | "/link") {
+        return None;
+    }
+    let code = rest.trim();
+    (!code.is_empty()).then_some(code)
+}
+
+fn product_badge(product: rayucode_core::product::Product) -> &'static str {
+    match product {
+        rayucode_core::product::Product::Desktop => "Desktop",
+        rayucode_core::product::Product::Vscode => "VS Code",
+        rayucode_core::product::Product::Cli => "CLI",
+    }
+}
+
 fn recent_rows(mut rows: Vec<SessionRow>) -> Result<Vec<SessionRow>> {
+    let live_products: HashMap<String, rayucode_core::product::Product> =
+        crate::storage::live_product_sessions()
+            .into_iter()
+            .filter(|(id, _)| safe_session_id(id) && !crate::storage::session_is_internal(id))
+            .collect();
+
+    // Ensure sessions live in other product daemons (including newly opened
+    // unsaved Desktop/VS Code sessions) appear in /sessions even before their
+    // first disk flush.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for (id, product) in &live_products {
+        if rows.iter().any(|row| row.id == *id) {
+            continue;
+        }
+        let badge = product_badge(*product);
+        let product_key = Some(product.as_str().to_string());
+        match crate::session::Session::load_startup_stub(id) {
+            Ok(session) => {
+                if let Some(mut row) = SessionRow::new(&session, true, product_key.clone()) {
+                    if *product != rayucode_core::product::Product::current() {
+                        row.title = format!("[{badge}] {}", row.title)
+                            .chars()
+                            .take(180)
+                            .collect();
+                    }
+                    rows.push(row);
+                }
+            }
+            Err(_) if !crate::session::session_exists(id) => {
+                rows.push(SessionRow {
+                    id: id.clone(),
+                    title: format!("[{badge}] {id}"),
+                    cwd: String::new(),
+                    attached: true,
+                    status: "active".into(),
+                    product: product_key,
+                    started_at: now_ms.max(0),
+                    updated_at: now_ms,
+                });
+            }
+            Err(_) => {}
+        }
+    }
+
     let directory = crate::storage::rayu_dir()?.join("sessions");
     if let Ok(entries) = std::fs::read_dir(directory) {
         let mut entries: Vec<_> = entries
@@ -1121,8 +1549,21 @@ fn recent_rows(mut rows: Vec<SessionRow>) -> Result<Vec<SessionRow>> {
                 .filter(|id| safe_session_id(id))
                 && !rows.iter().any(|row| row.id == id)
                 && let Ok(session) = crate::session::Session::load_startup_stub(id)
-                && let Some(row) = SessionRow::new(&session, false)
+                && let Some(mut row) = SessionRow::new(
+                    &session,
+                    live_products.contains_key(id),
+                    live_products.get(id).map(|p| p.as_str().to_string()),
+                )
             {
+                if let Some(product) = live_products.get(id)
+                    && *product != rayucode_core::product::Product::current()
+                {
+                    let badge = product_badge(*product);
+                    row.title = format!("[{badge}] {}", row.title)
+                        .chars()
+                        .take(180)
+                        .collect();
+                }
                 rows.push(row);
             }
         }
@@ -1133,11 +1574,7 @@ fn recent_rows(mut rows: Vec<SessionRow>) -> Result<Vec<SessionRow>> {
 }
 
 fn safe_session_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 56
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+    rayucode_base::telegram::remote::is_valid_session_id(id)
 }
 
 struct Batch {
@@ -1200,4 +1637,106 @@ pub(super) fn keeps_daemon_alive() -> bool {
 pub(super) fn enabled(socket: &Path) -> bool {
     super::socket::is_shared_socket(socket)
         && super::lifecycle::temporary_server_policy_from_env().is_none()
+}
+
+/// Telegram Bot API restricts inline-keyboard `callback_data` to 64 bytes.
+/// Keep direct `session:<id>` when it fits for backwards compatibility, and
+/// fall back to `session_idx:<index>` for longer (57..=128 char) session IDs.
+fn session_picker_callback_data(index: usize, session_id: &str) -> String {
+    const PREFIX: &str = "session:";
+    if PREFIX.len() + session_id.len() <= 64 {
+        format!("{PREFIX}{session_id}")
+    } else {
+        format!("session_idx:{index}")
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    #[test]
+    fn session_picker_callback_data_respects_telegram_64_byte_limit() {
+        let normal = "session_hamster_1796203484821_2d5852c8925e051e";
+        assert_eq!(
+            session_picker_callback_data(0, normal),
+            format!("session:{normal}")
+        );
+        assert!(session_picker_callback_data(0, normal).len() <= 64);
+
+        let long_id = "s".repeat(128);
+        let fallback = session_picker_callback_data(3, &long_id);
+        assert_eq!(fallback, "session_idx:3");
+        assert!(fallback.len() <= 64);
+    }
+
+    #[test]
+    fn parse_pairing_command_handles_bot_mentions_and_whitespace() {
+        assert_eq!(parse_pairing_command("/start abc123"), Some("abc123"));
+        assert_eq!(
+            parse_pairing_command("  /start@my_bot   abc123  "),
+            Some("abc123")
+        );
+        assert_eq!(
+            parse_pairing_command("/link@my_bot\tcode_xyz"),
+            Some("code_xyz")
+        );
+        assert_eq!(parse_pairing_command("/start"), None);
+        assert_eq!(parse_pairing_command("/other abc"), None);
+    }
+
+    #[test]
+    fn recent_rows_skips_cross_product_subagents_and_debug_sessions() {
+        use rayucode_core::product::RAYU_PRODUCT_ENV;
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let me = std::process::id();
+
+        // Register three live sessions owned by Desktop while current product is CLI.
+        crate::env::set_var(RAYU_PRODUCT_ENV, "desktop");
+        let mut child_session = crate::session::Session::create_with_id(
+            "session_child_worker".into(),
+            Some("session_parent".into()),
+            Some("Worker".into()),
+        );
+        child_session.save().unwrap();
+        crate::storage::register_active_pid("session_child_worker", me);
+
+        let mut debug_session = crate::session::Session::create_with_id(
+            "session_debug_only".into(),
+            None,
+            Some("Debug".into()),
+        );
+        debug_session.is_debug = true;
+        debug_session.save().unwrap();
+        crate::storage::register_active_pid("session_debug_only", me);
+
+        // Brand-new unsaved Desktop session (not on disk yet) MUST appear.
+        crate::storage::register_active_pid("session_desktop_unsaved", me);
+
+        // Switch current product to CLI and inspect recent_rows.
+        crate::env::set_var(RAYU_PRODUCT_ENV, "cli");
+        let rows = recent_rows(Vec::new()).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert!(
+            ids.contains(&"session_desktop_unsaved"),
+            "unsaved live Desktop user session must be listed: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"session_child_worker"),
+            "subagent session with parent_id must not leak into Telegram picker: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"session_debug_only"),
+            "debug session must not leak into Telegram picker: {ids:?}"
+        );
+
+        crate::storage::unregister_active_pid("session_child_worker");
+        crate::storage::unregister_active_pid("session_debug_only");
+        crate::storage::unregister_active_pid("session_desktop_unsaved");
+        crate::env::remove_var(RAYU_PRODUCT_ENV);
+        crate::env::remove_var("RAYU_HOME");
+    }
 }

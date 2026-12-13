@@ -71,12 +71,14 @@ pub mod screenshot;
 pub(crate) mod session_facts;
 pub mod session_picker;
 mod stream_buffer;
-mod terminal_events;
+pub(crate) mod terminal_events;
 pub mod terminal_setup;
 pub mod test_harness;
 pub mod theme_detect;
 mod ui;
 mod ui_diff;
+pub(crate) mod ui_file_links;
+pub(crate) mod ui_structured_diff;
 pub mod usage_overlay;
 pub mod visual_debug;
 pub mod workspace_client;
@@ -868,7 +870,15 @@ impl TurnFooterSnapshot {
 }
 
 pub trait TuiState {
+    fn permission_mode(&self) -> crate::protocol::PermissionMode {
+        crate::protocol::PermissionMode::FullManage
+    }
+
     fn question_active(&self) -> bool {
+        false
+    }
+
+    fn permission_prompt_active(&self) -> bool {
         false
     }
 
@@ -1124,6 +1134,10 @@ pub trait TuiState {
     fn current_session_id(&self) -> Option<String>;
     /// Session display name (memorable short name like "fox" or "oak")
     fn session_display_name(&self) -> Option<String>;
+    /// User-set custom session title (via `/rename`), if any.
+    fn custom_session_title(&self) -> Option<String> {
+        None
+    }
     /// Server display name (modifier like "running" or "blazing") - only set in remote mode
     fn server_display_name(&self) -> Option<String>;
     /// Server icon (e.g., "🔥", "🌫️") - only set in remote mode
@@ -1371,6 +1385,20 @@ pub trait TuiState {
     fn expanded_images_version(&self) -> u64 {
         0
     }
+    /// Whether a specific tool call (Bash output or inline diff) is expanded
+    /// inline in the main chat transcript.
+    fn is_tool_expanded(&self, _tool_key: &str) -> bool {
+        false
+    }
+    /// Monotonic counter bumped whenever per-tool inline expansion changes.
+    fn expanded_tool_outputs_version(&self) -> u64 {
+        0
+    }
+    /// Target 1-based highlighted line number for a linked code page in the
+    /// Right Side Panel, if opened via a `path:line` link.
+    fn side_panel_highlight_line(&self, _page_id: &str) -> Option<usize> {
+        None
+    }
     /// Remaining seconds before the pinned image side pane auto-hides.
     fn pinned_images_auto_hide_remaining_secs(&self) -> Option<u64> {
         None
@@ -1395,6 +1423,14 @@ pub trait TuiState {
     /// Changelog overlay scroll offset (None = not showing)
     // ---- Overlay ----
     fn changelog_scroll(&self) -> Option<usize>;
+    /// Active inline system admin announcement callout above composer (None = hidden).
+    fn active_pop_message_callout(&self) -> Option<app::pop_messages::PopMessageCalloutView<'_>> {
+        None
+    }
+    /// Full `/notifications` overlay state (None = not showing).
+    fn pop_messages_overlay(&self) -> Option<app::pop_messages::PopMessagesOverlayView<'_>> {
+        None
+    }
     /// Help overlay scroll offset (None = not showing)
     fn help_scroll(&self) -> Option<usize>;
     /// Model status overlay scroll offset and markdown content (None = not showing)
@@ -1963,9 +1999,15 @@ impl PickerKind {
                 let detail = route.map(|option| option.detail.as_str()).unwrap_or("");
                 // Include the pretty name so a query like "opus 4.8" matches
                 // the row even though the underlying id is `claude-opus-4-8`.
-                let pretty =
-                    crate::tui::app::helpers::model_names::pretty_known_model_family(&entry.name)
-                        .unwrap_or_default();
+                let pretty = entry.hosted_model_presentation().map_or_else(
+                    || {
+                        crate::tui::app::helpers::model_names::pretty_known_model_family(
+                            &entry.name,
+                        )
+                        .unwrap_or_default()
+                    },
+                    |presentation| presentation.label.clone(),
+                );
                 format!(
                     "{} {} {} {} {}",
                     entry.name, pretty, provider, method, detail
@@ -2010,6 +2052,7 @@ pub enum PickerAction {
         accept: bool,
     },
     Logout(crate::provider_catalog::LoginProviderDescriptor),
+    LogoutRayuApiKey,
     LogoutAll,
     Usage {
         id: String,
@@ -2067,6 +2110,7 @@ fn estimate_picker_action_bytes(action: &PickerAction) -> usize {
     match action {
         PickerAction::Model
         | PickerAction::LoginRayuApiKey
+        | PickerAction::LogoutRayuApiKey
         | PickerAction::Account(
             AccountPickerAction::RayuStatus | AccountPickerAction::RayuManage,
         )
@@ -2297,6 +2341,45 @@ pub struct PickerEntry {
 }
 
 impl PickerEntry {
+    fn model_name_and_effort_suffix(&self) -> (&str, &str) {
+        let suffix_start = self
+            .effort
+            .as_ref()
+            .and_then(|_| self.name.rfind(" ("))
+            .unwrap_or(self.name.len());
+        self.name.split_at(suffix_start)
+    }
+
+    pub fn is_hosted_model(&self) -> bool {
+        matches!(
+            self.action,
+            PickerAction::Model
+                | PickerAction::AgentModelChoice { .. }
+                | PickerAction::SubagentModelChoice { inherit: false }
+        ) && self.active_option().is_some_and(|route| {
+            route
+                .api_method
+                .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+        })
+    }
+
+    pub fn hosted_model_presentation(
+        &self,
+    ) -> Option<std::borrow::Cow<'_, rayucode_session_types::ModelRoutePresentation>> {
+        use std::borrow::Cow;
+        if !self.is_hosted_model() {
+            return None;
+        }
+        let route = self.active_option()?;
+        if let Some(presentation) = &route.presentation {
+            return Some(Cow::Borrowed(presentation));
+        }
+        let (id, _) = self.model_name_and_effort_suffix();
+        Some(Cow::Owned(
+            rayucode_session_types::ModelRoutePresentation::from_legacy_rayu(id, &route.detail),
+        ))
+    }
+
     pub fn account_pool_key(&self) -> Option<String> {
         match &self.action {
             PickerAction::Account(AccountPickerAction::Switch { provider_id, label }) => Some(
@@ -2353,7 +2436,9 @@ pub struct PickerOption {
     pub api_method: String,
     pub available: bool,
     pub detail: String,
+    pub presentation: Option<rayucode_session_types::ModelRoutePresentation>,
     pub estimated_reference_cost_micros: Option<u64>,
+    pub access: Option<rayucode_provider_core::ModelAccessMetadata>,
 }
 
 /// An SSH-backed socket is not a shared-filesystem local daemon. Keep this

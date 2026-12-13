@@ -402,3 +402,67 @@ auth = "none"
         ProviderChoice::OpenaiCompatible
     ));
 }
+
+#[test]
+fn shared_server_spawn_strips_implicit_run_tool_profile_only() {
+    use std::ffi::OsStr;
+
+    let mut shared_implicit = ProcessCommand::new("rayu");
+    apply_spawn_server_env(&mut shared_implicit, ServerLifetime::Shared, false, true);
+    assert!(
+        shared_implicit
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("RAYU_TOOL_PROFILE") && v.is_none()),
+        "shared daemon spawn must strip implicit `rayu run` tool profile"
+    );
+
+    let mut shared_explicit = ProcessCommand::new("rayu");
+    apply_spawn_server_env(&mut shared_explicit, ServerLifetime::Shared, false, false);
+    assert!(
+        !shared_explicit
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("RAYU_TOOL_PROFILE") && v.is_none()),
+        "explicit user tool profile must not be stripped"
+    );
+
+    let mut owned_implicit = ProcessCommand::new("rayu");
+    apply_spawn_server_env(
+        &mut owned_implicit,
+        ServerLifetime::OwnedByThisProcess,
+        false,
+        true,
+    );
+    assert!(
+        !owned_implicit
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("RAYU_TOOL_PROFILE") && v.is_none()),
+        "owned temporary server keeps the run's coding profile"
+    );
+}
+
+#[test]
+fn spawn_server_prefers_current_exe_for_non_cli_products_and_no_auto_update() {
+    let _guard = crate::storage::lock_test_env();
+    let current = std::env::current_exe().expect("current_exe");
+
+    // Explicit executable always wins.
+    let explicit = std::path::PathBuf::from("/tmp/custom-rayu-test-bin");
+    assert_eq!(
+        resolve_spawn_server_executable(Some(explicit.clone()), false),
+        Some(explicit)
+    );
+
+    // Non-CLI products (Desktop / VS Code) must spawn current_exe, never a stale shared-server.
+    crate::env::set_var(crate::product::RAYU_PRODUCT_ENV, "desktop");
+    assert_eq!(
+        resolve_spawn_server_executable(None, false),
+        Some(current.clone())
+    );
+
+    // RAYU_NO_AUTO_UPDATE=1 also pins spawning to current_exe.
+    crate::env::remove_var(crate::product::RAYU_PRODUCT_ENV);
+    crate::env::set_var("RAYU_NO_AUTO_UPDATE", "1");
+    assert_eq!(resolve_spawn_server_executable(None, false), Some(current));
+
+    crate::env::remove_var("RAYU_NO_AUTO_UPDATE");
+}

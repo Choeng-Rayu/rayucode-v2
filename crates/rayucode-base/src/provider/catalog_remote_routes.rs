@@ -18,9 +18,11 @@ pub fn remote_model_routes_fallback(
                 provider: crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
                 api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
                 available: true,
+                presentation: None,
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect();
     }
@@ -40,9 +42,11 @@ pub fn remote_model_routes_fallback(
                 provider: crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
                 api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
                 available: true,
+                presentation: None,
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect();
     }
@@ -56,9 +60,11 @@ pub fn remote_model_routes_fallback(
                 provider: crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
                 api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
                 available: true,
+                presentation: None,
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
             continue;
         }
@@ -79,6 +85,7 @@ pub fn remote_model_routes_fallback(
                 provider: "AWS Bedrock".to_string(),
                 api_method: "bedrock".to_string(),
                 available,
+                presentation: None,
                 detail: if available {
                     String::new()
                 } else {
@@ -86,6 +93,7 @@ pub fn remote_model_routes_fallback(
                 },
                 usage: None,
                 cheapness: None,
+                access: None,
             });
             continue;
         }
@@ -220,9 +228,11 @@ pub fn remote_model_routes_fallback(
                 provider: "Gemini".to_string(),
                 api_method: "code-assist-oauth".to_string(),
                 available: auth.gemini == AuthState::Available,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
             added_any = true;
         }
@@ -233,9 +243,11 @@ pub fn remote_model_routes_fallback(
                 provider: "unknown".to_string(),
                 api_method: "unknown".to_string(),
                 available: false,
+                presentation: None,
                 detail: "no matching configured provider route".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
     }
@@ -283,6 +295,7 @@ pub fn remote_model_routes_lightweight_fallback(
                 "remote-catalog".to_string()
             },
             available: true,
+            presentation: None,
             detail: if model_is_rayu {
                 "Rayu hosted models · live catalog".to_string()
             } else {
@@ -290,6 +303,7 @@ pub fn remote_model_routes_lightweight_fallback(
             },
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -307,9 +321,11 @@ pub fn remote_model_routes_lightweight_fallback(
                 crate::rayu::RAYU_ROUTE_API_METHOD.to_string()
             },
             available: true,
+            presentation: None,
             detail: "refreshing model catalog…".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -345,9 +361,11 @@ pub fn remote_current_openai_compatible_route_for_model(
         provider: resolved.display_name,
         api_method: format!("openai-compatible:{}", resolved.id),
         available: true,
+        presentation: None,
         detail: resolved.api_base,
         usage: None,
         cheapness: None,
+        access: None,
     })
 }
 
@@ -387,9 +405,11 @@ pub fn remote_openai_compatible_route_for_model(model: &str) -> Option<ModelRout
             provider: resolved.display_name,
             api_method: format!("openai-compatible:{}", resolved.id),
             available: true,
+            presentation: None,
             detail,
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
     named_provider_profile_route_for_model(model)
@@ -432,9 +452,11 @@ pub(super) fn named_provider_profile_route_for_model_in(
             provider: profile_name.clone(),
             api_method: format!("openai-compatible:{}", profile_name),
             available: true,
+            presentation: None,
             detail,
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
     None
@@ -453,7 +475,7 @@ pub(super) fn remote_openai_compatible_profile_models(
     };
 
     if let Some(cache) =
-        rayucode_provider_openrouter::load_disk_cache_entry_for_namespace(&resolved.id)
+        crate::provider::openrouter::load_disk_cache_entry_for_namespace(&resolved.id)
     {
         let source_matches = cache
             .source_api_base

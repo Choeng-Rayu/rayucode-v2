@@ -6,8 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{Style as SynStyle, ThemeSet};
-use syntect::parsing::SyntaxSet;
+use syntect::highlighting::{FontStyle as SynFontStyle, Style as SynStyle};
+use syntect::parsing::{SyntaxReference, SyntaxSet};
 use unicode_width::UnicodeWidthStr;
 
 #[cfg(feature = "mermaid-renderer")]
@@ -139,6 +139,8 @@ mod render_support;
 mod markdown_links;
 pub use markdown_links::markdown_link_target;
 
+mod syntax_theme;
+
 mod render_core_adapter;
 pub use render_core_adapter::{
     document_to_lines, render_markdown_via_core, render_markdown_via_core_wrapped,
@@ -178,11 +180,13 @@ fn should_render_mermaid_block(lang: Option<&str>) -> bool {
         && lang.map(mermaid::is_mermaid_lang).unwrap_or(false)
         && mermaid::native_image_protocol_available()
 }
-pub use render_support::{highlight_file_lines, highlight_line, render_table_with_width};
+pub use render_support::{
+    highlight_code_lines, highlight_file_lines, highlight_line, highlight_lines_slice,
+    render_table_with_width,
+};
 
 // Syntax highlighting resources (loaded once)
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
-static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 
 // Syntax highlighting cache - keyed by (code content hash, language)
 static HIGHLIGHT_CACHE: LazyLock<Mutex<HighlightCache>> =

@@ -56,6 +56,13 @@ struct ToolCase {
     name: &'static str,
     input: serde_json::Value,
     label: &'static str,
+    expected: Expected,
+}
+
+enum Expected {
+    Success,
+    Contains(&'static str),
+    UnknownTool,
 }
 
 #[tokio::main]
@@ -69,6 +76,7 @@ async fn main() -> Result<()> {
     };
 
     std::fs::create_dir_all(&workspace)?;
+    let workspace = workspace.canonicalize()?;
     std::env::set_current_dir(&workspace)?;
     eprintln!("Harness workspace: {}", workspace.display());
 
@@ -90,21 +98,25 @@ async fn main() -> Result<()> {
     cases.push(ToolCase {
         name: "write",
         label: "write sample.txt",
+        expected: Expected::Success,
         input: json!({"file_path": "sample.txt", "content": "alpha\nbeta\n"}),
     });
     cases.push(ToolCase {
         name: "read",
         label: "read sample.txt",
+        expected: Expected::Success,
         input: json!({"file_path": "sample.txt"}),
     });
     cases.push(ToolCase {
         name: "edit",
         label: "edit sample.txt (alpha -> alpha1)",
+        expected: Expected::Success,
         input: json!({"file_path": "sample.txt", "old_string": "alpha", "new_string": "alpha1"}),
     });
     cases.push(ToolCase {
         name: "multiedit",
         label: "multiedit sample.txt",
+        expected: Expected::Success,
         input: json!({
             "file_path": "sample.txt",
             "edits": [
@@ -116,44 +128,52 @@ async fn main() -> Result<()> {
     cases.push(ToolCase {
         name: "patch",
         label: "patch sample.txt",
+        expected: Expected::Success,
         input: json!({"patch_text": "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,2 +1,3 @@\n alpha2\n beta1\n+gamma\n"}),
     });
     cases.push(ToolCase {
         name: "apply_patch",
         label: "apply_patch add file",
+        expected: Expected::Success,
         input: json!({"patch_text": "*** Begin Patch\n*** Add File: added.txt\n+added\n*** End Patch\n"}),
     });
     cases.push(ToolCase {
-        name: "ls",
-        label: "ls .",
-        input: json!({"path": "."}),
+        name: "agentgrep",
+        label: "find sample.txt",
+        expected: Expected::Contains("sample.txt"),
+        input: json!({"mode": "find", "path": ".", "query": "sample.txt", "paths_only": true}),
     });
     cases.push(ToolCase {
         name: "bash",
         label: "bash pwd",
+        expected: Expected::Success,
         input: json!({"command": "pwd"}),
     });
     cases.push(ToolCase {
         name: "invalid",
-        label: "invalid tool call",
+        label: "intentional unknown tool",
+        expected: Expected::UnknownTool,
         input: json!({"tool": "unknown", "error": "missing required field"}),
     });
     cases.push(ToolCase {
         name: "todo",
         label: "todo write",
+        expected: Expected::Success,
         input: json!({"todos": [{"content": "harness task", "status": "pending", "priority": "low", "id": "1"}]}),
     });
     cases.push(ToolCase {
         name: "todo",
         label: "todo read",
+        expected: Expected::Success,
         input: json!({}),
     });
     cases.push(ToolCase {
         name: "batch",
-        label: "batch ls + read",
+        label: "batch find + read",
+        expected: Expected::Contains("Completed: 2 succeeded, 0 failed"),
         input: json!({
             "tool_calls": [
-                {"tool": "ls", "parameters": {"path": "."}},
+                {"tool": "agentgrep", "parameters": {"mode": "find", "path": ".", "query": "sample.txt", "paths_only": true}},
                 {"tool": "read", "parameters": {"file_path": "sample.txt"}}
             ]
         }),
@@ -163,33 +183,54 @@ async fn main() -> Result<()> {
         cases.push(ToolCase {
             name: "webfetch",
             label: "webfetch example.com",
+            expected: Expected::Success,
             input: json!({"url": "https://example.com", "format": "text"}),
         });
         cases.push(ToolCase {
             name: "websearch",
             label: "websearch rust async",
+            expected: Expected::Success,
             input: json!({"query": "rust async await"}),
         });
     }
 
-    for (idx, case) in cases.iter().enumerate() {
+    let mut failed = Vec::new();
+    for (idx, case) in cases.into_iter().enumerate() {
         let ctx = ToolContext {
             tool_call_id: format!("harness-{}", idx + 1),
             ..base_ctx.clone()
         };
         println!("\n== {} ({}) ==", case.name, case.label);
-        match registry.execute(case.name, case.input.clone(), ctx).await {
+        let outcome = registry.execute(case.name, case.input, ctx).await;
+        let passed = match outcome {
             Ok(output) => {
                 if let Some(title) = output.title {
-                    println!("[title] {}", title);
+                    println!("[title] {title}");
                 }
                 println!("{}", output.output);
+                match case.expected {
+                    Expected::Success => true,
+                    Expected::Contains(text) => output.output.contains(text),
+                    Expected::UnknownTool => false,
+                }
             }
-            Err(err) => {
-                println!("[error] {}", err);
+            Err(error) => {
+                println!("[error] {error}");
+                matches!(case.expected, Expected::UnknownTool)
+                    && error
+                        .to_string()
+                        .starts_with(&format!("Unknown tool: {}.", case.name))
             }
+        };
+        if !passed {
+            failed.push(case.label);
         }
     }
+    anyhow::ensure!(
+        failed.is_empty(),
+        "Tool smoke cases failed: {}",
+        failed.join(", ")
+    );
 
     Ok(())
 }

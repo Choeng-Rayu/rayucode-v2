@@ -83,7 +83,10 @@ pub(super) struct StallInputs<'a> {
 /// Silence (in seconds) that makes this member stalled, or `None` if it is
 /// not stalled. Pure so it can be unit tested without timers.
 pub(super) fn evaluate_stall(inputs: StallInputs<'_>, stall_after: Duration) -> Option<u64> {
-    if inputs.status != "running" || inputs.role == "coordinator" || inputs.tool_running {
+    if !rayucode_swarm_core::is_active_running_status(inputs.status)
+        || inputs.role == "coordinator"
+        || inputs.tool_running
+    {
         return None;
     }
     // Entering `running` is itself activity: a stale activity clock from a
@@ -163,7 +166,7 @@ pub(super) fn update_stalls(
         let label = member
             .friendly_name
             .clone()
-            .unwrap_or_else(|| session_id[..8.min(session_id.len())].to_string());
+            .unwrap_or_else(|| rayucode_swarm_core::short_session_id(&session_id));
         fresh.push(NewStall {
             session_id,
             label,
@@ -200,11 +203,16 @@ pub(super) fn nudge_message(silent_secs: u64) -> String {
     )
 }
 
-/// One watchdog pass: detect new stalls, notify their owner once, and
-/// optionally nudge the worker.
+/// One watchdog pass: detect new stalls, notify and wake/soft-interrupt their
+/// coordinator once, and optionally nudge the stalled worker.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn sweep_stalled_workers(
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, std::collections::HashSet<String>>>>,
     swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    event_history: &Arc<RwLock<std::collections::VecDeque<super::SwarmEvent>>>,
+    event_counter: &Arc<std::sync::atomic::AtomicU64>,
+    swarm_event_tx: &tokio::sync::broadcast::Sender<super::SwarmEvent>,
     sessions: &SessionAgents,
     soft_interrupt_queues: &SessionInterruptQueues,
 ) {
@@ -232,6 +240,7 @@ pub(super) async fn sweep_stalled_workers(
             stall.label, stall.session_id, stall.silent_secs
         ));
         if let Some(recipient) = stall.recipient_session_id.as_deref() {
+            let coord_msg = coordinator_message(&stall);
             let _ = fanout_session_event(
                 swarm_members,
                 recipient,
@@ -243,10 +252,34 @@ pub(super) async fn sweep_stalled_workers(
                         channel: None,
                         tldr: Some(format!("{} stalled", stall.label)),
                     },
-                    message: coordinator_message(&stall),
+                    message: coord_msg.clone(),
                 },
             )
             .await;
+            // Wake an idle coordinator (or soft-interrupt a busy one) so stalled
+            // workers are acted on instead of only flashing a passive UI toast.
+            let live_ctx = super::live_turn::LiveTurnSwarmContext {
+                members: Arc::clone(swarm_members),
+                swarms_by_id: Arc::clone(swarms_by_id),
+                event_history: Arc::clone(event_history),
+                event_counter: Arc::clone(event_counter),
+                event_tx: swarm_event_tx.clone(),
+            };
+            let woke = super::live_turn::run_live_system_turn_if_idle(
+                recipient, &coord_msg, sessions, live_ctx,
+            )
+            .await;
+            if !woke {
+                let _ = queue_soft_interrupt_for_session(
+                    recipient,
+                    coord_msg,
+                    false,
+                    SoftInterruptSource::System,
+                    soft_interrupt_queues,
+                    sessions,
+                )
+                .await;
+            }
         }
         if nudge {
             let _ = queue_soft_interrupt_for_session(

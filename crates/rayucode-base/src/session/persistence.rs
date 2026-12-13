@@ -773,7 +773,9 @@ impl Session {
                     let journal_stat_start = Instant::now();
                     let journal_bytes_after = file_len_or_zero(&journal_path);
                     let journal_stat_ms = journal_stat_start.elapsed().as_millis();
-                    if journal_bytes_after > MAX_SESSION_JOURNAL_BYTES {
+                    if journal_bytes_after > MAX_SESSION_JOURNAL_BYTES
+                        && !self.persist_state.transcript_stripped
+                    {
                         let checkpoint_start = Instant::now();
                         let result = self.checkpoint_snapshot(&path, &journal_path);
                         let checkpoint_ms = checkpoint_start.elapsed().as_millis();

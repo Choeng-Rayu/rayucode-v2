@@ -70,6 +70,7 @@ fn test_protocol_request_roundtrip_randomized_samples() -> Result<()> {
             supports_user_response: false,
             supports_user_questions: false,
             supports_permissions: false,
+            default_permission_mode: None,
             supports_server_failover: false,
             supports_turn_identity: false,
             supports_bash_progress: false,
@@ -85,6 +86,7 @@ fn test_protocol_request_roundtrip_randomized_samples() -> Result<()> {
             continue_on_disconnect,
             terminal_env: Vec::new(),
             client_name: None,
+            client_product: None,
         };
         let decoded = parse_request_json(&serde_json::to_string(&req)?)?;
         let Request::Subscribe {
@@ -93,6 +95,7 @@ fn test_protocol_request_roundtrip_randomized_samples() -> Result<()> {
             supports_user_response: _,
             supports_user_questions: _,
             supports_permissions: _,
+            default_permission_mode: _,
             supports_server_failover: _,
             supports_turn_identity: _,
             supports_bash_progress: _,
@@ -108,6 +111,7 @@ fn test_protocol_request_roundtrip_randomized_samples() -> Result<()> {
             continue_on_disconnect: decoded_continue_on_disconnect,
             terminal_env: _,
             client_name: _,
+            client_product: _,
         } = decoded
         else {
             return Err(anyhow!("expected randomized Subscribe"));
@@ -135,6 +139,7 @@ fn test_resume_session_roundtrip_preserves_client_sync_flags() -> Result<()> {
         client_has_local_history: true,
         allow_session_takeover: true,
         client_name: None,
+        client_product: Some("desktop".to_string()),
     };
     let json = serde_json::to_string(&req)?;
     assert!(json.contains("\"type\":\"resume_session\""));
@@ -146,10 +151,12 @@ fn test_resume_session_roundtrip_preserves_client_sync_flags() -> Result<()> {
         client_has_local_history,
         allow_session_takeover,
         client_name: _,
+        client_product,
     } = decoded
     else {
         return Err(anyhow!("expected ResumeSession"));
     };
+    assert_eq!(client_product.as_deref(), Some("desktop"));
     assert_eq!(id, 90);
     assert_eq!(session_id, "sess_resume");
     assert_eq!(client_instance_id.as_deref(), Some("client-456"));

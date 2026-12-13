@@ -3,8 +3,7 @@ pub(crate) const BACKGROUND_WAIT_GUIDANCE: &str = "While this task runs, try to 
 mod agentgrep;
 pub mod ambient;
 mod apply_patch;
-pub(crate) mod ask_user_question;
-pub(crate) mod permission_gate;
+pub mod ask_user_question;
 mod bash;
 pub mod bash_progress;
 mod batch;
@@ -25,11 +24,14 @@ mod discover;
 mod discover_secrets;
 mod edit;
 mod edit_stats;
+pub(crate) mod exit_plan_mode;
 mod feedback;
 mod file_changes;
 mod file_diff;
 pub(crate) mod file_lock;
 mod gmail;
+pub mod permission_gate;
+pub(crate) mod permission_modes;
 // The initiative tool is intentionally unregistered (4928a1c92) but kept for re-enable.
 pub mod applet;
 #[allow(dead_code)]
@@ -40,6 +42,8 @@ pub use rayu_docs::{BundledDocs, bundled_docs, register_bundled_docs};
 pub mod mcp;
 mod memory;
 mod name_suggestions;
+mod notebook;
+mod notebook_edit;
 mod open;
 mod panel;
 mod patch;
@@ -90,6 +94,10 @@ fn ensure_mcp_action_allowed(session_id: &str, surface: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub(crate) fn mcp_search_available(session_id: &str) -> bool {
+    !sdk::custom(session_id, "mcp") && ensure_mcp_action_allowed(session_id, "mcp_search").is_ok()
 }
 
 pub(crate) fn tool_name_is_disabled(disabled: &HashSet<String>, name: &str) -> bool {
@@ -151,8 +159,7 @@ pub(crate) fn apply_selfdev_tool_surface(
             tools.retain(|tool| !matches!(tool.name.as_str(), "desktop_selfdev" | "rayu_docs"));
             for tool in tools.iter_mut() {
                 if tool.name == "selfdev" {
-                    tool.description =
-                        selfdev::SelfDevTool::description_for(true).to_string();
+                    tool.description = selfdev::SelfDevTool::description_for(true).to_string();
                     tool.input_schema = selfdev::SelfDevTool::schema_for(true);
                 }
             }
@@ -319,12 +326,16 @@ pub(crate) fn clear_session_tool_policy(session_id: &str) {
     policies.remove(session_id);
 }
 
-fn session_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
-    let mut policy = SESSION_TOOL_POLICIES
+fn registered_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
+    SESSION_TOOL_POLICIES
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(session_id)
-        .cloned();
+        .cloned()
+}
+
+fn session_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
+    let mut policy = registered_tool_policy(session_id);
     if let Some(config) = sdk::config(session_id) {
         let policy = policy.get_or_insert_with(SessionToolPolicy::default);
         if let Some(enabled) = config.enabled {
@@ -416,6 +427,7 @@ fn accepts_large_output(input: &Value) -> bool {
 /// the lifetime of the registry, including aliases retired after a reconnect.
 #[derive(Default)]
 struct McpPolicyIndex {
+    revision: u64,
     current: HashMap<String, (String, String)>,
     history: HashMap<(String, String), HashSet<String>>,
 }
@@ -546,7 +558,15 @@ impl Registry {
 
     /// Base tools that are stateless and can be shared across sessions.
     /// Created once and cached in a OnceLock, then cloned (cheap Arc bumps) per session.
+    #[cfg(test)]
     fn base_tools(skills: &Arc<RwLock<SkillRegistry>>) -> HashMap<String, Arc<dyn Tool>> {
+        Self::base_tools_for_working_dir(skills, None)
+    }
+
+    fn base_tools_for_working_dir(
+        skills: &Arc<RwLock<SkillRegistry>>,
+        working_dir: Option<&std::path::Path>,
+    ) -> HashMap<String, Arc<dyn Tool>> {
         use std::sync::OnceLock;
         static BASE: OnceLock<HashMap<String, Arc<dyn Tool>>> = OnceLock::new();
         let base = BASE.get_or_init(|| {
@@ -569,6 +589,12 @@ impl Registry {
             );
             Self::insert_tool_timed(&mut m, &mut timings, "panel", panel::PanelTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "edit", edit::EditTool::new);
+            Self::insert_tool_timed(
+                &mut m,
+                &mut timings,
+                "notebook_edit",
+                notebook_edit::NotebookEditTool::new,
+            );
             // `multiedit` merged into `edit`, and `patch` into `apply_patch`.
             // Both old names still resolve through `resolve_tool_name`.
             Self::insert_tool_timed(
@@ -617,6 +643,9 @@ impl Registry {
                 rayucode_tool_types::questions::ASK_USER_QUESTION,
                 || ask_user_question::AskUserQuestionTool,
             );
+            Self::insert_tool_timed(&mut m, &mut timings, exit_plan_mode::EXIT_PLAN_MODE, || {
+                exit_plan_mode::ExitPlanModeTool
+            });
             Self::insert_tool_timed(&mut m, &mut timings, "todo", todo::TodoTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "bg", bg::BgTool::new);
             Self::insert_tool_timed(
@@ -667,12 +696,24 @@ impl Registry {
         // description. Construct it once per session rather than sharing the
         // process-wide instance. Existing sessions keep their stable tool
         // definition (and provider KV cache), while newly created agents see
-        // prompt edits immediately.
-        Self::insert_tool(&mut tools, "swarm", communicate::CommunicateTool::new());
+        // prompt edits immediately and resolve `.rayu/swarm-prompt.md` from
+        // the session's working directory rather than the daemon's cwd.
+        Self::insert_tool(
+            &mut tools,
+            "swarm",
+            communicate::CommunicateTool::new_for_working_dir(working_dir),
+        );
         tools
     }
 
-    pub async fn new(_provider: Arc<dyn Provider>) -> Self {
+    pub async fn new(provider: Arc<dyn Provider>) -> Self {
+        Self::new_for_working_dir(provider, None).await
+    }
+
+    pub async fn new_for_working_dir(
+        _provider: Arc<dyn Provider>,
+        working_dir: Option<&std::path::Path>,
+    ) -> Self {
         let start = std::time::Instant::now();
         let skills_start = std::time::Instant::now();
         let skills = Self::shared_skills_registry();
@@ -690,7 +731,7 @@ impl Registry {
         let registry_struct_ms = registry_struct_start.elapsed().as_millis();
 
         let base_start = std::time::Instant::now();
-        let mut tools_map = Self::base_tools(&skills);
+        let mut tools_map = Self::base_tools_for_working_dir(&skills, working_dir);
         let base_ms = base_start.elapsed().as_millis();
 
         // Per-session tools that need provider/registry references
@@ -742,6 +783,21 @@ impl Registry {
         registry
     }
 
+    /// Rebind the session's `swarm` tool to `working_dir` so `.rayu/swarm-prompt.md`
+    /// is resolved from the session workspace (subject to workspace trust) instead of
+    /// the daemon's process cwd.
+    pub(crate) fn refresh_swarm_tool_for_working_dir(&self, working_dir: Option<&std::path::Path>) {
+        if let Ok(mut tools) = self.tools.try_write()
+            && tools.contains_key("swarm")
+        {
+            Self::insert_tool(
+                &mut tools,
+                "swarm",
+                communicate::CommunicateTool::new_for_working_dir(working_dir),
+            );
+        }
+    }
+
     /// Get all tool definitions for the API
     pub async fn definitions(
         &self,
@@ -774,25 +830,62 @@ impl Registry {
         tools.keys().cloned().collect()
     }
 
-    /// Tool definitions a session may call, honoring its registered allow and
-    /// deny policy. Per-server MCP tools are always listed individually and
-    /// legacy `mcp_search`/`mcp_call` aliases stay hidden. Scripts may use
-    /// unified `mcp` discovery/calls or address server tools directly.
-    /// Used by `codemode`.
-    pub(crate) async fn definitions_for_session(&self, session_id: &str) -> Vec<ToolDefinition> {
-        let policy = session_tool_policy(session_id);
-        let allowed = policy.as_ref().and_then(|p| p.allowed_tools.clone());
-        let mut defs = self.definitions(allowed.as_ref()).await;
-        if let Some(policy) = policy.as_ref() {
-            defs.retain(|def| !self.tool_is_disabled(&policy.disabled_tools, &def.name));
+    /// Resolve built-ins and SDK overlays before applying provider exposure.
+    pub(crate) async fn session_inventory(
+        &self,
+        session_id: &str,
+        allowed: Option<&HashSet<String>>,
+        disabled: Option<&HashSet<String>>,
+        surface: SessionSelfDevSurface,
+        sdk: Option<&crate::protocol::SessionToolConfig>,
+    ) -> Vec<ToolDefinition> {
+        let sdk_enabled = sdk
+            .and_then(|config| config.enabled.as_ref())
+            .map(|names| names.iter().cloned().collect());
+        let mut defs = self.definitions(sdk_enabled.as_ref().or(allowed)).await;
+        if sdk_enabled.is_none()
+            && let Some(disabled) = disabled
+        {
+            defs.retain(|def| !self.tool_is_disabled(disabled, &def.name));
         }
-        let surface = policy
-            .as_ref()
-            .and_then(|p| p.selfdev_surface)
-            .unwrap_or(SessionSelfDevSurface::Normal);
         apply_selfdev_tool_surface(&mut defs, surface);
+        if let Some(config) = sdk {
+            if !crate::telegram_remote::is_remote(session_id) {
+                sdk::apply_definitions(config, &mut defs);
+            }
+            let disabled = config.disabled.iter().cloned().collect();
+            defs.retain(|def| !self.tool_is_disabled(&disabled, &def.name));
+        }
+        defs
+    }
+
+    /// Callable inventory for scripts and nested tool recovery. Per-server MCP
+    /// aliases are available here without provider-native deferred loading.
+    pub(crate) async fn definitions_for_session(&self, session_id: &str) -> Vec<ToolDefinition> {
+        let policy = registered_tool_policy(session_id);
+        let sdk = sdk::config(session_id);
+        let mut defs = self
+            .session_inventory(
+                session_id,
+                policy.as_ref().and_then(|p| p.allowed_tools.as_ref()),
+                policy.as_ref().map(|p| &p.disabled_tools),
+                policy
+                    .as_ref()
+                    .and_then(|p| p.selfdev_surface)
+                    .unwrap_or_default(),
+                sdk.as_ref(),
+            )
+            .await;
+        if crate::telegram_remote::is_remote(session_id) {
+            defs.retain(|def| crate::telegram_remote::remote_tool_allowed(&def.name));
+        }
         permission_gate::filter_tool_definitions(session_id, &mut defs);
-        defs.retain(|def| !is_fixed_mcp_tool(&def.name));
+        defs.retain(|def| {
+            !is_fixed_mcp_tool(&def.name)
+                || sdk
+                    .as_ref()
+                    .is_some_and(|config| config.custom.iter().any(|tool| tool.name == def.name))
+        });
         defs
     }
 
@@ -842,6 +935,7 @@ impl Registry {
         let resolve = |path: &str| ctx.resolve_path(std::path::Path::new(path));
         for key in [
             "file_path",
+            "notebook_path",
             "path",
             "target",
             "target_path",
@@ -1130,6 +1224,10 @@ impl Registry {
         }
     }
 
+    pub(crate) async fn has_tool(&self, session_id: &str, name: &str) -> bool {
+        sdk::custom(session_id, name) || self.tools.read().await.contains_key(name)
+    }
+
     /// Execute a tool by name
     pub async fn execute(&self, name: &str, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         self.execute_with_start(name, input, ctx, || {}).await
@@ -1165,6 +1263,21 @@ impl Registry {
             drop(tools);
             return crate::telegram_remote::media::send(input, &ctx).await;
         }
+        let tool: Arc<dyn Tool> = if is_custom {
+            Arc::new(sdk::CallbackTool(resolved_name.into()))
+        } else if let Some(tool) = tools.get(resolved_name) {
+            tool.clone()
+        } else {
+            drop(tools);
+            let available = self.definitions_for_session(&ctx.session_id).await;
+            let names: Vec<_> = available
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .filter(|name| *name != "batch")
+                .collect();
+            return Err(Self::unknown_tool(&ctx.session_id, name, &names));
+        };
+        drop(tools);
 
         if is_custom && let Some(config) = sdk::config(&ctx.session_id) {
             let disabled = config.disabled.into_iter().collect();
@@ -1207,37 +1320,13 @@ impl Registry {
         // Enforce session PermissionMode even on batch/codemode subcalls or direct
         // Registry::execute calls that bypass Agent::validate_tool_allowed.
         permission_gate::validate_mode_allows(&ctx.session_id, resolved_name)?;
-        let tool: Arc<dyn Tool> = if is_custom {
-            Arc::new(sdk::CallbackTool(resolved_name.into()))
-        } else {
-            match tools.get(resolved_name) {
-                Some(tool) => tool.clone(),
-                None => {
-                    // List available tools so the model can recover instead of
-                    // spiraling through hallucinated names like "ToolSearch" (#104).
-                    let mut available: Vec<&str> = tools.keys().map(|k| k.as_str()).collect();
-                    available.sort_unstable();
-                    let suggestions = Self::closest_tool_names(name, &available);
-                    let mut msg = format!("Unknown tool: {name}.");
-                    if !suggestions.is_empty() {
-                        msg.push_str(&format!(" Did you mean: {}?", suggestions.join(", ")));
-                    }
-                    msg.push_str(&format!(" Available tools: {}.", available.join(", ")));
-                    return Err(anyhow::anyhow!(msg));
-                }
-            }
-        };
-
-        // Drop the lock before executing
-        drop(tools);
 
         // Subcalls dispatched via batch/codemode (`ToolContext::for_subcall`) or direct
         // Registry invocations are not individually authorized by turn_streaming_mpsc, so
         // authorize them here against the active session PermissionMode (while avoiding
         // double-prompting on the exact top-level call already authorized by the turn,
         // even when a provider supplies a tool_call_id containing `:`).
-        if !telegram
-            && !permission_gate::is_already_authorized(&ctx.session_id, &ctx.tool_call_id)
+        if !telegram && !permission_gate::is_already_authorized(&ctx.session_id, &ctx.tool_call_id)
         {
             permission_gate::authorize_with_working_dir(
                 &ctx.session_id,
@@ -1252,8 +1341,14 @@ impl Registry {
             .working_dir
             .as_ref()
             .map(|dir| dir.display().to_string());
-        let approved_input = if telegram && resolved_name != rayucode_tool_types::questions::ASK_USER_QUESTION {
-            crate::telegram_remote::authorize_tool(resolved_name, &input, &ctx.session_id).await?;
+        let approved_input = if telegram && !ask_user_question::is_question(resolved_name) {
+            crate::telegram_remote::authorize_tool(
+                resolved_name,
+                &input,
+                &ctx.session_id,
+                ctx.working_dir.as_deref(),
+            )
+            .await?;
             Some(input.clone())
         } else {
             None
@@ -1303,7 +1398,13 @@ impl Registry {
             .as_ref()
             .is_some_and(|approved| approved != &input)
         {
-            crate::telegram_remote::authorize_tool(resolved_name, &input, &ctx.session_id).await?;
+            crate::telegram_remote::authorize_tool(
+                resolved_name,
+                &input,
+                &ctx.session_id,
+                ctx.working_dir.as_deref(),
+            )
+            .await?;
         }
 
         crate::logging::event_info(
@@ -1529,15 +1630,23 @@ impl Registry {
     /// Register a tool dynamically (for MCP tools, etc.)
     pub async fn register(&self, name: String, tool: Arc<dyn Tool>) {
         let mut tools = self.tools.write().await;
-        let is_mcp = tool.mcp_identity().is_some();
-        tools.insert(name, tool);
-        if is_mcp {
+        let is_mcp = name.starts_with("mcp__") || tool.mcp_identity().is_some();
+        let previous = tools.insert(name, tool);
+        if is_mcp || previous.is_some_and(|tool| tool.mcp_identity().is_some()) {
             self.record_mcp_surface(&tools);
         }
     }
 
+    pub(crate) fn mcp_revision(&self) -> u64 {
+        self.mcp_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+    }
+
     fn record_mcp_surface(&self, tools: &HashMap<String, Arc<dyn Tool>>) {
         let mut index = self.mcp_policy.write().unwrap_or_else(|e| e.into_inner());
+        index.revision = index.revision.wrapping_add(1);
         index.current.clear();
         for (alias, tool) in tools {
             if let Some((server, raw)) = tool.mcp_identity() {
@@ -1593,17 +1702,6 @@ impl Registry {
         self.policy_names(name)
             .iter()
             .any(|name| tool_name_is_disabled(disabled, name))
-    }
-
-    /// Original `(server, tool)` for a registered MCP alias. Aliases are
-    /// sanitized for providers, so they cannot be split back reliably.
-    pub(crate) fn mcp_identity_for_alias(&self, alias: &str) -> Option<(String, String)> {
-        self.mcp_policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .current
-            .get(alias)
-            .cloned()
     }
 
     /// Whether this exact configured server has registered tools. Dispatch
@@ -2100,7 +2198,12 @@ impl Registry {
     pub async fn unregister(&self, name: &str) -> Option<Arc<dyn Tool>> {
         let mut tools = self.tools.write().await;
         let removed = tools.remove(name);
-        self.record_mcp_surface(&tools);
+        if removed
+            .as_ref()
+            .is_some_and(|tool| name.starts_with("mcp__") || tool.mcp_identity().is_some())
+        {
+            self.record_mcp_surface(&tools);
+        }
         removed
     }
 
@@ -2138,7 +2241,8 @@ pub(crate) fn assess_tool_risk_tier(
     input: &Value,
     working_dir: Option<std::path::PathBuf>,
 ) -> &'static str {
-    let resolved = Registry::resolve_tool_name(tool_name.strip_prefix("functions.").unwrap_or(tool_name));
+    let resolved =
+        Registry::resolve_tool_name(tool_name.strip_prefix("functions.").unwrap_or(tool_name));
     if matches!(resolved, "bash" | "shell" | "run_command") {
         if let Some(command) = input.get("command").and_then(Value::as_str) {
             let risk_ctx = rayucode_command_risk::RiskContext::from_env(working_dir);
@@ -2169,10 +2273,27 @@ mod permission_mode_registry_tests {
 
     #[test]
     fn assess_tool_risk_tier_maps_command_risk_and_tool_classes() {
-        assert_eq!(assess_tool_risk_tier("read", &json!({"path": "a.rs"}), None), "safe");
+        assert_eq!(
+            assess_tool_risk_tier("read", &json!({"path": "a.rs"}), None),
+            "safe"
+        );
         assert_eq!(assess_tool_risk_tier("swarm", &json!({}), None), "safe");
-        assert_eq!(assess_tool_risk_tier("edit", &json!({"file_path": "a.rs"}), None), "bounded");
-        assert_eq!(assess_tool_risk_tier("write", &json!({"file_path": "a.rs"}), None), "bounded");
+        assert_eq!(
+            assess_tool_risk_tier("edit", &json!({"file_path": "a.rs"}), None),
+            "bounded"
+        );
+        assert_eq!(
+            assess_tool_risk_tier("write", &json!({"file_path": "a.rs"}), None),
+            "bounded"
+        );
+        assert_eq!(
+            assess_tool_risk_tier(
+                "notebook_edit",
+                &json!({"notebook_path": "a.ipynb", "cell_id": "cell-0", "new_source": "x = 1"}),
+                None
+            ),
+            "bounded"
+        );
         assert_eq!(
             assess_tool_risk_tier("bash", &json!({"command": "ls -la"}), None),
             "safe"
@@ -2200,19 +2321,22 @@ mod permission_mode_registry_tests {
             .register("bash".into(), Arc::new(bash::BashTool::new()))
             .await;
         registry
-            .register("swarm".into(), Arc::new(communicate::CommunicateTool::new()))
+            .register(
+                "swarm".into(),
+                Arc::new(communicate::CommunicateTool::new()),
+            )
             .await;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let conn = Arc::new(permission_gate::PermissionConnection::new(tx));
 
-        // Plan mode hides and blocks write/bash even via Registry::execute.
+        // Plan mode hides and blocks write/bash/swarm even via Registry::execute.
         conn.set_mode(PermissionMode::Plan);
         permission_gate::scope("s-plan", Some(conn.clone()), async {
             let defs = registry.definitions_for_session("s-plan").await;
             let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
             assert!(names.contains(&"read"));
-            assert!(names.contains(&"swarm"));
+            assert!(!names.contains(&"swarm"));
             assert!(!names.contains(&"write"));
             assert!(!names.contains(&"bash"));
 
@@ -2226,10 +2350,20 @@ mod permission_mode_registry_tests {
                 execution_mode: ToolExecutionMode::AgentTurn,
             };
             let err = registry
-                .execute("bash", json!({"command": "echo hi", "intent": "test"}), ctx)
+                .execute(
+                    "bash",
+                    json!({"command": "echo hi", "intent": "test"}),
+                    ctx.clone(),
+                )
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("Blocked by Plan mode"));
+
+            let swarm_err = registry
+                .execute("swarm", json!({"action": "spawn", "prompt": "hi"}), ctx)
+                .await
+                .unwrap_err();
+            assert!(swarm_err.to_string().contains("Blocked by Plan mode"));
         })
         .await;
 
@@ -2246,7 +2380,11 @@ mod permission_mode_registry_tests {
                 execution_mode: ToolExecutionMode::AgentTurn,
             };
             let err = registry
-                .execute("write", json!({"file_path": "a.txt", "content": "x", "intent": "write"}), ctx)
+                .execute(
+                    "write",
+                    json!({"file_path": "a.txt", "content": "x", "intent": "write"}),
+                    ctx,
+                )
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("Blocked by Orchestrator mode"));
@@ -2295,7 +2433,8 @@ mod permission_mode_registry_tests {
     }
 
     #[tokio::test]
-    async fn batch_and_codemode_subcalls_enforce_permissions_across_spawns_without_colon_double_prompt() {
+    async fn batch_and_codemode_subcalls_enforce_permissions_across_spawns_without_colon_double_prompt()
+     {
         let registry = Registry::empty();
         registry
             .register("read".into(), Arc::new(read::ReadTool::new()))
@@ -2305,7 +2444,10 @@ mod permission_mode_registry_tests {
             .await;
         let weak = registry.downgrade();
         registry
-            .register("batch".into(), Arc::new(batch::BatchTool::new(weak.clone())))
+            .register(
+                "batch".into(),
+                Arc::new(batch::BatchTool::new(weak.clone())),
+            )
             .await;
         registry
             .register(
@@ -2460,6 +2602,101 @@ mod permission_mode_registry_tests {
                 "expected Denied by user in codemode output, got: {rendered}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn batch_is_visible_in_plan_and_ask_prompts_only_for_its_subcall() {
+        let registry = Registry::empty();
+        registry
+            .register("read".into(), Arc::new(read::ReadTool::new()))
+            .await;
+        registry
+            .register("bash".into(), Arc::new(bash::BashTool::new()))
+            .await;
+        let weak = registry.downgrade();
+        registry
+            .register("batch".into(), Arc::new(batch::BatchTool::new(weak)))
+            .await;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn = Arc::new(permission_gate::PermissionConnection::new(tx));
+
+        // Plan: batch stays available for read-only fan-out, while a bash
+        // subcall inside it is still blocked.
+        conn.set_mode(PermissionMode::Plan);
+        let ctx = |id: &str| ToolContext {
+            session_id: "s-batch".into(),
+            message_id: "m1".into(),
+            tool_call_id: id.into(),
+            working_dir: None,
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: ToolExecutionMode::AgentTurn,
+        };
+        permission_gate::scope("s-batch", Some(conn.clone()), async {
+            let defs = registry.definitions_for_session("s-batch").await;
+            assert!(defs.iter().any(|d| d.name == "batch"));
+            let out = registry
+                .execute(
+                    "batch",
+                    json!({
+                        "intent": "plan batch",
+                        "tool_calls": [{
+                            "tool": "bash",
+                            "intent": "blocked",
+                            "parameters": {"command": "echo hi", "intent": "blocked"}
+                        }]
+                    }),
+                    ctx("plan-batch"),
+                )
+                .await
+                .unwrap();
+            assert!(
+                out.output.contains("Blocked by Plan mode"),
+                "expected Plan block inside batch, got: {}",
+                out.output
+            );
+        })
+        .await;
+        assert!(rx.try_recv().is_err(), "Plan mode must never prompt");
+
+        // Ask: an un-pre-authorized batch call must not prompt for the
+        // wrapper itself, only for its bash subcall.
+        conn.set_mode(PermissionMode::Default);
+        let reg_clone = registry.clone();
+        let conn_clone = conn.clone();
+        let worker = tokio::spawn(async move {
+            permission_gate::scope("s-batch", Some(conn_clone), async move {
+                reg_clone
+                    .execute(
+                        "batch",
+                        json!({
+                            "intent": "ask batch",
+                            "tool_calls": [{
+                                "tool": "bash",
+                                "intent": "sub",
+                                "parameters": {"command": "echo hi", "intent": "sub"}
+                            }]
+                        }),
+                        ctx("ask-batch"),
+                    )
+                    .await
+            })
+            .await
+        });
+        let Some(ServerEvent::PermissionRequest {
+            request_id,
+            tool_name,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected one PermissionRequest");
+        };
+        assert_eq!(tool_name, "bash", "the wrapper must not be prompted");
+        conn.respond("s-batch", &request_id, PermissionDecision::Deny)
+            .unwrap();
+        worker.await.unwrap().unwrap();
+        assert!(rx.try_recv().is_err(), "exactly one prompt expected");
     }
 }
 

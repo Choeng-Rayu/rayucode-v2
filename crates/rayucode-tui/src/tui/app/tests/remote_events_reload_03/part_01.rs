@@ -515,6 +515,90 @@ fn test_handle_server_event_history_after_reload_reports_no_continuation_needed(
 }
 
 #[test]
+fn test_handle_server_event_history_adopts_fallback_fresh_session_after_reload() {
+    for via_resume_arg in [true, false] {
+        let mut app = create_test_app();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+        if via_resume_arg {
+            app.resume_session_id = Some("ses_unsaved_before_reload".to_string());
+        } else {
+            app.pending_reload_session_id = Some("ses_unsaved_before_reload".to_string());
+        }
+        app.pending_reload_reconnect_status = Some(PendingReloadReconnectStatus::AwaitingHistory {
+            session_id: Some("ses_unsaved_before_reload".to_string()),
+        });
+
+        app.handle_server_event(
+            crate::protocol::ServerEvent::History {
+                messages_base_count: None,
+                images_unchanged: false,
+                id: 1,
+                session_id: "ses_fresh_fallback".to_string(),
+                messages: vec![],
+                images: vec![],
+                provider_name: Some("claude".to_string()),
+                provider_model: Some("claude-sonnet-4-20250514".to_string()),
+                subagent_model: None,
+                agent_model_overrides: Default::default(),
+                autoreview_enabled: None,
+                autojudge_enabled: None,
+                available_models: vec![],
+                available_model_routes: vec![],
+                mcp_servers: vec![],
+                skills: vec![],
+                total_tokens: None,
+                token_usage_totals: None,
+                all_sessions: vec![],
+                client_count: None,
+                is_canary: None,
+                server_version: Some(rayucode_build_meta::version().to_string()),
+                server_name: Some("server".to_string()),
+                server_icon: None,
+                server_has_update: Some(false),
+                was_interrupted: Some(false),
+                reload_recovery: None,
+                connection_type: None,
+                status_detail: None,
+                upstream_provider: None,
+                provider_oauth_email: None,
+                provider_oauth_account_label: None,
+                resolved_credential: None,
+                reasoning_effort: None,
+                service_tier: None,
+                available_service_tiers: None,
+                compaction_mode: crate::config::CompactionMode::Reactive,
+                activity: None,
+                side_panel: crate::side_panel::SidePanelSnapshot::default(),
+                applets: Default::default(),
+                file_changes: None,
+            },
+            &mut remote,
+        );
+
+        assert!(
+            remote.has_loaded_history(),
+            "via_resume_arg={via_resume_arg}"
+        );
+        assert_eq!(app.remote_session_id.as_deref(), Some("ses_fresh_fallback"));
+        assert!(app.pending_reload_session_id.is_none());
+        assert!(
+            app.pending_reload_reconnect_status.is_none(),
+            "fallback History must consume pending_reload_reconnect_status (via_resume_arg={via_resume_arg})"
+        );
+        assert!(
+            app.display_messages().iter().any(|m| {
+                m.role == "system"
+                    && m.content
+                        .contains("Reload complete - attached to a fresh session.")
+            }),
+            "expected fresh-session reload message (via_resume_arg={via_resume_arg})"
+        );
+    }
+}
+
+#[test]
 fn test_finalize_reload_reconnect_marker_only_does_not_queue_selfdev_continuation() {
     let mut app = create_test_app();
     app.reload_info

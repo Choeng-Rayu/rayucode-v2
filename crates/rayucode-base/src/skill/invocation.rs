@@ -61,6 +61,7 @@ mod tests {
                     allowed_tools: None,
                     content: "content".to_string(),
                     path: PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+                    activation: crate::skill::SkillActivation::default(),
                     search_text: std::sync::OnceLock::from(build_skill_search_text(
                         name,
                         "Test skill",

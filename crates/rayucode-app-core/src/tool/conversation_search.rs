@@ -101,9 +101,11 @@ impl Tool for ConversationSearchTool {
                 Some(messages) => manager.stats_with(messages),
                 None => manager.stats(),
             };
-            let total_turns = session_messages.as_ref().map_or(stats.total_turns, |messages| {
-                stats.total_turns.max(messages.len())
-            });
+            let total_turns = session_messages
+                .as_ref()
+                .map_or(stats.total_turns, |messages| {
+                    stats.total_turns.max(messages.len())
+                });
             output.push_str(&format!(
                 "## Conversation Stats\n\n\
                  - Total turns: {}\n\

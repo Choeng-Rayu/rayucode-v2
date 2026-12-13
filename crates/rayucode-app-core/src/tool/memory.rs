@@ -96,7 +96,7 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
-        "Manage memory."
+        "Store or recall durable cross-session memory (`remember`, `recall`, `search`, `list`, `forget`, `tag`, `link`, `related`). Save only durable user preferences, corrections, or non-obvious external references; do not store transient task status or facts already recorded in the repository. Check existing memories before adding duplicates."
     }
 
     fn parameters_schema(&self) -> Value {

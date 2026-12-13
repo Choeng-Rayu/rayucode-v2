@@ -341,9 +341,11 @@ mod tests {
             provider: "test".into(),
             api_method: "test".into(),
             available: true,
+            presentation: None,
             detail: "x".repeat(MAX_LIVE_BYTES),
             usage: None,
             cheapness: None,
+            access: None,
         }];
         let catalog = Catalog::new(full);
         assert!(catalog.encoded_len > MAX_LIVE_BYTES);

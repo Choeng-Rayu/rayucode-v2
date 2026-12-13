@@ -5,15 +5,16 @@
 
 pub use rayucode_config_types::{
     AgentProfile, AgentsConfig, AmbientConfig, AuthConfig, AutoJudgeConfig, AutoReviewConfig,
-    CompactionConfig, CompactionMode, CrossProviderFailoverMode, CustomWebSearchConfig,
-    CustomWebSearchMethod, DiagramDisplayMode, DiagramPanePosition, DiffDisplayMode, DisplayConfig,
-    FeatureConfig, GatewayConfig, HookCommands, HooksConfig, KeybindingsConfig, LatexRenderingMode,
-    LaunchHotkeyEntry, LaunchHotkeysConfig, MarkdownSpacingMode, MenubarConfig, NamedProviderAuth,
-    NamedProviderConfig, NamedProviderModelConfig, NamedProviderType, NativeScrollbarConfig,
-    NotificationsConfig, PowerConfig, ProviderConfig, ReasoningDisplayMode, ResumeOpenElsewhere,
-    ResumeTimeMode, SafetyConfig, SessionConfig, SessionPickerResumeAction, SponsorsConfig,
-    SwarmSpawnMode, SwarmStripLayout, TerminalConfig, UpdateChannel, WebSearchConfig,
-    WebSearchEngine, find_agent_profile, merge_agent_profiles,
+    ClaudeBridgeConfig, CompactionConfig, CompactionMode, CrossProviderFailoverMode,
+    CustomWebSearchConfig, CustomWebSearchMethod, DiagramDisplayMode, DiagramPanePosition,
+    DiffDisplayMode, DisplayConfig, FeatureConfig, GatewayConfig, HookCommands, HooksConfig,
+    KeybindingsConfig, LatexRenderingMode, LaunchHotkeyEntry, LaunchHotkeysConfig,
+    MarkdownSpacingMode, MenubarConfig, NamedProviderAuth, NamedProviderConfig,
+    NamedProviderModelConfig, NamedProviderType, NativeScrollbarConfig, NotificationsConfig,
+    PowerConfig, ProjectPromptTrustMode, ProviderConfig, ReasoningDisplayMode, ResumeOpenElsewhere,
+    ResumeTimeMode, SafetyConfig, SecurityConfig, SessionConfig, SessionPickerResumeAction,
+    SponsorsConfig, SwarmSpawnMode, SwarmStripLayout, TerminalConfig, UpdateChannel,
+    WebSearchConfig, WebSearchEngine, find_agent_profile, merge_agent_profiles,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -192,6 +193,9 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "RAYU_SPEED_INCREASE_KEY",
     "RAYU_EMAIL_REPLY_ENABLED",
     "RAYU_EMAIL_TO",
+    "RAYU_CLAUDE_BRIDGE_DESKTOP_PORT",
+    "RAYU_CLAUDE_BRIDGE_ENABLED",
+    "RAYU_CLAUDE_BRIDGE_PORT",
     "RAYU_FOCUS_HOOK",
     "RAYU_GATEWAY_BIND_ADDR",
     "RAYU_GATEWAY_ENABLED",
@@ -204,10 +208,14 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "RAYU_HOOK_POST_TOOL",
     "RAYU_HOOK_POST_TOOL_FEEDBACK",
     "RAYU_HOOK_POST_TOOL_FEEDBACK_TIMEOUT_MS",
+    "RAYU_HOOK_CONTEXT_TIMEOUT_MS",
+    "RAYU_SKILLS_AUTO_ACTIVATE",
     "RAYU_HOOK_SESSION_END",
     "RAYU_HOOK_SESSION_START",
+    "RAYU_HOOK_SESSION_START_CONTEXT",
     "RAYU_HOOK_TURN_END",
     "RAYU_HOOK_TURN_START",
+    "RAYU_HOOK_TURN_START_CONTEXT",
     "RAYU_IDLE_ANIMATION",
     "RAYU_IMAP_HOST",
     "RAYU_INFO_WIDGET_TOGGLE_KEY",
@@ -256,11 +264,13 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "RAYU_OPENAI_SERVICE_TIER",
     "RAYU_OPENAI_TRANSPORT",
     "RAYU_ANTHROPIC_REASONING_EFFORT",
+    "RAYU_AUTO_BACKGROUND_TIMEOUT_MS",
     "RAYU_PRESERVE_REASONING_CONTEXT",
     "RAYU_PERFORMANCE",
     "RAYU_PIN_IMAGES",
     "RAYU_PIN_TODOS",
     "RAYU_PREVENT_SLEEP_WHILE_STREAMING",
+    "RAYU_PROJECT_PROMPT_TRUST",
     "RAYU_PROVIDER",
     "RAYU_PROMPT_ENTRY_ANIMATION",
     "RAYU_QUEUE_MODE",
@@ -291,6 +301,7 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "RAYU_MCP_TOOLS_TOKEN_THRESHOLD",
     "RAYU_CODEMODE",
     "RAYU_RETRY_BACKOFF_CAP_SECS",
+    "RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE",
     "RAYU_SWARM_ENABLED",
     "RAYU_SWARM_EFFORT",
     "RAYU_SWARM_ROOT_EFFORT",
@@ -630,6 +641,48 @@ impl Default for CloudConfig {
 }
 
 #[cfg(test)]
+mod claude_bridge_config_tests {
+    use super::*;
+
+    #[test]
+    fn claude_bridge_defaults_and_overrides() {
+        let defaults: Config = toml::from_str("").unwrap();
+        assert!(defaults.claude_bridge.enabled);
+        assert_eq!(defaults.claude_bridge.port, 7644);
+        assert_eq!(defaults.claude_bridge.desktop_port, 7645);
+        assert!(defaults.claude_bridge.desktop_routes.is_empty());
+
+        let overridden: Config = toml::from_str(
+            r#"
+[claude_bridge]
+enabled = false
+port = 8644
+desktop_port = 8645
+desktop_routes = { "claude-sonnet-5" = "rayu-fast" }
+"#,
+        )
+        .unwrap();
+        assert!(!overridden.claude_bridge.enabled);
+        assert_eq!(overridden.claude_bridge.port, 8644);
+        assert_eq!(overridden.claude_bridge.desktop_port, 8645);
+        assert_eq!(
+            overridden
+                .claude_bridge
+                .desktop_routes
+                .get("claude-sonnet-5")
+                .map(String::as_str),
+            Some("rayu-fast")
+        );
+
+        // Round-trips through a config save without losing the bridge section.
+        let encoded = toml::to_string(&overridden).unwrap();
+        let restored: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(restored.claude_bridge.port, 8644);
+        assert_eq!(restored.claude_bridge.desktop_routes.len(), 1);
+    }
+}
+
+#[cfg(test)]
 mod cloud_config_tests {
     use super::*;
 
@@ -657,6 +710,9 @@ pub struct Config {
 
     /// Daemon behavior for autonomous wake requests.
     pub server: ServerConfig,
+
+    /// Workspace trust & repository prompt override security policy.
+    pub security: SecurityConfig,
 
     /// Keybinding configuration
     pub keybindings: KeybindingsConfig,
@@ -718,6 +774,9 @@ pub struct Config {
     /// WebSocket gateway configuration (for iOS/web clients)
     pub gateway: GatewayConfig,
 
+    /// Loopback Claude Code / Claude Desktop bridge served by the daemon
+    pub claude_bridge: ClaudeBridgeConfig,
+
     /// Compaction configuration
     pub compaction: CompactionConfig,
 
@@ -753,12 +812,60 @@ pub struct Config {
 }
 
 /// Skill management configuration (`[skills]` in `~/.rayu/config.toml`).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkillsConfig {
     /// Skill names explicitly disabled by the user (case-insensitive).
     #[serde(default)]
     pub disabled: Vec<String>,
+    /// Engine-side skill auto-activation from the user's message:
+    /// `"on"` activates the matched skill, `"suggest"` (default) only tells
+    /// the model which skill fits, `"off"` disables matching.
+    /// Env override: RAYU_SKILLS_AUTO_ACTIVATE.
+    pub auto_activate: SkillAutoActivateMode,
+    /// Also auto-activate in swarm worker / child sessions (default: false;
+    /// workers get a focused task from their coordinator).
+    pub auto_activate_workers: bool,
+    /// Minimum match score before a skill is chosen (default: 3.0).
+    pub auto_activate_min_score: f32,
+    /// The winner must beat the runner-up by this factor (default: 1.5).
+    pub auto_activate_margin: f32,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            disabled: Vec::new(),
+            auto_activate: SkillAutoActivateMode::default(),
+            auto_activate_workers: false,
+            auto_activate_min_score: 3.0,
+            auto_activate_margin: 1.5,
+        }
+    }
+}
+
+/// How the engine acts on a skill matched from the user's message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillAutoActivateMode {
+    /// Never match skills automatically.
+    Off,
+    /// Inject a one-line hint naming the matched skill; the model decides.
+    #[default]
+    Suggest,
+    /// Activate the matched skill (inject its body as the Active Skill).
+    On,
+}
+
+impl SkillAutoActivateMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "0" | "none" => Some(Self::Off),
+            "suggest" | "hint" => Some(Self::Suggest),
+            "on" | "true" | "1" | "auto" => Some(Self::On),
+            _ => None,
+        }
+    }
 }
 
 impl SkillsConfig {
@@ -863,7 +970,7 @@ pub struct ToolConfig {
     pub browser_handoff: bool,
     /// Foreground time before automatic tool handoff, in milliseconds. Zero disables it.
     pub auto_background_timeout_ms: u64,
-    /// Tool profile: "full" (default), "acp", "minimal"/"lite", or "none".
+    /// Tool profile: "full" (default), "coding", "acp", "minimal"/"lite", or "none".
     pub profile: String,
     /// Explicit allow-list. When set, only these tools are exposed.
     /// Use "*" or "all" to expose all tools without an allow-list.
@@ -893,7 +1000,7 @@ impl Default for ToolConfig {
     fn default() -> Self {
         Self {
             browser_handoff: false,
-            auto_background_timeout_ms: 3_000,
+            auto_background_timeout_ms: 30_000,
             profile: String::new(),
             enabled: Vec::new(),
             disabled: Vec::new(),
@@ -958,6 +1065,34 @@ impl ToolConfig {
         } else if self.disable_base_tools || matches!(profile.as_str(), "none" | "off" | "disabled")
         {
             Some(HashSet::new())
+        } else if matches!(profile.as_str(), "coding") {
+            Some(
+                [
+                    "bash",
+                    "read",
+                    "write",
+                    "edit",
+                    "apply_patch",
+                    "notebook_edit",
+                    "agentgrep",
+                    "todo",
+                    "batch",
+                    "bg",
+                    "codemode",
+                    "webfetch",
+                    "websearch",
+                    "skill_manage",
+                    "memory",
+                    "conversation_search",
+                    "session_search",
+                    "mcp",
+                    "swarm",
+                    "ask_user_question",
+                ]
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect(),
+            )
         } else if matches!(profile.as_str(), "acp") {
             Some(
                 [
@@ -966,8 +1101,8 @@ impl ToolConfig {
                     "write",
                     "edit",
                     "apply_patch",
+                    "notebook_edit",
                     "agentgrep",
-                    "ls",
                     "batch",
                     "mcp",
                 ]
@@ -977,18 +1112,10 @@ impl ToolConfig {
             )
         } else if matches!(profile.as_str(), "minimal" | "lite" | "small") {
             Some(
-                [
-                    "bash",
-                    "read",
-                    "write",
-                    "edit",
-                    "apply_patch",
-                    "agentgrep",
-                    "ls",
-                ]
-                .into_iter()
-                .map(|name| name.to_string())
-                .collect(),
+                ["bash", "read", "write", "edit", "apply_patch", "agentgrep"]
+                    .into_iter()
+                    .map(|name| name.to_string())
+                    .collect(),
             )
         } else {
             None

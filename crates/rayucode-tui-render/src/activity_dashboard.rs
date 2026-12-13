@@ -197,9 +197,16 @@ pub struct ActivityDashboardRow {
 /// Inline 1-line prompt that replaces the bottom action bar during interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DashboardInlinePrompt {
-    Filter { query: String },
-    Dm { target_label: String, buffer: String },
-    ConfirmStop { label: String },
+    Filter {
+        query: String,
+    },
+    Dm {
+        target_label: String,
+        buffer: String,
+    },
+    ConfirmStop {
+        label: String,
+    },
 }
 
 /// Pure view model passed by `rayucode-tui` into [`render_activity_dashboard`].
@@ -480,11 +487,7 @@ fn build_split_rule(width: usize, split_col: usize, junction: char) -> Line<'sta
 /// Place `left` on the left and `right` right-aligned within `width` display
 /// cells, truncating `left` with `…` before dropping `right`, and strictly
 /// guaranteeing final width `<= width`.
-fn align_left_and_right(
-    left: Line<'static>,
-    right: Line<'static>,
-    width: usize,
-) -> Line<'static> {
+fn align_left_and_right(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {
     if width == 0 {
         return Line::from("");
     }
@@ -792,7 +795,11 @@ fn render_tree_pane(buf: &mut Buffer, area: Rect, vm: &ActivityDashboardViewMode
     scroll
 }
 
-fn member_row_glyph(member: &SwarmMemberStatus, is_attention: bool, is_failed: bool) -> (&'static str, Color) {
+fn member_row_glyph(
+    member: &SwarmMemberStatus,
+    is_attention: bool,
+    is_failed: bool,
+) -> (&'static str, Color) {
     if is_failed {
         return ("✗", error_color());
     }
@@ -918,18 +925,19 @@ fn build_tree_row_line(
                 } else {
                     dim_color()
                 };
-                left_spans.push(Span::styled(" · ", apply_bg(Style::default().fg(dim_color()))));
+                left_spans.push(Span::styled(
+                    " · ",
+                    apply_bg(Style::default().fg(dim_color())),
+                ));
                 left_spans.push(Span::styled(
                     formatted.summary,
-                    apply_bg(
-                        Style::default()
-                            .fg(summary_fg)
-                            .add_modifier(if formatted.is_attention {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
-                    ),
+                    apply_bg(Style::default().fg(summary_fg).add_modifier(
+                        if formatted.is_attention {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        },
+                    )),
                 ));
             }
 
@@ -1001,7 +1009,10 @@ fn build_tree_row_line(
                 ),
             ];
             if !formatted.summary.is_empty() {
-                left_spans.push(Span::styled(" · ", apply_bg(Style::default().fg(dim_color()))));
+                left_spans.push(Span::styled(
+                    " · ",
+                    apply_bg(Style::default().fg(dim_color())),
+                ));
                 left_spans.push(Span::styled(
                     formatted.summary,
                     apply_bg(Style::default().fg(if formatted.is_failed {
@@ -1098,7 +1109,10 @@ fn build_tree_row_line(
                 ),
             ];
             if !detail.is_empty() {
-                left_spans.push(Span::styled(" · ", apply_bg(Style::default().fg(dim_color()))));
+                left_spans.push(Span::styled(
+                    " · ",
+                    apply_bg(Style::default().fg(dim_color())),
+                ));
                 left_spans.push(Span::styled(
                     detail,
                     apply_bg(Style::default().fg(if item.stalled {
@@ -1179,7 +1193,10 @@ fn build_tree_row_line(
                 ),
             ];
             if !detail_parts.is_empty() {
-                left_spans.push(Span::styled(" · ", apply_bg(Style::default().fg(dim_color()))));
+                left_spans.push(Span::styled(
+                    " · ",
+                    apply_bg(Style::default().fg(dim_color())),
+                ));
                 left_spans.push(Span::styled(
                     detail_parts.join(" · "),
                     apply_bg(Style::default().fg(dim_color())),
@@ -1322,14 +1339,16 @@ fn render_peek_pane(
         .filter(|s| !s.is_empty());
     let tps = peek
         .tokens_per_sec
-        .or_else(|| peek.live_status.as_ref().and_then(SwarmLiveStatus::tokens_per_sec))
+        .or_else(|| {
+            peek.live_status
+                .as_ref()
+                .and_then(SwarmLiveStatus::tokens_per_sec)
+        })
         .filter(|t| *t >= 0.1);
 
     if model.is_some() || provider.is_some() || tps.is_some() {
-        let mut model_spans: Vec<Span<'static>> = vec![Span::styled(
-            "Model: ",
-            Style::default().fg(dim_color()),
-        )];
+        let mut model_spans: Vec<Span<'static>> =
+            vec![Span::styled("Model: ", Style::default().fg(dim_color()))];
         match (model, provider) {
             (Some(m), Some(p)) => {
                 model_spans.push(Span::styled(m, Style::default().fg(rgb(215, 215, 225))));
@@ -1623,11 +1642,7 @@ fn render_peek_pane(
     (tail_height, wrapped_lines.len())
 }
 
-fn build_attention_banner_line(
-    attn: &AgentAttention,
-    fg: Color,
-    width: usize,
-) -> Line<'static> {
+fn build_attention_banner_line(attn: &AgentAttention, fg: Color, width: usize) -> Line<'static> {
     let summary = sanitize_single_line(&attn.summary);
     let label = attention_banner_label(attn.kind);
     let body = if summary.is_empty() {

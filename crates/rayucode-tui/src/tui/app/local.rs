@@ -135,6 +135,8 @@ pub(super) fn handle_tick(app: &mut App) -> bool {
     needs_redraw |= app.prune_irrelevant_background_tasks();
     needs_redraw |= app.refresh_side_panel_linked_content_if_due();
     needs_redraw |= app.poll_model_picker_load();
+    needs_redraw |= app.poll_model_access_dialog_local();
+    needs_redraw |= app.poll_pop_messages();
     needs_redraw |= app.poll_session_picker_load();
     needs_redraw |= app.poll_session_picker_presence();
     needs_redraw |= app.poll_session_picker_search_submission();
@@ -181,9 +183,15 @@ pub(super) fn handle_terminal_event(
 ) -> Result<bool> {
     crate::logging::watchdog::beat("tui.terminal_event");
     let mut needs_redraw = apply_terminal_event(app, terminal, event)?;
-    const MAX_DRAINED_EVENTS_PER_WAKE: usize = 32;
-    for _ in 0..MAX_DRAINED_EVENTS_PER_WAKE {
+    let mut drained_budget = 0usize;
+    for _ in 0..crate::tui::terminal_events::MAX_RAW_DRAIN_READS_PER_WAKE {
+        if drained_budget >= crate::tui::terminal_events::MAX_DRAINED_EVENTS_PER_WAKE {
+            break;
+        }
         if let Ok(Some(event)) = crate::tui::terminal_events::try_read() {
+            if crate::tui::terminal_events::counts_toward_drain_budget(&event) {
+                drained_budget += 1;
+            }
             needs_redraw |= apply_terminal_event(app, terminal, Some(Ok(event)))?;
         } else {
             break;
@@ -242,6 +250,18 @@ pub(super) fn handle_bus_event(
         }
         Ok(BusEvent::LoginCompleted(login)) => {
             app.handle_login_completed(login);
+            true
+        }
+        Ok(BusEvent::AuthInvalidated { provider }) => {
+            crate::auth::AuthStatus::invalidate_cache();
+            app.invalidate_model_picker_cache();
+            app.provider.on_auth_changed();
+            if provider
+                .as_deref()
+                .is_none_or(|p| p.eq_ignore_ascii_case("rayu"))
+            {
+                app.refresh_pop_messages_on_auth_change();
+            }
             true
         }
         Ok(BusEvent::OnboardingModelValidated(result)) => {

@@ -7,6 +7,7 @@ import type {
 const ACTIVE_TURN_EVENTS = new Set([
   "turn_start",
   "message_accepted",
+  "peer_user_message",
   "soft_interrupt_injected",
   "text_delta",
   "reasoning_delta",
@@ -69,12 +70,14 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
   private readonly sessionClients = new Map<string, TClient>();
   private readonly clientToSessions = new Map<TClient, Set<string>>();
   private readonly boundClients = new WeakSet<TClient>();
+  private readonly claimingClients = new WeakSet<TClient>();
   private readonly activeTurnSessions = new Set<string>();
   private readonly pendingPermissionSessions = new Set<string>();
   private pinnedClients = new Set<TClient>();
   private primaryControlClient: TClient | null = null;
   private focusedSessionId: string | null = null;
   private operationTail: Promise<unknown> = Promise.resolve();
+  private readonly sessionOperationTails = new Map<string, Promise<unknown>>();
 
   constructor(options: SessionSocketPoolOptions<TClient>) {
     this.maxIdleClients = Math.max(1, options.maxIdleClients ?? 6);
@@ -94,6 +97,30 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
   runSerialized<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.operationTail.then(fn, fn);
     this.operationTail = next.catch(() => {});
+    return next;
+  }
+
+  /**
+   * Serialize operations scoped to a single session without head-of-line
+   * blocking independent sessions that use their own pooled sockets.
+   */
+  runSerializedForSession<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const key = sessionId.trim();
+    if (!key) {
+      return this.runSerialized(fn);
+    }
+    const prev = this.sessionOperationTails.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionOperationTails.set(key, settled);
+    void settled.finally(() => {
+      if (this.sessionOperationTails.get(key) === settled) {
+        this.sessionOperationTails.delete(key);
+      }
+    });
     return next;
   }
 
@@ -248,6 +275,7 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
     client.once("close", () => {
       const boundSessions = this.getBoundSessionIds(client);
       this.clientToSessions.delete(client);
+      this.claimingClients.delete(client);
       this.pinnedClients.delete(client);
       if (this.primaryControlClient === client) {
         this.primaryControlClient = null;
@@ -345,6 +373,7 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
 
   register(sessionId: string, client: TClient): void {
     if (!sessionId) return;
+    this.claimingClients.delete(client);
     this.bindListeners(client);
 
     const prevClient = this.sessionClients.get(sessionId);
@@ -382,7 +411,12 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
       return { client: pooled, reused: true };
     }
 
-    if (reuseCandidate && !this.isClientBound(reuseCandidate)) {
+    if (
+      reuseCandidate &&
+      !this.isClientBound(reuseCandidate) &&
+      !this.claimingClients.has(reuseCandidate)
+    ) {
+      this.claimingClients.add(reuseCandidate);
       this.bindListeners(reuseCandidate);
       return { client: reuseCandidate, reused: false };
     }
@@ -396,6 +430,46 @@ export class SessionSocketPool<TClient extends SessionClientLike> {
     const fresh = await this.dialClient();
     this.bindListeners(fresh);
     return fresh;
+  }
+
+  /**
+   * Explicitly evict an idle pooled socket for `sessionId` (for example after
+   * re-importing/re-syncing an external session on disk so the next attach
+   * reloads fresh history from the engine).
+   *
+   * Protected sessions (active turn or pending permission) are never evicted.
+   */
+  evictSession(sessionId: string): boolean {
+    if (!sessionId) return false;
+    const client = this.sessionClients.get(sessionId);
+    if (!client) return false;
+    if (
+      this.activeTurnSessions.has(sessionId) ||
+      this.pendingPermissionSessions.has(sessionId)
+    ) {
+      return false;
+    }
+
+    this.sessionClients.delete(sessionId);
+    const boundSet = this.clientToSessions.get(client);
+    boundSet?.delete(sessionId);
+    const remainingBound = boundSet?.size ?? 0;
+    if (remainingBound === 0) {
+      this.clientToSessions.delete(client);
+    }
+
+    if (this.focusedSessionId === sessionId) {
+      this.focusedSessionId = null;
+    }
+
+    this.onClientEvicted?.(sessionId, client);
+
+    if (remainingBound === 0 && !this.pinnedClients.has(client)) {
+      this.closeClientSafely(client, sessionId);
+    } else if (typeof client.detachSession === "function") {
+      void client.detachSession(sessionId).catch(() => {});
+    }
+    return true;
   }
 
   evictOverflowIdleClients(protectedSessionId?: string): void {

@@ -51,6 +51,7 @@ pub(crate) fn load_commit_log(dir: Option<&std::path::Path>) -> CommitLogOverlay
         if let Some(dir) = dir {
             cmd.current_dir(dir);
         }
+        crate::platform::apply_no_console_window(&mut cmd);
         cmd.args(args).output()
     };
 

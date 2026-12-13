@@ -180,7 +180,11 @@ pub(super) fn acp_mcp_tool_name(server: &str, tool: &str, used: &mut HashSet<Str
     for suffix in 2usize..1000 {
         let tag = format!("_{suffix}");
         let max_prefix = MAX_SDK_TOOL_NAME_LEN.saturating_sub(tag.len());
-        candidate = format!("{}{}", base.chars().take(max_prefix).collect::<String>(), tag);
+        candidate = format!(
+            "{}{}",
+            base.chars().take(max_prefix).collect::<String>(),
+            tag
+        );
         if used.insert(candidate.clone()) {
             return candidate;
         }
@@ -221,7 +225,9 @@ impl SessionMcpBridge {
         for server in servers {
             server_map.insert(server.name, server.config);
         }
-        let manager = Arc::new(McpManager::with_config(McpConfig { servers: server_map }));
+        let manager = Arc::new(McpManager::with_config(McpConfig {
+            servers: server_map,
+        }));
         match tokio::time::timeout(ACP_MCP_CONNECT_TIMEOUT, manager.connect_all()).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
@@ -250,7 +256,9 @@ impl SessionMcpBridge {
             let description = def
                 .description
                 .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| format!("MCP tool '{}' from server '{}'", def.name, server_name));
+                .unwrap_or_else(|| {
+                    format!("MCP tool '{}' from server '{}'", def.name, server_name)
+                });
             tool_routes.insert(registered_name.clone(), (server_name, def.name));
             tool_definitions.push(SessionToolDefinition {
                 name: registered_name,
@@ -274,7 +282,11 @@ impl SessionMcpBridge {
         }
     }
 
-    pub(super) async fn execute(&self, registered_name: &str, input: Value) -> (String, Option<String>) {
+    pub(super) async fn execute(
+        &self,
+        registered_name: &str,
+        input: Value,
+    ) -> (String, Option<String>) {
         let Some((server, tool)) = self.tool_routes.get(registered_name).cloned() else {
             return (
                 String::new(),
@@ -297,7 +309,10 @@ impl SessionMcpBridge {
                     (text, None)
                 }
             }
-            Err(err) => (String::new(), Some(format!("MCP tool '{server}/{tool}' failed: {err:#}"))),
+            Err(err) => (
+                String::new(),
+                Some(format!("MCP tool '{server}/{tool}' failed: {err:#}")),
+            ),
         }
     }
 

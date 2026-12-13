@@ -127,6 +127,7 @@ impl App {
                 provider: host.into(),
                 api_method: if offer { "import local login?" } else { "copy this login?" }.into(),
                 available: true,
+                presentation: None,
                 detail: match (offer, accept) {
                     (true, true) => "Choose a local OpenAI or Claude login. No credentials read or copied yet.",
                     (true, false) => "Use the normal login options on the remote host instead.",
@@ -134,6 +135,7 @@ impl App {
                     (false, false) => "Cancel without reading or copying local credentials.",
                 }.into(),
                 estimated_reference_cost_micros: None,
+                access: None,
             }],
             action: PickerAction::RemoteImportDecision { accept },
             selected_option: 0,

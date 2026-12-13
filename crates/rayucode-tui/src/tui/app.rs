@@ -81,6 +81,10 @@ mod debug;
 mod dictation;
 mod event_wrappers;
 mod file_changes;
+mod file_mentions;
+pub(crate) use file_mentions::{
+    active_file_mention_before_cursor, find_file_mention_char_ranges, has_file_mention_candidate,
+};
 mod handterm_native_scroll;
 pub(crate) mod helpers;
 mod hotkey_feedback;
@@ -92,6 +96,7 @@ mod input;
 mod input_help;
 mod local;
 mod misc_ui;
+mod model_access_dialog;
 mod model_context;
 mod navigation;
 mod observe;
@@ -100,6 +105,8 @@ mod onboarding_flow_control;
 pub(crate) mod onboarding_graph;
 mod onboarding_repair;
 mod onboarding_sim;
+mod permission_dialog;
+pub(crate) mod pop_messages;
 mod productivity;
 mod prompt_history;
 mod question;
@@ -655,6 +662,7 @@ pub(super) enum MouseScrollTarget {
     SidePane,
     HelpOverlay,
     ChangelogOverlay,
+    PopMessagesOverlay,
     ModelStatusOverlay,
     CommitLogOverlay,
     FileReviewOverlay,
@@ -780,6 +788,12 @@ struct CommandSuggestionsSignature {
     /// `Some(kind)` while an inline picker preview is open, which suppresses
     /// the textual suggestion list for the matching command.
     inline_preview_kind: Option<crate::tui::PickerKind>,
+    /// Caret byte position, since embedded `/` commands and `@` file/folder
+    /// mentions follow the cursor within `input`.
+    cursor_pos: usize,
+    /// Whether the user pressed Esc to dismiss the `@` mention popup for the
+    /// current exact input buffer.
+    mention_dismissed: bool,
 }
 
 /// Session-wide token and cache accounting accumulated across all turns.
@@ -860,6 +874,9 @@ struct StreamingProgress {
     streaming_cache_creation_tokens: Option<u64>,
     /// Accumulated Rayu gateway credits charged for the active turn, if any.
     streaming_rayu_credits: rayucode_session_types::RayuCreditsAccumulator,
+    /// Per-turn deduplication key `(requested_model, served_model)` for automatic
+    /// Tier 3 model-fallback notices so multi-step tool loops notify only once.
+    model_fallback_notice: Option<(String, String)>,
     /// Set at the start of each API call; cleared when the call's first usage
     /// report (with input tokens) arrives. The first report of a call replaces
     /// the cache counters wholesale (even with `None`) instead of merging, so
@@ -960,6 +977,11 @@ pub struct App {
     input: String,
     reset_hint_seen: RefCell<Option<(String, Instant)>>,
     command_candidates_cache: RefCell<Option<CommandCandidatesCache>>,
+    /// Short-TTL cache of workspace files & folders for `@` mention completion.
+    workspace_mention_cache: RefCell<Option<file_mentions::WorkspaceMentionCache>>,
+    /// Exact input buffer for which the user dismissed the `@` mention popup
+    /// with Esc; cleared on any subsequent input edit.
+    mention_popup_dismissed_input: Option<String>,
     /// Per-input memo for `command_suggestions()`; see
     /// [`CommandSuggestionsCache`].
     command_suggestions_cache: RefCell<Option<CommandSuggestionsCache>>,
@@ -1204,6 +1226,10 @@ pub struct App {
     // Pending pasted images (media_type, base64_data) attached to next message
     pending_images: Vec<(String, String)>,
     question_dialog: Option<question::QuestionDialog>,
+    permission_dialog: Option<permission_dialog::PermissionDialog>,
+    pub(super) permission_mode: crate::protocol::PermissionMode,
+    model_access_dialog: Option<model_access_dialog::ModelAccessDialog>,
+    pending_model_access_select: Option<(String, bool)>,
     // One-shot flag: the next submitted prompt is routed to a new headed session.
     route_next_prompt_to_new_session: bool,
     // Restore-time flag: auto-submit restored input after startup.
@@ -1358,6 +1384,11 @@ pub struct App {
     remote_server_has_update: Option<bool>,
     // Auto-reload server when stale (set on first connect if server_has_update)
     pending_server_reload: bool,
+    // Set when this client is already running a newer release than the server
+    // and requested a server reload purely so the server catches up. Once the
+    // server finishes reloading, this client does not need a redundant second
+    // re-exec unless an even newer binary appeared on disk in the meantime.
+    reloading_stale_server_to_match_client: bool,
     // Real session id captured from a History event whose payload we deferred
     // because of a server/runtime version mismatch. The deferral returns before
     // `remote_session_id` is assigned, so without stashing the id here the
@@ -1579,6 +1610,15 @@ pub struct App {
     // `inline_images_visible` toggle does.
     expanded_images: std::collections::HashMap<u64, super::ui::inline_image_ui::ImageExpandLevel>,
     expanded_images_version: u64,
+    // Per-tool inline expand state (Bash output & inline structured diffs),
+    // keyed by `tool_expand_key`. Clicking `… +N lines` / `▾ collapse` toggles
+    // an entry and bumps `expanded_tool_outputs_version` so prepared caches
+    // rebuild immediately.
+    expanded_tool_ids: std::collections::HashSet<String>,
+    expanded_tool_outputs_version: u64,
+    // Target 1-based highlight line per side-panel linked code page id
+    // (`linked-code:<path>`), set when clicking a `file.rs:42` link.
+    side_panel_highlight_lines: std::collections::HashMap<String, usize>,
     // Auto-hide deadline for the pinned image side pane only.
     pinned_images_auto_hide_deadline: Option<Instant>,
     pinned_images_seen_count: usize,
@@ -1809,6 +1849,10 @@ pub struct App {
     ambient_system_prompt: Option<String>,
     /// Pending login flow: if set, next input is intercepted as OAuth code or API key
     pending_login: Option<PendingLogin>,
+    /// Abort handle for an in-flight Rayu loopback OAuth wait task so `/cancel`,
+    /// `/logout`, or switching to `/login rayu-api` stops late browser redirects
+    /// from overwriting credentials.
+    rayu_oauth_login_task: Option<tokio::task::AbortHandle>,
     remote_login: Option<auth_remote::RemoteLogin>,
     remote_login_onboarding: auth_remote::Onboarding,
     /// Pending account picker follow-up input (new label or setting value)
@@ -1826,10 +1870,16 @@ pub struct App {
     force_full_repaint: bool,
     /// Last mouse scroll event timestamp (for trackpad velocity detection)
     last_mouse_scroll: Option<Instant>,
+    /// Last mouse scroll target (persisted across queue drains for velocity ramp continuity).
+    last_mouse_scroll_target: Option<MouseScrollTarget>,
     /// Active smooth-scroll target for queued mouse-wheel motion.
     mouse_scroll_target: Option<MouseScrollTarget>,
     /// Remaining queued mouse-wheel lines. Positive = down, negative = up.
     mouse_scroll_queue: i16,
+    /// Current velocity-ramp accumulator (rows/event) for rapid wheel/trackpad flicks.
+    mouse_scroll_accel: f32,
+    /// Direction of the most recent mouse-wheel event (-1 = up, 1 = down, 0 = none).
+    mouse_scroll_direction: i16,
     /// Absolute paths edited by the agent's edit-style tool calls, derived
     /// from `display_messages` and cached by `display_messages_version`.
     agent_edited_cache: std::cell::RefCell<
@@ -1840,6 +1890,8 @@ pub struct App {
     >,
     /// Scroll offset for changelog overlay (None = not visible)
     changelog_scroll: Option<usize>,
+    /// System admin pop-messages inline callout & `/notifications` overlay state.
+    pop_messages: pop_messages::PopMessagesState,
     help_scroll: Option<usize>,
     model_status_scroll: Option<usize>,
     model_status_content: String,
@@ -2958,6 +3010,185 @@ impl App {
             .take_while(|(current, previous)| current == previous)
             .count()
     }
+
+    pub(super) fn open_model_access_dialog_for_route(
+        &mut self,
+        model_code: &str,
+        access: &rayucode_provider_core::ModelAccessMetadata,
+    ) {
+        self.inline_interactive_state = None;
+        self.model_access_dialog = Some(model_access_dialog::ModelAccessDialog::from_route_access(
+            model_code.to_string(),
+            access,
+        ));
+        self.request_full_repaint();
+    }
+
+    pub(super) fn maybe_open_model_access_dialog_from_error(&mut self, error_text: &str) -> bool {
+        let Some(info) = crate::rayu::extract_model_access_error_from_text(error_text) else {
+            return false;
+        };
+        let fallback_model = if self.is_remote {
+            self.remote_provider_model.clone()
+        } else {
+            Some(self.provider.model().to_string())
+        };
+        self.inline_interactive_state = None;
+        self.model_access_dialog = Some(model_access_dialog::ModelAccessDialog::from_error_info(
+            &info,
+            fallback_model.as_deref(),
+        ));
+        self.request_full_repaint();
+        true
+    }
+
+    pub(super) fn find_governance_locked_route_for_model(
+        &self,
+        model_name: &str,
+    ) -> Option<(String, rayucode_provider_core::ModelAccessMetadata)> {
+        let needle = model_name.trim();
+        let needle_bare = strip_rayu_model_prefix(needle);
+        let routes = if !self.remote_model_options.is_empty() {
+            self.remote_model_options.clone()
+        } else {
+            self.provider.model_routes()
+        };
+        for route in routes {
+            let route_bare = strip_rayu_model_prefix(&route.model);
+            if (route.model.eq_ignore_ascii_case(needle)
+                || route_bare.eq_ignore_ascii_case(needle_bare))
+                && !route.available
+                && let Some(access) = route.access.as_ref().filter(|a| a.is_governance_locked())
+            {
+                return Some((route_bare.to_string(), access.clone()));
+            }
+        }
+        None
+    }
+
+    pub(super) fn open_model_access_url(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+            self.set_status_notice("Blocked unsafe URL scheme");
+            if let Some(dialog) = &mut self.model_access_dialog {
+                dialog.error = Some("Refused to open non-HTTP(S) URL.".to_string());
+            }
+            return;
+        }
+        if commands_dispatch::ssh_local_action_blocked(self, "Opening a browser URL") {
+            if let Some(dialog) = &mut self.model_access_dialog {
+                dialog.notice = Some(format!("Copy and open in your browser: {trimmed}"));
+            }
+            return;
+        }
+        match helpers::open_path_or_url_detached(trimmed) {
+            Ok(()) => {
+                self.set_status_notice("Opened model access page in browser");
+                if let Some(dialog) = &mut self.model_access_dialog {
+                    dialog.notice = Some(format!("Opened in browser: {trimmed}"));
+                }
+            }
+            Err(err) => {
+                self.set_status_notice("Could not open browser; copy URL from dialog");
+                if let Some(dialog) = &mut self.model_access_dialog {
+                    dialog.notice = Some(format!("Open manually ({err}): {trimmed}"));
+                }
+            }
+        }
+    }
+
+    fn apply_model_access_dialog_action_local(
+        &mut self,
+        action: model_access_dialog::ModelAccessDialogAction,
+    ) {
+        use model_access_dialog::ModelAccessDialogAction;
+        match action {
+            ModelAccessDialogAction::Close => {
+                self.model_access_dialog = None;
+                self.request_full_repaint();
+            }
+            ModelAccessDialogAction::OpenModelPicker => {
+                self.model_access_dialog = None;
+                self.open_model_picker();
+                self.request_full_repaint();
+            }
+            ModelAccessDialogAction::OpenUrl(url) => {
+                self.open_model_access_url(&url);
+            }
+            ModelAccessDialogAction::RefreshCatalog => {
+                let provider = self.provider.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = provider.refresh_model_catalog().await;
+                    });
+                }
+                self.invalidate_model_picker_cache();
+                self.set_status_notice("Refreshing model catalog…");
+                if let Some(dialog) = &mut self.model_access_dialog {
+                    dialog.notice = Some("Catalog refresh requested.".to_string());
+                }
+            }
+            ModelAccessDialogAction::AcceptedAndSelect { model_code } => {
+                self.model_access_dialog = None;
+                let provider = self.provider.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let _ = tokio::task::block_in_place(|| {
+                        handle.block_on(provider.refresh_model_catalog())
+                    });
+                }
+                self.invalidate_model_picker_cache();
+                match self.provider.set_model(&model_code) {
+                    Ok(()) => {
+                        let active = self.finalize_model_switch(&model_code);
+                        self.push_display_message(DisplayMessage::system(format!(
+                            "✓ Accepted usage terms and switched to model: {active}"
+                        )));
+                        self.set_status_notice(format!("Model → {active}"));
+                    }
+                    Err(err) => {
+                        self.push_display_message(DisplayMessage::system(format!(
+                            "✓ Usage terms accepted for {model_code}. Run `/model {model_code}` once catalog sync completes ({err})."
+                        )));
+                        self.set_status_notice("Terms accepted");
+                    }
+                }
+                self.request_full_repaint();
+            }
+            ModelAccessDialogAction::CancelledPending { model_code } => {
+                let provider = self.provider.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = provider.refresh_model_catalog().await;
+                    });
+                }
+                self.invalidate_model_picker_cache();
+                self.set_status_notice(format!("Cancelled pending request for {model_code}"));
+            }
+        }
+    }
+
+    pub(super) fn poll_model_access_dialog_local(&mut self) -> bool {
+        let Some(dialog) = &mut self.model_access_dialog else {
+            return false;
+        };
+        let (changed, action) = dialog.poll_async();
+        if let Some(action) = action {
+            self.apply_model_access_dialog_action_local(action);
+            return true;
+        }
+        changed
+    }
+}
+
+fn strip_rayu_model_prefix(model: &str) -> &str {
+    let trimmed = model.trim();
+    if trimmed.len() >= 5 && trimmed[..4].eq_ignore_ascii_case("rayu") {
+        let sep = trimmed.as_bytes()[4];
+        if sep == b'/' || sep == b':' {
+            return &trimmed[5..];
+        }
+    }
+    trimmed
 }
 
 // The cache-relevant projection lives in `rayucode-message-types` (re-exported

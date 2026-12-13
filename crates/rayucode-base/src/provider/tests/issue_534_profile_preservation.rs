@@ -20,7 +20,6 @@ input = ["text"]
         crate::config::invalidate_config_cache();
         external::register_openrouter_factory(|spec| {
             use external::OpenRouterRuntimeSpec;
-            use rayucode_provider_openrouter_runtime::OpenRouterProvider;
             let provider: Arc<dyn Provider> = match spec {
                 OpenRouterRuntimeSpec::OpenRouterApiKey => {
                     if std::env::var_os("OPENROUTER_API_KEY").is_none() {
@@ -33,13 +32,7 @@ input = ["text"]
                         &["openrouter/owl-alpha"],
                     ))
                 }
-                OpenRouterRuntimeSpec::Default => Arc::new(OpenRouterProvider::new()?),
-                OpenRouterRuntimeSpec::CompatibleProfile(profile) => Arc::new(
-                    OpenRouterProvider::new_openai_compatible_profile_runtime(profile)?,
-                ),
-                OpenRouterRuntimeSpec::NamedProfile { name, config } => Arc::new(
-                    OpenRouterProvider::new_named_openai_compatible(&name, &config)?,
-                ),
+                other => Arc::new(StubOpenRouterRuntime::from_spec(other)?),
             };
             Ok(provider)
         });
@@ -56,6 +49,7 @@ input = ["text"]
             openai_compatible_profiles: RwLock::new(std::collections::HashMap::new()),
             active_openai_compatible_profile: RwLock::new(None),
             session_id: RwLock::new(None),
+            client_product: RwLock::new(None),
             active: RwLock::new(ActiveProvider::Claude),
             startup_notices: RwLock::new(Vec::new()),
             initial_provider: None,

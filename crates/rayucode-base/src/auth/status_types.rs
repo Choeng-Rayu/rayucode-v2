@@ -57,6 +57,20 @@ pub struct AuthStatus {
     pub google: AuthState,
     /// Google Gmail has send capability (Full tier)
     pub google_can_send: bool,
+    /// Product scope this auth snapshot was probed for on a shared daemon.
+    ///
+    /// Public like every other field so downstream crates can still build an
+    /// `AuthStatus` with functional-record-update syntax; prefer
+    /// [`AuthStatus::resolved_product`] when reading it.
+    #[serde(skip)]
+    pub product: Option<rayucode_core::product::Product>,
+}
+
+impl AuthStatus {
+    pub(crate) fn resolved_product(&self) -> rayucode_core::product::Product {
+        self.product
+            .unwrap_or_else(rayucode_core::product::Product::current)
+    }
 }
 
 /// Auth state for Anthropic which has multiple auth methods

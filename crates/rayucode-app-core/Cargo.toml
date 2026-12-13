@@ -66,6 +66,11 @@ rayucode-agent-runtime = { path = "../rayucode-agent-runtime" }
 rayucode-ambient-types = { path = "../rayucode-ambient-types" }
 rayucode-notify-email = { path = "../rayucode-notify-email" }
 rayucode-provider-core = { path = "../rayucode-provider-core" }
+rayucode-provider-rayu-runtime = { path = "../rayucode-provider-rayu-runtime" }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server"] }
+http-body-util = "0.1"
+bytes = "1"
 rayucode-schema-dialect = { path = "../rayucode-schema-dialect" }
 # NOTE: rayucode-app-core does NOT depend on any rayucode-tui-* crate. They were
 # unused dead dependency edges here (the TUI declares them itself). Removing
@@ -101,10 +106,11 @@ rayucode-tool-core = { path = "../rayucode-tool-core" }
 rayucode-codemode = { path = "../rayucode-codemode" }
 rayucode-tool-types = { path = "../rayucode-tool-types" }
 
-# Archive extraction (for auto-update)
+# Archive extraction (for auto-update: gzip, zstd full archives & delta patches)
 flate2 = "1"
 tar = "0.4"
 tempfile = "3"
+zstd = { version = "0.14", default-features = false }
 agentgrep = { git = "https://github.com/1jehuang/agentgrep.git", tag = "v0.2.0" }
 
 [features]

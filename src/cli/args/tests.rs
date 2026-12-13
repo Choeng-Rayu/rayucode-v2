@@ -1224,7 +1224,7 @@ fn api_bridge_socket_flags_do_not_collide() {
     assert_eq!(args.socket.as_deref(), Some("/tmp/daemon.sock"));
     assert!(matches!(
         args.command,
-        Some(Command::ApiBridge { api_socket: Some(ref path), stdio: false }) if path == "/tmp/api.sock"
+        Some(Command::ApiBridge { api_socket: Some(ref path), stdio: false, .. }) if path == "/tmp/api.sock"
     ));
 
     // The bare form must resolve both paths from the environment.
@@ -1233,7 +1233,8 @@ fn api_bridge_socket_flags_do_not_collide() {
         bare.command,
         Some(Command::ApiBridge {
             api_socket: None,
-            stdio: false
+            stdio: false,
+            ..
         })
     ));
 
@@ -1247,7 +1248,8 @@ fn api_bridge_socket_flags_do_not_collide() {
                 Some(_),
                 Some(Command::ApiBridge {
                     api_socket: None,
-                    stdio: false
+                    stdio: false,
+                    ..
                 })
             ))
         ),
@@ -1274,7 +1276,8 @@ fn api_stdio_accepts_alias_and_daemon_socket_but_not_api_socket() {
             args.command,
             Some(Command::ApiBridge {
                 api_socket: None,
-                stdio: true
+                stdio: true,
+                ..
             })
         ));
         assert!(
@@ -1289,4 +1292,63 @@ fn api_stdio_accepts_alias_and_daemon_socket_but_not_api_socket() {
             "stdio must not silently ignore an API socket override"
         );
     }
+}
+
+#[test]
+fn serve_and_api_bridge_accept_product_and_legacy_aliases() {
+    let args = Args::try_parse_from(["rayu", "api-bridge", "--product", "vscode"]).unwrap();
+    assert_eq!(args.requested_product(), Some("vscode"));
+    let args = Args::try_parse_from(["rayu", "api-bridge", "--product", "studio"]).unwrap();
+    assert_eq!(args.requested_product(), Some("desktop"));
+    let args = Args::try_parse_from(["rayu", "serve", "--product", "Desktop"]).unwrap();
+    assert_eq!(args.requested_product(), Some("desktop"));
+    let args = Args::try_parse_from(["rayu", "serve"]).unwrap();
+    assert_eq!(args.requested_product(), None);
+    assert!(Args::try_parse_from(["rayu", "serve", "--product", "web"]).is_err());
+}
+
+#[test]
+fn login_rayu_api_and_top_level_logout_parse_cleanly() {
+    let args = Args::try_parse_from(["rayu", "login", "rayu-api"]).unwrap();
+    assert!(matches!(
+        args.command,
+        Some(Command::Login {
+            provider: Some(ProviderChoice::RayuApi),
+            ..
+        })
+    ));
+
+    for alias in ["rayu-api", "rayu-key", "rayu-apikey"] {
+        let args = Args::try_parse_from([
+            "rayu",
+            "login",
+            "--provider",
+            alias,
+            "--api-key",
+            "rayu_sk_live_cli_parse_test",
+        ])
+        .unwrap();
+        assert_eq!(args.provider, ProviderChoice::RayuApi);
+        assert!(matches!(
+            args.command,
+            Some(Command::Login {
+                api_key: Some(ref key),
+                ..
+            }) if key == "rayu_sk_live_cli_parse_test"
+        ));
+    }
+
+    let bare_logout = Args::try_parse_from(["rayu", "logout"]).unwrap();
+    assert!(matches!(
+        bare_logout.command,
+        Some(Command::Logout { provider: None })
+    ));
+
+    let api_logout = Args::try_parse_from(["rayu", "logout", "rayu-api"]).unwrap();
+    assert!(matches!(
+        api_logout.command,
+        Some(Command::Logout {
+            provider: Some(ProviderChoice::RayuApi)
+        })
+    ));
 }

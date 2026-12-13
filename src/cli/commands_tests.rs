@@ -289,27 +289,33 @@ fn collect_cli_model_names_prefers_available_routes_and_dedupes() {
             provider: "OpenAI".to_string(),
             api_method: "openai-oauth".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             cheapness: None,
             usage: None,
+            access: None,
         },
         ModelRoute {
             model: "gpt-5.4".to_string(),
             provider: "auto".to_string(),
             api_method: "openrouter".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             cheapness: None,
             usage: None,
+            access: None,
         },
         ModelRoute {
             model: "openrouter models".to_string(),
             provider: "—".to_string(),
             api_method: "openrouter".to_string(),
             available: false,
+            presentation: None,
             detail: "OPENROUTER_API_KEY not set".to_string(),
             cheapness: None,
             usage: None,
+            access: None,
         },
     ];
 
@@ -327,9 +333,11 @@ fn test_route(model: &str, provider: &str, api_method: &str) -> ModelRoute {
         provider: provider.to_string(),
         api_method: api_method.to_string(),
         available: true,
+        presentation: None,
         detail: String::new(),
         cheapness: None,
         usage: None,
+        access: None,
     }
 }
 
@@ -714,7 +722,10 @@ async fn run_dependency_reports_all_simultaneously_resolved_dependencies() {
         message.contains(&a.task_id) && message.contains(&b.task_id),
         "both simultaneously resolved dependencies must be reported: {message}"
     );
-    assert!(message.contains("boom-b"), "missing failure detail: {message}");
+    assert!(
+        message.contains("boom-b"),
+        "missing failure detail: {message}"
+    );
 }
 
 #[tokio::test]
@@ -1378,9 +1389,11 @@ fn collect_cli_model_names_falls_back_when_no_routes_are_available() {
         provider: "Anthropic".to_string(),
         api_method: "claude-oauth".to_string(),
         available: false,
+        presentation: None,
         detail: "no credentials".to_string(),
         cheapness: None,
         usage: None,
+        access: None,
     }];
 
     let models = collect_cli_model_names(&routes, vec!["gpt-5.4".to_string()]);

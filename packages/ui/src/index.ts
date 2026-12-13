@@ -22,6 +22,7 @@ export {
   TaskChecklistCard,
   type TaskChecklistCardProps,
 } from "./components/TaskChecklistCard.js";
+export * from "./components/swarm/index.js";
 export * from "./components/TodoListCard.js";
 export * from "./components/AgentActivityBar.js";
 export * from "./components/ModelSelector.js";

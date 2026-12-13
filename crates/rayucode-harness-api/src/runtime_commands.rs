@@ -147,6 +147,7 @@ impl RuntimeCommand {
                 | Self::ServerReload
                 | Self::Auth
                 | Self::Logout
+                | Self::Background
                 | Self::Mcp
                 | Self::Telegram
                 | Self::Features

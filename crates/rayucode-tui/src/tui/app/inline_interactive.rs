@@ -288,6 +288,7 @@ fn model_picker_is_favorite(
 /// stable identity order. The runtime picker itself is sorted with the current
 /// model first, so using its row order after reopening the picker can only
 /// alternate between the current model and the highest-ranked other favorite.
+#[cfg(test)]
 fn next_model_favorite_after_current(picker: &InlineInteractiveState) -> Option<usize> {
     let mut favorites: Vec<(String, usize, bool)> = picker
         .filtered
@@ -707,8 +708,10 @@ impl App {
                     provider: "session".to_string(),
                     api_method: "subagent_model".to_string(),
                     available: true,
+                    presentation: None,
                     detail: "use the current active model".to_string(),
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: PickerAction::SubagentModelChoice { inherit: true },
                 selected_option: 0,
@@ -1059,20 +1062,10 @@ impl App {
         let entry_count = entries.len();
         let route_count = cache.route_count;
         let model_count = cache.model_count;
-        self.inline_view_state = None;
-        self.inline_interactive_state = Some(InlineInteractiveState {
-            kind: PickerKind::Model,
-            filtered: (0..entry_count).collect(),
-            entries,
-            selected: 0,
-            column: 0,
-            filter: String::new(),
-            preview: false,
-        });
         if !preserve_input {
-            self.input.clear();
-            self.cursor_pos = 0;
+            self.inline_interactive_state = None;
         }
+        self.install_model_picker_entries(entries, preserve_input);
 
         if std::env::var("RAYU_LOG_MODEL_PICKER_TIMING").is_ok() {
             crate::logging::info(&format!(
@@ -1410,8 +1403,10 @@ impl App {
                     },
                     api_method: "current".to_string(),
                     available: true,
+                    presentation: None,
                     detail: "updating model list…".to_string(),
                     estimated_reference_cost_micros: None,
+                    access: None,
                 }],
                 action: PickerAction::Model,
                 selected_option: 0,
@@ -1715,9 +1710,7 @@ impl App {
         let routes = if !crate::rayu::other_providers_enabled() {
             routes
                 .into_iter()
-                .filter(|route| {
-                    route_allowed_in_build_mode(route) || route.api_method == "current"
-                })
+                .filter(|route| route_allowed_in_build_mode(route) || route.api_method == "current")
                 .collect()
         } else {
             routes
@@ -1739,9 +1732,11 @@ impl App {
                 provider: fallback_provider,
                 api_method: "current".to_string(),
                 available: true,
+                presentation: None,
                 detail: "catalog still loading".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             }]
         } else {
             routes
@@ -1791,8 +1786,10 @@ impl App {
                     provider: r.provider.clone(),
                     api_method: r.api_method.clone(),
                     available: r.available,
+                    presentation: r.presentation.clone(),
                     detail: r.detail.clone(),
                     estimated_reference_cost_micros: r.estimated_reference_cost_micros(),
+                    access: r.access.clone(),
                 });
         }
         let grouping_ms = grouping_started.elapsed().as_millis();
@@ -2210,28 +2207,6 @@ impl App {
             } => (entries, model_count, routes),
         };
 
-        let previous_picker = self.inline_interactive_state.as_ref().and_then(|picker| {
-            if picker.kind == PickerKind::Model {
-                Some((
-                    picker.preview,
-                    picker.filter.clone(),
-                    picker.selected,
-                    picker.column,
-                    picker.entries.iter().any(|entry| {
-                        matches!(entry.action, PickerAction::SubagentModelChoice { .. })
-                    }),
-                ))
-            } else {
-                None
-            }
-        });
-        let saved_input = if preserve_input {
-            Some((self.input.clone(), self.cursor_pos))
-        } else {
-            None
-        };
-
-        self.inline_view_state = None;
         if cache_entries && Self::should_cache_model_picker_entries(model_count, routes.len()) {
             self.model_picker_cache = Some(ModelPickerCache {
                 signature: cache_signature,
@@ -2242,6 +2217,17 @@ impl App {
         } else {
             self.model_picker_cache = None;
         }
+        self.install_model_picker_entries(entries, preserve_input);
+        routes
+    }
+
+    fn install_model_picker_entries(&mut self, entries: Vec<PickerEntry>, preserve_input: bool) {
+        let previous_picker = self
+            .inline_interactive_state
+            .take()
+            .filter(|picker| picker.kind == PickerKind::Model);
+
+        self.inline_view_state = None;
         self.inline_interactive_state = Some(InlineInteractiveState {
             kind: PickerKind::Model,
             filtered: (0..entries.len()).collect(),
@@ -2252,30 +2238,58 @@ impl App {
             preview: false,
         });
 
-        if let Some((preview, filter, selected, column, subagent_model)) = previous_picker
+        if let Some(previous) = previous_picker
             && let Some(ref mut picker) = self.inline_interactive_state
         {
-            if subagent_model {
+            if previous
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.action, PickerAction::SubagentModelChoice { .. }))
+            {
                 Self::configure_subagent_model_picker(
                     picker,
                     self.session.subagent_model.as_deref(),
                 );
             }
-            picker.preview = preview;
-            picker.filter = filter;
-            picker.selected = selected.min(picker.filtered.len().saturating_sub(1));
-            picker.column = column.min(picker.max_navigable_column());
+            // Catalog order can change while the picker is open. Restore the
+            // original model and route before filtering on the active option.
+            let selected_entry_index = previous.selected_entry().and_then(|selected| {
+                let previous_route = selected.active_option();
+                let mut matching_model = None;
+                let matching_route = picker
+                    .entries
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        entry.name == selected.name && entry.effort == selected.effort
+                    })
+                    .find_map(|(index, entry)| {
+                        matching_model.get_or_insert(index);
+                        let previous_route = previous_route?;
+                        entry.selected_option = entry.options.iter().position(|route| {
+                            route.provider == previous_route.provider
+                                && route.api_method == previous_route.api_method
+                        })?;
+                        Some(index)
+                    });
+                matching_route.or(matching_model)
+            });
+            picker.preview = previous.preview;
+            picker.filter = previous.filter;
+            picker.selected = previous.selected;
+            picker.column = previous.column.min(picker.max_navigable_column());
             Self::apply_inline_interactive_filter(picker);
+            if let Some(index) = selected_entry_index
+                && let Some(row) = picker.filtered.iter().position(|&entry| entry == index)
+            {
+                picker.selected = row;
+            }
         }
 
-        if let Some((input, cursor_pos)) = saved_input {
-            self.input = input;
-            self.cursor_pos = cursor_pos;
-        } else {
+        if !preserve_input {
             self.input.clear();
             self.cursor_pos = 0;
         }
-        routes
     }
 
     pub(in crate::tui::app) fn debug_model_picker_live_json(
@@ -2554,6 +2568,23 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(ref mut picker) = self.inline_interactive_state {
+                    if picker.kind == PickerKind::Login {
+                        let filter_trimmed = picker.filter.trim().to_string();
+                        if crate::rayu::is_rayu_api_key_alias(&filter_trimmed) {
+                            self.inline_interactive_state = None;
+                            self.input.clear();
+                            self.cursor_pos = 0;
+                            self.start_rayu_api_key_login();
+                            return Ok(true);
+                        }
+                        if picker.filtered.is_empty() && !filter_trimmed.is_empty() {
+                            // Close preview and fall through to slash command
+                            // dispatch so unknown providers or aliases aren't
+                            // silently dropped.
+                            self.inline_interactive_state = None;
+                            return Ok(false);
+                        }
+                    }
                     if picker.filtered.is_empty() {
                         self.inline_interactive_state = None;
                         self.input.clear();
@@ -3014,6 +3045,12 @@ impl App {
                         rayucode_core::util::truncate_str(session_id, 8)
                     )
                 }
+                ResumeTarget::AntigravitySession { session_id, .. } => {
+                    format!(
+                        "Antigravity {}",
+                        rayucode_core::util::truncate_str(session_id, 8)
+                    )
+                }
             };
             let resolved_target = match crate::import::resolve_resume_target_to_rayu(target) {
                 Ok(target) => target,
@@ -3132,6 +3169,12 @@ impl App {
             ResumeTarget::CursorSession { session_id, .. } => {
                 format!(
                     "Cursor {}",
+                    rayucode_core::util::truncate_str(session_id, 8)
+                )
+            }
+            ResumeTarget::AntigravitySession { session_id, .. } => {
+                format!(
+                    "Antigravity {}",
                     rayucode_core::util::truncate_str(session_id, 8)
                 )
             }
@@ -3562,6 +3605,7 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     fn cycle_model_favorite_after_current(&mut self) -> bool {
         let selected_name = (|| {
             let picker = self.inline_interactive_state.as_mut()?;
@@ -3586,6 +3630,7 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn cycle_model_favorite_hotkey(&mut self) {
         if self
             .inline_interactive_state
@@ -3955,6 +4000,10 @@ impl App {
                         self.inline_interactive_state = None;
                         self.start_logout_provider(provider);
                     }
+                    PickerAction::LogoutRayuApiKey => {
+                        self.inline_interactive_state = None;
+                        self.start_rayu_api_key_logout();
+                    }
                     PickerAction::LogoutAll => {
                         self.inline_interactive_state = None;
                         self.start_logout_all();
@@ -4059,6 +4108,15 @@ impl App {
                     }
                     PickerAction::Model => {
                         if !route.available {
+                            if let Some(access) =
+                                route.access.as_ref().filter(|a| a.is_governance_locked())
+                            {
+                                let bare_name = model_entry_base_name(&entry);
+                                let access_clone = access.clone();
+                                self.open_model_access_dialog_for_route(&bare_name, &access_clone);
+                                self.set_status_notice("Model access action required");
+                                return Ok(());
+                            }
                             self.push_display_message(DisplayMessage::error(
                                 crate::tui::app::model_context::unavailable_model_route_message(
                                     &entry.name,
@@ -4095,19 +4153,24 @@ impl App {
                         // confirmation. Show just the model in that case.
                         let placeholder_route =
                             placeholder_routes::is_placeholder_route_method(&route.api_method);
-                        let notice = if placeholder_route {
-                            format!("Model → {}", entry.name)
-                        } else {
-                            format!(
-                                "Model → {} via {} ({})",
-                                entry.name, route.provider, method_label
-                            )
-                        };
-                        let route_detail = if placeholder_route {
-                            String::new()
-                        } else {
-                            route.detail.trim().to_string()
-                        };
+                        let (notice, route_detail) =
+                            if let Some(presentation) = entry.hosted_model_presentation() {
+                                let (_, suffix) = entry.model_name_and_effort_suffix();
+                                (
+                                    format!("Model → {}{suffix}", presentation.label),
+                                    presentation.detail.clone(),
+                                )
+                            } else if placeholder_route {
+                                (format!("Model → {}", entry.name), String::new())
+                            } else {
+                                (
+                                    format!(
+                                        "Model → {} via {} ({})",
+                                        entry.name, route.provider, method_label
+                                    ),
+                                    route.detail.trim().to_string(),
+                                )
+                            };
 
                         // Record exactly which model spec + route the user chose
                         // and how it will be applied. Pairs with the server-side
@@ -4260,30 +4323,55 @@ impl App {
             // Prepare the query once per keystroke instead of re-parsing and
             // re-lowercasing it for every entry.
             let prepared = rayucode_fuzzy::PreparedTokenQuery::new(&picker.filter);
+            let is_rayu_api_alias =
+                picker.kind == PickerKind::Login && crate::rayu::is_rayu_api_key_alias(query);
             let mut scored: Vec<(usize, bool, i32, bool)> = picker
                 .entries
                 .iter()
                 .enumerate()
                 .filter_map(|(i, m)| {
+                    if is_rayu_api_alias {
+                        return match m.action {
+                            PickerAction::LoginRayuApiKey | PickerAction::LogoutRayuApiKey => {
+                                Some((i, true, 10_000, false))
+                            }
+                            _ => None,
+                        };
+                    }
                     let filter_text = picker.filter_text(m);
-                    prepared.score(&filter_text).map(|s| {
-                        let is_rayu = m.active_option().is_some_and(|route| {
-                            route.available
-                                && route
-                                    .api_method
-                                    .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
-                        });
-                        let exact = m.name.eq_ignore_ascii_case(query)
-                            || (is_rayu
-                                && m.name
-                                    .strip_prefix("rayu:")
-                                    .is_some_and(|bare| bare.eq_ignore_ascii_case(query_bare)));
-                        let usage_bonus = m.usage_score.min(i32::MAX as u32) as i32;
-                        let bonus = usage_bonus
-                            + if m.recommended { 5 } else { 0 }
-                            + if is_rayu { 10 } else { 0 };
-                        (i, exact, s.saturating_add(bonus), is_rayu)
-                    })
+                    let action_exact = picker.kind == PickerKind::Login
+                        && match m.action {
+                            PickerAction::Login(provider) | PickerAction::Logout(provider) => {
+                                provider.id.eq_ignore_ascii_case(query)
+                                    || provider
+                                        .aliases
+                                        .iter()
+                                        .any(|alias| alias.eq_ignore_ascii_case(query))
+                            }
+                            _ => false,
+                        };
+                    prepared
+                        .score(&filter_text)
+                        .or_else(|| action_exact.then_some(5_000))
+                        .map(|s| {
+                            let is_rayu = m.active_option().is_some_and(|route| {
+                                route.available
+                                    && route
+                                        .api_method
+                                        .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+                            });
+                            let exact = action_exact
+                                || m.name.eq_ignore_ascii_case(query)
+                                || (is_rayu
+                                    && m.name
+                                        .strip_prefix("rayu:")
+                                        .is_some_and(|bare| bare.eq_ignore_ascii_case(query_bare)));
+                            let usage_bonus = m.usage_score.min(i32::MAX as u32) as i32;
+                            let bonus = usage_bonus
+                                + if m.recommended { 5 } else { 0 }
+                                + if is_rayu { 10 } else { 0 };
+                            (i, exact, s.saturating_add(bonus), is_rayu)
+                        })
                 })
                 .collect();
             scored.sort_by(|a, b| {

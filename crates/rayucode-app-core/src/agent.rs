@@ -12,9 +12,11 @@ mod messages;
 #[cfg(test)]
 mod model_usage_tests;
 mod prompting;
+pub use prompting::apply_permission_mode_to_split_prompt;
 mod provider;
 mod response_recovery;
 mod runtime_recovery;
+mod skill_autoload;
 mod status;
 mod streaming;
 #[cfg(test)]
@@ -64,7 +66,7 @@ pub use rayucode_agent_runtime::{
     SoftInterruptQueue, SoftInterruptSource, StreamError,
 };
 
-const RAYU_NATIVE_TOOLS: &[&str] = &["selfdev", "desktop_selfdev", "communicate"];
+const RAYU_NATIVE_TOOLS: &[&str] = &["selfdev", "desktop_selfdev", "swarm", "communicate"];
 static RAYU_REPO_SOURCE_STATE: LazyLock<(Option<String>, Option<bool>)> = LazyLock::new(|| {
     crate::build::get_repo_dir()
         .map(|repo_dir| {
@@ -311,17 +313,8 @@ pub struct Agent {
     /// to avoid cache invalidation when MCP tools arrive asynchronously.
     /// Cleared on compaction/reset.
     locked_tools: Option<Vec<ToolDefinition>>,
-    /// One-shot guard for the async MCP-registration race (#206).
-    ///
-    /// MCP servers connect on a background task and register `mcp__*` tools
-    /// seconds after the session starts (we deliberately do NOT block the first
-    /// turn on MCP connection, so the user can talk to the agent immediately).
-    /// The first turn therefore locks a snapshot without MCP tools. We allow
-    /// exactly one rebuild to pick them up — an intentional, one-time provider
-    /// prompt-cache miss. Once that rebuild happens (or we confirm there are no
-    /// MCP tools to wait for), this is set so the per-turn registry scan stops.
-    /// Reset whenever the tool list is intentionally unlocked.
-    mcp_late_register_resolved: bool,
+    /// Registry MCP revision represented by an explicit eager tool snapshot.
+    locked_mcp_revision: Option<u64>,
     /// Before/after token counts from the last context-limit auto-recovery,
     /// consumed when the turn loop announces the compaction to clients.
     last_recovery_compaction: Option<(u64, u64, usize)>,
@@ -339,6 +332,10 @@ pub struct Agent {
     /// AGENTS.md is session bootstrap input. Keep the captured text stable so
     /// tool writes do not mutate the provider's cacheable prefix mid-session.
     agents_md_snapshot: (Option<String>, crate::prompt::ContextInfo),
+    /// Snapshot of `.rayu/system-prompt.md`, `.rayu/prompt-overlay.md`, and
+    /// `.rayu/preferred-tools.md` captured alongside `agents_md_snapshot` so
+    /// mid-session edits never invalidate the provider KV cache prefix.
+    prompt_guidance_snapshot: crate::prompt::PromptGuidanceSnapshot,
     /// The "Available Skills" system-prompt section is session bootstrap input
     /// too. Installing a skill mid-session must not rewrite the cached system
     /// prefix (that forces a KV cache miss on everything after it), so the
@@ -349,6 +346,15 @@ pub struct Agent {
     announced_skills: HashSet<String>,
     /// Transcript index already scanned for late-skill announcements.
     announced_skills_scan_index: usize,
+    /// Skills the engine already auto-activated or suggested in this session.
+    auto_activated_skills: HashSet<String>,
+    /// Compaction generation at which `session_start_context` last ran.
+    session_context_injected_at: Option<usize>,
+    /// Cached post-compaction `<system-reminder>` re-injection keyed by
+    /// `compacted_count` so subsequent turns remain 100% KV-cache stable.
+    compaction_reinject_cache: Option<(usize, Message)>,
+    /// Transcript index already scanned for auto-load markers.
+    skill_autoload_scan_index: usize,
     /// Whether memory features are enabled for this session
     memory_enabled: bool,
     /// One-step undo snapshot captured before the most recent rewind.
@@ -402,6 +408,8 @@ impl Agent {
             .as_deref()
             .map(std::path::Path::new);
         self.agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
+        self.prompt_guidance_snapshot = crate::prompt::load_prompt_guidance_snapshot(working_dir);
+        self.compaction_reinject_cache = None;
         self.refresh_prompt_skills_snapshot();
     }
 
@@ -451,8 +459,10 @@ impl Agent {
         let skills_ms = t.elapsed().as_millis();
         let tool_config = &crate::config::config().tools;
         let working_dir = session.working_dir.as_deref().map(std::path::Path::new);
+        registry.refresh_swarm_tool_for_working_dir(working_dir);
         let t = Instant::now();
         let agents_md_snapshot = crate::prompt::load_agents_md_files_from_dir(working_dir);
+        let prompt_guidance_snapshot = crate::prompt::load_prompt_guidance_snapshot(working_dir);
         let agents_md_ms = t.elapsed().as_millis();
         let initial_provider_model = provider.model();
         let is_desktop = working_dir
@@ -494,15 +504,20 @@ impl Agent {
             last_usage: TokenUsage::default(),
             last_turn_rayu_credits: None,
             locked_tools: None,
-            mcp_late_register_resolved: false,
+            locked_mcp_revision: None,
             last_recovery_compaction: None,
             locked_tools_native_deferred: false,
             announced_mcp_tools: HashSet::new(),
             announced_mcp_scan_index: 0,
             agents_md_snapshot,
+            prompt_guidance_snapshot,
             prompt_skills_snapshot: Vec::new(),
             announced_skills: HashSet::new(),
             announced_skills_scan_index: 0,
+            auto_activated_skills: HashSet::new(),
+            session_context_injected_at: None,
+            compaction_reinject_cache: None,
+            skill_autoload_scan_index: 0,
             memory_enabled: crate::config::config().features.memory,
             rewind_undo_snapshot: None,
             stdin_request_tx: None,
@@ -815,6 +830,9 @@ impl Agent {
 
     fn reset_runtime_state_for_session_change(&mut self) {
         self.active_skill = None;
+        self.auto_activated_skills.clear();
+        self.session_context_injected_at = None;
+        self.skill_autoload_scan_index = 0;
         self.last_upstream_provider = None;
         self.last_connection_type = None;
         self.last_status_detail = None;
@@ -827,10 +845,13 @@ impl Agent {
         self.graceful_shutdown.reset();
         self.cache_tracker.reset();
         self.kv_cache_monitor.reset();
+        self.compaction_reinject_cache = None;
         self.last_usage = TokenUsage::default();
         self.last_turn_rayu_credits = None;
         self.locked_tools = None;
-        self.mcp_late_register_resolved = false;
+        self.locked_mcp_revision = None;
+        self.announced_mcp_tools.clear();
+        self.announced_mcp_scan_index = 0;
         self.rewind_undo_snapshot = None;
     }
 
@@ -940,8 +961,9 @@ impl Agent {
 
         self.cache_tracker.reset();
         self.kv_cache_monitor.reset();
+        self.compaction_reinject_cache = None;
         self.locked_tools = None;
-        self.mcp_late_register_resolved = false;
+        self.locked_mcp_revision = None;
         self.provider_session_id = None;
         self.session.provider_session_id = None;
         self.session.save()?;
@@ -956,6 +978,193 @@ impl Agent {
         Ok((pre_tokens, post_tokens))
     }
 
+    fn post_compaction_reinject_message(&mut self, generation: usize) -> Message {
+        if let Some((cached_gen, msg)) = self.compaction_reinject_cache.as_ref()
+            && *cached_gen == generation
+        {
+            return msg.clone();
+        }
+        let working_dir = self
+            .session
+            .working_dir
+            .as_deref()
+            .map(std::path::Path::new);
+        let mut sections = vec![crate::prompt::build_session_context(working_dir)];
+
+        if let Ok(todos) = crate::todo::load_todos(&self.session.id) {
+            let open: Vec<String> = todos
+                .iter()
+                .filter(|t| !matches!(t.status.as_str(), "completed" | "cancelled"))
+                .take(20)
+                .map(|t| format!("- [{}] {}", t.status, t.content))
+                .collect();
+            if !open.is_empty() {
+                sections.push(format!(
+                    "# Active Todos (preserved across compaction)\n{}",
+                    open.join("\n")
+                ));
+            }
+        }
+
+        let changes = crate::file_changes::snapshot_for_session(&self.session.id);
+        if !changes.files.is_empty() {
+            let paths: Vec<String> = changes
+                .files
+                .iter()
+                .take(15)
+                .map(|entry| {
+                    format!(
+                        "- {} (+{} -{})",
+                        entry.display_path, entry.additions, entry.deletions
+                    )
+                })
+                .collect();
+            sections.push(format!(
+                "# Files Modified This Session\n{}",
+                paths.join("\n")
+            ));
+        }
+
+        if let Some(ref active_skill) = self.active_skill {
+            sections.push(format!("# Active Skill\n{}", active_skill));
+        }
+
+        let mut body = sections.join("\n\n");
+        const MAX_REINJECT_CHARS: usize = 6_000;
+        if body.len() > MAX_REINJECT_CHARS {
+            body = format!(
+                "{}\n... [post-compaction context truncated]",
+                crate::util::truncate_str(&body, MAX_REINJECT_CHARS)
+            );
+        }
+        let msg = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("<system-reminder>\n{body}\n</system-reminder>"),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        };
+        self.compaction_reinject_cache = Some((generation, msg.clone()));
+        msg
+    }
+
+    /// Place a post-compaction `<system-reminder>` message into `messages`
+    /// without ever creating consecutive text-only `User` turns on top of a
+    /// text summary or splitting an `Assistant(ToolUse)` / `User(ToolResult)` pair.
+    pub(super) fn insert_post_compaction_reinject_message(
+        messages: &mut Vec<Message>,
+        reinject: Message,
+        has_active_summary: bool,
+    ) {
+        if messages.is_empty() {
+            return;
+        }
+        if has_active_summary {
+            let first_is_text_summary = matches!(messages[0].role, Role::User)
+                && !messages[0]
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::OpenAICompaction { .. }));
+            if first_is_text_summary {
+                messages[0].content.extend(reinject.content);
+                return;
+            }
+            let next_is_tool_result = messages.get(1).is_some_and(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            });
+            if !next_is_tool_result {
+                messages.insert(1, reinject);
+            }
+            return;
+        }
+        // No active summary (e.g. oversized OpenAI native compaction discarded):
+        // prepend at index 0 unless messages[0] itself is an orphaned ToolResult.
+        let first_is_tool_result = messages[0]
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+        if !first_is_tool_result {
+            messages.insert(0, reinject);
+        }
+    }
+
+    fn attach_post_compaction_context(
+        &mut self,
+        messages: &mut Vec<Message>,
+        compacted_count: usize,
+        has_active_summary: bool,
+    ) {
+        if compacted_count == 0 || messages.is_empty() {
+            return;
+        }
+        let reinject = self.post_compaction_reinject_message(compacted_count);
+        Self::insert_post_compaction_reinject_message(messages, reinject, has_active_summary);
+    }
+
+    async fn messages_for_provider_async(&mut self) -> (Vec<Message>, Option<CompactionEvent>) {
+        if self.provider.supports_compaction() || self.session.compaction.is_some() {
+            let compaction = self.registry.compaction();
+            let mut manager = compaction.write().await;
+            let discarded_oversized_native = manager.discard_oversized_openai_native_compaction();
+            let (mut messages, compacted_count, has_active_summary) = {
+                let all_messages = self.session.provider_messages();
+                if self.provider.uses_rayu_compaction() {
+                    let action = manager
+                        .ensure_context_fits_async(all_messages, self.provider.clone())
+                        .await;
+                    match action {
+                        crate::compaction::CompactionAction::BackgroundStarted { trigger } => {
+                            logging::info(&format!("Background compaction started ({})", trigger));
+                        }
+                        crate::compaction::CompactionAction::HardCompacted(dropped) => {
+                            logging::warn(&format!(
+                                "Emergency hard compact: dropped {} messages (context was critical)",
+                                dropped
+                            ));
+                        }
+                        crate::compaction::CompactionAction::None => {}
+                    }
+                }
+                // Read compacted_count/has_summary AFTER messages_for_api_with
+                // applies any newly completed background compaction so turn 1
+                // and turn 2 produce identical KV-cache-stable prefixes.
+                let messages = manager.messages_for_api_with(all_messages);
+                let compacted_count = manager.compacted_count();
+                let has_active_summary = manager.stats().has_summary;
+                (messages, compacted_count, has_active_summary)
+            };
+            crate::server::live_status::set_compacting(&self.session.id, manager.is_compacting());
+            let event = manager.take_compaction_event();
+            if event.is_some() || discarded_oversized_native {
+                self.sync_session_compaction_state_from_manager(&manager);
+            }
+            drop(manager);
+            if event.is_some() {
+                self.note_compaction_applied();
+                self.persist_session_best_effort("compaction completion");
+            }
+            self.attach_post_compaction_context(&mut messages, compacted_count, has_active_summary);
+            let user_count = messages
+                .iter()
+                .filter(|message| matches!(message.role, Role::User))
+                .count();
+            let assistant_count = messages.len().saturating_sub(user_count);
+            logging::info(&format!(
+                "messages_for_provider_async (compaction): returning {} messages (user={}, assistant={})",
+                messages.len(),
+                user_count,
+                assistant_count,
+            ));
+            return (messages, event);
+        }
+
+        self.messages_for_provider()
+    }
+
     fn messages_for_provider(&mut self) -> (Vec<Message>, Option<CompactionEvent>) {
         if self.provider.supports_compaction() || self.session.compaction.is_some() {
             let compaction = self.registry.compaction();
@@ -963,7 +1172,7 @@ impl Agent {
                 Ok(mut manager) => {
                     let discarded_oversized_native =
                         manager.discard_oversized_openai_native_compaction();
-                    let messages = {
+                    let (mut messages, compacted_count, has_active_summary) = {
                         let all_messages = self.session.provider_messages();
                         if self.provider.uses_rayu_compaction() {
                             let action =
@@ -986,7 +1195,10 @@ impl Agent {
                                 crate::compaction::CompactionAction::None => {}
                             }
                         }
-                        manager.messages_for_api_with(all_messages)
+                        let messages = manager.messages_for_api_with(all_messages);
+                        let compacted_count = manager.compacted_count();
+                        let has_active_summary = manager.stats().has_summary;
+                        (messages, compacted_count, has_active_summary)
                     };
                     crate::server::live_status::set_compacting(
                         &self.session.id,
@@ -996,10 +1208,16 @@ impl Agent {
                     if event.is_some() || discarded_oversized_native {
                         self.sync_session_compaction_state_from_manager(&manager);
                     }
+                    drop(manager);
                     if event.is_some() {
                         self.note_compaction_applied();
                         self.persist_session_best_effort("compaction completion");
                     }
+                    self.attach_post_compaction_context(
+                        &mut messages,
+                        compacted_count,
+                        has_active_summary,
+                    );
                     let user_count = messages
                         .iter()
                         .filter(|message| matches!(message.role, Role::User))
@@ -1178,7 +1396,7 @@ impl Agent {
             self.cache_tracker.reset();
             self.kv_cache_monitor.reset();
             self.locked_tools = None;
-            self.mcp_late_register_resolved = false;
+            self.locked_mcp_revision = None;
         }
 
         repaired

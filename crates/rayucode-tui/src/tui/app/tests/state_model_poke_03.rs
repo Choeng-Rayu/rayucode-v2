@@ -124,6 +124,7 @@ impl AuthUxStateSpaceProvider {
                 provider: self.provider_label.to_string(),
                 api_method: "openai-compatible:other-provider".to_string(),
                 available: authed,
+                presentation: None,
                 detail: if authed {
                     "fresh wrong-profile catalog route".to_string()
                 } else {
@@ -131,6 +132,7 @@ impl AuthUxStateSpaceProvider {
                 },
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
         for model in self.models {
@@ -139,6 +141,7 @@ impl AuthUxStateSpaceProvider {
                 provider: self.provider_label.to_string(),
                 api_method: format!("openai-compatible:{}", self.provider_id),
                 available: authed,
+                presentation: None,
                 detail: if authed {
                     "fresh catalog route".to_string()
                 } else {
@@ -146,6 +149,7 @@ impl AuthUxStateSpaceProvider {
                 },
                 usage: None,
                 cheapness: None,
+                access: None,
             });
             if self.include_generic_profile_duplicate {
                 routes.push(crate::provider::ModelRoute {
@@ -153,6 +157,7 @@ impl AuthUxStateSpaceProvider {
                     provider: self.provider_label.to_string(),
                     api_method: "openai-compatible".to_string(),
                     available: authed,
+                    presentation: None,
                     detail: if authed {
                         "duplicate generic direct route".to_string()
                     } else {
@@ -160,6 +165,7 @@ impl AuthUxStateSpaceProvider {
                     },
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
         }
@@ -175,36 +181,44 @@ impl MixedModelRoutesProvider {
                 provider: "OpenAI".to_string(),
                 api_method: "openai-oauth".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "claude-opus-4-6".to_string(),
                 provider: "Anthropic".to_string(),
                 api_method: "claude-oauth".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "Qwen/Qwen3-Coder-480B-A35B-Instruct".to_string(),
                 provider: "Chutes".to_string(),
                 api_method: "openai-compatible:chutes".to_string(),
                 available: true,
+                presentation: None,
                 detail: "https://llm.chutes.ai/v1".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             crate::provider::ModelRoute {
                 model: "deepseek/deepseek-v4-pro".to_string(),
                 provider: "auto".to_string(),
                 api_method: "openrouter".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
         ]
     }
@@ -457,9 +471,11 @@ impl Provider for CountingModelRoutesProvider {
                 provider: "Counting".to_string(),
                 api_method: "test".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect()
     }
@@ -565,6 +581,17 @@ fn test_model_picker_reuses_cached_entries_until_invalidated() {
         1,
         "second open should reuse cached picker entries"
     );
+
+    app.inline_interactive_state = None;
+    app.set_input_for_test("/model counting-b");
+    app.sync_model_picker_preview_from_input();
+    assert!(app.inline_interactive_state.as_ref().unwrap().preview);
+    app.refresh_open_model_picker_after_catalog_update();
+    let picker = app.inline_interactive_state.as_ref().unwrap();
+    assert!(picker.preview, "a cached refresh must preserve preview mode");
+    assert_eq!(picker.filter, "counting-b");
+    assert_eq!(app.input(), "/model counting-b");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     app.invalidate_model_picker_cache();
     app.open_model_picker();
@@ -1599,9 +1626,11 @@ impl Provider for AzureLoginMockProvider {
             provider: "Azure OpenAI".to_string(),
             api_method: "openai-compatible".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }]
     }
 
@@ -2040,8 +2069,10 @@ fn test_model_picker_filter_text_includes_provider_and_method() {
             provider: "Comtegra GPU Cloud".to_string(),
             api_method: "openai-compatible:comtegra".to_string(),
             available: true,
+            presentation: None,
             detail: "https://llm.comtegra.cloud/v1".to_string(),
             estimated_reference_cost_micros: None,
+            access: None,
         }],
         action: crate::tui::PickerAction::Model,
         selected_option: 0,

@@ -734,18 +734,38 @@ impl App {
 }
 
 impl crate::tui::TuiState for App {
+    fn permission_mode(&self) -> crate::protocol::PermissionMode {
+        self.permission_mode
+    }
+
     fn question_active(&self) -> bool {
-        self.question_dialog.is_some()
+        self.permission_dialog.is_some()
+            || self.question_dialog.is_some()
+            || self.model_access_dialog.is_some()
+    }
+
+    fn permission_prompt_active(&self) -> bool {
+        self.permission_dialog.is_some()
     }
 
     fn question_panel_height(&self, width: u16, budget: u16) -> u16 {
-        self.question_dialog
-            .as_ref()
-            .map_or(0, |dialog| dialog.height(width, budget))
+        if let Some(dialog) = &self.permission_dialog {
+            dialog.height(width, budget)
+        } else if let Some(dialog) = &self.question_dialog {
+            dialog.height(width, budget)
+        } else if let Some(dialog) = &self.model_access_dialog {
+            dialog.height(width, budget)
+        } else {
+            0
+        }
     }
 
     fn draw_question_panel(&self, frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect) {
-        if let Some(dialog) = &self.question_dialog {
+        if let Some(dialog) = &self.permission_dialog {
+            dialog.draw(frame, area);
+        } else if let Some(dialog) = &self.question_dialog {
+            dialog.draw(frame, area);
+        } else if let Some(dialog) = &self.model_access_dialog {
             dialog.draw(frame, area);
         }
     }
@@ -1199,6 +1219,15 @@ impl crate::tui::TuiState for App {
         } else {
             Some(self.session.display_name().to_string())
         }
+    }
+
+    fn custom_session_title(&self) -> Option<String> {
+        self.session
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string)
     }
 
     fn server_display_name(&self) -> Option<String> {
@@ -2150,8 +2179,7 @@ impl crate::tui::TuiState for App {
     }
 
     fn legacy_passive_swarm_strip_enabled(&self) -> bool {
-        self.debug_force_inline_gallery
-            || std::env::var_os("RAYU_LEGACY_SWARM_STRIP").is_some()
+        self.debug_force_inline_gallery || std::env::var_os("RAYU_LEGACY_SWARM_STRIP").is_some()
     }
 
     fn project_activity_summary(&self) -> crate::protocol::ProjectActivitySummary {
@@ -2262,6 +2290,15 @@ impl crate::tui::TuiState for App {
     fn expanded_images_version(&self) -> u64 {
         self.expanded_images_version
     }
+    fn is_tool_expanded(&self, tool_key: &str) -> bool {
+        self.expanded_tool_ids.contains(tool_key)
+    }
+    fn expanded_tool_outputs_version(&self) -> u64 {
+        self.expanded_tool_outputs_version
+    }
+    fn side_panel_highlight_line(&self, page_id: &str) -> Option<usize> {
+        self.side_panel_highlight_lines.get(page_id).copied()
+    }
     fn pinned_images_auto_hide_remaining_secs(&self) -> Option<u64> {
         if self.side_panel_user_hidden
             || self.side_panel.focused_page().is_some()
@@ -2292,6 +2329,14 @@ impl crate::tui::TuiState for App {
 
     fn changelog_scroll(&self) -> Option<usize> {
         self.changelog_scroll
+    }
+
+    fn active_pop_message_callout(&self) -> Option<super::pop_messages::PopMessageCalloutView<'_>> {
+        self.pop_messages.callout_view()
+    }
+
+    fn pop_messages_overlay(&self) -> Option<super::pop_messages::PopMessagesOverlayView<'_>> {
+        self.pop_messages.overlay_view()
     }
 
     fn help_scroll(&self) -> Option<usize> {

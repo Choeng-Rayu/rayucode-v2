@@ -30,11 +30,13 @@ fn is_edit_tool_name(name: &str) -> bool {
             | "multiedit"
             | "patch"
             | "apply_patch"
+            | "notebook_edit"
             | "Write"
             | "Edit"
             | "MultiEdit"
             | "Patch"
             | "ApplyPatch"
+            | "NotebookEdit"
     )
 }
 

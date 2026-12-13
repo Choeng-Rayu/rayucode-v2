@@ -211,7 +211,10 @@ pub(super) async fn flush_pending_activity_dashboard_actions(
             DashboardRemoteAction::CommTaskControlRetry {
                 session_id,
                 task_id,
-            } => match remote.comm_task_control(&session_id, &task_id, "retry").await {
+            } => match remote
+                .comm_task_control(&session_id, &task_id, "retry")
+                .await
+            {
                 Ok(id) => {
                     app.activity_dashboard.pending_control_ids.insert(id);
                 }
@@ -372,9 +375,38 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     needs_redraw |= app.prune_irrelevant_background_tasks();
     needs_redraw |= app.refresh_side_panel_linked_content_if_due();
     needs_redraw |= app.poll_model_picker_load();
+    if let Some(dialog) = &mut app.model_access_dialog {
+        let (changed, action) = dialog.poll_async();
+        needs_redraw |= changed;
+        if let Some(action) = action {
+            handle_remote_model_access_action(app, remote, action).await;
+            needs_redraw = true;
+        }
+    }
+    if let Some((model_code, true)) = app.pending_model_access_select.as_ref().cloned() {
+        app.pending_model_access_select = None;
+        app.cancel_pending_provider_failover("Provider auto-switch canceled");
+        match remote.set_model(&model_code).await {
+            Ok(_) => {
+                app.remote_model_switch_in_flight = true;
+                app.push_display_message(DisplayMessage::system(format!(
+                    "✓ Accepted usage terms. Switching to model: {model_code}"
+                )));
+                app.set_status_notice(format!("Model → {model_code}"));
+            }
+            Err(error) => {
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Usage terms accepted, but switching to {model_code} failed: {error}"
+                )));
+                app.set_status_notice("Model switch failed");
+            }
+        }
+        needs_redraw = true;
+    }
     needs_redraw |= app.poll_session_picker_load();
     needs_redraw |= app.poll_session_picker_presence();
     needs_redraw |= app.poll_session_picker_search_submission();
+    needs_redraw |= app.poll_pop_messages();
     needs_redraw |= app.onboarding_tick();
     needs_redraw |= app.progress_update_simulator();
     needs_redraw |= app.refresh_keybindings_if_config_reloaded();
@@ -544,126 +576,126 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
         }
     }
 
-    if app
+    let queue_dispatch_ready = app
         .remote_queue_retry_not_before
-        .is_some_and(|deadline| Instant::now() < deadline)
-    {
-        return needs_redraw;
+        .is_none_or(|deadline| Instant::now() >= deadline);
+    if queue_dispatch_ready {
+        app.remote_queue_retry_not_before = None;
     }
-    app.remote_queue_retry_not_before = None;
 
     // Esc redirect hold. On timeout this arms pending_queued_dispatch, which
     // the next check hands to the normal follow-up path.
     let holding_for_interrupt = app.awaiting_remote_interrupt_ack();
-    if holding_for_interrupt || app.pending_queued_dispatch {
-        return needs_redraw;
-    }
 
     // After a reload `is_processing` stays false until the History bootstrap
     // reports whether the server is still mid-turn. Dispatching queued work
     // before then would inject follow-ups into the still-running turn.
-    if !remote.has_loaded_history() {
-        return needs_redraw;
-    }
-
-    if !app.is_processing && !app.queued_commands.is_empty() {
-        // Commands queued with Ctrl+Enter run before queued prompts. Hand them
-        // to the follow-up dispatcher, which runs them one at a time.
-        app.pending_queued_dispatch = true;
-        needs_redraw = true;
-    } else if !app.is_processing
-        && !app.queued_messages.is_empty()
-        && !app.reload_recovery_blocks_queue()
+    // Keep the watchdogs and background-reload checks below outside this guard
+    // so `recover_stuck_remote_history` can actually fire when History stalls.
+    if queue_dispatch_ready
+        && !holding_for_interrupt
+        && !app.pending_queued_dispatch
+        && remote.has_loaded_history()
     {
-        let mut queued_messages = std::mem::take(&mut app.queued_messages);
-        super::commands::drop_stale_incomplete_todo_pokes(app, &mut queued_messages);
-        let hidden_reminders = std::mem::take(&mut app.hidden_queued_system_messages);
-        let (messages, reminder, display_system_messages) =
-            super::helpers::partition_queued_messages(queued_messages, hidden_reminders);
-        let combined = messages.join("\n\n");
-        let auto_retry = reminder.is_some() && messages.is_empty();
-        crate::logging::info(&format!(
-            "Sending queued continuation message ({} chars)",
-            combined.len()
-        ));
-        for msg in display_system_messages {
-            app.push_display_message(DisplayMessage::system(msg));
-        }
-        for msg in &messages {
-            // Synthetic continuations are for the model, not user prompts.
-            let display = match crate::todo::auto_poke_display_summary(msg) {
-                Some(summary) => DisplayMessage::system(summary.to_string()),
-                None => DisplayMessage::user(msg.clone()),
-            };
-            app.push_display_message(display);
-        }
-        if messages.is_empty() && reminder.is_none() {
-            return true;
-        }
-        if begin_remote_send(
-            app,
-            remote,
-            combined.clone(),
-            vec![],
-            true,
-            reminder.clone(),
-            auto_retry,
-            0,
-        )
-        .await
-        .is_err()
+        if !app.is_processing && !app.queued_commands.is_empty() {
+            // Commands queued with Ctrl+Enter run before queued prompts. Hand them
+            // to the follow-up dispatcher, which runs them one at a time.
+            app.pending_queued_dispatch = true;
+            needs_redraw = true;
+        } else if !app.is_processing
+            && !app.queued_messages.is_empty()
+            && !app.reload_recovery_blocks_queue()
         {
-            // The send never reached the server (e.g. the socket died under a
-            // reload handoff). Dropping the dequeued messages here would lose
-            // them permanently (issue #391); put them back so the queue
-            // re-dispatches after reconnect.
-            crate::logging::error(
-                "Failed to send queued continuation message; restoring it to the queue",
-            );
-            if let Some(reminder) = reminder {
-                app.hidden_queued_system_messages.insert(0, reminder);
+            let mut queued_messages = std::mem::take(&mut app.queued_messages);
+            super::commands::drop_stale_incomplete_todo_pokes(app, &mut queued_messages);
+            let hidden_reminders = std::mem::take(&mut app.hidden_queued_system_messages);
+            let (messages, reminder, display_system_messages) =
+                super::helpers::partition_queued_messages(queued_messages, hidden_reminders);
+            let combined = messages.join("\n\n");
+            let auto_retry = reminder.is_some() && messages.is_empty();
+            crate::logging::info(&format!(
+                "Sending queued continuation message ({} chars)",
+                combined.len()
+            ));
+            for msg in display_system_messages {
+                app.push_display_message(DisplayMessage::system(msg));
             }
-            if !combined.is_empty() {
-                app.queued_messages.insert(0, combined);
+            for msg in &messages {
+                // Synthetic continuations are for the model, not user prompts.
+                let display = match crate::todo::auto_poke_display_summary(msg) {
+                    Some(summary) => DisplayMessage::system(summary.to_string()),
+                    None => DisplayMessage::user(msg.clone()),
+                };
+                app.push_display_message(display);
             }
+            if (!messages.is_empty() || reminder.is_some())
+                && begin_remote_send(
+                    app,
+                    remote,
+                    combined.clone(),
+                    vec![],
+                    true,
+                    reminder.clone(),
+                    auto_retry,
+                    0,
+                )
+                .await
+                .is_err()
+            {
+                // The send never reached the server (e.g. the socket died under a
+                // reload handoff). Dropping the dequeued messages here would lose
+                // them permanently (issue #391); put them back so the queue
+                // re-dispatches after reconnect.
+                crate::logging::error(
+                    "Failed to send queued continuation message; restoring it to the queue",
+                );
+                if let Some(reminder) = reminder {
+                    app.hidden_queued_system_messages.insert(0, reminder);
+                }
+                if !combined.is_empty() {
+                    app.queued_messages.insert(0, combined);
+                }
+            }
+            needs_redraw = true;
         }
-        needs_redraw = true;
-    }
 
-    if !app.is_processing && !app.hidden_queued_system_messages.is_empty() {
-        let reminders = std::mem::take(&mut app.hidden_queued_system_messages);
-        app.reload_recovery_dispatch_pending = false;
-        let combined = reminders.join("\n\n");
-        crate::logging::info(&format!(
-            "Sending hidden continuation reminder ({} chars)",
-            combined.len()
-        ));
-        if begin_remote_send(
-            app,
-            remote,
-            String::new(),
-            vec![],
-            true,
-            Some(combined.clone()),
-            true,
-            0,
-        )
-        .await
-        .is_err()
-        {
-            crate::logging::error(
-                "Failed to send hidden continuation reminder; restoring it to the queue",
-            );
-            if !combined.is_empty() {
-                app.hidden_queued_system_messages.insert(0, combined);
+        if !app.is_processing && !app.hidden_queued_system_messages.is_empty() {
+            let reminders = std::mem::take(&mut app.hidden_queued_system_messages);
+            app.reload_recovery_dispatch_pending = false;
+            let combined = reminders.join("\n\n");
+            crate::logging::info(&format!(
+                "Sending hidden continuation reminder ({} chars)",
+                combined.len()
+            ));
+            if begin_remote_send(
+                app,
+                remote,
+                String::new(),
+                vec![],
+                true,
+                Some(combined.clone()),
+                true,
+                0,
+            )
+            .await
+            .is_err()
+            {
+                crate::logging::error(
+                    "Failed to send hidden continuation reminder; restoring it to the queue",
+                );
+                if !combined.is_empty() {
+                    app.hidden_queued_system_messages.insert(0, combined);
+                }
             }
+            needs_redraw = true;
         }
-        needs_redraw = true;
     }
 
     detect_and_cancel_stall(app, remote).await;
     needs_redraw |= recover_stuck_remote_history(app, remote).await;
-    needs_redraw |= detect_starved_queued_followup(app);
+    if remote.has_loaded_history() {
+        needs_redraw |= detect_starved_queued_followup(app);
+    }
     needs_redraw |= app.maybe_finish_background_client_reload();
     needs_redraw |= app.maybe_hot_reload_onto_new_binary();
     needs_redraw
@@ -706,9 +738,15 @@ pub(super) async fn handle_terminal_event(
     // event. Without this, typing faster than the frame rate queues events and
     // each one costs handle + full draw serially, which reads as input-line
     // lag. Mirrors the identical drain in `local::handle_terminal_event`.
-    const MAX_DRAINED_EVENTS_PER_WAKE: usize = 32;
-    for _ in 0..MAX_DRAINED_EVENTS_PER_WAKE {
+    let mut drained_budget = 0usize;
+    for _ in 0..crate::tui::terminal_events::MAX_RAW_DRAIN_READS_PER_WAKE {
+        if drained_budget >= crate::tui::terminal_events::MAX_DRAINED_EVENTS_PER_WAKE {
+            break;
+        }
         if let Ok(Some(event)) = crate::tui::terminal_events::try_read() {
+            if crate::tui::terminal_events::counts_toward_drain_budget(&event) {
+                drained_budget += 1;
+            }
             needs_redraw |= apply_terminal_event(app, terminal, remote, Some(Ok(event))).await?;
         } else {
             break;
@@ -723,6 +761,76 @@ async fn apply_terminal_event<B: Backend>(
     remote: &mut RemoteConnection,
     event: Option<std::result::Result<Event, std::io::Error>>,
 ) -> Result<bool> {
+    if app.model_access_dialog.is_some() {
+        match &event {
+            Some(Ok(Event::Key(key)))
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('c') =>
+            {
+                // Keep normal interrupt/copy behavior.
+            }
+            Some(Ok(Event::Key(key))) => {
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    crate::tui::ui::note_key_event_read();
+                    app.note_client_interaction();
+                    if !(key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
+                        && let Some(dialog) = &mut app.model_access_dialog
+                        && let Some(action) = dialog
+                            .handle_key(rayucode_tui_core::korean_input::normalize_key_event(*key))
+                    {
+                        handle_remote_model_access_action(app, remote, action).await;
+                    }
+                }
+                return Ok(key.kind != KeyEventKind::Release);
+            }
+            _ => {}
+        }
+    }
+    if app.permission_dialog.is_some() {
+        match &event {
+            Some(Ok(Event::Key(key)))
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('c') =>
+            {
+                // Keep the normal interrupt and copy-selection behavior.
+            }
+            Some(Ok(Event::Key(key))) => {
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    crate::tui::ui::note_key_event_read();
+                    app.note_client_interaction();
+                    if key.modifiers.contains(KeyModifiers::SHIFT)
+                        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                    {
+                        if key.code == KeyCode::PageUp {
+                            app.scroll_up(10);
+                        } else {
+                            app.scroll_down(10);
+                        }
+                        dispatch_compacted_history_load(app, remote).await;
+                    } else if !app.handle_jump_to_latest_key(key.code, key.modifiers)
+                        && !(key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
+                        && let Some(dialog) = &mut app.permission_dialog
+                        && let Some(decision) =
+                            dialog.key(rayucode_tui_core::korean_input::normalize_key_event(*key))
+                    {
+                        let session_id = dialog.active.session_id.clone();
+                        let request_id = dialog.active.request_id.clone();
+                        match remote
+                            .send_permission_response(&session_id, &request_id, decision)
+                            .await
+                        {
+                            Ok(id) => dialog.submitted = Some(id),
+                            Err(error) => {
+                                dialog.error = Some(format!("Could not send decision: {error}"))
+                            }
+                        }
+                    }
+                }
+                return Ok(key.kind != KeyEventKind::Release);
+            }
+            _ => {}
+        }
+    }
     if app.question_dialog.is_some() {
         match &event {
             Some(Ok(Event::Key(key)))
@@ -1019,6 +1127,36 @@ pub(super) async fn handle_bus_event(
                 ));
                 app.finish_auth_catalog_refresh();
                 app.set_status_notice("Model setup will retry after reconnect");
+            }
+            true
+        }
+        Ok(BusEvent::AuthInvalidated { provider }) => {
+            if crate::tui::is_ssh_remote() {
+                return true;
+            }
+            crate::auth::AuthStatus::invalidate_cache();
+            app.invalidate_model_picker_cache();
+            if provider
+                .as_deref()
+                .is_none_or(|p| p.eq_ignore_ascii_case("rayu"))
+            {
+                app.refresh_pop_messages_on_auth_change();
+            }
+            if !crate::rayu::other_providers_enabled() && !crate::rayu::has_credentials() {
+                app.remote_model_options.clear();
+                app.remote_available_entries.clear();
+                app.remote_provider_model = None;
+            }
+            let provider_hint = provider
+                .as_deref()
+                .and_then(auth_provider_hint_for_login_provider);
+            if let Err(error) = remote
+                .notify_auth_changed_event(provider_hint, None, false)
+                .await
+            {
+                crate::logging::warn(&format!(
+                    "Failed to notify server about auth logout: {error}"
+                ));
             }
             true
         }
@@ -1367,6 +1505,8 @@ pub(super) fn handle_disconnect(
     reason: Option<RemoteDisconnectReason>,
 ) {
     app.question_dialog = None;
+    app.permission_dialog = None;
+    app.model_access_dialog = None;
     app.reset_activity_dashboard_on_disconnect();
     app.remote_model_switch_in_flight = false;
     app.pending_agent_model_request_id = None;
@@ -1645,6 +1785,7 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
         // stop hammering the server (which would otherwise flicker the UI).
         const MAX_AUTO_SERVER_RELOADS: u32 = 3;
         if app.server_auto_reload_attempts >= MAX_AUTO_SERVER_RELOADS {
+            app.reloading_stale_server_to_match_client = false;
             crate::logging::warn(&format!(
                 "Suppressing server auto-reload after {} attempts; server keeps reporting an update (possible reload loop, issue #277)",
                 app.server_auto_reload_attempts
@@ -1657,6 +1798,7 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
             app.server_auto_reload_attempts += 1;
             app.append_reload_message("Reloading server with newer binary...");
             if let Err(err) = remote.reload().await {
+                app.reloading_stale_server_to_match_client = false;
                 app.push_display_message(DisplayMessage::error(format!(
                     "Failed to auto-reload server: {}. Use `/reload` to retry.",
                     err
@@ -1665,6 +1807,7 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
             }
         }
     } else {
+        app.reloading_stale_server_to_match_client = false;
         app.push_display_message(DisplayMessage::system(
             "ℹ Newer server binary detected. Auto-reload is disabled by `display.auto_server_reload = false`. Use `/reload` manually when you're ready.".to_string(),
         ));
@@ -2155,6 +2298,7 @@ fn format_stall_duration(timeout: Duration) -> String {
 
 fn stream_watchdog_active(app: &App) -> bool {
     app.is_processing
+        && app.permission_dialog.is_none()
         && app.question_dialog.is_none()
         && !matches!(app.status, ProcessingStatus::RunningTool(_))
 }
@@ -2508,6 +2652,10 @@ fn handle_disconnected_key_internal(
         }
     }
 
+    if app.handle_command_suggestion_key(code, modifiers) {
+        return Ok(());
+    }
+
     if input::is_alternate_enter(code, modifiers) {
         queue_message_for_reconnect(app);
         return Ok(());
@@ -2585,7 +2733,10 @@ fn handle_disconnected_key_internal(
             app.autocomplete();
         }
         KeyCode::Enter => {
-            queue_message_for_reconnect(app);
+            // Stray post-paste Enter from some terminals is not a submit (#544).
+            if !input::consume_paste_trailing_enter() {
+                queue_message_for_reconnect(app);
+            }
         }
         KeyCode::Up | KeyCode::PageUp => {
             let inc = if code == KeyCode::PageUp { 10 } else { 1 };
@@ -2603,6 +2754,63 @@ fn handle_disconnected_key_internal(
     }
 
     Ok(())
+}
+
+async fn handle_remote_model_access_action(
+    app: &mut App,
+    remote: &mut RemoteConnection,
+    action: super::model_access_dialog::ModelAccessDialogAction,
+) {
+    use super::model_access_dialog::ModelAccessDialogAction;
+    match action {
+        ModelAccessDialogAction::Close => {
+            app.model_access_dialog = None;
+            app.request_full_repaint();
+        }
+        ModelAccessDialogAction::OpenModelPicker => {
+            app.model_access_dialog = None;
+            app.open_model_picker();
+            app.request_full_repaint();
+        }
+        ModelAccessDialogAction::OpenUrl(url) => {
+            app.open_model_access_url(&url);
+        }
+        ModelAccessDialogAction::RefreshCatalog => match remote.refresh_models().await {
+            Ok(()) => {
+                app.set_status_notice("Refreshing model catalog…");
+                if let Some(dialog) = &mut app.model_access_dialog {
+                    dialog.notice =
+                        Some("Requested model catalog refresh from daemon.".to_string());
+                }
+            }
+            Err(err) => {
+                if let Some(dialog) = &mut app.model_access_dialog {
+                    dialog.error = Some(format!("Failed to refresh catalog: {err}"));
+                }
+            }
+        },
+        ModelAccessDialogAction::AcceptedAndSelect { model_code } => {
+            app.model_access_dialog = None;
+            app.pending_model_access_select = Some((model_code.clone(), false));
+            match remote.refresh_models().await {
+                Ok(()) => {
+                    app.set_status_notice(format!("Terms accepted — unlocking {model_code}…"));
+                }
+                Err(err) => {
+                    app.pending_model_access_select = None;
+                    app.push_display_message(DisplayMessage::system(format!(
+                        "✓ Terms accepted for {model_code}, but catalog refresh failed ({err}). Run `/model refresh` then `/model {model_code}`."
+                    )));
+                    app.set_status_notice("Terms accepted");
+                }
+            }
+            app.request_full_repaint();
+        }
+        ModelAccessDialogAction::CancelledPending { model_code } => {
+            let _ = remote.refresh_models().await;
+            app.set_status_notice(format!("Cancelled pending request for {model_code}"));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -334,12 +334,22 @@ fn description_includes_swarm_prompt_guidance() {
 
 #[test]
 fn existing_tool_keeps_prompt_while_new_tool_loads_edit() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("RAYU_HOME");
+    let rayu_home = tempfile::tempdir().unwrap();
+    crate::env::set_var("RAYU_HOME", rayu_home.path());
+
     let project = tempfile::tempdir().unwrap();
     let prompt_dir = project.path().join(".rayu");
     std::fs::create_dir_all(&prompt_dir).unwrap();
     let prompt_path = prompt_dir.join("swarm-prompt.md");
     std::fs::write(&prompt_path, "first routing version").unwrap();
 
+    // Untrusted workspace must ignore repo-local .rayu/swarm-prompt.md.
+    let untrusted = CommunicateTool::new_for_working_dir(Some(project.path()));
+    assert!(!untrusted.description().contains("first routing version"));
+
+    crate::config::Config::trust_workspace(project.path()).unwrap();
     let existing = CommunicateTool::new_for_working_dir(Some(project.path()));
     std::fs::write(&prompt_path, "second routing version").unwrap();
     let newly_created = CommunicateTool::new_for_working_dir(Some(project.path()));
@@ -351,6 +361,12 @@ fn existing_tool_keeps_prompt_while_new_tool_loads_edit() {
             .description()
             .contains("second routing version")
     );
+
+    if let Some(prev_home) = prev_home {
+        crate::env::set_var("RAYU_HOME", prev_home);
+    } else {
+        crate::env::remove_var("RAYU_HOME");
+    }
 }
 
 #[test]
@@ -398,18 +414,22 @@ fn format_swarm_model_list_renders_routes_and_default() {
             provider: "OpenAI".to_string(),
             api_method: "openai-api-key".to_string(),
             available: true,
+            presentation: None,
             detail: "API key".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         },
         rayucode_provider_core::ModelRoute {
             model: "claude-fable-5".to_string(),
             provider: "Anthropic".to_string(),
             api_method: "anthropic-api-key".to_string(),
             available: false,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         },
     ];
     let output =
@@ -428,9 +448,11 @@ fn format_swarm_model_list_caps_huge_catalogs_and_filters() {
         provider: "OpenRouter".to_string(),
         api_method: "openrouter".to_string(),
         available,
+        presentation: None,
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     };
     let mut routes: Vec<_> = (0..3000)
         .map(|i| route(format!("vendor/model-{i}"), i % 2 == 0))

@@ -8,30 +8,35 @@
 //! moved off the vetted gateway URL. Model ids on the wire are BARE (the
 //! `rayu:` routing prefix is stripped before sending).
 //!
-//! Request shaping reuses [`rayucode_provider_anthropic`] (format_messages /
-//! format_tools / build_system_param); the SSE parser is this crate's own
-//! compact implementation ([`sse`]). A 401 before any model output triggers a
-//! single token refresh and replay (the grok-build `AuthRetryStream` pattern).
+//! Request shaping lives in the crate's own [`messages_wire`] module
+//! (format_messages / format_tools / build_system_param_split); the SSE parser
+//! is this crate's own compact implementation ([`sse`]). A 401 before any model
+//! output triggers a single token refresh and replay (`AuthRetryStream`).
 //!
 //! The model catalog is LIVE ([`catalog`]): JWT sessions fetch
 //! `/me/entitlements`, API keys fetch the gateway's `/v1/models`. The small
 //! static array in `catalog` is an offline fallback only, never an allowlist.
 
 mod catalog;
+mod messages_wire;
 mod retry;
 mod sse;
 
-pub use catalog::{CatalogRoute, RayuCatalogModel, small_fast_model_for};
+pub use catalog::{
+    BridgeCatalog, BridgeTiers, CatalogRoute, RayuCatalogModel, bridge_catalog,
+    small_fast_model_for,
+};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
-use rayucode_message_types::{Message, StreamEvent, ToolDefinition};
-use rayucode_provider_anthropic::{
+use messages_wire::{
     ApiOutputConfig, ApiRequest, ApiThinking, attach_tool_thought_signatures,
-    build_system_param_split, format_messages, format_messages_with_identity, format_tools,
+    build_system_param_split, format_messages, format_messages_with_cache, format_tools,
     request_tools,
 };
+use rayucode_core::product::Product;
+use rayucode_message_types::{Message, StreamEvent, ToolDefinition};
 use rayucode_provider_core::{
     EventStream, ModelCatalogRefreshSummary, ModelRoute, Provider, summarize_model_catalog_refresh,
 };
@@ -74,22 +79,29 @@ pub struct RayuProvider {
     catalog: Arc<catalog::CatalogCache>,
     reasoning_effort: Arc<Mutex<Option<String>>>,
     session_id: Arc<Mutex<Option<String>>>,
+    /// Per-instance product scope (`None` falls back to `Product::current()`).
+    /// Cloned independently in `fork()` so Desktop, VS Code, and CLI sessions
+    /// on a shared daemon stay strictly isolated (`SEC-6`).
+    client_product: Arc<Mutex<Option<Product>>>,
 }
 
 impl RayuProvider {
     pub fn new() -> Self {
-        let catalog = Arc::new(catalog::CatalogCache::default());
+        // One process-wide cache: the daemon runs many RayuProvider instances
+        // (root session, forked workers, side questions, the Claude bridge) and
+        // they must share one catalog TTL instead of each fetching it.
+        let catalog = catalog::shared();
         // Synchronous cold start: best-known disk catalog for the current
         // endpoint, else the documented offline fallback. Prefetch replaces
         // this with the live catalog.
-        let initial = catalog.best_known();
-        let model =
-            catalog::default_model_for(initial.route, &initial.models).unwrap_or_else(String::new);
+        let initial = catalog.best_known_for(Product::current());
+        let model = catalog::default_model_for(initial.route, &initial.models).unwrap_or_default();
         Self {
             model: Arc::new(Mutex::new(model)),
             catalog,
             reasoning_effort: Arc::new(Mutex::new(None)),
             session_id: Arc::new(Mutex::new(None)),
+            client_product: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -116,9 +128,19 @@ impl RayuProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn lock_client_product(&self) -> std::sync::MutexGuard<'_, Option<Product>> {
+        self.client_product
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn resolved_client_product(&self) -> Product {
+        self.lock_client_product().unwrap_or_else(Product::current)
+    }
+
     fn catalog_entry_for(&self, model: &str) -> Option<catalog::RayuCatalogModel> {
         self.catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .into_iter()
             .find(|row| row.id == model)
@@ -127,7 +149,7 @@ impl RayuProvider {
     /// Keep the user's selected model while it still exists in the catalog;
     /// otherwise apply the route's default-model rule (TS parity).
     fn apply_default_model(&self) {
-        let catalog = self.catalog.best_known();
+        let catalog = self.catalog.best_known_for(self.resolved_client_product());
         let mut model = self.lock_model();
         let in_catalog = catalog.models.iter().any(|row| row.id == *model);
         if !in_catalog
@@ -170,19 +192,19 @@ impl RayuProvider {
 
         let cache_ttl_1h = rayucode_base::provider::anthropic::is_cache_ttl_1h()
             && model.to_ascii_lowercase().contains("claude");
-        let mut api_messages = format_messages(messages, false);
+        let mut api_messages = format_messages(messages);
         attach_tool_thought_signatures(&mut api_messages, messages);
-        let api_messages = format_messages_with_identity(api_messages, false, cache_ttl_1h);
+        let api_messages = format_messages_with_cache(api_messages, cache_ttl_1h);
         let api_tools = if supports_tools == Some(false) {
             None
         } else {
-            request_tools(format_tools(tools, false, cache_ttl_1h), Vec::new())
+            request_tools(format_tools(tools, cache_ttl_1h), Vec::new())
         };
 
         let request = ApiRequest {
             model: model.clone(),
             max_tokens,
-            system: build_system_param_split(system_static, system_dynamic, false, cache_ttl_1h),
+            system: build_system_param_split(system_static, system_dynamic, cache_ttl_1h),
             messages: api_messages,
             tools: api_tools,
             metadata: None,
@@ -197,6 +219,7 @@ impl RayuProvider {
         let request_id = new_request_id();
         let idle_timeout =
             rayucode_base::provider::stream_idle_timeout_for_effort(stored_effort.as_deref());
+        let client_header = rayucode_base::rayu::client_product_for(self.resolved_client_product());
         let mut req_builder = http_client()
             .post(&url)
             .bearer_auth(credential)
@@ -204,7 +227,7 @@ impl RayuProvider {
                 "anthropic-version",
                 rayucode_base::provider_catalog::ANTHROPIC_VERSION_HEADER_VALUE,
             )
-            .header("x-rayu-client", rayucode_base::rayu::client_product())
+            .header("x-rayu-client", client_header)
             .header(CLIENT_APP_VERSION_HEADER, env!("CARGO_PKG_VERSION"))
             .header(REQUEST_ID_HEADER, &request_id)
             .header(LOGICAL_REQUEST_ID_HEADER, logical_request_id)
@@ -267,13 +290,25 @@ impl RayuProvider {
                     retry_after.map(|r| r.remaining()),
                 )
             {
-                return Err(retry::CapacityError::new(gateway_error.to_string(), retry_after).into());
+                return Err(
+                    retry::CapacityError::new(gateway_error.to_string(), retry_after).into(),
+                );
+            }
+            if should_retry
+                && retry::is_transient_gateway_status(status.as_u16(), &gateway_error.parsed)
+            {
+                return Err(retry::TransientGatewayError(gateway_error).into());
             }
             return Err(gateway_error.into());
         }
         let trace = sse::ResponseTrace::from_response(&response, request_id);
         rayucode_base::logging::debug(&format!("Rayu gateway stream opened: {}", trace.describe()));
-        Ok(sse::stream_events(response, trace, idle_timeout, Some(model)))
+        Ok(sse::stream_events(
+            response,
+            trace,
+            idle_timeout,
+            Some(model),
+        ))
     }
 
     /// One full attempt: send, and on a 401 before output refresh the JWT and
@@ -286,9 +321,12 @@ impl RayuProvider {
         system_dynamic: Arc<String>,
         logical_request_id: Arc<String>,
     ) -> Result<EventStream> {
-        let credential = rayucode_base::rayu::gateway_credential()
+        let product = self.resolved_client_product();
+        let credential = rayucode_base::rayu::gateway_credential_for(product)
             .await
-            .context("No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY")?;
+            .context(
+                "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY",
+            )?;
         let auth_kind = rayucode_base::rayu::RayuAuthKind::from_credential(&credential);
         let first = self
             .complete_once(
@@ -302,7 +340,7 @@ impl RayuProvider {
             .await;
         // Only a JWT session can be refreshed; an API-key 401 surfaces as-is.
         if auth_kind != rayucode_base::rayu::RayuAuthKind::AccountJwt
-            || !rayucode_base::rayu::has_usable_session()
+            || !rayucode_base::rayu::has_usable_session_for(product)
         {
             return first;
         }
@@ -310,9 +348,9 @@ impl RayuProvider {
         let retry = move || -> RetryFuture {
             Box::pin(async move {
                 let Some(fresh) =
-                    rayucode_base::rayu::refresh_access_token(Some(&credential)).await
+                    rayucode_base::rayu::refresh_access_token_for(product, Some(&credential)).await
                 else {
-                    if !rayucode_base::rayu::has_usable_session() {
+                    if !rayucode_base::rayu::has_usable_session_for(product) {
                         // Refresh token was definitively rejected (400/401) and cleared.
                         return Err(rayucode_base::rayu::RayuGatewayError::session_expired(
                             "Your Rayu session has expired (HTTP 401). Sign in again with /login rayu.",
@@ -339,7 +377,7 @@ impl RayuProvider {
                     Ok(stream) => Ok(stream),
                     Err(err)
                         if is_unauthorized_error(&err)
-                            && rayucode_base::rayu::has_usable_session() =>
+                            && rayucode_base::rayu::has_usable_session_for(product) =>
                     {
                         Err(rayucode_base::rayu::RayuGatewayError::session_expired(
                             "Rayu gateway rejected your renewed session (HTTP 401). Run /login rayu to sign in again; if this persists, the gateway may be misconfigured.",
@@ -416,9 +454,10 @@ fn rayu_max_output_tokens(model: &str, catalog_max: Option<u32>) -> u32 {
         return tokens;
     }
     let m = model.to_ascii_lowercase();
-    if m.contains("deepseek-chat") && !m.contains("reason") {
-        8_192
-    } else if m.contains("claude-3-5-") || m.contains("claude-3.5-") {
+    if (m.contains("deepseek-chat") && !m.contains("reason"))
+        || m.contains("claude-3-5-")
+        || m.contains("claude-3.5-")
+    {
         8_192
     } else if m.contains("claude-3-haiku")
         || m.contains("claude-3-sonnet")
@@ -561,7 +600,7 @@ fn format_credit_multiplier(mult: f64) -> String {
 
 fn format_context_tokens(ctx: u64) -> String {
     if ctx >= 1_000_000 {
-        if ctx % 1_000_000 == 0 || (1_000_000..=1_060_000).contains(&ctx) {
+        if ctx.is_multiple_of(1_000_000) || (1_000_000..=1_060_000).contains(&ctx) {
             format!("{}M ctx", (ctx as f64 / 1_000_000.0).round() as u64)
         } else {
             let m = ctx as f64 / 1_000_000.0;
@@ -575,9 +614,10 @@ fn format_context_tokens(ctx: u64) -> String {
     }
 }
 
-/// Formats Rayu hosted model metadata to match `rayu-cli`
-/// (e.g. `Credits x0.5(discount 30%) · rayu-hosted · DeepSeek-V4.1-flash:lastest · 1M ctx`).
-fn format_rayu_route_detail(model: &catalog::RayuCatalogModel) -> String {
+/// Build the legacy detail and the picker copy from the same catalog fields.
+fn format_rayu_route_details(
+    model: &catalog::RayuCatalogModel,
+) -> (String, rayucode_provider_core::ModelRoutePresentation) {
     let mut parts = Vec::new();
     if let Some(desc) = model
         .description
@@ -585,28 +625,58 @@ fn format_rayu_route_detail(model: &catalog::RayuCatalogModel) -> String {
         .filter(|s| !s.trim().is_empty())
     {
         parts.push(desc.trim().to_string());
-    } else if let Some(mult) = model.credit_multiplier.filter(|m| m.is_finite() && *m > 0.0) {
+    } else if let Some(mult) = model
+        .credit_multiplier
+        .filter(|m| m.is_finite() && *m > 0.0)
+    {
         parts.push(format!("Credits x{}", format_credit_multiplier(mult)));
     }
-    parts.push("rayu-hosted".to_string());
-    if let Some(label) = model.label.as_deref().filter(|s| !s.trim().is_empty()) {
-        parts.push(label.trim().to_string());
-    }
+    let label = model
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut legacy = parts.clone();
+    legacy.push("rayu-hosted".to_string());
+    legacy.extend(label.map(str::to_string));
     if let Some(ctx) = model
         .context_window
         .or(model.max_input_tokens)
         .filter(|w| *w > 0)
     {
-        parts.push(format_context_tokens(ctx));
+        let context = format_context_tokens(ctx);
+        legacy.push(context.clone());
+        parts.push(context);
     }
     if model.supports_tools == Some(false) {
+        legacy.push("no tools".to_string());
         parts.push("no tools".to_string());
     }
     let mut detail = parts.join(" · ");
+    let mut legacy = legacy.join(" · ");
     if !model.usable {
-        detail.push_str(" (visible, not included in your plan)");
+        let status = match model.access_status.as_deref() {
+            Some("request_required") | Some("request_rejected") => {
+                "(no permission — request RayuCode team)"
+            }
+            Some("request_pending") => "(access request pending RayuCode team review)",
+            Some("policy_acceptance_required") => "(accept Terms & Conditions before first use)",
+            Some("permission_required") | Some("denied") => {
+                "(no permission — contact RayuCode team)"
+            }
+            _ => "(visible, not included in your plan)",
+        };
+        for text in [&mut legacy, &mut detail] {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(status);
+        }
     }
-    detail
+    (
+        legacy,
+        rayucode_provider_core::ModelRoutePresentation::rayu(&model.id, label, &detail),
+    )
 }
 
 impl Default for RayuProvider {
@@ -651,7 +721,7 @@ pub(crate) fn http_client() -> reqwest::Client {
 /// endpoint overrides, but this crate re-checks before attaching any Bearer
 /// credential — https anywhere, http only on loopback, never userinfo,
 /// http(s) only.
-pub(crate) fn ensure_safe_bearer_endpoint(url: &str) -> Result<()> {
+pub fn ensure_safe_bearer_endpoint(url: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url).context("Invalid Rayu endpoint URL")?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         // Never echo the URL here: it may embed a credential.
@@ -695,13 +765,10 @@ fn is_unauthorized_text(text: &str) -> bool {
 }
 
 fn is_unauthorized_error(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|e| {
-            e.downcast_ref::<rayucode_base::rayu::RayuGatewayError>()
-                .is_some_and(rayucode_base::rayu::RayuGatewayError::is_unauthorized)
-        })
-        || is_unauthorized_text(&format!("{error:#}"))
+    error.chain().any(|e| {
+        e.downcast_ref::<rayucode_base::rayu::RayuGatewayError>()
+            .is_some_and(rayucode_base::rayu::RayuGatewayError::is_unauthorized)
+    }) || is_unauthorized_text(&format!("{error:#}"))
 }
 
 fn is_unauthorized_item(item: &Result<StreamEvent>) -> bool {
@@ -780,6 +847,24 @@ impl Provider for RayuProvider {
     fn set_session_id(&self, session_id: &str) {
         let trimmed = session_id.trim();
         *self.lock_session_id() = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+
+    fn set_client_product(&self, product: Product) {
+        *self.lock_client_product() = Some(product);
+        self.apply_default_model();
+    }
+
+    fn client_product(&self) -> Product {
+        self.resolved_client_product()
+    }
+
+    fn catalog_sharing_identity(&self) -> Option<String> {
+        let product = self.resolved_client_product();
+        let route = catalog::current_route_for(product);
+        Some(format!(
+            "{:?}",
+            ("rayu-runtime-v1", product.as_str(), route)
+        ))
     }
 
     async fn complete(
@@ -869,7 +954,7 @@ impl Provider for RayuProvider {
 
     fn available_models_display(&self) -> Vec<String> {
         self.catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .into_iter()
             .map(|model| model.id)
@@ -877,7 +962,10 @@ impl Provider for RayuProvider {
     }
 
     fn available_models_for_switching(&self) -> Vec<String> {
-        let models = self.catalog.best_known().models;
+        let models = self
+            .catalog
+            .best_known_for(self.resolved_client_product())
+            .models;
         let usable: Vec<String> = models
             .iter()
             .filter(|model| model.usable)
@@ -893,32 +981,47 @@ impl Provider for RayuProvider {
 
     fn model_routes(&self) -> Vec<ModelRoute> {
         self.catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .into_iter()
-            .map(|model| ModelRoute {
-                detail: format_rayu_route_detail(&model),
-                model: model.id,
-                provider: rayucode_base::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
-                api_method: rayucode_base::rayu::RAYU_ROUTE_API_METHOD.to_string(),
-                available: model.usable,
-                usage: None,
-                cheapness: None,
+            .map(|model| {
+                let (detail, presentation) = format_rayu_route_details(&model);
+                let access = rayucode_provider_core::ModelAccessMetadata {
+                    access_mode: model.access_mode,
+                    access_status: model.access_status,
+                    requires_policy: model.requires_policy,
+                    policy_version: model.policy_version,
+                    policy_title: model.policy_title,
+                    request_url: model.request_url,
+                };
+                ModelRoute {
+                    presentation: Some(presentation),
+                    detail,
+                    model: model.id,
+                    provider: rayucode_base::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
+                    api_method: rayucode_base::rayu::RAYU_ROUTE_API_METHOD.to_string(),
+                    available: model.usable,
+                    usage: None,
+                    cheapness: None,
+                    access: (!access.is_empty()).then_some(access),
+                }
             })
             .collect()
     }
 
     async fn prefetch_models(&self) -> Result<()> {
-        self.catalog.prefetch().await?;
+        let product = self.resolved_client_product();
+        self.catalog.prefetch_for(product).await?;
         self.apply_default_model();
         Ok(())
     }
 
     async fn refresh_model_catalog(&self) -> Result<ModelCatalogRefreshSummary> {
+        let product = self.resolved_client_product();
         let before_models = self.available_models_display();
         let before_routes = self.model_routes();
         // Explicit refresh always bypasses fresh memory and disk caches.
-        self.catalog.force_refresh().await?;
+        self.catalog.force_refresh_for(product).await?;
         self.apply_default_model();
         let after_models = self.available_models_display();
         let after_routes = self.model_routes();
@@ -931,17 +1034,19 @@ impl Provider for RayuProvider {
     }
 
     fn on_auth_changed(&self) {
-        // Drop the memory catalog so the next prefetch re-fetches with the new
-        // credential/endpoint. Disk stays as last-good until then.
-        self.catalog.clear_memory();
+        // Drop this product's memory catalog so the next prefetch re-fetches
+        // with the new credential/endpoint without evicting other products.
+        self.catalog
+            .clear_memory_for(self.resolved_client_product());
     }
 
     async fn invalidate_credentials(&self) {
-        self.catalog.clear_memory();
+        self.catalog
+            .clear_memory_for(self.resolved_client_product());
     }
 
     fn active_auth_method_label(&self) -> Option<&'static str> {
-        if rayucode_base::rayu::has_usable_session() {
+        if rayucode_base::rayu::has_usable_session_for(self.resolved_client_product()) {
             Some("Rayu account login")
         } else if rayucode_base::rayu::has_api_key() {
             Some("Rayu API key")
@@ -961,7 +1066,7 @@ impl Provider for RayuProvider {
     fn supports_image_input(&self) -> bool {
         let model = self.model();
         self.catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .iter()
             .find(|row| row.id == model)
@@ -973,7 +1078,7 @@ impl Provider for RayuProvider {
         let model = self.model();
         if let Some(window) = self
             .catalog
-            .best_known()
+            .best_known_for(self.resolved_client_product())
             .models
             .iter()
             .find(|row| row.id == model)
@@ -995,6 +1100,7 @@ impl Provider for RayuProvider {
             catalog: Arc::clone(&self.catalog),
             reasoning_effort: Arc::new(Mutex::new(self.lock_effort().clone())),
             session_id: Arc::new(Mutex::new(self.lock_session_id().clone())),
+            client_product: Arc::new(Mutex::new(*self.lock_client_product())),
         })
     }
 }

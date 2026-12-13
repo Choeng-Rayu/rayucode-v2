@@ -88,16 +88,16 @@ fn test_mouse_scroll_over_tool_side_panel_updates_visible_render() {
         row: diff_area.y + diff_area.height.saturating_sub(2).min(3),
         modifiers: KeyModifiers::empty(),
     });
-    assert_eq!(app.diff_pane_scroll, 3);
+    assert_eq!(app.diff_pane_scroll, 1);
 
     let after = render_and_snap(&app, &mut terminal);
-    assert_eq!(crate::tui::ui::last_diff_pane_effective_scroll(), 3);
+    assert_eq!(crate::tui::ui::last_diff_pane_effective_scroll(), 1);
     assert_ne!(
         before, after,
         "hover scrolling should repaint the side panel"
     );
-    assert!(after.contains("side-scroll-04"));
-    assert!(after.contains("side-scroll-05"));
+    assert!(after.contains("side-scroll-02"));
+    assert!(after.contains("side-scroll-03"));
     assert!(!after.contains("side-scroll-01"));
 }
 
@@ -246,12 +246,18 @@ fn test_removed_pinned_diff_config_shows_compact_edit_without_side_pane() {
         "removed pinned mode must not allocate a side pane"
     );
     assert!(
-        text.contains("Write(src/demo.rs)") && text.contains("tok") && !text.contains("+1 -0"),
-        "compact edit row must show the operation and metrics: {text}"
+        text.contains("Write(src/demo.rs)") && text.contains("tok") && text.contains("+1 -0"),
+        "inline edit row must show operation, metrics, and structured diff header: {text}"
     );
     assert!(
-        !text.contains("fn demo() {}"),
-        "diff body belongs in details: {text}"
+        text.contains("fn demo() {}"),
+        "structured inline diff renders directly in main chat when diff_mode is Inline: {text}"
+    );
+    app.diff_mode = crate::config::DiffDisplayMode::Off;
+    let hidden = render_and_snap(&app, &mut terminal);
+    assert!(
+        !hidden.contains("fn demo() {}"),
+        "diff body hides in main chat when diff_mode is Off: {hidden}"
     );
     app.open_transcript_view();
     let detail = render_and_snap(&app, &mut terminal);

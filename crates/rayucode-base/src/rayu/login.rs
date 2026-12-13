@@ -5,8 +5,14 @@
 //!   2. open the browser to `{web}/cli-login?port=<port>&state=<state>`;
 //!   3. the website signs the user in and redirects the browser to
 //!      `http://127.0.0.1:<port>/callback?code=<code>&state=<state>`;
-//!   4. verify state, exchange the one-time code at `POST {api}/cli/token`;
+//!   4. verify state, exchange the one-time code at `POST {api}/cli/token`
+//!      (`/vscode/token` or `/desktop/token` when the engine runs as that
+//!      product, so the backend records which product signed in);
 //!   5. persist the session (0600).
+//!
+//! VS Code and Desktop open the same loopback page with `client=<product>`;
+//! the website then mints a code bound to that product. The CLI's URL and
+//! endpoint are exactly what they always were.
 //!
 //! Binding explicitly to 127.0.0.1 (IPv4) matches the website's redirect and
 //! avoids the "localhost resolves to ::1" mismatch on IPv6-first systems.
@@ -16,8 +22,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use super::session::{RayuSession, RayuSessionUser, write_session};
+use super::session::{RayuSession, RayuSessionUser, write_session_for};
 use super::urls::{api_base, web_base};
+use rayucode_core::product::Product;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,6 +50,7 @@ pub struct PreparedRayuLogin {
     listener: tokio::net::TcpListener,
     state: String,
     url: String,
+    product: Product,
 }
 
 impl PreparedRayuLogin {
@@ -50,6 +58,11 @@ impl PreparedRayuLogin {
     /// an active Tokio runtime so synchronous UI callers can display the exact
     /// sign-in URL immediately before spawning `wait_and_exchange`.
     pub fn prepare_sync() -> Result<Self> {
+        Self::prepare_sync_for(Product::current())
+    }
+
+    /// Synchronously bind an ephemeral loopback listener for `product`.
+    pub fn prepare_sync_for(product: Product) -> Result<Self> {
         let state = new_state();
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
             .context("Could not start the Rayu login callback server on 127.0.0.1")?;
@@ -57,26 +70,33 @@ impl PreparedRayuLogin {
         let listener = tokio::net::TcpListener::from_std(std_listener)
             .context("Could not register Rayu login callback listener with Tokio")?;
         let port = listener.local_addr()?.port();
-        let url = build_cli_login_url(&web_base(), port, &state);
+        let url = build_login_url(&web_base(), port, &state, product);
         Ok(Self {
             listener,
             state,
             url,
+            product,
         })
     }
 
     /// Bind an ephemeral loopback listener on `127.0.0.1:0` and build the login URL.
     pub async fn prepare() -> Result<Self> {
+        Self::prepare_for(Product::current()).await
+    }
+
+    /// Bind an ephemeral loopback listener on `127.0.0.1:0` for `product`.
+    pub async fn prepare_for(product: Product) -> Result<Self> {
         let state = new_state();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .context("Could not start the Rayu login callback server on 127.0.0.1")?;
         let port = listener.local_addr()?.port();
-        let url = build_cli_login_url(&web_base(), port, &state);
+        let url = build_login_url(&web_base(), port, &state, product);
         Ok(Self {
             listener,
             state,
             url,
+            product,
         })
     }
 
@@ -99,25 +119,55 @@ impl PreparedRayuLogin {
         )
         .await
         .map_err(|_| anyhow!("Rayu login timed out (5 minutes)."))??;
-        exchange_code(&code, &self.state).await
+        exchange_code_for(self.product, &code, &self.state).await
     }
 }
 
 /// Exchange a manually pasted callback URL (for SSH / headless browsers) into
-/// a persisted Rayu session.
+/// a persisted Rayu session for the running product.
 pub async fn exchange_callback_url(callback_url: &str) -> Result<RayuSessionUser> {
+    exchange_callback_url_for(Product::current(), callback_url).await
+}
+
+/// Exchange a manually pasted callback URL for `product`.
+pub async fn exchange_callback_url_for(
+    product: Product,
+    callback_url: &str,
+) -> Result<RayuSessionUser> {
     let (code, state) = parse_callback_url(callback_url)?;
-    exchange_code(&code, &state).await
+    exchange_code_for(product, &code, &state).await
 }
 
 /// Build the website login URL the browser is pointed at. Pure (testable).
-pub(super) fn build_cli_login_url(web_base_url: &str, port: u16, state: &str) -> String {
+pub(super) fn build_login_url(
+    web_base_url: &str,
+    port: u16,
+    state: &str,
+    product: Product,
+) -> String {
     let mut url = url::Url::parse(&format!("{}/cli-login", web_base_url.trim_end_matches('/')))
         .expect("validated web base");
-    url.query_pairs_mut()
-        .append_pair("port", &port.to_string())
-        .append_pair("state", state);
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("port", &port.to_string())
+            .append_pair("state", state);
+        if product != Product::Cli {
+            query.append_pair("client", product.as_str());
+        }
+    }
     url.to_string()
+}
+
+/// Backend endpoint that redeems a one-time code for `product`. Codes are
+/// bound to the product that requested them, so this must match the
+/// `client` the login page was opened with.
+pub(super) fn token_endpoint(product: Product) -> &'static str {
+    match product {
+        Product::Cli => "/cli/token",
+        Product::Vscode => "/vscode/token",
+        Product::Desktop => "/desktop/token",
+    }
 }
 
 fn new_state() -> String {
@@ -125,13 +175,19 @@ fn new_state() -> String {
     hex::encode(bytes)
 }
 
-/// Run the interactive login. Resolves with the signed-in user on success.
-/// Errors on timeout, redirect/state failure, or token exchange failure.
+/// Run the interactive login for the running product. Resolves with the
+/// signed-in user on success. Errors on timeout, redirect/state failure, or
+/// token exchange failure.
 pub async fn login(opts: RayuLoginOptions) -> Result<RayuSessionUser> {
+    login_for(Product::current(), opts).await
+}
+
+/// Run the interactive login for `product`.
+pub async fn login_for(product: Product, opts: RayuLoginOptions) -> Result<RayuSessionUser> {
     if let Some(callback_url) = opts.callback_url.as_deref() {
-        return exchange_callback_url(callback_url).await;
+        return exchange_callback_url_for(product, callback_url).await;
     }
-    let prepared = PreparedRayuLogin::prepare().await?;
+    let prepared = PreparedRayuLogin::prepare_for(product).await?;
     if opts.print_auth_url {
         crate::terminal_println!("Open this URL to sign in to Rayu:\n{}", prepared.auth_url());
     }
@@ -260,10 +316,23 @@ pub(super) async fn wait_for_callback(
     }
 }
 
-/// Exchange the one-time code for Rayu tokens and persist the session.
+/// Exchange the one-time code for Rayu tokens and persist the session for the
+/// running product.
+#[allow(dead_code)]
 pub(super) async fn exchange_code(code: &str, state: &str) -> Result<RayuSessionUser> {
+    exchange_code_for(Product::current(), code, state).await
+}
+
+/// Exchange the one-time code for Rayu tokens and persist `product`'s session.
+pub(super) async fn exchange_code_for(
+    product: Product,
+    code: &str,
+    state: &str,
+) -> Result<RayuSessionUser> {
+    let endpoint = token_endpoint(product);
     let response = super::http_client()
-        .post(format!("{}/cli/token", api_base()))
+        .post(format!("{}{endpoint}", api_base()))
+        .header("x-rayu-client", super::client_product_for(product))
         .json(&serde_json::json!({ "code": code, "state": state }))
         .send()
         .await
@@ -273,7 +342,7 @@ pub(super) async fn exchange_code(code: &str, state: &str) -> Result<RayuSession
         let (code, limit_header, retry_after_secs, body) =
             super::error::read_http_error_parts(response).await;
         crate::logging::warn(&format!(
-            "Rayu /cli/token exchange failed (HTTP {code}): {}",
+            "Rayu {endpoint} exchange failed (HTTP {code}): {}",
             crate::util::truncate_str(body.trim(), 400)
         ));
         let parsed = super::error::ParsedRayuError::parse(
@@ -300,11 +369,14 @@ pub(super) async fn exchange_code(code: &str, state: &str) -> Result<RayuSession
     if session.access_token.is_empty() {
         bail!("The Rayu account service returned an empty access token.");
     }
-    write_session(&session).context("Could not save the Rayu session")?;
+    let previous_user_id = super::session::read_session_for(product).map(|s| s.user.id);
+    write_session_for(product, &session).context("Could not save the Rayu session")?;
     // Rayu Auth and Rayu API key are either-or credentials: a fresh account
-    // login invalidates any recorded API-key verdict (best-effort).
+    // login invalidates any recorded API-key verdict and cached catalogs for
+    // this product/account without disturbing other products.
     super::apikey::clear_apikey_state();
-    crate::auth::AuthStatus::invalidate_cache();
+    super::session::clear_account_caches_for(product, previous_user_id.or(Some(session.user.id)));
+    crate::auth::AuthStatus::invalidate_cache_for(product);
     Ok(session.user)
 }
 
@@ -314,11 +386,25 @@ mod tests {
 
     #[test]
     fn login_url_carries_port_and_state() {
-        let url = build_cli_login_url("https://rayucode.com/", 43210, "abc123");
+        let url = build_login_url("https://rayucode.com/", 43210, "abc123", Product::Cli);
         assert_eq!(
             url,
             "https://rayucode.com/cli-login?port=43210&state=abc123"
         );
+    }
+
+    #[test]
+    fn non_cli_products_name_their_client_and_token_endpoint() {
+        let url = build_login_url("https://rayucode.com", 1, "s", Product::Desktop);
+        assert_eq!(
+            url,
+            "https://rayucode.com/cli-login?port=1&state=s&client=desktop"
+        );
+        let url = build_login_url("https://rayucode.com", 1, "s", Product::Vscode);
+        assert!(url.ends_with("&client=vscode"), "{url}");
+        assert_eq!(token_endpoint(Product::Cli), "/cli/token");
+        assert_eq!(token_endpoint(Product::Vscode), "/vscode/token");
+        assert_eq!(token_endpoint(Product::Desktop), "/desktop/token");
     }
 
     #[test]

@@ -303,6 +303,7 @@ fn test_notify_auth_changed_provider_hint_is_optional() -> Result<()> {
         provider,
         auth,
         prefer_strongest,
+        client_product,
     } = decoded
     else {
         return Err(anyhow!("wrong request type"));
@@ -311,22 +312,26 @@ fn test_notify_auth_changed_provider_hint_is_optional() -> Result<()> {
     assert_eq!(provider, None);
     assert_eq!(auth, None);
     assert!(!prefer_strongest);
+    assert_eq!(client_product, None);
 
     let req = Request::NotifyAuthChanged {
         id: 10,
         provider: Some("azure-openai".to_string()),
         auth: None,
         prefer_strongest: true,
+        client_product: Some("desktop".to_string()),
     };
     let json = serde_json::to_string(&req)?;
     assert!(json.contains("\"provider\":\"azure-openai\""));
     assert!(json.contains("\"prefer_strongest\":true"));
+    assert!(json.contains("\"client_product\":\"desktop\""));
     let decoded = parse_request_json(&json)?;
     let Request::NotifyAuthChanged {
         id,
         provider,
         auth,
         prefer_strongest,
+        client_product,
     } = decoded
     else {
         return Err(anyhow!("wrong request type"));
@@ -335,6 +340,7 @@ fn test_notify_auth_changed_provider_hint_is_optional() -> Result<()> {
     assert_eq!(provider.as_deref(), Some("azure-openai"));
     assert_eq!(auth, None);
     assert!(prefer_strongest);
+    assert_eq!(client_product.as_deref(), Some("desktop"));
     Ok(())
 }
 
@@ -374,6 +380,7 @@ fn test_notify_auth_changed_typed_auth_payload_roundtrip() -> Result<()> {
             expected_catalog_namespace: Some(CatalogNamespace::new("cerebras")),
         }),
         prefer_strongest: false,
+        client_product: None,
     };
     let json = serde_json::to_string(&req)?;
     assert!(json.contains("\"provider\":\"cerebras\""));
@@ -387,6 +394,7 @@ fn test_notify_auth_changed_typed_auth_payload_roundtrip() -> Result<()> {
         provider,
         auth,
         prefer_strongest,
+        client_product,
     } = decoded
     else {
         return Err(anyhow!("wrong request type"));
@@ -394,6 +402,7 @@ fn test_notify_auth_changed_typed_auth_payload_roundtrip() -> Result<()> {
     assert_eq!(id, 11);
     assert_eq!(provider.as_deref(), Some("cerebras"));
     assert!(!prefer_strongest);
+    assert_eq!(client_product, None);
     let auth = auth.expect("typed auth payload should roundtrip");
     assert_eq!(auth.provider.as_str(), "cerebras");
     assert_eq!(

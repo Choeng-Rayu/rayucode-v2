@@ -19,9 +19,8 @@ impl BridgeState {
                 &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
                 "gemini.env",
             )),
-            "rayu" | "rayucode" | "rayu-cloud" | "subscription" => {
-                Some(("rayu", &["RAYU_API_KEY"], "rayu.env"))
-            }
+            "rayu" | "rayucode" | "rayu-cloud" | "subscription" | "rayu-api" | "rayu-key"
+            | "rayu-apikey" => Some(("rayu", &["RAYU_API_KEY"], "rayu.env")),
             _ => None,
         }
     }
@@ -241,7 +240,16 @@ mod tests {
             );
         }
 
-        for alias in ["rayu", "rayucode", "rayu-cloud", "subscription", "RAYU-CLOUD"] {
+        for alias in [
+            "rayu",
+            "rayucode",
+            "rayu-cloud",
+            "subscription",
+            "RAYU-CLOUD",
+            "rayu-api",
+            "rayu-key",
+            "rayu-apikey",
+        ] {
             assert_eq!(
                 BridgeState::credential_binding(alias),
                 Some(("rayu", &["RAYU_API_KEY"][..], "rayu.env")),

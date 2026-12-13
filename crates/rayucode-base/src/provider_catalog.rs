@@ -155,7 +155,7 @@ fn newest_released_model_for_resolved_openai_compatible_profile(
     resolved: &ResolvedOpenAiCompatibleProfile,
 ) -> Option<String> {
     openai_compatible_profile_by_id(profile_id)?;
-    let cache = rayucode_provider_openrouter::load_disk_cache_entry_for_namespace(&resolved.id)?;
+    let cache = crate::provider::openrouter::load_disk_cache_entry_for_namespace(&resolved.id)?;
     // Ranking is a pure function of the profile, its API base, and the cached
     // catalog, but costs ~8ms for OpenRouter's catalog. Every provider fork
     // (each client reconnect) resolves it, so remember the answer for this
@@ -199,7 +199,7 @@ fn newest_released_model_for_resolved_openai_compatible_profile(
 fn rank_newest_released_model(
     profile_id: &str,
     resolved: &ResolvedOpenAiCompatibleProfile,
-    cache: rayucode_provider_openrouter::DiskCache,
+    cache: crate::provider::openrouter::DiskCache,
 ) -> Option<String> {
     let source_matches = cache
         .source_api_base

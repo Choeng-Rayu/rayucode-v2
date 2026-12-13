@@ -985,6 +985,7 @@ async fn run_bridge_cli(
     command.stdin(std::process::Stdio::null());
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
+    crate::platform::apply_no_console_window_tokio(&mut command);
     crate::browser::apply_bridge_browser_env(&mut command, browser);
 
     #[cfg(not(windows))]

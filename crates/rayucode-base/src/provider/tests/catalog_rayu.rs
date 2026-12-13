@@ -274,20 +274,7 @@ mod catalog_rayu {
             let _enter = runtime.enter();
             register_rayu_runtime();
             external::register_openrouter_factory(|spec| {
-                use external::OpenRouterRuntimeSpec;
-                use rayucode_provider_openrouter_runtime::OpenRouterProvider;
-                let provider: Arc<dyn Provider> = match spec {
-                    OpenRouterRuntimeSpec::OpenRouterApiKey | OpenRouterRuntimeSpec::Default => {
-                        Arc::new(OpenRouterProvider::new()?)
-                    }
-                    OpenRouterRuntimeSpec::CompatibleProfile(profile) => Arc::new(
-                        OpenRouterProvider::new_openai_compatible_profile_runtime(profile)?,
-                    ),
-                    OpenRouterRuntimeSpec::NamedProfile { name, config } => Arc::new(
-                        OpenRouterProvider::new_named_openai_compatible(&name, &config)?,
-                    ),
-                };
-                Ok(provider)
+                Ok(Arc::new(StubOpenRouterRuntime::from_spec(spec)?) as Arc<dyn Provider>)
             });
 
             let (addr, _paths, server) = spawn_mock_gateway(vec![(
@@ -377,20 +364,7 @@ mod catalog_rayu {
             let _enter = runtime.enter();
             register_rayu_runtime();
             external::register_openrouter_factory(|spec| {
-                use external::OpenRouterRuntimeSpec;
-                use rayucode_provider_openrouter_runtime::OpenRouterProvider;
-                let provider: Arc<dyn Provider> = match spec {
-                    OpenRouterRuntimeSpec::OpenRouterApiKey | OpenRouterRuntimeSpec::Default => {
-                        Arc::new(OpenRouterProvider::new()?)
-                    }
-                    OpenRouterRuntimeSpec::CompatibleProfile(profile) => Arc::new(
-                        OpenRouterProvider::new_openai_compatible_profile_runtime(profile)?,
-                    ),
-                    OpenRouterRuntimeSpec::NamedProfile { name, config } => Arc::new(
-                        OpenRouterProvider::new_named_openai_compatible(&name, &config)?,
-                    ),
-                };
-                Ok(provider)
+                Ok(Arc::new(StubOpenRouterRuntime::from_spec(spec)?) as Arc<dyn Provider>)
             });
 
             // Serve 3 requests: initial prefetch + fork_for_new_session prefetch +
@@ -555,27 +529,33 @@ mod catalog_rayu {
                     provider: "auto".to_string(),
                     api_method: "openrouter".to_string(),
                     available: true,
+                    presentation: None,
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
                 ModelRoute {
                     model: "rayu:deepseek-v4.1-flash-1017-cloud".to_string(),
                     provider: crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
                     api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
                     available: true,
+                    presentation: None,
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
                 ModelRoute {
                     model: "rayu:qwen4-max-preview".to_string(),
                     provider: crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
                     api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
                     available: true,
+                    presentation: None,
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
             ];
             let preferred = crate::auth::lifecycle::globally_preferred_default_route(&mixed_routes)
@@ -613,5 +593,44 @@ mod catalog_rayu {
 
             server.join().expect("mock gateway thread");
         });
+    }
+
+    #[test]
+    fn rayu_preserves_reasoning_context_and_honors_claude_1h_cache_ttl() {
+        let _guard = crate::storage::lock_test_env();
+        let prev_1h = crate::provider::anthropic::is_cache_ttl_1h();
+
+        assert!(
+            crate::provider::stores_reasoning_content_for_context("rayu"),
+            "Rayu runtime emits signed thinking blocks and must preserve reasoning context"
+        );
+        assert!(
+            crate::provider::stores_reasoning_content_for_context(
+                crate::rayu::RAYU_PROVIDER_DISPLAY_NAME
+            ),
+            "MultiProvider::name() ('Rayu') must preserve reasoning context"
+        );
+
+        crate::provider::anthropic::set_cache_ttl_1h(true);
+        assert_eq!(
+            crate::provider::cache_ttl_for_provider_model("rayu", Some("claude-sonnet-4-6")),
+            Some(3600)
+        );
+        assert_eq!(
+            crate::provider::cache_ttl_for_provider_model("Rayu", Some("deepseek-v4.1")),
+            Some(300)
+        );
+        assert_eq!(
+            crate::provider::cache_ttl_for_provider_model("rayu", None),
+            Some(300)
+        );
+
+        crate::provider::anthropic::set_cache_ttl_1h(false);
+        assert_eq!(
+            crate::provider::cache_ttl_for_provider_model("rayu", Some("claude-sonnet-4-6")),
+            Some(300)
+        );
+
+        crate::provider::anthropic::set_cache_ttl_1h(prev_1h);
     }
 }

@@ -1,12 +1,12 @@
 use futures::StreamExt;
 use rayucode::message::{ContentBlock, Message, ToolDefinition};
 use rayucode::provider::Provider;
-use rayucode_provider_anthropic_runtime::AnthropicProvider;
+use rayucode_provider_rayu_runtime::RayuProvider;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    println!("Testing direct Anthropic provider (Claude OAuth or ANTHROPIC_API_KEY)...");
-    let provider = AnthropicProvider::new();
+    println!("Testing Rayu hosted provider (Rayu account OAuth or RAYU_API_KEY)...");
+    let provider = RayuProvider::new();
 
     let messages = vec![Message {
         role: rayucode::message::Role::User,

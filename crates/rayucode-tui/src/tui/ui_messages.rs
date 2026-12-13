@@ -23,8 +23,12 @@ use crate::message::{
 };
 pub(super) use cache_support::get_cached_message_lines;
 use cache_support::{centered_wrap_width, left_pad_lines_for_centered_mode};
-use rayucode_tui_style::theme::{error_color, warning_color};
+use rayucode_tui_messages::{PreparedFileLink, PreparedToolToggle};
+use rayucode_tui_style::theme::{
+    diff_added_bg, diff_removed_bg, ensure_contrast_on_bg, error_color, warning_color,
+};
 use std::borrow::Cow;
+use std::path::Path;
 use unicode_width::UnicodeWidthStr;
 
 const MAX_INLINE_DIFF_LINES: usize = 12;
@@ -996,8 +1000,12 @@ fn parse_todo_tool_output(content: &str) -> Option<ParsedTodoToolOutput> {
     // structured payload parser so a valid todo result still renders as a card.
     let content = strip_todo_tool_output_headers(content);
     let mut todo_stream =
-        serde_json::Deserializer::from_str(content).into_iter::<Vec<crate::todo::TodoItem>>();
-    let todos = todo_stream.next()?.ok()?;
+        serde_json::Deserializer::from_str(content).into_iter::<Vec<serde_json::Value>>();
+    let raw_todos = todo_stream.next()?.ok()?;
+    let todos: Vec<crate::todo::TodoItem> = raw_todos
+        .into_iter()
+        .map(super::todo_changes::parse_display_todo_item)
+        .collect::<Option<Vec<_>>>()?;
     let mut remainder = content.get(todo_stream.byte_offset()..)?.trim_start();
     let plan = if let Some(plan_json) = remainder.strip_prefix("Plan:") {
         let mut plan_stream = serde_json::Deserializer::from_str(plan_json.trim_start())
@@ -4102,6 +4110,11 @@ fn expanded_diff_row(
     } else {
         diff_del_color()
     };
+    let bg = if line.kind == DiffLineKind::Add {
+        diff_added_bg()
+    } else {
+        diff_removed_bg()
+    };
     let sign = if line.kind == DiffLineKind::Add {
         "+"
     } else {
@@ -4110,7 +4123,13 @@ fn expanded_diff_row(
     let number = line.prefix.trim().trim_end_matches(['+', '-']);
     let gutter = vec![
         Span::styled(format!("│ {number:>number_width$} "), dim),
-        Span::styled(format!("{sign} "), Style::default().fg(color)),
+        Span::styled(
+            format!("{sign} "),
+            Style::default()
+                .fg(ensure_contrast_on_bg(color, bg, 4.5))
+                .bg(bg)
+                .bold(),
+        ),
     ];
     let gutter_width = number_width + 5;
     // Leave room for a wide source character even on very narrow terminals.
@@ -4137,8 +4156,14 @@ fn expanded_diff_row(
             column += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
         }
     }
-    for span in markdown::highlight_line(&source, file_ext) {
-        let span = tint_span_with_diff_color(span, color);
+    let row_kind = if line.kind == DiffLineKind::Add {
+        crate::tui::ui_structured_diff::StructuredDiffRowKind::Add
+    } else {
+        crate::tui::ui_structured_diff::StructuredDiffRowKind::Del
+    };
+    for span in
+        crate::tui::ui_structured_diff::style_diff_code_spans(&source, file_ext, row_kind, &[])
+    {
         let mut text = String::new();
         for ch in span.content.chars() {
             let cells = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
@@ -4185,11 +4210,29 @@ pub(crate) fn render_tool_message(
     render_tool_message_mode(msg, width, diff_mode, false)
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct RenderedToolBlock {
+    pub lines: Vec<Line<'static>>,
+    pub file_links: Vec<PreparedFileLink>,
+    pub tool_toggles: Vec<PreparedToolToggle>,
+}
+
+#[cfg(test)]
 pub(super) fn render_compact_tool_message(
     msg: &DisplayMessage,
     width: u16,
-    _diff_mode: crate::config::DiffDisplayMode,
+    diff_mode: crate::config::DiffDisplayMode,
 ) -> Vec<Line<'static>> {
+    render_compact_tool_message_with_links(msg, width, diff_mode, false, None).lines
+}
+
+pub(super) fn render_compact_tool_message_with_links(
+    msg: &DisplayMessage,
+    width: u16,
+    diff_mode: crate::config::DiffDisplayMode,
+    tool_expanded: bool,
+    working_dir: Option<&Path>,
+) -> RenderedToolBlock {
     let centered = markdown::center_code_blocks();
     let block = if centered {
         super::centered_content_block_width(width, 96)
@@ -4222,13 +4265,21 @@ pub(super) fn render_compact_tool_message(
         format!("~{}", badge.label)
     };
     let usage = tools_ui::tool_usage_label(&tokens, msg.duration_secs, &msg.content);
-    let mut lines = tools_ui::tool_header_with_metrics(
+    let (mut lines, header_link) = tools_ui::tool_header_with_metrics_and_link(
         tool,
         &tools_ui::tool_description(tool, cells),
         tools_ui::outcome_color(interrupted || failed, partial),
         cells,
         tools_ui::tool_usage_spans(usage, badge.color, msg.duration_secs, &msg.content),
     );
+    let mut file_links = Vec::new();
+    let mut tool_toggles = Vec::new();
+    if let Some(link) = header_link {
+        file_links.push(link);
+    }
+
+    let tool_key = tools_ui::tool_expand_key(msg);
+
     if tool.name == "batch" {
         let results = tools_ui::parse_batch_sub_outputs_by_index(&msg.content);
         for (i, child) in batch_child_tools(tool).enumerate() {
@@ -4240,18 +4291,90 @@ pub(super) fn render_compact_tool_message(
                     .map(|result| result.content.as_str()),
                 result.and_then(|result| result.metrics),
             );
-            lines.extend(tools_ui::compact_batch_subcall_lines(
+            let sub_start = lines.len();
+            let (sub_rows, sub_link) = tools_ui::compact_batch_subcall_lines_with_link(
                 &child,
                 tools_ui::outcome_color(child_failed, false),
                 cells,
                 usage,
-            ));
+            );
+            lines.extend(sub_rows);
+            if let Some(mut link) = sub_link {
+                link.abs_line += sub_start;
+                file_links.push(link);
+            }
+        }
+    } else if tools_ui::is_shell_tool(tool) {
+        let body_start = lines.len();
+        let preview = tools_ui::bash_preview_output_rows(
+            tool,
+            &msg.content,
+            cells,
+            interrupted || failed,
+            Some(&tool_key),
+            tool_expanded,
+        );
+        lines.extend(preview.lines);
+        if let Some(mut toggle) = preview.toggle {
+            toggle.abs_line += body_start;
+            tool_toggles.push(toggle);
+        }
+    } else if tools_ui::is_edit_tool_name(&tool.name) {
+        if diff_mode.is_inline() && !interrupted && !failed {
+            let rows = crate::tui::ui_structured_diff::structured_diff_rows_for_tool(
+                tool,
+                &msg.content,
+                working_dir,
+            );
+            if !rows.is_empty() {
+                let fold_limit = if tool_expanded || diff_mode.is_full_inline() {
+                    None
+                } else {
+                    Some(crate::tui::ui_structured_diff::MAX_INLINE_DIFF_LINES)
+                };
+                let body_start = lines.len();
+                let rendered = crate::tui::ui_structured_diff::render_inline_structured_diff(
+                    &rows,
+                    tools_ui::edit_tool_file_path(tool).as_deref(),
+                    cells,
+                    "  ",
+                    fold_limit,
+                    Some(&tool_key),
+                    tool_expanded,
+                );
+                lines.extend(rendered.lines);
+                for mut link in rendered.file_links {
+                    link.abs_line += body_start;
+                    file_links.push(link);
+                }
+                if let Some(mut toggle) = rendered.toggle {
+                    toggle.abs_line += body_start;
+                    tool_toggles.push(toggle);
+                }
+            }
+        } else if failed {
+            lines.push(render_tool_failure_reason(&msg.content, cells, 2));
         }
     }
+
     if centered {
+        let pad = (width as usize).saturating_sub(block.min(width as usize)) / 2;
         super::left_pad_lines_to_block_width(&mut lines, width, block);
+        if pad > 0 {
+            for link in &mut file_links {
+                link.col_start += pad;
+            }
+            for toggle in &mut tool_toggles {
+                toggle.col_start += pad;
+            }
+        }
     }
-    lines
+
+    RenderedToolBlock {
+        lines,
+        file_links,
+        tool_toggles,
+    }
 }
 
 pub(super) fn render_expanded_tool_message(
@@ -4908,6 +5031,7 @@ fn render_tool_message_mode(
         let file_path_for_ext = tc
             .input
             .get("file_path")
+            .or_else(|| tc.input.get("notebook_path"))
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .or_else(|| {
@@ -5003,10 +5127,10 @@ fn render_tool_message_mode(
                 continue;
             }
 
-            let base_color = if line.kind == DiffLineKind::Add {
-                diff_add_color()
+            let (base_color, row_bg) = if line.kind == DiffLineKind::Add {
+                (diff_add_color(), diff_added_bg())
             } else {
-                diff_del_color()
+                (diff_del_color(), diff_removed_bg())
             };
 
             let border_prefix = format!("{}│ ", pad_str);
@@ -5016,7 +5140,13 @@ fn render_tool_message_mode(
 
             let mut spans: Vec<Span<'static>> = vec![
                 Span::styled(border_prefix, Style::default().fg(dim_color())),
-                Span::styled(line.prefix.clone(), Style::default().fg(base_color)),
+                Span::styled(
+                    line.prefix.clone(),
+                    Style::default()
+                        .fg(ensure_contrast_on_bg(base_color, row_bg, 4.5))
+                        .bg(row_bg)
+                        .bold(),
+                ),
             ];
 
             if !line.content.is_empty() {
@@ -5026,6 +5156,11 @@ fn render_tool_message_mode(
                     .and_then(|p| std::path::Path::new(p).extension())
                     .and_then(|e| e.to_str());
                 let content_vis_width = unicode_width::UnicodeWidthStr::width(content.as_str());
+                let row_kind = if line.kind == DiffLineKind::Add {
+                    crate::tui::ui_structured_diff::StructuredDiffRowKind::Add
+                } else {
+                    crate::tui::ui_structured_diff::StructuredDiffRowKind::Del
+                };
                 if !full_inline && max_content_width > 1 && content_vis_width > max_content_width {
                     let mut end = 0;
                     let mut vis_w = 0;
@@ -5039,16 +5174,25 @@ fn render_tool_message_mode(
                         end = i + ch.len_utf8();
                     }
                     let truncated = &content[..end];
-                    let highlighted = markdown::highlight_line(truncated, file_ext);
-                    for span in highlighted {
-                        spans.push(tint_span_with_diff_color(span, base_color));
-                    }
-                    spans.push(Span::styled("…", Style::default().fg(dim_color())));
+                    spans.extend(crate::tui::ui_structured_diff::style_diff_code_spans(
+                        truncated,
+                        file_ext,
+                        row_kind,
+                        &[],
+                    ));
+                    spans.push(Span::styled(
+                        "…",
+                        Style::default()
+                            .fg(ensure_contrast_on_bg(dim_color(), row_bg, 3.2))
+                            .bg(row_bg),
+                    ));
                 } else {
-                    let highlighted = markdown::highlight_line(content.as_str(), file_ext);
-                    for span in highlighted {
-                        spans.push(tint_span_with_diff_color(span, base_color));
-                    }
+                    spans.extend(crate::tui::ui_structured_diff::style_diff_code_spans(
+                        content.as_str(),
+                        file_ext,
+                        row_kind,
+                        &[],
+                    ));
                 }
             }
 

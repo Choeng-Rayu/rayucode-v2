@@ -109,6 +109,7 @@ pub fn build_report(scan: ScanResult) -> ProductivityReport {
         + tool("multiedit")
         + tool("apply_patch")
         + tool("patch")
+        + tool("notebook_edit")
         + tool("replace");
     r.commands_run = tool("bash");
     r.searches = tool("grep") + tool("agentgrep") + tool("glob");

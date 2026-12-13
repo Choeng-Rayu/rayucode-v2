@@ -25,6 +25,30 @@ pub enum PermissionMode {
     Orchestrator,
 }
 
+impl PermissionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "accept_edits",
+            Self::Plan => "plan",
+            Self::FullManage => "full_manage",
+            Self::Orchestrator => "orchestrator",
+        }
+    }
+
+    /// Canonical CLI `Shift+Tab` mode cycle order:
+    /// `FullManage (default) -> Plan -> Default (Ask) -> AcceptEdits (Auto-edit) -> Orchestrator -> FullManage`.
+    pub const fn next_cli_mode(self) -> Self {
+        match self {
+            Self::FullManage => Self::Plan,
+            Self::Plan => Self::Default,
+            Self::Default => Self::AcceptEdits,
+            Self::AcceptEdits => Self::Orchestrator,
+            Self::Orchestrator => Self::FullManage,
+        }
+    }
+}
+
 /// Interactive permission decision returned by a client.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -203,6 +227,11 @@ pub enum Request {
         /// This connection can render interactive permission prompts and reply with decisions.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_permissions: bool,
+        /// Optional initial permission mode when `supports_permissions` is enabled
+        /// and the session has no persisted mode yet (e.g. CLI defaults to `FullManage`
+        /// while Desktop/VS Code omit it to retain `Default` / Ask).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_permission_mode: Option<PermissionMode>,
         /// The client has no account-router countdown of its own (Desktop,
         /// SDK). On a usage/rate-limit failure the server switches to the next
         /// pool-approved account and retries the turn itself.
@@ -253,6 +282,10 @@ pub enum Request {
         /// Connecting app name from the API Hello (e.g. `rayu-ios/0.3.0`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_name: Option<String>,
+        /// Canonical client product (`"cli"`, `"vscode"`, `"desktop"`).
+        /// Omitted by pre-v1.21 clients, which inherit the daemon process product.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Declare that this client is intentionally detaching before its transport
@@ -264,6 +297,15 @@ pub enum Request {
     /// Get full conversation history (for TUI sync on connect)
     #[serde(rename = "get_history")]
     GetHistory { id: u64 },
+
+    /// Get a tail-first or bounded older page of rendered conversation history.
+    #[serde(rename = "get_history_page")]
+    GetHistoryPage {
+        id: u64,
+        limit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_index: Option<usize>,
+    },
 
     /// Get only provider/model metadata and available models.
     #[serde(rename = "get_model_catalog")]
@@ -320,6 +362,10 @@ pub enum Request {
         /// Connecting app name from the API Hello (e.g. `rayu-ios/0.3.0`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_name: Option<String>,
+        /// Canonical client product (`"cli"`, `"vscode"`, `"desktop"`).
+        /// Omitted by pre-v1.21 clients, which inherit the daemon process product.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Resume/continue every live session that was interrupted and would
@@ -392,7 +438,11 @@ pub enum Request {
     },
 
     #[serde(rename = "refresh_models")]
-    RefreshModels { id: u64 },
+    RefreshModels {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
+    },
 
     /// Set the active model by name.
     ///
@@ -482,6 +532,8 @@ pub enum Request {
         command: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Session-less non-presentation command executed globally on the daemon.
@@ -491,6 +543,8 @@ pub enum Request {
         command: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Set Copilot premium request conservation mode (0=normal, 1=one-per-session, 2=zero)
@@ -585,6 +639,9 @@ pub enum Request {
         /// account switching, and older clients leave this false.
         #[serde(default, skip_serializing_if = "is_false")]
         prefer_strongest: bool,
+        /// Canonical product whose credentials changed (`"cli"`, `"vscode"`, `"desktop"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_product: Option<String>,
     },
 
     /// Fetch daemon-owned OAuth account usage without acquiring the agent lock.
@@ -819,6 +876,14 @@ pub enum Request {
         /// otherwise derived from the first line of `initial_message`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        /// Explicit lane takeover flag: when true, spawning on a lane already
+        /// owned by another live worker revokes the previous worker's lane link.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reassign: Option<bool>,
+        /// Optional internal permission mode pin (e.g. `Plan` for `/review` and
+        /// `/judge` workers). Never widens beyond the coordinator's worker ceiling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<PermissionMode>,
     },
 
     /// List models/routes available for spawning swarm agents
@@ -1074,7 +1139,9 @@ mod session_env_tests {
             let req_json = format!(r#"{{"type":"set_permission_mode","id":5,"mode":"{raw}"}}"#);
             let decoded: Request = serde_json::from_str(&req_json).unwrap();
             assert_eq!(decoded.id(), 5);
-            assert!(matches!(decoded, Request::SetPermissionMode { id: 5, mode } if mode == expected));
+            assert!(
+                matches!(decoded, Request::SetPermissionMode { id: 5, mode } if mode == expected)
+            );
         }
 
         for decision in [

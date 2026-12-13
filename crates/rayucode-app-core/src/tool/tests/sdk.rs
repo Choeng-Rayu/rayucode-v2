@@ -60,11 +60,19 @@ async fn sdk_selection_replacement_validation_and_isolation() {
     sdk::configure(session, "owner", config, tx.clone()).unwrap();
     assert!(
         registry
-            .execute("ls", json!({}), ctx(session))
+            .execute("bash", json!({}), ctx(session))
             .await
             .unwrap_err()
             .to_string()
             .contains("not allowed")
+    );
+    assert!(
+        registry
+            .execute("ls", json!({}), ctx(session))
+            .await
+            .unwrap_err()
+            .to_string()
+            .starts_with("Unknown tool: ls.")
     );
     assert!(sdk::config("unrelated-session").is_none());
     assert!(

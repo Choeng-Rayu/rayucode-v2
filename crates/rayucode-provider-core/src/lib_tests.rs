@@ -392,9 +392,11 @@ impl Provider for SnapshotTestProvider {
             provider: "Snapshot".to_string(),
             api_method: "snapshot-api".to_string(),
             available: true,
+            presentation: None,
             detail: "test route".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }]
     }
 
@@ -439,9 +441,11 @@ fn route_selection_preserves_runtime_identity_from_model_route() {
         provider: "OpenRouter".to_string(),
         api_method: "openrouter".to_string(),
         available: true,
+        presentation: None,
         detail: "https://openrouter.ai/api/v1".to_string(),
         usage: None,
         cheapness: None,
+        access: None,
     });
     assert_eq!(selection.model, "openrouter/owl-alpha");
     assert_eq!(selection.runtime_key, RuntimeKey::OpenRouter);
@@ -452,9 +456,11 @@ fn route_selection_preserves_runtime_identity_from_model_route() {
         provider: "NVIDIA NIM".to_string(),
         api_method: "openai-compatible:nvidia-nim".to_string(),
         available: true,
+        presentation: None,
         detail: "https://integrate.api.nvidia.com/v1".to_string(),
         usage: None,
         cheapness: None,
+        access: None,
     });
     assert_eq!(
         selection.runtime_key,
@@ -472,9 +478,11 @@ fn grok_build_route_selection_is_a_first_class_runtime() {
         provider: "Grok Build".to_string(),
         api_method: "grok-build-acp".to_string(),
         available: true,
+        presentation: None,
         detail: "Grok Build subscription via RayuCode-managed ACP".to_string(),
         cheapness: None,
         usage: None,
+        access: None,
     });
     assert_eq!(selection.runtime_key, RuntimeKey::GrokBuild);
     assert_eq!(selection.runtime_key.stable_id(), "grok-build");
@@ -485,9 +493,11 @@ fn grok_build_route_selection_is_a_first_class_runtime() {
         provider: "Grok Build".to_string(),
         api_method: "grok-build-acp".to_string(),
         available: true,
+        presentation: None,
         detail: String::new(),
         cheapness: None,
         usage: None,
+        access: None,
     });
     assert_eq!(prefixed.routed_model_spec(), "grok-build:grok-4.6");
 }
@@ -505,9 +515,11 @@ fn rayu_route_selection_is_a_first_class_runtime() {
         provider: "Rayu".to_string(),
         api_method: "rayu".to_string(),
         available: true,
+        presentation: None,
         detail: "Rayu hosted routing · live catalog".to_string(),
         cheapness: None,
         usage: None,
+        access: None,
     });
     assert_eq!(selection.runtime_key, RuntimeKey::Rayu);
     assert_eq!(selection.runtime_key.stable_id(), "rayu");
@@ -518,9 +530,11 @@ fn rayu_route_selection_is_a_first_class_runtime() {
         provider: "Rayu".to_string(),
         api_method: "rayu".to_string(),
         available: true,
+        presentation: None,
         detail: String::new(),
         cheapness: None,
         usage: None,
+        access: None,
     });
     assert_eq!(prefixed.routed_model_spec(), "rayu:claude-opus-4-6");
 }

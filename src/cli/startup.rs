@@ -19,6 +19,12 @@ pub async fn run() -> Result<()> {
     // Parse once, before startup side effects. Invalid arguments and --help
     // must not harden credential files or create configuration/telemetry state.
     let args = Args::parse();
+    // `--product` must take effect before anything resolves a socket or the
+    // sign-in file, and it must reach the daemon this process spawns, so it
+    // is applied as the inherited RAYU_PRODUCT env var.
+    if let Some(product) = args.requested_product() {
+        crate::env::set_var(crate::product::RAYU_PRODUCT_ENV, product);
+    }
     if args.licenses {
         use std::io::Write;
 
@@ -33,10 +39,7 @@ pub async fn run() -> Result<()> {
                 "../share/doc/rayucode/THIRD_PARTY_NOTICES",
             ]
             .into_iter()
-            .find_map(|path| match std::fs::read_to_string(dir.join(path)) {
-                Ok(text) => Some(text),
-                Err(_) => None,
-            })
+            .find_map(|path| std::fs::read_to_string(dir.join(path)).ok())
         } else {
             None
         };
@@ -191,7 +194,7 @@ pub async fn run() -> Result<()> {
     // particular, a first-ever `rayu telemetry disable` must not emit the
     // install event that the command is trying to opt out of. Keep the normal
     // startup ordering unchanged for every other invocation.
-    if !is_telemetry_subcommand_invocation(std::env::args_os()) {
+    if !is_telemetry_subcommand(&args) {
         telemetry::record_install_if_first_run();
         telemetry::record_upgrade_if_needed();
     }
@@ -213,147 +216,18 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
-fn is_telemetry_subcommand_invocation(
-    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
-) -> bool {
-    let mut args = args.into_iter().skip(1);
-    while let Some(arg) = args.next() {
-        let arg = arg.as_ref();
-        if arg == std::ffi::OsStr::new("telemetry") {
-            return true;
-        }
-        let text = arg.to_string_lossy();
-        if !text.starts_with('-') {
-            return false;
-        }
-        if text == "--" {
-            return args
-                .next()
-                .is_some_and(|arg| arg.as_ref() == std::ffi::OsStr::new("telemetry"));
-        }
-        let option = text.split_once('=').map_or(text.as_ref(), |(name, _)| name);
-        let takes_separate_value = !text.contains('=')
-            && matches!(
-                option,
-                "-p" | "--provider"
-                    | "-C"
-                    | "--cwd"
-                    | "--remote-working-dir"
-                    | "--ssh"
-                    | "--ssh-binary"
-                    | "--ssh-server-socket"
-                    | "--spawn-hotkey"
-                    | "--socket"
-                    | "-m"
-                    | "--model"
-                    | "--provider-profile"
-                    | "--tool-profile"
-                    | "--mcp-tools"
-                    | "--mcp-tools-token-threshold"
-                    | "--tools"
-                    | "--disabled-tools"
-            );
-        if takes_separate_value && args.next().is_none() {
-            return false;
-        }
-    }
-    false
+fn is_telemetry_subcommand(args: &Args) -> bool {
+    matches!(args.command, Some(Command::Telemetry(_)))
 }
 
 /// Register provider runtimes that live downstream of `rayucode-base` with the
-/// base crate's external provider registry. Keep every downstream runtime
-/// registration in this one function so the composition-root wiring stays
-/// discoverable as more providers move out of the base crate.
+/// base crate's external provider registry. Only the Rayu hosted runtime (Rayu
+/// OAuth + `RAYU_API_KEY`) is linked into this build; all third-party provider
+/// crates live disconnected in `crates/un-use-provider/`.
 pub fn register_external_provider_runtimes() {
     crate::provider::external::register_external_provider(
         crate::provider::external::RAYU_RUNTIME,
         || std::sync::Arc::new(rayucode_provider_rayu_runtime::RayuProvider::new()),
-    );
-    if !crate::rayu::other_providers_enabled() {
-        return;
-    }
-    crate::provider::external::register_external_provider(
-        crate::provider::external::GROK_BUILD_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_grok_build_runtime::GrokBuildProvider::new()),
-    );
-    crate::provider::external::register_external_provider(
-        crate::provider::external::GEMINI_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_gemini_runtime::GeminiProvider::new()),
-    );
-    crate::provider::external::register_external_provider(
-        crate::provider::external::CURSOR_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_cursor_runtime::CursorCliProvider::new()),
-    );
-    crate::provider::external::register_external_provider(
-        crate::provider::external::ANTIGRAVITY_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_antigravity_runtime::AntigravityProvider::new()),
-    );
-    crate::provider::external::register_external_provider(
-        crate::provider::external::ANTHROPIC_RUNTIME,
-        || std::sync::Arc::new(rayucode_provider_anthropic_runtime::AnthropicProvider::new()),
-    );
-    // OpenRouter serves several identities (aggregator, pinned API-key
-    // runtime, direct OpenAI-compatible profiles, named config profiles)
-    // through one concrete type, so it registers a parameterized factory.
-    crate::provider::external::register_openrouter_factory(|spec| {
-        use crate::provider::external::OpenRouterRuntimeSpec;
-        use rayucode_provider_openrouter_runtime::OpenRouterProvider;
-        let provider: std::sync::Arc<dyn crate::provider::Provider> = match spec {
-            OpenRouterRuntimeSpec::Default => std::sync::Arc::new(OpenRouterProvider::new()?),
-            OpenRouterRuntimeSpec::OpenRouterApiKey => {
-                std::sync::Arc::new(OpenRouterProvider::new_openrouter_api_key_runtime()?)
-            }
-            OpenRouterRuntimeSpec::CompatibleProfile(profile) => std::sync::Arc::new(
-                OpenRouterProvider::new_openai_compatible_profile_runtime(profile)?,
-            ),
-            OpenRouterRuntimeSpec::NamedProfile { name, config } => std::sync::Arc::new(
-                OpenRouterProvider::new_named_openai_compatible(&name, &config)?,
-            ),
-        };
-        Ok(provider)
-    });
-    crate::provider::external::register_profile_catalog_refresh(
-        rayucode_provider_openrouter_runtime::maybe_schedule_openai_compatible_profile_catalog_refresh,
-    );
-    crate::provider::external::register_standard_openrouter_catalog_refresh(
-        rayucode_provider_openrouter_runtime::maybe_schedule_standard_openrouter_catalog_refresh,
-    );
-    // API-backed OpenAI routes use Codex/platform credentials. The runtime is
-    // still registered without them so browser-backed ChatGPT models remain
-    // usable through the logged-in Firefox session.
-    crate::provider::external::register_external_provider_fallible(
-        crate::provider::external::OPENAI_RUNTIME,
-        || {
-            let provider = match crate::auth::codex::load_credentials() {
-                Ok(credentials) => {
-                    rayucode_provider_openai_runtime::OpenAIProvider::new(credentials)
-                }
-                Err(_) => rayucode_provider_openai_runtime::OpenAIProvider::new_browser_only(),
-            };
-            Some(std::sync::Arc::new(provider) as std::sync::Arc<dyn crate::provider::Provider>)
-        },
-    );
-    // Copilot's constructor is fallible (needs a GitHub token) and the runtime
-    // wants tier detection scheduled right after construction, eagerly for
-    // interactive sessions and deferred for non-interactive ones. That policy
-    // lives here in the composition root so base stays provider-agnostic.
-    crate::provider::external::register_external_provider_fallible(
-        crate::provider::external::COPILOT_RUNTIME,
-        || {
-            let provider = std::sync::Arc::new(
-                rayucode_provider_copilot_runtime::CopilotApiProvider::new().ok()?,
-            );
-            let eager_tier_detection = std::env::var("RAYU_NON_INTERACTIVE").is_err();
-            if eager_tier_detection && tokio::runtime::Handle::try_current().is_ok() {
-                let p_clone = std::sync::Arc::clone(&provider);
-                tokio::spawn(async move {
-                    p_clone.detect_tier_and_set_default().await;
-                });
-            } else {
-                provider.complete_init_without_tier_detection();
-            }
-            Some(provider as std::sync::Arc<dyn crate::provider::Provider>)
-        },
     );
 }
 
@@ -548,18 +422,28 @@ fn should_spawn_background_update_check(args: &Args) -> bool {
 }
 
 fn should_spawn_background_update_check_with_config(args: &Args, check_updates: bool) -> bool {
+    // Only spawn background update checks for interactive human sessions, never
+    // for daemons, machine-protocol bridges (`api-bridge`, `acp`), or one-shot
+    // scripting commands (`run`, `version`, `usage`, `telemetry`, etc.).
     check_updates
         && args.ssh.is_none()
         && !args.quiet
         && !args.no_update
-        && !matches!(
-            args.command,
-            Some(Command::Update { .. })
-                | Some(Command::Serve { .. })
-                | Some(Command::Server { .. })
-                | Some(Command::Acp { .. })
-        )
         && args.resume.is_none()
+        && matches!(
+            args.command,
+            None | Some(Command::Connect)
+                | Some(Command::Repl)
+                | Some(Command::SelfDev { .. })
+                | Some(Command::Login {
+                    json: false,
+                    print_auth_url: false,
+                    callback_url: None,
+                    auth_code: None,
+                    complete: false,
+                    ..
+                })
+        )
 }
 
 fn should_auto_install_update(args: &Args) -> bool {
@@ -652,10 +536,7 @@ pub(super) fn legacy_fallback_model_if_authorized(explicit_model: Option<&str>) 
     {
         return None;
     }
-    let cwd = match std::env::current_dir() {
-        Ok(dir) => Some(dir),
-        Err(_) => None,
-    };
+    let cwd = std::env::current_dir().ok();
     let settings = crate::legacy_compat::LegacySettings::load_for_dir(cwd.as_deref());
     settings
         .fallback_model_if_authorized(explicit_model, rayu_auth_satisfied)
@@ -768,7 +649,7 @@ pub(super) async fn login_rayu_api_key_cli(
             }
         }
     }
-    let env_path = crate::rayu::save_api_key(trimmed)?;
+    let env_path = crate::rayu::activate_api_key(trimmed)?;
     crate::telemetry::record_auth_success("rayu", "api_key");
     if json {
         println!(
@@ -809,6 +690,19 @@ pub(super) fn prompt_rayu_login_prefers_api_key() -> Result<bool> {
 /// CLI Rayu login entry point supporting both browser OAuth and API keys.
 pub(super) async fn run_rayu_login_cli(options: &super::login::LoginOptions) -> Result<()> {
     use std::io::IsTerminal;
+    if options.rayu_api_key_only {
+        if options.print_auth_url || options.callback_url.is_some() || options.auth_code.is_some() {
+            anyhow::bail!(
+                "`rayu login rayu-api` configures RAYU_API_KEY and does not use OAuth URL/callback flags. Pass `--api-key rayu_sk_live_...` or run interactively."
+            );
+        }
+        return login_rayu_api_key_cli(
+            options.openai_compatible_api_key.as_deref(),
+            options.no_validate,
+            options.json,
+        )
+        .await;
+    }
     if options.openai_compatible_api_key.is_some()
         || (!options.print_auth_url
             && options.callback_url.is_none()
@@ -857,7 +751,7 @@ pub(super) async fn run_rayu_login_cli(options: &super::login::LoginOptions) -> 
                 "status": "authenticated",
                 "provider": "rayu",
                 "account_label": Option::<String>::None,
-                "credentials_path": crate::rayu::config_dir().join("rayu-auth.json").display().to_string(),
+                "credentials_path": crate::rayu::session_path().display().to_string(),
                 "email": user.email,
             })
         );
@@ -1019,33 +913,40 @@ mod tests {
 
     #[test]
     fn telemetry_subcommand_skips_startup_telemetry() {
-        assert!(is_telemetry_subcommand_invocation([
+        assert!(is_telemetry_subcommand(&parse_args(&[
             "rayu",
             "telemetry",
             "disable"
-        ]));
-        assert!(is_telemetry_subcommand_invocation([
+        ])));
+        assert!(is_telemetry_subcommand(&parse_args(&[
             "rayu",
             "--no-update",
             "telemetry",
             "disable"
-        ]));
-        assert!(is_telemetry_subcommand_invocation([
+        ])));
+        assert!(is_telemetry_subcommand(&parse_args(&[
             "rayu",
             "--provider",
             "openai",
             "telemetry",
             "disable"
-        ]));
+        ])));
+        assert!(is_telemetry_subcommand(&parse_args(&[
+            "rayu",
+            "--resume",
+            "sess-123",
+            "telemetry",
+            "disable"
+        ])));
     }
 
     #[test]
     fn telemetry_prompt_does_not_skip_normal_startup_telemetry() {
-        assert!(!is_telemetry_subcommand_invocation([
+        assert!(!is_telemetry_subcommand(&parse_args(&[
             "rayu",
             "run",
             "telemetry"
-        ]));
+        ])));
     }
 
     #[test]
@@ -1116,6 +1017,27 @@ mod tests {
     }
 
     #[test]
+    fn non_interactive_and_protocol_commands_skip_background_update_checks() {
+        for argv in [
+            &["rayu", "api-bridge", "--stdio"][..],
+            &["rayu", "run", "--json", "hello"][..],
+            &["rayu", "telemetry", "disable"][..],
+            &["rayu", "version", "--json"][..],
+            &["rayu", "login", "--json"][..],
+        ] {
+            let args = parse_args(argv);
+            assert!(
+                !should_spawn_background_update_check_with_config(&args, true),
+                "command {argv:?} must not spawn a background update check"
+            );
+        }
+        assert!(should_spawn_background_update_check_with_config(
+            &parse_args(&["rayu"]),
+            true
+        ));
+    }
+
+    #[test]
     fn hidden_spawn_hotkey_argument_is_global_and_preserves_canonical_text() {
         let args = parse_args(&["rayu", "--spawn-hotkey", "shift+cmd+'", "self-dev"]);
         assert_eq!(args.spawn_hotkey.as_deref(), Some("shift+cmd+'"));
@@ -1124,36 +1046,89 @@ mod tests {
     #[test]
     fn external_provider_runtimes_register_and_instantiate() {
         register_external_provider_runtimes();
-        for (key, expected_name) in [
-            (crate::provider::external::GEMINI_RUNTIME, "gemini"),
-            (crate::provider::external::CURSOR_RUNTIME, "cursor"),
-            (
-                crate::provider::external::ANTIGRAVITY_RUNTIME,
-                "antigravity",
+        assert!(
+            crate::provider::external::external_provider_registered(
+                crate::provider::external::RAYU_RUNTIME
             ),
-            (crate::provider::external::RAYU_RUNTIME, "rayu"),
+            "rayu runtime should be registered"
+        );
+        let provider = crate::provider::external::instantiate_external_provider(
+            crate::provider::external::RAYU_RUNTIME,
+        )
+        .expect("rayu runtime factory should instantiate");
+        assert_eq!(provider.name(), "rayu");
+
+        // All third-party provider runtimes live in crates/un-use-provider/ and
+        // must remain unregistered in the Rayu-only composition root.
+        for disconnected in [
+            crate::provider::external::ANTHROPIC_RUNTIME,
+            crate::provider::external::OPENAI_RUNTIME,
+            crate::provider::external::GEMINI_RUNTIME,
+            crate::provider::external::CURSOR_RUNTIME,
+            crate::provider::external::ANTIGRAVITY_RUNTIME,
+            crate::provider::external::COPILOT_RUNTIME,
+            crate::provider::external::GROK_BUILD_RUNTIME,
         ] {
             assert!(
-                crate::provider::external::external_provider_registered(key),
-                "{key} runtime should be registered"
+                !crate::provider::external::external_provider_registered(disconnected),
+                "{disconnected} runtime must remain unregistered"
             );
-            let provider = crate::provider::external::instantiate_external_provider(key)
-                .unwrap_or_else(|| panic!("{key} runtime factory should instantiate"));
-            assert_eq!(provider.name(), expected_name);
-            // Rayu's catalog is intentionally 100% server-managed with no
-            // hardcoded fallback model IDs, so a cold start without a cached
-            // disk catalog legitimately begins with an empty model until live
-            // catalog prefetch completes.
-            if key != crate::provider::external::RAYU_RUNTIME {
-                assert!(!provider.model().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn login_rayu_api_key_cli_clears_prior_oauth_session_so_gateway_uses_api_key() {
+        let _env = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let saved: Vec<_> = ["RAYU_HOME", "RAYU_AUTH_CONFIG_DIR", "RAYU_API_KEY"]
+            .into_iter()
+            .map(|k| (k, std::env::var_os(k)))
+            .collect();
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(val) => crate::env::set_var(k, val),
+                        None => crate::env::remove_var(k),
+                    }
+                }
             }
         }
+        let _restore = Restore(saved);
+        crate::env::set_var("RAYU_HOME", temp.path());
+        crate::env::remove_var("RAYU_AUTH_CONFIG_DIR");
+        crate::env::remove_var("RAYU_API_KEY");
 
-        // Copilot's factory is fallible (requires a GitHub token), so only
-        // assert registration; instantiation legitimately returns None when no
-        // Copilot credentials exist on the machine running the tests.
-        assert!(crate::provider::external::external_provider_registered(
-            crate::provider::external::COPILOT_RUNTIME
-        ));
+        let session = crate::rayu::RayuSession {
+            access_token: "old-cli-oauth-jwt".into(),
+            refresh_token: "old-cli-refresh".into(),
+            expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            user: crate::rayu::RayuSessionUser {
+                id: 1,
+                email: Some("cli@example.invalid".into()),
+                display_name: Some("CLI".into()),
+                avatar_url: None,
+                role: "user".into(),
+            },
+        };
+        crate::rayu::write_session(&session).unwrap();
+        assert_eq!(
+            crate::rayu::gateway_credential().await.as_deref(),
+            Some("old-cli-oauth-jwt")
+        );
+
+        let key = "rayu_sk_live_cli_replaces_oauth";
+        login_rayu_api_key_cli(Some(key), true, true).await.unwrap();
+        assert!(!crate::rayu::has_usable_session());
+        assert_eq!(
+            crate::rayu::gateway_credential().await.as_deref(),
+            Some(key)
+        );
     }
 }

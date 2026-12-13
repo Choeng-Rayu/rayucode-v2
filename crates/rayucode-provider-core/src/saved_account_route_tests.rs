@@ -12,9 +12,11 @@ fn saved_account_routes_survive_serialization_and_restore_specs() {
                 provider: "provider".to_string(),
                 api_method: format!("{base}@{label}"),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 cheapness: None,
                 usage: None,
+                access: None,
             };
             let selection = RouteSelection::from_model_route(&route);
             assert_eq!(selection.runtime_key, runtime);

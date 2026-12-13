@@ -766,7 +766,9 @@ impl McpManagementTool {
         } else if crate::mcp::oauth::status(url)?.logged_in {
             Ok("OAuth credentials stored (not a connection or token-validity check)")
         } else {
-            Ok("No OAuth credentials stored. To sign in, run `rayu mcp login <configured-server>` in a terminal.")
+            Ok(
+                "No OAuth credentials stored. To sign in, run `rayu mcp login <configured-server>` in a terminal.",
+            )
         }
     }
 
@@ -790,7 +792,7 @@ impl McpManagementTool {
         let transport = configured
             .and_then(|cfg| cfg.remote_transport().map(|kind| kind.label()))
             .unwrap_or("stdio");
-        let enabled = configured.map_or(true, McpServerConfig::is_enabled);
+        let enabled = configured.is_none_or(McpServerConfig::is_enabled);
         let state = if connected {
             format!(
                 "connected ({} tool{})",
@@ -824,9 +826,7 @@ impl McpManagementTool {
             _ => "not applicable (stdio)".to_string(),
         };
 
-        let mut block = format!(
-            "- {name}: {state} | transport: {transport}\n  auth: {auth_line}"
-        );
+        let mut block = format!("- {name}: {state} | transport: {transport}\n  auth: {auth_line}");
         if let Some(err) = last_error {
             block.push_str(&format!("\n  last error: {err}"));
         }
@@ -836,8 +836,10 @@ impl McpManagementTool {
     async fn status_action(&self, params: McpToolInput) -> Result<ToolOutput> {
         // Explicit ad-hoc URL check: report local OAuth state for that endpoint.
         if let Some(url) = params.url.as_deref() {
-            let status =
-                Self::remote_oauth_status_line(url, Self::has_static_auth(params.headers.as_ref()))?;
+            let status = Self::remote_oauth_status_line(
+                url,
+                Self::has_static_auth(params.headers.as_ref()),
+            )?;
             return Ok(ToolOutput::new(status).with_title("MCP: OAuth status"));
         }
 
@@ -876,13 +878,12 @@ impl McpManagementTool {
             return Ok(ToolOutput::new(block).with_title(format!("MCP: Status {name}")));
         }
 
-        let mut names: std::collections::BTreeSet<String> = config_servers.keys().cloned().collect();
+        let mut names: std::collections::BTreeSet<String> =
+            config_servers.keys().cloned().collect();
         names.extend(connected.iter().cloned());
         if names.is_empty() {
-            return Ok(
-                ToolOutput::new("No MCP servers configured or connected.")
-                    .with_title("MCP: Status"),
-            );
+            return Ok(ToolOutput::new("No MCP servers configured or connected.")
+                .with_title("MCP: Status"));
         }
 
         let mut lines = Vec::with_capacity(names.len() + 1);
@@ -933,9 +934,7 @@ impl McpManagementTool {
             .as_deref()
             .or_else(|| configured.as_ref().and_then(|server| server.url.as_deref()))
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Supply a configured remote 'server' or its 'url' for OAuth logout"
-                )
+                anyhow::anyhow!("Supply a configured remote 'server' or its 'url' for OAuth logout")
             })?;
         validate_remote_url(url)?;
         let removed = crate::mcp::oauth::logout(url)?;

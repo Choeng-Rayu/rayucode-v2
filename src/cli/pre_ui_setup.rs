@@ -153,6 +153,9 @@ pub(crate) async fn ensure_ready_for_interactive_launch(args: &Args) -> Result<b
                 ));
             }
             crate::auth::AuthStatus::invalidate_cache();
+            if include_auth {
+                super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
+            }
             Ok(true)
         }
         PreUiAction::RunAuthOnly { reason, notice } => {
@@ -173,6 +176,7 @@ pub(crate) async fn ensure_ready_for_interactive_launch(args: &Args) -> Result<b
                 return Ok(false);
             }
             crate::auth::AuthStatus::invalidate_cache();
+            super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
             Ok(true)
         }
         PreUiAction::ValidateApiKeyThenMaybePrompt => {
@@ -196,6 +200,7 @@ pub(crate) async fn ensure_ready_for_interactive_launch(args: &Args) -> Result<b
                     return Ok(false);
                 }
                 crate::auth::AuthStatus::invalidate_cache();
+                super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
                 return Ok(true);
             }
             crate::tui::theme_detect::prewarm_theme_mode();

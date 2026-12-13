@@ -42,15 +42,18 @@ pub use rayucode_session_types::{
     FileChangeActionKind, FileChangeActionResponse, FileChangeConflict, FileChangeDiffPayload,
     FileChangeEntrySummary, FileChangeHunk, FileChangeKind, FileChangeStatus, FileChangesSnapshot,
     MICRO_CREDITS_PER_CREDIT, RayuCreditsAccumulator, RayuRequestCharge, TurnStopReason,
-    format_rayu_credits, format_rayu_credits_exact, rayu_credits, rayu_credits_label,
-    rayu_credits_tooltip,
+    format_model_fallback_notice, format_rayu_credits, format_rayu_credits_exact, rayu_credits,
+    rayu_credits_label, rayu_credits_tooltip,
 };
 pub use rayucode_side_panel_types::{
     SidePanelPage, SidePanelPageFormat, SidePanelPageSource, SidePanelSnapshot,
 };
 pub use rayucode_usage_types::{ModelUsage, compare_model_usage};
 pub use requests::*;
-pub use sockets::{api_socket_path, legacy_socket_path, runtime_dir};
+pub use sockets::{
+    api_socket_path, legacy_socket_path, runtime_dir, shared_api_socket_path,
+    shared_legacy_socket_path, shared_runtime_dir,
+};
 pub use swarm_metadata::{
     enrich_sessions_from_local_swarm_state, enrich_sessions_from_swarm_state,
 };
@@ -66,7 +69,20 @@ mod capability_coverage_tests;
 /// Protocol major version. Breaking changes only.
 pub const API_VERSION_MAJOR: u32 = 1;
 /// Protocol minor version. Additive changes.
-pub const API_VERSION_MINOR: u32 = 16;
+///
+/// - 17: `product_isolation` and `product:<id>` capabilities; `--product`;
+///   `external_sessions_antigravity`; session-scoped permission modes.
+/// - 18: `model_access_governance` capability; optional `ModelRouteInfo.access`
+///   governance metadata and structured `ApiEvent::Error.{detail_code, model_code, request_url}`.
+/// - 19: `model_route_presentation` capability and optional model picker label/detail.
+/// - 20: `persistent_control_stream` and `history_pagination` capabilities; optional
+///   `ListSessions.force_refresh`, `GetHistory.{limit, before_index}`, and
+///   `History.{has_more, next_before_index, total_messages}`.
+/// - 21: `shared_daemon_v1`, `multi_product_sessions`, and `upgrade_runtime_v1`
+///   capabilities; optional `Hello.product`, `SessionInfo.active_products`,
+///   `ApiEvent::PeerUserMessage`, `ApiRequest::UpgradeRuntime`, and
+///   `ApiEvent::UpgradeRuntimeResult`.
+pub const API_VERSION_MINOR: u32 = 21;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

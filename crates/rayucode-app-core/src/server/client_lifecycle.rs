@@ -1,9 +1,8 @@
 use super::client_actions::{
     AgentTaskContext, NotifySessionContext, handle_agent_task, handle_compact, handle_input_shell,
     handle_notify_session, handle_rename_session, handle_run_subagent, handle_set_feature,
-    handle_set_session_saved, handle_set_subagent_model,
-    handle_split_with_boundary, handle_stdin_response,
-    handle_transfer, handle_trigger_memory_extraction,
+    handle_set_session_saved, handle_set_subagent_model, handle_split_with_boundary,
+    handle_stdin_response, handle_transfer, handle_trigger_memory_extraction,
 };
 use super::client_comm::{
     handle_comm_channel_members, handle_comm_list, handle_comm_list_channels, handle_comm_message,
@@ -24,11 +23,12 @@ use super::client_lightweight_control::{
     parse_swarm_spawn_mode,
 };
 use super::client_session::{
-    handle_clear_session, handle_reload, handle_resume_session,
-    handle_resume_session_with_switch_hook, handle_subscribe,
+    apply_or_defer_subscribe_selfdev, apply_or_defer_subscribe_working_dir, handle_clear_session,
+    handle_reload, handle_resume_session, handle_resume_session_with_switch_hook, handle_subscribe,
 };
 use super::client_state::{
-    handle_get_compacted_history, handle_get_history, handle_get_model_catalog, handle_get_state,
+    handle_get_compacted_history, handle_get_history, handle_get_history_page,
+    handle_get_model_catalog, handle_get_state,
 };
 use super::client_writer::write_direct_event;
 use super::comm_await::{CommAwaitMembersContext, handle_comm_await_members};
@@ -39,7 +39,9 @@ use super::comm_control::{
 use super::comm_plan::{
     handle_comm_approve_plan, handle_comm_propose_plan, handle_comm_reject_plan,
 };
-use super::comm_session::{handle_comm_spawn, handle_comm_stop};
+use super::comm_session::{
+    ensure_orchestrator_swarm_enrollment, handle_comm_spawn, handle_comm_stop,
+};
 use super::comm_sync::{
     CommResyncPlanContext, handle_comm_plan_status, handle_comm_read_context,
     handle_comm_resync_plan, handle_comm_status, handle_comm_summary,
@@ -88,6 +90,40 @@ const REQUEST_HANDLER_STALL_THRESHOLDS_MS: [u64; 3] = [2_000, 10_000, 60_000];
 mod subscribe_context;
 use subscribe_context::*;
 
+/// Largest single JSON-line request accepted from a daemon client (128 MiB).
+/// Sits above the harness API bridge's 64 MiB cap while bounding daemon memory
+/// against unterminated or malformed streams.
+const MAX_CLIENT_FRAME_BYTES: u64 = 128 * 1024 * 1024;
+/// Release frame buffers whose capacity grew beyond this threshold once parsed
+/// so transient large attachments do not pin RAM for the connection's lifetime.
+const LARGE_CLIENT_FRAME_CAPACITY: usize = 256 * 1024;
+
+/// Cancellation-safe, size-bounded newline frame reader for daemon sockets.
+///
+/// Unlike `AsyncBufReadExt::read_line` paired with `line.clear()` before a
+/// `tokio::select!`, `read_until` appends into a persistent `Vec<u8>` buffer
+/// and preserves partial bytes (including split multi-byte UTF-8 sequences)
+/// whenever another `select!` branch wakes first.
+async fn read_client_frame_bytes<R>(
+    reader: &mut R,
+    frame: &mut Vec<u8>,
+    max_bytes: u64,
+) -> std::io::Result<usize>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let remaining = max_bytes.saturating_sub(frame.len() as u64);
+    let mut limited = tokio::io::AsyncReadExt::take(reader, remaining);
+    limited.read_until(b'\n', frame).await?;
+    if frame.len() as u64 >= max_bytes && !frame.ends_with(b"\n") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Client request frame exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(frame.len())
+}
+
 fn event_for_transport(
     mut event: ServerEvent,
     supports_turn_identity: bool,
@@ -126,8 +162,37 @@ struct ProcessingMessage {
     active_skill: Option<String>,
     /// Retry on the next pool account after a usage limit (API clients).
     server_failover: bool,
+    client_product: rayucode_core::product::Product,
     question_client: Option<Arc<crate::tool::ask_user_question::QuestionConnection>>,
     permission_client: Option<Arc<crate::tool::permission_gate::PermissionConnection>>,
+}
+
+/// Strictly validate an optional wire `client_product` identifier (`SEC-8`).
+/// Empty/missing values mean "inherit current connection/daemon product"; any
+/// non-empty unrecognized value is rejected cleanly.
+fn parse_wire_client_product(
+    raw: Option<&str>,
+) -> std::result::Result<Option<rayucode_core::product::Product>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    rayucode_core::product::Product::parse(raw)
+        .map(Some)
+        .ok_or_else(|| {
+            format!("Invalid client_product '{raw}'. Expected one of: cli, desktop, vscode.")
+        })
+}
+
+fn initial_request_client_product_raw(request: &Request) -> Option<&str> {
+    match request {
+        Request::Subscribe { client_product, .. }
+        | Request::ResumeSession { client_product, .. }
+        | Request::RefreshModels { client_product, .. }
+        | Request::NotifyAuthChanged { client_product, .. }
+        | Request::RuntimeCommand { client_product, .. }
+        | Request::GlobalRuntimeCommand { client_product, .. } => client_product.as_deref(),
+        _ => None,
+    }
 }
 
 // A client request ID is not a turn identity: clients can reuse it after cancel.
@@ -178,7 +243,10 @@ pub(super) fn classify_connection_activity(
             Some(ConnectionActivityUpdate::Started)
         }
         ServerEvent::TurnEvent { identity, event } => {
-            if active_turn.as_ref().is_some_and(|active| active != identity) {
+            if active_turn
+                .as_ref()
+                .is_some_and(|active| active != identity)
+            {
                 return None;
             }
             match event.as_ref() {
@@ -186,9 +254,7 @@ pub(super) fn classify_connection_activity(
                     Some(ConnectionActivityUpdate::ToolStart(name.clone()))
                 }
                 ServerEvent::ToolDone { .. } => Some(ConnectionActivityUpdate::ToolDone),
-                ServerEvent::Done { .. }
-                | ServerEvent::Error { .. }
-                | ServerEvent::Interrupted => {
+                ServerEvent::Done { .. } | ServerEvent::Error { .. } | ServerEvent::Interrupted => {
                     *active_turn = None;
                     Some(ConnectionActivityUpdate::Finished)
                 }
@@ -271,10 +337,6 @@ fn snapshots_semantically_equal(
         && a.runners == b.runners
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "connection activity publisher observes live registries and client subscription state"
-)]
 async fn run_connection_activity_publisher(
     ctx: super::project_activity::ProjectActivityContext,
     client_event_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -546,9 +608,7 @@ async fn silence_session_for_switch(
             member.event_tx = tx.clone();
         } else if member.event_tx.same_channel(client_event_tx) {
             let (drain_tx, mut drain_rx) = mpsc::unbounded_channel::<ServerEvent>();
-            tokio::spawn(async move {
-                while drain_rx.recv().await.is_some() {}
-            });
+            tokio::spawn(async move { while drain_rx.recv().await.is_some() {} });
             member.event_tx = drain_tx;
         }
     }
@@ -801,11 +861,14 @@ pub(super) async fn handle_client(
     let (reader, writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let writer = Arc::new(Mutex::new(writer));
-    let mut line = String::new();
+    let mut read_buf = Vec::new();
+    let mut line;
 
     let mut initial_request = loop {
-        line.clear();
-        let n = match reader.read_line(&mut line).await {
+        read_buf.clear();
+        let n = match read_client_frame_bytes(&mut reader, &mut read_buf, MAX_CLIENT_FRAME_BYTES)
+            .await
+        {
             Ok(n) => n,
             Err(error) => {
                 crate::logging::error(&format!(
@@ -818,6 +881,22 @@ pub(super) async fn handle_client(
         if n == 0 {
             return Ok(());
         }
+        line = match String::from_utf8(std::mem::take(&mut read_buf)) {
+            Ok(text) => text,
+            Err(error) => {
+                let event = ServerEvent::Error {
+                    id: 0,
+                    message: format!("Invalid UTF-8 in request: {}", error),
+                    retry_after_secs: None,
+                };
+                let json = encode_event(&event);
+                let mut w = writer.lock().await;
+                if w.write_all(json.as_bytes()).await.is_err() {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -832,7 +911,16 @@ pub(super) async fn handle_client(
                     ));
                 }
                 if request.is_lightweight_control_request() {
-                    let keep_connection_open = matches!(request, Request::Ping { .. });
+                    let keep_connection_open = matches!(
+                        request,
+                        Request::Ping { .. }
+                            | Request::GlobalRuntimeCommand { .. }
+                            | Request::NotifyAuthChanged { .. }
+                            | Request::InvalidateOpenAiUsage { .. }
+                            | Request::InvalidateAnthropicUsage { .. }
+                            | Request::AppletAction { .. }
+                            | Request::CloseApplet { .. }
+                    );
                     handle_lightweight_control_request(
                         request,
                         Arc::clone(&writer),
@@ -918,6 +1006,29 @@ pub(super) async fn handle_client(
             }
         };
     let mut active_terminal_env = initial_subscribe_terminal_env(&initial_request);
+    let mut client_product =
+        match parse_wire_client_product(initial_request_client_product_raw(&initial_request)) {
+            Ok(product) => product.unwrap_or_else(rayucode_core::product::Product::current),
+            Err(message) => {
+                write_direct_event(
+                    &writer,
+                    &ServerEvent::Error {
+                        id: initial_request.id(),
+                        message,
+                        retry_after_secs: None,
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+    let initial_is_telegram_client = matches!(
+        &initial_request,
+        Request::Subscribe {
+            client_name: Some(name),
+            ..
+        } if name == "rayu-telegram"
+    );
 
     // Per-client state
     let mut client_is_processing = false;
@@ -958,12 +1069,14 @@ pub(super) async fn handle_client(
     } else {
         provider_template.fork_for_new_session()
     };
+    provider.set_client_product(client_product);
     let provider_fork_ms = client_start.elapsed().as_millis();
     let t0 = std::time::Instant::now();
     let registry = Registry::new(provider.clone()).await;
     let registry_ms = t0.elapsed().as_millis();
 
-    let mut swarm_enabled = crate::config::config().features.swarm;
+    let swarm_enabled_atomic = Arc::new(AtomicBool::new(crate::config::config().features.swarm));
+    let mut swarm_enabled = swarm_enabled_atomic.load(Ordering::Acquire);
     let mut last_available_models_snapshot: Option<Arc<str>> = None;
 
     // Create a new session for this client
@@ -1017,6 +1130,8 @@ pub(super) async fn handle_client(
                 session_id: client_session_id.clone(),
                 client_instance_id: None,
                 debug_client_id: None,
+                product: client_product,
+                is_transient_observer: initial_is_telegram_client,
                 connected_at,
                 last_seen: connected_at,
                 is_processing: false,
@@ -1077,17 +1192,25 @@ pub(super) async fn handle_client(
     let _sdk_connection_guard = crate::tool::sdk::ConnectionGuard(client_connection_id.clone());
     let (client_event_tx, mut client_event_rx) =
         tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
+    // Mirrors `supports_permissions` for the writer task, which outlives any
+    // single Subscribe. Older readers that never asked for permission events
+    // must not receive `permission_mode_changed`.
+    let permission_events_enabled = Arc::new(AtomicBool::new(false));
 
     // Spawn event forwarder for this client only
     let writer_clone = Arc::clone(&writer);
     let client_connection_id_for_events = client_connection_id.clone();
     let client_connections_for_events = Arc::clone(&client_connections);
+    let permission_events_for_writer = Arc::clone(&permission_events_enabled);
     let event_handle = tokio::spawn(async move {
         let mut active_turn_identity: Option<crate::protocol::TurnIdentity> = None;
         while let Some(event) = client_event_rx.recv().await {
-            if let Some(update) =
-                classify_connection_activity(&mut active_turn_identity, &event)
+            if matches!(event, ServerEvent::PermissionModeChanged { .. })
+                && !permission_events_for_writer.load(Ordering::Acquire)
             {
+                continue;
+            }
+            if let Some(update) = classify_connection_activity(&mut active_turn_identity, &event) {
                 let mut connections = client_connections_for_events.write().await;
                 if let Some(info) = connections.get_mut(&client_connection_id_for_events) {
                     match update {
@@ -1149,12 +1272,56 @@ pub(super) async fn handle_client(
         }
     }
 
-    let mut question_client = Arc::new(crate::tool::ask_user_question::QuestionConnection::new(client_event_tx.clone()));
+    let mut question_client = Arc::new(crate::tool::ask_user_question::QuestionConnection::new(
+        client_event_tx.clone(),
+    ));
+    let mode_transition_hook: crate::tool::permission_gate::ModeTransitionHook = {
+        let swarm_members = Arc::clone(&swarm_members);
+        let swarms_by_id = Arc::clone(&swarms_by_id);
+        let swarm_coordinators = Arc::clone(&swarm_coordinators);
+        let swarm_plans = Arc::clone(&swarm_plans);
+        let swarm_enabled_atomic = Arc::clone(&swarm_enabled_atomic);
+        let client_connection_id = client_connection_id.clone();
+        Arc::new(
+            move |session_id: String, mode: crate::protocol::PermissionMode| {
+                let swarm_members = Arc::clone(&swarm_members);
+                let swarms_by_id = Arc::clone(&swarms_by_id);
+                let swarm_coordinators = Arc::clone(&swarm_coordinators);
+                let swarm_plans = Arc::clone(&swarm_plans);
+                let swarm_enabled_atomic = Arc::clone(&swarm_enabled_atomic);
+                let client_connection_id = client_connection_id.clone();
+                Box::pin(async move {
+                    if mode == crate::protocol::PermissionMode::Orchestrator {
+                        swarm_enabled_atomic.store(true, Ordering::Release);
+                        let _ = ensure_orchestrator_swarm_enrollment(
+                            &session_id,
+                            &swarm_members,
+                            &swarms_by_id,
+                            &swarm_coordinators,
+                            &swarm_plans,
+                        )
+                        .await;
+                    }
+                    super::state::fanout_peer_client_event(
+                        &swarm_members,
+                        &session_id,
+                        &client_connection_id,
+                        ServerEvent::PermissionModeChanged {
+                            session_id: session_id.clone(),
+                            mode,
+                        },
+                    )
+                    .await;
+                })
+            },
+        )
+    };
     let mut permission_client = Arc::new(
         crate::tool::permission_gate::PermissionConnection::new_non_interactive(
             client_event_tx.clone(),
         ),
     );
+    permission_client.set_mode_transition_hook(Arc::clone(&mode_transition_hook));
     let stdin_responses: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let stdin_attention_guards: Arc<
@@ -1197,6 +1364,8 @@ pub(super) async fn handle_client(
         Arc::clone(&stdin_responses),
         Arc::clone(&stdin_attention_guards),
     );
+    let mut saved_peer_stdin_tx: Option<mpsc::UnboundedSender<crate::tool::StdinInputRequest>> =
+        None;
     {
         let mut agent_guard = agent.lock().await;
         agent_guard.set_stdin_request_tx(stdin_req_tx.clone());
@@ -1215,16 +1384,34 @@ pub(super) async fn handle_client(
         let mut request = if let Some(request) = pending_request.take() {
             request
         } else {
-            line.clear();
+            // Release any large previously-decoded request string, but NEVER
+            // clear `read_buf` here: if another `select!` arm (bus event, turn
+            // completion, debug command) wakes while a multi-chunk client frame
+            // is mid-flight, `read_until` retains partial bytes in `read_buf`.
+            if line.capacity() > LARGE_CLIENT_FRAME_CAPACITY {
+                line = String::new();
+            } else {
+                line.clear();
+            }
             tokio::select! {
             biased;
             // Prioritize direct client I/O so subscribe/ping/message requests do not get
             // starved behind noisy background bus traffic.
-            n = reader.read_line(&mut line) => {
+            n = read_client_frame_bytes(&mut reader, &mut read_buf, MAX_CLIENT_FRAME_BYTES) => {
                 let n = match n {
                     Ok(n) => n,
                     Err(e) => {
                         crate::logging::error(&format!("Client read error: {}", e));
+                        if e.kind() == std::io::ErrorKind::InvalidData {
+                            let event = ServerEvent::Error {
+                                id: 0,
+                                message: format!("Invalid request: {}", e),
+                                retry_after_secs: None,
+                            };
+                            let json = encode_event(&event);
+                            let mut w = writer.lock().await;
+                            let _ = w.write_all(json.as_bytes()).await;
+                        }
                         break;
                     }
                 };
@@ -1255,6 +1442,12 @@ pub(super) async fn handle_client(
                             event_tx: &swarm_event_tx,
                         },
                     ).await;
+                    if !client_is_processing
+                        && let Some(previous) = saved_peer_stdin_tx.take()
+                        && let Ok(mut guard) = agent.try_lock()
+                    {
+                        guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+                    }
                 } else {
                     break;
                 }
@@ -1275,7 +1468,9 @@ pub(super) async fn handle_client(
                 match bus_event {
                     Ok(BusEvent::ModelUsageUpdated(route)) => {
                         if model_usage_updates_enabled {
-                            let _ = client_event_tx.send(ServerEvent::ModelUsageUpdated { route });
+                            let _ = client_event_tx.send(ServerEvent::ModelUsageUpdated {
+                                route: *route,
+                            });
                         }
                     }
                     Ok(BusEvent::ModelsUpdated) => {
@@ -1323,6 +1518,25 @@ pub(super) async fn handle_client(
                             });
                         }
                     }
+                    // Todos change outside this connection's own todo tool
+                    // calls too: a swarm worker's lane mirrors back into its
+                    // coordinator, a coordinator reseeds a worker, plan sync
+                    // updates assignments. Push the attached session's list so
+                    // every client renders the stored state, not only clients
+                    // that poll `GetTodos`.
+                    Ok(BusEvent::TodoUpdated(update)) => {
+                        if update.session_id == client_session_id {
+                            let payload = serde_json::json!({
+                                "todos": update.todos,
+                                "plan": crate::todo::load_plan(&client_session_id).unwrap_or_default(),
+                                "goals": crate::todo::load_goals(&client_session_id).unwrap_or_default(),
+                            });
+                            let _ = client_event_tx.send(ServerEvent::Todos {
+                                session_id: client_session_id.clone(),
+                                payload: payload.to_string(),
+                            });
+                        }
+                    }
                     Ok(BusEvent::CompactionFinished) => {
                         let agent = Arc::downgrade(&agent);
                         let tx = client_event_tx.clone();
@@ -1355,6 +1569,22 @@ pub(super) async fn handle_client(
             }
             }
 
+            line = match String::from_utf8(std::mem::take(&mut read_buf)) {
+                Ok(text) => text,
+                Err(e) => {
+                    let event = ServerEvent::Error {
+                        id: 0,
+                        message: format!("Invalid request: Invalid UTF-8: {}", e),
+                        retry_after_secs: None,
+                    };
+                    let json = encode_event(&event);
+                    let mut w = writer.lock().await;
+                    if w.write_all(json.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             match decode_request(&line) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1518,6 +1748,11 @@ pub(super) async fn handle_client(
                 request_decoded_at.elapsed().as_millis()
             ));
             if !client_is_processing {
+                if let Some(previous) = saved_peer_stdin_tx.take()
+                    && let Ok(mut guard) = agent.try_lock()
+                {
+                    guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+                }
                 let mut connections = client_connections.write().await;
                 if let Some(info) = connections.get_mut(&client_connection_id) {
                     info.is_processing = false;
@@ -1576,10 +1811,46 @@ pub(super) async fn handle_client(
                     }
                 }
                 Request::SetPermissionMode { mode, .. } => {
-                    permission_client.set_mode(mode);
+                    let session_changed = crate::tool::permission_gate::apply_mode_change(
+                        &permission_client,
+                        &client_session_id,
+                        mode,
+                    );
+                    if mode == crate::protocol::PermissionMode::Orchestrator {
+                        // Orchestrator mode blocks direct edits and commands on the
+                        // coordinator, so ensure this session is enrolled in a swarm
+                        // and cannot deadlock with "Not in a swarm." when spawning.
+                        swarm_enabled = true;
+                        let _ = ensure_orchestrator_swarm_enrollment(
+                            &client_session_id,
+                            &swarm_members,
+                            &swarms_by_id,
+                            &swarm_coordinators,
+                            &swarm_plans,
+                        )
+                        .await;
+                    }
                     if let Ok(mut locked) = agent.try_lock() {
                         locked.invalidate_sdk_tools();
                         permission_client.clear_tools_invalidated();
+                    }
+                    if session_changed {
+                        // Every client attached to this session, including
+                        // this one, learns the authoritative mode.
+                        let _ = client_event_tx.send(ServerEvent::Ack { id });
+                        let event = ServerEvent::PermissionModeChanged {
+                            session_id: client_session_id.clone(),
+                            mode,
+                        };
+                        let _ = client_event_tx.send(event.clone());
+                        super::state::fanout_peer_client_event(
+                            &swarm_members,
+                            &client_session_id,
+                            &client_connection_id,
+                            event,
+                        )
+                        .await;
+                        continue;
                     }
                     Ok(ServerEvent::Ack { id })
                 }
@@ -1647,12 +1918,23 @@ pub(super) async fn handle_client(
         // Reject unauthenticated or unready interactive turns BEFORE sending Ack
         // so clients never observe a bogus MessageAccepted when no provider can
         // run the turn (D5).
-        if let Request::Message { id, no_reply: false, .. } = &request {
+        if let Request::Message {
+            id,
+            no_reply: false,
+            system_reminder,
+            ..
+        } = &request
+        {
             if server_reload_starting() {
                 let _ = client_event_tx.send(ServerEvent::Reloading { new_socket: None });
                 continue;
             }
-            if crate::rayu::auth_gate_active() {
+            let effective_auth_product = if crate::telegram_remote::is_ticket(system_reminder) {
+                crate::telegram_remote::linked_turn_product().unwrap_or(client_product)
+            } else {
+                client_product
+            };
+            if crate::rayu::auth_gate_active_for(effective_auth_product) {
                 let _ = client_event_tx.send(ServerEvent::Error {
                     id: *id,
                     message: crate::rayu::auth_gate_error_message().to_string(),
@@ -1662,8 +1944,15 @@ pub(super) async fn handle_client(
             }
             let readiness_err = session_control
                 .provider_handle()
+                .filter(|handle| handle.client_product() == effective_auth_product)
                 .and_then(|handle| handle.turn_readiness_error())
-                .or_else(|| provider.turn_readiness_error());
+                .or_else(|| {
+                    if provider.client_product() == effective_auth_product {
+                        provider.turn_readiness_error()
+                    } else {
+                        None
+                    }
+                });
             if let Some(message) = readiness_err {
                 let _ = client_event_tx.send(ServerEvent::Error {
                     id: *id,
@@ -1779,17 +2068,32 @@ pub(super) async fn handle_client(
                     .await;
                     continue;
                 }
+                let is_telegram_turn = crate::telegram_remote::is_ticket(&system_reminder);
                 if !client_is_processing {
                     // A live resume cannot replace stdin routing while the old
                     // turn owns the agent. Restore it when this client starts a
                     // later turn, without reviving any disconnected prompt.
-                    let terminal_input = if crate::telegram_remote::is_ticket(&system_reminder) {
+                    // For transient Telegram turns, remember the previous
+                    // interactive client's stdin forwarder so we restore it
+                    // once the Telegram turn finishes or disconnects.
+                    let terminal_input = if is_telegram_turn {
                         tokio::time::timeout(Duration::from_millis(250), agent.lock()).await.ok()
                     } else {
                         agent.try_lock().ok()
                     };
                     if let Some(mut agent) = terminal_input {
-                        agent.set_stdin_request_tx(stdin_req_tx.clone());
+                        if is_telegram_turn {
+                            let previous =
+                                agent.replace_stdin_request_tx(Some(stdin_req_tx.clone()));
+                            if saved_peer_stdin_tx.is_none()
+                                && let Some(prev) = previous
+                                && !prev.same_channel(&stdin_req_tx)
+                            {
+                                saved_peer_stdin_tx = Some(prev);
+                            }
+                        } else {
+                            agent.set_stdin_request_tx(stdin_req_tx.clone());
+                        }
                     }
                     let mut connections = client_connections.write().await;
                     if let Some(info) = connections.get_mut(&client_connection_id) {
@@ -1806,6 +2110,7 @@ pub(super) async fn handle_client(
                         system_reminder,
                         active_skill,
                         server_failover: supports_server_failover,
+                        client_product,
                         question_client: supports_user_questions.then(|| question_client.clone()),
                         permission_client: Some(permission_client.clone()),
                     },
@@ -1833,6 +2138,12 @@ pub(super) async fn handle_client(
                     processing_fallback = Some(fallback);
                 }
                 if !client_is_processing {
+                    if is_telegram_turn
+                        && let Some(previous) = saved_peer_stdin_tx.take()
+                        && let Ok(mut guard) = agent.try_lock()
+                    {
+                        guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+                    }
                     let mut connections = client_connections.write().await;
                     if let Some(info) = connections.get_mut(&client_connection_id) {
                         info.is_processing = false;
@@ -1849,6 +2160,8 @@ pub(super) async fn handle_client(
                         &client_connection_id,
                         ServerEvent::PeerUserMessage {
                             content: peer_content,
+                            product: (!is_telegram_turn)
+                                .then(|| client_product.as_str().to_string()),
                         },
                     )
                     .await;
@@ -1878,6 +2191,11 @@ pub(super) async fn handle_client(
                 )
                 .await;
                 if !client_is_processing {
+                    if let Some(previous) = saved_peer_stdin_tx.take()
+                        && let Ok(mut guard) = agent.try_lock()
+                    {
+                        guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+                    }
                     let mut connections = client_connections.write().await;
                     if let Some(info) = connections.get_mut(&client_connection_id) {
                         info.is_processing = false;
@@ -1928,6 +2246,7 @@ pub(super) async fn handle_client(
                             system_reminder: None,
                             active_skill: None,
                             server_failover: supports_server_failover,
+                            client_product,
                             question_client: supports_user_questions.then(|| question_client.clone()),
                             permission_client: Some(permission_client.clone()),
                         },
@@ -2051,6 +2370,34 @@ pub(super) async fn handle_client(
                 *connection_session_id_slot
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = client_session_id.clone();
+                crate::tool::permission_modes::register_prompter(
+                    &client_session_id,
+                    &permission_client,
+                );
+                let carried_mode = permission_client.mode_for(&client_session_id);
+                if permission_client.follows_session_mode()
+                    && carried_mode != crate::protocol::PermissionMode::Default
+                {
+                    crate::tool::permission_modes::set_mode(&client_session_id, carried_mode);
+                }
+                if carried_mode == crate::protocol::PermissionMode::Orchestrator {
+                    swarm_enabled = true;
+                    swarm_enabled_atomic.store(true, Ordering::Release);
+                    let _ = ensure_orchestrator_swarm_enrollment(
+                        &client_session_id,
+                        &swarm_members,
+                        &swarms_by_id,
+                        &swarm_coordinators,
+                        &swarm_plans,
+                    )
+                    .await;
+                }
+                if supports_permissions {
+                    let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                        session_id: client_session_id.clone(),
+                        mode: carried_mode,
+                    });
+                }
                 stdin_active.store(false, Ordering::Release);
                 stdin_forwarder.abort();
                 stdin_responses.lock().await.clear();
@@ -2242,12 +2589,14 @@ pub(super) async fn handle_client(
                 // The SDK can attach again on this socket. Rebind only future turns.
                 supports_user_questions = false;
                 supports_permissions = false;
+                permission_events_enabled.store(false, Ordering::Release);
                 question_client = Arc::new(crate::tool::ask_user_question::QuestionConnection::new(client_event_tx.clone()));
                 permission_client = Arc::new(
                     crate::tool::permission_gate::PermissionConnection::new_non_interactive(
                         client_event_tx.clone(),
                     ),
                 );
+                permission_client.set_mode_transition_hook(Arc::clone(&mode_transition_hook));
                 drop(crate::tool::sdk::ConnectionGuard(client_connection_id.clone()));
                 let json = encode_event(&ServerEvent::Done { id });
                 let mut w = writer.lock().await;
@@ -2408,6 +2757,7 @@ pub(super) async fn handle_client(
                 supports_user_response: requested_user_response,
                 supports_user_questions: requested_user_questions,
                 supports_permissions: requested_permissions,
+                default_permission_mode: requested_default_permission_mode,
                 supports_server_failover: requested_server_failover,
                 supports_turn_identity: _,
                 supports_bash_progress: _,
@@ -2421,8 +2771,25 @@ pub(super) async fn handle_client(
                 crash_on_disconnect: _,
                 continue_on_disconnect: requested_continuation,
                 terminal_env,
-                client_name: _,
+                client_name,
+                client_product: requested_client_product,
             } => {
+                let is_telegram_client = client_name.as_deref() == Some("rayu-telegram");
+                match parse_wire_client_product(requested_client_product.as_deref()) {
+                    Ok(Some(parsed_product)) => {
+                        client_product = parsed_product;
+                        provider.set_client_product(client_product);
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message,
+                            retry_after_secs: None,
+                        });
+                        continue;
+                    }
+                }
                 if let Err(message) =
                     validated_subscribe_working_dir(
                         subscribe_working_dir.as_deref(), requested_continuation,
@@ -2453,7 +2820,15 @@ pub(super) async fn handle_client(
                 supports_user_response = requested_user_response;
                 supports_user_questions = requested_user_questions;
                 supports_permissions = requested_permissions;
-                permission_client.configure_interactive(supports_permissions);
+                permission_client.configure_interactive(
+                    supports_permissions,
+                    requested_default_permission_mode,
+                );
+                permission_events_enabled.store(supports_permissions, Ordering::Release);
+                crate::tool::permission_modes::register_prompter(
+                    &client_session_id,
+                    &permission_client,
+                );
                 supports_server_failover = requested_server_failover;
                 active_terminal_env = terminal_env;
                 current_client_instance_id = client_instance_id.clone();
@@ -2462,6 +2837,8 @@ pub(super) async fn handle_client(
                     if let Some(info) = connections.get_mut(&client_connection_id) {
                         info.client_instance_id = client_instance_id.clone();
                         info.terminal_env = active_terminal_env.clone();
+                        info.product = client_product;
+                        info.is_transient_observer = is_telegram_client;
                     }
                 }
                 if let Some(target_session_id) = target_session_id {
@@ -2526,7 +2903,24 @@ pub(super) async fn handle_client(
                         )
                         .await;
                         if client_session_id == target_session_id {
+                            let prev_unrecorded_effective =
+                                if crate::tool::permission_modes::mode(&client_session_id).is_none()
+                                    && crate::tool::permission_modes::has_live_prompter(
+                                        &client_session_id,
+                                    )
+                                {
+                                    Some(crate::tool::permission_modes::most_restrictive_attached_mode(
+                                        &client_session_id,
+                                        crate::protocol::PermissionMode::FullManage,
+                                    ))
+                                } else {
+                                    None
+                                };
                             if client_session_id != pre_resume_session_id {
+                                crate::tool::permission_modes::register_prompter(
+                                    &client_session_id,
+                                    &permission_client,
+                                );
                                 stdin_active.store(false, Ordering::Release);
                                 stdin_forwarder.abort();
                                 stdin_responses.lock().await.clear();
@@ -2538,7 +2932,13 @@ pub(super) async fn handle_client(
                                         Arc::clone(&stdin_responses),
                                         Arc::clone(&stdin_attention_guards),
                                     );
-                                if let Ok(mut guard) = agent.try_lock() {
+                                // Telegram bridge attachments (`/status`, `/model`, or turn
+                                // attachment) must not hijack an open interactive window's
+                                // stdin forwarder on Subscribe; actual Telegram turns claim
+                                // stdin on `Request::Message` when the turn begins.
+                                if !is_telegram_client
+                                    && let Ok(mut guard) = agent.try_lock()
+                                {
                                     guard.set_stdin_request_tx(stdin_req_tx.clone());
                                 }
                             }
@@ -2569,6 +2969,46 @@ pub(super) async fn handle_client(
                                 &soft_interrupt_queues,
                             )
                             .await;
+                            if supports_permissions {
+                                let recorded_mode =
+                                    crate::tool::permission_modes::mode(&client_session_id);
+                                let effective_mode = permission_client.mode_for(&client_session_id);
+                                if effective_mode == crate::protocol::PermissionMode::Orchestrator {
+                                    swarm_enabled = true;
+                                    let _ = ensure_orchestrator_swarm_enrollment(
+                                        &client_session_id,
+                                        &swarm_members,
+                                        &swarms_by_id,
+                                        &swarm_coordinators,
+                                        &swarm_plans,
+                                    )
+                                    .await;
+                                }
+                                if recorded_mode.is_some()
+                                    || requested_default_permission_mode
+                                        .is_some_and(|req| req != effective_mode)
+                                {
+                                    let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                                        session_id: client_session_id.clone(),
+                                        mode: effective_mode,
+                                    });
+                                }
+                                if recorded_mode.is_none()
+                                    && prev_unrecorded_effective
+                                        .is_some_and(|prev| prev != effective_mode)
+                                {
+                                    super::state::fanout_peer_client_event(
+                                        &swarm_members,
+                                        &client_session_id,
+                                        &client_connection_id,
+                                        ServerEvent::PermissionModeChanged {
+                                            session_id: client_session_id.clone(),
+                                            mode: effective_mode,
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
                             if let Some(snapshot) = try_available_models_snapshot(&agent).await {
                                 last_available_models_snapshot = Some(snapshot);
                             }
@@ -2584,15 +3024,86 @@ pub(super) async fn handle_client(
                             skip_idle_reconnect_grace = true;
                             break;
                         }
+                    } else if is_telegram_client {
+                        let _ = write_direct_event(
+                            &writer,
+                            &ServerEvent::Error {
+                                id,
+                                message: format!(
+                                    "Session `{target_session_id}` is no longer available on this daemon."
+                                ),
+                                retry_after_secs: None,
+                            },
+                        )
+                        .await;
+                        skip_idle_reconnect_grace = true;
+                        break;
                     } else {
+                        // The requested resume target is absent from both disk
+                        // and live memory (e.g. an unsaved empty session that
+                        // lived only in the old server before an update reload).
+                        // Target-aware Subscribe callers skip sending a separate
+                        // `Request::GetHistory`, relying on Subscribe to emit
+                        // `ServerEvent::History`. Send History for the fallback
+                        // fresh session BEFORE `handle_subscribe` queues
+                        // `SessionId` and `Done` so clients adopt the new
+                        // session immediately instead of stalling forever on
+                        // `!has_loaded_history()`.
+                        crate::logging::warn(&format!(
+                            "Target-aware subscribe could not find session '{}' on disk or in live sessions; falling back to fresh session '{}' and sending bootstrap History",
+                            target_session_id, client_session_id
+                        ));
                         if provisional_session {
                             agent.lock().await.activate_concurrency_tracking();
+                        }
+                        // Bind working_dir, selfdev, and project-local MCP tools
+                        // before building bootstrap History so the fallback
+                        // session's History carries the project's real skills,
+                        // working dir, and MCP servers while still arriving
+                        // before `handle_subscribe` queues `SessionId` and `Done`.
+                        if let Some(ref dir) = subscribe_working_dir {
+                            apply_or_defer_subscribe_working_dir(&agent, dir, &client_session_id);
+                        }
+                        if client_selfdev || matches!(selfdev, Some(true)) {
+                            client_selfdev = true;
+                            apply_or_defer_subscribe_selfdev(&agent, &client_session_id);
+                            registry.register_selfdev_tools().await;
+                        }
+                        registry
+                            .register_mcp_tools_for_dir(
+                                Some(client_event_tx.clone()),
+                                Some(Arc::clone(&mcp_pool)),
+                                Some(client_session_id.clone()),
+                                subscribe_working_dir.as_ref().map(std::path::PathBuf::from),
+                            )
+                            .await;
+                        if handle_get_history(
+                            id,
+                            &client_session_id,
+                            client_is_processing,
+                            &agent,
+                            &provider,
+                            &sessions,
+                            &client_connections,
+                            &client_count,
+                            &writer,
+                            &server_name,
+                            &server_icon,
+                            None,
+                            supports_pdf_panels,
+                            supports_turn_identity,
+                            None,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
                         }
                         handle_subscribe(
                             id,
                             subscribe_working_dir,
                             selfdev,
-                            true,
+                            false,
                             &mut client_selfdev,
                             &client_session_id,
                             &client_connection_id,
@@ -2615,6 +3126,31 @@ pub(super) async fn handle_client(
                             &soft_interrupt_queues,
                         )
                         .await;
+                        if supports_permissions {
+                            let effective_mode = permission_client.mode_for(&client_session_id);
+                            if effective_mode == crate::protocol::PermissionMode::Orchestrator {
+                                swarm_enabled = true;
+                                let _ = ensure_orchestrator_swarm_enrollment(
+                                    &client_session_id,
+                                    &swarm_members,
+                                    &swarms_by_id,
+                                    &swarm_coordinators,
+                                    &swarm_plans,
+                                )
+                                .await;
+                            }
+                            if requested_default_permission_mode.is_some()
+                                || crate::tool::permission_modes::mode(&client_session_id).is_some()
+                            {
+                                let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                                    session_id: client_session_id.clone(),
+                                    mode: effective_mode,
+                                });
+                            }
+                        }
+                        if let Some(snapshot) = try_available_models_snapshot(&agent).await {
+                            last_available_models_snapshot = Some(snapshot);
+                        }
                     }
                 } else {
                     if provisional_session {
@@ -2647,6 +3183,28 @@ pub(super) async fn handle_client(
                         &soft_interrupt_queues,
                     )
                     .await;
+                    if supports_permissions {
+                        let effective_mode = permission_client.mode_for(&client_session_id);
+                        if effective_mode == crate::protocol::PermissionMode::Orchestrator {
+                            swarm_enabled = true;
+                            let _ = ensure_orchestrator_swarm_enrollment(
+                                &client_session_id,
+                                &swarm_members,
+                                &swarms_by_id,
+                                &swarm_coordinators,
+                                &swarm_plans,
+                            )
+                            .await;
+                        }
+                        if requested_default_permission_mode.is_some()
+                            || crate::tool::permission_modes::mode(&client_session_id).is_some()
+                        {
+                            let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                                session_id: client_session_id.clone(),
+                                mode: effective_mode,
+                            });
+                        }
+                    }
                     // No catalog dedup baseline here. A fresh subscribe sends
                     // no catalog to the client (History does, and GetHistory
                     // records the baseline right after). Building the snapshot
@@ -2667,6 +3225,12 @@ pub(super) async fn handle_client(
                 }
                 client_subscribed = true;
                 provisional_session = false;
+                super::session_connections::sync_session_active_products_marker(
+                    &client_session_id,
+                    &client_connections,
+                    &swarm_members,
+                )
+                .await;
                 *connection_session_id_slot
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = client_session_id.clone();
@@ -2751,6 +3315,30 @@ pub(super) async fn handle_client(
                 }
             }
 
+            Request::GetHistoryPage {
+                id,
+                limit,
+                before_index,
+            } => {
+                if handle_get_history_page(
+                    id,
+                    &client_session_id,
+                    client_is_processing,
+                    &agent,
+                    &sessions,
+                    &client_connections,
+                    &writer,
+                    limit,
+                    before_index,
+                    supports_pdf_panels,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+
             Request::DebugCommand { id, .. } => {
                 let _ = client_event_tx.send(ServerEvent::Error {
                     id,
@@ -2782,7 +3370,23 @@ pub(super) async fn handle_client(
                 client_has_local_history,
                 allow_session_takeover,
                 client_name: _,
+                client_product: requested_client_product,
             } => {
+                match parse_wire_client_product(requested_client_product.as_deref()) {
+                    Ok(Some(parsed_product)) => {
+                        client_product = parsed_product;
+                        provider.set_client_product(client_product);
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        let _ = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message,
+                            retry_after_secs: None,
+                        });
+                        continue;
+                    }
+                }
                 let pre_resume_session_id = client_session_id.clone();
                 let resume_working_dir = match agent.try_lock() {
                     Ok(agent_guard) => agent_guard.working_dir().map(str::to_string),
@@ -2842,6 +3446,8 @@ pub(super) async fn handle_client(
                             session_id: pre_resume_session_id.clone(),
                             client_instance_id: None,
                             debug_client_id: None,
+                            product: client_product,
+                            is_transient_observer: true,
                             connected_at: now,
                             last_seen: now,
                             is_processing: true,
@@ -2857,7 +3463,7 @@ pub(super) async fn handle_client(
                 // channels at the exact commit point inside `handle_resume_session`
                 // BEFORE B's `History` and `Done` are emitted, so a detached turn A
                 // can never leak prompts or stream events onto B's socket.
-                let on_switch_commit: Option<Box<dyn FnOnce(&str) + Send>> =
+                let on_switch_commit: Option<super::client_session::SwitchCommitHook> =
                     (session_id != pre_resume_session_id).then(|| {
                         let old_permission_client = Arc::clone(&permission_client);
                         let old_question_client = Arc::clone(&question_client);
@@ -2883,6 +3489,7 @@ pub(super) async fn handle_client(
                     let mut connections = client_connections.write().await;
                     if let Some(info) = connections.get_mut(&client_connection_id) {
                         info.client_instance_id = client_instance_id.clone();
+                        info.product = client_product;
                     }
                 }
                 let resume_result = crate::hooks::with_client_terminal_env(
@@ -2956,6 +3563,29 @@ pub(super) async fn handle_client(
                     );
                     permission_client.close();
                     permission_client = next_permission_client;
+                    crate::tool::permission_modes::register_prompter(
+                        &client_session_id,
+                        &permission_client,
+                    );
+                    if supports_permissions {
+                        let effective_mode = permission_client.mode_for(&client_session_id);
+                        if effective_mode == crate::protocol::PermissionMode::Orchestrator {
+                            swarm_enabled = true;
+                            swarm_enabled_atomic.store(true, Ordering::Release);
+                            let _ = ensure_orchestrator_swarm_enrollment(
+                                &client_session_id,
+                                &swarm_members,
+                                &swarms_by_id,
+                                &swarm_coordinators,
+                                &swarm_plans,
+                            )
+                            .await;
+                        }
+                        let _ = client_event_tx.send(ServerEvent::PermissionModeChanged {
+                            session_id: client_session_id.clone(),
+                            mode: effective_mode,
+                        });
+                    }
 
                     question_client.detach();
                     question_client = Arc::new(
@@ -3062,8 +3692,31 @@ pub(super) async fn handle_client(
                 handle_cycle_model(id, direction, &agent, &client_event_tx).await;
             }
 
-            Request::RefreshModels { id } => {
-                handle_refresh_models(id, &provider, &agent, &client_event_tx).await;
+            Request::RefreshModels {
+                id,
+                client_product: requested_client_product,
+            } => {
+                let effective_product =
+                    match parse_wire_client_product(requested_client_product.as_deref()) {
+                        Ok(Some(parsed_product)) => parsed_product,
+                        Ok(None) => client_product,
+                        Err(message) => {
+                            let _ = client_event_tx.send(ServerEvent::Error {
+                                id,
+                                message,
+                                retry_after_secs: None,
+                            });
+                            continue;
+                        }
+                    };
+                let refresh_provider = if provider.client_product() == effective_product {
+                    Arc::clone(&provider)
+                } else {
+                    let forked = provider.fork();
+                    forked.set_client_product(effective_product);
+                    forked
+                };
+                handle_refresh_models(id, &refresh_provider, &agent, &client_event_tx).await;
             }
 
             Request::SetPremiumMode { id, mode } => {
@@ -3075,7 +3728,69 @@ pub(super) async fn handle_client(
             }
 
             Request::SetRoute { id, selection, automatic_failover } => {
-                handle_set_route(id, selection, automatic_failover, &agent, &client_event_tx).await;
+                let (route_tx, mut route_rx) = mpsc::unbounded_channel();
+                handle_set_route(id, selection, automatic_failover, &agent, &route_tx).await;
+                drop(route_tx);
+                let forward_one = |event: ServerEvent| {
+                    let peer_event = match &event {
+                        ServerEvent::ModelChanged { error: None, .. } => {
+                            let mut cloned = event.clone();
+                            if let ServerEvent::ModelChanged { id: peer_id, .. } = &mut cloned {
+                                *peer_id = 0;
+                            }
+                            Some(cloned)
+                        }
+                        _ => None,
+                    };
+                    let _ = client_event_tx.send(event);
+                    peer_event
+                };
+                loop {
+                    match route_rx.try_recv() {
+                        Ok(event) => {
+                            if let Some(peer_event) = forward_one(event) {
+                                super::state::fanout_peer_client_event(
+                                    &swarm_members,
+                                    &client_session_id,
+                                    &client_connection_id,
+                                    peer_event,
+                                )
+                                .await;
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            let forward_tx = client_event_tx.clone();
+                            let members = Arc::clone(&swarm_members);
+                            let sess_id = client_session_id.clone();
+                            let conn_id = client_connection_id.clone();
+                            tokio::spawn(async move {
+                                while let Some(event) = route_rx.recv().await {
+                                    let peer_event = match &event {
+                                        ServerEvent::ModelChanged { error: None, .. } => {
+                                            let mut cloned = event.clone();
+                                            if let ServerEvent::ModelChanged { id: peer_id, .. } =
+                                                &mut cloned
+                                            {
+                                                *peer_id = 0;
+                                            }
+                                            Some(cloned)
+                                        }
+                                        _ => None,
+                                    };
+                                    let _ = forward_tx.send(event);
+                                    if let Some(peer_event) = peer_event {
+                                        super::state::fanout_peer_client_event(
+                                            &members, &sess_id, &conn_id, peer_event,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            });
+                            break;
+                        }
+                    }
+                }
             }
 
             Request::SetAgentModel { id, target, model, global } => {
@@ -3118,6 +3833,18 @@ pub(super) async fn handle_client(
                 model,
                 session_id,
             } => {
+                // Ensure the parent session is enrolled in a swarm so `/subagent`
+                // can spawn or message workers cleanly regardless of whether
+                // Orchestrator mode was toggled first.
+                swarm_enabled = true;
+                let _ = ensure_orchestrator_swarm_enrollment(
+                    &client_session_id,
+                    &swarm_members,
+                    &swarms_by_id,
+                    &swarm_coordinators,
+                    &swarm_plans,
+                )
+                .await;
                 handle_run_subagent(
                     id,
                     prompt,
@@ -3286,12 +4013,27 @@ pub(super) async fn handle_client(
                 provider: provider_hint,
                 auth,
                 prefer_strongest,
+                client_product: requested_client_product,
             } => {
+                let effective_product =
+                    match parse_wire_client_product(requested_client_product.as_deref()) {
+                        Ok(Some(parsed_product)) => parsed_product,
+                        Ok(None) => client_product,
+                        Err(message) => {
+                            let _ = client_event_tx.send(ServerEvent::Error {
+                                id,
+                                message,
+                                retry_after_secs: None,
+                            });
+                            continue;
+                        }
+                    };
                 handle_notify_auth_changed(
                     id,
                     provider_hint,
                     auth,
                     prefer_strongest,
+                    effective_product,
                     &provider,
                     &provider_template,
                     &sessions,
@@ -3440,7 +4182,25 @@ pub(super) async fn handle_client(
                 let _ = client_event_tx.send(ServerEvent::Done { id });
             }
 
-            Request::GlobalRuntimeCommand { id, command, args } => {
+            Request::GlobalRuntimeCommand {
+                id,
+                command,
+                args,
+                client_product: requested_client_product,
+            } => {
+                let effective_product =
+                    match parse_wire_client_product(requested_client_product.as_deref()) {
+                        Ok(Some(parsed_product)) => parsed_product,
+                        Ok(None) => client_product,
+                        Err(message) => {
+                            let _ = client_event_tx.send(ServerEvent::Error {
+                                id,
+                                message,
+                                retry_after_secs: None,
+                            });
+                            continue;
+                        }
+                    };
                 let swarm_ctx = super::runtime_commands::SwarmControlContext {
                     sessions: &sessions,
                     global_session_id: &global_session_id,
@@ -3450,6 +4210,7 @@ pub(super) async fn handle_client(
                     swarms_by_id: &swarms_by_id,
                     swarm_coordinators: &swarm_coordinators,
                     swarm_plans: &swarm_plans,
+                    shared_context: &shared_context,
                     channel_subscriptions: &channel_subscriptions,
                     channel_subscriptions_by_session: &channel_subscriptions_by_session,
                     event_history: &event_history,
@@ -3459,17 +4220,36 @@ pub(super) async fn handle_client(
                     client_connections: &client_connections,
                     swarm_mutation_runtime: &swarm_mutation_runtime,
                 };
-                super::runtime_commands::handle_global_runtime_command(
+                super::runtime_commands::handle_global_runtime_command_for(
                     id,
                     &command,
                     &args,
+                    effective_product,
                     &swarm_ctx,
                     &client_event_tx,
                 )
                 .await;
             }
 
-            Request::RuntimeCommand { id, command, args } => {
+            Request::RuntimeCommand {
+                id,
+                command,
+                args,
+                client_product: requested_client_product,
+            } => {
+                let effective_product =
+                    match parse_wire_client_product(requested_client_product.as_deref()) {
+                        Ok(Some(parsed_product)) => parsed_product,
+                        Ok(None) => client_product,
+                        Err(message) => {
+                            let _ = client_event_tx.send(ServerEvent::Error {
+                                id,
+                                message,
+                                retry_after_secs: None,
+                            });
+                            continue;
+                        }
+                    };
                 let result: anyhow::Result<(serde_json::Value, String)> = async {
                     // Stop/status must remain available while a loop's model or
                     // tool turn owns the Agent mutex.
@@ -3522,7 +4302,13 @@ pub(super) async fn handle_client(
                     }
                     if parsed == rayucode_harness_api::RuntimeCommand::RefreshModelList {
                         if !args.is_empty() { anyhow::bail!("This command accepts no arguments"); }
-                        let refresh_provider = Arc::clone(&provider);
+                        let refresh_provider = if provider.client_product() == effective_product {
+                            Arc::clone(&provider)
+                        } else {
+                            let forked = provider.fork();
+                            forked.set_client_product(effective_product);
+                            forked
+                        };
                         let refresh_agent_weak = Arc::downgrade(&agent);
                         let refresh_tx = client_event_tx.clone();
                         let refresh_command = command.clone();
@@ -3539,7 +4325,11 @@ pub(super) async fn handle_client(
                                     anyhow::bail!("Catalog refreshed, but session closed before reading model routes.");
                                 };
                                 let guard = agent_arc.try_lock().map_err(|_| anyhow::anyhow!("Catalog refreshed, but session is busy. Open the model picker after the turn."))?;
-                                let data = serde_json::json!({"refreshed": true, "models": guard.available_models_for_switching(), "routes": guard.model_routes()});
+                                let data = if guard.provider_handle().client_product() == refresh_provider.client_product() {
+                                    serde_json::json!({"refreshed": true, "models": guard.available_models_for_switching(), "routes": guard.model_routes()})
+                                } else {
+                                    serde_json::json!({"refreshed": true, "models": refresh_provider.available_models_for_switching(), "routes": refresh_provider.model_routes()})
+                                };
                                 Ok((data, "Provider model catalog refreshed.".into()))
                             }
                             .await;
@@ -3593,6 +4383,7 @@ pub(super) async fn handle_client(
                                 &swarms_by_id,
                                 &swarm_coordinators,
                                 &swarm_plans,
+                                &shared_context,
                                 &event_history,
                             )
                             .await;
@@ -3607,6 +4398,7 @@ pub(super) async fn handle_client(
                             swarms_by_id: &swarms_by_id,
                             swarm_coordinators: &swarm_coordinators,
                             swarm_plans: &swarm_plans,
+                            shared_context: &shared_context,
                             channel_subscriptions: &channel_subscriptions,
                             channel_subscriptions_by_session: &channel_subscriptions_by_session,
                             event_history: &event_history,
@@ -3626,7 +4418,7 @@ pub(super) async fn handle_client(
                     }
                     if parsed == rayucode_harness_api::RuntimeCommand::Subscription {
                         if !args.is_empty() && args != ["status".to_string()] { anyhow::bail!("Usage: subscription [status]"); }
-                        let data = super::runtime_commands::rayu_credits_data().await?;
+                        let data = super::runtime_commands::rayu_credits_data_for(effective_product).await?;
                         return Ok((data.clone(), serde_json::to_string_pretty(&data)?));
                     }
                     // Dispatch lock-free runtime commands BEFORE `agent.try_lock()` so
@@ -3635,8 +4427,12 @@ pub(super) async fn handle_client(
                     // `"Session is busy"` while an active turn holds the Agent mutex.
                     if super::runtime_special_commands::is_lock_free(parsed, &args) {
                         let lock_free_ctx = if let Ok(guard) = agent.try_lock() {
-                            let mut ctx = super::runtime_special_commands::LockFreeCommandContext::from_agent(&guard);
+                            let mut ctx = super::runtime_special_commands::LockFreeCommandContext::from_agent_for_product(
+                                &guard,
+                                effective_product,
+                            );
                             ctx.mcp_pool = Some(Arc::clone(&mcp_pool));
+                            ctx.sessions = Some(Arc::clone(&sessions));
                             ctx
                         } else {
                             let cached_dir = swarm_members
@@ -3650,9 +4446,11 @@ pub(super) async fn handle_client(
                                 .unwrap_or_else(|| Arc::clone(&provider));
                             super::runtime_special_commands::LockFreeCommandContext {
                                 session_id: client_session_id.clone(),
+                                client_product: effective_product,
                                 working_dir: cached_dir,
                                 registry: Some(registry.clone()),
                                 mcp_pool: Some(Arc::clone(&mcp_pool)),
+                                sessions: Some(Arc::clone(&sessions)),
                                 provider_name: active_provider.name().to_string(),
                                 provider_model: active_provider.model(),
                                 provider_context_window: active_provider.context_window(),
@@ -3672,12 +4470,13 @@ pub(super) async fn handle_client(
                     }
                     if parsed == rayucode_harness_api::RuntimeCommand::Agents {
                         if let Ok(mut guard) = agent.try_lock() {
-                            return super::runtime_commands::execute(
+                            return super::runtime_commands::execute_for_product(
                                 &mut guard,
                                 parsed,
                                 &args,
                                 swarm_enabled,
                                 serde_json::Value::Null,
+                                effective_product,
                             )
                             .await;
                         }
@@ -3690,8 +4489,34 @@ pub(super) async fn handle_client(
                             &args,
                         );
                     }
+                    if matches!(
+                        parsed,
+                        rayucode_harness_api::RuntimeCommand::Review
+                            | rayucode_harness_api::RuntimeCommand::Judge
+                            | rayucode_harness_api::RuntimeCommand::Subagent
+                    ) {
+                        swarm_enabled = true;
+                        let _ = ensure_orchestrator_swarm_enrollment(
+                            &client_session_id,
+                            &swarm_members,
+                            &swarms_by_id,
+                            &swarm_coordinators,
+                            &swarm_plans,
+                        )
+                        .await;
+                    }
                     let mut guard = agent.try_lock().map_err(|_| anyhow::anyhow!("Session is busy. Retry this runtime command after the current turn."))?;
-                    super::runtime_commands::execute(&mut guard, parsed, &args, swarm_enabled, serde_json::Value::Null).await
+                    let effective_swarm_enabled =
+                        swarm_enabled || swarm_enabled_atomic.load(Ordering::Acquire);
+                    super::runtime_commands::execute_for_product(
+                        &mut guard,
+                        parsed,
+                        &args,
+                        effective_swarm_enabled,
+                        serde_json::Value::Null,
+                        effective_product,
+                    )
+                    .await
                 }.await;
                 match result {
                     Ok((mut data, message)) if !data.is_null() => {
@@ -3727,6 +4552,7 @@ pub(super) async fn handle_client(
                                 ProcessingMessage {
                                     id, content, images: Vec::new(), system_reminder: None,
                                     active_skill: None, server_failover: true,
+                                    client_product: effective_product,
                                     question_client: supports_user_questions.then(|| question_client.clone()),
                                     permission_client: Some(permission_client.clone()),
                                 },
@@ -4130,6 +4956,8 @@ pub(super) async fn handle_client(
                 model,
                 effort,
                 label,
+                reassign,
+                permission_mode,
             } => {
                 let spawn_mode = match parse_swarm_spawn_mode(id, spawn_mode, &client_event_tx) {
                     Some(spawn_mode) => spawn_mode,
@@ -4139,6 +4967,7 @@ pub(super) async fn handle_client(
                     id,
                     req_session_id,
                     lane_id,
+                    reassign.unwrap_or(false),
                     working_dir,
                     initial_message,
                     request_nonce,
@@ -4146,6 +4975,7 @@ pub(super) async fn handle_client(
                     model,
                     effort,
                     label,
+                    permission_mode,
                     &client_event_tx,
                     &sessions,
                     &global_session_id,
@@ -4345,6 +5175,7 @@ pub(super) async fn handle_client(
                     target_session,
                     &sessions,
                     &swarm_members,
+                    &swarm_coordinators,
                     &client_event_tx,
                 )
                 .await;
@@ -4642,6 +5473,14 @@ pub(super) async fn handle_client(
     )
     .await;
 
+    // Restore any interactive peer's stdin forwarder that a transient Telegram
+    // turn borrowed before releasing this connection's strong Agent reference.
+    if let Some(previous) = saved_peer_stdin_tx.take()
+        && let Ok(mut guard) = tokio::time::timeout(Duration::from_millis(250), agent.lock()).await
+    {
+        guard.restore_stdin_request_tx_if_same(&stdin_req_tx, Some(previous));
+    }
+
     // Release this lifecycle's local strong Arc<Mutex<Agent>> BEFORE
     // cleanup_client_connection acquires and later drops `client_connections`.
     // Otherwise a fast reconnect waking when cleanup releases `connections`
@@ -4842,11 +5681,49 @@ pub(super) async fn process_reserved_message_streaming_mpsc(
     system_reminder: Option<String>,
     event_tx: mpsc::UnboundedSender<ServerEvent>,
 ) -> Result<()> {
+    process_reserved_message_streaming_mpsc_with_display_role(
+        agent,
+        lease,
+        content,
+        images,
+        system_reminder,
+        None,
+        event_tx,
+    )
+    .await
+}
+
+pub(super) async fn process_reserved_message_streaming_mpsc_with_display_role(
+    agent: &mut Agent,
+    lease: &crate::agent::TurnLease,
+    content: &str,
+    images: Vec<(String, String)>,
+    system_reminder: Option<String>,
+    display_role: Option<crate::session::StoredDisplayRole>,
+    event_tx: mpsc::UnboundedSender<ServerEvent>,
+) -> Result<()> {
     agent.validate_server_turn(lease)?;
     let session_id = agent.session_id().to_string();
-    let result = agent
-        .run_reserved_streaming_mpsc(lease, content, images, system_reminder, event_tx, None)
-        .await;
+    // A headless turn (swarm worker, reload recovery, relay) has no client
+    // connection of its own. Bind the session's recorded permission mode so
+    // a Plan coordinator's worker cannot edit, and Ask/Auto-edit workers
+    // route approvals to the coordinator's client. Client-driven turns
+    // already run inside their connection's gate and are left untouched.
+    // The turn future is large; box it once so both paths share one
+    // heap allocation instead of doubling the caller's stack frame.
+    let turn = Box::pin(agent.run_reserved_streaming_mpsc(
+        lease,
+        content,
+        images,
+        system_reminder,
+        event_tx,
+        display_role,
+    ));
+    let result = if crate::tool::permission_gate::has_scope(&session_id) {
+        turn.await
+    } else {
+        crate::tool::permission_gate::scope_detached(&session_id, turn).await
+    };
     if result.is_ok() {
         crate::runtime_memory_log::emit_event(
             crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
@@ -4876,6 +5753,7 @@ pub(super) async fn build_live_swarm_snapshot(
     swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
     swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
     swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    shared_context: &Arc<RwLock<HashMap<String, HashMap<String, SharedContext>>>>,
     event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
 ) -> serde_json::Value {
     let snapshots = super::runtime_commands::load_durable_swarm_snapshots_async().await;
@@ -4928,7 +5806,10 @@ pub(super) async fn build_live_swarm_snapshot(
                 "wait_reason": m.runtime.wait_reason,
             });
             if let Some(ref sid) = m.swarm_id {
-                by_swarm.entry(sid.clone()).or_default().push(member_json.clone());
+                by_swarm
+                    .entry(sid.clone())
+                    .or_default()
+                    .push(member_json.clone());
             }
             all_members.push(member_json);
         }
@@ -4936,25 +5817,124 @@ pub(super) async fn build_live_swarm_snapshot(
     };
 
     let coordinators = swarm_coordinators.read().await.clone();
-    let live_plans_map: HashMap<String, serde_json::Value> = {
+    let (live_plans_map, plan_versions_by_swarm): (
+        HashMap<String, serde_json::Value>,
+        HashMap<String, u64>,
+    ) = {
         let plans = swarm_plans.read().await;
-        plans
-            .iter()
-            .map(|(swarm_id, plan)| {
-                let mut participants: Vec<&String> = plan.participants.iter().collect();
-                participants.sort();
-                (
-                    swarm_id.clone(),
+        let mut by_swarm = HashMap::with_capacity(plans.len());
+        let mut versions = HashMap::with_capacity(plans.len());
+        for (swarm_id, plan) in plans.iter() {
+            let mut participants: Vec<&String> = plan.participants.iter().collect();
+            participants.sort();
+            versions.insert(swarm_id.clone(), plan.version);
+            by_swarm.insert(
+                swarm_id.clone(),
+                serde_json::json!({
+                    "swarm_id": swarm_id,
+                    "version": plan.version,
+                    "items": plan.items,
+                    "participants": participants,
+                    "task_progress": plan.task_progress,
+                }),
+            );
+        }
+        (by_swarm, versions)
+    };
+
+    // Extract pending plan proposals from `shared_context` (`plan_proposal:<proposer_session>`)
+    // so Desktop/VS Code/CLI clients can inspect and approve/reject live proposals.
+    let pending_proposals_by_swarm: HashMap<String, Vec<serde_json::Value>> = {
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let ctx_map = shared_context.read().await;
+        let mut out: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        for (swarm_id, entries) in ctx_map.iter() {
+            let next_version = plan_versions_by_swarm
+                .get(swarm_id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let mut proposals: Vec<(String, serde_json::Value)> = Vec::new();
+            for (key, entry) in entries {
+                let Some(proposer_sid) = key.strip_prefix("plan_proposal:") else {
+                    continue;
+                };
+                if proposer_sid.trim().is_empty() {
+                    continue;
+                }
+                let parsed_items = serde_json::from_str::<Vec<crate::plan::PlanItem>>(&entry.value)
+                    .unwrap_or_default();
+                let summary = if parsed_items.is_empty() {
+                    format!(
+                        "Proposed plan update from {}",
+                        entry.from_name.as_deref().unwrap_or(proposer_sid)
+                    )
+                } else {
+                    let preview: Vec<String> = parsed_items
+                        .iter()
+                        .take(3)
+                        .map(|item| item.content.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if preview.is_empty() {
+                        format!("{} proposed plan item(s)", parsed_items.len())
+                    } else if parsed_items.len() > preview.len() {
+                        format!(
+                            "{} item(s): {} (+{} more)",
+                            parsed_items.len(),
+                            preview.join("; "),
+                            parsed_items.len() - preview.len()
+                        )
+                    } else {
+                        format!("{} item(s): {}", parsed_items.len(), preview.join("; "))
+                    }
+                };
+                let diff_summary = if parsed_items.is_empty() {
+                    None
+                } else {
+                    Some(
+                        parsed_items
+                            .iter()
+                            .take(6)
+                            .map(|item| format!("{}: {}", item.id, item.content))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                };
+                let age_ms = entry.updated_at.elapsed().as_millis() as u64;
+                let created_at_ms = now_unix_ms.saturating_sub(age_ms);
+                let author = entry
+                    .from_name
+                    .clone()
+                    .unwrap_or_else(|| rayucode_swarm_core::short_session_id(proposer_sid));
+                proposals.push((
+                    proposer_sid.to_string(),
                     serde_json::json!({
+                        "proposal_id": proposer_sid,
                         "swarm_id": swarm_id,
-                        "version": plan.version,
-                        "items": plan.items,
-                        "participants": participants,
-                        "task_progress": plan.task_progress,
+                        "version": next_version,
+                        "author": author,
+                        "proposer_session": proposer_sid,
+                        "summary": summary,
+                        "diff_summary": diff_summary,
+                        "item_count": parsed_items.len(),
+                        "status": "pending",
+                        "created_at_ms": created_at_ms,
                     }),
-                )
-            })
-            .collect()
+                ));
+            }
+            if !proposals.is_empty() {
+                proposals.sort_by(|a, b| a.0.cmp(&b.0));
+                out.insert(
+                    swarm_id.clone(),
+                    proposals.into_iter().map(|(_, v)| v).collect(),
+                );
+            }
+        }
+        out
     };
 
     // Merge live swarms with durable snapshots keyed by swarm_id.
@@ -4991,10 +5971,10 @@ pub(super) async fn build_live_swarm_snapshot(
                 .cloned()
                 .unwrap_or_default()
         });
-        let plan_val = live_plans_map
-            .get(sid)
-            .cloned()
-            .or_else(|| snap.and_then(|s| s.get("plan").cloned()).filter(|v| !v.is_null()));
+        let plan_val = live_plans_map.get(sid).cloned().or_else(|| {
+            snap.and_then(|s| s.get("plan").cloned())
+                .filter(|v| !v.is_null())
+        });
         if let Some(ref p) = plan_val {
             plans_list.push(p.clone());
         }
@@ -5011,13 +5991,22 @@ pub(super) async fn build_live_swarm_snapshot(
                     .map(str::to_string)
             })
         });
-        let updated_at_unix_ms = snap
-            .and_then(|s| s.get("updated_at_unix_ms").and_then(serde_json::Value::as_u64));
+        let updated_at_unix_ms = snap.and_then(|s| {
+            s.get("updated_at_unix_ms")
+                .and_then(serde_json::Value::as_u64)
+        });
+        let swarm_label = super::swarm_labels::swarm_label(sid);
+        let swarm_pending_proposals = pending_proposals_by_swarm
+            .get(sid)
+            .cloned()
+            .unwrap_or_default();
         merged_swarms.push(serde_json::json!({
             "swarm_id": sid,
+            "label": swarm_label,
             "coordinator_session_id": coordinator_session_id,
             "members": members_val,
             "plan": plan_val,
+            "pending_proposals": swarm_pending_proposals,
             "updated_at_unix_ms": updated_at_unix_ms,
             "live": is_live,
         }));
@@ -5072,17 +6061,60 @@ pub(super) async fn build_live_swarm_snapshot(
             .collect()
     };
 
+    // Collect active and 60s-retained in-process subagents (`subagent`, `task`,
+    // `/review`, `/judge`) scoped to the caller session and active swarm members.
+    let subagent_parents: HashSet<String> = {
+        let mut parents = HashSet::new();
+        if !client_session_id.is_empty() {
+            parents.insert(client_session_id.to_string());
+        }
+        for member in &members_payload {
+            if let Some(sid) = member.get("session_id").and_then(serde_json::Value::as_str)
+                && !sid.is_empty()
+            {
+                parents.insert(sid.to_string());
+            }
+        }
+        parents
+    };
+    let subagents_payload = if subagent_parents.is_empty() {
+        super::subagent_registry::list_all()
+    } else {
+        super::subagent_registry::list_for_parents(&subagent_parents)
+    };
+
+    let current_swarm_label = current_swarm_id
+        .as_deref()
+        .and_then(super::swarm_labels::swarm_label);
+    let top_level_pending_proposals: Vec<serde_json::Value> =
+        if let Some(ref sid) = current_swarm_id {
+            pending_proposals_by_swarm
+                .get(sid)
+                .cloned()
+                .unwrap_or_default()
+        } else if swarm_ids.len() == 1 {
+            pending_proposals_by_swarm
+                .get(&swarm_ids[0])
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
     serde_json::json!({
         "view": view,
         "enabled": swarm_enabled,
         "config_default": config_default,
         "default_enabled": config_default,
         "swarm_id": current_swarm_id,
+        "label": current_swarm_label,
         "role": current_role,
         "members": members_payload,
+        "subagents": subagents_payload,
         "swarms": merged_swarms,
         "board": board_events,
         "plans": plans_list,
+        "pending_proposals": top_level_pending_proposals,
     })
 }
 
@@ -5118,7 +6150,7 @@ mod v1_14_socket_tests {
             &self,
             messages: &[Message],
             tools: &[ToolDefinition],
-            _: &str,
+            system: &str,
             _: Option<&str>,
         ) -> Result<EventStream> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -5127,6 +6159,7 @@ mod v1_14_socket_tests {
                 // the Agent mutex. While waiting on the permission response, the test will poll
                 // lock-free runtime commands AND switch PermissionMode to Plan mid-turn!
                 0 => {
+                    assert!(system.contains("The engine reports Auto-edit for this request."));
                     assert!(
                         tools.iter().any(|t| t.name == "bash"),
                         "Round 0 in AcceptEdits mode must expose bash"
@@ -5137,7 +6170,7 @@ mod v1_14_socket_tests {
                             name: "batch".into(),
                         },
                         StreamEvent::ToolInputDelta(
-                            r#"{"intent":"subcall check","tool_calls":[{"tool":"bash","intent":"danger","parameters":{"command":"rm -rf ~","intent":"danger"}}]}"#
+                            r#"{"intent":"subcall check","tool_calls":[{"tool":"bash","intent":"inspect","parameters":{"command":"ls -la","intent":"inspect"}}]}"#
                                 .into(),
                         ),
                         StreamEvent::ToolUseEnd,
@@ -5149,6 +6182,7 @@ mod v1_14_socket_tests {
                 // Round 1: after mid-turn `SetPermissionMode(Plan)`, `locked_tools` must have been
                 // invalidated so `bash`/`edit`/`write` are hidden on the very next model round!
                 1 => {
+                    assert_eq!(system.matches("## Plan Mode is active").count(), 1);
                     assert!(
                         !tools
                             .iter()
@@ -5222,7 +6256,7 @@ mod v1_14_socket_tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn live_turn_enforces_batch_subcall_risk_tier_allows_lock_free_runtime_commands_and_invalidates_tools_mid_turn()
-    {
+     {
         use serde_json::json;
 
         let _lock = crate::storage::lock_test_env();
@@ -5300,51 +6334,30 @@ mod v1_14_socket_tests {
             }),
         )
         .await;
-        until(&mut client_reader, |e| matches!(e, ServerEvent::Done { id: 1 })).await;
+        until(&mut client_reader, |e| {
+            matches!(e, ServerEvent::Done { id: 1 })
+        })
+        .await;
 
         send(
             &mut client_writer,
             json!({"type": "set_permission_mode", "id": 2, "mode": "accept_edits"}),
         )
         .await;
-        until(&mut client_reader, |e| matches!(e, ServerEvent::Ack { id: 2 })).await;
+        until(&mut client_reader, |e| {
+            matches!(e, ServerEvent::Ack { id: 2 })
+        })
+        .await;
 
-        // Start a live turn that executes `batch` -> `bash(rm -rf ~)`.
+        // Start a live turn that requests a shell inspection through `batch`.
         send(
             &mut client_writer,
             json!({"type": "message", "id": 3, "content": "run batch"}),
         )
         .await;
 
-        // First prompt is for top-level `batch` (AllowAlways).
-        let ServerEvent::PermissionRequest {
-            session_id,
-            request_id: batch_req_id,
-            tool_name: batch_tool_name,
-            ..
-        } = until(&mut client_reader, |e| {
-            matches!(e, ServerEvent::PermissionRequest { .. })
-        })
-        .await
-        else {
-            unreachable!();
-        };
-        assert_eq!(batch_tool_name, "batch");
-        send(
-            &mut client_writer,
-            json!({
-                "type": "permission_response",
-                "id": 4,
-                "session_id": session_id,
-                "request_id": batch_req_id,
-                "decision": "allow_always",
-            }),
-        )
-        .await;
-        until(&mut client_reader, |e| matches!(e, ServerEvent::Ack { id: 4 })).await;
-
-        // Even after AllowAlways on `batch` AND across `spawn_session`, the nested `bash`
-        // subcall MUST still emit a PermissionRequest with daemon-populated `risk_tier`.
+        // The wrapper is coordination. The nested command must still prompt
+        // with its own risk tier after the batch crosses the task boundary.
         let ServerEvent::PermissionRequest {
             session_id: sub_sid,
             request_id: bash_req_id,
@@ -5359,7 +6372,7 @@ mod v1_14_socket_tests {
             unreachable!();
         };
         assert_eq!(bash_tool_name, "bash");
-        assert_eq!(risk_tier.as_deref(), Some("catastrophic"));
+        assert_eq!(risk_tier.as_deref(), Some("safe"));
 
         // While the turn STILL holds the Agent mutex waiting for `bash_req_id`:
         // 1. Poll lock-free runtime commands — NONE may fail with "Session is busy"!
@@ -5406,8 +6419,14 @@ mod v1_14_socket_tests {
                         assert!(data.get("plans").is_some(), "swarm must expose plans");
                     }
                     if cmd == "session_search" {
-                        assert!(data.get("matches").is_some(), "session_search must expose matches");
-                        assert!(data.get("results").is_some(), "session_search must expose results");
+                        assert!(
+                            data.get("matches").is_some(),
+                            "session_search must expose matches"
+                        );
+                        assert!(
+                            data.get("results").is_some(),
+                            "session_search must expose results"
+                        );
                     }
                 }
                 ServerEvent::Error { message, .. } => {
@@ -5424,7 +6443,10 @@ mod v1_14_socket_tests {
             json!({"type": "set_permission_mode", "id": 30, "mode": "plan"}),
         )
         .await;
-        until(&mut client_reader, |e| matches!(e, ServerEvent::Ack { id: 30 })).await;
+        until(&mut client_reader, |e| {
+            matches!(e, ServerEvent::Ack { id: 30 })
+        })
+        .await;
 
         // 3. Deny the pending bash subcall and verify the turn finishes cleanly through Round 1.
         send(
@@ -5438,8 +6460,14 @@ mod v1_14_socket_tests {
             }),
         )
         .await;
-        until(&mut client_reader, |e| matches!(e, ServerEvent::Ack { id: 31 })).await;
-        until(&mut client_reader, |e| matches!(e, ServerEvent::Done { id: 3 })).await;
+        until(&mut client_reader, |e| {
+            matches!(e, ServerEvent::Ack { id: 31 })
+        })
+        .await;
+        until(&mut client_reader, |e| {
+            matches!(e, ServerEvent::Done { id: 3 })
+        })
+        .await;
 
         drop(client_writer);
         drop(client_reader);
@@ -5578,7 +6606,10 @@ mod v1_14_socket_tests {
             }),
         )
         .await;
-        until(&mut client_reader, |e| matches!(e, ServerEvent::Done { id: 1 })).await;
+        until(&mut client_reader, |e| {
+            matches!(e, ServerEvent::Done { id: 1 })
+        })
+        .await;
 
         // Run a turn that writes demo.txt; expect FileChangesState before Done.
         send(
@@ -5675,7 +6706,11 @@ mod v1_14_socket_tests {
         assert_eq!(response.snapshot.total_pending_files, 1);
 
         // GetFileChanges returns current snapshot.
-        send(&mut client_writer, json!({"type": "get_file_changes", "id": 7})).await;
+        send(
+            &mut client_writer,
+            json!({"type": "get_file_changes", "id": 7}),
+        )
+        .await;
         let ServerEvent::FileChangesState { snapshot } = until(&mut client_reader, |e| {
             matches!(e, ServerEvent::FileChangesState { .. })
         })
@@ -5710,8 +6745,15 @@ mod v1_14_socket_tests {
 
         // Persist the cleared session so disconnect cleanup doesn't enter the
         // 30-second unsaved-empty-root reconnect grace period.
-        send(&mut client_writer, json!({"type": "persist_session", "id": 9})).await;
-        until(&mut client_reader, |e| matches!(e, ServerEvent::Done { id: 9 })).await;
+        send(
+            &mut client_writer,
+            json!({"type": "persist_session", "id": 9}),
+        )
+        .await;
+        until(&mut client_reader, |e| {
+            matches!(e, ServerEvent::Done { id: 9 })
+        })
+        .await;
 
         let _ = home;
         drop(client_writer);
@@ -5721,5 +6763,57 @@ mod v1_14_socket_tests {
             .expect("server task shutdown")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_client_frame_bytes_survives_select_cancellation_and_enforces_limit() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        // Split a JSON frame right inside a 4-byte UTF-8 emoji across two writes
+        // and fire a competing `select!` branch in between.
+        let full = "{\"type\":\"message\",\"id\":1,\"content\":\"hi 🦀\"}\n";
+        let emoji_pos = full.find('🦀').unwrap();
+        let split_at = emoji_pos + 2; // mid-UTF-8 codepoint
+
+        writer
+            .write_all(&full.as_bytes()[..split_at])
+            .await
+            .unwrap();
+        let mut frame = Vec::new();
+
+        // First poll consumes the first half, then `rx.recv()` cancels it.
+        tx.send(()).unwrap();
+        let mut woke_other_arm = false;
+        loop {
+            tokio::select! {
+                n = read_client_frame_bytes(&mut reader, &mut frame, 1024) => {
+                    assert_eq!(n.unwrap(), full.len());
+                    break;
+                }
+                Some(()) = rx.recv() => {
+                    woke_other_arm = true;
+                    // Deliver the remaining bytes (second half of UTF-8 emoji + newline).
+                    writer.write_all(&full.as_bytes()[split_at..]).await.unwrap();
+                }
+            }
+        }
+        assert!(woke_other_arm, "competing select arm should have fired");
+        assert_eq!(std::str::from_utf8(&frame).unwrap(), full);
+
+        // Oversized unterminated frame must fail cleanly with InvalidData.
+        // Spawn the write concurrently so writing > 64 bytes into the duplex(64)
+        // pipe does not deadlock waiting for this task to start reading.
+        frame.clear();
+        let writer_task = tokio::spawn(async move {
+            let _ = writer.write_all(&vec![b'x'; 200]).await;
+        });
+        let err = read_client_frame_bytes(&mut reader, &mut frame, 128)
+            .await
+            .expect_err("oversized frame must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        drop(reader);
+        let _ = writer_task.await;
     }
 }

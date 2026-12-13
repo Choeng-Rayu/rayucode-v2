@@ -139,8 +139,7 @@ impl Card {
     }
 
     pub fn summary(&self) -> String {
-        let answers = self
-            .form
+        self.form
             .questions
             .iter()
             .zip(&self.form.answers)
@@ -152,8 +151,7 @@ impl Card {
                 )
             })
             .collect::<Vec<_>>()
-            .join("\n");
-        answers
+            .join("\n")
     }
 
     pub fn render(&self) -> (String, Value) {

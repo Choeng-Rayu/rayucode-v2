@@ -118,6 +118,10 @@ fn estimate_resume_target_bytes(value: &ResumeTarget) -> usize {
         | ResumeTarget::CursorSession {
             session_id,
             session_path,
+        }
+        | ResumeTarget::AntigravitySession {
+            session_id,
+            session_path,
         } => session_id.capacity() + session_path.capacity(),
         ResumeTarget::PiSession { session_path } => session_path.capacity(),
     }

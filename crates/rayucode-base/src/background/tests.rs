@@ -1261,11 +1261,21 @@ async fn cancel_disarms_stall_watchdog_and_publishes_completion_bus_event() -> R
         .arm_stall_watchdog(&info.task_id, 30)
         .await
         .ok_or_else(|| anyhow!("watchdog should arm on running task"))?;
-    assert!(manager.stall_watchdogs.read().await.contains_key(&info.task_id));
+    assert!(
+        manager
+            .stall_watchdogs
+            .read()
+            .await
+            .contains_key(&info.task_id)
+    );
 
     assert!(manager.cancel(&info.task_id).await?);
     assert!(
-        !manager.stall_watchdogs.read().await.contains_key(&info.task_id),
+        !manager
+            .stall_watchdogs
+            .read()
+            .await
+            .contains_key(&info.task_id),
         "cancelling a task must abort and remove its stall watchdog"
     );
 

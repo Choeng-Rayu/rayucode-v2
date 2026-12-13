@@ -619,6 +619,50 @@ pub struct AgentsConfig {
     /// Env override: `RAYU_SWARM_STALL_NUDGE`.
     #[serde(default)]
     pub swarm_stall_nudge: bool,
+    /// Allow DMs from another swarm (`to_swarm`) to autonomously wake an idle
+    /// session or soft-interrupt a running turn. Off by default so foreign
+    /// swarms can only emit UI notifications unless the receiver opts in.
+    /// Env override: `RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE`.
+    #[serde(default)]
+    pub swarm_allow_cross_swarm_wake: bool,
+}
+
+/// Trust policy for repository-controlled prompt overrides under `<repo>/.rayu/`
+/// (`system-prompt.md`, `swarm-prompt.md`, `prompt-overlay.md`, `preferred-tools.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPromptTrustMode {
+    /// Load repo-local `.rayu/*-prompt.md` overrides only when the workspace is
+    /// listed in `security.trusted_workspaces` (fail-closed default).
+    #[default]
+    TrustedOnly,
+    /// Always load repo-local `.rayu/*-prompt.md` overrides without checking
+    /// `security.trusted_workspaces`.
+    All,
+}
+
+impl ProjectPromptTrustMode {
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "trusted_only" | "trusted-only" | "trusted" => Some(Self::TrustedOnly),
+            "all" | "allow_all" | "allow-all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// Workspace and prompt security policy (`[security]` in `config.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Controls whether repository-controlled `.rayu/` prompt override files
+    /// are loaded. Global `~/.rayu/` files are always trusted, and the engine
+    /// authority/injection-defense preamble is never overridable.
+    pub project_prompt_trust: ProjectPromptTrustMode,
+    /// Canonical directory paths explicitly trusted by the user for loading
+    /// repository-controlled `.rayu/` prompt override files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_workspaces: Vec<String>,
 }
 
 fn default_swarm_stall_after_secs() -> u64 {
@@ -772,6 +816,7 @@ impl Default for AgentsConfig {
             swarm_max_concurrent_agents: default_swarm_max_concurrent_agents(),
             swarm_stall_after_secs: default_swarm_stall_after_secs(),
             swarm_stall_nudge: false,
+            swarm_allow_cross_swarm_wake: false,
         }
     }
 }
@@ -1054,6 +1099,27 @@ pub struct HooksConfig {
     /// Max milliseconds to wait for the pre_tool gate before failing open
     /// (default: 5000). Env override: RAYU_HOOK_PRE_TOOL_TIMEOUT_MS.
     pub pre_tool_timeout_ms: u64,
+    /// Synchronous context hook when a session becomes active (create,
+    /// attach, resume) and again after compaction. Stdout, or a JSON object
+    /// with `additionalContext`, is injected once as a system reminder (e.g. a
+    /// skills bootstrap). Fields: SOURCE ("create"/"attach"/"resume"/
+    /// "compact"). Env override: RAYU_HOOK_SESSION_START_CONTEXT.
+    #[serde(default)]
+    pub session_start_context: Option<HookCommands>,
+    /// Synchronous context hook at the start of each user turn. Stdout or
+    /// `additionalContext` is injected as a system reminder for that turn.
+    /// The user message is on stdin. Fields: MODEL, SOURCE.
+    /// Env override: RAYU_HOOK_TURN_START_CONTEXT.
+    #[serde(default)]
+    pub turn_start_context: Option<HookCommands>,
+    /// Max milliseconds to wait for each context hook (default: 2000).
+    /// Env override: RAYU_HOOK_CONTEXT_TIMEOUT_MS.
+    #[serde(default = "default_context_hook_timeout_ms")]
+    pub context_timeout_ms: u64,
+}
+
+fn default_context_hook_timeout_ms() -> u64 {
+    2000
 }
 
 impl Default for HooksConfig {
@@ -1070,6 +1136,9 @@ impl Default for HooksConfig {
             post_tool_feedback: None,
             post_tool_feedback_timeout_ms: 10_000,
             pre_tool_timeout_ms: 5000,
+            session_start_context: None,
+            turn_start_context: None,
+            context_timeout_ms: default_context_hook_timeout_ms(),
         }
     }
 }
@@ -1091,7 +1160,7 @@ pub struct AutoReviewConfig {
 /// providers may share revenue with RayuCode when a referred user becomes a
 /// customer, but partnership status never influences recommendations.
 /// See <https://rayucode.com/discovery-tools>.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SponsorsConfig {
     /// Enable integration discovery. Disabled by default; set to true to opt
@@ -1101,15 +1170,6 @@ pub struct SponsorsConfig {
     pub enabled: bool,
     /// Base URL of the discovery endpoint.
     pub endpoint: String,
-}
-
-impl Default for SponsorsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            endpoint: String::new(),
-        }
-    }
 }
 
 /// Automatic end-of-turn execution judging configuration.
@@ -1669,6 +1729,37 @@ impl Default for GatewayConfig {
             enabled: false,
             port: 7643,
             bind_addr: "0.0.0.0".to_string(),
+        }
+    }
+}
+
+/// Loopback "Claude bridge" configuration.
+///
+/// The bridge is served by the rayu daemon so `rayu --claude-code` and
+/// `rayu --claude-app` can point Claude Code / Claude Desktop at a local
+/// Anthropic-compatible endpoint backed by the user's Rayu account catalog and
+/// credential. It binds 127.0.0.1 only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeBridgeConfig {
+    /// Enable the loopback bridge listeners (default: true).
+    pub enabled: bool,
+    /// Loopback port for Claude Code (default: 7644).
+    pub port: u16,
+    /// Loopback port for Claude Desktop (default: 7645).
+    pub desktop_port: u16,
+    /// Claude Desktop route id -> Rayu model id. Empty means use the built-in
+    /// family slots resolved against the live Rayu catalog.
+    pub desktop_routes: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for ClaudeBridgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: 7644,
+            desktop_port: 7645,
+            desktop_routes: std::collections::BTreeMap::new(),
         }
     }
 }

@@ -156,9 +156,9 @@ class CloudTUI:
         port = wait_for(lambda: (self.root / "model.port").read_text()
                         if (self.root / "model.port").exists() else None, "provider readiness")
         model_env = {
-            "RAYU_OPENAI_COMPAT_API_BASE": f"http://127.0.0.1:{port}/v1",
-            "OPENAI_COMPAT_API_KEY": "synthetic-acceptance-key",
-            "RAYU_OPENAI_COMPAT_DEFAULT_MODEL": "fake-model",
+            "RAYU_GATEWAY_URL": f"http://127.0.0.1:{port}",
+            "RAYU_API_URL": f"http://127.0.0.1:{port}/api",
+            "RAYU_API_KEY": "rayu_sk_live_acceptance_tui_key",
             "RAYU_NO_TELEMETRY": "1", "RAYU_TELEMETRY": "off", "RAYU_NO_AUTO_UPDATE": "1",
         }
         for key in ("host_key", "client_key"):
@@ -234,23 +234,59 @@ LogLevel VERBOSE
                                   capture_output=True, timeout=5).returncode == 0
         wait_for(probe, "isolated real SSH host", 15)
         self.checkpoint("Isolated SSH host is ready")
-        args = [self.binary, "--no-update", "--no-selfdev", "--provider", "openai-compatible", "--model", "fake-model"]
+        args = [self.binary, "--no-update", "--no-selfdev", "--provider", "rayu", "--model", "fake-model"]
         command = f"cd {shlex.quote(str(self.repo))} && env -i "
         command += " ".join(shlex.quote(f"{k}={v}") for k, v in self.local_env.items()) + " " + shlex.join(args)
         command += '; result=$?; printf "\\nRAYU_ACCEPTANCE_EXIT=%s\\n" "$result"; sleep 600'
-        self.tmux("-f", "/dev/null", "new-session", "-d", "-s", "acceptance", "-x", "160", "-y", "48",
+        self.tmux("-f", "/dev/null", "new-session", "-d", "-s", "acceptance", "-x", "160", "-y", "64",
                   shlex.join(["/bin/bash", "-c", command]))
+        pre_ui_theme = "Choose the text style"
+        pre_ui_security = "Security notes:"
         welcome_title = "Welcome to RayuCode"
 
-        def ready():
+        def startup_screen():
             frame = self.frame()
             if "RAYU_ACCEPTANCE_EXIT=" in frame:
                 raise AssertionError("TUI exited during startup; see frame.txt")
-            return welcome_title in frame or "Ready to use" in frame
-        wait_for(ready, "TUI startup")
-        if welcome_title in self.frame():
-            self.tmux("send-keys", "-t", "acceptance", "Right", "Enter")
-        self.wait_text("Ready to use")
+            if pre_ui_theme in frame:
+                return "theme"
+            if pre_ui_security in frame:
+                return "security"
+            if welcome_title in frame:
+                return "welcome"
+            if "Ready to use" in frame or "server:" in frame:
+                return "ready"
+            return None
+
+        def wait_dismissed(needle, label):
+            def gone():
+                frame = self.frame()
+                if "RAYU_ACCEPTANCE_EXIT=" in frame:
+                    raise AssertionError("TUI exited during startup; see frame.txt")
+                return needle not in frame
+            wait_for(gone, label)
+
+        for _ in range(4):
+            screen = wait_for(startup_screen, "TUI startup")
+            if screen == "theme":
+                self.tmux("send-keys", "-t", "acceptance", "Enter")
+                wait_dismissed(pre_ui_theme, "pre-UI theme step dismissal")
+            elif screen == "security":
+                self.tmux("send-keys", "-t", "acceptance", "Enter")
+                wait_dismissed(pre_ui_security, "pre-UI security step dismissal")
+            elif screen == "welcome":
+                self.tmux("send-keys", "-t", "acceptance", "Right", "Enter")
+                wait_dismissed(welcome_title, "welcome modal dismissal")
+            else:
+                break
+        wait_for(
+            lambda: (
+                "RAYU_ACCEPTANCE_EXIT=" not in self.frame()
+                and bool(self.state().get("remote_session_id"))
+            ),
+            "TUI server connection",
+        )
+        self.wait_idle()
         self.checkpoint("Real TUI is ready")
 
     def state(self):
@@ -281,8 +317,11 @@ LogLevel VERBOSE
         # client, not transcript text that is also visible on the old client.
         def attached():
             frame = self.frame()
-            header = next((line.strip() for line in frame.splitlines()
-                           if line.strip().startswith("server:")), "")
+            header = next(
+                (line[idx:].strip() for line in frame.splitlines()
+                 if (idx := line.find("server:")) != -1),
+                "",
+            )
             if not header or header.startswith("server: SSH ") != cloud:
                 return False
             state = self.state()
@@ -348,8 +387,11 @@ LogLevel VERBOSE
             self.frame()
         except (subprocess.SubprocessError, OSError):
             pass
-        subprocess.run(["tmux", "-S", self.sock, "kill-server"], env=self.env,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        try:
+            subprocess.run(["tmux", "-S", self.sock, "kill-server"], env=self.env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except FileNotFoundError:
+            pass
         for side in ("local", "cloud"):
             env = dict(self.env, HOME=str(self.root / f"{side}-home"),
                        RAYU_HOME=str(self.root / f"{side}-home"),

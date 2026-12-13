@@ -129,6 +129,7 @@ impl App {
     pub(super) fn reconnect_target_session_id(&self) -> Option<String> {
         self.remote_session_id
             .clone()
+            .or_else(|| self.pending_reload_session_id.clone())
             .or_else(|| self.resume_session_id.clone())
     }
 

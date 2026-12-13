@@ -52,9 +52,18 @@ pub(super) fn swarm_label(swarm_id: &str) -> Option<String> {
     with_labels(|labels| labels.get(swarm_id).cloned())
 }
 
-/// Normalize a user-provided label: trimmed, internal whitespace collapsed.
+/// Normalize a user-provided label: strips control characters and angle brackets
+/// (preventing prompt/tag injection), trims, and collapses internal whitespace.
 pub(super) fn normalize_swarm_label(label: &str) -> String {
-    label.split_whitespace().collect::<Vec<_>>().join(" ")
+    let cleaned: String = label
+        .chars()
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .map(|ch| match ch {
+            '<' | '>' => '_',
+            other => other,
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Set or clear (empty label) the label of `swarm_id`. Labels are unique

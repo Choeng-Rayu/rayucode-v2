@@ -1,5 +1,6 @@
 //! Server-to-client events: replies and streaming.
 
+pub use rayucode_session_types::{MODEL_ROUTE_PRESENTATION_CAPABILITY, ModelRoutePresentation};
 use serde::{Deserialize, Serialize};
 
 /// Curated event surface. Internally-tagged on `"ev"`.
@@ -28,7 +29,21 @@ pub enum ApiEvent {
     },
 
     /// Request failed.
-    Error { code: ErrorCode, message: String },
+    Error {
+        code: ErrorCode,
+        message: String,
+        /// Optional domain-specific refusal code (e.g. `model_access_request_required`,
+        /// `model_access_request_pending`, `model_policy_acceptance_required`,
+        /// `model_permission_required`). Omitted for ordinary errors.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail_code: Option<String>,
+        /// Optional model code associated with a model-access refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_code: Option<String>,
+        /// Optional actionable HTTPS URL associated with a model-access refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_url: Option<String>,
+    },
 
     /// Reply to `ListSessions`.
     Sessions { sessions: Vec<SessionInfo> },
@@ -56,6 +71,16 @@ pub enum ApiEvent {
         /// Images anchored to user prompts or tool calls in this transcript.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<RenderedImage>,
+        /// True when older messages exist before this slice.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_more: bool,
+        /// Exclusive 0-based index to pass as `before_index` to load the next older page
+        /// (also equals the 0-based start offset of `messages[0]` in the full transcript).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_before_index: Option<usize>,
+        /// Total rendered messages in the full session transcript, when paged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_messages: Option<usize>,
     },
 
     /// Reply to `GetCapabilities`: live engine commands, permission modes, and feature flags.
@@ -241,6 +266,21 @@ pub enum ApiEvent {
         tokens_per_credit: Option<u64>,
     },
 
+    /// The Rayu gateway automatically fell back to an equivalent-capability model
+    /// because the requested model was temporarily unavailable. Informational only;
+    /// does not mutate the user's selected default model.
+    ModelFallback {
+        session_id: String,
+        requested_model: String,
+        served_model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        served_model_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Ready-to-display user notification.
+        message: String,
+    },
+
     /// A session context override changed, including its resolved budget.
     ContextCapChanged {
         session_id: String,
@@ -361,6 +401,43 @@ pub enum ApiEvent {
         /// The task ended: clients should retire its bar.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         done: bool,
+    },
+
+    /// Live swarm member and in-process subagent status push for the attached
+    /// session. Emitted whenever swarm membership or worker telemetry updates
+    /// so UIs can render real-time progress without polling.
+    SwarmStatus {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        members: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        subagents: Vec<serde_json::Value>,
+    },
+
+    /// Live inter-agent swarm message, broadcast, channel post, or automatic
+    /// worker completion report delivered to the attached session.
+    SwarmMessage {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        kind: String,
+        from_session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tldr: Option<String>,
+        message: String,
+        timestamp_ms: u64,
     },
 
     /// The agent accepted a user message: it is in the session's queue and
@@ -556,6 +633,26 @@ pub enum ApiEvent {
         display_title: String,
     },
 
+    /// Another UI attached to the same live session sent a user prompt (v1.21).
+    PeerUserMessage {
+        session_id: String,
+        content: String,
+        /// Canonical product of the peer UI that sent the prompt (`"cli"`,
+        /// `"desktop"`, `"vscode"`), when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product: Option<String>,
+    },
+
+    /// Reply to `UpgradeRuntime` (v1.21).
+    UpgradeRuntimeResult {
+        /// `"upgrading"`, `"busy"`, `"unchanged"`, `"invalid"`, `"unsupported"`,
+        /// or `"failed"`.
+        status: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
+
     /// Forward-compatibility catch-all: clients must skip this silently.
     #[serde(other)]
     Unknown,
@@ -581,6 +678,11 @@ pub struct SessionInfo {
     /// False when unavailable from an older daemon.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub user_connected: bool,
+    /// Canonical products currently attached to this live session (`"cli"`,
+    /// `"desktop"`, `"vscode"`). Empty when no interactive UI is attached or
+    /// when talking to a pre-v1.21 daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_products: Vec<String>,
     /// Cumulative built-in file-tool changes. Absent when unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_stats: Option<crate::SessionEditStats>,
@@ -635,7 +737,9 @@ pub struct SessionInfo {
     pub archived_at_ms: Option<u64>,
     /// Origin coding agent for this session (`"rayu"`, `"claude_code"`,
     /// `"claude_desktop"`, `"codex"`, `"codex_desktop"`, `"cursor"`,
-    /// `"opencode"`, `"pi"`). Absent on older servers.
+    /// `"opencode"`, `"pi"`, `"antigravity"`). Absent on older servers.
+    /// `"antigravity"` (v1.17, capability `external_sessions_antigravity`) is
+    /// only returned when the client names it in `sources`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Native session identifier inside an external coding agent's store.
@@ -679,6 +783,23 @@ pub struct ImportSkipInfo {
     pub existing_session_id: Option<String>,
 }
 
+/// Governance & access policy metadata attached to a hosted `ModelRouteInfo`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelAccessInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_policy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelRouteInfo {
     pub model: String,
@@ -686,6 +807,9 @@ pub struct ModelRouteInfo {
     pub api_method: String,
     pub available: bool,
     pub detail: String,
+    /// Picker copy. Selection still uses the model, provider, and API method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<ModelRoutePresentation>,
     /// Tracked turns and prior picker selections, when supplied by the runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::ModelUsage>,
@@ -698,6 +822,9 @@ pub struct ModelRouteInfo {
     /// Effective context window in tokens, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Per-model access/policy governance metadata when supplied by the runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ModelAccessInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

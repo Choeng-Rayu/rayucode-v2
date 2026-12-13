@@ -24,6 +24,7 @@ Reference documentation for the rayucode codebase.
 - Memory: `MEMORY_ARCHITECTURE.md`, `MEMORY_BUDGET.md`, `MEMORY_INCIDENT_RUNBOOK.md`
 - Refactoring and quality: `REFACTORING.md`, `plans/CODE_QUALITY_10_10_PLAN.md`
 - Providers: `PROVIDER_DOCTOR.md`, `AWS_BEDROCK_PROVIDER.md`
+- Claude Code & Claude Desktop bridge: [`CLAUDE_BRIDGE.md`](./CLAUDE_BRIDGE.md)
 - MCP servers: `MCP_REMOTE.md`
 - Platform: `WINDOWS.md`, `TERMINAL_CAPABILITIES.md`
 - Release runbooks: [`../RELEASING.md`](../RELEASING.md) (CLI + binaries), [`../how-to-release-vscode.md`](../how-to-release-vscode.md) (Marketplace extension)

@@ -8,7 +8,7 @@ pub(super) fn command_suggestion_lines(
     // Highlight the characters of each command that the typed query matched.
     // We only highlight the command token itself (the part before the first
     // space), matched against the corresponding leading token of the input.
-    let needle = command_suggestion_needle(app.input());
+    let needle = command_suggestion_needle(app.input(), app.cursor_pos());
     let highlight = |cmd: &str, base: Style| -> Vec<Span<'static>> {
         highlight_command_spans(cmd, needle.as_deref(), base)
     };
@@ -72,7 +72,9 @@ pub(super) fn highlight_command_spans(
     base: Style,
 ) -> Vec<Span<'static>> {
     let positions: Vec<usize> = match needle {
-        Some(n) if !n.is_empty() && n != "/" => crate::tui::fuzzy::fuzzy_match_positions(n, cmd),
+        Some(n) if !n.is_empty() && n != "/" && n != "@" => {
+            crate::tui::fuzzy::fuzzy_match_positions(n, cmd)
+        }
         _ => Vec::new(),
     };
     if positions.is_empty() {

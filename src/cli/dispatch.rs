@@ -71,6 +71,75 @@ fn arm_debug_client_parent_death_signal() {
 #[cfg(not(target_os = "linux"))]
 fn arm_debug_client_parent_death_signal() {}
 
+/// Bounded wait for a replaced `rayu` process to exit during an idle runtime
+/// upgrade handoff (`SEC-9`). Always caps total wait at 5s and on Windows
+/// verifies the target PID is a same-session `rayu.exe` image before waiting.
+fn wait_for_replaced_pid(pid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW, WaitForSingleObject,
+        };
+        let mut my_session: u32 = 0;
+        let mut target_session: u32 = 0;
+        let same_session = unsafe {
+            ProcessIdToSessionId(std::process::id(), &mut my_session) != 0
+                && ProcessIdToSessionId(pid, &mut target_session) != 0
+                && my_session == target_session
+        };
+        if !same_session {
+            return;
+        }
+        let handle: HANDLE = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let is_rayu_exe =
+            unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } != 0 && {
+                let image = String::from_utf16_lossy(&buf[..len as usize]);
+                std::path::Path::new(&image)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| {
+                        let lower = name.to_ascii_lowercase();
+                        lower == "rayu.exe" || lower.starts_with("rayu-") && lower.ends_with(".exe")
+                    })
+            };
+        if is_rayu_exe {
+            let _ = unsafe { WaitForSingleObject(handle, 5_000) == WAIT_OBJECT_0 };
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
 pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     arm_debug_client_parent_death_signal();
     if args.ssh.is_some() {
@@ -78,8 +147,18 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         // Do not run local resume lookup, provider bootstrap, or self-dev setup.
         return super::ssh::run(args).await;
     }
+    // The Claude launches replace the whole command: they start the daemon,
+    // configure a client, and hand it the terminal. Routing here keeps them
+    // clear of resume lookup, provider bootstrap, self-dev detection, and the
+    // auth gate (each launch states its own credential requirement).
+    if args.claude_launch_mode().is_some() {
+        return super::claude_launch::run(args).await;
+    }
     if !crate::rayu::other_providers_enabled() {
-        if !matches!(args.provider, ProviderChoice::Auto | ProviderChoice::Rayu) {
+        if !matches!(
+            args.provider,
+            ProviderChoice::Auto | ProviderChoice::Rayu | ProviderChoice::RayuApi
+        ) {
             anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
         }
         if args
@@ -112,6 +191,12 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             unreachable!("MCP command checked above");
         };
         return super::mcp::run(action).await;
+    }
+    if matches!(args.command, Some(Command::Skills { .. })) {
+        let Some(Command::Skills { action }) = args.command else {
+            unreachable!("Skills command checked above");
+        };
+        return super::skills::run(action).await;
     }
     // The standalone picker is the entire command, not a resume ID lookup.
     // In particular, cancelling it must not continue into provider/agent startup
@@ -176,12 +261,18 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             unreachable!("Telegram command handled before provider setup")
         }
         Some(Command::Mcp { action }) => super::mcp::run(action).await?,
+        Some(Command::Skills { action }) => super::skills::run(action).await?,
         Some(Command::Serve {
             temporary_server,
             owner_pid,
             temp_idle_timeout_secs,
+            wait_for_pid,
             server_name,
+            ..
         }) => {
+            if let Some(old_pid) = wait_for_pid {
+                wait_for_replaced_pid(old_pid);
+            }
             let serve_start = Instant::now();
             crate::env::set_var("RAYU_NON_INTERACTIVE", "1");
             if temporary_server {
@@ -217,7 +308,15 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         Some(Command::Connect) => {
             tui_launch::run_client().await?;
         }
-        Some(Command::ApiBridge { api_socket, stdio }) => {
+        Some(Command::ApiBridge {
+            api_socket,
+            stdio,
+            wait_for_pid,
+            ..
+        }) => {
+            if let Some(old_pid) = wait_for_pid {
+                wait_for_replaced_pid(old_pid);
+            }
             // IDE and headless clients launch api-bridge with RAYU_DEFERRED_AUTH_BOOTSTRAP=1
             // so users on fresh machines can reach onboarding/login in the UI first.
             if std::env::var_os("RAYU_DEFERRED_AUTH_BOOTSTRAP").is_none() {
@@ -229,10 +328,11 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                     crate::env::set_var("RAYU_NON_INTERACTIVE", "1");
                     tokio::time::timeout(
                         std::time::Duration::from_secs(30),
-                        spawn_server(
+                        spawn_server_with_executable(
                             &args.provider,
                             args.model.as_deref(),
                             args.provider_profile.as_deref(),
+                            Some(std::env::current_exe()?),
                         ),
                     )
                     .await
@@ -250,12 +350,14 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                     anyhow::bail!("`rayu api-bridge --stdio` is only supported on Unix platforms");
                 }
             }
-            // Start the daemon best-effort so SDK users have a working socket;
-            // continue if a usable daemon already holds the runtime dir.
-            if let Err(error) = spawn_server(
+            // Start the daemon best-effort using this exact binary so the
+            // harness bridge and daemon never diverge across stale shared-server
+            // symlinks; continue if a usable daemon already holds the runtime dir.
+            if let Err(error) = spawn_server_with_executable(
                 &args.provider,
                 args.model.as_deref(),
                 args.provider_profile.as_deref(),
+                std::env::current_exe().ok(),
             )
             .await
             {
@@ -331,6 +433,38 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             json,
             ndjson,
         }) => {
+            // Headless `rayu run` defaults to the focused `coding` tool profile
+            // unless the caller or config explicitly chose another profile/list.
+            // This avoids loading ~2.5k tokens of desktop/personal tools
+            // (gmail, calendar, panel, open, browser, schedule, etc.) in CLI
+            // and benchmark containers while preserving `--tool-profile full`.
+            if args.tool_profile.is_none()
+                && args.tools.is_none()
+                && !args.disable_base_tools
+                && std::env::var_os("RAYU_TOOL_PROFILE").is_none()
+                && std::env::var_os("RAYU_TOOLS").is_none()
+            {
+                let cfg_tools = &crate::config::config().tools;
+                let profile_is_default = cfg_tools.profile.trim().is_empty()
+                    || cfg_tools.profile.eq_ignore_ascii_case("full");
+                if profile_is_default
+                    && cfg_tools.enabled.is_empty()
+                    && !cfg_tools.disable_base_tools
+                {
+                    crate::env::set_var("RAYU_TOOL_PROFILE", "coding");
+                    IMPLICIT_RUN_TOOL_PROFILE.store(true, std::sync::atomic::Ordering::Release);
+                    crate::config::invalidate_config_cache();
+                }
+            }
+            // Disable automatic foreground-to-background handoff in headless
+            // `rayu run` unless explicitly configured via env, so builds/tests
+            // run synchronously up to `bash`'s timeout instead of splitting
+            // turns unnecessarily.
+            if std::env::var_os("RAYU_AUTO_BACKGROUND_TIMEOUT_MS").is_none() {
+                crate::env::set_var("RAYU_AUTO_BACKGROUND_TIMEOUT_MS", "0");
+                IMPLICIT_RUN_AUTO_BACKGROUND.store(true, std::sync::atomic::Ordering::Release);
+                crate::config::invalidate_config_cache();
+            }
             register_on_demand_server_spawner_for_run(
                 args.provider,
                 args.model.clone(),
@@ -386,6 +520,24 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 options,
             )
             .await?;
+        }
+        Some(Command::Logout {
+            provider: logout_provider,
+        }) => {
+            let target = logout_provider.unwrap_or(args.provider);
+            match target {
+                ProviderChoice::Auto | ProviderChoice::Rayu => account::run_logout().await?,
+                ProviderChoice::RayuApi => account::run_logout_api_key().await?,
+                _ => {
+                    if !crate::rayu::other_providers_enabled() {
+                        anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
+                    }
+                    anyhow::bail!(
+                        "CLI `rayu logout` supports `rayu` or `rayu-api`. Use `/logout {}` in the TUI for other providers.",
+                        target.as_arg_value()
+                    );
+                }
+            }
         }
         Some(Command::Account { action }) => match action {
             super::args::AccountCommand::Login {
@@ -1121,7 +1273,19 @@ struct SpawnLockGuard {
 #[cfg(unix)]
 impl Drop for SpawnLockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        use std::os::unix::fs::MetadataExt;
+
+        let same_inode = self
+            ._file
+            .metadata()
+            .ok()
+            .zip(std::fs::metadata(&self.path).ok())
+            .is_some_and(|(held, on_disk)| {
+                held.dev() == on_disk.dev() && held.ino() == on_disk.ino()
+            });
+        if same_inode {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1129,6 +1293,7 @@ impl Drop for SpawnLockGuard {
 fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuard>> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
 
     // The client acquires this lock before the daemon creates its socket directory.
     if let Some(parent) = path
@@ -1142,21 +1307,38 @@ fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuar
             )
         })?;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
-    let fd = file.as_raw_fd();
-    let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    if ret == 0 {
-        Ok(Some(SpawnLockGuard {
-            _file: file,
-            path: path.to_path_buf(),
-        }))
-    } else {
-        Ok(None)
+
+    // Verify the locked fd still refers to the inode linked at `path`, because
+    // releasing a SpawnLockGuard unlinks the path.
+    for _ in 0..16 {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        let fd = file.as_raw_fd();
+        let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if ret != 0 {
+            return Ok(None);
+        }
+
+        let locked_meta = file.metadata()?;
+        match std::fs::metadata(path) {
+            Ok(path_meta)
+                if path_meta.dev() == locked_meta.dev() && path_meta.ino() == locked_meta.ino() =>
+            {
+                return Ok(Some(SpawnLockGuard {
+                    _file: file,
+                    path: path.to_path_buf(),
+                }));
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
     }
+
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -1388,10 +1570,67 @@ fn register_on_demand_server_spawner_for_run(
     }));
 }
 
+/// True when `Command::Run` synthesized `RAYU_TOOL_PROFILE=coding` for its
+/// in-process agent rather than receiving an explicit user `--tool-profile` or
+/// env override. Stripped when spawning the long-lived shared daemon so a
+/// one-shot `rayu run` cannot downgrade subsequent TUI/Desktop sessions.
+static IMPLICIT_RUN_TOOL_PROFILE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static IMPLICIT_RUN_AUTO_BACKGROUND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn apply_spawn_server_env(
+    cmd: &mut ProcessCommand,
+    lifetime: ServerLifetime,
+    client_requested_selfdev: bool,
+    implicit_run_tool_profile: bool,
+) {
+    cmd.env_remove(selfdev::CLIENT_SELFDEV_ENV);
+    if lifetime == ServerLifetime::Shared && implicit_run_tool_profile {
+        cmd.env_remove("RAYU_TOOL_PROFILE");
+    }
+    if client_requested_selfdev {
+        cmd.env("RAYU_DEBUG_CONTROL", "1");
+    }
+    // The interactive TUI owns first-run onboarding/login. Let the spawned
+    // server boot with a deferred (credential-less) provider when nothing is
+    // configured yet, instead of bailing; the TUI activates a provider via the
+    // in-TUI `/login` flow. See init_provider_with_options.
+    cmd.env("RAYU_DEFERRED_AUTH_BOOTSTRAP", "1");
+}
+
 /// The `serve` subcommand argv for a spawned server of the given lifetime.
 ///
 /// Split out so the contract with `Command::Serve` is testable without
 /// starting a process.
+fn should_prefer_current_exe_for_server_spawn() -> bool {
+    if crate::product::Product::current() != crate::product::Product::Cli {
+        return true;
+    }
+    matches!(
+        std::env::var("RAYU_NO_AUTO_UPDATE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn resolve_spawn_server_executable(
+    explicit: Option<std::path::PathBuf>,
+    client_requested_selfdev: bool,
+) -> Option<std::path::PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path);
+    }
+    if should_prefer_current_exe_for_server_spawn() {
+        return std::env::current_exe().ok();
+    }
+    build::shared_server_update_candidate(client_requested_selfdev)
+        .map(|(path, _)| path)
+        .or_else(|| std::env::current_exe().ok())
+}
+
 fn serve_subcommand_args(lifetime: ServerLifetime, owner_pid: u32) -> Vec<String> {
     let mut args = vec!["serve".to_string()];
     if lifetime == ServerLifetime::OwnedByThisProcess {
@@ -1447,23 +1686,21 @@ async fn spawn_server_with_lifetime(
         )),
     }
     let client_requested_selfdev = selfdev::client_selfdev_requested();
-    let exe = executable
-        .or_else(|| {
-            build::shared_server_update_candidate(client_requested_selfdev).map(|(path, _)| path)
-        })
-        .or_else(|| std::env::current_exe().ok())
+    let exe = resolve_spawn_server_executable(executable, client_requested_selfdev)
         .ok_or_else(|| anyhow::anyhow!("Could not determine executable path for server spawn"))?;
     let mut cmd = ProcessCommand::new(&exe);
-    cmd.env_remove(selfdev::CLIENT_SELFDEV_ENV);
-    if client_requested_selfdev {
-        cmd.env("RAYU_DEBUG_CONTROL", "1");
+    apply_spawn_server_env(
+        &mut cmd,
+        lifetime,
+        client_requested_selfdev,
+        IMPLICIT_RUN_TOOL_PROFILE.load(std::sync::atomic::Ordering::Acquire),
+    );
+    if lifetime == ServerLifetime::Shared
+        && IMPLICIT_RUN_AUTO_BACKGROUND.load(std::sync::atomic::Ordering::Acquire)
+    {
+        cmd.env_remove("RAYU_AUTO_BACKGROUND_TIMEOUT_MS");
     }
     cmd.arg("--provider").arg(provider_choice.as_arg_value());
-    // The interactive TUI owns first-run onboarding/login. Let the spawned
-    // server boot with a deferred (credential-less) provider when nothing is
-    // configured yet, instead of bailing; the TUI activates a provider via the
-    // in-TUI `/login` flow. See init_provider_with_options.
-    cmd.env("RAYU_DEFERRED_AUTH_BOOTSTRAP", "1");
     if let Some(provider_profile) = provider_profile {
         cmd.arg("--provider-profile").arg(provider_profile);
     }
@@ -1475,14 +1712,19 @@ async fn spawn_server_with_lifetime(
 
     #[cfg(unix)]
     {
-        let _child = server::spawn_server_notify(&mut cmd).await?;
+        let mut child = server::spawn_server_notify(&mut cmd).await?;
+        // Reap the spawned daemon child asynchronously so long-lived callers
+        // such as `api-bridge` never leave `[rayu] <defunct>` zombie processes.
+        tokio::task::spawn_blocking(move || {
+            let _ = child.wait();
+        });
         startup_profile::mark("server_ready");
     }
     #[cfg(not(unix))]
     {
         use std::io::Read;
 
-        let mut child = cmd.spawn()?;
+        let mut child = crate::platform::spawn_without_new_console_window(&mut cmd)?;
         let start = std::time::Instant::now();
         // Windows server bootstrap can legitimately take tens of seconds on
         // slow hosts (auth preflights + provider init were observed at 15-60s

@@ -191,9 +191,10 @@ impl QuestionDialog {
         if !self.viewport.get_mut().area.contains(point) {
             return false;
         }
+        let step = super::App::configured_mouse_scroll_base() as isize;
         match event.kind {
-            MouseEventKind::ScrollUp => self.scroll_by(-3),
-            MouseEventKind::ScrollDown => self.scroll_by(3),
+            MouseEventKind::ScrollUp => self.scroll_by(-step),
+            MouseEventKind::ScrollDown => self.scroll_by(step),
             MouseEventKind::Down(MouseButton::Left)
                 if self.submitted.is_none() && self.editor.is_none() =>
             {
@@ -444,11 +445,13 @@ impl QuestionDialog {
             );
         }
         if let Some(preview) = preview {
-            let lines = std::iter::once(Line::from(Span::styled("Preview", bold))).chain(wrapped(
-                preview,
-                Style::default(),
-                preview_width,
-            ));
+            let preview_heading = if question.header == "Plan Approval" {
+                "Plan"
+            } else {
+                "Preview"
+            };
+            let lines = std::iter::once(Line::from(Span::styled(preview_heading, bold)))
+                .chain(wrapped(preview, Style::default(), preview_width));
             if preview_width < width {
                 layout.preview.extend(lines);
             } else {
@@ -513,22 +516,21 @@ impl QuestionDialog {
         }
         if self.form.questions.len() > 1
             && area.bottom().saturating_sub(y) > footer_rows + editor_rows + 2
+            && let Some(question) = self.form.questions.get(self.form.index)
         {
-            if let Some(question) = self.form.questions.get(self.form.index) {
-                let label = format!(
-                    "{} of {} · {}",
-                    self.form.index + 1,
-                    self.form.questions.len(),
-                    question.header.replace(['\n', '\t'], " ")
-                );
-                render_row(
-                    frame,
-                    area,
-                    y,
-                    Line::styled(safe_text(&label), Style::default().fg(dim_color())),
-                );
-                y += 1;
-            }
+            let label = format!(
+                "{} of {} · {}",
+                self.form.index + 1,
+                self.form.questions.len(),
+                question.header.replace(['\n', '\t'], " ")
+            );
+            render_row(
+                frame,
+                area,
+                y,
+                Line::styled(safe_text(&label), Style::default().fg(dim_color())),
+            );
+            y += 1;
         }
 
         let body_end = area.bottom().saturating_sub(footer_rows + editor_rows);
@@ -615,6 +617,14 @@ impl QuestionDialog {
         } else if self.editor.is_some() {
             "Enter save · Esc back".into()
         } else if let Some(question) = self.form.questions.get(self.form.index) {
+            if question.header == "Plan Approval" {
+                let mut text = "↑↓ · Enter approve · PgUp/PgDn scroll plan".to_owned();
+                if width >= 54 {
+                    text.push_str(" · N note");
+                }
+                text.push_str(" · Esc stay in Plan");
+                return text;
+            }
             let mut text = if question.multi_select {
                 "↑↓ · Space toggle · Enter next"
             } else {

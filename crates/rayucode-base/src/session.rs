@@ -1514,6 +1514,32 @@ request in this new forked session, using the inherited conversation only as con
         stripped
     }
 
+    /// Truncate oversized tool results and images in the active (post-compaction)
+    /// suffix of the transcript to recover from context-limit errors when
+    /// dropping older turns alone is insufficient.
+    pub fn emergency_truncate_active_payloads(
+        &mut self,
+        compacted_count: usize,
+        max_tool_chars: usize,
+        max_image_chars: usize,
+    ) -> usize {
+        let start = compacted_count.min(self.messages.len());
+        let mut contents: Vec<&mut Vec<ContentBlock>> = self.messages[start..]
+            .iter_mut()
+            .map(|m| &mut m.content)
+            .collect();
+        let truncated = rayucode_compaction_core::emergency_truncate_large_payloads_in_contents(
+            &mut contents,
+            max_tool_chars,
+            max_image_chars,
+        );
+        if truncated > 0 {
+            self.mark_memory_profile_dirty();
+            self.mark_messages_full_dirty();
+        }
+        truncated
+    }
+
     pub fn visible_conversation_message_count(&self) -> usize {
         self.messages
             .iter()

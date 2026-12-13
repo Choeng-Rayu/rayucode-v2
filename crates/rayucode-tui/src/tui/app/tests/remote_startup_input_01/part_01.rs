@@ -739,9 +739,11 @@ fn configure_test_remote_models_with_cursor(app: &mut App) {
             provider: "Cursor".to_string(),
             api_method: "cursor".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         })
         .collect();
 }
@@ -811,18 +813,22 @@ fn test_available_models_updated_event_surfaces_authed_provider_in_remote_model_
                     provider: "Copilot".to_string(),
                     api_method: "copilot".to_string(),
                     available: true,
+                    presentation: None,
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
                 crate::provider::ModelRoute {
                     model: "grok-code-fast-1".to_string(),
                     provider: "Copilot".to_string(),
                     api_method: "copilot".to_string(),
                     available: true,
+                    presentation: None,
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 },
             ],
         },
@@ -902,9 +908,11 @@ fn test_duplicate_available_models_updated_event_is_a_no_op() {
                 provider: "Copilot".to_string(),
                 api_method: "copilot".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             }],
         };
 
@@ -943,9 +951,11 @@ fn test_remote_final_catalog_replaces_post_login_loading_state_in_place() {
         provider: "OpenAI".to_string(),
         api_method: "openai-oauth".to_string(),
         available: true,
+        presentation: None,
         detail: String::new(),
         usage: None,
         cheapness: None,
+        access: None,
     }];
     app.auth_catalog_refresh_pending = true;
     app.open_model_picker();
@@ -967,9 +977,11 @@ fn test_remote_final_catalog_replaces_post_login_loading_state_in_place() {
                 provider: "Anthropic".to_string(),
                 api_method: "anthropic-oauth".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             }],
         },
         &mut remote,

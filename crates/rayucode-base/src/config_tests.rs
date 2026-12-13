@@ -797,6 +797,29 @@ fn tool_config_minimal_profile_allows_core_coding_tools() {
 }
 
 #[test]
+fn tool_profiles_use_canonical_file_search_names() {
+    for profile in ["coding", "acp", "minimal"] {
+        let config = ToolConfig {
+            profile: profile.into(),
+            ..ToolConfig::default()
+        };
+        let names = config.allowed_tools().unwrap();
+        assert!(names.contains("agentgrep"), "{profile}");
+        for legacy in ["ls", "glob", "grep"] {
+            assert!(!names.contains(legacy), "{profile} contains {legacy}");
+        }
+    }
+    let config = ToolConfig {
+        enabled: vec!["grep".into()],
+        ..ToolConfig::default()
+    };
+    assert_eq!(
+        config.allowed_tools().unwrap(),
+        std::collections::HashSet::from(["agentgrep".into()]),
+    );
+}
+
+#[test]
 fn tool_config_explicit_enabled_and_disabled_lists_compose() {
     let cfg = ToolConfig {
         enabled: vec![
@@ -909,8 +932,8 @@ fn test_generated_default_config_has_expected_user_defaults() {
     );
     assert_eq!(
         parsed.display.reasoning_display(),
-        rayucode_config_types::ReasoningDisplayMode::Full,
-        "freshly created user config should show the full reasoning trace"
+        rayucode_config_types::ReasoningDisplayMode::Compact,
+        "freshly created user config should default to compact reasoning display"
     );
 
     if let Some(prev) = prev_home {
@@ -1772,10 +1795,10 @@ fn removed_overscroll_status_key_still_loads_config() {
 }
 #[test]
 fn tool_auto_background_timeout_configuration() {
-    assert_eq!(ToolConfig::default().auto_background_timeout_ms, 3_000);
+    assert_eq!(ToolConfig::default().auto_background_timeout_ms, 30_000);
     for contents in ["", "[tools]\n"] {
         let config: Config = toml::from_str(contents).unwrap();
-        assert_eq!(config.tools.auto_background_timeout_ms, 3_000);
+        assert_eq!(config.tools.auto_background_timeout_ms, 30_000);
     }
     for timeout in [0_u64, 1, 1250, 60_000, u64::MAX / 2] {
         let config: Config = toml::from_str(&format!(

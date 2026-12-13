@@ -204,6 +204,36 @@ impl App {
             return false;
         }
 
+        if self
+            .inline_interactive_state
+            .as_ref()
+            .is_some_and(|picker| picker.kind == PickerKind::Login)
+        {
+            let filter_trimmed = self
+                .inline_interactive_state
+                .as_ref()
+                .map(|picker| picker.filter.trim().to_string())
+                .unwrap_or_default();
+            if crate::rayu::is_rayu_api_key_alias(&filter_trimmed) {
+                self.inline_interactive_state = None;
+                self.input.clear();
+                self.cursor_pos = 0;
+                self.start_rayu_api_key_login();
+                return true;
+            }
+            if !filter_trimmed.is_empty()
+                && self
+                    .inline_interactive_state
+                    .as_ref()
+                    .is_some_and(|picker| picker.filtered.is_empty())
+            {
+                // Let normal `/login <arg>` dispatch handle exact aliases or
+                // report the unknown provider instead of silently dropping it.
+                self.inline_interactive_state = None;
+                return false;
+            }
+        }
+
         if let Some(ref mut picker) = self.inline_interactive_state {
             picker.preview = false;
         }

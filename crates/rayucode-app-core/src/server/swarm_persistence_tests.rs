@@ -1001,3 +1001,58 @@ fn member_listed_in_several_snapshots_loads_only_into_its_newest_swarm() {
     let reloaded = load_runtime_state();
     assert_eq!(reloaded.swarms_by_id.len(), 1);
 }
+
+#[test]
+fn state_path_avoids_sanitized_prefix_collisions_and_rejects_empty_and_symlinks() {
+    let _guard = crate::storage::lock_test_env();
+    let temp_home = tempfile::TempDir::new().expect("temp home");
+    crate::env::set_var("RAYU_HOME", temp_home.path());
+
+    let p1 = state_path("team/alpha");
+    let p2 = state_path("team_alpha");
+    assert_ne!(
+        p1, p2,
+        "distinct swarm_ids with identical sanitized prefixes must map to distinct state files"
+    );
+
+    assert!(read_transfer_snapshot("").is_err());
+    assert!(read_transfer_snapshot("   ").is_err());
+
+    let empty_snapshot = PersistedSwarmState {
+        swarm_id: "   ".to_string(),
+        plan: None,
+        coordinator_session_id: None,
+        members: Vec::new(),
+        updated_at_unix_ms: now_unix_ms(),
+    };
+    assert!(write_transfer_snapshot(&empty_snapshot).is_err());
+
+    #[cfg(unix)]
+    {
+        let target_file = temp_home.path().join("outside-target.json");
+        std::fs::write(&target_file, "{}").expect("write outside target");
+        let swarm_path = state_path("symlinked-swarm");
+        if let Some(parent) = swarm_path.parent() {
+            std::fs::create_dir_all(parent).expect("create state dir");
+        }
+        std::os::unix::fs::symlink(&target_file, &swarm_path).expect("create symlink");
+
+        assert!(
+            read_transfer_snapshot("symlinked-swarm").is_err(),
+            "symlinked swarm state file must be refused on read"
+        );
+        let snap = PersistedSwarmState {
+            swarm_id: "symlinked-swarm".to_string(),
+            plan: None,
+            coordinator_session_id: None,
+            members: Vec::new(),
+            updated_at_unix_ms: now_unix_ms(),
+        };
+        assert!(
+            write_transfer_snapshot(&snap).is_err(),
+            "symlinked swarm state file must be refused on write"
+        );
+    }
+
+    crate::env::remove_var("RAYU_HOME");
+}

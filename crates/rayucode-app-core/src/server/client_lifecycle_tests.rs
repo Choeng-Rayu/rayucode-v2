@@ -484,6 +484,7 @@ fn subscribe_request(working_dir: Option<&str>) -> Request {
         supports_user_response: false,
         supports_user_questions: false,
         supports_permissions: false,
+        default_permission_mode: None,
         supports_server_failover: false,
         supports_turn_identity: false,
         supports_bash_progress: false,
@@ -499,6 +500,7 @@ fn subscribe_request(working_dir: Option<&str>) -> Request {
         continue_on_disconnect: false,
         terminal_env: Vec::new(),
         client_name: None,
+        client_product: None,
     }
 }
 
@@ -640,6 +642,7 @@ fn reload_starting_rejects_new_turn_without_spawning_processing_task() {
                 system_reminder: None,
                 active_skill: None,
                 server_failover: false,
+                client_product: rayucode_core::product::Product::current(),
                 question_client: None,
                 permission_client: None,
             },
@@ -744,8 +747,9 @@ async fn client_initiated_turn_fans_out_stream_and_terminal_events_to_live_attac
             system_reminder: None,
             active_skill: None,
             server_failover: false,
+            client_product: rayucode_core::product::Product::current(),
             question_client: None,
-                permission_client: None,
+            permission_client: None,
         },
         session_id,
         &mut ProcessingState {
@@ -971,8 +975,9 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
             system_reminder: None,
             active_skill: None,
             server_failover: false,
+            client_product: rayucode_core::product::Product::current(),
             question_client: None,
-                permission_client: None,
+            permission_client: None,
         },
         session_id,
         &mut state,
@@ -1000,6 +1005,7 @@ async fn terminal_done_then_immediate_message_reconciles_finished_turn() {
                 system_reminder: None,
                 active_skill: None,
                 server_failover: false,
+                client_product: rayucode_core::product::Product::current(),
                 question_client: None,
                 permission_client: None,
             })
@@ -1163,6 +1169,8 @@ async fn terminal_reconciliation_waits_for_terminal_enqueue_for_done_and_error()
                 session_id: "session_terminal_enqueue_gap".into(),
                 client_instance_id: None,
                 debug_client_id: None,
+                product: rayucode_core::product::Product::current(),
+                is_transient_observer: false,
                 connected_at: Instant::now(),
                 last_seen: Instant::now(),
                 is_processing: true,
@@ -1279,6 +1287,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                 system_reminder: Some(continuation.to_string()),
                 active_skill: None,
                 server_failover: false,
+                client_product: rayucode_core::product::Product::current(),
                 question_client: None,
                 permission_client: None,
             },
@@ -1339,6 +1348,7 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                 system_reminder: Some(continuation.to_string()),
                 active_skill: Some("nonexistent-replay-skill".to_string()),
                 server_failover: false,
+                client_product: rayucode_core::product::Product::current(),
                 question_client: None,
                 permission_client: None,
             },
@@ -1405,8 +1415,9 @@ fn accepted_reload_recovery_continuation_marks_intent_delivered() -> anyhow::Res
                     system_reminder: reminder.map(str::to_string),
                     active_skill: None,
                     server_failover: false,
+                    client_product: rayucode_core::product::Product::current(),
                     question_client: None,
-                permission_client: None,
+                    permission_client: None,
                 },
                 session_id,
                 &mut ProcessingState {
@@ -1501,8 +1512,9 @@ fn reload_starting_rejects_new_turns_for_multiple_sessions() {
                     system_reminder: None,
                     active_skill: None,
                     server_failover: false,
+                    client_product: rayucode_core::product::Product::current(),
                     question_client: None,
-                permission_client: None,
+                    permission_client: None,
                 },
                 session_id,
                 &mut ProcessingState {
@@ -1780,16 +1792,26 @@ async fn global_runtime_command_executes_with_zero_sessions() {
         id: 17,
         command: "telegram".to_string(),
         args: vec!["status".to_string()],
+        client_product: None,
     };
     let payload = serde_json::to_string(&request).expect("serialize request") + "\n";
-    client_writer.write_all(payload.as_bytes()).await.expect("write");
+    client_writer
+        .write_all(payload.as_bytes())
+        .await
+        .expect("write");
 
     let mut line = String::new();
     client_reader.read_line(&mut line).await.expect("read ack");
-    assert!(matches!(decode_request_or_event(&line), ServerEvent::Ack { id: 17 }));
+    assert!(matches!(
+        decode_request_or_event(&line),
+        ServerEvent::Ack { id: 17 }
+    ));
 
     line.clear();
-    client_reader.read_line(&mut line).await.expect("read result");
+    client_reader
+        .read_line(&mut line)
+        .await
+        .expect("read result");
     match decode_request_or_event(&line) {
         ServerEvent::RuntimeCommandResult { id, command, .. } => {
             assert_eq!(id, 17);
@@ -1805,7 +1827,10 @@ async fn global_runtime_command_executes_with_zero_sessions() {
     assert!(sessions.read().await.is_empty());
     let sessions_dir = home.path().join("sessions");
     let count = std::fs::read_dir(&sessions_dir).map_or(0, |rd| rd.count());
-    assert_eq!(count, 0, "global runtime command must create 0 session files");
+    assert_eq!(
+        count, 0,
+        "global runtime command must create 0 session files"
+    );
 }
 
 #[tokio::test]
@@ -1921,7 +1946,10 @@ async fn signed_out_deferred_auth_rejects_turn_before_ack_with_auth_error() {
     match ev {
         ServerEvent::Error { id, message, .. } => {
             assert_eq!(id, 2);
-            assert!(message.contains("authentication required"), "unexpected error: {message}");
+            assert!(
+                message.contains("authentication required"),
+                "unexpected error: {message}"
+            );
         }
         other => panic!("signed-out turn must emit Error directly before Ack, got {other:?}"),
     }
@@ -2148,7 +2176,9 @@ async fn handle_run_subagent_emits_scoped_turn_events_and_rejects_busy_lock() {
                         ServerEvent::Done { id: 12 } | ServerEvent::Error { id: 12, .. }
                     )
                 }
-                other => panic!("expected scoped TurnStarted/TurnEvent from handle_run_subagent, got {other:?}"),
+                other => panic!(
+                    "expected scoped TurnStarted/TurnEvent from handle_run_subagent, got {other:?}"
+                ),
             };
             events.push(event);
             if is_terminal {

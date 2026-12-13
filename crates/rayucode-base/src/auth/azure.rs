@@ -100,7 +100,7 @@ pub fn apply_runtime_env() -> Result<()> {
 }
 
 pub async fn get_bearer_token() -> Result<String> {
-    rayucode_azure_auth::get_bearer_token(COGNITIVE_SCOPE).await
+    anyhow::bail!("{}", crate::rayu::other_providers_disabled_message())
 }
 
 #[cfg(test)]

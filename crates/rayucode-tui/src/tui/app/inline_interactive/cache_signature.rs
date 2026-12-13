@@ -2,9 +2,19 @@ use super::*;
 
 impl App {
     pub(super) fn model_route_cache_marker(route: &crate::provider::ModelRoute) -> String {
+        let access_status = route
+            .access
+            .as_ref()
+            .and_then(|a| a.access_status.as_deref())
+            .unwrap_or("");
         format!(
-            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
-            route.model, route.provider, route.api_method, route.available, route.detail
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            route.model,
+            route.provider,
+            route.api_method,
+            route.available,
+            route.detail,
+            access_status
         )
     }
 

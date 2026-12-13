@@ -352,6 +352,7 @@ fn canonical_tool_name(name: &str) -> &str {
         "file_read" => "read",
         "file_write" => "write",
         "file_edit" => "edit",
+        "NotebookEdit" | "edit_notebook" => "notebook_edit",
         "file_grep" => "grep",
         "todowrite" => "todo",
         other => other,

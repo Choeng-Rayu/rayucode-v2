@@ -96,62 +96,6 @@ impl SearchSelection {
     }
 }
 
-#[cfg(test)]
-mod search_selection_tests {
-    use super::*;
-
-    #[test]
-    fn progressive_batches_wait_for_publish_interval_but_completion_flushes() {
-        let mut selection = SearchSelection::default();
-        selection.update_query("needle", Vec::new);
-        assert!(!selection.publish_results(true, true));
-        assert!(!selection.publish_results(true, true));
-        selection.last_publish =
-            Some(std::time::Instant::now() - std::time::Duration::from_millis(126));
-        assert!(selection.publish_results(false, true));
-        assert!(!selection.publish_results(false, true));
-        assert!(!selection.publish_results(true, true));
-        assert!(selection.publish_results(false, false));
-        assert!(!selection.publish_results(false, false));
-    }
-
-    #[test]
-    fn changing_query_discards_unpublished_results() {
-        let mut selection = SearchSelection::default();
-        selection.update_query("old", Vec::new);
-        assert!(!selection.publish_results(true, true));
-        selection.update_query("new", Vec::new);
-        assert!(!selection.publish_results(false, false));
-    }
-
-    #[test]
-    fn follows_for_one_second_without_extending_on_rebuild() {
-        let mut selection = SearchSelection::default();
-        selection.update_query("needle", Vec::new);
-        assert!(selection.following());
-        let deadline = selection.follow_until.unwrap();
-        selection.update_query("needle", Vec::new);
-        assert_eq!(selection.follow_until, Some(deadline));
-        selection.follow_until = Some(std::time::Instant::now());
-        assert!(!selection.following());
-        selection.update_query("needle", Vec::new);
-        assert!(
-            !selection.following(),
-            "same query must not restart an expired window"
-        );
-        selection.update_query("another query", Vec::new);
-        assert!(selection.following());
-        selection.stop();
-        selection.update_query("another query", Vec::new);
-        assert!(
-            !selection.following(),
-            "refresh must not undo a manual override"
-        );
-        selection.update_query("", Vec::new);
-        assert!(!selection.following());
-    }
-}
-
 impl SessionPicker {
     /// Commit the best evidence available when queued Enter completes or its
     /// time budget expires. This never restarts the auto-follow deadline.
@@ -407,6 +351,10 @@ impl SessionPicker {
         )
     }
 
+    pub(super) fn session_is_antigravity(session: &SessionInfo) -> bool {
+        rayucode_tui_session_picker::session_is_antigravity(session.source, &session.id)
+    }
+
     fn session_matches_filter_mode(
         &self,
         session: &SessionInfo,
@@ -424,6 +372,7 @@ impl SessionPicker {
             SessionFilterMode::Pi => Self::session_is_pi(session),
             SessionFilterMode::OpenCode => Self::session_is_open_code(session),
             SessionFilterMode::Cursor => Self::session_is_cursor(session),
+            SessionFilterMode::Antigravity => Self::session_is_antigravity(session),
             SessionFilterMode::ExternalClis => {
                 Self::session_is_codex(session)
                     || Self::session_is_claude_code(session)
@@ -739,5 +688,61 @@ impl SessionPicker {
             self.refresh_live_presence();
         }
         self.rebuild_items();
+    }
+}
+
+#[cfg(test)]
+mod search_selection_tests {
+    use super::*;
+
+    #[test]
+    fn progressive_batches_wait_for_publish_interval_but_completion_flushes() {
+        let mut selection = SearchSelection::default();
+        selection.update_query("needle", Vec::new);
+        assert!(!selection.publish_results(true, true));
+        assert!(!selection.publish_results(true, true));
+        selection.last_publish =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(126));
+        assert!(selection.publish_results(false, true));
+        assert!(!selection.publish_results(false, true));
+        assert!(!selection.publish_results(true, true));
+        assert!(selection.publish_results(false, false));
+        assert!(!selection.publish_results(false, false));
+    }
+
+    #[test]
+    fn changing_query_discards_unpublished_results() {
+        let mut selection = SearchSelection::default();
+        selection.update_query("old", Vec::new);
+        assert!(!selection.publish_results(true, true));
+        selection.update_query("new", Vec::new);
+        assert!(!selection.publish_results(false, false));
+    }
+
+    #[test]
+    fn follows_for_one_second_without_extending_on_rebuild() {
+        let mut selection = SearchSelection::default();
+        selection.update_query("needle", Vec::new);
+        assert!(selection.following());
+        let deadline = selection.follow_until.unwrap();
+        selection.update_query("needle", Vec::new);
+        assert_eq!(selection.follow_until, Some(deadline));
+        selection.follow_until = Some(std::time::Instant::now());
+        assert!(!selection.following());
+        selection.update_query("needle", Vec::new);
+        assert!(
+            !selection.following(),
+            "same query must not restart an expired window"
+        );
+        selection.update_query("another query", Vec::new);
+        assert!(selection.following());
+        selection.stop();
+        selection.update_query("another query", Vec::new);
+        assert!(
+            !selection.following(),
+            "refresh must not undo a manual override"
+        );
+        selection.update_query("", Vec::new);
+        assert!(!selection.following());
     }
 }

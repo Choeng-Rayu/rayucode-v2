@@ -81,12 +81,18 @@ class Provider(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=5)
 
-    def request(self, messages, stream=False):
-        request = urllib.request.Request(f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions",
-                                         json.dumps({"messages": messages, "stream": stream}).encode(),
+    def request(self, messages, stream=False, path="/v1/chat/completions"):
+        request = urllib.request.Request(f"http://127.0.0.1:{self.server.server_port}{path}",
+                                         json.dumps({"model": "fake-model", "messages": messages,
+                                                     "stream": stream}).encode(),
                                          {"Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=5) as response:
             return response.read().decode()
+
+    def get(self, path):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.server.server_port}{path}",
+                                    timeout=5) as response:
+            return json.loads(response.read().decode())
 
     def test_todo_uses_real_tool_call_wire_shape(self):
         messages = [{"role": "user", "content": "[e2e:todo] [e2e:hold:abc] work"}]
@@ -127,6 +133,54 @@ class Provider(unittest.TestCase):
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
         self.assertFalse((self.root / "old.held").exists())
 
+    def test_rayu_gateway_credits_and_models_endpoints(self):
+        credits = self.get("/v1/credits")
+        self.assertGreater(credits["remainingCredits"], 0)
+        models = self.get("/v1/models")
+        self.assertEqual(models["data"][0]["id"], "fake-model")
+        self.assertTrue(models["data"][0]["supportsTools"])
+        self.assertEqual(self.get("/api/pop-messages/active?product=cli"), {"messages": []})
+
+    def test_anthropic_messages_todo_tool_use_and_tool_result_hold_gate(self):
+        first = [{"role": "user", "content": [{"type": "text", "text": "[e2e:todo] [e2e:hold:anth] work"}]}]
+        reply = json.loads(self.request(first, stream=False, path="/anthropic/v1/messages"))
+        self.assertEqual(reply["stop_reason"], "tool_use")
+        self.assertEqual(reply["content"][0]["type"], "tool_use")
+        self.assertEqual(reply["content"][0]["name"], "todo")
+        self.assertEqual(reply["content"][0]["input"]["todos"][0]["status"], "in_progress")
+        self.assertFalse((self.root / "anth.held").exists())
+
+        follow_up = [
+            first[0],
+            {"role": "assistant", "content": reply["content"]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_acceptance_todo", "content": "saved"},
+                {"type": "text", "text": "<system-reminder>keep going</system-reminder>"},
+            ]},
+        ]
+        replies = []
+        thread = threading.Thread(
+            target=lambda: replies.append(
+                self.request(follow_up, stream=True, path="/anthropic/v1/messages")
+            )
+        )
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not (self.root / "anth.held").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.root / "anth.held").exists())
+            self.assertTrue(thread.is_alive(), "Anthropic stream must block until release")
+        finally:
+            (self.root / "anth.release").touch()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertIn("event: message_start", replies[0])
+        self.assertIn("event: content_block_delta", replies[0])
+        self.assertIn('"stop_reason": "end_turn"', replies[0])
+        self.assertIn("event: message_stop", replies[0])
+        self.assertNotIn('"type": "tool_use"', replies[0])
+
 
 class Isolation(unittest.TestCase):
     def test_attachment_rejects_idle_outgoing_client_and_wrong_session(self):
@@ -135,7 +189,10 @@ class Isolation(unittest.TestCase):
         for cloud in (True, False):
             with self.subTest(cloud=cloud):
                 fixture = Mock(sid="moved-session")
-                destination = "server: SSH cloud-acceptance" if cloud else "server: local"
+                destination = (
+                    "██╔══██╗   server: SSH cloud-acceptance · v3.0.0-dev"
+                    if cloud else "██║  ██║   server: Crab 🦀 · v3.0.0-dev"
+                )
                 outgoing = "server: local" if cloud else "server: SSH cloud-acceptance"
                 fixture.frame.side_effect = [outgoing, destination, destination]
                 fixture.state.side_effect = [

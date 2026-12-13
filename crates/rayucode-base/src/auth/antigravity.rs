@@ -461,7 +461,7 @@ pub async fn fetch_project_id(access_token: &str) -> Result<String> {
     // an account whose project can only be resolved through an explicitly
     // configured endpoint would have its project lookup probe only the
     // hardcoded hosts below, never the one actually configured for inference.
-    let configured_endpoint = rayucode_provider_antigravity::antigravity_endpoint();
+    let configured_endpoint = crate::provider::antigravity::antigravity_endpoint();
     let candidate_endpoints = project_lookup_endpoints(&configured_endpoint);
     fetch_project_id_from_endpoints(access_token, &candidate_endpoints).await
 }

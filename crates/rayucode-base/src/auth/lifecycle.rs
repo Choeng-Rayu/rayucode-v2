@@ -312,9 +312,11 @@ pub fn ranked_flagship_for_provider(provider_id: &str, models: &[&str]) -> Optio
             provider: String::new(),
             api_method: provider_id.clone(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         })
         .collect();
     let route_refs: Vec<&ModelRoute> = routes.iter().collect();
@@ -364,9 +366,11 @@ pub fn onboarding_default_selection(provider_ids: &[&str]) -> Option<(String, St
                 provider: id.trim().to_string(),
                 api_method: String::new(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
         })
         .collect();
@@ -1188,9 +1192,11 @@ mod tests {
             provider: provider.to_string(),
             api_method: api_method.to_string(),
             available,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }
     }
 
@@ -2162,10 +2168,10 @@ mod tests {
         let _env = EnvGuard::new(&["RAYU_HOME"]);
         let temp = tempfile::tempdir().expect("tempdir");
         crate::env::set_var("RAYU_HOME", temp.path());
-        rayucode_provider_openrouter::save_disk_cache_with_source_for_namespace(
+        crate::provider::openrouter::save_disk_cache_with_source_for_namespace(
             "cerebras",
             &[
-                rayucode_provider_openrouter::ModelInfo {
+                crate::provider::openrouter::ModelInfo {
                     id: "llama3.1-8b".to_string(),
                     name: String::new(),
                     context_length: None,
@@ -2173,7 +2179,7 @@ mod tests {
                     created: Some(1_700_000_000),
                     ..Default::default()
                 },
-                rayucode_provider_openrouter::ModelInfo {
+                crate::provider::openrouter::ModelInfo {
                     id: "qwen-3-235b-a22b-instruct-2507".to_string(),
                     name: String::new(),
                     context_length: None,

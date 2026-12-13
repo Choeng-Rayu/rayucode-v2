@@ -7,13 +7,13 @@
 
 use super::{
     accent_color, centered_content_block_width, diff_add_color, diff_del_color, dim_color,
-    file_link_color, queued_color, rgb, secondary_render_active, tint_span_with_diff_color,
+    file_link_color, queued_color, rgb, secondary_render_active,
     truncate_line_with_ellipsis_to_width,
 };
 use crate::file_changes::{
     FileChangeEntrySummary, FileChangeKind, FileChangeStatus, FileChangesSnapshot,
 };
-use crate::tui::markdown;
+use crate::tui::ui_structured_diff::{render_hunk_lines, rows_from_file_change_hunks};
 use ratatui::prelude::*;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -187,10 +187,12 @@ struct CardRenderCacheKey {
     width: u16,
     centered: bool,
     prefix_blank: bool,
+    theme_preset_id: u8,
 }
 
-static CARD_RENDER_CACHE: OnceLock<Mutex<Option<(CardRenderCacheKey, Arc<RenderedFileChangesCard>)>>> =
-    OnceLock::new();
+type CardRenderCacheEntry = (CardRenderCacheKey, Arc<RenderedFileChangesCard>);
+
+static CARD_RENDER_CACHE: OnceLock<Mutex<Option<CardRenderCacheEntry>>> = OnceLock::new();
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_card_cached(
@@ -214,6 +216,7 @@ pub(crate) fn render_card_cached(
         width,
         centered,
         prefix_blank,
+        theme_preset_id: rayucode_tui_style::active_theme_cache_key(),
     };
     let cache = CARD_RENDER_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()
@@ -367,7 +370,13 @@ fn build_bordered_row(
     Line::from(spans).alignment(Alignment::Left)
 }
 
-fn build_rule_row(pad_left: usize, box_width: usize, left: char, fill: char, right: char) -> Line<'static> {
+fn build_rule_row(
+    pad_left: usize,
+    box_width: usize,
+    left: char,
+    fill: char,
+    right: char,
+) -> Line<'static> {
     let mut spans = Vec::with_capacity(2);
     if pad_left > 0 {
         spans.push(Span::raw(" ".repeat(pad_left)));
@@ -436,8 +445,16 @@ fn render_collapsed_receipt(
     let plural = |n: usize| if n == 1 { "file" } else { "files" };
     let mut right_pills: Vec<(String, Color, FileChangeHitTarget)> = Vec::new();
     if any_redoable {
-        let label = if box_width < 60 { "[Redo]" } else { "[Redo all]" };
-        right_pills.push((label.to_string(), accent_color(), FileChangeHitTarget::RedoAll));
+        let label = if box_width < 60 {
+            "[Redo]"
+        } else {
+            "[Redo all]"
+        };
+        right_pills.push((
+            label.to_string(),
+            accent_color(),
+            FileChangeHitTarget::RedoAll,
+        ));
     }
     let expand_label = if box_width < 52 { "[+]" } else { "[Expand]" };
     right_pills.push((
@@ -487,7 +504,10 @@ fn render_collapsed_receipt(
         spans.push(Span::raw(" ".repeat(pad_left)));
     }
     spans.push(Span::raw(left_prefix_lead));
-    spans.push(Span::styled(fitted_summary.clone(), Style::default().fg(summary_color)));
+    spans.push(Span::styled(
+        fitted_summary.clone(),
+        Style::default().fg(summary_color),
+    ));
 
     let used_left = lead_w + UnicodeWidthStr::width(fitted_summary.as_str());
     let gap = box_width.saturating_sub(used_left + right_width).max(1);
@@ -562,14 +582,18 @@ fn render_collapsed_pending_bar(
 
     let plural = |n: usize| if n == 1 { "file" } else { "files" };
     let mut right_pills: Vec<(&'static str, Color, FileChangeHitTarget)> = Vec::new();
-    let pill_sep = if !is_processing && box_width < 64 && box_width >= 48 {
+    let pill_sep = if !is_processing && (48..64).contains(&box_width) {
         ""
     } else {
         " "
     };
     if is_processing {
         let expand_label = if box_width < 56 { "[+]" } else { "[Expand]" };
-        right_pills.push((expand_label, accent_color(), FileChangeHitTarget::ToggleCollapse));
+        right_pills.push((
+            expand_label,
+            accent_color(),
+            FileChangeHitTarget::ToggleCollapse,
+        ));
     } else if box_width >= 82 {
         right_pills.push(("[Undo all]", diff_del_color(), FileChangeHitTarget::UndoAll));
         right_pills.push(("[Keep all]", diff_add_color(), FileChangeHitTarget::KeepAll));
@@ -721,7 +745,13 @@ pub(crate) fn render_file_changes_card(
         if snapshot.total_pending_files == 0 {
             return render_collapsed_receipt(snapshot, width, centered, prefix_blank);
         }
-        return render_collapsed_pending_bar(snapshot, is_processing, width, centered, prefix_blank);
+        return render_collapsed_pending_bar(
+            snapshot,
+            is_processing,
+            width,
+            centered,
+            prefix_blank,
+        );
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -775,7 +805,11 @@ pub(crate) fn render_file_changes_card(
             } else if box_width >= 84 {
                 header_pills.push(("[Undo all]", diff_del_color(), FileChangeHitTarget::UndoAll));
                 header_pills.push(("[Keep all]", diff_add_color(), FileChangeHitTarget::KeepAll));
-                header_pills.push(("[Collapse]", dim_color(), FileChangeHitTarget::ToggleCollapse));
+                header_pills.push((
+                    "[Collapse]",
+                    dim_color(),
+                    FileChangeHitTarget::ToggleCollapse,
+                ));
             } else if box_width >= 60 {
                 header_pills.push(("[Undo]", diff_del_color(), FileChangeHitTarget::UndoAll));
                 header_pills.push(("[Keep]", diff_add_color(), FileChangeHitTarget::KeepAll));
@@ -1241,7 +1275,10 @@ fn render_expanded_preview(
     }
 
     if entry.preview_hunks.is_empty() {
-        let msg = right_truncate_cells("(no textual diff lines — click [Diff] for details)", body_budget);
+        let msg = right_truncate_cells(
+            "(no textual diff lines — click [Diff] for details)",
+            body_budget,
+        );
         lines.push(build_bordered_row(
             pad_left,
             box_width,
@@ -1254,38 +1291,16 @@ fn render_expanded_preview(
         .extension()
         .and_then(|e| e.to_str());
 
-    for hunk in &entry.preview_hunks {
-        let hdr = right_truncate_cells(&hunk.header, body_budget);
-        lines.push(build_bordered_row(
-            pad_left,
-            box_width,
-            vec![
-                Span::raw(indent),
-                Span::styled(hdr, Style::default().fg(file_link_color())),
-            ],
-        ));
+    let structured_rows =
+        rows_from_file_change_hunks(&entry.preview_hunks, Some(&entry.display_path));
+    let rendered_hunk_lines =
+        render_hunk_lines(&structured_rows, file_ext, false, Some(body_budget));
 
-        for raw_line in &hunk.lines {
-            let line_clean = raw_line.trim_end_matches(['\r', '\n']);
-            let mut spans = vec![Span::raw(indent)];
-            if let Some(rest) = line_clean.strip_prefix('+') {
-                spans.push(Span::styled("+", Style::default().fg(diff_add_color())));
-                for span in markdown::highlight_line(rest, file_ext) {
-                    spans.push(tint_span_with_diff_color(span, diff_add_color()));
-                }
-            } else if let Some(rest) = line_clean.strip_prefix('-') {
-                spans.push(Span::styled("-", Style::default().fg(diff_del_color())));
-                for span in markdown::highlight_line(rest, file_ext) {
-                    spans.push(tint_span_with_diff_color(span, diff_del_color()));
-                }
-            } else if let Some(rest) = line_clean.strip_prefix(' ') {
-                spans.push(Span::styled(" ", muted_style()));
-                spans.extend(markdown::highlight_line(rest, file_ext));
-            } else {
-                spans.push(Span::styled(line_clean.to_string(), muted_style()));
-            }
-            lines.push(build_bordered_row(pad_left, box_width, spans));
-        }
+    for hunk_line in rendered_hunk_lines {
+        let mut spans = Vec::with_capacity(hunk_line.spans.len() + 1);
+        spans.push(Span::raw(indent));
+        spans.extend(hunk_line.spans);
+        lines.push(build_bordered_row(pad_left, box_width, spans));
     }
 
     if entry.preview_truncated {
@@ -1439,15 +1454,8 @@ mod tests {
         }
 
         // Verify responsive pills across narrow (44, 72) and wide (120) widths when expanded.
-        let ultra_narrow = render_file_changes_card(
-            &snapshot,
-            &HashSet::new(),
-            true,
-            false,
-            44,
-            false,
-            false,
-        );
+        let ultra_narrow =
+            render_file_changes_card(&snapshot, &HashSet::new(), true, false, 44, false, false);
         let ultra_text: String = ultra_narrow
             .lines
             .iter()
@@ -1456,15 +1464,8 @@ mod tests {
             .join("\n");
         assert!(ultra_text.contains("[u][k][-]"));
 
-        let narrow = render_file_changes_card(
-            &snapshot,
-            &HashSet::new(),
-            true,
-            false,
-            72,
-            false,
-            false,
-        );
+        let narrow =
+            render_file_changes_card(&snapshot, &HashSet::new(), true, false, 72, false, false);
         let narrow_text: String = narrow
             .lines
             .iter()
@@ -1474,15 +1475,8 @@ mod tests {
         assert!(narrow_text.contains("[Undo] [Keep] [-]"));
         assert!(narrow_text.contains("[d][u][k]"));
 
-        let wide = render_file_changes_card(
-            &snapshot,
-            &HashSet::new(),
-            true,
-            false,
-            120,
-            false,
-            false,
-        );
+        let wide =
+            render_file_changes_card(&snapshot, &HashSet::new(), true, false, 120, false, false);
         let wide_text: String = wide
             .lines
             .iter()
@@ -1494,15 +1488,8 @@ mod tests {
         assert!(wide_text.contains("2 in this turn"));
 
         // Collapsed while responding shows compact [Expand] (wide) / [+] (narrow) without mutation buttons.
-        let collapsed_responding_wide = render_file_changes_card(
-            &snapshot,
-            &HashSet::new(),
-            false,
-            true,
-            100,
-            false,
-            false,
-        );
+        let collapsed_responding_wide =
+            render_file_changes_card(&snapshot, &HashSet::new(), false, true, 100, false, false);
         assert_eq!(collapsed_responding_wide.lines.len(), 1);
         let resp_wide_text = super::super::line_plain_text(&collapsed_responding_wide.lines[0]);
         assert!(resp_wide_text.contains("3 files changed"));
@@ -1510,18 +1497,10 @@ mod tests {
         assert!(resp_wide_text.contains("[Expand]"));
         assert!(!resp_wide_text.contains("[Undo"));
 
-        let collapsed_responding_narrow = render_file_changes_card(
-            &snapshot,
-            &HashSet::new(),
-            false,
-            true,
-            48,
-            false,
-            false,
-        );
+        let collapsed_responding_narrow =
+            render_file_changes_card(&snapshot, &HashSet::new(), false, true, 48, false, false);
         assert_eq!(collapsed_responding_narrow.lines.len(), 1);
-        let resp_narrow_text =
-            super::super::line_plain_text(&collapsed_responding_narrow.lines[0]);
+        let resp_narrow_text = super::super::line_plain_text(&collapsed_responding_narrow.lines[0]);
         assert!(resp_narrow_text.contains("[+]"));
     }
 
@@ -1556,15 +1535,8 @@ mod tests {
             f.status = FileChangeStatus::Undone;
             f.can_redo = true;
         }
-        let undone = render_file_changes_card(
-            &snapshot,
-            &HashSet::new(),
-            false,
-            false,
-            80,
-            false,
-            false,
-        );
+        let undone =
+            render_file_changes_card(&snapshot, &HashSet::new(), false, false, 80, false, false);
         assert_eq!(undone.lines.len(), 1);
         let text = super::super::line_plain_text(&undone.lines[0]);
         assert!(text.contains("Undid 3 files"));
@@ -1574,15 +1546,8 @@ mod tests {
     #[test]
     fn file_change_card_hit_test_resolution() {
         let snapshot = sample_snapshot();
-        let card = render_file_changes_card(
-            &snapshot,
-            &HashSet::new(),
-            true,
-            false,
-            100,
-            false,
-            false,
-        );
+        let card =
+            render_file_changes_card(&snapshot, &HashSet::new(), true, false, 100, false, false);
         let content_area = Rect {
             x: 2,
             y: 5,
@@ -1616,15 +1581,8 @@ mod tests {
         }
 
         // Collapsed pending bar click resolves to ToggleCollapse (Expand).
-        let collapsed = render_file_changes_card(
-            &snapshot,
-            &HashSet::new(),
-            false,
-            true,
-            80,
-            false,
-            false,
-        );
+        let collapsed =
+            render_file_changes_card(&snapshot, &HashSet::new(), false, true, 80, false, false);
         set_hit_rects(&collapsed, 0, 0, 30, content_area);
         let expand_pill = collapsed
             .hit_regions
@@ -1641,7 +1599,9 @@ mod tests {
 
         // Clicking the left side of row 0 (not on a pill) in expanded card resolves to ExpandRow.
         set_hit_rects(&card, 0, 0, 30, content_area);
-        let row_region = find_region(&|t| matches!(t, FileChangeHitTarget::ExpandRow(p) if p == &snapshot.files[0].path));
+        let row_region = find_region(
+            &|t| matches!(t, FileChangeHitTarget::ExpandRow(p) if p == &snapshot.files[0].path),
+        );
         let hit = hit_target_at(
             content_area.x + row_region.col_start + 1,
             content_area.y + row_region.line_offset as u16,

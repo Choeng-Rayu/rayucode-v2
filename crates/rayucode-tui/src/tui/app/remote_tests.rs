@@ -127,6 +127,174 @@ fn pending_question_excludes_human_wait_time_from_stream_stall_detection() {
 }
 
 #[test]
+fn permission_mode_events_dialog_and_cli_shift_tab_cycle_work_without_mode_slash_commands() {
+    use crate::protocol::PermissionMode;
+
+    let mut app = create_test_app();
+    assert_eq!(app.permission_mode, PermissionMode::FullManage);
+
+    // Local Shift+Tab cycles all 5 modes in the exact CLI order and returns to FullManage.
+    app.cycle_permission_mode_local();
+    assert_eq!(app.permission_mode, PermissionMode::Plan);
+    app.cycle_permission_mode_local();
+    assert_eq!(app.permission_mode, PermissionMode::Default);
+    app.cycle_permission_mode_local();
+    assert_eq!(app.permission_mode, PermissionMode::AcceptEdits);
+    app.cycle_permission_mode_local();
+    assert_eq!(app.permission_mode, PermissionMode::Orchestrator);
+    assert!(app.swarm_enabled);
+    app.cycle_permission_mode_local();
+    assert_eq!(app.permission_mode, PermissionMode::FullManage);
+
+    // Slash command suggestions must NOT expose /swarm, /orchestrator, /mode, or /normal.
+    let swarm_suggestions = app.get_suggestions_for("/swarm");
+    assert!(
+        !swarm_suggestions.iter().any(|(cmd, _)| cmd == "/swarm"),
+        "bare /swarm slash command must be removed: {swarm_suggestions:?}"
+    );
+    for removed in ["/orchestrator", "/mode", "/normal"] {
+        let suggestions = app.get_suggestions_for(removed);
+        assert!(
+            !suggestions.iter().any(|(cmd, _)| cmd == removed),
+            "CLI must not add mode slash command {removed}: {suggestions:?}"
+        );
+    }
+
+    // Remote PermissionModeChanged + PermissionRequest + Ack lifecycle.
+    app.remote_session_id = Some("s1".into());
+    app.is_processing = true;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+
+    handle_server_event(
+        &mut app,
+        ServerEvent::PermissionModeChanged {
+            session_id: "s1".into(),
+            mode: PermissionMode::Orchestrator,
+        },
+        &mut remote,
+    );
+    assert_eq!(app.permission_mode, PermissionMode::Orchestrator);
+
+    handle_server_event(
+        &mut app,
+        ServerEvent::PermissionRequest {
+            session_id: "s1".into(),
+            request_id: "perm-1".into(),
+            tool_name: "bash".into(),
+            description: "Run tests".into(),
+            risk_tier: Some("medium".into()),
+            input: serde_json::json!({"command": "cargo test"}),
+        },
+        &mut remote,
+    );
+    assert!(app.permission_dialog.is_some());
+    assert!(!super::stream_watchdog_active(&app));
+
+    app.permission_dialog.as_mut().unwrap().submitted = Some(77);
+    handle_server_event(&mut app, ServerEvent::Ack { id: 77 }, &mut remote);
+    assert!(app.permission_dialog.is_none());
+    assert!(super::stream_watchdog_active(&app));
+}
+
+#[test]
+fn permission_mode_syncs_before_history_and_stale_permission_dialog_clears_reliably() {
+    use crate::protocol::PermissionMode;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut app = create_test_app();
+    app.remote_session_id = None;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+
+    // Bug A regression: initial PermissionModeChanged before History arrives must still sync.
+    handle_server_event(
+        &mut app,
+        ServerEvent::PermissionModeChanged {
+            session_id: "s-init".into(),
+            mode: PermissionMode::Plan,
+        },
+        &mut remote,
+    );
+    assert_eq!(app.permission_mode, PermissionMode::Plan);
+
+    app.remote_session_id = Some("s-init".into());
+    app.is_processing = true;
+
+    let push_perm = |app: &mut crate::tui::app::App,
+                     remote: &mut crate::tui::backend::RemoteConnection,
+                     req_id: &str| {
+        handle_server_event(
+            app,
+            ServerEvent::PermissionRequest {
+                session_id: "s-init".into(),
+                request_id: req_id.into(),
+                tool_name: "bash".into(),
+                description: "Run cargo test".into(),
+                risk_tier: Some("medium".into()),
+                input: serde_json::json!({"command": "cargo test"}),
+            },
+            remote,
+        );
+    };
+
+    // Bug H regression: status bar shows permission-specific prompt wording.
+    push_perm(&mut app, &mut remote, "perm-status");
+    let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    terminal
+        .draw(|frame| crate::tui::ui::draw(frame, &app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rendered = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Waiting for permission approval"),
+        "expected permission status label, got:\n{rendered}"
+    );
+
+    // Bug C regression: closed/unknown error clears submitted dialog.
+    app.permission_dialog.as_mut().unwrap().submitted = Some(88);
+    handle_server_event(
+        &mut app,
+        ServerEvent::Error {
+            id: 88,
+            message: "Unknown or closed permission request".into(),
+            retry_after_secs: None,
+        },
+        &mut remote,
+    );
+    assert!(app.permission_dialog.is_none());
+
+    // Bug C regression: Interrupted clears dialog.
+    push_perm(&mut app, &mut remote, "perm-int");
+    assert!(app.permission_dialog.is_some());
+    handle_server_event(&mut app, ServerEvent::Interrupted, &mut remote);
+    assert!(app.permission_dialog.is_none());
+
+    // Bug C regression: Done clears dialog.
+    app.is_processing = true;
+    app.current_message_id = Some(91);
+    push_perm(&mut app, &mut remote, "perm-done");
+    assert!(app.permission_dialog.is_some());
+    handle_server_event(&mut app, ServerEvent::Done { id: 91 }, &mut remote);
+    assert!(app.permission_dialog.is_none());
+
+    // Bug C regression: switching sessions via History clears dialog.
+    push_perm(&mut app, &mut remote, "perm-hist");
+    assert!(app.permission_dialog.is_some());
+    handle_server_event(&mut app, startup_history("s-other"), &mut remote);
+    assert!(app.permission_dialog.is_none());
+}
+
+#[test]
 fn question_panel_replaces_the_draft_and_keeps_the_transcript_visible() {
     use crate::tui::DisplayMessage;
     use ratatui::{Terminal, backend::TestBackend};
@@ -1238,6 +1406,111 @@ fn remote_history_watchdog_advises_restart_after_giving_up() {
     });
     assert!(!redraw2);
     assert_eq!(app.display_messages().len(), before + 1);
+}
+
+/// Regression: `handle_tick` previously had an early `if !remote.has_loaded_history() { return; }`
+/// before calling `recover_stuck_remote_history`, making the watchdog 100% unreachable dead code.
+/// Calling `handle_tick` directly must fire the watchdog while still holding queued follow-ups
+/// and without tripping `detect_starved_queued_followup`.
+#[test]
+fn handle_tick_fires_remote_history_watchdog_before_history_loads() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncBufReadExt;
+
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_session_id = Some("session_stuck_tick".to_string());
+    app.remote_history_wait_started = Instant::now().checked_sub(Duration::from_secs(60));
+    app.queued_messages
+        .push("do not dispatch before history".to_string());
+    app.queued_followup_starved_since = Instant::now().checked_sub(Duration::from_secs(600));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut line = String::new();
+    let redraw = rt.block_on(async {
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+        assert!(!remote.has_loaded_history());
+        let peer = remote
+            .take_dummy_peer()
+            .expect("dummy remote should retain peer stream");
+        let (reader, _writer) = peer.into_split();
+        let mut reader = tokio::io::BufReader::new(reader);
+
+        let redraw = super::handle_tick(&mut app, &mut remote).await;
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("handle_tick must reach recover_stuck_remote_history")
+            .expect("read request");
+        redraw
+    });
+
+    assert!(redraw);
+    assert_eq!(app.remote_history_recovery_attempts, 1);
+    assert!(
+        matches!(
+            serde_json::from_str::<crate::protocol::Request>(&line).expect("deserialize"),
+            crate::protocol::Request::GetHistory { .. }
+        ),
+        "handle_tick should emit GetHistory via watchdog, got: {line}"
+    );
+    assert_eq!(
+        app.queued_messages,
+        vec!["do not dispatch before history".to_string()],
+        "queued messages must still wait for History"
+    );
+    assert!(
+        !app.pending_queued_dispatch,
+        "detect_starved_queued_followup must not arm before History loads"
+    );
+}
+
+/// Regression: `/clear` completes via `SessionId` + `Done` without a `History`
+/// event. Its `Done` must unblock `has_loaded_history()` and trigger a redraw
+/// even on scoped connections so prompts work immediately without `/resume`.
+#[test]
+fn clear_completion_unblocks_remote_history_gate_and_requests_redraw() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_turn_fence
+        .bootstrap("ses_old_unsaved".to_string(), "gen-1".to_string(), 0, None);
+    app.begin_remote_history_wait();
+    app.set_remote_startup_phase(super::super::RemoteStartupPhase::LoadingSession);
+    app.pending_reload_session_id = Some("ses_old_unsaved".to_string());
+    app.pending_reload_reconnect_status = Some(
+        super::super::PendingReloadReconnectStatus::AwaitingHistory {
+            session_id: Some("ses_old_unsaved".to_string()),
+        },
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    assert!(!remote.has_loaded_history());
+
+    let clear_id = rt.block_on(remote.clear()).expect("send clear");
+    app.handle_server_event(
+        crate::protocol::ServerEvent::SessionId {
+            session_id: "ses_fresh_after_clear".to_string(),
+        },
+        &mut remote,
+    );
+    let redraw = app.handle_server_event(
+        crate::protocol::ServerEvent::Done { id: clear_id },
+        &mut remote,
+    );
+
+    assert!(redraw, "clear completion must request immediate redraw");
+    assert!(
+        remote.has_loaded_history(),
+        "/clear completion must mark remote history loaded"
+    );
+    assert!(app.remote_history_wait_started.is_none());
+    assert!(app.pending_reload_session_id.is_none());
+    assert!(app.pending_reload_reconnect_status.is_none());
+    assert_eq!(
+        app.remote_session_id.as_deref(),
+        Some("ses_fresh_after_clear")
+    );
 }
 
 /// Regression for issue #427: picking an effort-variant model row (e.g.

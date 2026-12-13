@@ -403,6 +403,7 @@ fn test_subscribe_request_roundtrip_preserves_session_takeover_flags() -> Result
         supports_user_response: true,
         supports_user_questions: false,
         supports_permissions: false,
+        default_permission_mode: None,
         supports_server_failover: false,
         supports_turn_identity: false,
         supports_bash_progress: false,
@@ -418,9 +419,11 @@ fn test_subscribe_request_roundtrip_preserves_session_takeover_flags() -> Result
         continue_on_disconnect: true,
         terminal_env: vec![("ZELLIJ_SESSION_NAME".to_string(), "sessionB".to_string())],
         client_name: None,
+        client_product: Some("vscode".to_string()),
     };
     let json = serde_json::to_string(&req)?;
     assert!(json.contains("\"type\":\"subscribe\""));
+    assert!(json.contains("\"client_product\":\"vscode\""));
     let decoded = parse_request_json(&json)?;
     let Request::Subscribe {
         system_prompt: _,
@@ -428,6 +431,7 @@ fn test_subscribe_request_roundtrip_preserves_session_takeover_flags() -> Result
         supports_user_response,
         supports_user_questions: _,
         supports_permissions: _,
+        default_permission_mode: _,
         supports_server_failover: _,
         supports_turn_identity: _,
         supports_bash_progress: _,
@@ -443,10 +447,12 @@ fn test_subscribe_request_roundtrip_preserves_session_takeover_flags() -> Result
         continue_on_disconnect,
         terminal_env,
         client_name: _,
+        client_product,
     } = decoded
     else {
         return Err(anyhow!("expected Subscribe"));
     };
+    assert_eq!(client_product.as_deref(), Some("vscode"));
     assert_eq!(id, 89);
     assert!(supports_pdf_panels);
     assert!(supports_user_response);
@@ -475,6 +481,7 @@ fn test_subscribe_request_defaults_optional_flags() -> Result<()> {
         supports_user_response,
         supports_user_questions: _,
         supports_permissions: _,
+        default_permission_mode: _,
         supports_server_failover: _,
         supports_turn_identity: _,
         supports_bash_progress: _,
@@ -490,11 +497,13 @@ fn test_subscribe_request_defaults_optional_flags() -> Result<()> {
         continue_on_disconnect,
         terminal_env,
         client_name: _,
+        client_product,
     } = decoded
     else {
         return Err(anyhow!("expected Subscribe"));
     };
     assert_eq!(id, 91);
+    assert_eq!(client_product, None);
     assert!(!supports_pdf_panels);
     assert!(!supports_user_response);
     assert_eq!(working_dir, None);
@@ -520,10 +529,12 @@ fn test_resume_session_defaults_sync_flags() -> Result<()> {
         client_has_local_history,
         allow_session_takeover,
         client_name: _,
+        client_product,
     } = decoded
     else {
         return Err(anyhow!("expected ResumeSession"));
     };
+    assert_eq!(client_product, None);
     assert_eq!(id, 92);
     assert_eq!(session_id, "sess_resume");
     assert_eq!(client_instance_id, None);
@@ -682,19 +693,27 @@ fn test_native_ssh_pong_capability_is_backward_compatible() -> Result<()> {
             ..
         }
     ));
+    let mut active_products = std::collections::HashMap::new();
+    active_products.insert("s1".to_string(), vec!["desktop".to_string(), "vscode".to_string()]);
     let modern = ServerEvent::Pong {
         id: 7,
         native_ssh_protocol: Some(1),
-        capabilities: vec!["session_tools".into()],
+        capabilities: vec!["session_tools".into(), "shared_daemon_v1".into()],
         user_connected_session_ids: None,
+        session_active_products: Some(active_products),
     };
     let json = serde_json::to_value(&modern)?;
     assert_eq!(json["native_ssh_protocol"], 1);
+    assert_eq!(
+        json["session_active_products"]["s1"],
+        serde_json::json!(["desktop", "vscode"])
+    );
     assert!(matches!(
         serde_json::from_value::<ServerEvent>(json)?,
         ServerEvent::Pong {
             id: 7,
             native_ssh_protocol: Some(1),
+            session_active_products: Some(_),
             ..
         }
     ));
@@ -703,6 +722,34 @@ fn test_native_ssh_pong_capability_is_backward_compatible() -> Result<()> {
             .get("native_ssh_protocol")
             .is_none()
     );
+    assert!(
+        serde_json::to_value(&legacy)?
+            .get("session_active_products")
+            .is_none()
+    );
+
+    let legacy_peer: ServerEvent =
+        serde_json::from_str(r#"{"type":"peer_user_message","content":"hi"}"#)?;
+    assert!(matches!(
+        legacy_peer,
+        ServerEvent::PeerUserMessage {
+            ref content,
+            product: None
+        } if content == "hi"
+    ));
+    let modern_peer = ServerEvent::PeerUserMessage {
+        content: "hi from desktop".into(),
+        product: Some("desktop".into()),
+    };
+    let peer_wire = serde_json::to_value(&modern_peer)?;
+    assert_eq!(peer_wire["product"], "desktop");
+    assert!(matches!(
+        serde_json::from_value::<ServerEvent>(peer_wire)?,
+        ServerEvent::PeerUserMessage {
+            ref content,
+            ref product
+        } if content == "hi from desktop" && product.as_deref() == Some("desktop")
+    ));
     Ok(())
 }
 
@@ -796,4 +843,38 @@ fn subscribe_and_resume_client_name_is_optional_and_compatible() {
     ));
     let json = serde_json::to_string(&old).unwrap();
     assert!(!json.contains("client_name"));
+    assert!(!json.contains("default_permission_mode"));
+}
+
+#[test]
+fn subscribe_default_permission_mode_and_cli_cycle_order() {
+    let legacy: Request = serde_json::from_str(r#"{"type":"subscribe","id":1}"#).unwrap();
+    assert!(matches!(
+        legacy,
+        Request::Subscribe {
+            default_permission_mode: None,
+            ..
+        }
+    ));
+
+    let cli: Request = serde_json::from_str(
+        r#"{"type":"subscribe","id":2,"supports_permissions":true,"default_permission_mode":"full_manage"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        cli,
+        Request::Subscribe {
+            supports_permissions: true,
+            default_permission_mode: Some(PermissionMode::FullManage),
+            ..
+        }
+    ));
+    let wire = serde_json::to_string(&cli).unwrap();
+    assert!(wire.contains("\"default_permission_mode\":\"full_manage\""));
+
+    assert_eq!(PermissionMode::FullManage.next_cli_mode(), PermissionMode::Plan);
+    assert_eq!(PermissionMode::Plan.next_cli_mode(), PermissionMode::Default);
+    assert_eq!(PermissionMode::Default.next_cli_mode(), PermissionMode::AcceptEdits);
+    assert_eq!(PermissionMode::AcceptEdits.next_cli_mode(), PermissionMode::Orchestrator);
+    assert_eq!(PermissionMode::Orchestrator.next_cli_mode(), PermissionMode::FullManage);
 }

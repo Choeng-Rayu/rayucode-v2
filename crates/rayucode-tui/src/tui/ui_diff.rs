@@ -2,11 +2,11 @@ use crate::{message::ToolCall, tui::ui::tools_ui};
 use ratatui::prelude::*;
 
 pub(super) fn diff_add_color() -> Color {
-    Color::Rgb(100, 200, 100)
+    rayucode_tui_style::theme::success_color()
 }
 
 pub(super) fn diff_del_color() -> Color {
-    Color::Rgb(200, 100, 100)
+    rayucode_tui_style::theme::error_color()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,23 @@ pub(super) fn diff_change_counts_for_tool(tool: &ToolCall, content: &str) -> (us
         "multiedit" => diff_counts_from_multiedit(&tool.input).unwrap_or((0, 0)),
         "patch" => diff_counts_from_unified_patch_input(&tool.input).unwrap_or((0, 0)),
         "apply_patch" => diff_counts_from_apply_patch_input(&tool.input).unwrap_or((0, 0)),
+        "notebook_edit" => {
+            let edit_mode = tool
+                .input
+                .get("edit_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("replace");
+            if edit_mode.trim().eq_ignore_ascii_case("delete") {
+                (0, 0)
+            } else {
+                let new_source = tool
+                    .input
+                    .get("new_source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                diff_counts_from_strings("", new_source)
+            }
+        }
         _ => (additions, deletions),
     }
 }
@@ -214,6 +231,23 @@ pub(super) fn generate_diff_lines_from_tool_input(tool: &ToolCall) -> Vec<Parsed
                 .unwrap_or("");
             collect_diff_lines(patch_text)
         }
+        "notebook_edit" => {
+            let edit_mode = tool
+                .input
+                .get("edit_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("replace");
+            if edit_mode.trim().eq_ignore_ascii_case("delete") {
+                Vec::new()
+            } else {
+                let new_source = tool
+                    .input
+                    .get("new_source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                generate_diff_lines_from_strings("", new_source)
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -273,7 +307,7 @@ pub(super) fn collect_diff_lines(content: &str) -> Vec<ParsedDiffLine> {
     lines
 }
 
-fn diff_file_path(raw_line: &str) -> Option<String> {
+pub(crate) fn diff_file_path(raw_line: &str) -> Option<String> {
     let trimmed = raw_line.trim();
     if let Some(path) = trimmed
         .strip_prefix("*** Add File: ")
@@ -377,33 +411,12 @@ fn parse_diff_line(raw_line: &str) -> Option<ParsedDiffLine> {
     None
 }
 
-pub(super) fn tint_span_with_diff_color(span: Span<'static>, diff_color: Color) -> Span<'static> {
-    let (dr, dg, db) = match diff_color {
-        Color::Rgb(r, g, b) => (r, g, b),
-        Color::Indexed(n) => super::color_support::indexed_to_rgb(n),
-        _ => return span,
-    };
-
-    let fg = span.style.fg.unwrap_or(Color::White);
-    let (sr, sg, sb) = match fg {
-        Color::Rgb(r, g, b) => (r, g, b),
-        Color::Indexed(n) => super::color_support::indexed_to_rgb(n),
-        Color::White => (255, 255, 255),
-        Color::Black => (0, 0, 0),
-        _ => return span,
-    };
-
-    let blend = |s: u8, d: u8| -> u8 { ((s as u16 * 70 + d as u16 * 30) / 100) as u8 };
-
-    let tinted = Color::Rgb(blend(sr, dr), blend(sg, dg), blend(sb, db));
-    Span::styled(span.content, span.style.fg(tinted))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         DiffLineKind, collect_diff_lines, diff_change_counts_for_tool,
         diff_counts_from_apply_patch_input, generate_diff_lines_from_strings,
+        generate_diff_lines_from_tool_input,
     };
     use crate::message::ToolCall;
     use serde_json::json;
@@ -544,5 +557,38 @@ mod tests {
         assert_eq!(lines[1].prefix, "3+ ");
         assert_eq!(lines[2].kind, DiffLineKind::Add);
         assert_eq!(lines[2].prefix, "4+ ");
+    }
+
+    #[test]
+    fn notebook_edit_falls_back_to_new_source_and_handles_delete_case_insensitively() {
+        let insert_tool = ToolCall {
+            id: "tool_nb_1".to_string(),
+            name: "NotebookEdit".to_string(),
+            input: json!({
+                "notebook_path": "demo.ipynb",
+                "edit_mode": "insert",
+                "cell_type": "code",
+                "new_source": "import math\nprint(math.pi)\n"
+            }),
+            intent: None,
+            thought_signature: None,
+        };
+        assert_eq!(diff_change_counts_for_tool(&insert_tool, ""), (2, 0));
+        assert_eq!(generate_diff_lines_from_tool_input(&insert_tool).len(), 2);
+
+        let delete_tool = ToolCall {
+            id: "tool_nb_2".to_string(),
+            name: "notebook_edit".to_string(),
+            input: json!({
+                "notebook_path": "demo.ipynb",
+                "cell_id": "cell-0",
+                "edit_mode": "DELETE",
+                "new_source": "ignored"
+            }),
+            intent: None,
+            thought_signature: None,
+        };
+        assert_eq!(diff_change_counts_for_tool(&delete_tool, ""), (0, 0));
+        assert!(generate_diff_lines_from_tool_input(&delete_tool).is_empty());
     }
 }

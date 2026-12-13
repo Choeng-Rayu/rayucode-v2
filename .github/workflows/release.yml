@@ -5,7 +5,6 @@ env:
   RAYU_CI_BUILD: "1"
   RAYU_RELEASE_BUILD: "1"
   RAYU_USE_PLAIN_CARGO: "1"
-  ENABLE_OTHER_PROVIDER: ${{ vars.ENABLE_OTHER_PROVIDER || 'false' }}
   RAYU_FALLBACK_MODEL: ${{ vars.RAYU_FALLBACK_MODEL || 'deepseek-v4.1-flash-1017-cloud' }}
   # CI builds without the local parallel-frontend rustc wrapper from .cargo/config.toml.
   CARGO_BUILD_RUSTC_WRAPPER: ""
@@ -13,6 +12,9 @@ env:
   SCCACHE_GHA_ENABLED: "true"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+  CARGO_PROFILE_RELEASE_LTO: "thin"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
 
 on:
   workflow_dispatch:
@@ -434,6 +436,86 @@ jobs:
           & $pythonCmd scripts/verify_public_release.py --check-windows-pe "target/${{ matrix.target }}/release/rayu.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Sign Windows binary (optional Authenticode / Azure Trusted Signing)
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetExe = (Resolve-Path "target/${{ matrix.target }}/release/rayu.exe").Path
+          $hasAzureSigning = (
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ENDPOINT) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ACCOUNT) -and
+            -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_PROFILE)
+          )
+          $hasPfxSigning = (
+            -not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK) -and
+            -not [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD)
+          )
+
+          if ($hasAzureSigning) {
+            Write-Host "Signing $targetExe with Azure Trusted Signing..."
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+            Install-Module -Name TrustedSigning -MinimumVersion 0.5.0 -Force -Repository PSGallery -Scope CurrentUser
+            Invoke-TrustedSigning `
+              -Endpoint $env:AZURE_SIGNING_ENDPOINT `
+              -CodeSigningAccountName $env:AZURE_SIGNING_ACCOUNT `
+              -CertificateProfileName $env:AZURE_SIGNING_PROFILE `
+              -Files $targetExe `
+              -FileDigest SHA256 `
+              -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
+              -TimestampDigest SHA256 `
+              -ErrorAction Stop
+          } elseif ($hasPfxSigning) {
+            Write-Host "Signing $targetExe with Authenticode PFX certificate..."
+            $archOrder = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { @('arm64', 'x64', 'x86') } else { @('x64', 'arm64', 'x86') }
+            $signtool = $null
+            foreach ($archDir in $archOrder) {
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\$archDir\signtool.exe" -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1
+              if ($signtool) { break }
+            }
+            if (-not $signtool) { throw "signtool.exe not found in Windows Kits" }
+            $pfxPath = Join-Path $env:RUNNER_TEMP "rayu-win-signing.pfx"
+            try {
+              $cscRaw = $env:WIN_CSC_LINK.Trim()
+              $isLocalFile = $false
+              if ($cscRaw.Length -lt 260 -and -not ($cscRaw -match '[\r\n]')) {
+                try { $isLocalFile = Test-Path -LiteralPath $cscRaw -PathType Leaf } catch { $isLocalFile = $false }
+              }
+              if ($isLocalFile) {
+                Copy-Item -LiteralPath $cscRaw -Destination $pfxPath -Force
+              } else {
+                $b64 = $cscRaw -replace '^data:[^,]+,', '' -replace '\s+', ''
+                [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($b64))
+              }
+              & $signtool.FullName sign /f $pfxPath /p $env:WIN_CSC_KEY_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $targetExe
+              if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+            } finally {
+              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Host "Windows code signing credentials not configured; shipping unsigned binary."
+            return
+          }
+
+          $sig = Get-AuthenticodeSignature -LiteralPath $targetExe
+          Write-Host "Authenticode signature status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
+          if ($sig.Status -ne 'Valid') {
+            throw "Signed Windows binary failed Authenticode verification: $($sig.Status) ($($sig.StatusMessage))"
+          }
+
       - name: Package Windows .exe and .tar.gz
         shell: pwsh
         run: |
@@ -466,9 +548,17 @@ jobs:
       contents: write
     env:
       RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+      PREV_TAG: ${{ needs.prepare-release.outputs.prev_tag }}
       TAG_SHA: ${{ needs.prepare-release.outputs.tag_sha }}
       CREATE_TAG: ${{ needs.prepare-release.outputs.create_tag }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag_sha }}
+          sparse-checkout: |
+            scripts/build_release_deltas.py
+          sparse-checkout-cone-mode: false
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -479,8 +569,10 @@ jobs:
           name: release-notes
           path: notes
 
-      - name: Validate complete platform asset set & generate SHA256SUMS
+      - name: Validate complete platform asset set, build zstd/delta assets & generate SHA256SUMS
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p staging
@@ -501,6 +593,15 @@ jobs:
             fi
             cp "$asset" staging/
           done
+
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zstd
+          fi
+          python3 scripts/build_release_deltas.py \
+            --staging staging \
+            --repo "${GITHUB_REPOSITORY}" \
+            --prev-tag "${PREV_TAG:-}"
 
           (cd staging && sha256sum rayu-* > SHA256SUMS)
           cat staging/SHA256SUMS

@@ -44,6 +44,8 @@ async fn restored_resume_with_history_backpressure(recovery_turn: bool) -> Resul
             session_id: temp_session_id.to_string(),
             client_instance_id: None,
             debug_client_id: Some("debug_restore".to_string()),
+            product: rayucode_core::product::Product::current(),
+            is_transient_observer: false,
             connected_at: now,
             last_seen: now,
             is_processing: false,

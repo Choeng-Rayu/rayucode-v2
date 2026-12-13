@@ -58,6 +58,13 @@ fn test_ambient_scheduled_queue() {
         relevant_files: Vec::new(),
         git_branch: None,
         additional_context: None,
+        enabled: true,
+        recurrence: None,
+        permission_mode: None,
+        last_run_at: None,
+        last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     queue.push(ScheduledItem {
@@ -73,6 +80,13 @@ fn test_ambient_scheduled_queue() {
         relevant_files: Vec::new(),
         git_branch: None,
         additional_context: None,
+        enabled: true,
+        recurrence: None,
+        permission_mode: None,
+        last_run_at: None,
+        last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     queue.push(ScheduledItem {
@@ -88,6 +102,13 @@ fn test_ambient_scheduled_queue() {
         relevant_files: Vec::new(),
         git_branch: None,
         additional_context: None,
+        enabled: true,
+        recurrence: None,
+        permission_mode: None,
+        last_run_at: None,
+        last_status: None,
+        last_session_id: None,
+        last_error: None,
     });
 
     assert_eq!(queue.len(), 3);

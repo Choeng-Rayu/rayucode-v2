@@ -114,7 +114,7 @@ pub fn classify_telemetry_tool_category(name: &str) -> TelemetryToolCategory {
         | "ls"
         | "conversation_search"
         | "session_search" => TelemetryToolCategory::ReadSearch,
-        "write" | "edit" | "multiedit" | "patch" | "apply_patch" | "replace" => {
+        "write" | "edit" | "multiedit" | "patch" | "apply_patch" | "notebook_edit" | "replace" => {
             TelemetryToolCategory::Write
         }
         "bash" | "bg" | "schedule" => TelemetryToolCategory::Shell,

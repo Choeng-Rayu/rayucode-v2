@@ -752,6 +752,22 @@ impl std::fmt::Display for ConnectionPhase {
     }
 }
 
+/// Formats the canonical user-facing notice shown when Rayu automatically falls
+/// back from an unavailable model to an equivalent-capability backup model.
+pub fn format_model_fallback_notice(
+    requested_model: &str,
+    served_model: &str,
+    served_model_label: Option<&str>,
+) -> String {
+    let served_display = served_model_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(served_model);
+    format!(
+        "Model \"{requested_model}\" is temporarily unavailable — Rayu automatically switched to \"{served_display}\" (equivalent capability) for this response."
+    )
+}
+
 /// Streaming event from provider.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
@@ -827,6 +843,14 @@ pub enum StreamEvent {
     },
     /// Settled Rayu credit charge reported by the Rayu gateway for this request.
     RayuCharge(RayuRequestCharge),
+    /// The Rayu gateway automatically switched to an equivalent-capability fallback
+    /// model because the requested model was temporarily unavailable.
+    ModelFallback {
+        requested_model: String,
+        served_model: String,
+        served_model_label: Option<String>,
+        reason: Option<String>,
+    },
     /// Active transport/connection type for this stream
     ConnectionType { connection: String },
     /// Connection phase update (for status bar transparency)

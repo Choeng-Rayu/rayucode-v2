@@ -41,9 +41,11 @@ fn saved_account_catalogs_keep_work_personal_and_named_accounts_separate() {
             provider: "Anthropic".into(),
             api_method: "claude-api".into(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         },
     ]);
     assert!(routes.iter().any(|r| r.api_method == "claude-api"));
@@ -173,17 +175,16 @@ impl EnvGuard {
         let rayu_home = std::env::var_os("RAYU_HOME").expect("RAYU_HOME set");
         let cache_dir = std::path::PathBuf::from(rayu_home).join("cache");
         std::fs::create_dir_all(&cache_dir).expect("create cache dir");
-        let cache = rayucode_provider_openrouter::DiskCache {
-            cached_at: rayucode_provider_openrouter::current_unix_secs()
-                .expect("current unix time"),
+        let cache = crate::provider::openrouter::DiskCache {
+            cached_at: crate::provider::openrouter::current_unix_secs().expect("current unix time"),
             source_api_base: Some(source_api_base.to_string()),
             models: model_ids
                 .iter()
-                .map(|id| rayucode_provider_openrouter::ModelInfo {
+                .map(|id| crate::provider::openrouter::ModelInfo {
                     id: (*id).to_string(),
                     name: String::new(),
                     context_length: None,
-                    pricing: rayucode_provider_openrouter::ModelPricing::default(),
+                    pricing: crate::provider::openrouter::ModelPricing::default(),
                     created: None,
                     ..Default::default()
                 })
@@ -505,16 +506,16 @@ fn save_openrouter_catalog_cache(model_ids: &[&str]) {
     let rayu_home = std::env::var_os("RAYU_HOME").expect("RAYU_HOME set");
     let cache_dir = std::path::PathBuf::from(rayu_home).join("cache");
     std::fs::create_dir_all(&cache_dir).expect("create cache dir");
-    let cache = rayucode_provider_openrouter::DiskCache {
-        cached_at: rayucode_provider_openrouter::current_unix_secs().expect("current unix time"),
+    let cache = crate::provider::openrouter::DiskCache {
+        cached_at: crate::provider::openrouter::current_unix_secs().expect("current unix time"),
         source_api_base: None,
         models: model_ids
             .iter()
-            .map(|id| rayucode_provider_openrouter::ModelInfo {
+            .map(|id| crate::provider::openrouter::ModelInfo {
                 id: (*id).to_string(),
                 name: String::new(),
                 context_length: None,
-                pricing: rayucode_provider_openrouter::ModelPricing::default(),
+                pricing: crate::provider::openrouter::ModelPricing::default(),
                 created: None,
                 ..Default::default()
             })

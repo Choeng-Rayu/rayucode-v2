@@ -83,15 +83,25 @@ pub(super) struct LockFreeCommandContext {
     pub working_dir: Option<std::path::PathBuf>,
     pub registry: Option<crate::tool::Registry>,
     pub mcp_pool: Option<std::sync::Arc<crate::mcp::SharedMcpPool>>,
+    pub sessions: Option<super::SessionAgents>,
     pub provider_name: String,
     pub provider_model: String,
     pub provider_context_window: usize,
     pub provider_transport: Option<String>,
     pub route_counts: Option<(usize, usize)>,
+    pub client_product: rayucode_core::product::Product,
 }
 
 impl LockFreeCommandContext {
+    #[allow(dead_code)]
     pub(super) fn from_agent(agent: &Agent) -> Self {
+        Self::from_agent_for_product(agent, agent.provider_handle().client_product())
+    }
+
+    pub(super) fn from_agent_for_product(
+        agent: &Agent,
+        client_product: rayucode_core::product::Product,
+    ) -> Self {
         let routes = agent.model_routes();
         let available_routes = routes.iter().filter(|r| r.available).count();
         Self {
@@ -99,11 +109,13 @@ impl LockFreeCommandContext {
             working_dir: agent.working_dir().map(std::path::PathBuf::from),
             registry: Some(agent.registry()),
             mcp_pool: crate::mcp::get_shared_pool(),
+            sessions: None,
             provider_name: agent.provider_name(),
             provider_model: agent.provider_model(),
             provider_context_window: agent.provider_context_window(),
             provider_transport: agent.provider_handle().transport(),
             route_counts: Some((available_routes, routes.len())),
+            client_product,
         }
     }
 }
@@ -132,7 +144,16 @@ pub(super) fn is_lock_free(command: RuntimeCommand, args: &[String]) -> bool {
             matches!(
                 sub.as_deref(),
                 None | Some(
-                    "list" | "status" | "log" | "review" | "open" | "cancel" | "stop" | "help" | "--help" | "-h"
+                    "list"
+                        | "status"
+                        | "log"
+                        | "review"
+                        | "open"
+                        | "cancel"
+                        | "stop"
+                        | "help"
+                        | "--help"
+                        | "-h"
                 )
             )
         }
@@ -151,10 +172,11 @@ pub(super) async fn try_execute_lock_free(
         return None;
     }
     Some(match command {
-        RuntimeCommand::Auth => auth(args).await,
+        RuntimeCommand::Auth => auth(args, ctx.client_product).await,
         RuntimeCommand::Logout => {
             let owned = args.to_vec();
-            tokio::task::spawn_blocking(move || logout(&owned))
+            let product = ctx.client_product;
+            tokio::task::spawn_blocking(move || logout(&owned, product))
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|res| res)
@@ -169,7 +191,7 @@ pub(super) async fn try_execute_lock_free(
         RuntimeCommand::Overnight => overnight_lock_free(&ctx.session_id, args).await,
         RuntimeCommand::Background => background(&ctx.session_id, args).await,
         RuntimeCommand::Mcp => mcp(ctx, args).await,
-        RuntimeCommand::Telegram => telegram(args).await,
+        RuntimeCommand::Telegram => telegram(args, ctx.sessions.as_ref()).await,
         RuntimeCommand::Features => features(args).await,
         RuntimeCommand::Doctor => doctor(ctx, args).await,
         RuntimeCommand::SessionSearch => session_search(ctx, args).await,
@@ -181,9 +203,15 @@ pub(super) async fn try_execute_lock_free(
     })
 }
 
-async fn auth(args: &[String]) -> Result<(Value, String)> {
+async fn auth(
+    args: &[String],
+    client_product: rayucode_core::product::Product,
+) -> Result<(Value, String)> {
     status_args(args)?;
-    let status = tokio::task::spawn_blocking(crate::auth::AuthStatus::check_fast).await?;
+    let status = tokio::task::spawn_blocking(move || {
+        crate::auth::AuthStatus::check_fast_for(client_product)
+    })
+    .await?;
     let providers: Vec<_> = crate::provider_catalog::auth_status_login_providers()
         .into_iter()
         .map(|provider| {
@@ -227,13 +255,24 @@ fn initiatives(args: &[String]) -> Result<(Value, String)> {
     ))
 }
 
+#[allow(dead_code)]
 pub(super) async fn execute(
     agent: &mut Agent,
     command: RuntimeCommand,
     args: &[String],
 ) -> Result<(Value, String)> {
+    let product = agent.provider_handle().client_product();
+    execute_for_product(agent, command, args, product).await
+}
+
+pub(super) async fn execute_for_product(
+    agent: &mut Agent,
+    command: RuntimeCommand,
+    args: &[String],
+    client_product: rayucode_core::product::Product,
+) -> Result<(Value, String)> {
     if is_lock_free(command, args) {
-        let ctx = LockFreeCommandContext::from_agent(agent);
+        let ctx = LockFreeCommandContext::from_agent_for_product(agent, client_product);
         if let Some(res) = try_execute_lock_free(&ctx, command, args).await {
             return res;
         }
@@ -275,7 +314,10 @@ pub(super) async fn execute(
     }
 }
 
-fn logout(args: &[String]) -> Result<(Value, String)> {
+fn logout(
+    args: &[String],
+    client_product: rayucode_core::product::Product,
+) -> Result<(Value, String)> {
     use crate::provider_catalog::{LoginProviderTarget, resolve_login_provider};
     let (name, confirmed) = match args {
         [] => return Ok((json!({"confirmation_required": true, "scope": "runtime host"}),
@@ -284,6 +326,45 @@ fn logout(args: &[String]) -> Result<(Value, String)> {
         [name, confirmation] if confirmation == "confirm" => (name.as_str(), true),
         _ => bail!("Usage: `/logout <provider> confirm`. Nothing was removed."),
     };
+    if crate::rayu::is_rayu_api_key_alias(name) {
+        if !confirmed {
+            return Ok((
+                json!({"confirmation_required": true, "provider": "rayu-api", "scope": "runtime host"}),
+                "To remove the saved Rayu API key stored by Rayu on the attached runtime host, run `/logout rayu-api confirm`. Other apps' credentials, Rayu OAuth sessions, and externally supplied environment keys are not revoked. No credential was removed.".into(),
+            ));
+        }
+        let had_saved_api_key = crate::rayu::has_saved_api_key();
+        let mut cleared_api_key = false;
+        let mut errors = Vec::new();
+        match crate::rayu::logout_api_key() {
+            Ok(()) => {
+                if had_saved_api_key {
+                    if crate::rayu::has_saved_api_key() {
+                        errors.push(
+                            "Saved API-key removal failed: RAYU_API_KEY is still present in rayu.env".into(),
+                        );
+                    } else {
+                        cleared_api_key = true;
+                    }
+                }
+            }
+            Err(error) => errors.push(format!("Saved API-key removal failed: {error}")),
+        }
+        crate::auth::AuthStatus::invalidate_cached_status();
+        let data = json!({"provider": "rayu-api", "scope": "runtime host", "removed_oauth_accounts": 0,
+            "saved_api_key_cleared": cleared_api_key, "cleared": errors.is_empty(), "errors": errors, "live_provider_reloaded": false,
+            "external_credentials_revoked": false});
+        let mut message = format!(
+            "Rayu API Key stored credential cleanup: removed 0 Rayu-managed OAuth account(s); saved API key cleared: {cleared_api_key}. Existing provider instances may still hold in-memory credentials until reconnect/reinitialization. External credentials and upstream tokens were not revoked."
+        );
+        if !errors.is_empty() {
+            message.push_str(&format!(
+                "\n\nCleanup was only partially successful:\n{}",
+                errors.join("\n")
+            ));
+        }
+        return Ok((data, message));
+    }
     let provider = resolve_login_provider(name)
         .with_context(|| format!("Unknown provider `{name}`. Nothing was removed."))?;
     let supported = matches!(
@@ -324,28 +405,16 @@ fn logout(args: &[String]) -> Result<(Value, String)> {
             Ok(()) => cleared_api_key = true,
             Err(error) => errors.push(format!("Saved API-key removal failed: {error}")),
         };
-    let has_saved_rayu_api_key = || {
-        let prefix = format!("{}=", crate::rayu::RAYU_API_KEY_ENV);
-        crate::storage::app_config_dir()
-            .ok()
-            .and_then(|dir| std::fs::read_to_string(dir.join("rayu.env")).ok())
-            .is_some_and(|content| {
-                content.lines().any(|line| {
-                    line.trim_start()
-                        .strip_prefix(&prefix)
-                        .is_some_and(|value| !value.trim().is_empty())
-                })
-            })
-    };
     match provider.target {
         LoginProviderTarget::Rayu => {
-            let had_session = crate::rayu::config_dir().join("rayu-auth.json").exists();
-            let had_saved_api_key = has_saved_rayu_api_key();
-            match crate::rayu::logout() {
+            let had_session = crate::rayu::session_path_for(client_product).exists();
+            let had_saved_api_key = crate::rayu::has_saved_api_key();
+            let clears_shared_api_key = client_product == rayucode_core::product::Product::Cli;
+            match crate::rayu::logout_for(client_product) {
                 Ok(()) => {
                     removed_oauth_accounts = usize::from(had_session);
-                    if had_saved_api_key {
-                        if has_saved_rayu_api_key() {
+                    if clears_shared_api_key && had_saved_api_key {
+                        if crate::rayu::has_saved_api_key() {
                             errors.push(
                                 "Saved API-key removal failed: RAYU_API_KEY is still present in rayu.env".into(),
                             );
@@ -465,10 +534,7 @@ fn resolve_overnight_manifest(
     session_id: &str,
     explicit_run_id: Option<&str>,
 ) -> Result<Option<crate::overnight::OvernightManifest>> {
-    if let Some(run_id) = explicit_run_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(run_id) = explicit_run_id.map(str::trim).filter(|s| !s.is_empty()) {
         if run_id.contains('/') || run_id.contains('\\') || run_id == ".." {
             bail!("Invalid overnight run id `{run_id}`");
         }
@@ -521,9 +587,7 @@ fn parse_overnight_launch_args(args: &[String]) -> Result<ParsedOvernightLaunch>
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from);
-            let max_agents = parsed["max_agents"]
-                .as_u64()
-                .map(|n| (n as u8).clamp(1, 8));
+            let max_agents = parsed["max_agents"].as_u64().map(|n| (n as u8).clamp(1, 8));
             return Ok(ParsedOvernightLaunch {
                 duration,
                 mission,
@@ -589,24 +653,22 @@ pub(super) async fn overnight_start_global(
     args: &[String],
 ) -> Result<(Value, String)> {
     let parsed = parse_overnight_launch_args(args)?;
-    let working_dir_str = parsed
-        .working_dir
-        .as_ref()
-        .map(|p| p.display().to_string());
+    let working_dir_str = parsed.working_dir.as_ref().map(|p| p.display().to_string());
     let mut parent_session =
         crate::session::Session::create(working_dir_str, Some("Overnight".to_string()));
     parent_session.save()?;
     let provider = provider_template.fork();
     let registry = crate::tool::Registry::new(provider.clone()).await;
-    let mut launch = crate::overnight::start_overnight_run(crate::overnight::OvernightStartOptions {
-        duration: parsed.duration,
-        mission: parsed.mission,
-        parent_session,
-        provider,
-        registry,
-        working_dir: parsed.working_dir,
-        use_current_session: false,
-    })?;
+    let mut launch =
+        crate::overnight::start_overnight_run(crate::overnight::OvernightStartOptions {
+            duration: parsed.duration,
+            mission: parsed.mission,
+            parent_session,
+            provider,
+            registry,
+            working_dir: parsed.working_dir,
+            use_current_session: false,
+        })?;
     if let Some(max_agents) = parsed.max_agents {
         launch.manifest.max_agents_guidance = max_agents;
         let _ = crate::overnight::save_manifest(&launch.manifest);
@@ -877,9 +939,7 @@ async fn background(session_id: &str, args: &[String]) -> Result<(Value, String)
                         tasks.retain(|t| t.status == BackgroundTaskStatus::Completed)
                     }
                     "failed" => tasks.retain(|t| t.status == BackgroundTaskStatus::Failed),
-                    "superseded" => {
-                        tasks.retain(|t| t.status == BackgroundTaskStatus::Superseded)
-                    }
+                    "superseded" => tasks.retain(|t| t.status == BackgroundTaskStatus::Superseded),
                     other => bail!(
                         "Unknown background list filter `{other}`. Expected all, session, running, completed, failed, or superseded."
                     ),
@@ -1041,8 +1101,7 @@ fn strip_working_dir_flag(
 }
 
 async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, String)> {
-    let (working_dir_owned, clean_args) =
-        strip_working_dir_flag(args, ctx.working_dir.as_deref())?;
+    let (working_dir_owned, clean_args) = strip_working_dir_flag(args, ctx.working_dir.as_deref())?;
     let sub = clean_args.first().map(String::as_str).unwrap_or("list");
     match sub {
         "list" | "status" => {
@@ -1060,10 +1119,7 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
                 std::collections::HashMap::new();
             if let Some(ref pool) = ctx.mcp_pool {
                 for (srv, tool) in pool.all_tools().await {
-                    pool_tools_by_server
-                        .entry(srv)
-                        .or_default()
-                        .push(tool.name);
+                    pool_tools_by_server.entry(srv).or_default().push(tool.name);
                 }
                 let cfg_names: Vec<String> = pool.config().await.servers.keys().cloned().collect();
                 for srv in cfg_names {
@@ -1073,7 +1129,8 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
                 }
             }
             tokio::task::spawn_blocking(move || {
-                let config = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
+                let (config, sources) =
+                    crate::mcp::McpConfig::load_for_dir_with_sources(working_dir_owned.as_deref());
                 let schema_cache = crate::mcp::McpSchemaCache::load();
                 let mut names: Vec<String> = config.servers.keys().cloned().collect();
                 names.sort();
@@ -1132,12 +1189,15 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
                     } else {
                         None
                     };
+                    let source = sources.get(name);
                     servers.push(json!({
                         "id": name,
                         "status": status,
                         "enabled": enabled,
                         "connected": connected,
                         "transport": transport,
+                        "layer": source.map(|s| s.layer).unwrap_or("user"),
+                        "config_path": source.map(|s| s.config_path.display().to_string()),
                         "shared": cfg.shared,
                         "command": if cfg.command.is_empty() { Value::Null } else { json!(cfg.command) },
                         "args": cfg.args,
@@ -1172,18 +1232,19 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
             let id = clean_args
                 .get(1)
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| anyhow::anyhow!("Usage: mcp test <server_id> [--working-dir <path>]"))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Usage: mcp test <server_id> [--working-dir <path>]")
+                })?
                 .clone();
             let id_for_load = id.clone();
-            let server_cfg = tokio::task::spawn_blocking(move || {
-                let config = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
-                config
-                    .servers
-                    .get(&id_for_load)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("MCP server `{id_for_load}` is not configured."))
-            })
-            .await??;
+            let server_cfg =
+                tokio::task::spawn_blocking(move || {
+                    let config = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
+                    config.servers.get(&id_for_load).cloned().ok_or_else(|| {
+                        anyhow::anyhow!("MCP server `{id_for_load}` is not configured.")
+                    })
+                })
+                .await??;
             let mut single = crate::mcp::McpConfig::default();
             single.servers.insert(id.clone(), server_cfg.clone());
             let manager = crate::mcp::McpManager::with_config(single);
@@ -1330,7 +1391,10 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
     }
 }
 
-async fn telegram(args: &[String]) -> Result<(Value, String)> {
+async fn telegram(
+    args: &[String],
+    sessions: Option<&super::SessionAgents>,
+) -> Result<(Value, String)> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
         "status" => {
@@ -1350,14 +1414,38 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                         };
                         let expired = link.expired();
                         let active_account = link.active_account();
-                        let bridge_warning = if !bridge_running {
+                        let effective_bridge_running = bridge_running && active_account && !expired;
+                        let bridge_warning = if !active_account {
                             Some(
-                                "Telegram polling bridge is inactive on this daemon socket. Restart the shared daemon so incoming Telegram messages and QR pairing complete automatically."
+                                "The linked Rayu account is signed out. Sign in with the linked Rayu account to resume Telegram polling."
+                                    .to_string(),
+                            )
+                        } else if expired {
+                            Some(
+                                "Telegram pairing expired. Start a new pairing link to connect."
+                                    .to_string(),
+                            )
+                        } else if !bridge_running {
+                            Some(
+                                "Telegram polling bridge is inactive on this daemon socket. Restart the daemon so incoming Telegram messages and QR pairing complete automatically."
                                     .to_string(),
                             )
                         } else {
                             None
                         };
+                        let (pairing_url, pairing_code, qr_size, qr_path) =
+                            if link.owner.is_none() && !expired {
+                                if let Some(url) = link.pairing_url.clone() {
+                                    let (size, path) = crate::telegram_remote::qr_svg_path(&url)
+                                        .map(|(s, p)| (Some(s), Some(p)))
+                                        .unwrap_or((None, None));
+                                    (Some(url), link.pairing_code.clone(), size, path)
+                                } else {
+                                    (None, None, None, None)
+                                }
+                            } else {
+                                (None, None, None, None)
+                            };
                         json!({
                             "generation": link.generation.to_string(),
                             "linked": link.owner.is_some(),
@@ -1370,10 +1458,14 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                             "owner_chat_id": link.owner,
                             "selected_session": link.selected,
                             "pending_until": link.pending_until,
+                            "pairing_url": pairing_url,
+                            "pairing_code": pairing_code,
+                            "qr_size": qr_size,
+                            "qr_path": qr_path,
                             "auth_path": auth_path,
                             "uninstall_enabled": uninstall_enabled,
                             "pending_approvals_count": pending_count,
-                            "bridge_running": bridge_running,
+                            "bridge_running": effective_bridge_running,
                             "bridge_warning": bridge_warning,
                         })
                     }
@@ -1389,6 +1481,10 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                         "owner_chat_id": null,
                         "selected_session": null,
                         "pending_until": null,
+                        "pairing_url": null,
+                        "pairing_code": null,
+                        "qr_size": null,
+                        "qr_path": null,
                         "auth_path": auth_path,
                         "uninstall_enabled": uninstall_enabled,
                         "pending_approvals_count": pending_count,
@@ -1405,6 +1501,31 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
                 Ok((data, message))
             })
             .await?
+        }
+        "sessions" => {
+            let rows = super::telegram_bridge::eligible_sessions(sessions).await?;
+            let entries: Vec<Value> = rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "id": row.id,
+                        "title": row.title,
+                        "cwd": row.cwd,
+                        "attached": row.attached,
+                        "status": row.status,
+                        "product": row.product,
+                        "started_at": row.started_at,
+                        "updated_at": row.updated_at,
+                    })
+                })
+                .collect();
+            let count = entries.len();
+            let data = json!({
+                "sessions": entries,
+                "count": count,
+            });
+            let message = format!("{count} eligible Telegram session(s).");
+            Ok((data, message))
         }
         "approvals" => {
             tokio::task::spawn_blocking(|| {
@@ -1447,7 +1568,10 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
             };
             let id = id.clone();
             tokio::task::spawn_blocking(move || {
-                crate::safety::telegram::decide(&id, approved, "harness_api", None, None)?;
+                let generation = crate::telegram_remote::load()?
+                    .map(|link| link.generation)
+                    .ok_or_else(|| anyhow::anyhow!("Telegram is not currently linked on this host."))?;
+                crate::safety::telegram::decide(&id, approved, "harness_api", None, Some(generation))?;
                 let data = json!({
                     "id": id,
                     "approved": approved,
@@ -1631,7 +1755,7 @@ async fn telegram(args: &[String]) -> Result<(Value, String)> {
             Ok((data, message))
         }
         other => bail!(
-            "Unknown telegram subcommand `{other}`. Usage: telegram [status|approvals|decide <id> <allow|deny>|uninstall <status|enable|disable>|disconnect [local_only]|link_hosted [replace]|link_botfather <token> [chat_id] [replace]|select_session <session_id>|ping]"
+            "Unknown telegram subcommand `{other}`. Usage: telegram [status|sessions|approvals|decide <id> <allow|deny>|uninstall <status|enable|disable>|disconnect [local_only]|link_hosted [replace]|link_botfather <token> [chat_id] [replace]|select_session <session_id>|ping]"
         ),
     }
 }
@@ -1692,20 +1816,13 @@ fn patch_toml_key_preserving_comments(
 
     for line in &lines {
         let trimmed = line.trim();
-        let header = trimmed
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let header = trimmed.split('#').next().unwrap_or("").trim();
         let is_table_header = header.starts_with('[') && header.ends_with(']');
         if is_table_header {
             if in_target_section && !key_updated {
                 insert_at = Some(out.len());
             }
-            let table_name = header
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim();
+            let table_name = header.trim_start_matches('[').trim_end_matches(']').trim();
             in_target_section = !header.starts_with("[[") && table_name == section;
             if in_target_section {
                 section_found = true;
@@ -1714,20 +1831,21 @@ fn patch_toml_key_preserving_comments(
             continue;
         }
 
-        if in_target_section && !key_updated && !trimmed.starts_with('#') {
-            if let Some((lhs, rhs)) = line.split_once('=')
-                && lhs.trim() == key
-            {
-                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-                let inline_comment = extract_toml_inline_comment(rhs);
-                if let Some(comment) = inline_comment {
-                    out.push(format!("{indent}{key} = {value_literal} {comment}"));
-                } else {
-                    out.push(format!("{indent}{key} = {value_literal}"));
-                }
-                key_updated = true;
-                continue;
+        if in_target_section
+            && !key_updated
+            && !trimmed.starts_with('#')
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == key
+        {
+            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            let inline_comment = extract_toml_inline_comment(rhs);
+            if let Some(comment) = inline_comment {
+                out.push(format!("{indent}{key} = {value_literal} {comment}"));
+            } else {
+                out.push(format!("{indent}{key} = {value_literal}"));
             }
+            key_updated = true;
+            continue;
         }
         out.push((*line).to_string());
     }
@@ -1797,72 +1915,76 @@ async fn features(args: &[String]) -> Result<(Value, String)> {
             if args.len() > 3 {
                 bail!("Usage: features set <key> <val>");
             }
-            let (section, toml_key, applied_val, toml_literal): (&'static str, &'static str, Value, String) =
-                match key.as_str() {
-                    "check_updates" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "check_updates", json!(v), v.to_string())
-                    }
-                    "memory" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "memory", json!(v), v.to_string())
-                    }
-                    "swarm" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "swarm", json!(v), v.to_string())
-                    }
-                    "mermaid" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "mermaid", json!(v), v.to_string())
-                    }
-                    "auto_poke" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "auto_poke", json!(v), v.to_string())
-                    }
-                    "todo_gate_digest" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "todo_gate_digest", json!(v), v.to_string())
-                    }
-                    "todo_gate_diagnostics" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "todo_gate_diagnostics", json!(v), v.to_string())
-                    }
-                    "message_timestamps" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "message_timestamps", json!(v), v.to_string())
-                    }
-                    "persist_memory_injections" => {
-                        let v = parse_bool_flag(val)?;
-                        (
-                            "features",
-                            "persist_memory_injections",
-                            json!(v),
-                            v.to_string(),
-                        )
-                    }
-                    "kv_cache_miss_notices" => {
-                        let v = parse_bool_flag(val)?;
-                        ("features", "kv_cache_miss_notices", json!(v), v.to_string())
-                    }
-                    "update_channel" => {
-                        let Some(channel) = crate::config::UpdateChannel::parse(val) else {
-                            bail!("Invalid update_channel `{val}`. Expected stable, preview, or main.");
-                        };
-                        let s = update_channel_str(channel);
-                        ("features", "update_channel", json!(s), format!("\"{s}\""))
-                    }
-                    "codemode" => {
-                        let v = parse_bool_flag(val)?;
-                        ("tools", "codemode", json!(v), v.to_string())
-                    }
-                    "integration_tools" => {
-                        let v = parse_bool_flag(val)?;
-                        ("sponsors", "enabled", json!(v), v.to_string())
-                    }
-                    other => bail!(
-                        "Unknown feature key `{other}`. Supported: check_updates, memory, swarm, mermaid, auto_poke, todo_gate_digest, todo_gate_diagnostics, message_timestamps, persist_memory_injections, kv_cache_miss_notices, update_channel, codemode, integration_tools"
-                    ),
-                };
+            let (section, toml_key, applied_val, toml_literal): (
+                &'static str,
+                &'static str,
+                Value,
+                String,
+            ) = match key.as_str() {
+                "check_updates" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "check_updates", json!(v), v.to_string())
+                }
+                "memory" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "memory", json!(v), v.to_string())
+                }
+                "swarm" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "swarm", json!(v), v.to_string())
+                }
+                "mermaid" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "mermaid", json!(v), v.to_string())
+                }
+                "auto_poke" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "auto_poke", json!(v), v.to_string())
+                }
+                "todo_gate_digest" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "todo_gate_digest", json!(v), v.to_string())
+                }
+                "todo_gate_diagnostics" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "todo_gate_diagnostics", json!(v), v.to_string())
+                }
+                "message_timestamps" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "message_timestamps", json!(v), v.to_string())
+                }
+                "persist_memory_injections" => {
+                    let v = parse_bool_flag(val)?;
+                    (
+                        "features",
+                        "persist_memory_injections",
+                        json!(v),
+                        v.to_string(),
+                    )
+                }
+                "kv_cache_miss_notices" => {
+                    let v = parse_bool_flag(val)?;
+                    ("features", "kv_cache_miss_notices", json!(v), v.to_string())
+                }
+                "update_channel" => {
+                    let Some(channel) = crate::config::UpdateChannel::parse(val) else {
+                        bail!("Invalid update_channel `{val}`. Expected stable, preview, or main.");
+                    };
+                    let s = update_channel_str(channel);
+                    ("features", "update_channel", json!(s), format!("\"{s}\""))
+                }
+                "codemode" => {
+                    let v = parse_bool_flag(val)?;
+                    ("tools", "codemode", json!(v), v.to_string())
+                }
+                "integration_tools" => {
+                    let v = parse_bool_flag(val)?;
+                    ("sponsors", "enabled", json!(v), v.to_string())
+                }
+                other => bail!(
+                    "Unknown feature key `{other}`. Supported: check_updates, memory, swarm, mermaid, auto_poke, todo_gate_digest, todo_gate_diagnostics, message_timestamps, persist_memory_injections, kv_cache_miss_notices, update_channel, codemode, integration_tools"
+                ),
+            };
             let key_owned = key.clone();
             tokio::task::spawn_blocking(move || {
                 let path = crate::config::Config::path()
@@ -1878,12 +2000,8 @@ async fn features(args: &[String]) -> Result<(Value, String)> {
                         format!("Failed to parse existing config file {}", path.display())
                     })?;
                 }
-                let updated = patch_toml_key_preserving_comments(
-                    &existing,
-                    section,
-                    toml_key,
-                    &toml_literal,
-                );
+                let updated =
+                    patch_toml_key_preserving_comments(&existing, section, toml_key, &toml_literal);
                 toml::from_str::<crate::config::Config>(&updated)
                     .context("Updated config.toml failed validation")?;
                 if let Some(parent) = path.parent() {
@@ -1905,11 +2023,13 @@ async fn features(args: &[String]) -> Result<(Value, String)> {
             })
             .await?
         }
-        other => bail!("Unknown features subcommand `{other}`. Usage: features [status|set <key> <val>]"),
+        other => {
+            bail!("Unknown features subcommand `{other}`. Usage: features [status|set <key> <val>]")
+        }
     }
 }
 
-const LIFECYCLE_HOOKS: [&str; 7] = [
+const LIFECYCLE_HOOKS: [&str; 9] = [
     "pre_tool",
     "post_tool",
     "post_tool_feedback",
@@ -1917,6 +2037,8 @@ const LIFECYCLE_HOOKS: [&str; 7] = [
     "turn_end",
     "session_start",
     "session_end",
+    "session_start_context",
+    "turn_start_context",
 ];
 
 async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, String)> {
@@ -1946,8 +2068,10 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
     };
 
     if matches!(scope, "all" | "auth" | "status") {
+        let product = ctx.client_product;
         let auth_status =
-            tokio::task::spawn_blocking(crate::auth::AuthStatus::check_fast).await?;
+            tokio::task::spawn_blocking(move || crate::auth::AuthStatus::check_fast_for(product))
+                .await?;
         for provider in crate::provider_catalog::auth_status_login_providers() {
             let assessment = auth_status.assessment_for_provider(provider);
             let status = match assessment.state {
@@ -1970,31 +2094,57 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
 
     let check_providers = matches!(scope, "all" | "providers" | "status");
     let working_dir_owned = ctx.working_dir.clone();
-    let (config_result, mcp_summary, hooks) = tokio::task::spawn_blocking(move || {
-        let cfg_res = if check_providers {
-            Some(crate::config::Config::load_strict().map(|_| ()).map_err(|e| e.to_string()))
-        } else {
-            None
-        };
-        let mcp_counts = if check_providers {
-            let mcp_cfg = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
-            let enabled_mcp = mcp_cfg.servers.values().filter(|s| s.is_enabled()).count();
-            Some((mcp_cfg.servers.len(), enabled_mcp))
-        } else {
-            None
-        };
-        let hooks: Vec<Value> = LIFECYCLE_HOOKS
+    let (config_result, mcp_summary, hooks, detected_plugin_hooks) =
+        tokio::task::spawn_blocking(move || {
+            let cfg_res = if check_providers {
+                Some(
+                    crate::config::Config::load_strict()
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                )
+            } else {
+                None
+            };
+            let mcp_counts = if check_providers {
+                let mcp_cfg = crate::mcp::McpConfig::load_for_dir(working_dir_owned.as_deref());
+                let enabled_mcp = mcp_cfg.servers.values().filter(|s| s.is_enabled()).count();
+                Some((mcp_cfg.servers.len(), enabled_mcp))
+            } else {
+                None
+            };
+            let hooks: Vec<Value> = LIFECYCLE_HOOKS
+                .into_iter()
+                .map(|name| {
+                    json!({
+                        "name": name,
+                        "configured": crate::hooks::hook_configured(name),
+                    })
+                })
+                .collect();
+            // Read-only: report hooks that installed skill/plugin packs ship so
+            // the user can opt in. Nothing here executes them.
+            let global = crate::skill::SkillRegistry::shared_snapshot();
+            let effective = crate::skill::SkillRegistry::effective_for_working_dir(
+                &global,
+                working_dir_owned.as_deref(),
+            );
+            let detected: Vec<Value> = crate::hooks::detect_plugin_hooks(
+                &effective.hook_detection_roots(working_dir_owned.as_deref()),
+            )
             .into_iter()
-            .map(|name| {
+            .map(|hook| {
                 json!({
-                    "name": name,
-                    "configured": crate::hooks::hook_configured(name),
+                    "root": hook.root.display().to_string(),
+                    "event": hook.event,
+                    "command": hook.command,
+                    "rayu_key": hook.rayu_key,
+                    "enabled": hook.enabled,
                 })
             })
             .collect();
-        (cfg_res, mcp_counts, hooks)
-    })
-    .await?;
+            (cfg_res, mcp_counts, hooks, detected)
+        })
+        .await?;
 
     if check_providers {
         match config_result {
@@ -2042,17 +2192,50 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
             );
         }
 
-        let configured_hooks = hooks
-            .iter()
-            .filter(|h| h["configured"] == true)
-            .count();
+        let configured_hooks = hooks.iter().filter(|h| h["configured"] == true).count();
         push_check(
             "providers",
             "lifecycle_hooks",
             "Lifecycle Hooks",
             "pass",
-            format!("{configured_hooks}/{} hooks configured", LIFECYCLE_HOOKS.len()),
+            format!(
+                "{configured_hooks}/{} hooks configured",
+                LIFECYCLE_HOOKS.len()
+            ),
         );
+        let pending: Vec<&Value> = detected_plugin_hooks
+            .iter()
+            .filter(|hook| hook["enabled"] != true)
+            .collect();
+        if !pending.is_empty() {
+            let detail = pending
+                .iter()
+                .map(|hook| match hook["rayu_key"].as_str() {
+                    Some(key) => format!(
+                        "{} {} -> add to [hooks] {key}: {}",
+                        hook["root"].as_str().unwrap_or_default(),
+                        hook["event"].as_str().unwrap_or_default(),
+                        hook["command"].as_str().unwrap_or_default()
+                    ),
+                    None => format!(
+                        "{} {} (no rayu equivalent)",
+                        hook["root"].as_str().unwrap_or_default(),
+                        hook["event"].as_str().unwrap_or_default()
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            push_check(
+                "providers",
+                "plugin_hooks",
+                "Plugin Hooks",
+                "warn",
+                format!(
+                    "{} plugin hook(s) detected but not enabled (rayu never runs them automatically): {detail}",
+                    pending.len()
+                ),
+            );
+        }
     }
 
     let data = json!({
@@ -2066,17 +2249,18 @@ async fn doctor(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value,
         "active_provider": ctx.provider_name,
         "active_model": ctx.provider_model,
         "hooks": hooks,
+        "detected_plugin_hooks": detected_plugin_hooks,
     });
-    let message = format!(
-        "Doctor ({scope}): {pass} pass, {warn} warn, {fail} fail."
-    );
+    let message = format!("Doctor ({scope}): {pass} pass, {warn} warn, {fail} fail.");
     Ok((data, message))
 }
 
 async fn session_search(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, String)> {
     use crate::tool::Tool;
     if args.is_empty() {
-        bail!("Usage: session_search <query> [--scope <rayu|claude|codex|cursor|pi|opencode|all>] [--limit <n>]");
+        bail!(
+            "Usage: session_search <query> [--scope <rayu|claude|codex|cursor|pi|opencode|antigravity|all>] [--limit <n>]"
+        );
     }
     let mut scope: Option<String> = None;
     let mut limit: Option<i64> = None;
@@ -2184,6 +2368,8 @@ fn schedule_item_json(item: &crate::ambient::ScheduledItem) -> Value {
         "enabled": item.enabled,
         "last_run_at": item.last_run_at,
         "last_status": item.last_status,
+        "last_session_id": item.last_session_id,
+        "last_error": item.last_error,
         "priority": item.priority,
         "target": item.target,
         "created_by_session": item.created_by_session,
@@ -2263,10 +2449,7 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                             anyhow::anyhow!("`wake_in_minutes` must be a non-negative integer")
                         })?;
                         Some(u32::try_from(raw).map_err(|_| {
-                            anyhow::anyhow!(
-                                "`wake_in_minutes` out of range (max {})",
-                                u32::MAX
-                            )
+                            anyhow::anyhow!("`wake_in_minutes` out of range (max {})", u32::MAX)
                         })?)
                     }
                 };
@@ -2383,29 +2566,36 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                 )
             };
             if wake_in_minutes.is_none() && wake_at.is_none() && recurrence.is_none() {
-                bail!("One of `wake_in_minutes`, `wake_at`, `cron`, or `every_minutes` is required");
+                bail!(
+                    "One of `wake_in_minutes`, `wake_at`, `cron`, or `every_minutes` is required"
+                );
             }
             let session_id = ctx.session_id.clone();
             let working_dir = explicit_working_dir
                 .or_else(|| ctx.working_dir.as_ref().map(|p| p.display().to_string()));
             let target = match target_str.as_deref() {
                 Some("ambient") => ScheduleTarget::Ambient,
+                Some("standalone") => ScheduleTarget::Standalone,
                 Some("spawn") if !session_id.trim().is_empty() => ScheduleTarget::Spawn {
                     parent_session_id: session_id.clone(),
                 },
-                Some("spawn") => ScheduleTarget::Ambient,
+                Some("spawn") => ScheduleTarget::Standalone,
                 Some("resume") if !session_id.trim().is_empty() => ScheduleTarget::Session {
                     session_id: session_id.clone(),
                 },
-                None if session_id.trim().is_empty() => ScheduleTarget::Ambient,
+                None if session_id.trim().is_empty() => ScheduleTarget::Standalone,
                 None => ScheduleTarget::Session {
                     session_id: session_id.clone(),
                 },
                 Some("resume") => {
-                    bail!("`target: resume` requires an attached session; use `ambient` in global scope.")
+                    bail!(
+                        "`target: resume` requires an attached session; use `standalone` or `ambient` in global scope."
+                    )
                 }
                 Some(other) => {
-                    bail!("Invalid schedule target `{other}`. Expected resume, spawn, or ambient.")
+                    bail!(
+                        "Invalid schedule target `{other}`. Expected resume, spawn, standalone, or ambient."
+                    )
                 }
             };
             let request = ScheduleRequest {
@@ -2496,17 +2686,19 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                     "id": item.id,
                     "schedule": formatted,
                 });
-                Ok((data, format!("Queued scheduled task `{}` to run now.", item.id)))
+                Ok((
+                    data,
+                    format!("Queued scheduled task `{}` to run now.", item.id),
+                ))
             })
             .await??;
             nudge_ambient_scheduler();
             Ok(res)
         }
         "update" => {
-            let (Some(id), Some(payload_raw)) = (
-                args.get(1).filter(|s| !s.trim().is_empty()),
-                args.get(2),
-            ) else {
+            let (Some(id), Some(payload_raw)) =
+                (args.get(1).filter(|s| !s.trim().is_empty()), args.get(2))
+            else {
                 bail!("Usage: schedules update <schedule_id> '<json>'");
             };
             let parsed: Value = serde_json::from_str(payload_raw)
@@ -2515,7 +2707,11 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
             let res = tokio::task::spawn_blocking(move || -> Result<(Value, String)> {
                 let mut manager = AmbientManager::new()?;
                 let Some(item) = manager.update_schedule(&id, |item| {
-                    if let Some(title) = parsed["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(title) = parsed["title"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         item.task_description = Some(title.to_string());
                     }
                     if let Some(prompt) = parsed["prompt"]
@@ -2543,13 +2739,18 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                     if let Some(enabled) = parsed["enabled"].as_bool() {
                         item.enabled = enabled;
                     }
-                    if let Some(cron_expr) = parsed["cron"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(cron_expr) = parsed["cron"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         let parsed_cron = crate::ambient::cron::CronSchedule::parse(cron_expr)?;
                         item.recurrence = Some(ScheduleRecurrence::Cron {
                             expr: cron_expr.to_string(),
                         });
                         item.scheduled_for = parsed_cron.next_after(chrono::Utc::now())?;
-                    } else if let Some(every) = parsed.get("every_minutes").and_then(Value::as_u64) {
+                    } else if let Some(every) = parsed.get("every_minutes").and_then(Value::as_u64)
+                    {
                         let mins = u32::try_from(every).map_err(|_| {
                             anyhow::anyhow!("`every_minutes` out of range (max {})", u32::MAX)
                         })?;
@@ -2568,7 +2769,8 @@ async fn schedules(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Val
                         item.recurrence = None;
                     }
                     Ok(())
-                })? else {
+                })?
+                else {
                     bail!("No scheduled task found with id `{id}`");
                 };
                 let formatted = schedule_item_json(&item);
@@ -2630,7 +2832,11 @@ async fn ambient(args: &[String]) -> Result<(Value, String)> {
                 });
                 let message = format!(
                     "Ambient mode: {} (scheduled: {}, pending approvals: {}).",
-                    if config.ambient.enabled { "enabled" } else { "disabled" },
+                    if config.ambient.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
                     manager.queue().items().len(),
                     pending.len()
                 );
@@ -2726,14 +2932,15 @@ mod tests {
     }
     #[test]
     fn logout_requires_explicit_supported_provider_and_confirmation() {
-        let (data, _) = logout(&[]).unwrap();
+        let product = rayucode_core::product::Product::current();
+        let (data, _) = logout(&[], product).unwrap();
         assert_eq!(data["confirmation_required"], true);
-        let (data, message) = logout(&["openai".into()]).unwrap();
+        let (data, message) = logout(&["openai".into()], product).unwrap();
         assert_eq!(data["confirmation_required"], true);
         assert!(message.contains("No credential was removed"));
-        assert!(logout(&["openai".into(), "yes".into()]).is_err());
-        assert!(logout(&["invalid-provider".into(), "confirm".into()]).is_err());
-        assert!(logout(&["copilot".into(), "confirm".into()]).is_err());
+        assert!(logout(&["openai".into(), "yes".into()], product).is_err());
+        assert!(logout(&["invalid-provider".into(), "confirm".into()], product).is_err());
+        assert!(logout(&["copilot".into(), "confirm".into()], product).is_err());
     }
 
     #[test]
@@ -2801,9 +3008,11 @@ endpoint = \"https://example.invalid\"
 
         let ctx = LockFreeCommandContext {
             session_id: "sess-contract-test".into(),
+            client_product: rayucode_core::product::Product::current(),
             working_dir: Some(home.path().to_path_buf()),
             registry: None,
             mcp_pool: None,
+            sessions: None,
             provider_name: "test".into(),
             provider_model: "test-model".into(),
             provider_context_window: 128_000,
@@ -2846,9 +3055,11 @@ endpoint = \"https://example.invalid\"
         // 2b. schedules create with cron in global scope defaults target to ambient + toggle/run/update/cancel work.
         let global_ctx = LockFreeCommandContext {
             session_id: String::new(),
+            client_product: rayucode_core::product::Product::current(),
             working_dir: Some(home.path().to_path_buf()),
             registry: None,
             mcp_pool: None,
+            sessions: None,
             provider_name: "test".into(),
             provider_model: "test-model".into(),
             provider_context_window: 128_000,
@@ -2866,21 +3077,29 @@ endpoint = \"https://example.invalid\"
             .await
             .unwrap();
         let cron_id = cron_created["id"].as_str().unwrap().to_string();
-        assert_eq!(cron_created["schedule"]["target"]["kind"], "ambient");
-        assert_eq!(cron_created["schedule"]["cron_summary"], "Weekdays at 09:00 UTC");
+        assert_eq!(cron_created["schedule"]["target"]["kind"], "standalone");
+        assert_eq!(
+            cron_created["schedule"]["cron_summary"],
+            "Weekdays at 09:00 UTC"
+        );
         assert_eq!(cron_created["schedule"]["permission_mode"], "auto-edit");
-        let (toggled_off, _) = schedules(&global_ctx, &["toggle".into(), cron_id.clone(), "off".into()])
-            .await
-            .unwrap();
+        let (toggled_off, _) = schedules(
+            &global_ctx,
+            &["toggle".into(), cron_id.clone(), "off".into()],
+        )
+        .await
+        .unwrap();
         assert_eq!(toggled_off["enabled"], false);
         let (triggered, _) = schedules(&global_ctx, &["run".into(), cron_id.clone()])
             .await
             .unwrap();
         assert_eq!(triggered["triggered"], true);
         assert_eq!(triggered["schedule"]["enabled"], true);
-        let (tg_status, _) = telegram(&["status".into()]).await.unwrap();
+        let (tg_status, _) = telegram(&["status".into()], None).await.unwrap();
         assert!(tg_status.get("bridge_running").is_some());
-        let _ = schedules(&global_ctx, &["cancel".into(), cron_id]).await.unwrap();
+        let _ = schedules(&global_ctx, &["cancel".into(), cron_id])
+            .await
+            .unwrap();
 
         // 3. mcp list includes explicit `status` ("disabled" vs "disconnected").
         let mcp_path = home.path().join("mcp.json");
@@ -2905,7 +3124,11 @@ endpoint = \"https://example.invalid\"
         // 4. session_search returns structured `matches` and `results` arrays (not null).
         let (search_data, _) = session_search(
             &ctx,
-            &["distinctive_token_999".into(), "--scope".into(), "rayu".into()],
+            &[
+                "distinctive_token_999".into(),
+                "--scope".into(),
+                "rayu".into(),
+            ],
         )
         .await
         .unwrap();
@@ -2971,7 +3194,8 @@ endpoint = \"https://example.invalid\"
         std::fs::write(&rayu_cache, "{}").unwrap();
         std::fs::write(&other_cache, "{}").unwrap();
 
-        let (prompt_data, prompt_msg) = logout(&["rayu".into()]).unwrap();
+        let product = rayucode_core::product::Product::current();
+        let (prompt_data, prompt_msg) = logout(&["rayu".into()], product).unwrap();
         assert_eq!(prompt_data["confirmation_required"], true);
         assert_eq!(prompt_data["provider"], "rayu");
         assert!(prompt_msg.contains("No credential was removed"));
@@ -2979,9 +3203,11 @@ endpoint = \"https://example.invalid\"
 
         let ctx = LockFreeCommandContext {
             session_id: "sess-rayu-logout".into(),
+            client_product: product,
             working_dir: Some(temp.path().to_path_buf()),
             registry: None,
             mcp_pool: None,
+            sessions: None,
             provider_name: "rayu".into(),
             provider_model: "test-model".into(),
             provider_context_window: 128_000,
@@ -3018,12 +3244,39 @@ endpoint = \"https://example.invalid\"
         assert!(!crate::rayu::has_api_key());
 
         // Second logout when already signed out succeeds cleanly without errors.
-        let (second_data, _) = logout(&["rayu".into(), "confirm".into()]).unwrap();
+        let (second_data, _) = logout(&["rayu".into(), "confirm".into()], product).unwrap();
         assert_eq!(second_data["provider"], "rayu");
         assert_eq!(second_data["cleared"], true);
         assert_eq!(second_data["removed_oauth_accounts"], 0);
         assert_eq!(second_data["saved_api_key_cleared"], false);
         assert_eq!(second_data["errors"].as_array().map(Vec::len), Some(0));
+
+        // `/logout rayu-api` requires confirmation and clears ONLY the saved API key,
+        // leaving a separate OAuth session untouched.
+        crate::rayu::write_session(&session).unwrap();
+        let env_path = crate::rayu::save_api_key("rayu_sk_live_api_only_logout").unwrap();
+        std::fs::write(temp.path().join("rayu-apikey-state.json"), "{}").unwrap();
+
+        let (api_prompt, api_prompt_msg) = logout(&["rayu-api".into()], product).unwrap();
+        assert_eq!(api_prompt["confirmation_required"], true);
+        assert_eq!(api_prompt["provider"], "rayu-api");
+        assert!(api_prompt_msg.contains("/logout rayu-api confirm"));
+        assert!(crate::rayu::has_saved_api_key());
+
+        let (api_cleared, _) = logout(&["rayu-api".into(), "confirm".into()], product).unwrap();
+        assert_eq!(api_cleared["provider"], "rayu-api");
+        assert_eq!(api_cleared["cleared"], true);
+        assert_eq!(api_cleared["removed_oauth_accounts"], 0);
+        assert_eq!(api_cleared["saved_api_key_cleared"], true);
+        assert!(!crate::rayu::has_saved_api_key());
+        assert!(!temp.path().join("rayu-apikey-state.json").exists());
+        assert!(
+            !env_path.exists()
+                || !std::fs::read_to_string(&env_path)
+                    .unwrap()
+                    .contains("RAYU_API_KEY=")
+        );
+        assert!(crate::rayu::has_usable_session());
     }
 
     #[tokio::test]
@@ -3053,7 +3306,7 @@ endpoint = \"https://example.invalid\"
         assert!(qr_path.contains("v1h-"));
 
         // 2. Unconfigured status reports configured=false and auth_path.
-        let (unlinked, _) = telegram(&["status".into()]).await.unwrap();
+        let (unlinked, _) = telegram(&["status".into()], None).await.unwrap();
         assert_eq!(unlinked["linked"], false);
         assert_eq!(unlinked["configured"], false);
         assert!(unlinked["auth_path"].as_str().is_some());
@@ -3070,7 +3323,7 @@ endpoint = \"https://example.invalid\"
         link.pending_until = None;
         assert!(crate::telegram_remote::replace(None, Some(&link)).unwrap());
 
-        let (linked_status, _) = telegram(&["status".into()]).await.unwrap();
+        let (linked_status, _) = telegram(&["status".into()], None).await.unwrap();
         assert_eq!(linked_status["linked"], true);
         assert_eq!(linked_status["configured"], true);
         assert_eq!(linked_status["mode"], "botfather");
@@ -3078,29 +3331,32 @@ endpoint = \"https://example.invalid\"
         assert_eq!(linked_status["owner_chat_id"], 987654321);
         assert_eq!(linked_status["generation"], link.generation.to_string());
 
-        let (selected, _) = telegram(&["select_session".into(), "ses_alpha_42".into()])
+        let (sessions_data, _) = telegram(&["sessions".into()], None).await.unwrap();
+        assert!(sessions_data["sessions"].is_array());
+
+        let (selected, _) = telegram(&["select_session".into(), "ses_alpha_42".into()], None)
             .await
             .unwrap();
         assert_eq!(selected["ok"], true);
         assert_eq!(selected["selected_session"], "ses_alpha_42");
 
-        let (after_select, _) = telegram(&["status".into()]).await.unwrap();
+        let (after_select, _) = telegram(&["status".into()], None).await.unwrap();
         assert_eq!(after_select["selected_session"], "ses_alpha_42");
 
         // Reject invalid session id traversal.
         assert!(
-            telegram(&["select_session".into(), "../bad".into()])
+            telegram(&["select_session".into(), "../bad".into()], None)
                 .await
                 .is_err()
         );
 
         // Local-only disconnect removes local file cleanly without network calls.
-        let (disc, _) = telegram(&["disconnect".into(), "local_only".into()])
+        let (disc, _) = telegram(&["disconnect".into(), "local_only".into()], None)
             .await
             .unwrap();
         assert_eq!(disc["disconnected"], true);
         assert_eq!(disc["local_only"], true);
-        let (final_status, _) = telegram(&["status".into()]).await.unwrap();
+        let (final_status, _) = telegram(&["status".into()], None).await.unwrap();
         assert_eq!(final_status["configured"], false);
         assert_eq!(final_status["linked"], false);
     }

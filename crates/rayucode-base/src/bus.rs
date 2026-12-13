@@ -310,6 +310,10 @@ pub struct SwarmAwaitCompleted {
 pub struct SwarmWorkerReported {
     pub session_id: String,
     pub worker_session_id: String,
+    pub worker_name: Option<String>,
+    pub worker_status: String,
+    pub swarm_id: Option<String>,
+    pub report_body: Option<String>,
     pub notification: String,
 }
 
@@ -450,6 +454,11 @@ pub enum BusEvent {
     UsageReportProgress(rayucode_usage_types::ProviderUsageProgress),
     /// OAuth/login flow completed in the background
     LoginCompleted(LoginCompleted),
+    /// Local credential removal/logout completed and active providers/daemons
+    /// must drop cached auth and model catalogs immediately.
+    AuthInvalidated {
+        provider: Option<String>,
+    },
     /// First-run onboarding finished validating the auto-selected default model.
     OnboardingModelValidated(OnboardingModelValidated),
     /// Local `!cmd` shell command completed from the input line
@@ -488,7 +497,7 @@ pub enum BusEvent {
     ModelsUpdated,
     /// A single route's usage changed. Carries its snapshot so busy agents do
     /// not prevent clients from refreshing cached picker metadata.
-    ModelUsageUpdated(crate::provider::ModelRoute),
+    ModelUsageUpdated(Box<crate::provider::ModelRoute>),
     /// Synchronous provider activation after a login/import has completed, so
     /// the model picker can stop hiding the stale pre-auth catalog.
     AuthCatalogRefreshReady,
@@ -802,6 +811,10 @@ mod tests {
         bus.publish(BusEvent::SwarmWorkerReported(super::SwarmWorkerReported {
             session_id: "root".into(),
             worker_session_id: "worker".into(),
+            worker_name: Some("fox".into()),
+            worker_status: "ready".into(),
+            swarm_id: Some("swarm-1".into()),
+            report_body: Some("ready for next chunk".into()),
             notification: "ready for next chunk".into(),
         }));
         assert!(bus.runtime_delivery_checkpoint().is_none());

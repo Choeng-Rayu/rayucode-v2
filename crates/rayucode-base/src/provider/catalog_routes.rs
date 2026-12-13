@@ -46,9 +46,11 @@ pub fn simplified_model_routes_for_picker(
                     provider: crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
                     api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
                     available: crate::rayu::has_credentials(),
+                    presentation: None,
                     detail: "Rayu hosted models · live catalog".to_string(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
         }
@@ -62,9 +64,11 @@ pub fn simplified_model_routes_for_picker(
                 provider: crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
                 api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
                 available: crate::rayu::has_credentials(),
+                presentation: None,
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
         return dedupe_model_routes(routes);
@@ -79,9 +83,11 @@ pub fn simplified_model_routes_for_picker(
                 provider: crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
                 api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
                 available: crate::rayu::has_credentials(),
+                presentation: None,
                 detail: "Rayu hosted models · live catalog".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
             continue;
         }
@@ -97,6 +103,7 @@ pub fn simplified_model_routes_for_picker(
                     provider: "OpenAI".to_string(),
                     api_method: "openai-api-key".to_string(),
                     available: auth.openai_has_api_key,
+                    presentation: None,
                     detail: if auth.openai_has_api_key {
                         String::new()
                     } else {
@@ -104,6 +111,7 @@ pub fn simplified_model_routes_for_picker(
                     },
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
                 continue;
             }
@@ -113,9 +121,11 @@ pub fn simplified_model_routes_for_picker(
                     provider: "OpenAI".to_string(),
                     api_method: "openai-oauth".to_string(),
                     available: true,
+                    presentation: None,
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
             if auth.openai_has_api_key {
@@ -124,9 +134,11 @@ pub fn simplified_model_routes_for_picker(
                     provider: "OpenAI".to_string(),
                     api_method: "openai-api-key".to_string(),
                     available: true,
+                    presentation: None,
                     detail: String::new(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
             if auth.openai == AuthState::NotConfigured {
@@ -135,9 +147,11 @@ pub fn simplified_model_routes_for_picker(
                     provider: "OpenAI".to_string(),
                     api_method: "openai-oauth".to_string(),
                     available: false,
+                    presentation: None,
                     detail: "no credentials".to_string(),
                     usage: None,
                     cheapness: None,
+                    access: None,
                 });
             }
             continue;
@@ -202,9 +216,11 @@ pub fn simplified_model_routes_for_picker(
             provider,
             api_method,
             available,
+            presentation: None,
             detail,
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -214,9 +230,11 @@ pub fn simplified_model_routes_for_picker(
             provider: current_provider_name.to_string(),
             api_method: "current".to_string(),
             available: true,
+            presentation: None,
             detail: "simplified catalog".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -406,9 +424,11 @@ pub fn append_simplified_anthropic_model_routes(
             provider: "Anthropic".to_string(),
             api_method: if oauth { "claude-oauth" } else { "claude-api" }.to_string(),
             available,
+            presentation: None,
             detail,
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 }
@@ -496,9 +516,11 @@ pub(super) fn multiprovider_model_routes(provider: &MultiProvider) -> Vec<ModelR
             provider: "—".to_string(),
             api_method: "openrouter".to_string(),
             available: false,
+            presentation: None,
             detail: "OPENROUTER_API_KEY not set".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -603,9 +625,11 @@ pub(super) fn append_anthropic_routes(
                     provider: "Anthropic".to_string(),
                     api_method: "claude-api".to_string(),
                     available,
+                    presentation: None,
                     detail,
                     usage: None,
                     cheapness: cheapness_for_route(&model, "Anthropic", "claude-api"),
+                    access: None,
                 });
             }
         }
@@ -813,9 +837,11 @@ fn named_provider_profile_routes(
             provider: profile_name.to_string(),
             api_method: api_method.clone(),
             available: true,
+            presentation: None,
             detail: detail.clone(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
     routes
@@ -851,9 +877,11 @@ fn append_gemini_routes(provider: &MultiProvider, routes: &mut Vec<ModelRoute>) 
                 provider: "Gemini".to_string(),
                 api_method: "code-assist-oauth".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
     }
@@ -873,9 +901,11 @@ fn append_cursor_routes(provider: &MultiProvider, routes: &mut Vec<ModelRoute>) 
                 provider: "Cursor".to_string(),
                 api_method: "cursor".to_string(),
                 available: true,
+                presentation: None,
                 detail: String::new(),
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
     }
@@ -975,9 +1005,11 @@ fn append_openrouter_routes(
                 provider,
                 api_method,
                 available: has_openrouter,
+                presentation: None,
                 detail,
                 usage: None,
                 cheapness: None,
+                access: None,
             });
         }
         // Add per-provider routes from endpoints cache

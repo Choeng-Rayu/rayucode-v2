@@ -182,10 +182,38 @@ fn stop_permission_defaults_to_sessions_spawned_by_requesting_coordinator() {
     let (mut other_owned, _other_rx) = member("worker-other", Some("swarm-1"), "agent");
     other_owned.report_back_to_session_id = Some("other-coord".to_string());
 
-    assert!(swarm_stop_allowed_by_owner("coord", &owned, false));
-    assert!(!swarm_stop_allowed_by_owner("coord", &user_created, false));
-    assert!(!swarm_stop_allowed_by_owner("coord", &other_owned, false));
-    assert!(swarm_stop_allowed_by_owner("coord", &user_created, true));
+    assert!(swarm_stop_allowed_by_owner("coord", &owned, false, true));
+    assert!(!swarm_stop_allowed_by_owner(
+        "coord",
+        &user_created,
+        false,
+        true
+    ));
+    assert!(!swarm_stop_allowed_by_owner(
+        "coord",
+        &other_owned,
+        false,
+        true
+    ));
+    assert!(swarm_stop_allowed_by_owner(
+        "coord",
+        &user_created,
+        true,
+        true
+    ));
+    // Non-root workers cannot bypass ownership checks with force=true (SEC-01).
+    assert!(!swarm_stop_allowed_by_owner(
+        "worker-a",
+        &user_created,
+        true,
+        false
+    ));
+    assert!(!swarm_stop_allowed_by_owner(
+        "worker-a",
+        &other_owned,
+        true,
+        false
+    ));
 }
 
 #[tokio::test]
@@ -961,6 +989,7 @@ async fn session_agent_models_update_and_spawn_while_coordinator_busy() {
     crate::env::set_var("RAYU_HOME", temp.path());
     let agent = test_agent_with_working_dir("routing_busy", "/tmp/coord").await;
     let mut session = crate::session::Session::create_with_id("routing_busy".into(), None, None);
+    session.working_dir = Some(temp.path().to_string_lossy().into_owned());
     session.model = Some("claude-opus-4-6".into());
     session.provider_key = Some("claude-api".into());
     session.route_api_method = Some("claude-api".into());
@@ -1005,6 +1034,7 @@ async fn session_agent_models_update_and_spawn_while_coordinator_busy() {
             "routing_busy",
             "routing-swarm",
             None,
+            false,
             Some(temp.path().to_string_lossy().into_owned()),
             None,
             Some(crate::config::SwarmSpawnMode::Headless),
@@ -1348,6 +1378,112 @@ async fn spawn_admission_lock_serializes_per_swarm_only() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn orchestrator_mode_auto_enrolls_coordinator_into_swarm_when_swarm_disabled() {
+    let coordinator_id = format!("orch-auto-enroll-{}", std::process::id());
+    let (mut coord, _coord_rx) = member(&coordinator_id, None, "agent");
+    coord.swarm_enabled = false;
+    coord.swarm_id = None;
+
+    let swarm_members = Arc::new(RwLock::new(HashMap::from([(
+        coordinator_id.clone(),
+        coord,
+    )])));
+    let swarms_by_id = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_coordinators = Arc::new(RwLock::new(HashMap::new()));
+    let swarm_plans = Arc::new(RwLock::new(HashMap::new()));
+    let (client_event_tx, mut client_event_rx) = mpsc::unbounded_channel();
+
+    // Without Orchestrator mode, a session not in a swarm is refused.
+    let refused = ensure_spawn_coordinator_swarm(
+        1,
+        &coordinator_id,
+        &client_event_tx,
+        &swarm_members,
+        &swarms_by_id,
+        &swarm_coordinators,
+        &swarm_plans,
+        4,
+    )
+    .await;
+    assert!(refused.is_none());
+    assert!(matches!(
+        client_event_rx.recv().await,
+        Some(ServerEvent::Error { message, .. }) if message == "Not in a swarm."
+    ));
+
+    // In Orchestrator mode, the coordinator is auto-enrolled so it can always spawn workers.
+    crate::tool::permission_modes::set_mode(
+        &coordinator_id,
+        crate::protocol::PermissionMode::Orchestrator,
+    );
+    let enrolled = ensure_spawn_coordinator_swarm(
+        2,
+        &coordinator_id,
+        &client_event_tx,
+        &swarm_members,
+        &swarms_by_id,
+        &swarm_coordinators,
+        &swarm_plans,
+        4,
+    )
+    .await;
+    let swarm_id = enrolled.expect("Orchestrator coordinator must auto-enroll into a swarm");
+    assert!(!swarm_id.is_empty());
+    let members = swarm_members.read().await;
+    let updated = members.get(&coordinator_id).expect("coordinator member");
+    assert!(updated.swarm_enabled);
+    assert_eq!(updated.swarm_id.as_deref(), Some(swarm_id.as_str()));
+}
+
+#[test]
+fn validate_agent_spawn_working_dir_confines_to_workspace_and_rejects_escapes() {
+    let _guard = crate::storage::lock_test_env();
+    let temp_home = tempfile::TempDir::new().expect("temp home");
+    crate::env::set_var("RAYU_HOME", temp_home.path());
+
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let nested = workspace.path().join("packages").join("core");
+    std::fs::create_dir_all(&nested).expect("nested dir");
+
+    let outside = tempfile::TempDir::new().expect("outside dir");
+    let coord_str = workspace.path().to_str().expect("utf8");
+
+    let ok =
+        super::validate_agent_spawn_working_dir(nested.to_str().expect("utf8"), Some(coord_str))
+            .expect("subdir inside coordinator workspace must be allowed");
+    assert_eq!(
+        std::path::PathBuf::from(ok),
+        std::fs::canonicalize(&nested).expect("canonical nested")
+    );
+
+    let err_outside = super::validate_agent_spawn_working_dir(
+        outside.path().to_str().expect("utf8"),
+        Some(coord_str),
+    )
+    .expect_err("directory outside coordinator workspace and worktrees must be refused");
+    assert!(
+        err_outside
+            .to_string()
+            .contains("Refusing to spawn worker outside")
+    );
+
+    let err_no_coord =
+        super::validate_agent_spawn_working_dir(outside.path().to_str().expect("utf8"), None)
+            .expect_err("validation must fail closed when coordinator working_dir is absent");
+    assert!(
+        err_no_coord
+            .to_string()
+            .contains("Refusing to spawn worker outside")
+    );
+
+    let err_ctrl = super::validate_agent_spawn_working_dir("/tmp\n/etc", Some(coord_str))
+        .expect_err("control characters must be refused");
+    assert!(err_ctrl.to_string().contains("control characters"));
+
+    crate::env::remove_var("RAYU_HOME");
 }
 
 #[path = "comm_session_effort_tests.rs"]

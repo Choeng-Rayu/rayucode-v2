@@ -1349,3 +1349,114 @@ async fn refused_compaction_keeps_original_messages_issue_2089() {
     assert_eq!(manager.compacted_count(), 0);
     assert_eq!(manager.summary_chars(), 0);
 }
+
+#[tokio::test]
+async fn ensure_context_fits_async_escalates_once_without_blocking_second_wait() {
+    struct StalledProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for StalledProvider {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[crate::message::ToolDefinition],
+            _system: &str,
+            _resume_session_id: Option<&str>,
+        ) -> anyhow::Result<crate::provider::EventStream> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            anyhow::bail!("stalled")
+        }
+
+        fn name(&self) -> &str {
+            "stalled"
+        }
+
+        fn fork(&self) -> Arc<dyn Provider> {
+            Arc::new(StalledProvider)
+        }
+    }
+
+    let messages: Vec<Message> = (0..20)
+        .map(|i| {
+            make_text_message(
+                if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                &format!("msg {i}: {}", "x".repeat(400)),
+            )
+        })
+        .collect();
+
+    let mut manager = CompactionManager::new().with_budget(1_000);
+    manager.seed_restored_messages_with(&messages);
+    manager.update_observed_input_tokens(5_000);
+    // Start a stalled background compaction, then invoke the async critical-threshold wait
+    // with a short wait budget; it must escalate directly after ~40ms rather than falling
+    // through into the synchronous 15s blocking wait.
+    manager
+        .force_compact_with(&messages, Arc::new(StalledProvider))
+        .unwrap();
+    let start = Instant::now();
+    let action = manager
+        .ensure_context_fits_async_with_wait(
+            &messages,
+            Arc::new(StalledProvider),
+            Duration::from_millis(40),
+        )
+        .await;
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(action, CompactionAction::HardCompacted(dropped) if dropped > 0),
+        "expected direct HardCompacted escalation, got {action:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "async escalation must not fall through to the 15s blocking wait (took {elapsed:?})"
+    );
+    assert!(!manager.is_compacting());
+}
+
+#[test]
+fn refresh_after_active_payload_truncation_counts_only_active_suffix_and_clears_observed() {
+    let mut messages: Vec<Message> = (0..12)
+        .map(|i| {
+            make_text_message(
+                if i % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                &"z".repeat(1_000),
+            )
+        })
+        .collect();
+    let mut manager = CompactionManager::new().with_budget(1_000);
+    manager.seed_restored_messages_with(&messages);
+    manager.update_observed_input_tokens(10_000);
+    let dropped = manager.hard_compact_with(&messages).unwrap();
+    assert!(dropped > 0);
+    let compacted = manager.compacted_count();
+
+    // Simulate shrinking an active message after hard-compact + stale observed tokens.
+    manager.update_observed_input_tokens(9_999);
+    for msg in &mut messages[compacted..] {
+        msg.content = vec![ContentBlock::Text {
+            text: "tiny".to_string(),
+            cache_control: None,
+        }];
+    }
+    manager.refresh_after_active_payload_truncation(&messages);
+
+    let effective = manager.effective_token_count_with(&messages);
+    let estimate = manager.token_estimate_with(&messages);
+    assert_eq!(
+        effective, estimate,
+        "stale observed_input_tokens must be cleared so effective equals the recomputed estimate"
+    );
+    assert!(
+        effective < 1_000,
+        "must count only active suffix (plus system overhead/summary), not compacted 1000-char prefix, got {effective}"
+    );
+}

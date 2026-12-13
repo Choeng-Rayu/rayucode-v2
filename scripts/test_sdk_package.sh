@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify the *published* @Choeng-Rayu/rayucode-sdk tarball, not just its source.
+# Verify the *published* @rayu-dev/rayucode-sdk tarball, not just its source.
 #
 # `npm run check` compiles src/ and runs tests against it. A consumer never
 # sees src/: they see whatever `files`, `exports`, `main`, and `types` let out
@@ -53,7 +53,7 @@ fi
 
 echo "== ESM import =="
 node --input-type=module -e '
-import { RayucodeClient, HarnessError, API_VERSION_MAJOR } from "@Choeng-Rayu/rayucode-sdk";
+import { RayucodeClient, HarnessError, API_VERSION_MAJOR } from "@rayu-dev/rayucode-sdk";
 if (typeof RayucodeClient !== "function") throw new Error("RayucodeClient missing");
 if (typeof HarnessError !== "function") throw new Error("HarnessError missing");
 if (API_VERSION_MAJOR !== 1) throw new Error("unexpected protocol version");
@@ -63,9 +63,9 @@ console.log("esm ok");
 if [ -n "$runtime_tarball" ]; then
   echo "== bundled runtime resolution =="
   node --input-type=module -e '
-  import { bundledRayuBinary } from "@Choeng-Rayu/rayucode-sdk";
+  import { bundledRayuBinary } from "@rayu-dev/rayucode-sdk";
   const binary = bundledRayuBinary();
-  if (!binary || !binary.includes("@Choeng-Rayu/rayucode-linux-")) {
+  if (!binary || !binary.includes("@rayu-dev/rayucode-linux-")) {
     throw new Error(`platform runtime was not resolved: ${binary}`);
   }
   console.log(`runtime ok: ${binary}`);
@@ -74,7 +74,7 @@ fi
 
 echo "== CJS require =="
 node --input-type=commonjs -e '
-const sdk = require("@Choeng-Rayu/rayucode-sdk");
+const sdk = require("@rayu-dev/rayucode-sdk");
 if (typeof sdk.RayucodeClient !== "function") throw new Error("RayucodeClient missing under require");
 console.log("cjs ok");
 '
@@ -95,7 +95,7 @@ cat > tsconfig.json <<'JSON'
 }
 JSON
 cat > consumer.ts <<'TS'
-import { RayucodeClient, HarnessError, type TurnResult, type ApiEvent } from "@Choeng-Rayu/rayucode-sdk";
+import { RayucodeClient, HarnessError, type TurnResult, type ApiEvent } from "@rayu-dev/rayucode-sdk";
 
 export async function demo(prompt: string): Promise<TurnResult> {
   const client = await RayucodeClient.connect({ clientName: "package-test/1.0" });
@@ -121,7 +121,7 @@ TS
 # and every field came back `unknown`. That compiles fine inside the repo and
 # only bites consumers, so assert it from a consumer.
 cat > narrowing.ts <<'TS'
-import { isKnownEvent, type AnyApiEvent, type ApiEvent } from "@Choeng-Rayu/rayucode-sdk";
+import { isKnownEvent, type AnyApiEvent, type ApiEvent } from "@rayu-dev/rayucode-sdk";
 
 export function summarize(event: ApiEvent): string {
   switch (event.ev) {
@@ -155,7 +155,7 @@ echo "types ok"
 if command -v rayu >/dev/null 2>&1; then
   echo "== launching a private instance as a consumer would =="
   cat > launch-consumer.mjs <<'JS'
-import { RayucodeClient } from "@Choeng-Rayu/rayucode-sdk";
+import { RayucodeClient } from "@rayu-dev/rayucode-sdk";
 import fs from "node:fs";
 
 // No `binary` option: use the platform npm package, exactly like a consumer.

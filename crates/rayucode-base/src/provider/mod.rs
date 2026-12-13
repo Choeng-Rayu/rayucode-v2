@@ -24,6 +24,7 @@ mod multi_provider;
 pub mod openai;
 pub mod openai_request;
 pub mod openrouter;
+mod openrouter_cache;
 pub mod pricing;
 mod registry;
 mod route_builders;
@@ -181,7 +182,7 @@ pub fn stores_reasoning_content_for_context(provider_name: &str) -> bool {
     }
     matches!(
         provider_name.to_ascii_lowercase().as_str(),
-        "openrouter" | "anthropic" | "openai"
+        "openrouter" | "anthropic" | "openai" | "rayu" | "rayu subscription"
     )
 }
 
@@ -197,8 +198,8 @@ fn openai_compatible_profile_catalog_cache_is_stale(cached_at: u64, now: u64) ->
 pub(crate) fn cached_live_models_for_openai_compatible_profile(
     resolved: &crate::provider_catalog::ResolvedOpenAiCompatibleProfile,
 ) -> Option<(Vec<String>, bool)> {
-    let cache = rayucode_provider_openrouter::load_disk_cache_entry_for_namespace(&resolved.id)?;
-    let cache_is_stale = rayucode_provider_openrouter::current_unix_secs()
+    let cache = openrouter_cache::load_disk_cache_entry_for_namespace(&resolved.id)?;
+    let cache_is_stale = openrouter_cache::current_unix_secs()
         .map(|now| openai_compatible_profile_catalog_cache_is_stale(cache.cached_at, now))
         .unwrap_or(false);
     let source_api_base = cache
@@ -275,9 +276,11 @@ fn direct_openai_compatible_profile_routes(
             provider: provider.clone(),
             api_method: api_method.clone(),
             available: true,
+            presentation: None,
             detail: detail.clone(),
             usage: None,
             cheapness: None,
+            access: None,
         });
     }
 
@@ -293,9 +296,7 @@ fn standard_openrouter_profile_configured() -> bool {
 }
 
 fn configured_standard_openrouter_profile_routes() -> Vec<ModelRoute> {
-    let Some(cache) =
-        rayucode_provider_openrouter::load_disk_cache_entry_for_namespace("openrouter")
-    else {
+    let Some(cache) = openrouter_cache::load_disk_cache_entry_for_namespace("openrouter") else {
         return Vec::new();
     };
 
@@ -412,6 +413,10 @@ pub struct MultiProvider {
     active_openai_compatible_profile: RwLock<Option<String>>,
     /// Stable application session identity, retained across runtime replacement.
     session_id: RwLock<Option<String>>,
+    /// Per-instance Rayu client product (`None` falls back to `Product::current()`).
+    /// Cloned independently across forks so Desktop, VS Code, and CLI stay
+    /// strictly isolated on a shared daemon (`SEC-6`).
+    client_product: RwLock<Option<rayucode_core::product::Product>>,
     active: RwLock<ActiveProvider>,
     /// Notifications generated during provider/account auto-selection.
     /// The TUI should drain and display these on session start.
@@ -438,6 +443,18 @@ pub struct MultiProvider {
 }
 
 impl MultiProvider {
+    fn explicit_client_product(&self) -> Option<rayucode_core::product::Product> {
+        *self
+            .client_product
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn resolved_client_product(&self) -> rayucode_core::product::Product {
+        self.explicit_client_product()
+            .unwrap_or_else(rayucode_core::product::Product::current)
+    }
+
     fn bound_session_id(&self) -> Option<String> {
         self.session_id
             .read()
@@ -1407,10 +1424,14 @@ impl MultiProvider {
     }
 
     fn handle_auth_changed(&self, preserve_existing_openrouter_profile: bool) {
+        let product = self.resolved_client_product();
         crate::logging::auth_event("auth_changed_received", "multi-provider", &[]);
         self.invalidate_routes_memo_globally();
-        crate::auth::AuthStatus::invalidate_cache();
-        if crate::rayu::auth_gate_active() {
+        crate::auth::AuthStatus::invalidate_cache_for(product);
+        if crate::rayu::auth_gate_active_for(product) {
+            if !crate::rayu::has_credentials_for(product) {
+                ProviderRegistry::new(self).remove_compatible_profile(RAYU_PROFILE_ID);
+            }
             return;
         }
         let other_providers_enabled = crate::rayu::other_providers_enabled();
@@ -1579,13 +1600,15 @@ impl MultiProvider {
             registry.install_compatible_profile(GROK_BUILD_PROFILE_ID, grok);
         }
 
-        if crate::rayu::has_credentials() {
+        if crate::rayu::has_credentials_for(product) {
             let mut just_installed_rayu = false;
             if let Some(existing) = registry.compatible_profile(RAYU_PROFILE_ID) {
+                existing.set_client_product(product);
                 existing.on_auth_changed();
             } else if let Some(rayu) =
                 external::instantiate_expected_external_provider(external::RAYU_RUNTIME)
             {
+                rayu.set_client_product(product);
                 crate::logging::info("Hot-initialized Rayu provider after login");
                 registry.install_compatible_profile(RAYU_PROFILE_ID, rayu);
                 just_installed_rayu = true;
@@ -1860,6 +1883,37 @@ impl Provider for MultiProvider {
             .session_id
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session_id.to_owned());
+    }
+
+    fn set_client_product(&self, product: rayucode_core::product::Product) {
+        *self
+            .client_product
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(product);
+        let registry = ProviderRegistry::new(self);
+        if crate::rayu::has_credentials_for(product) {
+            if let Some(existing) = registry.compatible_profile(RAYU_PROFILE_ID) {
+                existing.set_client_product(product);
+            } else if let Some(rayu) =
+                external::instantiate_expected_external_provider(external::RAYU_RUNTIME)
+            {
+                rayu.set_client_product(product);
+                registry.install_compatible_profile(RAYU_PROFILE_ID, rayu);
+                if !crate::rayu::other_providers_enabled()
+                    || !self.provider_is_configured(self.active_provider())
+                {
+                    registry.set_active_compatible_profile(RAYU_PROFILE_ID);
+                    self.set_active_provider(ActiveProvider::OpenRouter);
+                }
+            }
+        } else {
+            registry.remove_compatible_profile(RAYU_PROFILE_ID);
+        }
+        self.invalidate_routes_memo();
+    }
+
+    fn client_product(&self) -> rayucode_core::product::Product {
+        self.resolved_client_product()
     }
 
     fn catalog_sharing_identity(&self) -> Option<String> {
@@ -2240,17 +2294,15 @@ impl Provider for MultiProvider {
             let target_model = if let Some(rest) = requested_model.strip_prefix("rayu:") {
                 rest.trim()
             } else {
-                let has_blocked_prefix = requested_model
-                    .split_once(':')
-                    .is_some_and(|(prefix, _)| {
+                let has_blocked_prefix =
+                    requested_model.split_once(':').is_some_and(|(prefix, _)| {
                         prefix.starts_with("claude-oauth@")
                             || prefix.starts_with("openai-oauth@")
                             || prefix.eq_ignore_ascii_case("grok-build")
                             || prefix.eq_ignore_ascii_case("openai-compatible")
                             || rayucode_provider_metadata::is_known_other_provider_id(prefix)
-                    })
-                    || explicit_model_provider_prefix(requested_model).is_some()
-                    || Self::named_provider_profile_model_prefix(requested_model).is_some();
+                    }) || explicit_model_provider_prefix(requested_model).is_some()
+                        || Self::named_provider_profile_model_prefix(requested_model).is_some();
                 if has_blocked_prefix {
                     anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
                 }
@@ -3168,6 +3220,7 @@ impl Provider for MultiProvider {
             openai_compatible_profiles: RwLock::new(registry.fork_compatible_profiles()),
             active_openai_compatible_profile: RwLock::new(registry.active_compatible_profile_id()),
             session_id: RwLock::new(self.bound_session_id()),
+            client_product: RwLock::new(self.explicit_client_product()),
             active: RwLock::new(active),
             startup_notices: RwLock::new(Vec::new()),
             initial_provider: self.initial_provider,
@@ -3212,7 +3265,10 @@ impl Provider for MultiProvider {
         // in-flight helper work but stale for a brand-new session. Reconstruct the
         // orchestrator so the reloadable config cache and current auth state choose
         // the provider/model again.
-        let mut provider = Self::new_fast();
+        let mut provider = match self.explicit_client_product() {
+            Some(product) => Self::new_fast_for(product),
+            None => Self::new_fast(),
+        };
         // Reconstruction uses the same composition root. Selection, home,
         // reloadable config and auth/catalog revisions remain part of the key.
         provider.catalog_scope = self.catalog_scope;
@@ -3322,7 +3378,15 @@ pub fn cache_ttl_for_provider_model(provider: &str, model: Option<&str>) -> Opti
             300
         }),
         "openrouter" => Some(300),
-        "rayu" | "rayu subscription" => Some(300),
+        "rayu" | "rayu subscription" => Some(
+            if anthropic::is_cache_ttl_1h()
+                && model.is_some_and(|m| m.to_ascii_lowercase().contains("claude"))
+            {
+                60 * 60
+            } else {
+                300
+            },
+        ),
         "gemini" => Some(300),
         "copilot" => None,
         "cursor" => None,
@@ -3344,9 +3408,11 @@ mod bedrock_placeholder_default_tests {
             provider: "AWS Bedrock".to_string(),
             api_method: "bedrock".to_string(),
             available,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }
     }
 
@@ -3380,68 +3446,17 @@ mod bedrock_placeholder_default_tests {
         );
     }
 
-    /// End to end through the real construction path: a cached Bedrock catalog
-    /// on disk must make a freshly built provider start on the newest Claude
-    /// flagship instead of the 2024 placeholder; with no catalog it stays put.
+    /// AWS Bedrock is disconnected in the Rayu-only build: `new_bedrock_provider`
+    /// keeps the stub placeholder, exposes no catalog, and reports no credentials.
     #[test]
-    fn new_bedrock_provider_starts_on_newest_cached_flagship() {
-        let _guard = crate::storage::lock_test_env();
-        let temp = tempfile::tempdir().expect("tempdir");
-        let keys = [
-            "RAYU_HOME",
-            "RAYU_BEDROCK_MODEL",
-            "RAYU_BEDROCK_REGION",
-            "AWS_REGION",
-            "AWS_DEFAULT_REGION",
-        ];
-        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-        for key in &keys[1..] {
-            crate::env::remove_var(key);
-        }
-        crate::env::set_var("RAYU_HOME", temp.path());
-
+    fn new_bedrock_provider_is_disconnected_stub() {
         let fresh = new_bedrock_provider();
         assert_eq!(
             fresh.model(),
-            bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL,
-            "no catalog: keep placeholder rather than guess from the known list"
+            bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL
         );
-
-        let cache = crate::storage::app_config_dir()
-            .expect("config dir")
-            .join("bedrock_models_cache.json");
-        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-        std::fs::write(
-            &cache,
-            serde_json::json!({
-                "models": [
-                    "anthropic.claude-3-5-sonnet-20241022-v2:0",
-                    "anthropic.claude-sonnet-4-20250514-v1:0",
-                    "anthropic.claude-opus-6-v1:0",
-                ],
-                "inference_profiles": [],
-                "region": null,
-                "fetched_at_rfc3339": "2026-10-01T00:00:00Z",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let promoted = new_bedrock_provider().model();
-
-        crate::env::set_var(
-            "RAYU_BEDROCK_MODEL",
-            "anthropic.claude-3-5-haiku-20241022-v1:0",
-        );
-        let pinned = new_bedrock_provider().model();
-
-        for (key, value) in saved {
-            match value {
-                Some(value) => crate::env::set_var(key, value),
-                None => crate::env::remove_var(key),
-            }
-        }
-        assert_eq!(promoted, "anthropic.claude-opus-6-v1:0");
-        assert_eq!(pinned, "anthropic.claude-3-5-haiku-20241022-v1:0");
+        assert!(!fresh.has_catalog());
+        assert!(!bedrock::BedrockProvider::has_credentials());
     }
 
     #[test]

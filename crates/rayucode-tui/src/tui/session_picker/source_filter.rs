@@ -12,10 +12,11 @@ pub(crate) enum SourceFilterGroup {
     Cursor,
     OpenCode,
     Pi,
+    Antigravity,
 }
 
 impl SourceFilterGroup {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::All,
         Self::Rayu,
         Self::Claude,
@@ -23,6 +24,7 @@ impl SourceFilterGroup {
         Self::Cursor,
         Self::OpenCode,
         Self::Pi,
+        Self::Antigravity,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -34,6 +36,7 @@ impl SourceFilterGroup {
             Self::Cursor => "Cursor",
             Self::OpenCode => "OpenCode",
             Self::Pi => "Pi",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -46,6 +49,7 @@ impl SourceFilterGroup {
             Self::Cursor => "▸",
             Self::OpenCode => "O",
             Self::Pi => "π",
+            Self::Antigravity => "△",
         }
     }
 
@@ -58,14 +62,12 @@ impl SourceFilterGroup {
             Self::Cursor => matches!(source, SessionSource::Cursor),
             Self::OpenCode => matches!(source, SessionSource::OpenCode),
             Self::Pi => matches!(source, SessionSource::Pi),
+            Self::Antigravity => matches!(source, SessionSource::Antigravity),
         }
     }
 
     pub(crate) fn index(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|g| *g == self)
-            .unwrap_or(0)
+        Self::ALL.iter().position(|g| *g == self).unwrap_or(0)
     }
 }
 
@@ -95,17 +97,9 @@ fn truncate_display_cells(text: &str, max_cells: usize) -> String {
 }
 
 impl SessionPicker {
-    pub(crate) fn source_filter_counts(&self) -> [(SourceFilterGroup, usize); 7] {
+    pub(crate) fn source_filter_counts(&self) -> [(SourceFilterGroup, usize); 8] {
         let all_refs = self.all_session_refs();
-        let mut counts = [
-            (SourceFilterGroup::All, 0usize),
-            (SourceFilterGroup::Rayu, 0usize),
-            (SourceFilterGroup::Claude, 0usize),
-            (SourceFilterGroup::Codex, 0usize),
-            (SourceFilterGroup::Cursor, 0usize),
-            (SourceFilterGroup::OpenCode, 0usize),
-            (SourceFilterGroup::Pi, 0usize),
-        ];
+        let mut counts = SourceFilterGroup::ALL.map(|group| (group, 0usize));
 
         for session_ref in all_refs {
             let Some(session) = self.session_by_ref(session_ref) else {
@@ -154,7 +148,9 @@ impl SessionPicker {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.source_filter_popup_open = false;
             }
-            KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) || modifiers.is_empty() => {
+            KeyCode::Char('f')
+                if modifiers.contains(KeyModifiers::CONTROL) || modifiers.is_empty() =>
+            {
                 self.source_filter_popup_open = false;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -179,7 +175,10 @@ impl SessionPicker {
         Some(OverlayAction::Continue)
     }
 
-    pub(super) fn handle_source_filter_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+    pub(super) fn handle_source_filter_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+    ) -> bool {
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return false;
         }
@@ -231,7 +230,7 @@ impl SessionPicker {
 
         let counts = self.source_filter_counts();
         let row_count = SourceFilterGroup::ALL.len() as u16;
-        let popup_width = frame_area.width.saturating_sub(4).min(38).max(20);
+        let popup_width = frame_area.width.saturating_sub(4).clamp(20, 38);
         let popup_height = (row_count + 3).min(frame_area.height.saturating_sub(2));
         let area = Rect {
             x: frame_area.x + frame_area.width.saturating_sub(popup_width) / 2,
@@ -373,10 +372,7 @@ mod tests {
         assert!(!picker.source_filter_popup_open);
         assert_eq!(picker.source_filter, SourceFilterGroup::Codex);
         assert_eq!(picker.visible_sessions.len(), 1);
-        assert_eq!(
-            picker.selected_session().map(|s| s.id.as_str()),
-            Some("x1")
-        );
+        assert_eq!(picker.selected_session().map(|s| s.id.as_str()), Some("x1"));
 
         // Render narrow terminal (60x20) with popup open to verify no wrapping and valid hit rect
         picker.toggle_source_filter_popup();

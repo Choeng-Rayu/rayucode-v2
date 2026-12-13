@@ -12,9 +12,11 @@ fn test_favorite_hotkey_does_not_confirm_remote_placeholder_without_matching_fav
             provider: "Some Server".to_string(),
             api_method: "remote-catalog".to_string(),
             available: true,
+            presentation: None,
             detail: "refreshing route details…".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
 
         app.cycle_model_favorite_hotkey();
@@ -41,9 +43,11 @@ fn test_catalog_update_rebuilds_open_model_picker_with_real_routes() {
             provider: "OpenAI".to_string(),
             api_method: "remote-catalog".to_string(),
             available: true,
+            presentation: None,
             detail: "refreshing route details…".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
 
         app.open_model_picker();
@@ -54,9 +58,11 @@ fn test_catalog_update_rebuilds_open_model_picker_with_real_routes() {
             provider: "OpenAI".to_string(),
             api_method: "openai-api".to_string(),
             available: true,
+            presentation: None,
             detail: String::new(),
             usage: None,
             cheapness: None,
+            access: None,
         }];
         app.invalidate_model_picker_cache();
         app.refresh_open_model_picker_after_catalog_update();

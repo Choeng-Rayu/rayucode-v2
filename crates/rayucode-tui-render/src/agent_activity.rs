@@ -1017,7 +1017,10 @@ mod tests {
     fn clamp_line_to_width_never_exceeds_max_cells() {
         let line = Line::from(vec![
             Span::styled("🐝 ", Style::default().fg(rgb(255, 200, 100))),
-            Span::styled("日本語ワーカー", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "日本語ワーカー",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" · "),
             Span::styled("⚠ perm: cargo test --workspace", Style::default()),
         ]);

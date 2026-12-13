@@ -16,7 +16,7 @@ tokio::task_local! {
     static TURN_CLIENT: Option<(String, Arc<QuestionConnection>)>;
 }
 
-pub(crate) fn scope<T>(
+pub fn scope<T>(
     session_id: &str,
     connection: Option<Arc<QuestionConnection>>,
     turn: impl Future<Output = T>,
@@ -40,7 +40,13 @@ fn client(session_id: &str) -> Option<Arc<QuestionConnection>> {
 }
 
 pub(crate) fn available(session_id: &str) -> bool {
-    client(session_id).is_some_and(|connection| !connection.state.lock().unwrap().closed)
+    client(session_id).is_some_and(|connection| {
+        !connection
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    })
 }
 
 #[derive(Default)]
@@ -58,21 +64,21 @@ struct Pending {
 
 /// One live transport owns the question and its response channel. Never
 /// publish questions to the public session bus, replay buffer, or history.
-pub(crate) struct QuestionConnection {
+pub struct QuestionConnection {
     events: mpsc::UnboundedSender<ServerEvent>,
     state: Mutex<ConnectionState>,
 }
 
 impl QuestionConnection {
-    pub(crate) fn new(events: mpsc::UnboundedSender<ServerEvent>) -> Self {
+    pub fn new(events: mpsc::UnboundedSender<ServerEvent>) -> Self {
         Self {
             events,
             state: Mutex::default(),
         }
     }
 
-    pub(crate) fn close(&self) {
-        let mut state = self.state.lock().unwrap();
+    pub fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         if let Some(pending) = state.pending.take() {
             self.notify_closed(pending, QuestionCloseReason::Cancelled);
@@ -96,13 +102,13 @@ impl QuestionConnection {
         });
     }
 
-    pub(crate) fn respond(
+    pub fn respond(
         &self,
         session_id: &str,
         request_id: &str,
         response: QuestionResponse,
     ) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let pending = state
             .pending
             .as_mut()
@@ -121,7 +127,7 @@ impl QuestionConnection {
         let request_id = crate::id::new_id("question");
         let (sender, receiver) = oneshot::channel();
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(
                 !state.closed && !self.events.is_closed(),
                 "Question client disconnected"
@@ -196,7 +202,11 @@ struct QuestionGuard<'a> {
 
 impl Drop for QuestionGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.connection.state.lock().unwrap();
+        let mut state = self
+            .connection
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if state
             .pending
             .as_ref()
@@ -388,8 +398,21 @@ pub(crate) fn definition() -> crate::message::ToolDefinition {
     AskUserQuestionTool.to_definition()
 }
 
+pub(crate) async fn ask_questions(
+    ctx: &ToolContext,
+    questions: &[Question],
+) -> Result<QuestionResponse> {
+    let connection = client(&ctx.session_id)
+        .filter(|_| ctx.execution_mode == ToolExecutionMode::AgentTurn)
+        .context("No interactive client is available for user approval or questions.")?;
+    connection.ask(ctx, questions).await
+}
+
 pub(crate) fn is_question(name: &str) -> bool {
-    super::Registry::resolve_tool_name(name) == ASK_USER_QUESTION
+    matches!(
+        super::Registry::resolve_tool_name(name),
+        ASK_USER_QUESTION | super::exit_plan_mode::EXIT_PLAN_MODE
+    )
 }
 
 #[async_trait]

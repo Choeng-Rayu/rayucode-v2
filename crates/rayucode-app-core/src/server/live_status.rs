@@ -101,8 +101,8 @@ impl OutputTailBuffer {
 
         for overlap in (1..=max_overlap).rev() {
             let start = existing_len - overlap;
-            let prefix_matches = (0..overlap.saturating_sub(1))
-                .all(|i| self.lines[start + i] == incoming[i]);
+            let prefix_matches =
+                (0..overlap.saturating_sub(1)).all(|i| self.lines[start + i] == incoming[i]);
             if !prefix_matches {
                 continue;
             }

@@ -261,6 +261,7 @@ fn request_roundtrip() {
             min_version: 1,
             max_version: 1,
             client: "test/0".into(),
+            product: None,
             supports_user_response: false,
             supports_user_questions: false,
             supports_permissions: false,
@@ -270,6 +271,7 @@ fn request_roundtrip() {
             limit: None,
             include_external: false,
             sources: None,
+            force_refresh: false,
         },
         ApiRequest::ListExternalProjects {
             source: Some("codex_desktop".into()),
@@ -412,7 +414,12 @@ fn rust_sdk_only_frame(variant: &str) -> bool {
 // `sdk/typescript/src/protocol.ts`. Once the TypeScript SDK bumps to minor 16,
 // this exemption automatically disables itself and enforces full parity.
 fn pending_ts_sdk_v1_16_mirror(sdk: &str, variant: &str, field: Option<&str>) -> bool {
-    if sdk.contains("API_VERSION_MINOR = 16") {
+    if sdk.contains("API_VERSION_MINOR = 16")
+        || sdk.contains("API_VERSION_MINOR = 17")
+        || sdk.contains("API_VERSION_MINOR = 18")
+        || sdk.contains("API_VERSION_MINOR = 19")
+        || sdk.contains("API_VERSION_MINOR = 20")
+    {
         return false;
     }
     matches!(
@@ -898,6 +905,7 @@ fn permission_mode_and_permission_frames_wire_shapes_and_aliases() {
             min_version: 1,
             max_version: 1,
             client: "desktop/1".into(),
+            product: None,
             supports_user_response: false,
             supports_user_questions: false,
             supports_permissions: true,
@@ -910,7 +918,7 @@ fn permission_mode_and_permission_frames_wire_shapes_and_aliases() {
         perm_hello
     );
 
-    assert_eq!(API_VERSION_MINOR, 16);
+    assert!(API_VERSION_MINOR >= 17);
 
     let event = ServerFrame::event(ApiEvent::PermissionRequest {
         session_id: "s1".into(),
@@ -922,10 +930,7 @@ fn permission_mode_and_permission_frames_wire_shapes_and_aliases() {
     let wire = serde_json::to_value(&event).unwrap();
     assert_eq!(wire["ev"], "permission_request");
     assert!(wire.get("risk_tier").is_none());
-    assert_eq!(
-        serde_json::from_value::<ServerFrame>(wire).unwrap(),
-        event
-    );
+    assert_eq!(serde_json::from_value::<ServerFrame>(wire).unwrap(), event);
 
     let event_with_risk = ServerFrame::event(ApiEvent::PermissionRequest {
         session_id: "s1".into(),
@@ -1095,11 +1100,13 @@ fn external_sessions_wire_shapes_and_legacy_defaults() {
             limit: None,
             include_external: false,
             sources: None,
+            force_refresh: false,
         }
     );
     let legacy_wire = serde_json::to_value(&legacy_list).unwrap();
     assert!(legacy_wire.get("include_external").is_none());
     assert!(legacy_wire.get("sources").is_none());
+    assert!(legacy_wire.get("force_refresh").is_none());
 
     // Extended ListSessions roundtrips include_external + sources.
     let ext_list = ClientFrame::new(
@@ -1109,6 +1116,7 @@ fn external_sessions_wire_shapes_and_legacy_defaults() {
             limit: Some(50),
             include_external: true,
             sources: Some(vec!["rayu".into(), "claude".into(), "codex".into()]),
+            force_refresh: false,
         },
     );
     let ext_list_wire = serde_json::to_value(&ext_list).unwrap();
@@ -1195,7 +1203,7 @@ fn external_sessions_wire_shapes_and_legacy_defaults() {
 #[test]
 fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
     assert_eq!(API_VERSION_MAJOR, 1);
-    assert_eq!(API_VERSION_MINOR, 16);
+    assert!(API_VERSION_MINOR >= 16);
     assert_eq!(CAPABILITIES_CAPABILITY, "capabilities_v1");
     assert_eq!(CONFIG_CAPABILITY, "config_v1");
     assert_eq!(FRAME_FIDELITY_CAPABILITY, "frame_fidelity_v1");
@@ -1261,7 +1269,12 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
 
     let mut patch = serde_json::Map::new();
     patch.insert("display.emoji".into(), serde_json::json!(false));
-    let patch_cfg = ClientFrame::new(3, ApiRequest::PatchConfig { patch: patch.clone() });
+    let patch_cfg = ClientFrame::new(
+        3,
+        ApiRequest::PatchConfig {
+            patch: patch.clone(),
+        },
+    );
     let raw_patch = serde_json::to_string(&patch_cfg).unwrap();
     assert!(raw_patch.contains(r#""req":"patch_config""#));
     assert_eq!(
@@ -1360,6 +1373,7 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
         provider: "anthropic".into(),
         api_method: "messages".into(),
         available: true,
+        presentation: None,
         detail: "ready".into(),
         usage: None,
         supported_efforts: vec![
@@ -1372,6 +1386,7 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
         ],
         default_effort: Some("medium".into()),
         context_window: Some(200_000),
+        access: None,
     };
     let raw_route = serde_json::to_string(&route).unwrap();
     assert!(raw_route.contains(r#""supported_efforts""#));
@@ -1397,6 +1412,9 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
     let busy = ApiEvent::Error {
         code: ErrorCode::Busy,
         message: "turn in progress".into(),
+        detail_code: None,
+        model_code: None,
+        request_url: None,
     };
     assert!(
         serde_json::to_string(&busy)
@@ -1406,10 +1424,347 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
     let unsupported = ApiEvent::Error {
         code: ErrorCode::Unsupported,
         message: "effort unsupported".into(),
+        detail_code: None,
+        model_code: None,
+        request_url: None,
     };
     assert!(
         serde_json::to_string(&unsupported)
             .unwrap()
             .contains(r#""code":"unsupported""#)
+    );
+}
+
+#[test]
+fn v1_17_product_isolation_capabilities_are_stable() {
+    assert_eq!(API_VERSION_MAJOR, 1);
+    assert!(API_VERSION_MINOR >= 17);
+    assert_eq!(crate::PRODUCT_ISOLATION_CAPABILITY, "product_isolation");
+    assert_eq!(crate::product_capability("desktop"), "product:desktop");
+    assert!(crate::product_capability("vscode").starts_with(crate::PRODUCT_CAPABILITY_PREFIX));
+}
+
+#[test]
+fn v1_18_model_access_governance_contract_is_stable() {
+    assert_eq!(API_VERSION_MAJOR, 1);
+    assert!(API_VERSION_MINOR >= 18);
+    assert_eq!(
+        crate::MODEL_ACCESS_GOVERNANCE_CAPABILITY,
+        "model_access_governance"
+    );
+
+    let legacy_err: ApiEvent = serde_json::from_value(serde_json::json!({
+        "ev": "error",
+        "code": "internal",
+        "message": "plain failure"
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_err,
+        ApiEvent::Error {
+            code: ErrorCode::Internal,
+            message: "plain failure".into(),
+            detail_code: None,
+            model_code: None,
+            request_url: None,
+        }
+    );
+    let legacy_json = serde_json::to_string(&legacy_err).unwrap();
+    assert!(!legacy_json.contains("detail_code"));
+
+    let governed_err = ApiEvent::Error {
+        code: ErrorCode::Internal,
+        message: "Permission required".into(),
+        detail_code: Some("model_access_request_required".into()),
+        model_code: Some("deepseek-4.1-flash-1017-special".into()),
+        request_url: Some(
+            "https://rayucode.com/dashboard/models/request/deepseek-4.1-flash-1017-special".into(),
+        ),
+    };
+    let governed_json = serde_json::to_string(&governed_err).unwrap();
+    assert!(governed_json.contains(r#""detail_code":"model_access_request_required""#));
+    assert!(governed_json.contains(r#""model_code":"deepseek-4.1-flash-1017-special""#));
+
+    let route = ModelRouteInfo {
+        model: "deepseek-4.1-flash-1017-special".into(),
+        provider: "Rayu".into(),
+        api_method: "rayu".into(),
+        available: false,
+        presentation: None,
+        detail: "rayu-hosted".into(),
+        usage: None,
+        supported_efforts: vec![],
+        default_effort: None,
+        context_window: None,
+        access: Some(ModelAccessInfo {
+            access_mode: Some("restricted".into()),
+            access_status: Some("policy_acceptance_required".into()),
+            requires_policy: Some(true),
+            policy_version: Some(1),
+            policy_title: Some("Uncensored Terms".into()),
+            request_url: Some(
+                "https://rayucode.com/dashboard/models/request/deepseek-4.1-flash-1017-special"
+                    .into(),
+            ),
+        }),
+    };
+    let rt: ModelRouteInfo = serde_json::from_str(&serde_json::to_string(&route).unwrap()).unwrap();
+    assert_eq!(rt, route);
+}
+
+#[test]
+fn v1_19_model_route_picker_presentation_is_additive() {
+    assert!(API_VERSION_MINOR >= 19);
+    assert_eq!(
+        crate::MODEL_ROUTE_PRESENTATION_CAPABILITY,
+        "model_route_presentation"
+    );
+    let old = serde_json::json!({
+        "model": "minimax-m4",
+        "provider": "Rayu",
+        "api_method": "rayu",
+        "available": true,
+        "detail": "Credits x3 · rayu-hosted · Mini Max M4 · 1M ctx"
+    });
+    let mut route: ModelRouteInfo = serde_json::from_value(old.clone()).unwrap();
+    assert!(route.presentation.is_none());
+    assert_eq!(serde_json::to_value(&route).unwrap(), old);
+    route.presentation = Some(ModelRoutePresentation {
+        label: "Mini Max M4".into(),
+        detail: "Credits x3 · 1M ctx".into(),
+    });
+    let mut expected = old;
+    expected["presentation"] = serde_json::json!({
+        "label": "Mini Max M4",
+        "detail": "Credits x3 · 1M ctx"
+    });
+    assert_eq!(serde_json::to_value(route).unwrap(), expected);
+}
+
+#[test]
+fn v1_20_history_pagination_and_force_refresh_are_additive() {
+    assert!(API_VERSION_MINOR >= 20);
+    assert_eq!(crate::HISTORY_PAGINATION_CAPABILITY, "history_pagination");
+    assert_eq!(
+        crate::PERSISTENT_CONTROL_STREAM_CAPABILITY,
+        "persistent_control_stream"
+    );
+
+    // Legacy get_history frame without limit/before_index decodes and omits optional fields.
+    let legacy_req: ClientFrame = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "id": 100,
+        "req": "get_history",
+        "session_id": "s1"
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_req.request,
+        ApiRequest::GetHistory {
+            session_id: "s1".into(),
+            limit: None,
+            before_index: None,
+        }
+    );
+    let legacy_req_wire = serde_json::to_value(&legacy_req).unwrap();
+    assert!(legacy_req_wire.get("limit").is_none());
+    assert!(legacy_req_wire.get("before_index").is_none());
+
+    // Paged get_history roundtrips cleanly.
+    let paged_req = ClientFrame::new(
+        101,
+        ApiRequest::GetHistory {
+            session_id: "s1".into(),
+            limit: Some(60),
+            before_index: Some(120),
+        },
+    );
+    let paged_req_wire = serde_json::to_value(&paged_req).unwrap();
+    assert_eq!(paged_req_wire["limit"], 60);
+    assert_eq!(paged_req_wire["before_index"], 120);
+    assert_eq!(
+        serde_json::from_value::<ClientFrame>(paged_req_wire).unwrap(),
+        paged_req
+    );
+
+    // Legacy history event omits has_more / next_before_index / total_messages.
+    let legacy_ev = ServerFrame::reply(
+        100,
+        ApiEvent::History {
+            session_id: "s1".into(),
+            messages: vec![],
+            images: vec![],
+            has_more: false,
+            next_before_index: None,
+            total_messages: None,
+        },
+    );
+    let legacy_ev_wire = serde_json::to_value(&legacy_ev).unwrap();
+    assert!(legacy_ev_wire.get("has_more").is_none());
+    assert!(legacy_ev_wire.get("next_before_index").is_none());
+    assert!(legacy_ev_wire.get("total_messages").is_none());
+
+    // Paged history event roundtrips metadata.
+    let paged_ev = ServerFrame::reply(
+        101,
+        ApiEvent::History {
+            session_id: "s1".into(),
+            messages: vec![],
+            images: vec![],
+            has_more: true,
+            next_before_index: Some(60),
+            total_messages: Some(240),
+        },
+    );
+    let paged_ev_wire = serde_json::to_value(&paged_ev).unwrap();
+    assert_eq!(paged_ev_wire["has_more"], true);
+    assert_eq!(paged_ev_wire["next_before_index"], 60);
+    assert_eq!(paged_ev_wire["total_messages"], 240);
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(paged_ev_wire).unwrap(),
+        paged_ev
+    );
+
+    // ListSessions force_refresh roundtrips cleanly.
+    let force_list = ClientFrame::new(
+        102,
+        ApiRequest::ListSessions {
+            include_archived: false,
+            limit: Some(50),
+            include_external: true,
+            sources: None,
+            force_refresh: true,
+        },
+    );
+    let force_wire = serde_json::to_value(&force_list).unwrap();
+    assert_eq!(force_wire["force_refresh"], true);
+    assert_eq!(
+        serde_json::from_value::<ClientFrame>(force_wire).unwrap(),
+        force_list
+    );
+}
+
+#[test]
+fn shared_engine_v1_21_wire_shapes_and_legacy_compat() {
+    assert!(API_VERSION_MINOR >= 21);
+    assert_eq!(SHARED_DAEMON_CAPABILITY, "shared_daemon_v1");
+    assert_eq!(MULTI_PRODUCT_SESSIONS_CAPABILITY, "multi_product_sessions");
+    assert_eq!(UPGRADE_RUNTIME_CAPABILITY, "upgrade_runtime_v1");
+
+    // Legacy hello omits product and decodes to None.
+    let legacy_hello: ClientFrame = serde_json::from_str(
+        r#"{"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"client":"legacy/1"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        legacy_hello.request,
+        ApiRequest::Hello { product: None, .. }
+    ));
+    assert!(
+        serde_json::to_value(&legacy_hello)
+            .unwrap()
+            .get("product")
+            .is_none()
+    );
+
+    // Modern hello carries product.
+    let product_hello = ClientFrame::new(
+        2,
+        ApiRequest::Hello {
+            min_version: 1,
+            max_version: 1,
+            client: "desktop/1".into(),
+            product: Some("desktop".into()),
+            supports_user_response: false,
+            supports_user_questions: false,
+            supports_permissions: true,
+        },
+    );
+    let hello_wire = serde_json::to_value(&product_hello).unwrap();
+    assert_eq!(hello_wire["product"], "desktop");
+    assert_eq!(
+        serde_json::from_value::<ClientFrame>(hello_wire).unwrap(),
+        product_hello
+    );
+
+    // UpgradeRuntime request & UpgradeRuntimeResult event roundtrip.
+    let upgrade_req = ClientFrame::new(
+        3,
+        ApiRequest::UpgradeRuntime {
+            candidate: "/home/user/.rayu/builds/versions/0.70.0/rayu".into(),
+        },
+    );
+    let upgrade_wire = serde_json::to_value(&upgrade_req).unwrap();
+    assert_eq!(upgrade_wire["req"], "upgrade_runtime");
+    assert_eq!(
+        serde_json::from_value::<ClientFrame>(upgrade_wire).unwrap(),
+        upgrade_req
+    );
+
+    let upgrade_res = ServerFrame::reply(
+        3,
+        ApiEvent::UpgradeRuntimeResult {
+            status: "upgrading".into(),
+            message: "reloading to 0.70.0".into(),
+            version: Some("0.70.0".into()),
+        },
+    );
+    let upgrade_res_wire = serde_json::to_value(&upgrade_res).unwrap();
+    assert_eq!(upgrade_res_wire["ev"], "upgrade_runtime_result");
+    assert_eq!(upgrade_res_wire["status"], "upgrading");
+    assert_eq!(upgrade_res_wire["version"], "0.70.0");
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(upgrade_res_wire).unwrap(),
+        upgrade_res
+    );
+
+    // PeerUserMessage event roundtrip + legacy compat without product.
+    let legacy_peer: ServerFrame = serde_json::from_str(
+        r#"{"v":1,"ev":"peer_user_message","session_id":"s1","content":"hello"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_peer.event,
+        ApiEvent::PeerUserMessage {
+            session_id: "s1".into(),
+            content: "hello".into(),
+            product: None,
+        }
+    );
+    let peer_ev = ServerFrame::event(ApiEvent::PeerUserMessage {
+        session_id: "s1".into(),
+        content: "hello from vscode".into(),
+        product: Some("vscode".into()),
+    });
+    let peer_wire = serde_json::to_value(&peer_ev).unwrap();
+    assert_eq!(peer_wire["ev"], "peer_user_message");
+    assert_eq!(peer_wire["product"], "vscode");
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(peer_wire).unwrap(),
+        peer_ev
+    );
+
+    // SessionInfo active_products is omitted when empty and preserved when populated.
+    let empty_info: SessionInfo = serde_json::from_value(serde_json::json!({
+        "session_id": "s1",
+        "status": "idle"
+    }))
+    .unwrap();
+    assert!(empty_info.active_products.is_empty());
+    let empty_wire = serde_json::to_value(&empty_info).unwrap();
+    assert!(empty_wire.get("active_products").is_none());
+
+    let populated_info = SessionInfo {
+        active_products: vec!["desktop".into(), "vscode".into()],
+        ..empty_info
+    };
+    let pop_wire = serde_json::to_value(&populated_info).unwrap();
+    assert_eq!(
+        pop_wire["active_products"],
+        serde_json::json!(["desktop", "vscode"])
+    );
+    assert_eq!(
+        serde_json::from_value::<SessionInfo>(pop_wire).unwrap(),
+        populated_info
     );
 }

@@ -472,9 +472,11 @@ impl AuthLifecycleDriver {
                 provider: spec.provider_label.to_string(),
                 api_method: format!("openai-compatible:{}", spec.provider_id),
                 available: true,
+                presentation: None,
                 detail: "fixture live-catalog route".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             })
             .collect()
     }
@@ -717,9 +719,11 @@ mod tests {
             provider: "OpenAI".to_string(),
             api_method: "openai".to_string(),
             available: true,
+            presentation: None,
             detail: "stale route".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         }
     }
 
@@ -1086,27 +1090,33 @@ mod tests {
                 provider: "Cerebras".to_string(),
                 api_method: "openai-compatible:other-provider".to_string(),
                 available: true,
+                presentation: None,
                 detail: "wrong namespace".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             ModelRoute {
                 model: "qwen-3-235b-a22b-instruct-2507".to_string(),
                 provider: "Cerebras".to_string(),
                 api_method: "openai-compatible:cerebras".to_string(),
                 available: true,
+                presentation: None,
                 detail: "correct namespace".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
             ModelRoute {
                 model: "llama3.1-8b".to_string(),
                 provider: "Cerebras".to_string(),
                 api_method: "openai-compatible:cerebras".to_string(),
                 available: true,
+                presentation: None,
                 detail: "correct namespace".to_string(),
                 usage: None,
                 cheapness: None,
+                access: None,
             },
         ];
 
@@ -1177,9 +1187,11 @@ mod tests {
             provider: "Cerebras".to_string(),
             api_method: "openai-compatible:cerebras".to_string(),
             available: true,
+            presentation: None,
             detail: "https://api.cerebras.ai/v1".to_string(),
             usage: None,
             cheapness: None,
+            access: None,
         });
         result.catalog_report = validate_catalog_invariants(
             &result.activation,

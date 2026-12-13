@@ -7,7 +7,9 @@ pub(crate) async fn run_login(
     print_auth_url: bool,
     callback_url: Option<String>,
 ) -> Result<()> {
-    super::login::run_rayu_login(no_browser, print_auth_url, callback_url).await
+    super::login::run_rayu_login(no_browser, print_auth_url, callback_url).await?;
+    super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
+    Ok(())
 }
 
 pub(crate) async fn run_status(json: bool) -> Result<()> {
@@ -139,19 +141,52 @@ pub(crate) fn run_manage() -> Result<()> {
 }
 
 pub(crate) async fn run_logout() -> Result<()> {
-    let had_credential = rayu::has_credentials();
+    let had_credential =
+        rayu::has_credentials() || rayu::read_session().is_some() || rayu::has_saved_api_key();
     // Local cleanup is unconditional, including offline and already-expired
     // cases. This is the security boundary the CLI can always enforce.
     rayu::logout().context("Failed to securely clear local Rayu credentials")?;
     crate::auth::AuthStatus::invalidate_cache();
+    super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
 
     if had_credential {
-        println!("Rayu session, API-key state, and cached catalogs were securely cleared.");
+        println!("Rayu session, saved API key, and cached catalogs were securely cleared.");
     } else {
         println!("No local Rayu credential was present. Local account cache is clear.");
     }
-    if rayu::has_api_key() {
+    if rayu::has_env_api_key() {
         println!("Note: RAYU_API_KEY is still set in the environment; unset it to stop using it.");
+    } else if rayu::has_api_key() {
+        println!(
+            "Note: RAYU_API_KEY is still present in read-only ~/.rayu/providers.json; remove it there to stop using it."
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_logout_api_key() -> Result<()> {
+    let had_saved_key = rayu::has_saved_api_key();
+    let has_session = rayu::has_usable_session();
+    rayu::logout_api_key().context("Failed to securely clear saved Rayu API key")?;
+    crate::auth::AuthStatus::invalidate_cache();
+    super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
+
+    if had_saved_key {
+        println!("Cleared saved RAYU_API_KEY and cached Rayu API-key state.");
+    } else {
+        println!("No saved RAYU_API_KEY was found in rayu.env.");
+    }
+    if has_session {
+        println!(
+            "Note: Your Rayu account session is still active. Run `rayu logout` to sign out of it too."
+        );
+    }
+    if rayu::has_env_api_key() {
+        println!("Note: RAYU_API_KEY is still set in the environment; unset it to stop using it.");
+    } else if rayu::has_api_key() {
+        println!(
+            "Note: RAYU_API_KEY is still present in read-only ~/.rayu/providers.json; remove it there to stop using it."
+        );
     }
     Ok(())
 }

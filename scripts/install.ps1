@@ -745,12 +745,37 @@ function Format-RayuExitCode($ExitCode) {
     return [string]$code
 }
 
+function Test-RayuApplicationControlException($Exception, [string]$ExtraText = "") {
+    $walkEx = $Exception
+    while ($walkEx) {
+        if (($walkEx.PSObject.Properties['NativeErrorCode'] -and [int]$walkEx.NativeErrorCode -eq 4551) -or
+            ($walkEx.PSObject.Properties['HResult'] -and [int]$walkEx.HResult -eq -2147020345) -or
+            ($walkEx.Message -match '(?i)Application Control policy|0x800711C7|ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION|\b4551\b')) {
+            return $true
+        }
+        $walkEx = $walkEx.InnerException
+    }
+    if ($ExtraText -and ($ExtraText -match '(?i)Application Control policy|0x800711C7|ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION|\b4551\b')) {
+        return $true
+    }
+    return $false
+}
+
+function Get-RayuSavedLastExitCode {
+    $var = Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction SilentlyContinue
+    if ($null -ne $var -and $null -ne $var.Value) {
+        return $var.Value
+    }
+    return 0
+}
+
 function Invoke-RayuVersionProbe([string]$BinaryPath) {
     $result = [pscustomobject]@{
-        Version      = $null
-        ExitCode     = $null
-        Output       = ""
-        ErrorMessage = $null
+        Version                     = $null
+        ExitCode                    = $null
+        Output                      = ""
+        ErrorMessage                = $null
+        IsApplicationControlBlocked = $false
     }
     if (-not $BinaryPath -or -not (Test-Path -LiteralPath $BinaryPath)) {
         $result.ErrorMessage = "binary file not found"
@@ -758,6 +783,7 @@ function Invoke-RayuVersionProbe([string]$BinaryPath) {
     }
 
     $previousErrorActionPreference = $ErrorActionPreference
+    $previousLastExitCode = Get-RayuSavedLastExitCode
     try {
         # Fresh profiles emit the one-time telemetry notice on stderr. Under
         # Windows PowerShell with ErrorActionPreference=Stop, native stderr is
@@ -776,9 +802,11 @@ function Invoke-RayuVersionProbe([string]$BinaryPath) {
         return $result
     } catch {
         $result.ErrorMessage = $_.Exception.Message
+        $result.IsApplicationControlBlocked = Test-RayuApplicationControlException $_.Exception $result.ErrorMessage
         return $result
     } finally {
         $ErrorActionPreference = $previousErrorActionPreference
+        $global:LASTEXITCODE = $previousLastExitCode
     }
 }
 
@@ -807,6 +835,11 @@ function Assert-RayuBinaryCandidate {
                 "https://aka.ms/vs/17/release/vc_redist.x64.exe"
             }
             Write-Err "Downloaded rayu binary could not start (exit code $formattedExit, missing Windows DLL such as VCRUNTIME140.dll). Install the latest RayuCode release (statically linked) or install the Microsoft Visual C++ Redistributable ($vcRedistUrl)."
+        }
+
+        $combinedDiagnostic = @($probe.ErrorMessage, $probe.Output) -join " "
+        if ($probe.IsApplicationControlBlocked -or ($probe.ExitCode -eq 4551) -or (Test-RayuApplicationControlException $null $combinedDiagnostic)) {
+            Write-Err "Windows Smart App Control (or an enterprise Application Control / WDAC policy) blocked '$BinaryPath' because this release binary is not Authenticode-signed yet. Unblock-File cannot bypass Smart App Control. Options: (1) on a personal Windows 11 PC, review Windows Security -> App & browser control -> Smart App Control; (2) build locally from source with: & ([scriptblock]::Create((irm https://rayucode.com/install.ps1))) -BuildFromSource; or (3) on a managed work PC, ask IT to allow RayuCode."
         }
 
         $details = @()
@@ -1139,6 +1172,7 @@ function Invoke-RayuLegacyMigration([string]$LauncherPath, [string]$InstalledVer
     }
 
     if ($env:RAYU_SKIP_NPM_CHECK -ne "1" -and (Get-Command npm -ErrorAction SilentlyContinue)) {
+        $savedLastExitCode = Get-RayuSavedLastExitCode
         try {
             $npmOut = (& npm ls -g --depth=0 $NpmLegacyPackage 2>$null | Out-String)
             if ($npmOut -match '@rayu-dev/rayu-cli@([^\s]+)') {
@@ -1146,7 +1180,9 @@ function Invoke-RayuLegacyMigration([string]$LauncherPath, [string]$InstalledVer
                 $legacyNpmFound = $true
                 if (-not $legacyVersion) { $legacyVersion = "npm $($Matches[1])" }
             }
-        } catch {}
+        } catch {} finally {
+            $global:LASTEXITCODE = $savedLastExitCode
+        }
     }
 
     if (-not $legacyFound) { return }
@@ -1197,11 +1233,14 @@ function Invoke-RayuLegacyMigration([string]$LauncherPath, [string]$InstalledVer
                 Write-Warn "Running inside npm lifecycle; finish removing the legacy npm package with:"
                 Write-Info "    npm uninstall -g $NpmLegacyPackage"
             } elseif (Get-Command npm -ErrorAction SilentlyContinue) {
+                $savedLastExitCode = Get-RayuSavedLastExitCode
                 try {
                     & npm uninstall -g $NpmLegacyPackage 2>$null | Out-Null
                     Write-Ok "Uninstalled global npm package $NpmLegacyPackage."
                 } catch {
                     Write-Warn "Could not run 'npm uninstall -g $NpmLegacyPackage' automatically."
+                } finally {
+                    $global:LASTEXITCODE = $savedLastExitCode
                 }
             }
         }
@@ -1270,7 +1309,10 @@ $AliasLauncherPath = Join-Path $InstallDir "rayucode.exe"
 
 $Existing = ""
 if (Test-Path $LauncherPath) {
-    try { $Existing = & $LauncherPath --version 2>$null | Select-Object -First 1 } catch {}
+    $savedLastExitCode = Get-RayuSavedLastExitCode
+    try { $Existing = & $LauncherPath --version 2>$null | Select-Object -First 1 } catch {} finally {
+        $global:LASTEXITCODE = $savedLastExitCode
+    }
 }
 
 if ($Existing) {
@@ -1396,6 +1438,7 @@ if ($DownloadMode -eq "tar") {
     $NoticesSource = $SrcDir
 }
 
+Unblock-File -LiteralPath $DestBin -ErrorAction SilentlyContinue
 Assert-RayuBinaryCandidate -BinaryPath $DestBin -ExpectedVersion $Version -Artifact $Artifact | Out-Null
 
 $StableBin = Join-Path $StableDir "rayu.exe"
@@ -1412,10 +1455,13 @@ if ($NoticesSource) {
     # Current standalone builds embed their notices. Older tagged binaries may
     # not support this option, so keep their installer path working.
     $notices = $null
+    $savedLastExitCode = Get-RayuSavedLastExitCode
     try {
         $notices = & $DestBin --licenses 2>$null
         if ($LASTEXITCODE -ne 0) { $notices = $null }
-    } catch {}
+    } catch {} finally {
+        $global:LASTEXITCODE = $savedLastExitCode
+    }
     if ($notices) {
         $noticePath = Join-Path $TempDir "LICENSES.txt"
         $notices | Set-Content -Path $noticePath -Encoding UTF8
@@ -1437,9 +1483,12 @@ Install-RayuLauncher -SourcePath $StableBin -LauncherPath $AliasLauncherPath | O
 # running, so it is safe to call unconditionally. Best-effort: never fail the
 # install over it.
 if ($env:RAYU_SKIP_SERVER_RELOAD -ne "1") {
+    $savedLastExitCode = Get-RayuSavedLastExitCode
     try {
         & $LauncherPath server reload 2>$null | Out-Null
     } catch {
+    } finally {
+        $global:LASTEXITCODE = $savedLastExitCode
     }
 }
 
@@ -1514,6 +1563,7 @@ if (Get-Command rayu -ErrorAction SilentlyContinue) {
     Write-Host ""
     Write-Host "    rayu" -ForegroundColor Green
 }
+$global:LASTEXITCODE = 0
 }
 
 if ($env:RAYU_INSTALL_PS1_IMPORT_ONLY -ne "1") {

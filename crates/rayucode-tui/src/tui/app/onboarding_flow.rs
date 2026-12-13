@@ -771,14 +771,32 @@ impl super::App {
         self.onboarding_import_error = None;
         self.session_picker_overlay = None;
         self.inline_interactive_state = None;
+        let prefer_api_key_option = crate::rayu::relaunch_api_key_issue().is_some()
+            || matches!(
+                self.pending_login,
+                Some(super::PendingLogin::RayuApiKeyValidating)
+                    | Some(super::PendingLogin::ApiKeyProfile { .. })
+            )
+            || reason.is_some_and(|r| {
+                let lower = r.to_ascii_lowercase();
+                lower.contains("api key") || lower.contains("rayu_api_key")
+            });
         if self.onboarding_flow.is_none() && crate::rayu::relaunch_api_key_issue().is_some() {
-            self.onboarding_flow = Some(OnboardingFlow::begin_at_login(None));
-        } else if let Some(flow) = self.onboarding_flow.as_mut()
-            && !matches!(flow.phase, OnboardingPhase::LoginOpenAi { .. })
-        {
-            flow.phase = OnboardingPhase::LoginOpenAi {
-                yes_highlighted: true,
-            };
+            self.onboarding_flow = Some(OnboardingFlow {
+                phase: OnboardingPhase::LoginOpenAi {
+                    yes_highlighted: false,
+                },
+            });
+        } else if let Some(flow) = self.onboarding_flow.as_mut() {
+            if !matches!(flow.phase, OnboardingPhase::LoginOpenAi { .. }) {
+                flow.phase = OnboardingPhase::LoginOpenAi {
+                    yes_highlighted: !prefer_api_key_option,
+                };
+            } else if prefer_api_key_option
+                && let OnboardingPhase::LoginOpenAi { yes_highlighted } = &mut flow.phase
+            {
+                *yes_highlighted = false;
+            }
         }
         let notice = reason
             .map(str::trim)
@@ -852,6 +870,7 @@ impl super::App {
     }
 
     pub(super) fn start_rayu_api_key_login(&mut self) {
+        self.abort_rayu_oauth_login_task();
         let url = format!("{}/dashboard/api-keys", crate::rayu::web_base());
         self.push_display_message(super::DisplayMessage::system(format!(
             "Rayu API Key\n\nGet your key from: {url}\n\nPaste your Rayu API key (rayu_sk_live_...) below, or type /cancel to abort."
@@ -872,6 +891,7 @@ impl super::App {
     }
 
     pub(super) fn complete_rayu_api_key_submission(&mut self, input: String) {
+        self.abort_rayu_oauth_login_task();
         let key = input.trim().to_string();
         if !key.starts_with("rayu_sk_live_") {
             let url = format!("{}/dashboard/api-keys", crate::rayu::web_base());
@@ -893,10 +913,16 @@ impl super::App {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            let (success, message) = match crate::rayu::save_api_key(&key) {
+            let (success, message) = match crate::rayu::activate_api_key(&key) {
                 Ok(path) => {
-                    crate::auth::AuthStatus::invalidate_cache();
-                    (true, format!("Rayu API key saved to {}.", path.display()))
+                    crate::telemetry::record_auth_success("rayu", "api_key");
+                    (
+                        true,
+                        format!(
+                            "Rayu API key saved to {} and activated as the current Rayu credential.",
+                            path.display()
+                        ),
+                    )
                 }
                 Err(err) => (false, format!("Failed to save Rayu API key: {err}")),
             };
@@ -909,9 +935,7 @@ impl super::App {
             ));
             return;
         };
-        self.pending_login = Some(super::PendingLogin::Exchanging {
-            provider: "rayu".to_string(),
-        });
+        self.pending_login = Some(super::PendingLogin::RayuApiKeyValidating);
         self.set_status_notice("Rayu API key: validating...");
         handle.spawn(async move {
             let verdict = crate::rayu::validate_api_key(&key).await;
@@ -924,12 +948,14 @@ impl super::App {
                     .to_string();
                 (false, msg)
             } else {
-                match crate::rayu::save_api_key(&key) {
-                    Ok(path) => {
-                        crate::auth::AuthStatus::invalidate_cache();
-                        crate::telemetry::record_auth_success("rayu", "api_key");
-                        (true, format!("Rayu API key saved to {}.", path.display()))
-                    }
+                match crate::rayu::activate_api_key(&key) {
+                    Ok(path) => (
+                        true,
+                        format!(
+                            "Rayu API key saved to {} and activated as the current Rayu credential.",
+                            path.display()
+                        ),
+                    ),
                     Err(err) => (false, format!("Failed to save Rayu API key: {err}")),
                 }
             };
@@ -979,7 +1005,7 @@ impl super::App {
             self.onboarding_flow = Some(OnboardingFlow::begin_at_login(None));
         }
         self.push_display_message(super::DisplayMessage::system(
-            "Rayu sign-in required first: choose 1 (Sign in with Rayu account) or 2 (Enter Rayu API key), or run /login rayu."
+            "Rayu sign-in required first: choose 1 (Sign in with Rayu account) or 2 (Enter Rayu API key), or run /login rayu or /login rayu-api."
                 .to_string(),
         ));
         self.set_status_notice("Rayu authentication required first (/login rayu)");

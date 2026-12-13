@@ -9,6 +9,7 @@ fn delta_test_messages() -> Vec<crate::protocol::HistoryMessage> {
             content: content.to_string(),
             tool_calls: None,
             tool_data: None,
+            is_engine_internal: false,
         })
         .collect()
 }
@@ -106,6 +107,7 @@ fn recent_history_bounds_seven_thousand_message_bootstrap() {
             content: format!("{index}: {}", "x".repeat(2000)),
             tool_calls: None,
             tool_data: None,
+            is_engine_internal: false,
         })
         .collect();
     let full_bytes = serde_json::to_vec(&messages).unwrap().len();

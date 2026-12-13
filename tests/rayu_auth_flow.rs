@@ -660,7 +660,6 @@ fn cli_binary_enforces_rayu_auth_gate_with_sandboxed_rayu_home_and_allows_opt_ou
     // 2. RAYU_HOME alone does NOT bypass the production auth gate; 3P keys in env don't bypass either.
     for blocked in [
         &["run", "hello"][..],
-        &["--provider", "anthropic-api", "run", "hello"][..],
         &["serve"][..],
         &["server", "start", "--json"][..],
         &["api", "--stdio"][..],
@@ -686,15 +685,27 @@ fn cli_binary_enforces_rayu_auth_gate_with_sandboxed_rayu_home_and_allows_opt_ou
         );
     }
 
-    // 3. Explicit USE_RAYU_OAUTH=false disables the Rayu Auth gate cleanly.
+    // 3. Third-party provider flags are always rejected in this Rayu-only build,
+    //    even if USE_RAYU_OAUTH=false is set.
+    let expected_disabled = rayucode::rayu::other_providers_disabled_message();
+    let third_party = run_cli(
+        &["--provider", "anthropic-api", "run", "hello"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-3p-only")],
+    );
+    assert!(!third_party.status.success());
+    let third_party_stderr = String::from_utf8_lossy(&third_party.stderr);
+    assert!(
+        third_party_stderr.contains(expected_disabled),
+        "Rayu-only build must reject third-party provider cleanly: {third_party_stderr}"
+    );
     let opted_out = run_cli(
         &["--provider", "anthropic-api", "run", "hello"],
         &[("USE_RAYU_OAUTH", "false")],
     );
     let opted_out_stderr = String::from_utf8_lossy(&opted_out.stderr);
     assert!(
-        !opted_out_stderr.contains("Rayu authentication required"),
-        "USE_RAYU_OAUTH=false should bypass the Rayu gate: {opted_out_stderr}"
+        !opted_out.status.success() && opted_out_stderr.contains(expected_disabled),
+        "USE_RAYU_OAUTH=false must not re-enable archived third-party providers: {opted_out_stderr}"
     );
 
     // 4. `rayu login --provider rayu --api-key ... --no-validate --json` persists key into rayu.env (0600).

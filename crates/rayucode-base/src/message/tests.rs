@@ -844,6 +844,30 @@ fn push_reasoning_blocks_anthropic_unsigned_falls_back_to_trace() {
 }
 
 #[test]
+fn push_reasoning_blocks_rayu_signed_replays_and_unsigned_falls_back_to_trace() {
+    for provider in ["rayu", "Rayu", "Rayu Subscription"] {
+        let mut signed = Vec::new();
+        push_reasoning_blocks(&mut signed, provider, "rayu thought", Some("sig-r1"), true);
+        assert_eq!(signed.len(), 1);
+        match &signed[0] {
+            ContentBlock::AnthropicThinking {
+                thinking,
+                signature,
+            } => {
+                assert_eq!(thinking, "rayu thought");
+                assert_eq!(signature, "sig-r1");
+            }
+            other => panic!("expected AnthropicThinking for {provider}, got {other:?}"),
+        }
+
+        let mut unsigned = Vec::new();
+        push_reasoning_blocks(&mut unsigned, provider, "rayu unsigned", None, true);
+        assert_eq!(unsigned.len(), 1);
+        assert!(matches!(unsigned[0], ContentBlock::ReasoningTrace { .. }));
+    }
+}
+
+#[test]
 fn push_reasoning_blocks_openai_keeps_readable_trace() {
     let mut blocks = Vec::new();
     // OpenAI native reasoning is encrypted/unreadable, so a readable trace is
