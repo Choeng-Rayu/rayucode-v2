@@ -123,6 +123,13 @@ pub(crate) fn rows_from_strings(
     rows
 }
 
+fn parse_usize(raw: &str) -> Option<usize> {
+    let Ok(value) = raw.parse::<usize>() else {
+        return None;
+    };
+    Some(value)
+}
+
 /// Read a local anchor file (≤ 512 KiB) once so `edit` / `multiedit` hunks
 /// can resolve 1-based line numbers without repeating disk I/O.
 fn read_anchor_file(file_path: &str, working_dir: Option<&Path>) -> Option<String> {
@@ -134,11 +141,16 @@ fn read_anchor_file(file_path: &str, working_dir: Option<&Path>) -> Option<Strin
     } else {
         candidate.to_path_buf()
     };
-    let meta = std::fs::metadata(&resolved).ok()?;
+    let Ok(meta) = std::fs::metadata(&resolved) else {
+        return None;
+    };
     if !meta.is_file() || meta.len() > MAX_LINE_ANCHOR_FILE_BYTES {
         return None;
     }
-    std::fs::read_to_string(&resolved).ok()
+    let Ok(content) = std::fs::read_to_string(&resolved) else {
+        return None;
+    };
+    Some(content)
 }
 
 /// Resolve the 1-based starting line of `needle` inside pre-loaded file text.
@@ -165,9 +177,9 @@ fn parse_hunk_header_starts(line: &str) -> Option<(usize, usize)> {
     let mut new_start = None;
     for part in coords.split_whitespace() {
         if let Some(old) = part.strip_prefix('-') {
-            old_start = old.split(',').next()?.parse::<usize>().ok();
+            old_start = parse_usize(old.split(',').next()?);
         } else if let Some(new) = part.strip_prefix('+') {
-            new_start = new.split(',').next()?.parse::<usize>().ok();
+            new_start = parse_usize(new.split(',').next()?);
         }
     }
     Some((old_start.unwrap_or(1), new_start.unwrap_or(1)))
@@ -239,7 +251,7 @@ pub(crate) fn rows_from_unified_diff(
             if digits > 0 {
                 let rest = &numbered[digits..];
                 if let Some(code) = rest.strip_prefix("+ ") {
-                    let n = numbered[..digits].parse::<usize>().ok();
+                    let n = parse_usize(&numbered[..digits]);
                     rows.push(StructuredDiffRow {
                         old_line: None,
                         new_line: n,
@@ -250,7 +262,7 @@ pub(crate) fn rows_from_unified_diff(
                     continue;
                 }
                 if let Some(code) = rest.strip_prefix("- ") {
-                    let o = numbered[..digits].parse::<usize>().ok();
+                    let o = parse_usize(&numbered[..digits]);
                     rows.push(StructuredDiffRow {
                         old_line: o,
                         new_line: None,
@@ -399,7 +411,7 @@ pub(crate) fn structured_diff_rows_for_tool(
     content: &str,
     working_dir: Option<&Path>,
 ) -> Vec<StructuredDiffRow> {
-    let default_path = tools_ui::edit_tool_file_path(tool);
+    let default_path = tools_ui::transcript::edit_tool_file_path(tool);
     let kind = tools_ui::edit_render_name(&tool.name, &tool.input);
 
     let rows = match kind {
@@ -535,15 +547,12 @@ pub(crate) fn structured_diff_rows_for_tool(
 /// - individual punctuation / symbol characters
 fn tokenize_for_word_diff(s: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
-    let bytes = s.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        let ch = s[i..].chars().next().unwrap();
+    while let Some(ch) = s[i..].chars().next() {
         let start = i;
         if ch.is_alphanumeric() || ch == '_' {
             i += ch.len_utf8();
-            while i < bytes.len() {
-                let next = s[i..].chars().next().unwrap();
+            while let Some(next) = s[i..].chars().next() {
                 if next.is_alphanumeric() || next == '_' {
                     i += next.len_utf8();
                 } else {
@@ -552,8 +561,7 @@ fn tokenize_for_word_diff(s: &str) -> Vec<&str> {
             }
         } else if ch.is_whitespace() {
             i += ch.len_utf8();
-            while i < bytes.len() {
-                let next = s[i..].chars().next().unwrap();
+            while let Some(next) = s[i..].chars().next() {
                 if next.is_whitespace() {
                     i += next.len_utf8();
                 } else {
@@ -873,824 +881,11 @@ pub(crate) fn style_diff_code_spans(
     apply_diff_styling_to_spans(highlighted, row_bg, word_bg, word_ranges)
 }
 
-/// Split styled spans into display-cell chunks of at most `max_width` cells.
-/// Keeps every output visual row strictly `<= max_width` display cells.
-pub(crate) fn wrap_spans_to_cell_width(
-    spans: &[Span<'static>],
-    max_width: usize,
-) -> Vec<Vec<Span<'static>>> {
-    if max_width == 0 {
-        return vec![Vec::new()];
-    }
-    if spans.is_empty() {
-        return vec![Vec::new()];
-    }
-
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut current: Vec<Span<'static>> = Vec::new();
-    let mut current_width = 0usize;
-
-    for span in spans {
-        let style = span.style;
-        let mut buf = String::new();
-        for ch in span.content.chars() {
-            // Expand tabs cleanly to 4 spaces so cell width is deterministic.
-            if ch == '\t' {
-                for _ in 0..4 {
-                    if current_width + 1 > max_width && current_width > 0 {
-                        if !buf.is_empty() {
-                            current.push(Span::styled(std::mem::take(&mut buf), style));
-                        }
-                        rows.push(std::mem::take(&mut current));
-                        current_width = 0;
-                    }
-                    buf.push(' ');
-                    current_width += 1;
-                }
-                continue;
-            }
-            let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if current_width + ch_w > max_width && current_width > 0 {
-                if !buf.is_empty() {
-                    current.push(Span::styled(std::mem::take(&mut buf), style));
-                }
-                rows.push(std::mem::take(&mut current));
-                current_width = 0;
-            }
-            buf.push(ch);
-            current_width += ch_w;
-        }
-        if !buf.is_empty() {
-            current.push(Span::styled(buf, style));
-        }
-    }
-
-    if !current.is_empty() || rows.is_empty() {
-        rows.push(current);
-    }
-
-    rows
-}
-
-/// Exact number of visual rows `wrap_spans_to_cell_width` will emit for `text`
-/// at `max_width` display cells (expanding `\t` to 4 spaces).
-pub(crate) fn wrapped_cell_row_count(text: &str, max_width: usize) -> usize {
-    if max_width == 0 || text.is_empty() {
-        return 1;
-    }
-    let mut rows = 1usize;
-    let mut current_width = 0usize;
-    for ch in text.chars() {
-        if ch == '\t' {
-            for _ in 0..4 {
-                if current_width + 1 > max_width && current_width > 0 {
-                    rows += 1;
-                    current_width = 0;
-                }
-                current_width += 1;
-            }
-            continue;
-        }
-        let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if current_width + ch_w > max_width && current_width > 0 {
-            rows += 1;
-            current_width = 0;
-        }
-        current_width += ch_w;
-    }
-    rows
-}
-
-fn spans_width(spans: &[Span<'_>]) -> usize {
-    spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum()
-}
-
-/// Pad a span list with background-colored spaces up to `target_width` cells.
-pub(crate) fn pad_spans_with_bg(spans: &mut Vec<Span<'static>>, target_width: usize, bg: Color) {
-    let used = spans_width(spans);
-    if used < target_width {
-        spans.push(Span::styled(
-            " ".repeat(target_width - used),
-            Style::default().bg(bg),
-        ));
-    }
-}
-
-fn expand_span_tabs(spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
-    spans
-        .into_iter()
-        .map(|span| {
-            if span.content.contains('\t') {
-                Span::styled(span.content.replace('\t', "    "), span.style)
-            } else {
-                span
-            }
-        })
-        .collect()
-}
-
-/// Render unified hunk rows (for File Review Overlay and File Changes Card)
-/// with stateful VS Code syntax highlighting, theme row backgrounds, and
-/// word-level diff highlights.
-pub(crate) fn render_hunk_lines(
-    rows: &[StructuredDiffRow],
-    file_ext: Option<&str>,
-    dual_gutter: bool,
-    fill_width: Option<usize>,
-) -> Vec<Line<'static>> {
-    if rows.is_empty() {
-        return Vec::new();
-    }
-
-    let max_line = rows
-        .iter()
-        .filter_map(|r| r.old_line.max(r.new_line))
-        .max()
-        .unwrap_or(1);
-    let num_w = max_line.to_string().len().max(3);
-    let blank_num = " ".repeat(num_w);
-
-    let highlighted = highlight_structured_rows(rows, file_ext);
-    let word_diffs = compute_word_diff_map(rows);
-    let mut out = Vec::with_capacity(rows.len());
-
-    for ((row, hl_spans), word_ranges) in rows.iter().zip(highlighted).zip(word_diffs) {
-        match row.kind {
-            StructuredDiffRowKind::HunkHeader => {
-                out.push(Line::from(Span::styled(
-                    row.content.clone(),
-                    Style::default()
-                        .fg(file_link_color())
-                        .add_modifier(Modifier::BOLD),
-                )));
-            }
-            StructuredDiffRowKind::Context => {
-                let prefix = if dual_gutter {
-                    let o = row
-                        .old_line
-                        .map(|n| format!("{n:>num_w$}"))
-                        .unwrap_or_else(|| blank_num.clone());
-                    let n = row
-                        .new_line
-                        .map(|n| format!("{n:>num_w$}"))
-                        .unwrap_or_else(|| blank_num.clone());
-                    format!("{o} {n} │  ")
-                } else {
-                    "  ".to_string()
-                };
-                let mut spans = vec![Span::styled(prefix, Style::default().fg(dim_color()))];
-                spans.extend(expand_span_tabs(hl_spans));
-                out.push(Line::from(spans));
-            }
-            StructuredDiffRowKind::Add | StructuredDiffRowKind::Del => {
-                let (bg, word_bg, sign_color, prefix) = if row.kind == StructuredDiffRowKind::Add {
-                    let p = if dual_gutter {
-                        let n = row
-                            .new_line
-                            .map(|n| format!("{n:>num_w$}"))
-                            .unwrap_or_else(|| blank_num.clone());
-                        format!("{blank_num} {n} │+ ")
-                    } else {
-                        "+ ".to_string()
-                    };
-                    (diff_added_bg(), diff_added_word_bg(), success_color(), p)
-                } else {
-                    let p = if dual_gutter {
-                        let o = row
-                            .old_line
-                            .map(|n| format!("{n:>num_w$}"))
-                            .unwrap_or_else(|| blank_num.clone());
-                        format!("{o} {blank_num} │- ")
-                    } else {
-                        "- ".to_string()
-                    };
-                    (diff_removed_bg(), diff_removed_word_bg(), error_color(), p)
-                };
-                let gutter_fg = ensure_contrast_on_bg(sign_color, bg, 4.5);
-                let mut spans = vec![Span::styled(
-                    prefix,
-                    Style::default().fg(gutter_fg).bg(bg).bold(),
-                )];
-                spans.extend(expand_span_tabs(apply_diff_styling_to_spans(
-                    hl_spans,
-                    Some(bg),
-                    Some(word_bg),
-                    &word_ranges,
-                )));
-                if let Some(target_w) = fill_width {
-                    pad_spans_with_bg(&mut spans, target_w, bg);
-                }
-                out.push(Line::from(spans));
-            }
-        }
-    }
-
-    out
-}
-
-/// Render a framed inline structured diff card for main chat and `Ctrl+O`.
-///
-/// Emits:
-/// - `  ╭─ <clickable file path> · +A -D`
-/// - Context + Del + Add lines with aligned line numbers, VS Code syntax
-///   colors, full-width theme row backgrounds, word-level diff highlights, and
-///   wrapped continuation rows (`  │    ↪ `) that stay strictly within
-///   `row_width` display cells.
-/// - Clickable `… +N more lines (click to expand · ctrl+o)` or `▾ collapse diff`
-///   row when foldable and `tool_key` is provided.
-/// - `  ╰─`
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_inline_structured_diff(
-    rows: &[StructuredDiffRow],
-    default_file_path: Option<&str>,
-    row_width: usize,
-    indent: &str,
-    fold_limit: Option<usize>,
-    tool_key: Option<&str>,
-    is_expanded: bool,
-) -> RenderedInlineDiff {
-    if rows.is_empty() || row_width < 12 {
-        return RenderedInlineDiff::default();
-    }
-
-    let width = row_width;
-    let border_st = Style::default().fg(border_color());
-    let dim_st = Style::default().fg(dim_color());
-    let add_fg = success_color();
-    let del_fg = error_color();
-
-    let default_ext =
-        default_file_path.and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()));
-
-    let total_rows = rows.len();
-    let (visible_count, hidden_count, hit_safety_cap) = if let Some(limit) = fold_limit {
-        if total_rows > limit + 1 {
-            (limit, total_rows - limit, false)
-        } else {
-            (total_rows, 0, false)
-        }
-    } else if is_expanded && total_rows > MAX_EXPANDED_INLINE_DIFF_LINES {
-        (
-            MAX_EXPANDED_INLINE_DIFF_LINES,
-            total_rows - MAX_EXPANDED_INLINE_DIFF_LINES,
-            true,
-        )
-    } else {
-        (total_rows, 0, false)
-    };
-
-    let visible_rows = &rows[..visible_count];
-
-    // Compute counts per file across ALL rows so header stats are always exact.
-    let total_adds = rows
-        .iter()
-        .filter(|r| r.kind == StructuredDiffRowKind::Add)
-        .count();
-    let total_dels = rows
-        .iter()
-        .filter(|r| r.kind == StructuredDiffRowKind::Del)
-        .count();
-
-    let max_line_num = visible_rows
-        .iter()
-        .filter_map(|r| r.new_line.or(r.old_line))
-        .max()
-        .unwrap_or(1);
-    let has_any_line_num = visible_rows
-        .iter()
-        .any(|r| r.new_line.is_some() || r.old_line.is_some());
-    let num_w = if has_any_line_num {
-        max_line_num.to_string().len().max(2)
-    } else {
-        0
-    };
-
-    let highlighted = highlight_structured_rows(visible_rows, default_ext);
-    let word_diffs = compute_word_diff_map(visible_rows);
-
-    let mut out = RenderedInlineDiff::default();
-
-    // Helper to emit a `╭─ path · +A -D` (or `├─ path`) header with clickable path link.
-    let emit_file_header = |out: &mut RenderedInlineDiff,
-                            corner: &str,
-                            path: &str,
-                            counts: Option<(usize, usize)>,
-                            target_line: Option<usize>| {
-        let line_idx = out.lines.len();
-        let prefix = format!("{indent}{corner}─ ");
-        let prefix_w = UnicodeWidthStr::width(prefix.as_str());
-        let suffix = counts
-            .map(|(a, d)| format!(" · +{a} -{d}"))
-            .unwrap_or_default();
-        let suffix_w = UnicodeWidthStr::width(suffix.as_str());
-        // Drop the `+A -D` stats suffix when the pane is too narrow to keep a
-        // readable filename segment without exceeding `width`.
-        let show_counts = counts.filter(|_| prefix_w + suffix_w + 6 <= width);
-        let used_suffix_w = if show_counts.is_some() { suffix_w } else { 0 };
-        let path_budget = width.saturating_sub(prefix_w + used_suffix_w).max(1);
-        let display_path = left_truncate_path(path, path_budget);
-        let path_w = UnicodeWidthStr::width(display_path.as_str());
-
-        let mut spans = vec![
-            Span::styled(prefix, border_st),
-            Span::styled(
-                display_path,
-                Style::default()
-                    .fg(file_link_color())
-                    .add_modifier(Modifier::UNDERLINED),
-            ),
-        ];
-        if let Some((a, d)) = show_counts {
-            spans.push(Span::styled(" · ", dim_st));
-            spans.push(Span::styled(format!("+{a}"), Style::default().fg(add_fg)));
-            spans.push(Span::styled(" ", dim_st));
-            spans.push(Span::styled(format!("-{d}"), Style::default().fg(del_fg)));
-        }
-
-        out.file_links.push(PreparedFileLink {
-            abs_line: line_idx,
-            col_start: prefix_w,
-            col_width: path_w,
-            path: path.to_string(),
-            line_number: target_line,
-        });
-        out.lines.push(Line::from(spans).left_aligned());
-    };
-
-    // Determine initial header path and first changed line number.
-    let first_path = visible_rows
-        .iter()
-        .find_map(|r| r.file_path.as_deref())
-        .or(default_file_path);
-    let first_changed_line = rows
-        .iter()
-        .find(|r| {
-            matches!(
-                r.kind,
-                StructuredDiffRowKind::Add | StructuredDiffRowKind::Del
-            )
-        })
-        .and_then(|r| r.new_line.or(r.old_line));
-
-    let has_multiple_files = {
-        let mut unique = None;
-        let mut multi = false;
-        for r in rows {
-            if let Some(p) = r.file_path.as_deref() {
-                match unique {
-                    None => unique = Some(p),
-                    Some(prev) if prev != p => {
-                        multi = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        multi
-    };
-
-    if let Some(path) = first_path {
-        let counts = if has_multiple_files {
-            None
-        } else {
-            Some((total_adds, total_dels))
-        };
-        emit_file_header(&mut out, "╭", path, counts, first_changed_line);
-    } else {
-        out.lines.push(
-            Line::from(vec![
-                Span::styled(format!("{indent}╭─ "), border_st),
-                Span::styled(format!("+{total_adds}"), Style::default().fg(add_fg)),
-                Span::styled(" ", dim_st),
-                Span::styled(format!("-{total_dels}"), Style::default().fg(del_fg)),
-            ])
-            .left_aligned(),
-        );
-    }
-
-    let mut active_file = first_path.map(str::to_string);
-
-    // Gutter geometry: `{indent}│ ` + optional `{num:>num_w} ` + `{sign} `
-    let rail_prefix = format!("{indent}│ ");
-    let rail_w = UnicodeWidthStr::width(rail_prefix.as_str());
-    let inner_gutter_w = if num_w > 0 { num_w + 1 + 2 } else { 2 }; // `{num} + ` or `+ `
-    let content_budget = width.saturating_sub(rail_w + inner_gutter_w).max(1);
-
-    for ((row, hl_spans), word_ranges) in visible_rows.iter().zip(highlighted).zip(word_diffs) {
-        // Emit mid-card file divider when a multi-file patch switches files.
-        if let Some(row_path) = row.file_path.as_deref()
-            && active_file.as_deref() != Some(row_path)
-        {
-            emit_file_header(&mut out, "├", row_path, None, row.new_line.or(row.old_line));
-            active_file = Some(row_path.to_string());
-        }
-
-        match row.kind {
-            StructuredDiffRowKind::HunkHeader => {
-                let hdr = right_truncate_cells(&row.content, content_budget);
-                let pad = if num_w > 0 {
-                    format!("{:>num_w$}   ", "·")
-                } else {
-                    "  ".to_string()
-                };
-                out.lines.push(
-                    Line::from(vec![
-                        Span::styled(rail_prefix.clone(), border_st),
-                        Span::styled(pad, dim_st),
-                        Span::styled(hdr, dim_st),
-                    ])
-                    .left_aligned(),
-                );
-            }
-            StructuredDiffRowKind::Context
-            | StructuredDiffRowKind::Add
-            | StructuredDiffRowKind::Del => {
-                let (row_bg, word_bg, sign, sign_fg) = match row.kind {
-                    StructuredDiffRowKind::Add => (
-                        Some(diff_added_bg()),
-                        Some(diff_added_word_bg()),
-                        "+",
-                        add_fg,
-                    ),
-                    StructuredDiffRowKind::Del => (
-                        Some(diff_removed_bg()),
-                        Some(diff_removed_word_bg()),
-                        "-",
-                        del_fg,
-                    ),
-                    StructuredDiffRowKind::Context => (None, None, " ", dim_color()),
-                    StructuredDiffRowKind::HunkHeader => unreachable!(),
-                };
-
-                let styled_code =
-                    apply_diff_styling_to_spans(hl_spans, row_bg, word_bg, &word_ranges);
-                let wrapped = wrap_spans_to_cell_width(&styled_code, content_budget);
-                let line_num = match row.kind {
-                    StructuredDiffRowKind::Del => row.old_line.or(row.new_line),
-                    _ => row.new_line.or(row.old_line),
-                };
-
-                for (wrap_idx, chunk) in wrapped.into_iter().enumerate() {
-                    let mut spans = vec![Span::styled(rail_prefix.clone(), border_st)];
-                    let (num_str, marker) = if wrap_idx == 0 {
-                        let ns = if num_w > 0 {
-                            line_num
-                                .map(|n| format!("{n:>num_w$} "))
-                                .unwrap_or_else(|| " ".repeat(num_w + 1))
-                        } else {
-                            String::new()
-                        };
-                        (ns, format!("{sign} "))
-                    } else {
-                        let ns = if num_w > 0 {
-                            " ".repeat(num_w + 1)
-                        } else {
-                            String::new()
-                        };
-                        (ns, "↪ ".to_string())
-                    };
-
-                    if let Some(bg) = row_bg {
-                        if !num_str.is_empty() {
-                            let safe_num_fg = ensure_contrast_on_bg(dim_color(), bg, 3.2);
-                            spans.push(Span::styled(
-                                num_str,
-                                Style::default().fg(safe_num_fg).bg(bg),
-                            ));
-                        }
-                        let safe_sign_fg = ensure_contrast_on_bg(sign_fg, bg, 4.5);
-                        let mut marker_style = Style::default().fg(safe_sign_fg).bg(bg);
-                        if wrap_idx == 0 {
-                            marker_style = marker_style.bold();
-                        }
-                        spans.push(Span::styled(marker, marker_style));
-                        spans.extend(chunk);
-                        pad_spans_with_bg(&mut spans, width, bg);
-                    } else {
-                        if !num_str.is_empty() {
-                            spans.push(Span::styled(num_str, dim_st));
-                        }
-                        spans.push(Span::styled(marker, dim_st));
-                        spans.extend(chunk);
-                    }
-
-                    out.lines.push(Line::from(spans).left_aligned());
-                }
-            }
-        }
-    }
-
-    // Fold / expand / collapse footer control inside the card rail.
-    let hint_budget = width.saturating_sub(rail_w).max(1);
-    if hidden_count > 0 {
-        let toggle_line = out.lines.len();
-        if hit_safety_cap {
-            let label = right_truncate_cells(
-                &format!("… +{hidden_count} more lines (press ctrl+o for full transcript)"),
-                hint_budget,
-            );
-            out.lines.push(
-                Line::from(vec![
-                    Span::styled(rail_prefix.clone(), border_st),
-                    Span::styled(label, dim_st),
-                ])
-                .left_aligned(),
-            );
-        } else {
-            let prefix_text = format!("… +{hidden_count} more lines ");
-            let action_text = if tool_key.is_some() {
-                "(click to expand · ctrl+o)"
-            } else {
-                "(ctrl+o to expand)"
-            };
-            let full_text =
-                right_truncate_cells(&format!("{prefix_text}{action_text}"), hint_budget);
-            let full_w = UnicodeWidthStr::width(full_text.as_str());
-
-            let mut spans = vec![Span::styled(rail_prefix.clone(), border_st)];
-            if full_text == format!("{prefix_text}{action_text}") {
-                spans.push(Span::styled(prefix_text, dim_st));
-                spans.push(Span::styled(
-                    action_text,
-                    Style::default().fg(theme::accent_color()),
-                ));
-            } else {
-                spans.push(Span::styled(full_text, dim_st));
-            }
-            out.lines.push(Line::from(spans).left_aligned());
-
-            if let Some(key) = tool_key {
-                out.toggle = Some(PreparedToolToggle {
-                    abs_line: toggle_line,
-                    col_start: rail_w,
-                    col_width: full_w,
-                    tool_key: key.to_string(),
-                });
-            }
-        }
-    }
-
-    if is_expanded
-        && total_rows > MAX_INLINE_DIFF_LINES + 1
-        && let Some(key) = tool_key
-    {
-        let toggle_line = out.lines.len();
-        let label = right_truncate_cells("▾ collapse diff", hint_budget);
-        let label_w = UnicodeWidthStr::width(label.as_str());
-        out.lines.push(
-            Line::from(vec![
-                Span::styled(rail_prefix.clone(), border_st),
-                Span::styled(label, Style::default().fg(theme::accent_color())),
-            ])
-            .left_aligned(),
-        );
-        out.toggle = Some(PreparedToolToggle {
-            abs_line: toggle_line,
-            col_start: rail_w,
-            col_width: label_w,
-            tool_key: key.to_string(),
-        });
-    }
-
-    out.lines
-        .push(Line::from(Span::styled(format!("{indent}╰─"), border_st)).left_aligned());
-
-    out
-}
+mod render;
+pub(crate) use render::{
+    pad_spans_with_bg, render_hunk_lines, render_inline_structured_diff, wrap_spans_to_cell_width,
+    wrapped_cell_row_count,
+};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rows_from_strings_preserves_context_and_line_numbers() {
-        let old = "line1\nline2\nold_val\nline4\nline5\n";
-        let new = "line1\nline2\nnew_val\nline4\nline5\n";
-        let rows = rows_from_strings(old, new, 2, Some("src/a.rs"), 10, 10);
-        assert_eq!(rows.len(), 6);
-        assert_eq!(rows[0].kind, StructuredDiffRowKind::Context);
-        assert_eq!(rows[0].old_line, Some(10));
-        assert_eq!(rows[0].new_line, Some(10));
-        assert_eq!(rows[1].kind, StructuredDiffRowKind::Context);
-        assert_eq!(rows[2].kind, StructuredDiffRowKind::Del);
-        assert_eq!(rows[2].old_line, Some(12));
-        assert_eq!(rows[3].kind, StructuredDiffRowKind::Add);
-        assert_eq!(rows[3].new_line, Some(12));
-        assert_eq!(rows[4].kind, StructuredDiffRowKind::Context);
-        assert_eq!(rows[4].new_line, Some(13));
-    }
-
-    #[test]
-    fn word_diff_highlights_localized_token_change_and_skips_full_rewrite() {
-        let (old_r, new_r) = compute_word_diff_ranges(
-            "let count = compute_total(items, false);",
-            "let count = compute_total(items, true);",
-        )
-        .expect("localized change should produce word diff ranges");
-        assert_eq!(old_r.len(), 1);
-        assert_eq!(new_r.len(), 1);
-        assert_eq!(
-            &"let count = compute_total(items, false);"[old_r[0].clone()],
-            "false"
-        );
-        assert_eq!(
-            &"let count = compute_total(items, true);"[new_r[0].clone()],
-            "true"
-        );
-
-        assert!(
-            compute_word_diff_ranges(
-                "fn completely_different_a() { foo(); }",
-                "struct BrandNewThing { bar: usize }",
-            )
-            .is_none(),
-            "full rewrite above 0.45 threshold must skip word-level highlight"
-        );
-    }
-
-    #[test]
-    fn inline_diff_does_not_fold_single_remaining_line() {
-        let new_13 = (1..=13)
-            .map(|i| format!("let v{i} = {i};"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let rows = rows_from_strings("", &new_13, 0, Some("src/demo.rs"), 1, 1);
-        assert_eq!(rows.len(), 13);
-
-        let rendered = render_inline_structured_diff(
-            &rows,
-            Some("src/demo.rs"),
-            80,
-            "  ",
-            Some(MAX_INLINE_DIFF_LINES),
-            Some("tool-1"),
-            false,
-        );
-        assert!(
-            rendered.toggle.is_none(),
-            "13 lines (limit+1) must render all 13 without folding +1 line"
-        );
-        let text: Vec<String> = rendered.lines.iter().map(Line::to_string).collect();
-        assert!(text.iter().any(|l| l.contains("v13")));
-        assert!(!text.iter().any(|l| l.contains("more lines")));
-    }
-
-    #[test]
-    fn inline_diff_folds_above_13_lines_and_respects_row_widths() {
-        let new_20 = (1..=20)
-            .map(|i| format!("pub fn example_{i}(arg: &str) -> usize {{ arg.len() + {i} }}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let rows = rows_from_strings("", &new_20, 0, Some("src/demo.rs"), 1, 1);
-
-        for width in [48usize, 80, 120, 160] {
-            let rendered = render_inline_structured_diff(
-                &rows,
-                Some("src/demo.rs"),
-                width,
-                "  ",
-                Some(MAX_INLINE_DIFF_LINES),
-                Some("tool-2"),
-                false,
-            );
-            assert!(
-                rendered.toggle.is_some(),
-                "width {width} should emit toggle"
-            );
-            assert_eq!(rendered.file_links.len(), 1);
-            assert_eq!(rendered.file_links[0].path, "src/demo.rs");
-
-            for line in &rendered.lines {
-                assert!(
-                    line.width() <= width,
-                    "line exceeded width {width}: got {} cells in {:?}",
-                    line.width(),
-                    line.to_string()
-                );
-            }
-
-            // Added rows should be full-width padded with diff_added_bg.
-            let add_line = &rendered.lines[1];
-            assert_eq!(add_line.width(), width);
-            assert!(
-                add_line
-                    .spans
-                    .iter()
-                    .any(|s| s.style.bg == Some(diff_added_bg())),
-                "added row must carry theme diff_added_bg"
-            );
-        }
-    }
-
-    #[test]
-    fn unified_diff_parser_preserves_context_and_hunk_line_numbers() {
-        let patch = "\
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -10,4 +10,4 @@
- fn keep() {}
--let x = 1;
-+let x = 2;
- fn after() {}
-";
-        let rows = rows_from_unified_diff(patch, None);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].kind, StructuredDiffRowKind::Context);
-        assert_eq!(rows[0].old_line, Some(10));
-        assert_eq!(rows[0].new_line, Some(10));
-        assert_eq!(rows[1].kind, StructuredDiffRowKind::Del);
-        assert_eq!(rows[1].old_line, Some(11));
-        assert_eq!(rows[2].kind, StructuredDiffRowKind::Add);
-        assert_eq!(rows[2].new_line, Some(11));
-        assert_eq!(rows[3].kind, StructuredDiffRowKind::Context);
-        assert_eq!(rows[3].new_line, Some(12));
-    }
-
-    #[test]
-    fn context_line_with_checkmark_colon_is_not_misparsed_as_file_header() {
-        let patch = "\
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -1,3 +1,3 @@
- ✓ ok: keep this context line
--let a = 1;
-+let a = 2;
-";
-        let rows = rows_from_unified_diff(patch, None);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].kind, StructuredDiffRowKind::Context);
-        assert_eq!(rows[0].file_path.as_deref(), Some("src/lib.rs"));
-        assert_eq!(rows[1].file_path.as_deref(), Some("src/lib.rs"));
-    }
-
-    #[test]
-    fn narrow_inline_diff_never_exceeds_row_width_and_handles_blank_lines() {
-        let rows = rows_from_strings(
-            "a\n\nb\n",
-            "a\n\nc\n",
-            1,
-            Some("very/long/dir/file.rs"),
-            1,
-            1,
-        );
-        for width in [16usize, 24, 32] {
-            let rendered = render_inline_structured_diff(
-                &rows,
-                Some("very/long/dir/file.rs"),
-                width,
-                "  ",
-                Some(MAX_INLINE_DIFF_LINES),
-                Some("t"),
-                false,
-            );
-            for line in &rendered.lines {
-                assert!(
-                    line.width() <= width,
-                    "width={width}: line exceeded budget ({} cells): {:?}",
-                    line.width(),
-                    line.to_string()
-                );
-            }
-            // Header must preserve the filename rather than truncating it away.
-            assert!(
-                rendered.lines[0].to_string().contains("file.rs"),
-                "width={width}: header lost filename: {:?}",
-                rendered.lines[0].to_string()
-            );
-        }
-    }
-
-    #[test]
-    fn context_line_starting_with_digits_plus_inside_hunk_stays_context() {
-        let patch = "\
---- a/math.rs
-+++ b/math.rs
-@@ -10,3 +10,3 @@
- 1+ 2
--let x = 3;
-+let x = 4;
-";
-        let rows = rows_from_unified_diff(patch, None);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].kind, StructuredDiffRowKind::Context);
-        assert_eq!(rows[0].old_line, Some(10));
-        assert_eq!(rows[0].new_line, Some(10));
-        assert_eq!(rows[0].content, "1+ 2");
-    }
-
-    #[test]
-    fn render_hunk_lines_expands_tabs_and_pads_exact_width() {
-        let rows = rows_from_strings("\told_call()\n", "\tnew_call()\n", 0, Some("main.go"), 1, 1);
-        let lines = render_hunk_lines(&rows, Some("go"), true, Some(60));
-        assert_eq!(lines.len(), 2);
-        for line in &lines {
-            let text = line.to_string();
-            assert!(!text.contains('\t'), "tab must be expanded: {text:?}");
-            assert_eq!(line.width(), 60, "padded width must match fill_width");
-        }
-    }
-}
+mod tests;

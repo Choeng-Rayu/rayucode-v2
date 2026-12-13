@@ -5,6 +5,47 @@ fn clear_side_panel_render_caches() {
     super::clear_side_panel_render_caches();
 }
 
+#[test]
+fn side_panel_cache_keys_include_link_url_visibility() {
+    let markdown_key = SidePanelMarkdownKey {
+        page_id: "links".into(),
+        content_signature: 1,
+        inner_width: 40,
+        has_protocol: false,
+        centered: false,
+        show_link_urls: false,
+        mermaid_epoch: 0,
+        mermaid_aspect_bucket: None,
+        highlight_line: None,
+        theme_preset_id: 1,
+    };
+    let expanded_markdown_key = SidePanelMarkdownKey {
+        show_link_urls: true,
+        ..markdown_key.clone()
+    };
+    assert_ne!(markdown_key, expanded_markdown_key);
+
+    let render_key = SidePanelRenderKey {
+        page_id: markdown_key.page_id,
+        content_signature: markdown_key.content_signature,
+        inner_width: markdown_key.inner_width,
+        inner_height: 20,
+        has_protocol: markdown_key.has_protocol,
+        centered: markdown_key.centered,
+        show_link_urls: false,
+        image_zoom_percent: 100,
+        mermaid_epoch: markdown_key.mermaid_epoch,
+        mermaid_aspect_bucket: markdown_key.mermaid_aspect_bucket,
+        highlight_line: None,
+        theme_preset_id: 1,
+    };
+    let expanded_render_key = SidePanelRenderKey {
+        show_link_urls: true,
+        ..render_key.clone()
+    };
+    assert_ne!(render_key, expanded_render_key);
+}
+
 fn mermaid_test_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))

@@ -123,46 +123,9 @@ struct SidePanelRenderCacheState {
     order: VecDeque<SidePanelRenderKey>,
 }
 
-#[test]
-fn side_panel_cache_keys_include_link_url_visibility() {
-    let markdown_key = SidePanelMarkdownKey {
-        page_id: "links".into(),
-        content_signature: 1,
-        inner_width: 40,
-        has_protocol: false,
-        centered: false,
-        show_link_urls: false,
-        mermaid_epoch: 0,
-        mermaid_aspect_bucket: None,
-        highlight_line: None,
-        theme_preset_id: 1,
-    };
-    let expanded_markdown_key = SidePanelMarkdownKey {
-        show_link_urls: true,
-        ..markdown_key.clone()
-    };
-    assert_ne!(markdown_key, expanded_markdown_key);
-
-    let render_key = SidePanelRenderKey {
-        page_id: markdown_key.page_id,
-        content_signature: markdown_key.content_signature,
-        inner_width: markdown_key.inner_width,
-        inner_height: 20,
-        has_protocol: markdown_key.has_protocol,
-        centered: markdown_key.centered,
-        show_link_urls: false,
-        image_zoom_percent: 100,
-        mermaid_epoch: markdown_key.mermaid_epoch,
-        mermaid_aspect_bucket: markdown_key.mermaid_aspect_bucket,
-        highlight_line: None,
-        theme_preset_id: 1,
-    };
-    let expanded_render_key = SidePanelRenderKey {
-        show_link_urls: true,
-        ..render_key.clone()
-    };
-    assert_ne!(render_key, expanded_render_key);
-}
+#[path = "ui_pinned_linked_code.rs"]
+mod linked_code;
+pub(crate) use linked_code::linked_code_visual_row_for_line;
 
 #[path = "ui_pinned_mermaid_debug.rs"]
 mod mermaid_debug_support;
@@ -597,7 +560,9 @@ pub(super) fn draw_side_panel_markdown(
     };
     let has_protocol = mermaid::protocol_type().is_some();
     let image_zoom_percent = app.side_panel_image_zoom_percent();
-    let highlight_line = app.side_panel_highlight_line(&page.id);
+    let highlight_line = app
+        .rich_display_ui()
+        .and_then(|ui| ui.highlight_line(&page.id));
     // The first render measures whether a native scrollbar is needed. When one
     // is enabled, use the eventual one-column-narrower content area for Mermaid's
     // aspect profile on that measurement pass too. Otherwise each diagram queues
@@ -1141,108 +1106,6 @@ fn render_side_panel_markdown_cached_with_zoom_and_profile_area(
     rendered
 }
 
-/// Compute the 0-based visual row index of 1-based `target_line` inside a
-/// `linked-code:` Side Panel viewer wrapped to `inner_width` cells.
-pub(crate) fn linked_code_visual_row_for_line(
-    content: &str,
-    inner_width: usize,
-    target_line: usize,
-) -> usize {
-    let target_zero = target_line.saturating_sub(1);
-    if target_zero == 0 {
-        return 0;
-    }
-    let total_lines = content.lines().count().max(1);
-    let num_w = total_lines.to_string().len().max(3);
-    let gutter_w = 2 + num_w + 3; // `"▶ {num:>num_w$} │ "`
-    let content_budget = inner_width.saturating_sub(gutter_w).max(1);
-    let mut visual_row = 0usize;
-    for line in content.lines().take(target_zero) {
-        visual_row += crate::tui::ui_structured_diff::wrapped_cell_row_count(line, content_budget);
-    }
-    visual_row
-}
-
-/// Render a linked source-code file for the Right Side Panel with stateful
-/// VS Code syntax highlighting, aligned line numbers, soft wrapping for narrow
-/// side panes, and target `:line` selection highlight (`▶ 42 │ ...`).
-fn render_linked_code_page_lines(
-    page: &crate::side_panel::SidePanelPage,
-    inner_width: usize,
-    highlight_line: Option<usize>,
-) -> Vec<Line<'static>> {
-    use crate::tui::ui_structured_diff::{pad_spans_with_bg, wrap_spans_to_cell_width};
-    use rayucode_tui_style::theme::{ensure_contrast_on_bg, selection_bg_color};
-
-    let file_ext = std::path::Path::new(&page.file_path)
-        .extension()
-        .and_then(|e| e.to_str());
-    let highlighted = markdown::highlight_code_lines(&page.content, file_ext);
-    if highlighted.is_empty() {
-        return vec![Line::from(Span::styled(
-            "  (empty file)",
-            Style::default().fg(dim_color()),
-        ))];
-    }
-
-    let num_w = highlighted.len().to_string().len().max(3);
-    let gutter_w = 2 + num_w + 3; // `"▶ {num:>num_w$} │ "`
-    let content_budget = inner_width.saturating_sub(gutter_w).max(1);
-    let blank_num = " ".repeat(num_w);
-    let dim_st = Style::default().fg(dim_color());
-    let sel_bg = selection_bg_color();
-    let default_fg = Color::Rgb(212, 212, 212);
-
-    let mut out = Vec::with_capacity(highlighted.len());
-    for (idx, spans) in highlighted.into_iter().enumerate() {
-        let line_num = idx + 1;
-        let is_target = highlight_line == Some(line_num);
-        let styled_code: Vec<Span<'static>> = if is_target {
-            spans
-                .into_iter()
-                .map(|span| {
-                    let fg =
-                        ensure_contrast_on_bg(span.style.fg.unwrap_or(default_fg), sel_bg, 4.5);
-                    Span::styled(span.content, span.style.fg(fg).bg(sel_bg))
-                })
-                .collect()
-        } else {
-            spans
-        };
-        let wrapped = wrap_spans_to_cell_width(&styled_code, content_budget);
-        for (wrap_idx, chunk) in wrapped.into_iter().enumerate() {
-            if is_target {
-                let gutter_fg = ensure_contrast_on_bg(accent_color(), sel_bg, 4.5);
-                let (gutter_text, gutter_style) = if wrap_idx == 0 {
-                    (
-                        format!("▶ {line_num:>num_w$} │ "),
-                        Style::default().fg(gutter_fg).bg(sel_bg).bold(),
-                    )
-                } else {
-                    (
-                        format!("  {blank_num} ↪ "),
-                        Style::default().fg(gutter_fg).bg(sel_bg),
-                    )
-                };
-                let mut row_spans = vec![Span::styled(gutter_text, gutter_style)];
-                row_spans.extend(chunk);
-                pad_spans_with_bg(&mut row_spans, inner_width, sel_bg);
-                out.push(Line::from(row_spans).left_aligned());
-            } else {
-                let gutter_text = if wrap_idx == 0 {
-                    format!("  {line_num:>num_w$} │ ")
-                } else {
-                    format!("  {blank_num} ↪ ")
-                };
-                let mut row_spans = vec![Span::styled(gutter_text, dim_st)];
-                row_spans.extend(chunk);
-                out.push(Line::from(row_spans).left_aligned());
-            }
-        }
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_side_panel_markdown_lines_cached(
     page: &crate::side_panel::SidePanelPage,
@@ -1285,77 +1148,66 @@ fn render_side_panel_markdown_lines_cached(
         debug.stats.markdown_cache_misses += 1;
     });
 
-    if page.id.starts_with("linked-code:") {
-        let lines = render_linked_code_page_lines(page, inner_width as usize, highlight_line);
+    let rendered = if page.id.starts_with("linked-code:") {
+        let lines =
+            linked_code::render_linked_code_page_lines(page, inner_width as usize, highlight_line);
         let len = lines.len();
-        let rendered = RenderedSidePanelMarkdown {
+        RenderedSidePanelMarkdown {
             rendered_markdown: lines,
             placeholder_hashes: vec![None; len],
             has_following_content_after: vec![false; len],
-        };
-        with_side_panel_markdown_cache_mut(|cache| {
-            lru_touch(&mut cache.order, &key);
-            cache.entries.insert(key.clone(), rendered.clone());
-            cache.order.push_back(key);
-            while cache.order.len() > SIDE_PANEL_MARKDOWN_CACHE_LIMIT {
-                if let Some(oldest) = cache.order.pop_front() {
-                    cache.entries.remove(&oldest);
-                }
-            }
-        });
-        return rendered;
-    }
-
-    let saved_centered = markdown::center_code_blocks();
-    markdown::set_center_code_blocks(centered);
-    // Pin the diagram mode for this render only (thread-local scope): the
-    // side panel always renders diagrams inline. Using the process-global
-    // override here would race concurrent renders/tests that read or set it.
-    let rendered_lines =
-        markdown::with_diagram_mode_scope(crate::config::DiagramDisplayMode::None, || {
-            mermaid::with_preferred_aspect_ratio(mermaid_aspect_ratio, || {
-                markdown::render_markdown_with_width(&page.content, Some(inner_width as usize))
-            })
-        });
-    let rendered_lines = if has_protocol {
-        rendered_lines
-            .into_iter()
-            .map(|line| markdown_image_line_to_placeholder(page, line).unwrap_or_else(|line| line))
-            .collect()
-    } else {
-        rendered_lines
-    };
-    let lines = wrap_side_panel_markdown_lines(rendered_lines, inner_width as usize);
-    markdown::set_center_code_blocks(saved_centered);
-
-    let placeholder_hashes: Vec<Option<u64>> = if has_protocol {
-        lines
-            .iter()
-            .map(|line| {
-                mermaid::parse_image_placeholder(line).or_else(|| {
-                    // Mermaid diagrams now emit inline-fit markers (same as
-                    // raster images); the side panel draws them through its
-                    // own placement machinery, keyed by hash.
-                    mermaid::parse_inline_image_placeholder(line).map(|(hash, _, _)| hash)
-                })
-            })
-            .collect()
-    } else {
-        vec![None; lines.len()]
-    };
-    let mut has_following_content_after = vec![false; lines.len()];
-    let mut seen_non_image_content = false;
-    for idx in (0..lines.len()).rev() {
-        has_following_content_after[idx] = seen_non_image_content;
-        if placeholder_hashes[idx].is_none() && lines[idx].width() > 0 {
-            seen_non_image_content = true;
         }
-    }
+    } else {
+        let saved_centered = markdown::center_code_blocks();
+        markdown::set_center_code_blocks(centered);
+        // Pin the diagram mode for this render only (thread-local scope): the
+        // side panel always renders diagrams inline. Using the process-global
+        // override here would race concurrent renders/tests that read or set it.
+        let rendered_lines =
+            markdown::with_diagram_mode_scope(crate::config::DiagramDisplayMode::None, || {
+                mermaid::with_preferred_aspect_ratio(mermaid_aspect_ratio, || {
+                    markdown::render_markdown_with_width(&page.content, Some(inner_width as usize))
+                })
+            });
+        let rendered_lines = if has_protocol {
+            rendered_lines
+                .into_iter()
+                .map(|line| {
+                    markdown_image_line_to_placeholder(page, line).unwrap_or_else(|line| line)
+                })
+                .collect()
+        } else {
+            rendered_lines
+        };
+        let lines = wrap_side_panel_markdown_lines(rendered_lines, inner_width as usize);
+        markdown::set_center_code_blocks(saved_centered);
 
-    let rendered = RenderedSidePanelMarkdown {
-        rendered_markdown: lines,
-        placeholder_hashes,
-        has_following_content_after,
+        let placeholder_hashes: Vec<Option<u64>> = if has_protocol {
+            lines
+                .iter()
+                .map(|line| {
+                    mermaid::parse_image_placeholder(line).or_else(|| {
+                        mermaid::parse_inline_image_placeholder(line).map(|(hash, _, _)| hash)
+                    })
+                })
+                .collect()
+        } else {
+            vec![None; lines.len()]
+        };
+        let mut has_following_content_after = vec![false; lines.len()];
+        let mut seen_non_image_content = false;
+        for idx in (0..lines.len()).rev() {
+            has_following_content_after[idx] = seen_non_image_content;
+            if placeholder_hashes[idx].is_none() && lines[idx].width() > 0 {
+                seen_non_image_content = true;
+            }
+        }
+
+        RenderedSidePanelMarkdown {
+            rendered_markdown: lines,
+            placeholder_hashes,
+            has_following_content_after,
+        }
     };
 
     with_side_panel_markdown_cache_mut(|cache| {
@@ -1374,8 +1226,7 @@ fn render_side_panel_markdown_lines_cached(
 
 #[path = "ui_pinned/image_paths.rs"]
 mod image_paths;
-use image_paths::markdown_image_line_to_placeholder;
-use image_paths::wrap_side_panel_markdown_lines;
+use image_paths::{markdown_image_line_to_placeholder, wrap_side_panel_markdown_lines};
 
 #[cfg(test)]
 #[path = "ui_pinned_tests.rs"]

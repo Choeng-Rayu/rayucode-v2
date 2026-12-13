@@ -16,11 +16,7 @@ fn startup_usage_slot_pending(
     is_remote && (runtime_pending || !usage_received)
 }
 
-/// How long a routine `LoadingSession` phase may keep showing the known model
-/// hint before the header falls back to the "loading session…" label. History
-/// bootstrap normally lands in ~1s, so the common spawn path never flashes a
-/// transient loading label; genuinely stuck loads still surface after this
-/// grace period.
+/// Grace period before `LoadingSession` falls back to "loading session…".
 const REMOTE_LOADING_HEADER_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2290,14 +2286,8 @@ impl crate::tui::TuiState for App {
     fn expanded_images_version(&self) -> u64 {
         self.expanded_images_version
     }
-    fn is_tool_expanded(&self, tool_key: &str) -> bool {
-        self.expanded_tool_ids.contains(tool_key)
-    }
-    fn expanded_tool_outputs_version(&self) -> u64 {
-        self.expanded_tool_outputs_version
-    }
-    fn side_panel_highlight_line(&self, page_id: &str) -> Option<usize> {
-        self.side_panel_highlight_lines.get(page_id).copied()
+    fn rich_display_ui(&self) -> Option<&crate::tui::ui_file_links::RichDisplayUiState> {
+        Some(&self.rich_display_ui)
     }
     fn pinned_images_auto_hide_remaining_secs(&self) -> Option<u64> {
         if self.side_panel_user_hidden

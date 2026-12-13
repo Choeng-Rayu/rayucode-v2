@@ -20,17 +20,18 @@ fn rgb(r: u8, g: u8, b: u8) -> SynColor {
     SynColor { r, g, b, a: 255 }
 }
 
-fn rule(scope: &str, fg: (u8, u8, u8), font_style: Option<FontStyle>) -> ThemeItem {
-    let parsed = ScopeSelectors::from_str(scope)
-        .unwrap_or_else(|err| panic!("invalid syntax theme scope selector `{scope}`: {err:?}"));
-    ThemeItem {
+fn rule(scope: &str, fg: (u8, u8, u8), font_style: Option<FontStyle>) -> Option<ThemeItem> {
+    let Ok(parsed) = ScopeSelectors::from_str(scope) else {
+        return None;
+    };
+    Some(ThemeItem {
         scope: parsed,
         style: StyleModifier {
             foreground: Some(rgb(fg.0, fg.1, fg.2)),
             background: None,
             font_style,
         },
-    }
+    })
 }
 
 fn build_vscode_dark_plus_theme() -> Theme {
@@ -42,7 +43,7 @@ fn build_vscode_dark_plus_theme() -> Theme {
             background: Some(rgb(30, 30, 30)),
             ..ThemeSettings::default()
         },
-        scopes: vec![
+        scopes: [
             // Comments (#6A9955 italic)
             rule(
                 "comment, punctuation.definition.comment",
@@ -150,7 +151,10 @@ fn build_vscode_dark_plus_theme() -> Theme {
             rule("markup.changed", (86, 156, 214), None),
             // Invalid tokens (#F44747)
             rule("invalid", (244, 71, 71), None),
-        ],
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
     }
 }
 

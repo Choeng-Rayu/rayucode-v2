@@ -1,3 +1,24 @@
+fn body_cache_prepared_stub(text: &str) -> Arc<PreparedMessages> {
+    Arc::new(PreparedMessages {
+        wrapped_lines: vec![Line::from(text.to_string())],
+        wrapped_plain_lines: Arc::new(vec![text.to_string()]),
+        wrapped_copy_offsets: Arc::new(vec![0]),
+        raw_plain_lines: Arc::new(Vec::new()),
+        wrapped_line_map: Arc::new(Vec::new()),
+        wrapped_user_indices: Vec::new(),
+        wrapped_user_prompt_starts: Vec::new(),
+        wrapped_user_prompt_ends: Vec::new(),
+        user_prompt_texts: Vec::new(),
+        image_regions: Vec::new(),
+        edit_tool_ranges: Vec::new(),
+        copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
+        message_boundaries: Vec::new(),
+        mermaid_pending_epoch: None,
+    })
+}
+
 #[test]
 fn test_body_cache_state_keeps_multiple_width_entries() {
     let key_a = BodyCacheKey {
@@ -28,42 +49,8 @@ fn test_body_cache_state_keeps_multiple_width_entries() {
         ..key_a.clone()
     };
 
-    let prepared_a = Arc::new(PreparedMessages {
-        wrapped_lines: vec![Line::from("a")],
-        wrapped_plain_lines: Arc::new(vec!["a".to_string()]),
-        wrapped_copy_offsets: Arc::new(vec![0]),
-        raw_plain_lines: Arc::new(Vec::new()),
-        wrapped_line_map: Arc::new(Vec::new()),
-        wrapped_user_indices: Vec::new(),
-        wrapped_user_prompt_starts: Vec::new(),
-        wrapped_user_prompt_ends: Vec::new(),
-        user_prompt_texts: Vec::new(),
-        image_regions: Vec::new(),
-        edit_tool_ranges: Vec::new(),
-        copy_targets: Vec::new(),
-        file_links: Vec::new(),
-        tool_toggles: Vec::new(),
-        message_boundaries: Vec::new(),
-        mermaid_pending_epoch: None,
-    });
-    let prepared_b = Arc::new(PreparedMessages {
-        wrapped_lines: vec![Line::from("b")],
-        wrapped_plain_lines: Arc::new(vec!["b".to_string()]),
-        wrapped_copy_offsets: Arc::new(vec![0]),
-        raw_plain_lines: Arc::new(Vec::new()),
-        wrapped_line_map: Arc::new(Vec::new()),
-        wrapped_user_indices: Vec::new(),
-        wrapped_user_prompt_starts: Vec::new(),
-        wrapped_user_prompt_ends: Vec::new(),
-        user_prompt_texts: Vec::new(),
-        image_regions: Vec::new(),
-        edit_tool_ranges: Vec::new(),
-        copy_targets: Vec::new(),
-        file_links: Vec::new(),
-        tool_toggles: Vec::new(),
-        message_boundaries: Vec::new(),
-        mermaid_pending_epoch: None,
-    });
+    let prepared_a = body_cache_prepared_stub("a");
+    let prepared_b = body_cache_prepared_stub("b");
 
     let mut cache = BodyCacheState::default();
     cache.insert(key_a.clone(), prepared_a.clone(), 3, 0);
@@ -617,42 +604,8 @@ fn test_full_prep_cache_state_keeps_multiple_width_entries() {
         ..key_a.clone()
     };
 
-    let prepared_a = make_prepared_chat_frame(Arc::new(PreparedMessages {
-        wrapped_lines: vec![Line::from("a")],
-        wrapped_plain_lines: Arc::new(vec!["a".to_string()]),
-        wrapped_copy_offsets: Arc::new(vec![0]),
-        raw_plain_lines: Arc::new(Vec::new()),
-        wrapped_line_map: Arc::new(Vec::new()),
-        wrapped_user_indices: Vec::new(),
-        wrapped_user_prompt_starts: Vec::new(),
-        wrapped_user_prompt_ends: Vec::new(),
-        user_prompt_texts: Vec::new(),
-        image_regions: Vec::new(),
-        edit_tool_ranges: Vec::new(),
-        copy_targets: Vec::new(),
-        file_links: Vec::new(),
-        tool_toggles: Vec::new(),
-        message_boundaries: Vec::new(),
-        mermaid_pending_epoch: None,
-    }));
-    let prepared_b = make_prepared_chat_frame(Arc::new(PreparedMessages {
-        wrapped_lines: vec![Line::from("b")],
-        wrapped_plain_lines: Arc::new(vec!["b".to_string()]),
-        wrapped_copy_offsets: Arc::new(vec![0]),
-        raw_plain_lines: Arc::new(Vec::new()),
-        wrapped_line_map: Arc::new(Vec::new()),
-        wrapped_user_indices: Vec::new(),
-        wrapped_user_prompt_starts: Vec::new(),
-        wrapped_user_prompt_ends: Vec::new(),
-        user_prompt_texts: Vec::new(),
-        image_regions: Vec::new(),
-        edit_tool_ranges: Vec::new(),
-        copy_targets: Vec::new(),
-        file_links: Vec::new(),
-        tool_toggles: Vec::new(),
-        message_boundaries: Vec::new(),
-        mermaid_pending_epoch: None,
-    }));
+    let prepared_a = make_prepared_chat_frame(body_cache_prepared_stub("a"));
+    let prepared_b = make_prepared_chat_frame(body_cache_prepared_stub("b"));
 
     let mut cache = FullPrepCacheState::default();
     cache.insert(key_a.clone(), prepared_a.clone());

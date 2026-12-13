@@ -139,8 +139,6 @@ mod render_support;
 mod markdown_links;
 pub use markdown_links::markdown_link_target;
 
-mod syntax_theme;
-
 mod render_core_adapter;
 pub use render_core_adapter::{
     document_to_lines, render_markdown_via_core, render_markdown_via_core_wrapped,
@@ -149,7 +147,6 @@ pub use render_core_adapter::{
 
 pub use render_full::{render_markdown_with_width, thread_render_count};
 pub use render_lazy::render_markdown_lazy;
-pub use render_support::extract_copy_targets_from_rendered_lines;
 
 /// Reasoning-line markdown formatters and the zero-width sentinel they use.
 ///
@@ -181,13 +178,11 @@ fn should_render_mermaid_block(lang: Option<&str>) -> bool {
         && mermaid::native_image_protocol_available()
 }
 pub use render_support::{
-    highlight_code_lines, highlight_file_lines, highlight_line, highlight_lines_slice,
-    render_table_with_width,
+    extract_copy_targets_from_rendered_lines, highlight_code_lines, highlight_file_lines,
+    highlight_line, highlight_lines_slice, render_table_with_width,
 };
-
 // Syntax highlighting resources (loaded once)
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
-
 // Syntax highlighting cache - keyed by (code content hash, language)
 static HIGHLIGHT_CACHE: LazyLock<Mutex<HighlightCache>> =
     LazyLock::new(|| Mutex::new(HighlightCache::new()));
