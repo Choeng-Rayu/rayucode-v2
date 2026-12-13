@@ -152,6 +152,7 @@ fn test_file_diff_cache_reuses_entry_when_signature_matches() {
         let key = FileDiffCacheKey {
             file_path: path.clone(),
             msg_index: 1,
+            theme_preset_id: 0,
         };
         let sig = file_content_signature(&path);
         cache.insert(
@@ -162,6 +163,7 @@ fn test_file_diff_cache_reuses_entry_when_signature_matches() {
                     prefix: String::new(),
                     text: "cached".to_string(),
                     kind: file_diff_ui::FileDiffDisplayRowKind::Placeholder,
+                    word_ranges: Vec::new(),
                 }],
                 rendered_rows: vec![Some(Line::from("cached"))],
                 first_change_line: 0,

@@ -3262,22 +3262,63 @@ pub(super) fn build_editor_command(
     editor_raw: &str,
     file_path: &std::path::Path,
 ) -> Result<std::process::Command, String> {
-    let Some((program, args)) = parse_editor_command_line(editor_raw, cfg!(windows)) else {
+    build_editor_command_at_line(editor_raw, file_path, None)
+}
+
+pub(super) fn build_editor_command_at_line(
+    editor_raw: &str,
+    file_path: &std::path::Path,
+    line: Option<usize>,
+) -> Result<std::process::Command, String> {
+    let Some((program, mut args)) = parse_editor_command_line(editor_raw, cfg!(windows)) else {
         return Err(
             "$VISUAL/$EDITOR is empty or has unbalanced quotes; cannot launch editor.".to_string(),
         );
     };
+    let line = line.filter(|&l| l >= 1);
+    let bin = std::path::Path::new(&program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&program)
+        .to_ascii_lowercase();
+    let bin = bin
+        .strip_suffix(".exe")
+        .or_else(|| bin.strip_suffix(".cmd"))
+        .or_else(|| bin.strip_suffix(".bat"))
+        .unwrap_or(&bin);
+
+    let file_str = file_path.to_string_lossy().into_owned();
+    if let Some(line_num) = line {
+        match bin {
+            "code" | "code-insiders" | "codium" | "cursor" | "windsurf" => {
+                args.push("--goto".to_string());
+                args.push(format!("{file_str}:{line_num}"));
+            }
+            "zed" | "subl" | "sublime_text" | "idea" | "pycharm" | "rustrover" => {
+                args.push(format!("{file_str}:{line_num}"));
+            }
+            "vim" | "nvim" | "vi" | "nano" | "emacs" | "emacsclient" | "hx" | "helix" | "less"
+            | "micro" | "joe" | "kak" => {
+                args.push(format!("+{line_num}"));
+                args.push(file_str);
+            }
+            _ => {
+                args.push(file_str);
+            }
+        }
+    } else {
+        args.push(file_str);
+    }
+
     #[cfg(windows)]
     {
-        let mut args = args;
-        args.push(file_path.to_string_lossy().into_owned());
         crate::platform::build_interactive_command_std(&program, &args, None)
             .map_err(|error| format!("Failed to prepare editor '{}': {}", editor_raw, error))
     }
     #[cfg(not(windows))]
     {
         let mut command = std::process::Command::new(&program);
-        command.args(&args).arg(file_path);
+        command.args(&args);
         Ok(command)
     }
 }

@@ -399,6 +399,8 @@ mod tests {
                 end_line: 4,
                 badge_line: 1,
             }],
+            file_links: Vec::new(),
+            tool_toggles: Vec::new(),
             message_boundaries: Vec::new(),
             mermaid_pending_epoch: None,
         };

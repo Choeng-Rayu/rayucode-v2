@@ -2003,14 +2003,15 @@ fn test_preview_structured_messages_stay_left_aligned() {
             );
             let cache = picker.preview_cache.as_ref().unwrap();
             assert!(
-                cache.wrapped_lines.iter().all(|line| !line_text(line)
-                    .contains("Verify structured preview alignment")
-                    && !line_text(line).contains("echo alignment")),
-                "preview keeps tool output and commands in details"
+                cache
+                    .wrapped_lines
+                    .iter()
+                    .all(|line| !line_text(line).contains("Verify structured preview alignment")),
+                "preview keeps todo detail bodies compact"
             );
             for needle in [
                 "Reviewing the weak points",
-                "Check structured preview alignment",
+                "Bash(echo alignment)",
                 // Successful background notices render as one compact line.
                 "Background task alignment-task",
             ] {

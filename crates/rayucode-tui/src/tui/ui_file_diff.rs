@@ -50,6 +50,7 @@ pub(super) struct FileContentSignature {
 pub(super) struct FileDiffCacheKey {
     pub(super) file_path: String,
     pub(super) msg_index: usize,
+    pub(super) theme_preset_id: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub(super) struct FileDiffDisplayRow {
     pub(super) prefix: String,
     pub(super) text: String,
     pub(super) kind: FileDiffDisplayRowKind,
+    pub(super) word_ranges: Vec<std::ops::Range<usize>>,
 }
 
 pub(super) struct FileDiffViewCacheEntry {
@@ -114,7 +116,16 @@ pub(super) fn file_content_signature(file_path: &str) -> Option<FileContentSigna
     })
 }
 
-fn render_file_diff_row(row: &FileDiffDisplayRow, file_ext: Option<&str>) -> Line<'static> {
+fn render_file_diff_row(
+    row: &FileDiffDisplayRow,
+    file_ext: Option<&str>,
+    row_width: usize,
+) -> Line<'static> {
+    use crate::tui::ui_structured_diff::{
+        StructuredDiffRowKind, pad_spans_with_bg, style_diff_code_spans,
+    };
+    use rayucode_tui_style::theme::{diff_added_bg, diff_removed_bg, ensure_contrast_on_bg};
+
     match row.kind {
         FileDiffDisplayRowKind::Placeholder => Line::from(Span::styled(
             row.text.clone(),
@@ -128,24 +139,32 @@ fn render_file_diff_row(row: &FileDiffDisplayRow, file_ext: Option<&str>) -> Lin
             spans.extend(markdown::highlight_line(&row.text, file_ext));
             Line::from(spans)
         }
-        FileDiffDisplayRowKind::Add => {
+        FileDiffDisplayRowKind::Add | FileDiffDisplayRowKind::Del => {
+            let (bg, sign_color, kind) = if row.kind == FileDiffDisplayRowKind::Add {
+                (
+                    diff_added_bg(),
+                    diff_add_color(),
+                    StructuredDiffRowKind::Add,
+                )
+            } else {
+                (
+                    diff_removed_bg(),
+                    diff_del_color(),
+                    StructuredDiffRowKind::Del,
+                )
+            };
+            let prefix_fg = ensure_contrast_on_bg(sign_color, bg, 4.5);
             let mut spans = vec![Span::styled(
                 row.prefix.clone(),
-                Style::default().fg(diff_add_color()),
+                Style::default().fg(prefix_fg).bg(bg).bold(),
             )];
-            for span in markdown::highlight_line(&row.text, file_ext) {
-                spans.push(tint_span_with_diff_color(span, diff_add_color()));
-            }
-            Line::from(spans)
-        }
-        FileDiffDisplayRowKind::Del => {
-            let mut spans = vec![Span::styled(
-                row.prefix.clone(),
-                Style::default().fg(diff_del_color()),
-            )];
-            for span in markdown::highlight_line(&row.text, file_ext) {
-                spans.push(tint_span_with_diff_color(span, diff_del_color()));
-            }
+            spans.extend(style_diff_code_spans(
+                &row.text,
+                file_ext,
+                kind,
+                &row.word_ranges,
+            ));
+            pad_spans_with_bg(&mut spans, row_width, bg);
             Line::from(spans)
         }
     }
@@ -155,6 +174,7 @@ fn materialize_visible_file_diff_lines(
     cached: &mut FileDiffViewCacheEntry,
     start: usize,
     count: usize,
+    row_width: usize,
 ) -> Vec<Line<'static>> {
     if cached.rendered_rows.len() != cached.rows.len() {
         cached.rendered_rows.resize_with(cached.rows.len(), || None);
@@ -165,7 +185,8 @@ fn materialize_visible_file_diff_lines(
 
     for idx in start..end {
         if cached.rendered_rows[idx].is_none() {
-            let rendered = render_file_diff_row(&cached.rows[idx], cached.file_ext.as_deref());
+            let rendered =
+                render_file_diff_row(&cached.rows[idx], cached.file_ext.as_deref(), row_width);
             cached.rendered_rows[idx] = Some(rendered);
         }
         if let Some(line) = cached.rendered_rows[idx].as_ref() {
@@ -297,6 +318,7 @@ fn build_file_diff_cache_entry(
                     prefix: format!("{} │-", gutter_pad),
                     text: del_text.clone(),
                     kind: FileDiffDisplayRowKind::Del,
+                    word_ranges: Vec::new(),
                 });
             }
         }
@@ -310,12 +332,14 @@ fn build_file_diff_cache_entry(
                 prefix: format!("{:>width$} │+", line_num, width = line_num_width),
                 text: (*line_text).to_string(),
                 kind: FileDiffDisplayRowKind::Add,
+                word_ranges: Vec::new(),
             });
         } else {
             rows.push(FileDiffDisplayRow {
                 prefix: format!("{:>width$} │ ", line_num, width = line_num_width),
                 text: (*line_text).to_string(),
                 kind: FileDiffDisplayRowKind::Normal,
+                word_ranges: Vec::new(),
             });
         }
     }
@@ -329,6 +353,7 @@ fn build_file_diff_cache_entry(
             prefix: format!("{} │-", gutter_pad),
             text: del_text.clone(),
             kind: FileDiffDisplayRowKind::Del,
+            word_ranges: Vec::new(),
         });
     }
 
@@ -337,7 +362,19 @@ fn build_file_diff_cache_entry(
             prefix: String::new(),
             text: "File not found or empty".to_string(),
             kind: FileDiffDisplayRowKind::Placeholder,
+            word_ranges: Vec::new(),
         });
+    }
+
+    // Compute word-level diff ranges for paired adjacent Del + Add runs via shared helper.
+    let word_diffs = crate::tui::ui_structured_diff::pair_word_diffs(
+        &rows,
+        |r| r.kind == FileDiffDisplayRowKind::Del,
+        |r| r.kind == FileDiffDisplayRowKind::Add,
+        |r| r.text.as_str(),
+    );
+    for (row, ranges) in rows.iter_mut().zip(word_diffs) {
+        row.word_ranges = ranges;
     }
 
     let rendered_rows = vec![None; rows.len()];
@@ -478,6 +515,7 @@ pub(super) fn draw_file_diff_view(
     let cache_key = FileDiffCacheKey {
         file_path: file_path.clone(),
         msg_index,
+        theme_preset_id: rayucode_tui_style::active_theme_cache_key(),
     };
     let file_sig = file_content_signature(file_path);
 
@@ -600,7 +638,12 @@ pub(super) fn draw_file_diff_view(
         let Some(cached) = cache.entries.get_mut(&cache_key) else {
             return;
         };
-        materialize_visible_file_diff_lines(cached, effective_scroll, inner.height as usize)
+        materialize_visible_file_diff_lines(
+            cached,
+            effective_scroll,
+            inner.height as usize,
+            inner.width as usize,
+        )
     };
     record_side_pane_snapshot(
         &visible_lines,

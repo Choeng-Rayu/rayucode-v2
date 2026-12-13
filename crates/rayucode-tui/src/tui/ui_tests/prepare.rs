@@ -474,10 +474,7 @@ fn test_prepare_messages_live_batch_rows_do_not_soft_wrap_on_narrow_width() {
         "rendered={rendered:?}"
     );
     assert!(
-        batch_rows
-            .iter()
-            .any(|line| line.contains("Bash(Run command)"))
-            && !rendered.iter().any(|line| line.contains("cargo test")),
+        batch_rows.iter().any(|line| line.contains("Bash(cargo")),
         "rendered={rendered:?}"
     );
 }
@@ -635,15 +632,11 @@ fn test_prepare_messages_shows_live_batch_progress_in_chat_history() {
     assert!(
         rendered
             .iter()
-            .any(|line| line.contains("● Bash(Run command)")),
+            .any(|line| line.contains("● Bash(cargo build --release --workspace)")),
         "missing running batch subcall in {:?}",
         rendered
     );
-    assert!(
-        !rendered
-            .iter()
-            .any(|line| line.contains("cargo build") || line.contains("1/2 done"))
-    );
+    assert!(!rendered.iter().any(|line| line.contains("1/2 done")));
     let details_state = TestState {
         transcript_view: transcript_details(),
         ..state
@@ -1277,17 +1270,17 @@ fn with_compact_thinking_config(compact: bool, f: impl FnOnce()) {
 
 fn assert_thinking_tool_adjacency(embedded_assistant: bool, _compact: bool) {
     clear_test_render_state_for_tests();
-    let tool = |id: &str, title: &str| DisplayMessage {
+    let tool = |id: &str, cmd: &str| DisplayMessage {
         role: "tool".into(),
         content: "ok".into(),
         tool_calls: vec![],
         duration_secs: None,
-        title: Some(title.into()),
+        title: Some(cmd.into()),
         tool_data: Some(ToolCall {
             id: id.into(),
             name: "bash".into(),
-            input: serde_json::json!({"command": "true"}),
-            intent: Some(title.into()),
+            input: serde_json::json!({"command": cmd}),
+            intent: Some(cmd.into()),
             thought_signature: None,
         }),
     };
@@ -1500,10 +1493,17 @@ fn expanded_tool_output_shows_command_and_result_without_arguments() {
     let compact = plain(compact);
     let expanded = plain(expanded);
     assert!(
-        compact.starts_with("● Bash(Fixture output) · 1.8s, ~"),
+        compact.starts_with("● Bash(printf '測試 🐈') · 1.8s, ~"),
         "{compact}"
     );
-    assert_eq!(compact.lines().count(), 1);
+    assert_eq!(compact.lines().count(), 5, "{compact}");
+    assert!(
+        compact.contains("⎿ one")
+            && compact.contains("three")
+            && compact.contains("+2 lines")
+            && !compact.contains("five"),
+        "{compact}"
+    );
     assert!(
         expanded.contains("Command") && expanded.contains("printf '測試 🐈'"),
         "{expanded}"

@@ -52,6 +52,23 @@ pub struct EditToolRange {
     pub expandable: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedFileLink {
+    pub abs_line: usize,
+    pub col_start: usize,
+    pub col_width: usize,
+    pub path: String,
+    pub line_number: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedToolToggle {
+    pub abs_line: usize,
+    pub col_start: usize,
+    pub col_width: usize,
+    pub tool_key: String,
+}
+
 /// Per-message cumulative boundary, recorded in transcript order during body
 /// preparation. Enables prefix reuse: when a later body rebuild shares a hash
 /// prefix with a cached body, the cached body can be truncated at the longest
@@ -92,6 +109,10 @@ pub struct PreparedMessages {
     /// Line ranges for edit tool messages.
     pub edit_tool_ranges: Vec<EditToolRange>,
     pub copy_targets: Vec<CopyTarget>,
+    /// Clickable file-path hit regions (prose, inline code, tool headers, diff headers).
+    pub file_links: Vec<PreparedFileLink>,
+    /// Clickable per-tool expand/collapse hit regions (Bash output & inline diffs).
+    pub tool_toggles: Vec<PreparedToolToggle>,
     /// Per-message cumulative boundaries in transcript order, used for prefix
     /// reuse on rebuild. Empty when boundary tracking is not available (e.g.
     /// synthetic/test prepared bodies); prefix reuse simply degrades to a full
@@ -143,6 +164,8 @@ pub struct PreparedChatFrame {
     pub image_regions: Vec<ImageRegion>,
     pub edit_tool_ranges: Vec<EditToolRange>,
     pub copy_targets: Vec<CopyTarget>,
+    pub file_links: Vec<PreparedFileLink>,
+    pub tool_toggles: Vec<PreparedToolToggle>,
 }
 
 impl PreparedChatFrame {
@@ -171,6 +194,8 @@ impl PreparedChatFrame {
         let mut image_regions = Vec::new();
         let mut edit_tool_ranges = Vec::new();
         let mut copy_targets = Vec::new();
+        let mut file_links = Vec::new();
+        let mut tool_toggles = Vec::new();
 
         for (kind, prepared) in sections {
             if prepared.wrapped_lines.is_empty()
@@ -178,6 +203,8 @@ impl PreparedChatFrame {
                 && prepared.image_regions.is_empty()
                 && prepared.edit_tool_ranges.is_empty()
                 && prepared.copy_targets.is_empty()
+                && prepared.file_links.is_empty()
+                && prepared.tool_toggles.is_empty()
             {
                 continue;
             }
@@ -224,6 +251,24 @@ impl PreparedChatFrame {
                 end_line: target.end_line + line_start,
                 badge_line: target.badge_line + line_start,
             }));
+            file_links.extend(prepared.file_links.iter().map(|link| PreparedFileLink {
+                abs_line: link.abs_line + line_start,
+                col_start: link.col_start,
+                col_width: link.col_width,
+                path: link.path.clone(),
+                line_number: link.line_number,
+            }));
+            tool_toggles.extend(
+                prepared
+                    .tool_toggles
+                    .iter()
+                    .map(|toggle| PreparedToolToggle {
+                        abs_line: toggle.abs_line + line_start,
+                        col_start: toggle.col_start,
+                        col_width: toggle.col_width,
+                        tool_key: toggle.tool_key.clone(),
+                    }),
+            );
             prepared_sections.push(PreparedSection {
                 kind,
                 prepared: prepared.clone(),
@@ -245,6 +290,8 @@ impl PreparedChatFrame {
             image_regions,
             edit_tool_ranges,
             copy_targets,
+            file_links,
+            tool_toggles,
         }
     }
 
@@ -364,5 +411,67 @@ impl PreparedChatFrame {
 
     pub fn materialize_all_lines(&self) -> Vec<Line<'static>> {
         self.materialize_line_slice(0, self.total_wrapped_lines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section_with(
+        line_count: usize,
+        file_links: Vec<PreparedFileLink>,
+        tool_toggles: Vec<PreparedToolToggle>,
+    ) -> Arc<PreparedMessages> {
+        Arc::new(PreparedMessages {
+            wrapped_lines: vec![Line::from("x"); line_count],
+            wrapped_plain_lines: Arc::new(vec!["x".to_string(); line_count]),
+            wrapped_copy_offsets: Arc::new(vec![0; line_count]),
+            raw_plain_lines: Arc::new(vec!["x".to_string(); line_count]),
+            wrapped_line_map: Arc::new(Vec::new()),
+            wrapped_user_indices: Vec::new(),
+            wrapped_user_prompt_starts: Vec::new(),
+            wrapped_user_prompt_ends: Vec::new(),
+            user_prompt_texts: Vec::new(),
+            image_regions: Vec::new(),
+            edit_tool_ranges: Vec::new(),
+            copy_targets: Vec::new(),
+            file_links,
+            tool_toggles,
+            message_boundaries: Vec::new(),
+            mermaid_pending_epoch: None,
+        })
+    }
+
+    #[test]
+    fn from_sections_offsets_file_links_and_tool_toggles() {
+        let header = section_with(2, Vec::new(), Vec::new());
+        let body = section_with(
+            5,
+            vec![PreparedFileLink {
+                abs_line: 3,
+                col_start: 4,
+                col_width: 10,
+                path: "src/lib.rs".to_string(),
+                line_number: Some(42),
+            }],
+            vec![PreparedToolToggle {
+                abs_line: 4,
+                col_start: 2,
+                col_width: 24,
+                tool_key: "tool-1".to_string(),
+            }],
+        );
+        let frame = PreparedChatFrame::from_sections(vec![
+            (PreparedSectionKind::Header, header),
+            (PreparedSectionKind::Body, body),
+        ]);
+        assert_eq!(frame.file_links.len(), 1);
+        assert_eq!(frame.file_links[0].abs_line, 5);
+        assert_eq!(frame.file_links[0].col_start, 4);
+        assert_eq!(frame.file_links[0].line_number, Some(42));
+        assert_eq!(frame.tool_toggles.len(), 1);
+        assert_eq!(frame.tool_toggles[0].abs_line, 6);
+        assert_eq!(frame.tool_toggles[0].tool_key, "tool-1");
     }
 }

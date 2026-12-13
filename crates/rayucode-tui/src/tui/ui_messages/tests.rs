@@ -39,7 +39,15 @@ fn expanded_diff_rows_preserve_source_and_align_continuations() {
         }
     }
     assert_eq!(reconstructed, source);
-    assert_eq!(rows[0].spans[1].style.fg, Some(diff_add_color()));
+    assert_eq!(rows[0].spans[1].style.bg, Some(diff_added_bg()));
+    assert_eq!(
+        rows[0].spans[1].style.fg,
+        Some(ensure_contrast_on_bg(
+            diff_add_color(),
+            diff_added_bg(),
+            4.5
+        ))
+    );
 }
 
 #[test]
@@ -59,7 +67,15 @@ fn expanded_diff_rows_fit_narrow_widths_and_expand_tabs() {
     }
     let rows = expanded_diff_row(&parsed, None, 3, 60);
     assert_eq!(extract_line_text(&rows[0]), "│ 123 -     界  value");
-    assert_eq!(rows[0].spans[1].style.fg, Some(diff_del_color()));
+    assert_eq!(rows[0].spans[1].style.bg, Some(diff_removed_bg()));
+    assert_eq!(
+        rows[0].spans[1].style.fg,
+        Some(ensure_contrast_on_bg(
+            diff_del_color(),
+            diff_removed_bg(),
+            4.5
+        ))
+    );
     let blank = ParsedDiffLine {
         content: String::new(),
         ..parsed

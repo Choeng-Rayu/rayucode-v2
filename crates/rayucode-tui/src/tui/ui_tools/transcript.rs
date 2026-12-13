@@ -1,7 +1,107 @@
 use super::*;
 use crate::tui::DisplayMessage;
+use rayucode_tui_messages::{PreparedFileLink, PreparedToolToggle};
 use rayucode_tui_style::theme;
 use std::borrow::Cow;
+
+/// Default visible wrapped lines of Bash output in main chat (matches `rayu-cli`:
+/// 3 lines, or 4 lines when only 1 extra line remains so `+1 line` is never folded).
+pub(in crate::tui::ui) const MAX_BASH_PREVIEW_LINES: usize = 3;
+
+/// Safety cap when expanding a huge Bash output inline in main chat.
+pub(in crate::tui::ui) const MAX_INLINE_EXPANDED_BASH_LINES: usize = 500;
+
+/// Rendered Bash output rows plus an optional clickable expand/collapse toggle.
+#[derive(Clone, Debug, Default)]
+pub(in crate::tui::ui) struct RenderedBashOutput {
+    pub lines: Vec<Line<'static>>,
+    /// Relative line index (0-based within `lines`) for the clickable toggle row.
+    pub toggle: Option<PreparedToolToggle>,
+}
+
+/// Stable key used to track per-tool inline expansion in `App::expanded_tool_ids`.
+pub(in crate::tui::ui) fn tool_expand_key(msg: &DisplayMessage) -> String {
+    if let Some(id) = msg
+        .tool_data
+        .as_ref()
+        .map(|t| t.id.trim())
+        .filter(|id| !id.is_empty())
+    {
+        id.to_string()
+    } else {
+        format!("msg-{:016x}", msg.stable_cache_hash())
+    }
+}
+
+/// Extract a clean single-line shell command from a Bash/shell tool call.
+pub(in crate::tui::ui) fn shell_command_text(tool: &ToolCall) -> Option<String> {
+    let raw = tool
+        .input
+        .get("command")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let clean = crate::message::strip_ansi_escape_sequences(raw);
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+/// Canonical extractor for the primary file path touched by an edit/write/patch
+/// tool call (shared across tool headers, inline diffs, and edit-range tracking).
+pub(crate) fn edit_tool_file_path(tool: &ToolCall) -> Option<String> {
+    tool.input
+        .get("file_path")
+        .or_else(|| tool.input.get("path"))
+        .or_else(|| tool.input.get("notebook_path"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            tool.input
+                .get("patch_text")
+                .and_then(serde_json::Value::as_str)
+                .and_then(
+                    |patch_text| match edit_render_name(&tool.name, &tool.input) {
+                        "apply_patch" => extract_apply_patch_primary_file(patch_text),
+                        "patch" => extract_unified_patch_primary_file(patch_text),
+                        _ => None,
+                    },
+                )
+        })
+}
+
+/// Extract the primary file path (and optional 1-based start line) for
+/// file-oriented tool calls (`Read`, `Edit`, `Write`, `Patch`, `NotebookEdit`).
+pub(in crate::tui::ui) fn primary_tool_file_path(
+    tool: &ToolCall,
+) -> Option<(String, Option<usize>)> {
+    match canonical_tool_name(&tool.name) {
+        "read" | "file_read" => {
+            let path = tool
+                .input
+                .get("file_path")
+                .or_else(|| tool.input.get("path"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())?;
+            let line = tool
+                .input
+                .get("offset")
+                .or_else(|| tool.input.get("start_line"))
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| (n as usize).max(1));
+            Some((path.to_string(), line))
+        }
+        "edit" | "multiedit" | "write" | "patch" | "apply_patch" | "notebook_edit" => {
+            let path = edit_tool_file_path(tool)?;
+            Some((path, None))
+        }
+        _ => None,
+    }
+}
 
 fn tool_label(tool: &ToolCall) -> &str {
     match canonical_tool_name(&tool.name) {
@@ -28,6 +128,15 @@ pub(in crate::tui::ui) fn tool_header(
     color: Color,
     width: usize,
 ) -> Line<'static> {
+    tool_header_with_link(tool, subject, color, width).0
+}
+
+pub(in crate::tui::ui) fn tool_header_with_link(
+    tool: &ToolCall,
+    subject: &str,
+    color: Color,
+    width: usize,
+) -> (Line<'static>, Option<PreparedFileLink>) {
     let label = tool_label(tool);
     let mut spans = vec![
         Span::styled("● ", Style::default().fg(color)),
@@ -38,14 +147,41 @@ pub(in crate::tui::ui) fn tool_header(
     ];
     let subject = crate::message::strip_ansi_escape_sequences(subject);
     let subject = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prefix_width = UnicodeWidthStr::width("● ") + label.width();
     let available = width.saturating_sub(label.width() + 4);
+    let mut file_link = None;
     if !subject.is_empty() && available > 0 {
-        spans.push(Span::styled(
-            format!("({})", truncate_end_display(&subject, available)),
-            Style::default().fg(dim_color()),
-        ));
+        if let Some((full_path, line_num)) = primary_tool_file_path(tool) {
+            let displayed = truncate_path_display(&subject, available);
+            let disp_w = displayed.width();
+            spans.push(Span::styled("(", Style::default().fg(dim_color())));
+            spans.push(Span::styled(
+                displayed,
+                Style::default()
+                    .fg(theme::file_link_color())
+                    .add_modifier(Modifier::UNDERLINED),
+            ));
+            spans.push(Span::styled(")", Style::default().fg(dim_color())));
+            let col_start = prefix_width + 1; // right after "("
+            if col_start < width && disp_w > 0 {
+                file_link = Some(PreparedFileLink {
+                    abs_line: 0,
+                    col_start,
+                    col_width: disp_w.min(width.saturating_sub(col_start)),
+                    path: full_path,
+                    line_number: line_num,
+                });
+            }
+        } else {
+            let displayed = truncate_end_display(&subject, available);
+            spans.push(Span::styled(
+                format!("({displayed})"),
+                Style::default().fg(dim_color()),
+            ));
+        }
     }
-    super::super::truncate_line_with_ellipsis_to_width(&Line::from(spans), width)
+    let line = super::super::truncate_line_with_ellipsis_to_width(&Line::from(spans), width);
+    (line, file_link)
 }
 
 pub(in crate::tui::ui) fn tool_category_color(name: &str) -> Color {
@@ -70,25 +206,41 @@ pub(in crate::tui::ui) fn tool_header_with_metrics(
     width: usize,
     metrics: Vec<Span<'static>>,
 ) -> Vec<Line<'static>> {
+    tool_header_with_metrics_and_link(tool, subject, color, width, metrics).0
+}
+
+pub(in crate::tui::ui) fn tool_header_with_metrics_and_link(
+    tool: &ToolCall,
+    subject: &str,
+    color: Color,
+    width: usize,
+    metrics: Vec<Span<'static>>,
+) -> (Vec<Line<'static>>, Option<PreparedFileLink>) {
     if metrics.is_empty() {
-        return vec![tool_header(tool, subject, color, width)];
+        let (line, link) = tool_header_with_link(tool, subject, color, width);
+        return (vec![line], link);
     }
     let metrics = Line::from(metrics);
     let minimum_header = tool_label(tool).width() + 2 + if subject.is_empty() { 0 } else { 5 };
     if minimum_header + 3 + metrics.width() <= width {
-        let mut header = tool_header(tool, subject, color, width - 3 - metrics.width());
+        let (mut header, link) =
+            tool_header_with_link(tool, subject, color, width - 3 - metrics.width());
         header
             .spans
             .push(Span::styled(" · ", Style::default().fg(dim_color())));
         header.spans.extend(metrics.spans);
-        vec![header]
+        (vec![header], link)
     } else {
+        let (header, link) = tool_header_with_link(tool, subject, color, width);
         let mut detail = Line::from(vec![Span::styled("  ⎿ ", Style::default().fg(dim_color()))]);
         detail.spans.extend(metrics.spans);
-        vec![
-            tool_header(tool, subject, color, width),
-            super::super::truncate_line_with_ellipsis_to_width(&detail, width),
-        ]
+        (
+            vec![
+                header,
+                super::super::truncate_line_with_ellipsis_to_width(&detail, width),
+            ],
+            link,
+        )
     }
 }
 
@@ -108,13 +260,30 @@ pub(in crate::tui::ui) fn compact_batch_subcall_lines(
     width: usize,
     usage: Vec<Span<'static>>,
 ) -> Vec<Line<'static>> {
+    compact_batch_subcall_lines_with_link(tool, color, width, usage).0
+}
+
+pub(in crate::tui::ui) fn compact_batch_subcall_lines_with_link(
+    tool: &ToolCall,
+    color: Color,
+    width: usize,
+    usage: Vec<Span<'static>>,
+) -> (Vec<Line<'static>>, Option<PreparedFileLink>) {
     let cells = width.saturating_sub(4);
-    let mut rows =
-        tool_header_with_metrics(tool, &tool_description(tool, cells), color, cells, usage);
+    let (mut rows, mut link) = tool_header_with_metrics_and_link(
+        tool,
+        &tool_description(tool, cells),
+        color,
+        cells,
+        usage,
+    );
     for row in &mut rows {
         row.spans.insert(0, Span::raw("    "));
     }
-    rows
+    if let Some(link) = link.as_mut() {
+        link.col_start += 4;
+    }
+    (rows, link)
 }
 
 pub(in crate::tui::ui) fn running_metrics_on_header(width: usize) -> bool {
@@ -122,6 +291,23 @@ pub(in crate::tui::ui) fn running_metrics_on_header(width: usize) -> bool {
 }
 
 pub(in crate::tui::ui) fn tool_description(tool: &ToolCall, cells: usize) -> Cow<'_, str> {
+    if is_shell_tool(tool) || tool.input.get("command").is_some() {
+        if let Some(cmd) = shell_command_text(tool) {
+            return Cow::Owned(cmd);
+        }
+        if let Some(intent) = tool
+            .intent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Cow::Borrowed(intent);
+        }
+        return Cow::Borrowed("Run command");
+    }
+    if let Some((path, _)) = primary_tool_file_path(tool) {
+        return Cow::Owned(path);
+    }
     if let Some(intent) = tool
         .intent
         .as_deref()
@@ -129,8 +315,6 @@ pub(in crate::tui::ui) fn tool_description(tool: &ToolCall, cells: usize) -> Cow
         .filter(|s| !s.is_empty())
     {
         Cow::Borrowed(intent)
-    } else if is_shell_tool(tool) || tool.input.get("command").is_some() {
-        Cow::Borrowed("Run command")
     } else if is_memory_store_tool(tool) {
         Cow::Borrowed("Save memory")
     } else if tool.name.starts_with("mcp__") {
@@ -217,11 +401,271 @@ pub(in crate::tui::ui) fn pending_tool_lines(
         if let Some(progress) = progress {
             lines.extend(live_tool_output_rows(&progress.tail, cells));
         }
+    } else if is_shell_tool(tool)
+        && let Some(progress) = progress
+        && !progress.tail.trim().is_empty()
+    {
+        let mut tail_rows = Vec::new();
+        for_each_output_row(&progress.tail, cells, true, |row| tail_rows.push(row));
+        let total = tail_rows.len();
+        let show_slice: &[String] = if total > MAX_BASH_PREVIEW_LINES + 1 {
+            &tail_rows[total - MAX_BASH_PREVIEW_LINES..]
+        } else {
+            &tail_rows
+        };
+        let hidden_earlier = total.saturating_sub(show_slice.len());
+        let text_style = Style::default().fg(theme::ai_text());
+        for (idx, row) in show_slice.iter().enumerate() {
+            lines.push(styled_output_row(row.clone(), text_style, cells, idx == 0));
+        }
+        if hidden_earlier > 0 {
+            lines.push(super::super::truncate_line_with_ellipsis_to_width(
+                &Line::styled(
+                    format!("    … +{hidden_earlier} earlier lines"),
+                    Style::default().fg(dim_color()),
+                ),
+                cells,
+            ));
+        }
     }
     if centered {
         super::super::left_pad_lines_to_block_width(&mut lines, width, block);
     }
     lines
+}
+
+fn styled_output_row(text: String, style: Style, width: usize, first: bool) -> Line<'static> {
+    let line = if first {
+        Line::from(vec![
+            Span::styled("  ⎿ ", Style::default().fg(dim_color())),
+            Span::styled(text, style),
+        ])
+    } else {
+        Line::from(vec![Span::raw("    "), Span::styled(text, style)])
+    };
+    super::super::truncate_line_with_ellipsis_to_width(&line, width)
+}
+
+/// Extract a trailing non-zero exit code emitted by the runner (`\n\nExit code: N`).
+fn bash_exit_code(tool: &ToolCall, output: &str) -> Option<i32> {
+    let output = retained_tool_output(tool, output);
+    let (_, code) = output.trim_end().rsplit_once("\n\nExit code: ")?;
+    code.trim().parse::<i32>().ok().filter(|&c| c != 0)
+}
+
+/// Render Bash output for default main chat following `rayu-cli`'s exact
+/// `OutputLine` / `terminal.ts` truncation UX:
+/// - 0 lines → `  ⎿ (No output)` (or failure diagnostic in `error_color`)
+/// - 1..=4 lines (collapsed) → show ALL lines (never fold a single `+1 line`)
+/// - 5+ lines (collapsed) → show first 3 lines + clickable `… +N lines (click to expand · ctrl+o)`
+/// - expanded inline → show full command (if multiline/truncated) + up to 500
+///   lines of wrapped output + clickable `▾ collapse`
+pub(in crate::tui::ui) fn bash_preview_output_rows(
+    tool: &ToolCall,
+    raw_output: &str,
+    width: usize,
+    failed: bool,
+    tool_key: Option<&str>,
+    expanded: bool,
+) -> RenderedBashOutput {
+    let mut out = RenderedBashOutput::default();
+    if width <= 4 {
+        return out;
+    }
+
+    let body = bash_result_output(tool, raw_output);
+    // Store only the rows we might actually display (`MAX_BASH_PREVIEW_LINES + 1`
+    // collapsed, `MAX_INLINE_EXPANDED_BASH_LINES` expanded) while counting total
+    // wrapped lines in O(1) memory so huge command outputs never spike heap use.
+    let store_cap = if expanded {
+        MAX_INLINE_EXPANDED_BASH_LINES
+    } else {
+        MAX_BASH_PREVIEW_LINES + 1
+    };
+    let mut wrapped = Vec::with_capacity(store_cap.min(16));
+    let mut total = 0usize;
+    for_each_output_row(body, width, true, |row| {
+        if wrapped.len() < store_cap {
+            wrapped.push(row);
+        }
+        total += 1;
+    });
+
+    let text_style = if failed {
+        Style::default().fg(theme::error_color())
+    } else {
+        Style::default().fg(theme::ai_text())
+    };
+    let dim_st = Style::default().fg(dim_color());
+
+    let raw_cmd = tool
+        .input
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let cmd_needs_inline_expand =
+        raw_cmd.contains('\n') || raw_cmd.width() > width.saturating_sub(14);
+
+    if expanded && cmd_needs_inline_expand && !raw_cmd.is_empty() {
+        let mut cmd_rows = Vec::new();
+        for_each_output_row(raw_cmd, width, false, |row| cmd_rows.push(row));
+        for (idx, row) in cmd_rows.into_iter().enumerate() {
+            let prefix = if idx == 0 { "  $ " } else { "    " };
+            let line = Line::from(vec![
+                Span::styled(prefix, dim_st),
+                Span::styled(row, dim_st),
+            ]);
+            out.lines
+                .push(super::super::truncate_line_with_ellipsis_to_width(
+                    &line, width,
+                ));
+        }
+    }
+
+    if wrapped.is_empty() {
+        if failed {
+            let clean = crate::message::strip_ansi_escape_sequences(raw_output);
+            let reason = parse_tool_failure(&clean)
+                .map(|f| f.reason)
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| {
+                    bash_exit_code(tool, raw_output)
+                        .map(|c| format!("Exit code {c}"))
+                        .unwrap_or_else(|| "Command failed".to_string())
+                });
+            let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            out.lines
+                .push(styled_output_row(reason, text_style, width, true));
+        } else {
+            out.lines.push(tool_response("(No output)", width));
+        }
+        if expanded
+            && cmd_needs_inline_expand
+            && let Some(key) = tool_key
+        {
+            let toggle_line = out.lines.len();
+            let label = "▾ collapse";
+            let label_w = label.width();
+            out.lines
+                .push(super::super::truncate_line_with_ellipsis_to_width(
+                    &Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(label, Style::default().fg(theme::accent_color())),
+                    ]),
+                    width,
+                ));
+            out.toggle = Some(PreparedToolToggle {
+                abs_line: toggle_line,
+                col_start: 4,
+                col_width: label_w.min(width.saturating_sub(4)),
+                tool_key: key.to_string(),
+            });
+        }
+        return out;
+    }
+
+    if !expanded {
+        let show_count = if total > MAX_BASH_PREVIEW_LINES + 1 {
+            MAX_BASH_PREVIEW_LINES
+        } else {
+            total
+        };
+        for (idx, row) in wrapped.iter().take(show_count).enumerate() {
+            out.lines
+                .push(styled_output_row(row.clone(), text_style, width, idx == 0));
+        }
+        if total > show_count {
+            let hidden = total - show_count;
+            let toggle_line = out.lines.len();
+            let prefix = format!("… +{hidden} lines ");
+            let action = if tool_key.is_some() {
+                "(click to expand · ctrl+o)"
+            } else {
+                "(ctrl+o to expand)"
+            };
+            let full = format!("{prefix}{action}");
+            let budget = width.saturating_sub(4);
+            let line = if full.width() <= budget {
+                Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(prefix, dim_st),
+                    Span::styled(action, Style::default().fg(theme::accent_color())),
+                ])
+            } else {
+                super::super::truncate_line_with_ellipsis_to_width(
+                    &Line::from(vec![Span::raw("    "), Span::styled(full, dim_st)]),
+                    width,
+                )
+            };
+            let hit_w = line.width().saturating_sub(4);
+            out.lines.push(line);
+            if let Some(key) = tool_key
+                && hit_w > 0
+            {
+                out.toggle = Some(PreparedToolToggle {
+                    abs_line: toggle_line,
+                    col_start: 4,
+                    col_width: hit_w,
+                    tool_key: key.to_string(),
+                });
+            }
+        }
+    } else {
+        let show_count = total.min(MAX_INLINE_EXPANDED_BASH_LINES);
+        for (idx, row) in wrapped.iter().take(show_count).enumerate() {
+            out.lines
+                .push(styled_output_row(row.clone(), text_style, width, idx == 0));
+        }
+        if total > show_count {
+            let extra = total - show_count;
+            out.lines
+                .push(super::super::truncate_line_with_ellipsis_to_width(
+                    &Line::styled(
+                        format!("    … +{extra} more lines (press ctrl+o for full transcript)"),
+                        dim_st,
+                    ),
+                    width,
+                ));
+        }
+        if (total > MAX_BASH_PREVIEW_LINES + 1 || cmd_needs_inline_expand)
+            && let Some(key) = tool_key
+        {
+            let toggle_line = out.lines.len();
+            let label = "▾ collapse";
+            let label_w = label.width();
+            out.lines
+                .push(super::super::truncate_line_with_ellipsis_to_width(
+                    &Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(label, Style::default().fg(theme::accent_color())),
+                    ]),
+                    width,
+                ));
+            out.toggle = Some(PreparedToolToggle {
+                abs_line: toggle_line,
+                col_start: 4,
+                col_width: label_w.min(width.saturating_sub(4)),
+                tool_key: key.to_string(),
+            });
+        }
+    }
+
+    if failed && let Some(code) = bash_exit_code(tool, raw_output) {
+        out.lines
+            .push(super::super::truncate_line_with_ellipsis_to_width(
+                &Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(
+                        format!("Exit code {code}"),
+                        Style::default().fg(theme::error_color()),
+                    ),
+                ]),
+                width,
+            ));
+    }
+
+    out
 }
 
 pub(in crate::tui::ui) fn live_tool_output_rows(output: &str, width: usize) -> Vec<Line<'static>> {
@@ -364,7 +808,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_bash_stream_is_visible_only_in_details() {
+    fn pending_bash_shows_command_and_live_tail_in_main_chat() {
         let tool = ToolCall {
             id: "shell".into(),
             name: "bash".into(),
@@ -381,8 +825,9 @@ mod tests {
             tail: "fixture output".into(),
         };
         let compact = pending_tool_lines(&message, 80, Some(&progress), false);
-        assert_eq!(compact.len(), 1);
-        assert!(compact[0].to_string().contains("Bash(Check the fixture)"));
+        assert_eq!(compact.len(), 2);
+        assert!(compact[0].to_string().contains("Bash(printf example)"));
+        assert!(compact[1].to_string().contains("fixture output"));
         let details = pending_tool_lines(&message, 80, Some(&progress), true)
             .iter()
             .map(ToString::to_string)
@@ -396,6 +841,55 @@ mod tests {
             !details.contains("Arguments") && !details.contains("90000"),
             "{details}"
         );
+    }
+
+    #[test]
+    fn bash_preview_follows_three_line_plus_one_no_fold_rule() {
+        let tool = ToolCall {
+            id: "bash-1".into(),
+            name: "bash".into(),
+            input: serde_json::json!({"command": "cargo test"}),
+            ..Default::default()
+        };
+
+        // Empty output -> (No output)
+        let empty = bash_preview_output_rows(&tool, "", 80, false, Some("bash-1"), false);
+        assert_eq!(empty.lines.len(), 1);
+        assert!(empty.lines[0].to_string().contains("(No output)"));
+        assert!(empty.toggle.is_none());
+
+        // 4 lines -> show all 4 directly, never fold "+1 line"
+        let four =
+            bash_preview_output_rows(&tool, "l1\nl2\nl3\nl4", 80, false, Some("bash-1"), false);
+        assert_eq!(four.lines.len(), 4);
+        assert!(four.lines[3].to_string().contains("l4"));
+        assert!(four.toggle.is_none());
+
+        // 5 lines -> show 3 lines + clickable fold row "+2 lines"
+        let five = bash_preview_output_rows(
+            &tool,
+            "l1\nl2\nl3\nl4\nl5",
+            80,
+            false,
+            Some("bash-1"),
+            false,
+        );
+        assert_eq!(five.lines.len(), 4);
+        assert!(five.lines[2].to_string().contains("l3"));
+        assert!(five.lines[3].to_string().contains("+2 lines"));
+        let toggle = five
+            .toggle
+            .expect("5-line bash output should be expandable");
+        assert_eq!(toggle.abs_line, 3);
+        assert_eq!(toggle.tool_key, "bash-1");
+
+        // Expanded -> all 5 lines + clickable collapse row
+        let expanded =
+            bash_preview_output_rows(&tool, "l1\nl2\nl3\nl4\nl5", 80, false, Some("bash-1"), true);
+        assert_eq!(expanded.lines.len(), 6);
+        assert!(expanded.lines[4].to_string().contains("l5"));
+        assert!(expanded.lines[5].to_string().contains("collapse"));
+        assert_eq!(expanded.toggle.unwrap().abs_line, 5);
     }
 
     #[test]

@@ -227,6 +227,8 @@ fn test_active_file_diff_context_resolves_visible_edit() {
             },
         ],
         copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
         message_boundaries: Vec::new(),
         mermaid_pending_epoch: None,
     };
