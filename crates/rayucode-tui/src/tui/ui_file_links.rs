@@ -8,11 +8,51 @@
 use ratatui::prelude::*;
 use rayucode_tui_messages::PreparedFileLink;
 use rayucode_tui_style::theme::file_link_color;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
+
+/// Per-session UI state for inline expandable tool outputs (Bash & structured
+/// diffs) and target `:line` highlights in the Right Side Panel code viewer.
+#[derive(Clone, Debug, Default)]
+pub struct RichDisplayUiState {
+    pub(crate) expanded_tool_ids: HashSet<String>,
+    pub(crate) expanded_tool_outputs_version: u64,
+    pub(crate) side_panel_highlight_lines: HashMap<String, usize>,
+}
+
+impl RichDisplayUiState {
+    pub fn clear(&mut self) {
+        self.expanded_tool_ids.clear();
+        self.expanded_tool_outputs_version = self.expanded_tool_outputs_version.wrapping_add(1);
+        self.side_panel_highlight_lines.clear();
+    }
+
+    pub fn toggle_tool(&mut self, tool_key: &str) {
+        if !self.expanded_tool_ids.remove(tool_key) {
+            self.expanded_tool_ids.insert(tool_key.to_string());
+        }
+        self.expanded_tool_outputs_version = self.expanded_tool_outputs_version.wrapping_add(1);
+    }
+
+    pub fn is_tool_expanded(&self, tool_key: &str) -> bool {
+        self.expanded_tool_ids.contains(tool_key)
+    }
+
+    pub fn highlight_line(&self, page_id: &str) -> Option<usize> {
+        self.side_panel_highlight_lines.get(page_id).copied()
+    }
+
+    pub fn set_highlight_line(&mut self, page_id: String, line: Option<usize>) {
+        if let Some(line) = line {
+            self.side_panel_highlight_lines.insert(page_id, line);
+        } else {
+            self.side_panel_highlight_lines.remove(&page_id);
+        }
+    }
+}
 
 const PATH_CACHE_MAX_ENTRIES: usize = 2048;
 const PATH_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -335,8 +375,7 @@ pub(crate) fn linkify_rendered_lines(
                     continue;
                 }
                 let tok_start = pos;
-                while pos < text.len() {
-                    let ch = text[pos..].chars().next().unwrap();
+                while let Some(ch) = text[pos..].chars().next() {
                     if ch.is_whitespace() {
                         break;
                     }

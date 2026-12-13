@@ -450,7 +450,10 @@ fn styled_output_row(text: String, style: Style, width: usize, first: bool) -> L
 fn bash_exit_code(tool: &ToolCall, output: &str) -> Option<i32> {
     let output = retained_tool_output(tool, output);
     let (_, code) = output.trim_end().rsplit_once("\n\nExit code: ")?;
-    code.trim().parse::<i32>().ok().filter(|&c| c != 0)
+    match code.trim().parse::<i32>() {
+        Ok(c) if c != 0 => Some(c),
+        _ => None,
+    }
 }
 
 /// Render Bash output for default main chat following `rayu-cli`'s exact

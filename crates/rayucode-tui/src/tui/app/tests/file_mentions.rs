@@ -221,3 +221,5 @@ fn at_mention_renders_overlay_and_preserves_cursor_geometry() {
         "expected composer text with @ mentions intact:\n{rendered}"
     );
 }
+
+include!("tui_rich_display_tests.rs");

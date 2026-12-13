@@ -767,6 +767,10 @@ async fn streaming_relays_the_first_chunk_before_the_upstream_finishes() {
         first_chunk_at < headers_at + Duration::from_millis(250),
         "first chunk took {first_chunk_at:?} (headers {headers_at:?}); it must not wait for the 300ms tail"
     );
+    assert!(
+        crate::runtime_activity::global().try_idle().is_none(),
+        "an active Claude stream must defer an idle runtime upgrade"
+    );
 
     let mut rest = Vec::new();
     while let Some(chunk) = response.chunk().await.expect("later chunk") {

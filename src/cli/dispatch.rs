@@ -353,20 +353,17 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                     anyhow::bail!("`rayu api-bridge --stdio` is only supported on Unix platforms");
                 }
             }
-            // Start the daemon best-effort using this exact binary so the
-            // harness bridge and daemon never diverge across stale shared-server
-            // symlinks; continue if a usable daemon already holds the runtime dir.
-            if let Err(error) = spawn_server_with_executable(
+            // A bridge without a native daemon can bind the API socket but
+            // cannot complete any client handshake. Surface bootstrap errors
+            // to the launcher so it can retry instead of publishing that state.
+            spawn_server_with_executable(
                 &args.provider,
                 args.model.as_deref(),
                 args.provider_profile.as_deref(),
                 std::env::current_exe().ok(),
             )
             .await
-            {
-                eprintln!("api-bridge: could not start the rayu server: {error:#}");
-                eprintln!("api-bridge: continuing; an already-running server will still be used");
-            }
+            .context("api-bridge: could not start the rayu server")?;
             let api_socket = api_socket
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(rayucode_harness_api_server::api_socket_path);
@@ -1718,7 +1715,9 @@ async fn spawn_server_with_lifetime(
         let mut child = server::spawn_server_notify(&mut cmd).await?;
         // Reap the spawned daemon child asynchronously so long-lived callers
         // such as `api-bridge` never leave `[rayu] <defunct>` zombie processes.
-        tokio::task::spawn_blocking(move || {
+        // A detached thread also lets short-lived launchers exit while the
+        // daemon is still running. Tokio waits for blocking tasks at shutdown.
+        std::thread::spawn(move || {
             let _ = child.wait();
         });
         startup_profile::mark("server_ready");

@@ -5627,6 +5627,7 @@ dependencies = [
  "rayucode-applet-types",
  "rayucode-session-types",
  "rayucode-side-panel-types",
+ "rayucode-storage",
  "rayucode-todo-policy",
  "rayucode-tool-types",
  "rayucode-usage-types",

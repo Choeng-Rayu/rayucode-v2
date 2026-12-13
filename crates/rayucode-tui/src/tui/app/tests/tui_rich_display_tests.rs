@@ -286,10 +286,7 @@ fn test_clicking_file_paths_opens_side_panel_code_viewer_at_target_line() {
             "source file must open as linked-code page: {}",
             focused.id
         );
-        assert_eq!(
-            app.side_panel_highlight_lines.get(&focused.id).copied(),
-            Some(25)
-        );
+        assert_eq!(app.rich_display_ui.highlight_line(&focused.id), Some(25));
         assert!(app.diff_pane_focus);
 
         let panel_frame = render_and_snap(&app, &mut terminal);
@@ -328,9 +325,7 @@ fn test_clicking_file_paths_opens_side_panel_code_viewer_at_target_line() {
             .focused_page()
             .expect("clicking Read(...) tool header must open Right Side Panel");
         assert_eq!(
-            app.side_panel_highlight_lines
-                .get(&focused_from_tool.id)
-                .copied(),
+            app.rich_display_ui.highlight_line(&focused_from_tool.id),
             Some(10),
             "centered={centered}: Read tool header click must jump to offset line 10"
         );
@@ -342,28 +337,34 @@ fn test_clicking_file_paths_opens_side_panel_code_viewer_at_target_line() {
 fn test_build_editor_command_at_line_formats_line_jump_args() {
     let path = std::path::Path::new("/repo/src/lib.rs");
 
-    let nvim = commands::build_editor_command_at_line("nvim", path, Some(42)).unwrap();
+    let nvim =
+        navigation::file_links::build_editor_command_at_line("nvim", path, Some(42)).unwrap();
     let nvim_args: Vec<_> = nvim
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     assert_eq!(nvim_args, vec!["+42", "/repo/src/lib.rs"]);
 
-    let code = commands::build_editor_command_at_line("code --wait", path, Some(42)).unwrap();
+    let code =
+        navigation::file_links::build_editor_command_at_line("code --wait", path, Some(42))
+            .unwrap();
     let code_args: Vec<_> = code
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     assert_eq!(code_args, vec!["--wait", "--goto", "/repo/src/lib.rs:42"]);
 
-    let zed = commands::build_editor_command_at_line("zed", path, Some(17)).unwrap();
+    let zed =
+        navigation::file_links::build_editor_command_at_line("zed", path, Some(17)).unwrap();
     let zed_args: Vec<_> = zed
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     assert_eq!(zed_args, vec!["/repo/src/lib.rs:17"]);
 
-    let unknown = commands::build_editor_command_at_line("my-custom-ed", path, Some(9)).unwrap();
+    let unknown =
+        navigation::file_links::build_editor_command_at_line("my-custom-ed", path, Some(9))
+            .unwrap();
     let unknown_args: Vec<_> = unknown
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())

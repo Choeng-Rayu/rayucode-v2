@@ -225,6 +225,10 @@ fn active_turn_or_tool_refuses_upgrade_without_firing_cancel() {
         UpgradeDecision::Busy
     ));
     assert!(!signal.is_set());
+    assert!(matches!(
+        reserve_upgrade(verified.clone(), "2.0.0", "2.0.0", &gate).unwrap(),
+        UpgradeDecision::Busy
+    ));
     drop(turn);
     assert!(matches!(
         reserve_upgrade(verified, "2.0.0", "1.0.0", &gate).unwrap(),

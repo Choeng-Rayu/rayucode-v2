@@ -7,12 +7,12 @@
 
 import os from "node:os";
 import path from "node:path";
+import fs from "node:fs";
 import { createHash } from "node:crypto";
 
 /**
- * A RayuCode product. Each signs in to its own Rayu account session and runs
- * its own daemon, while all of them share `~/.rayu` (sessions, skills, MCP,
- * configuration). Mirrors `rayucode_core::product::Product`.
+ * A RayuCode product. Each signs in to its own Rayu account session on the
+ * shared daemon. Mirrors `rayucode_core::product::Product`.
  */
 export type RayuProduct = "cli" | "vscode" | "desktop";
 
@@ -56,6 +56,16 @@ export function runtimeDir(product?: RayuProduct): string {
 function baseRuntimeDir(): string {
   const xdg = process.env.XDG_RUNTIME_DIR;
   if (xdg) return xdg;
+  if (process.platform === "linux" && process.geteuid) {
+    const uid = process.geteuid();
+    const dir = `/run/user/${uid}`;
+    try {
+      const stat = fs.lstatSync(dir);
+      if (stat.isDirectory() && stat.uid === uid && (stat.mode & 0o077) === 0) return dir;
+    } catch {
+      // The session directory may be absent or unavailable.
+    }
+  }
   if (process.platform === "darwin" && process.env.TMPDIR) {
     return process.env.TMPDIR;
   }
@@ -63,10 +73,8 @@ function baseRuntimeDir(): string {
 }
 
 function userDiscriminator(): string {
-  const raw =
-    process.platform === "win32"
-      ? (process.env.USERNAME ?? process.env.USER)
-      : (process.env.UID ?? process.env.USER);
+  if (process.geteuid) return String(process.geteuid());
+  const raw = process.env.USERNAME ?? process.env.USER;
   return sanitize(raw ?? "user");
 }
 
@@ -106,9 +114,7 @@ export function transportEndpoint(socketPath: string): string {
  * verbatim.
  */
 export function sharedRuntimeDir(): string {
-  const explicit = process.env.RAYU_RUNTIME_DIR;
-  if (explicit) return explicit;
-  return baseRuntimeDir();
+  return runtimeDir("cli");
 }
 
 /**

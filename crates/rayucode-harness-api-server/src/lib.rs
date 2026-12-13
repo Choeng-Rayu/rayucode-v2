@@ -181,19 +181,18 @@ async fn daemon_capabilities(socket: &std::path::Path) -> Option<Vec<String>> {
 /// Reuses a fresh cached snapshot for the same socket identity without dialing
 /// a redundant disposable connection. Falls back to a stale snapshot for the
 /// same socket identity if a refresh probe times out while the daemon is busy.
-async fn daemon_capabilities_for_hello(socket: &std::path::Path) -> Vec<String> {
+async fn daemon_capabilities_for_hello(socket: &std::path::Path) -> Option<Vec<String>> {
     let current_id = socket_identity(socket);
     let cached = cached_daemon_capabilities_entry(socket)
         .filter(|entry| entry.identity.is_some() && entry.identity == current_id);
     if let Some(ref entry) = cached
         && entry.fetched_at.elapsed() < DAEMON_CAPS_TTL
     {
-        return entry.caps.clone();
+        return Some(entry.caps.clone());
     }
     daemon_capabilities(socket)
         .await
         .or_else(|| cached.map(|entry| entry.caps))
-        .unwrap_or_default()
 }
 
 #[derive(Clone, Default)]
@@ -1399,6 +1398,29 @@ where
         .with_context(|| format!("connect legacy socket {}", legacy_socket.display()))?;
     let daemon_connected = hello_at.elapsed();
     let daemon_caps = daemon_capabilities_for_hello(&legacy_socket).await;
+    let process_product = rayucode_base::product::Product::current();
+    if daemon_caps.is_none()
+        && upgrade_controller.is_some()
+        && requested_product.is_some_and(|product| product != process_product)
+    {
+        // A failed probe is inconclusive. Advertising the process product here
+        // would send a reconnecting GUI to its legacy isolated daemon.
+        let frame = ServerFrame::reply(
+            reply_to,
+            ApiEvent::Error {
+                code: ErrorCode::Busy,
+                message:
+                    "The Rayu daemon did not answer its capability probe. Retry the connection."
+                        .into(),
+                detail_code: None,
+                model_code: None,
+                request_url: None,
+            },
+        );
+        write_json_line(&mut write_half, &frame).await?;
+        return Ok(());
+    }
+    let daemon_caps = daemon_caps.unwrap_or_default();
     timing::log(&format!(
         "hello client={client_name} first_frame={:.1}ms daemon_connect={:.1}ms daemon_caps={:.1}ms",
         timing::ms(pending.connection_age() - hello_at.elapsed()),
@@ -1430,9 +1452,9 @@ where
         .iter()
         .any(|cap| cap == rayucode_harness_api::MULTI_PRODUCT_SESSIONS_CAPABILITY);
     let effective_product = if shared_daemon_supported {
-        requested_product.unwrap_or_else(rayucode_base::product::Product::current)
+        requested_product.unwrap_or(process_product)
     } else {
-        rayucode_base::product::Product::current()
+        process_product
     };
     let upgrade_runtime_supported = upgrade_controller.is_some() && shared_daemon_supported;
     let model_route_presentation = rayucode_harness_api::MODEL_ROUTE_PRESENTATION_CAPABILITY;
@@ -2039,187 +2061,7 @@ where
 mod runtime_command_compat_tests;
 
 #[cfg(all(test, unix))]
-mod public_acceptance_tests {
-    use super::*;
-    use serde_json::json;
-    use std::ffi::OsString;
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    use tokio::net::{UnixListener, UnixStream};
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn stdio_stream_handshake_ping_and_eof() {
-        let path = std::env::temp_dir().join(format!(
-            "rayu-stdio-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let listener = UnixListener::bind(&path).unwrap();
-        let (client, bridge) = tokio::io::duplex(4096);
-        let (read, write) = tokio::io::split(bridge);
-        let task = tokio::spawn(run_bridge_stream(read, write, path.clone()));
-        let (client_read, mut client_write) = tokio::io::split(client);
-        let mut reader = BufReader::new(client_read);
-        write_json_line(&mut client_write, &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"client":"stdio-test"})).await.unwrap();
-        let (_daemon, _) = listener.accept().await.unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        let hello_reply: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(hello_reply["ev"], "hello_ok");
-        assert!(
-            hello_reply["capabilities"]
-                .as_array()
-                .is_some_and(|caps| caps.iter().any(|cap| cap == "file_changes"))
-        );
-        write_json_line(&mut client_write, &json!({"v":1,"id":2,"req":"ping"}))
-            .await
-            .unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let pong: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(pong["ev"], "pong");
-        assert_eq!(pong["reply_to"], 2);
-        drop(client_write);
-        drop(reader);
-        tokio::time::timeout(std::time::Duration::from_secs(2), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        drop(listener);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[tokio::test]
-    async fn stdio_does_not_confirm_handshake_when_native_daemon_is_missing() {
-        let (mut client, bridge) = tokio::io::duplex(4096);
-        let (read, write) = tokio::io::split(bridge);
-        let task = tokio::spawn(run_bridge_stream(
-            read,
-            write,
-            PathBuf::from("/nonexistent-rayu-stdio-test/daemon.sock"),
-        ));
-        write_json_line(
-            &mut client,
-            &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1}),
-        )
-        .await
-        .unwrap();
-        let error = task.await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("connect legacy socket"));
-    }
-
-    struct RayuHomeGuard(Option<OsString>);
-
-    impl Drop for RayuHomeGuard {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => unsafe { std::env::set_var("RAYU_HOME", value) },
-                None => unsafe { std::env::remove_var("RAYU_HOME") },
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn public_socket_keeps_its_attachment_after_another_sessions_state() {
-        let _home_lock = translate::rayu_home_test_lock();
-        let root = std::env::temp_dir().join(format!(
-            "rayu-api-attachment-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let previous_home = std::env::var_os("RAYU_HOME");
-        unsafe { std::env::set_var("RAYU_HOME", &root) };
-        let _home_guard = RayuHomeGuard(previous_home);
-        let sessions = root.join("sessions");
-        std::fs::create_dir_all(&sessions).unwrap();
-        std::fs::write(
-            sessions.join("session_alpha.json"),
-            json!({"working_dir": "/workspace/alpha", "messages": []}).to_string(),
-        )
-        .unwrap();
-        let api_path = root.join("api.sock");
-        let legacy_path = root.join("legacy.sock");
-        let legacy_listener = UnixListener::bind(&legacy_path).unwrap();
-
-        let fake_daemon = tokio::spawn(async move {
-            let (stream, _) = legacy_listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut lines = BufReader::new(read).lines();
-            let mut attached_state_id = None;
-            while let Some(line) = lines.next_line().await.unwrap() {
-                let request: Value = serde_json::from_str(&line).unwrap();
-                match request["type"].as_str() {
-                    Some("state") if attached_state_id.is_none() => {
-                        let id = request["id"].as_u64().unwrap();
-                        attached_state_id = Some(id);
-                        write_json_line(
-                            &mut write,
-                            &json!({"type":"state", "id":id, "session_id":"session_alpha"}),
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    Some("message") => {
-                        assert_eq!(request["content"], "public boundary prompt");
-                        return;
-                    }
-                    _ => {}
-                }
-                if attached_state_id.is_some() {
-                    write_json_line(
-                        &mut write,
-                        &json!({"type":"state", "id":999_999, "session_id":"session_beta"}),
-                    )
-                    .await
-                    .unwrap();
-                    attached_state_id = None;
-                }
-            }
-            panic!("API connection closed before the message reached the attached session");
-        });
-
-        let bridge = tokio::spawn(run_bridge(api_path.clone(), legacy_path));
-        let stream = loop {
-            match UnixStream::connect(&api_path).await {
-                Ok(stream) => break stream,
-                Err(_) => tokio::task::yield_now().await,
-            }
-        };
-        let (read, mut write) = stream.into_split();
-        let mut replies = BufReader::new(read).lines();
-        for request in [
-            json!({"id":1, "req":"hello", "min_version":1, "max_version":1, "client":"acceptance-test"}),
-            json!({"id":2, "req":"attach_session", "session_id":"session_alpha"}),
-        ] {
-            write_json_line(&mut write, &request).await.unwrap();
-            replies
-                .next_line()
-                .await
-                .unwrap()
-                .expect("public API reply");
-        }
-        write_json_line(
-            &mut write,
-            &json!({"id":3, "req":"send_message", "session_id":"session_alpha", "content":"public boundary prompt"}),
-        )
-        .await
-        .unwrap();
-
-        tokio::time::timeout(std::time::Duration::from_secs(2), fake_daemon)
-            .await
-            .expect("message should cross the API/legacy boundary")
-            .unwrap();
-        bridge.abort();
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
+mod public_acceptance_tests;
 
 #[cfg(test)]
 #[path = "framing_tests.rs"]
@@ -2645,7 +2487,7 @@ mod fragmented_reply_tests {
 
         // Direct probe reports None on timeout while hello reuses the cached snapshot.
         let second = daemon_capabilities_for_hello(&path).await;
-        assert_eq!(second, first);
+        assert_eq!(second, Some(first));
 
         server_task.abort();
         let _ = std::fs::remove_file(path);
@@ -2689,7 +2531,11 @@ mod fragmented_reply_tests {
         });
 
         let first = daemon_capabilities_for_hello(&path).await;
-        assert!(first.iter().any(|c| c == "persistent_control_stream"));
+        assert!(
+            first
+                .as_ref()
+                .is_some_and(|caps| caps.iter().any(|c| c == "persistent_control_stream"))
+        );
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Fresh cache hit must NOT dial a second connection and must be sub-50ms.
@@ -2726,7 +2572,7 @@ mod fragmented_reply_tests {
         });
 
         let third = daemon_capabilities_for_hello(&path).await;
-        assert_eq!(third, vec!["runtime_commands".to_string()]);
+        assert_eq!(third, Some(vec!["runtime_commands".to_string()]));
         server_task2.await.unwrap();
         let _ = std::fs::remove_file(path);
     }

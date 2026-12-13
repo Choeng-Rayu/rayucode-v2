@@ -6,6 +6,7 @@ mod await_members_state;
 pub use await_members_state::set_dependency_delivery as set_await_dependency_delivery;
 pub(crate) use await_members_state::subscribe_dependency as subscribe_await_dependency;
 mod background_tasks;
+mod claude_bridge_spawn;
 mod client_actions;
 mod client_api;
 mod client_comm;
@@ -1155,6 +1156,7 @@ impl Server {
         main_listener: Listener,
         debug_listener: Listener,
         server_start_time: Instant,
+        claude_listeners: Arc<()>,
     ) -> (
         ServerRuntime,
         tokio::task::JoinHandle<()>,
@@ -1217,7 +1219,8 @@ impl Server {
         // Spawn WebSocket gateway for iOS/web clients (if enabled)
         self.spawn_gateway(runtime.clone()).await;
         // Loopback Claude Code / Claude Desktop bridge (if enabled)
-        self.spawn_claude_bridge(runtime.clone()).await;
+        self.spawn_claude_bridge(runtime.clone(), claude_listeners)
+            .await;
         // Register this daemon's socket for cross-product discovery (Telegram
         // routing across CLI / Desktop / VS Code) for every non-temporary daemon,
         // even when launched with a product-specific socket path.
@@ -1247,6 +1250,7 @@ impl Server {
         &self,
         server_start_time: Instant,
         temporary_server_policy: Option<lifecycle::TemporaryServerPolicy>,
+        claude_listeners: std::sync::Weak<()>,
     ) {
         // Register before any producer is spawned, not on the monitor's first
         // poll. Startup reconciliation and resumed awaits may publish at once.
@@ -1843,6 +1847,9 @@ impl Server {
             let idle_swarm_state = self.swarm_state.clone();
             let idle_server_name = self.identity.name.clone();
             let supports_telegram = telegram_bridge::enabled(&self.socket_path);
+            let supports_claude = socket::is_shared_socket(&self.socket_path)
+                && rayucode_core::product::Product::current()
+                    == rayucode_core::product::Product::Cli;
             tokio::spawn(async move {
                 let mut idle_since: Option<std::time::Instant> = None;
                 let mut check_interval = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -1855,8 +1862,13 @@ impl Server {
                         has_live_headless_worker(&idle_sessions, &idle_swarm_state).await;
 
                     let keeps_telegram = supports_telegram && telegram_bridge::keeps_daemon_alive();
-                    if idle_monitor_should_start(count, has_live_headless_worker || keeps_telegram)
-                    {
+                    // Claude clients reach the daemon over HTTP and cannot
+                    // restart it on demand once their profile is configured.
+                    let keeps_claude = supports_claude && claude_listeners.strong_count() > 0;
+                    if idle_monitor_should_start(
+                        count,
+                        has_live_headless_worker || keeps_telegram || keeps_claude,
+                    ) {
                         // No clients connected
                         if idle_since.is_none() {
                             idle_since = Some(std::time::Instant::now());
@@ -2538,9 +2550,19 @@ impl Server {
 
         let server_start_time = Instant::now();
 
-        self.spawn_background_tasks(server_start_time, temporary_server_policy);
+        let claude_listeners = Arc::new(());
+        self.spawn_background_tasks(
+            server_start_time,
+            temporary_server_policy,
+            Arc::downgrade(&claude_listeners),
+        );
         let (runtime, main_handle, debug_handle) = self
-            .finish_startup_after_bind(main_listener, debug_listener, server_start_time)
+            .finish_startup_after_bind(
+                main_listener,
+                debug_listener,
+                server_start_time,
+                claude_listeners,
+            )
             .await;
 
         // If either listener exits unexpectedly, stop accepting work and wait
@@ -2599,94 +2621,6 @@ impl Server {
             .await;
         if listener_spawned {
             let _ = listener_runtime.spawn_gateway_accept_loop(client_rx).await;
-        }
-    }
-
-    /// Start the loopback Claude Code / Claude Desktop bridge listeners.
-    ///
-    /// A bind failure (another process on the port) is a warning, never a
-    /// startup failure: the daemon is still fully usable without the bridge.
-    async fn spawn_claude_bridge(&self, runtime: ServerRuntime) {
-        let config = match &self.claude_bridge_config_override {
-            Some(override_config) => override_config.clone(),
-            None => crate::config::config().claude_bridge.clone(),
-        };
-        if !config.enabled {
-            return;
-        }
-        // Unit/startup tests build real servers; they must never grab the fixed
-        // 7644/7645 ports. An explicit override (used by the bridge's own tests)
-        // opts back in on port 0, which binds an ephemeral port.
-        if cfg!(test) && self.claude_bridge_config_override.is_none() {
-            return;
-        }
-        // An isolated daemon (`RAYU_TEMP_SERVER`, used by every e2e/one-shot
-        // server) is not the user's long-lived daemon: it must not take the
-        // shared bridge ports away from it.
-        if self.claude_bridge_config_override.is_none()
-            && lifecycle::temporary_server_policy_from_env().is_some()
-        {
-            return;
-        }
-
-        let token = match crate::claude_bridge::load_or_create_token() {
-            Ok(token) => token,
-            Err(error) => {
-                crate::logging::warn(&format!(
-                    "Claude bridge disabled: could not create its auth token: {error}"
-                ));
-                return;
-            }
-        };
-
-        let listeners = [
-            (crate::claude_bridge::Mode::Code, config.port),
-            (crate::claude_bridge::Mode::Desktop, config.desktop_port),
-        ];
-        for (mode, port) in listeners {
-            let listener = match crate::claude_bridge::bind(port) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    crate::logging::warn(&format!(
-                        "Claude bridge ({}) not started on port {port}: {error}",
-                        mode.as_str()
-                    ));
-                    continue;
-                }
-            };
-            let bound_port = listener
-                .local_addr()
-                .map(|addr| addr.port())
-                .unwrap_or(port);
-            let bridge = match crate::claude_bridge::Bridge::new(
-                mode,
-                bound_port,
-                token.clone(),
-                config.desktop_routes.clone(),
-            ) {
-                Ok(bridge) => bridge,
-                Err(error) => {
-                    crate::logging::warn(&format!(
-                        "Claude bridge ({}) not started: {error}",
-                        mode.as_str()
-                    ));
-                    continue;
-                }
-            };
-            crate::logging::info(&format!(
-                "Claude bridge ({}) listening on 127.0.0.1:{bound_port}",
-                mode.as_str()
-            ));
-            let spawned = runtime
-                .spawn_background_task(async move {
-                    if let Err(error) = crate::claude_bridge::serve(bridge, listener).await {
-                        crate::logging::error(&format!("Claude bridge error: {error}"));
-                    }
-                })
-                .await;
-            if !spawned {
-                crate::logging::warn("Claude bridge listener task could not be spawned");
-            }
         }
     }
 }
