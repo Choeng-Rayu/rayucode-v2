@@ -54,6 +54,43 @@ test("shared socket resolvers ignore RAYU_PRODUCT and honor explicit overrides",
   }
 });
 
+test("Unix runtime fallback uses the effective UID even when the login name differs", { skip: !process.geteuid }, (t) => {
+  const saved = { ...process.env };
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "rayu-sdk-runtime-"));
+  t.mock.method(fs, "lstatSync", () => { throw new Error("No login runtime directory"); });
+  try {
+    delete process.env.RAYU_RUNTIME_DIR;
+    delete process.env.XDG_RUNTIME_DIR;
+    delete process.env.RAYU_API_SOCKET;
+    delete process.env.UID;
+    process.env.USER = "different-login-name";
+    if (process.platform === "darwin") delete process.env.TMPDIR;
+    else process.env.TMPDIR = temp;
+    assert.equal(sharedApiSocketPath(), path.join(os.tmpdir(), `rayu-${process.geteuid!()}`, "rayu-api.sock"));
+  } finally {
+    process.env = saved;
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("Linux GUI without XDG_RUNTIME_DIR finds the CLI's private login directory", { skip: process.platform !== "linux" }, (t) => {
+  const saved = { ...process.env };
+  const uid = process.geteuid!();
+  const dir = `/run/user/${uid}`;
+  t.mock.method(fs, "lstatSync", (resolved: string) => {
+    assert.equal(resolved, dir);
+    return { isDirectory: () => true, uid, mode: 0o40700 };
+  });
+  try {
+    delete process.env.RAYU_RUNTIME_DIR;
+    delete process.env.XDG_RUNTIME_DIR;
+    delete process.env.RAYU_API_SOCKET;
+    assert.equal(sharedApiSocketPath(), path.join(dir, "rayu-api.sock"));
+  } finally {
+    process.env = saved;
+  }
+});
+
 test("connect sends Hello.product, receives PeerUserMessage + active_products, and calls upgradeRuntime", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rayu-sdk-v121-"));
   const socketPath = path.join(dir, "rayu-api.sock");

@@ -10,6 +10,7 @@
 //! The rules match `rayucode-storage::runtime_dir` so the API socket always lands
 //! beside the daemon socket it bridges to.
 
+use rayucode_storage::base_runtime_dir_path;
 use std::path::PathBuf;
 
 /// Runtime directory holding the daemon and API sockets.
@@ -22,7 +23,7 @@ pub fn runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
-    let base = base_runtime_dir();
+    let base = base_runtime_dir_path();
     match product_runtime_subdir(std::env::var("RAYU_PRODUCT").ok().as_deref()) {
         Some(subdir) => base.join(subdir),
         None => base,
@@ -40,53 +41,6 @@ pub fn product_runtime_subdir(product: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn base_runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir);
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(dir) = std::env::var("TMPDIR") {
-        return PathBuf::from(dir);
-    }
-    fallback_runtime_dir()
-}
-
-fn fallback_runtime_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("rayu-{}", runtime_user_discriminator()))
-}
-
-#[cfg(unix)]
-fn runtime_user_discriminator() -> String {
-    // Read the uid without pulling in libc: the API crate is deliberately
-    // dependency-light, and this only needs to disambiguate users in $TMPDIR.
-    std::env::var("UID")
-        .ok()
-        .or_else(|| std::env::var("USER").ok())
-        .map(sanitize)
-        .unwrap_or_else(|| "user".to_string())
-}
-
-#[cfg(not(unix))]
-fn runtime_user_discriminator() -> String {
-    std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .map(sanitize)
-        .unwrap_or_else(|_| "user".to_string())
-}
-
-fn sanitize(raw: String) -> String {
-    let out: String = raw
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-        .take(64)
-        .collect();
-    if out.is_empty() {
-        "user".to_string()
-    } else {
-        out
-    }
-}
-
 /// Canonical shared runtime directory holding the unified daemon and API
 /// sockets across CLI, Desktop, and VS Code (v1.21+).
 ///
@@ -97,7 +51,7 @@ pub fn shared_runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
-    base_runtime_dir()
+    base_runtime_dir_path()
 }
 
 /// Path of the unified shared harness API socket. `RAYU_API_SOCKET` overrides it.
@@ -172,11 +126,5 @@ mod tests {
             runtime_dir().join("rayu-api.sock").file_name().unwrap(),
             "rayu-api.sock"
         );
-    }
-
-    #[test]
-    fn sanitize_strips_path_and_shell_characters() {
-        assert_eq!(sanitize("../root; rm".into()), "rootrm");
-        assert_eq!(sanitize("!!!".into()), "user");
     }
 }

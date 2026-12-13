@@ -131,23 +131,41 @@ pub fn runtime_dir() -> PathBuf {
     }
 }
 
-/// The platform runtime directory before product scoping. Use this only for
-/// machine-wide sockets that every product must find in one place (for
-/// example the companion app), never for the daemon or API sockets.
+/// The platform runtime directory before product scoping.
 pub fn base_runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir);
+    if let Some(dir) = session_runtime_dir() {
+        return dir;
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(dir) = std::env::var("TMPDIR") {
-            return PathBuf::from(dir);
-        }
-    }
-
     let dir = fallback_runtime_dir();
     ensure_private_runtime_dir(&dir);
     dir
+}
+
+/// Resolve the same base directory without creating anything when dialing a socket.
+pub fn base_runtime_dir_path() -> PathBuf {
+    session_runtime_dir().unwrap_or_else(fallback_runtime_dir)
+}
+
+fn session_runtime_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+        return Some(dir.into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        let dir = PathBuf::from(format!("/run/user/{uid}"));
+        if std::fs::symlink_metadata(&dir)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
+        {
+            return Some(dir);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = std::env::var_os("TMPDIR").filter(|dir| !dir.is_empty()) {
+        return Some(dir.into());
+    }
+    None
 }
 
 fn fallback_runtime_dir() -> PathBuf {
