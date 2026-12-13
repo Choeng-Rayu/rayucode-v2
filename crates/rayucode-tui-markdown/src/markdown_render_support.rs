@@ -408,36 +408,120 @@ pub(super) fn highlight_code_cached(code: &str, lang: Option<&str>) -> Vec<Line<
     lines
 }
 
-/// Highlight a code block with syntax highlighting
-pub(super) fn highlight_code(code: &str, lang: Option<&str>) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+/// Resolve a language name or file extension to a syntect syntax definition.
+///
+/// Maps common modern extensions/languages absent from `syntect`'s default set
+/// (such as TypeScript, TSX, JSX, TOML, Zsh, SCSS, JSONC, Svelte, Vue) to the
+/// closest rich built-in grammar so code stays color-highlighted instead of
+/// falling back to monochrome plain text.
+pub(super) fn resolve_syntax(lang_or_ext: Option<&str>) -> &'static SyntaxReference {
+    let Some(raw) = lang_or_ext else {
+        return SYNTAX_SET.find_syntax_plain_text();
+    };
+    // Fenced code blocks may have info strings like `rust,no_run` or `ts title="a.ts"`.
+    let token = raw
+        .trim()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if token.is_empty() {
+        return SYNTAX_SET.find_syntax_plain_text();
+    }
 
-    // Try to find syntax for the language
-    let syntax = lang
-        .and_then(|l| SYNTAX_SET.find_syntax_by_token(l))
-        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+    if let Some(syntax) = SYNTAX_SET
+        .find_syntax_by_extension(&token)
+        .or_else(|| SYNTAX_SET.find_syntax_by_token(&token))
+    {
+        return syntax;
+    }
 
-    let theme = &THEME_SET.themes["base16-ocean.dark"];
-    let mut highlighter = HighlightLines::new(syntax, theme);
+    let fallbacks: &[&str] = match token.as_str() {
+        "ts" | "tsx" | "mts" | "cts" | "typescript" | "jsx" | "mjs" | "cjs" => &["js"],
+        "toml" | "ini" | "cfg" | "conf" | "env" | "dotenv" | "properties" => &["rb", "py", "sh"],
+        "zsh" | "fish" | "ksh" | "shell" | "sh" | "bash" | "shellsession" | "console" => {
+            &["bash", "sh"]
+        }
+        "yml" => &["yaml"],
+        "mdx" => &["md"],
+        "scss" | "sass" | "less" | "styl" => &["css"],
+        "jsonc" | "json5" | "jsonl" | "ndjson" => &["json"],
+        "svelte" | "vue" | "astro" | "hbs" | "handlebars" => &["html"],
+        "kt" | "kts" | "kotlin" => &["java"],
+        "swift" | "zig" | "cs" | "csharp" => &["rs", "c"],
+        "dockerfile" | "containerfile" => &["sh"],
+        "proto" | "protobuf" => &["java", "c"],
+        "graphql" | "gql" => &["js"],
+        _ => &[],
+    };
 
-    for line in code.lines() {
-        let highlighted = highlighter.highlight_line(line, &SYNTAX_SET);
-
-        match highlighted {
-            Ok(ranges) => {
-                lines.push(Line::from(syntect_ranges_to_spans(ranges)));
-            }
-            Err(_) => {
-                // Fallback to plain text
-                lines.push(Line::from(Span::styled(
-                    line.to_string(),
-                    Style::default().fg(code_fg()),
-                )));
-            }
+    for alias in fallbacks {
+        if let Some(syntax) = SYNTAX_SET
+            .find_syntax_by_extension(alias)
+            .or_else(|| SYNTAX_SET.find_syntax_by_token(alias))
+        {
+            return syntax;
         }
     }
 
+    SYNTAX_SET.find_syntax_plain_text()
+}
+
+/// Highlight one line using an active `HighlightLines` state.
+///
+/// `SYNTAX_SET` is built with `load_defaults_newlines`, so grammars expect a
+/// trailing `\n` to close single-line scopes such as `//` or `#` comments.
+/// Passing a `\n`-terminated buffer and stripping the newline from the output
+/// ranges keeps multi-line block comments intact while preventing single-line
+/// comments from bleeding into subsequent lines.
+fn highlight_line_with_state(
+    highlighter: &mut HighlightLines<'_>,
+    line: &str,
+    fallback_style: Style,
+) -> Vec<Span<'static>> {
+    let mut with_nl = String::with_capacity(line.len() + 1);
+    with_nl.push_str(line.trim_end_matches(['\r', '\n']));
+    with_nl.push('\n');
+
+    match highlighter.highlight_line(&with_nl, &SYNTAX_SET) {
+        Ok(ranges) => syntect_ranges_to_spans(ranges),
+        Err(_) => vec![Span::styled(
+            line.trim_end_matches(['\r', '\n']).to_string(),
+            fallback_style,
+        )],
+    }
+}
+
+/// Highlight a code block with syntax highlighting
+pub(super) fn highlight_code(code: &str, lang: Option<&str>) -> Vec<Line<'static>> {
+    highlight_code_lines(code, lang)
+        .into_iter()
+        .map(Line::from)
+        .collect()
+}
+
+/// Highlight multi-line source code using a single stateful `HighlightLines`
+/// instance so multi-line comments and strings stay accurate across lines.
+pub fn highlight_code_lines(code: &str, ext_or_lang: Option<&str>) -> Vec<Vec<Span<'static>>> {
+    let syntax = resolve_syntax(ext_or_lang);
+    let mut highlighter = HighlightLines::new(syntax, &syntax_theme::VSCODE_DARK_PLUS);
+    let fallback = Style::default().fg(code_fg());
+    code.lines()
+        .map(|line| highlight_line_with_state(&mut highlighter, line, fallback))
+        .collect()
+}
+
+/// Highlight an explicit slice of code lines with a shared stateful highlighter.
+/// Preserves a strict 1-to-1 correspondence with the input slice length.
+pub fn highlight_lines_slice(lines: &[&str], ext_or_lang: Option<&str>) -> Vec<Vec<Span<'static>>> {
+    let syntax = resolve_syntax(ext_or_lang);
+    let mut highlighter = HighlightLines::new(syntax, &syntax_theme::VSCODE_DARK_PLUS);
+    let fallback = Style::default().fg(code_fg());
     lines
+        .iter()
+        .map(|line| highlight_line_with_state(&mut highlighter, line, fallback))
+        .collect()
 }
 
 /// Convert syntect ranges to spans, merging neighbours whose terminal style is
@@ -446,7 +530,11 @@ pub(super) fn highlight_code(code: &str, lang: Option<&str>) -> Vec<Line<'static
 /// dominant cost (20 MB of 26 MB) of a long session's prepared body cache.
 fn syntect_ranges_to_spans(ranges: Vec<(SynStyle, &str)>) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::with_capacity(ranges.len().min(8));
-    for (style, text) in ranges {
+    for (style, raw_text) in ranges {
+        let text = raw_text.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            continue;
+        }
         let style = syntect_to_ratatui_style(style);
         if let Some(last) = spans.last_mut() {
             // Whitespace shows no foreground colour, so a whitespace run can
@@ -471,30 +559,26 @@ fn syntect_ranges_to_spans(ranges: Vec<(SynStyle, &str)>) -> Vec<Span<'static>> 
     spans
 }
 
-/// Convert syntect style to ratatui style
+/// Convert syntect style to ratatui style (preserving italic & bold font styles).
 fn syntect_to_ratatui_style(style: SynStyle) -> Style {
     let fg = rgb(style.foreground.r, style.foreground.g, style.foreground.b);
-    Style::default().fg(fg)
+    let mut out = Style::default().fg(fg);
+    if style.font_style.contains(SynFontStyle::ITALIC) {
+        out = out.italic();
+    }
+    if style.font_style.contains(SynFontStyle::BOLD) {
+        out = out.bold();
+    }
+    out
 }
 
 /// Highlight a single line of code (for diff display)
-/// Returns styled spans for the line, or None if highlighting fails
-/// `ext` is the file extension (e.g., "rs", "py", "js")
+/// Returns styled spans for the line.
+/// `ext` is the file extension or language name (e.g., "rs", "ts", "py", "js")
 pub fn highlight_line(code: &str, ext: Option<&str>) -> Vec<Span<'static>> {
-    let syntax = ext
-        .and_then(|e| SYNTAX_SET.find_syntax_by_extension(e))
-        .or_else(|| ext.and_then(|e| SYNTAX_SET.find_syntax_by_token(e)))
-        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-
-    let theme = &THEME_SET.themes["base16-ocean.dark"];
-    let mut highlighter = HighlightLines::new(syntax, theme);
-
-    match highlighter.highlight_line(code, &SYNTAX_SET) {
-        Ok(ranges) => syntect_ranges_to_spans(ranges),
-        Err(_) => {
-            vec![Span::raw(code.to_string())]
-        }
-    }
+    let syntax = resolve_syntax(ext);
+    let mut highlighter = HighlightLines::new(syntax, &syntax_theme::VSCODE_DARK_PLUS);
+    highlight_line_with_state(&mut highlighter, code, Style::default())
 }
 
 /// Highlight a full file and return spans for specific line numbers (1-indexed)
@@ -504,23 +588,17 @@ pub fn highlight_file_lines(
     ext: Option<&str>,
     line_numbers: &[usize],
 ) -> Vec<(usize, Vec<Span<'static>>)> {
-    let syntax = ext
-        .and_then(|e| SYNTAX_SET.find_syntax_by_extension(e))
-        .or_else(|| ext.and_then(|e| SYNTAX_SET.find_syntax_by_token(e)))
-        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-
-    let theme = &THEME_SET.themes["base16-ocean.dark"];
-    let mut highlighter = HighlightLines::new(syntax, theme);
+    let syntax = resolve_syntax(ext);
+    let mut highlighter = HighlightLines::new(syntax, &syntax_theme::VSCODE_DARK_PLUS);
 
     let mut results = Vec::new();
-    let lines: Vec<&str> = content.lines().collect();
+    let fallback = Style::default().fg(code_fg());
 
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in content.lines().enumerate() {
         let line_num = i + 1; // 1-indexed
-        if let Ok(ranges) = highlighter.highlight_line(line, &SYNTAX_SET)
-            && line_numbers.contains(&line_num)
-        {
-            results.push((line_num, syntect_ranges_to_spans(ranges)));
+        let spans = highlight_line_with_state(&mut highlighter, line, fallback);
+        if line_numbers.contains(&line_num) {
+            results.push((line_num, spans));
         }
     }
 

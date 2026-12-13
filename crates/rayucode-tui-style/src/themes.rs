@@ -130,6 +130,15 @@ pub fn theme_preset() -> ThemePreset {
     }
 }
 
+/// Compact cache-key discriminator capturing both the resolved theme preset
+/// and the effective dark/light mode. Changes whenever `/theme` switches
+/// presets or `Auto` tracks a terminal dark/light transition.
+pub fn active_theme_cache_key() -> u8 {
+    let preset_bits = theme_preset().resolved() as u8;
+    let light_bit = if is_light_theme() { 0x80 } else { 0 };
+    preset_bits | light_bit
+}
+
 /// Complete semantic color table for Rayu TUI themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RayuThemeTokens {
