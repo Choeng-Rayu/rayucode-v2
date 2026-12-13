@@ -41,6 +41,9 @@ test("shared socket resolvers ignore RAYU_PRODUCT and honor explicit overrides",
     assert.equal(sharedApiSocketPath(), path.join("/run/user/1000", "rayu-api.sock"));
     assert.equal(sharedLegacySocketPath(), path.join("/run/user/1000", "rayu.sock"));
 
+    process.env.RAYU_RUNTIME_DIR = "";
+    assert.equal(sharedRuntimeDir(), "/run/user/1000");
+
     process.env.RAYU_RUNTIME_DIR = "/custom-runtime";
     assert.equal(sharedRuntimeDir(), "/custom-runtime");
     assert.equal(sharedApiSocketPath(), path.join("/custom-runtime", "rayu-api.sock"));
@@ -49,6 +52,43 @@ test("shared socket resolvers ignore RAYU_PRODUCT and honor explicit overrides",
     process.env.RAYU_SOCKET = "/explicit/daemon.sock";
     assert.equal(sharedApiSocketPath(), "/explicit/api.sock");
     assert.equal(sharedLegacySocketPath(), "/explicit/daemon.sock");
+  } finally {
+    process.env = saved;
+  }
+});
+
+test("Unix runtime fallback uses the effective UID even when the login name differs", { skip: !process.geteuid }, (t) => {
+  const saved = { ...process.env };
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "rayu-sdk-runtime-"));
+  t.mock.method(fs, "lstatSync", () => { throw new Error("No login runtime directory"); });
+  try {
+    delete process.env.RAYU_RUNTIME_DIR;
+    delete process.env.XDG_RUNTIME_DIR;
+    delete process.env.RAYU_API_SOCKET;
+    delete process.env.UID;
+    process.env.USER = "different-login-name";
+    if (process.platform === "darwin") delete process.env.TMPDIR;
+    else process.env.TMPDIR = temp;
+    assert.equal(sharedApiSocketPath(), path.join(os.tmpdir(), `rayu-${process.geteuid!()}`, "rayu-api.sock"));
+  } finally {
+    process.env = saved;
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("Linux GUI without XDG_RUNTIME_DIR finds the CLI's private login directory", { skip: process.platform !== "linux" }, (t) => {
+  const saved = { ...process.env };
+  const uid = process.geteuid!();
+  const dir = `/run/user/${uid}`;
+  t.mock.method(fs, "lstatSync", (resolved: string) => {
+    assert.equal(resolved, dir);
+    return { isDirectory: () => true, uid, mode: 0o40700 };
+  });
+  try {
+    delete process.env.RAYU_RUNTIME_DIR;
+    delete process.env.XDG_RUNTIME_DIR;
+    delete process.env.RAYU_API_SOCKET;
+    assert.equal(sharedApiSocketPath(), path.join(dir, "rayu-api.sock"));
   } finally {
     process.env = saved;
   }

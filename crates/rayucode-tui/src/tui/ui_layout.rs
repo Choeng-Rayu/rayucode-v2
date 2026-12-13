@@ -105,3 +105,85 @@ pub(crate) fn draw_side_panel_markdown(
         );
     }
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(super) struct ToolRowsKey {
+    pub(super) expanded: bool,
+    pub(super) expanded_tool_outputs_version: u64,
+    pub(super) theme_preset_id: u8,
+}
+
+impl ToolRowsKey {
+    pub(super) fn new(app: &dyn crate::tui::TuiState) -> Self {
+        Self {
+            expanded: app.transcript_view().is_some(),
+            expanded_tool_outputs_version: app
+                .rich_display_ui()
+                .map_or(0, |ui| ui.expanded_tool_outputs_version),
+            theme_preset_id: rayucode_tui_style::active_theme_cache_key(),
+        }
+    }
+}
+
+/// Shared side-pane width formula used both when laying out the right rail
+/// and when pre-computing wrapped `:line` scroll offsets before the first draw.
+pub(crate) fn compute_side_pane_width(available_width: u16, pane_ratio: u8) -> Option<u16> {
+    const MIN_DIFF_WIDTH: u16 = 30;
+    const MIN_CHAT_WIDTH: u16 = 20;
+    let effective_ratio = pane_ratio.clamp(25, 100) as u32;
+    let max_diff = available_width.saturating_sub(MIN_CHAT_WIDTH);
+    if max_diff < MIN_DIFF_WIDTH {
+        return None;
+    }
+    Some(
+        (((available_width as u32 * effective_ratio) / 100) as u16)
+            .max(MIN_DIFF_WIDTH)
+            .min(max_diff),
+    )
+}
+
+/// Hit-test per-tool inline expand/collapse controls (Bash output and inline diffs).
+pub(crate) fn tool_toggle_target_from_screen(column: u16, row: u16) -> Option<String> {
+    let point = super::copy_point_from_screen(column, row)?;
+    if point.pane != crate::tui::CopySelectionPane::Chat {
+        return None;
+    }
+    let snapshot = super::copy_snapshot_for_pane(point.pane)?;
+    match &snapshot.data {
+        super::CopyViewportData::ChatFrame { prepared } => prepared
+            .tool_toggles
+            .iter()
+            .find(|toggle| {
+                toggle.abs_line == point.abs_line
+                    && point.column >= toggle.col_start
+                    && point.column < toggle.col_start.saturating_add(toggle.col_width)
+            })
+            .map(|toggle| toggle.tool_key.clone()),
+        _ => None,
+    }
+}
+
+/// Hit-test clickable file paths registered across assistant prose, inline code,
+/// tool headers, and inline diff headers.
+pub(crate) fn file_link_target_from_screen(
+    column: u16,
+    row: u16,
+) -> Option<(String, Option<usize>)> {
+    let point = super::copy_point_from_screen(column, row)?;
+    if point.pane != crate::tui::CopySelectionPane::Chat {
+        return None;
+    }
+    let snapshot = super::copy_snapshot_for_pane(point.pane)?;
+    match &snapshot.data {
+        super::CopyViewportData::ChatFrame { prepared } => prepared
+            .file_links
+            .iter()
+            .find(|link| {
+                link.abs_line == point.abs_line
+                    && point.column >= link.col_start
+                    && point.column < link.col_start.saturating_add(link.col_width)
+            })
+            .map(|link| (link.path.clone(), link.line_number)),
+        _ => None,
+    }
+}

@@ -77,7 +77,7 @@ pub mod test_harness;
 pub mod theme_detect;
 mod ui;
 mod ui_diff;
-pub(crate) mod ui_file_links;
+pub mod ui_file_links;
 pub(crate) mod ui_structured_diff;
 pub mod usage_overlay;
 pub mod visual_debug;
@@ -1361,7 +1361,6 @@ pub trait TuiState {
     /// Whether the pinned diff pane is focused
     fn diff_pane_focus(&self) -> bool;
     /// Session-scoped side panel state managed by the side_panel tool
-    // ---- Side panel ----
     fn side_panel(&self) -> &crate::side_panel::SidePanelSnapshot;
     /// Whether the side panel replaces the transcript (fullscreen mode).
     fn side_panel_fullscreen(&self) -> bool {
@@ -1369,34 +1368,19 @@ pub trait TuiState {
     }
     /// Whether to pin read images to a side pane
     fn pin_images(&self) -> bool;
-    /// Whether inline transcript images render expanded. When false, each
-    /// image collapses to a one-line label stub with a `show image` badge.
-    /// Persisted across restarts/resume via UI preferences.
+    /// Whether inline transcript images render expanded.
     fn inline_images_visible(&self) -> bool {
         true
     }
     /// Per-image inline expand level for `image_id` (Fit when never expanded).
-    /// Cycled by clicking the per-image `expand` badge.
     fn image_expand_level(&self, _image_id: u64) -> ImageExpandLevel {
         ImageExpandLevel::Fit
     }
-    /// Monotonic counter bumped whenever any image's expand level changes, so
-    /// prepared-frame caches that embed anchored image geometry invalidate.
+    /// Monotonic counter bumped whenever any image's expand level changes.
     fn expanded_images_version(&self) -> u64 {
         0
     }
-    /// Whether a specific tool call (Bash output or inline diff) is expanded
-    /// inline in the main chat transcript.
-    fn is_tool_expanded(&self, _tool_key: &str) -> bool {
-        false
-    }
-    /// Monotonic counter bumped whenever per-tool inline expansion changes.
-    fn expanded_tool_outputs_version(&self) -> u64 {
-        0
-    }
-    /// Target 1-based highlighted line number for a linked code page in the
-    /// Right Side Panel, if opened via a `path:line` link.
-    fn side_panel_highlight_line(&self, _page_id: &str) -> Option<usize> {
+    fn rich_display_ui(&self) -> Option<&ui_file_links::RichDisplayUiState> {
         None
     }
     /// Remaining seconds before the pinned image side pane auto-hides.

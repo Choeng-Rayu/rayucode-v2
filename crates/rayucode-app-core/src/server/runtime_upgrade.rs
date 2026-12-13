@@ -114,12 +114,14 @@ fn reserve_upgrade(
     current: &str,
     gate: &ActivityGate,
 ) -> Result<UpgradeDecision> {
-    if strict_version(version)? <= strict_version(current)? {
-        return Ok(UpgradeDecision::Unchanged);
-    }
+    let newer = strict_version(version)? > strict_version(current)?;
     let Some(idle) = gate.try_idle() else {
         return Ok(UpgradeDecision::Busy);
     };
+    // An unchanged daemon can still trigger a replacement of an older API bridge.
+    if !newer {
+        return Ok(UpgradeDecision::Unchanged);
+    }
     reverify_managed_upgrade_candidate(&verified).context("candidate changed during validation")?;
     Ok(UpgradeDecision::Ready(PreparedUpgrade {
         verified,

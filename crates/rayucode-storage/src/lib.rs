@@ -1,4 +1,5 @@
 use anyhow::Result;
+use rayucode_core::product::Product;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io::Write;
@@ -109,7 +110,7 @@ pub(crate) fn test_rayu_home_lock() -> std::sync::MutexGuard<'static, ()> {
 /// - macOS: `$TMPDIR` (per-user, e.g. `/var/folders/xx/.../T/`)
 /// - Fallback: `std::env::temp_dir()`
 ///
-/// Can be overridden with `$RAYU_RUNTIME_DIR`, which is used verbatim.
+/// A nonempty `$RAYU_RUNTIME_DIR` overrides the platform directory verbatim.
 ///
 /// Without an override the directory is scoped to the running product
 /// ([`rayucode_core::product::Product::current`]): the CLI keeps the
@@ -117,37 +118,72 @@ pub(crate) fn test_rayu_home_lock() -> std::sync::MutexGuard<'static, ()> {
 /// subdirectory (`rayu-vscode/`, `rayu-desktop/`). That gives each product
 /// its own daemon and sockets while all of them share `~/.rayu`.
 pub fn runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("RAYU_RUNTIME_DIR") {
-        return PathBuf::from(dir);
+    product_runtime_dir(Product::current(), true)
+}
+
+/// Resolve the current product's runtime directory without creating it.
+pub fn runtime_dir_path() -> PathBuf {
+    product_runtime_dir(Product::current(), false)
+}
+
+/// Resolve the shared runtime directory without creating it or using `RAYU_PRODUCT`.
+pub fn shared_runtime_dir_path() -> PathBuf {
+    product_runtime_dir(Product::Cli, false)
+}
+
+fn product_runtime_dir(product: Product, create: bool) -> PathBuf {
+    if let Some(dir) = std::env::var_os("RAYU_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+        return dir.into();
     }
-    let base = base_runtime_dir();
-    match rayucode_core::product::Product::current().runtime_subdir() {
+    let base = resolve_base_runtime_dir(create);
+    match product.runtime_subdir() {
         None => base,
         Some(subdir) => {
             let dir = base.join(subdir);
-            ensure_private_runtime_dir(&dir);
+            if create {
+                ensure_private_runtime_dir(&dir);
+            }
             dir
         }
     }
 }
 
-/// The platform runtime directory before product scoping. Use this only for
-/// machine-wide sockets that every product must find in one place (for
-/// example the companion app), never for the daemon or API sockets.
+/// The platform runtime directory before product scoping.
 pub fn base_runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir);
+    resolve_base_runtime_dir(true)
+}
+
+fn resolve_base_runtime_dir(create: bool) -> PathBuf {
+    if let Some(dir) = session_runtime_dir() {
+        return dir;
     }
-    #[cfg(target_os = "macos")]
+    let dir = fallback_runtime_dir();
+    if create {
+        ensure_private_runtime_dir(&dir);
+    }
+    dir
+}
+
+fn session_runtime_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+        return Some(dir.into());
+    }
+    #[cfg(target_os = "linux")]
     {
-        if let Ok(dir) = std::env::var("TMPDIR") {
-            return PathBuf::from(dir);
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        let dir = PathBuf::from(format!("/run/user/{uid}"));
+        if std::fs::symlink_metadata(&dir)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
+        {
+            return Some(dir);
         }
     }
-
-    let dir = fallback_runtime_dir();
-    ensure_private_runtime_dir(&dir);
-    dir
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = std::env::var_os("TMPDIR").filter(|dir| !dir.is_empty()) {
+        return Some(dir.into());
+    }
+    None
 }
 
 fn fallback_runtime_dir() -> PathBuf {

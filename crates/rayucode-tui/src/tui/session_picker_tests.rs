@@ -2002,13 +2002,9 @@ fn test_preview_structured_messages_stay_left_aligned() {
                 "preview must restore chat context"
             );
             let cache = picker.preview_cache.as_ref().unwrap();
-            assert!(
-                cache
-                    .wrapped_lines
-                    .iter()
-                    .all(|line| !line_text(line).contains("Verify structured preview alignment")),
-                "preview keeps todo detail bodies compact"
-            );
+            for line in &cache.wrapped_lines {
+                assert!(!line_text(line).contains("Verify structured preview alignment"));
+            }
             for needle in [
                 "Reviewing the weak points",
                 "Bash(echo alignment)",

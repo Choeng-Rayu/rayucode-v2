@@ -136,9 +136,11 @@ use file_diff_ui::{
 };
 pub(crate) use header::capitalize;
 use inline_ui::{draw_inline_ui, inline_ui_height};
-pub(crate) use layout_support::{SIDE_PANEL_DISMISSED_HINT, side_panel_restore_area};
+use layout_support::ToolRowsKey;
 pub(crate) use layout_support::{
-    draw_side_panel_markdown, side_panel_dismiss_area, side_panel_open_editor_area,
+    SIDE_PANEL_DISMISSED_HINT, compute_side_pane_width, draw_side_panel_markdown,
+    file_link_target_from_screen, side_panel_dismiss_area, side_panel_open_editor_area,
+    side_panel_restore_area, tool_toggle_target_from_screen,
 };
 pub(crate) use memory_estimates::{debug_memory_profile, debug_side_panel_memory_profile};
 use memory_estimates::{estimate_prepared_chat_frame_bytes, estimate_prepared_messages_bytes};
@@ -1049,23 +1051,6 @@ fn update_prompt_entry_animation(
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-struct ToolRowsKey {
-    expanded: bool,
-    expanded_tool_outputs_version: u64,
-    theme_preset_id: u8,
-}
-
-impl ToolRowsKey {
-    fn new(app: &dyn TuiState) -> Self {
-        Self {
-            expanded: app.transcript_view().is_some(),
-            expanded_tool_outputs_version: app.expanded_tool_outputs_version(),
-            theme_preset_id: rayucode_tui_style::active_theme_cache_key(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BodyCacheKey {
     width: u16,
@@ -1800,23 +1785,6 @@ fn last_chat_frame_state() -> &'static Mutex<Option<Arc<PreparedChatFrame>>> {
 #[cfg(not(test))]
 fn last_layout_state() -> &'static Mutex<Option<LayoutSnapshot>> {
     LAST_LAYOUT.get_or_init(|| Mutex::new(None))
-}
-
-/// Shared side-pane width formula used both when laying out the right rail
-/// and when pre-computing wrapped `:line` scroll offsets before the first draw.
-pub(crate) fn compute_side_pane_width(available_width: u16, pane_ratio: u8) -> Option<u16> {
-    const MIN_DIFF_WIDTH: u16 = 30;
-    const MIN_CHAT_WIDTH: u16 = 20;
-    let effective_ratio = pane_ratio.clamp(25, 100) as u32;
-    let max_diff = available_width.saturating_sub(MIN_CHAT_WIDTH);
-    if max_diff < MIN_DIFF_WIDTH {
-        return None;
-    }
-    Some(
-        (((available_width as u32 * effective_ratio) / 100) as u16)
-            .max(MIN_DIFF_WIDTH)
-            .min(max_diff),
-    )
 }
 
 pub fn record_layout_snapshot(
@@ -2854,52 +2822,6 @@ pub(crate) fn link_target_from_screen_with_state(
         _ => None,
     };
     target.or_else(|| link_target_from_screen(column, row))
-}
-
-/// Hit-test per-tool inline expand/collapse controls (Bash output and inline diffs).
-pub(crate) fn tool_toggle_target_from_screen(column: u16, row: u16) -> Option<String> {
-    let point = copy_point_from_screen(column, row)?;
-    if point.pane != crate::tui::CopySelectionPane::Chat {
-        return None;
-    }
-    let snapshot = copy_snapshot_for_pane(point.pane)?;
-    match &snapshot.data {
-        CopyViewportData::ChatFrame { prepared } => prepared
-            .tool_toggles
-            .iter()
-            .find(|toggle| {
-                toggle.abs_line == point.abs_line
-                    && point.column >= toggle.col_start
-                    && point.column < toggle.col_start.saturating_add(toggle.col_width)
-            })
-            .map(|toggle| toggle.tool_key.clone()),
-        _ => None,
-    }
-}
-
-/// Hit-test clickable file paths registered across assistant prose, inline code,
-/// tool headers, and inline diff headers.
-pub(crate) fn file_link_target_from_screen(
-    column: u16,
-    row: u16,
-) -> Option<(String, Option<usize>)> {
-    let point = copy_point_from_screen(column, row)?;
-    if point.pane != crate::tui::CopySelectionPane::Chat {
-        return None;
-    }
-    let snapshot = copy_snapshot_for_pane(point.pane)?;
-    match &snapshot.data {
-        CopyViewportData::ChatFrame { prepared } => prepared
-            .file_links
-            .iter()
-            .find(|link| {
-                link.abs_line == point.abs_line
-                    && point.column >= link.col_start
-                    && point.column < link.col_start.saturating_add(link.col_width)
-            })
-            .map(|link| (link.path.clone(), link.line_number)),
-        _ => None,
-    }
 }
 
 /// Short OAuth link labels resolve against the source card, not a printed URL.

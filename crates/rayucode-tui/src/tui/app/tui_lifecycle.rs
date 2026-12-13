@@ -28,17 +28,8 @@ impl App {
 
     /// Hold the in-flight remote turn until the network recovers, then resume it.
     ///
-    /// Connectivity failures (DNS, connection reset, no route, transient TLS,
-    /// timeouts) usually recover: the request never reached the provider, so
-    /// resending is safe. When `force` is set (a real provider attempt just
-    /// failed) we wait regardless of the pending message's `auto_retry` flag
-    /// and promote it to auto-retry so the tick-based resume re-sends it.
-    ///
-    /// A provider-specific failure (for example DNS for one host) can persist
-    /// while the generic connectivity probe succeeds, so each forced wait
-    /// consumes one attempt from the per-turn retry budget and returns `false`
-    /// once it is spent. Offline probe re-waits (`force == false`) do not
-    /// consume attempts because no request was sent.
+    /// Connectivity failures recover without resending a completed turn; each
+    /// forced wait (`force == true`) consumes one attempt from the retry budget.
     pub(super) fn schedule_pending_remote_network_wait_with_force(
         &mut self,
         reason: &str,
@@ -615,9 +606,7 @@ impl App {
             inline_images_visible: super::ui_prefs::inline_images_visible(),
             expanded_images: std::collections::HashMap::new(),
             expanded_images_version: 0,
-            expanded_tool_ids: std::collections::HashSet::new(),
-            expanded_tool_outputs_version: 0,
-            side_panel_highlight_lines: std::collections::HashMap::new(),
+            rich_display_ui: Default::default(),
             pinned_images_auto_hide_deadline: None,
             pinned_images_seen_count: 0,
             chat_native_scrollbar: display.native_scrollbars.chat,
@@ -1155,9 +1144,7 @@ impl App {
             inline_images_visible: super::ui_prefs::inline_images_visible(),
             expanded_images: std::collections::HashMap::new(),
             expanded_images_version: 0,
-            expanded_tool_ids: std::collections::HashSet::new(),
-            expanded_tool_outputs_version: 0,
-            side_panel_highlight_lines: std::collections::HashMap::new(),
+            rich_display_ui: Default::default(),
             pinned_images_auto_hide_deadline: None,
             pinned_images_seen_count: 0,
             chat_native_scrollbar: display.native_scrollbars.chat,

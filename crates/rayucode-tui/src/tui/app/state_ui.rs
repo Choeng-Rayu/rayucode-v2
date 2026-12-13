@@ -253,16 +253,13 @@ impl App {
         self.side_pane_images_signature_cache.set(None);
     }
 
-    /// Drop rendered inline images and every cache keyed by their contents.
-    /// Use this when the entire transcript is discarded.
+    /// Drop rendered inline images and rich-display state on transcript discard.
     pub(crate) fn clear_inline_image_state(&mut self) {
         self.remote_side_pane_images.clear();
         self.invalidate_side_pane_images_signature();
         self.expanded_images.clear();
         self.expanded_images_version = self.expanded_images_version.wrapping_add(1);
-        self.expanded_tool_ids.clear();
-        self.expanded_tool_outputs_version = self.expanded_tool_outputs_version.wrapping_add(1);
-        self.side_panel_highlight_lines.clear();
+        self.rich_display_ui.clear();
     }
 
     /// Bump the display-messages version without rescanning the transcript to

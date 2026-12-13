@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "syntax_theme.rs"]
+mod syntax_theme;
+
 pub(super) fn line_plain_text(line: &Line<'_>) -> String {
     line.spans
         .iter()
