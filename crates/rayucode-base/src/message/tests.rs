@@ -299,6 +299,21 @@ fn redact_secrets_redacts_known_direct_token_formats() {
 }
 
 #[test]
+fn redact_secrets_redacts_bare_and_env_rayu_api_keys() {
+    let bare_key = concat!("rayu_sk_live_", "0123456789abcdefABCDEF");
+    let bare_out = redact_secrets(bare_key);
+    assert_eq!(bare_out, "[REDACTED_SECRET]");
+
+    let env_input = format!("RAYU_API_KEY={bare_key}\n");
+    let env_out = redact_secrets(&env_input);
+    assert!(
+        env_out.contains("RAYU_API_KEY=[REDACTED_SECRET]"),
+        "{env_out}"
+    );
+    assert!(!env_out.contains("0123456789abcdefABCDEF"), "{env_out}");
+}
+
+#[test]
 fn redact_secrets_redacts_env_style_assignments() {
     let input = "OPENROUTER_API_KEY=sk-or-v1-abc123abc123abc123abc123\nOPENCODE_API_KEY=oc_test_secret\nOPENCODE_GO_API_KEY=ocgo_test_secret\nZAI_API_KEY=zai_secret\nCHUTES_API_KEY=chutes_secret\nCEREBRAS_API_KEY=cerebras_secret\nOPENAI_COMPAT_API_KEY=compat_secret\nCURSOR_API_KEY='my_cursor_secret_value'\nOPENAI_API_KEY=sk-test-openai-example\nAZURE_OPENAI_API_KEY=azure-openai-secret\n";
     let out = redact_secrets(input);

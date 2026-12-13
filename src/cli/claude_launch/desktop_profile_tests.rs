@@ -3,6 +3,7 @@
 
 use super::*;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 const BASE_URL: &str = "http://127.0.0.1:7645";
 const API_KEY: &str = "test-token";
@@ -624,4 +625,76 @@ fn sync_models_leaves_restored_profiles_and_empty_catalogs_alone() {
     let restored = std::fs::read(&third.profile).expect("profile");
     sync_models(&targets, BRIDGE_PORT, &catalog()).expect("sync");
     assert_eq!(std::fs::read(&third.profile).expect("profile"), restored);
+}
+
+#[test]
+fn windows_msix_package_cache_is_configured_synced_and_restored() {
+    let f = fixture();
+    let pkg = f.local.join("Packages").join("Claude_pzs8sxrjxfjjc");
+    std::fs::create_dir_all(&pkg).expect("msix package dir");
+
+    let targets = windows_targets(&f);
+    // Classic `%LOCALAPPDATA%` + MSIX `LocalCache\Local` + MSIX `LocalCache\Roaming`
+    assert_eq!(targets.normal_configs.len(), 3);
+    assert_eq!(targets.third_party.len(), 3);
+
+    configure(&targets, BASE_URL, API_KEY, true, &catalog()[..1]).expect("configure");
+    assert!(uses_bridge_at(&targets, BRIDGE_PORT));
+    assert!(is_configured(&targets, BASE_URL, true));
+
+    for idx in [1usize, 2] {
+        let msix_profile = &targets.third_party[idx].profile;
+        assert!(
+            msix_profile
+                .to_string_lossy()
+                .contains("Claude_pzs8sxrjxfjjc"),
+            "expected MSIX profile path: {}",
+            msix_profile.display()
+        );
+        assert_eq!(
+            read(msix_profile)["inferenceGatewayBaseUrl"],
+            json!(BASE_URL)
+        );
+    }
+
+    sync_models(&targets, BRIDGE_PORT, &catalog()).expect("sync");
+    for idx in [1usize, 2] {
+        assert_eq!(
+            read(&targets.third_party[idx].profile)["inferenceModels"]
+                .as_array()
+                .expect("models")
+                .len(),
+            3
+        );
+    }
+
+    restore(&targets).expect("restore");
+    assert!(!uses_bridge_at(&targets, BRIDGE_PORT));
+    for path in &targets.normal_configs {
+        assert_eq!(read(path)["deploymentMode"], json!("1p"));
+    }
+}
+
+#[test]
+fn utf8_bom_prefixed_existing_config_is_merged_and_written_without_bom() {
+    let f = fixture();
+    let targets = mac_targets(&f);
+    let normal = &targets.normal_configs[0];
+    std::fs::create_dir_all(normal.parent().unwrap()).expect("parent");
+    let bom_config = [
+        &[0xEF, 0xBB, 0xBF][..],
+        br#"{"mcpServers":{"demo":{"command":"echo"}}}"#,
+    ]
+    .concat();
+    std::fs::write(normal, bom_config).expect("write bom config");
+
+    configure(&targets, BASE_URL, API_KEY, true, &catalog()).expect("configure");
+    let raw = std::fs::read(normal).expect("read rewritten config");
+    assert!(
+        !raw.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "rewritten JSON must not carry a UTF-8 BOM"
+    );
+    let parsed = read(normal);
+    assert_eq!(parsed["deploymentMode"], json!("3p"));
+    assert_eq!(parsed["mcpServers"]["demo"]["command"], json!("echo"));
 }

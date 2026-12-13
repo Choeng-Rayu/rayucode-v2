@@ -20,8 +20,10 @@ they just believe they are talking to Anthropic.
 
 | Command | What it does |
 | --- | --- |
+| `/claude-code [restore \| <model>]` | Built-in AI setup command available across **CLI/TUI**, **Desktop App**, and **VS Code Extension**. Configures Claude Code permanently against `https://gateway.rayucode.com` using a `RAYU_API_KEY` (zero local proxy; asks whether to paste the key into the current Rayu prompt bar or directly into `~/.claude/settings.json`), launches the local bridge, or restores Anthropic defaults. |
+| `/claude-desktop [restore]` | Built-in AI setup command available across **CLI/TUI**, **Desktop App**, and **VS Code Extension**. Separately configures **Claude Desktop** either via the fixed 5-slot local bridge (full Rayu catalog) or permanently against `https://gateway.rayucode.com` (Claude-named models only), or restores first-party mode. |
 | `rayu --claude-code [-m <model>] [-- ARGS...]` | Start the daemon if needed, pick a Rayu model, exec `claude` with the Rayu bridge as its Anthropic endpoint. `ARGS` are passed to `claude` verbatim. |
-| `rayu --claude-app` | Write Claude Desktop's managed third-party profile to point at the Rayu bridge, then open or (after confirmation) restart the app. macOS/Windows only. |
+| `rayu --claude-app` | Write Claude Desktop's managed third-party profile to point at the Rayu bridge (supporting classic Squirrel/Programs installs, Windows MSIX / Microsoft Store packages, and macOS Spotlight lookup), then open or (after confirmation) restart the app. macOS/Windows only. |
 | `rayu --claude-app-restore` | Undo the profile written by `--claude-app` and reopen Claude Desktop. |
 
 `-y`/`--yes` answers the confirmations (install Claude Code, restart Claude
@@ -156,6 +158,23 @@ Two listeners, both bound to `127.0.0.1` only:
   usable Rayu models whose own ids contain `claude`. Non-Claude raw ids are not
   listed. Requests for a slot id are rewritten to its mapped Rayu target;
   Claude-named Rayu ids pass through unchanged.
+
+### Daemon keepalive & runtime upgrades
+
+Neither Claude Code nor Claude Desktop holds a Rayu RPC client connection
+(`client_count == 0`), so the shared CLI daemon stays available while its
+loopback Claude bridge listeners are serving:
+
+- **Listener keepalive:** `Server::spawn_claude_bridge` passes an `Arc<()>`
+  handle to each bound loopback bridge listener; while at least one listener is
+  serving on the shared CLI daemon, the 5-minute idle monitor defers shutdown.
+- **Active-stream upgrade protection:** forwarded `/v1/messages` and
+  `/v1/messages/count_tokens` requests acquire a `runtime_activity` reservation
+  for the full lifetime of the streaming response body so Desktop and VS Code
+  idle runtime upgrades defer until in-flight Claude responses complete.
+- **Product isolation:** only the shared CLI daemon (`Product::Cli`) binds
+  ports `7644` / `7645` and runs Desktop profile sync; product-isolated daemons
+  (`RAYU_PRODUCT=vscode|desktop`) stay off the shared bridge ports.
 
 ### Routes
 
@@ -307,6 +326,11 @@ Desktop decides needs a relaunch is applied when it next restarts.
 - `docs/ECOSYSTEM.md` — how the CLI/TUI, Desktop, and VS Code share one daemon.
 - `crates/rayucode-provider-rayu-runtime/src/catalog.rs` — the shared catalog and
   `bridge_catalog`.
+- `crates/rayucode-base/src/claude_setup.rs` — single-source-of-truth `/claude-code`
+  and `/claude-desktop` AI setup command playbooks and parser.
+- `crates/rayucode-base/src/claude_bridge/desktop_targets.rs` — shared cross-OS
+  Claude Desktop profile paths (including Windows MSIX `LocalCache` trees).
 - `crates/rayucode-app-core/src/claude_bridge/` — the listeners, routes, and
   forwarder.
-- `src/cli/claude_launch/` — the launch flows and the Desktop profile writer.
+- `src/cli/claude_launch/` — the launch flows, Windows MSIX/macOS Desktop
+  detection, and the Desktop profile writer.

@@ -4215,8 +4215,11 @@ impl App {
             return;
         }
 
+        let is_builtin_claude_setup =
+            crate::claude_setup::parse_builtin_claude_command(&input).is_some();
         let trimmed = input.trim();
-        let handled = super::commands_dispatch::dispatch_local_command(self, trimmed);
+        let handled = !is_builtin_claude_setup
+            && super::commands_dispatch::dispatch_local_command(self, trimmed);
         if handled {
             let embedded = super::commands_dispatch::contains_registered_slash_command(trimmed);
             if trimmed.starts_with('/') || embedded {
@@ -4256,11 +4259,8 @@ impl App {
             return;
         }
 
-        // File drops remain ordinary input. Registry-aware resolution supports
-        // multi-word skill names without weakening that guard.
         let initial_snapshot = self.current_skills_snapshot();
-        let skill_invocation = parse_dropped_paths(&input)
-            .is_none()
+        let skill_invocation = (!is_builtin_claude_setup && parse_dropped_paths(&input).is_none())
             .then(|| initial_snapshot.resolve_invocation(&input))
             .flatten();
 

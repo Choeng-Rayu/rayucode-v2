@@ -39,6 +39,11 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/commands", "Alias for /help"),
     RegisteredCommand::public("/model", "List or switch models"),
     RegisteredCommand::public("/telegram-bot", "Link, check or disconnect Telegram"),
+    RegisteredCommand::public("/claude-code", crate::claude_setup::CLAUDE_CODE_DESCRIPTION),
+    RegisteredCommand::public(
+        "/claude-desktop",
+        crate::claude_setup::CLAUDE_DESKTOP_DESCRIPTION,
+    ),
     RegisteredCommand::hidden("/disconnect-telegram", "Disconnect Telegram"),
     RegisteredCommand::hidden(
         "/telegram-remote-uninstall",
@@ -344,16 +349,11 @@ impl App {
             }
         }
 
-        let other_providers_enabled = crate::rayu::other_providers_enabled();
         let mut seen = std::collections::HashSet::new();
-        let mut commands: Vec<(String, &'static str)> = REGISTERED_COMMANDS
-            .iter()
-            .filter(|command| {
-                !command.hidden && (other_providers_enabled || command.name != "/reset")
-            })
-            .filter_map(|command| {
-                let name = command.name.to_string();
-                seen.insert(name.clone()).then_some((name, command.help))
+        let mut commands: Vec<(String, &'static str)> = registered_command_entries()
+            .filter_map(|(name, help)| {
+                let name = name.to_string();
+                seen.insert(name.clone()).then_some((name, help))
             })
             .collect();
 
