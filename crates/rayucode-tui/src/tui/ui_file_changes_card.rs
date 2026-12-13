@@ -7,13 +7,13 @@
 
 use super::{
     accent_color, centered_content_block_width, diff_add_color, diff_del_color, dim_color,
-    file_link_color, queued_color, rgb, secondary_render_active, tint_span_with_diff_color,
+    file_link_color, queued_color, rgb, secondary_render_active,
     truncate_line_with_ellipsis_to_width,
 };
 use crate::file_changes::{
     FileChangeEntrySummary, FileChangeKind, FileChangeStatus, FileChangesSnapshot,
 };
-use crate::tui::markdown;
+use crate::tui::ui_structured_diff::{render_hunk_lines, rows_from_file_change_hunks};
 use ratatui::prelude::*;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -187,6 +187,7 @@ struct CardRenderCacheKey {
     width: u16,
     centered: bool,
     prefix_blank: bool,
+    theme_preset_id: u8,
 }
 
 type CardRenderCacheEntry = (CardRenderCacheKey, Arc<RenderedFileChangesCard>);
@@ -215,6 +216,7 @@ pub(crate) fn render_card_cached(
         width,
         centered,
         prefix_blank,
+        theme_preset_id: rayucode_tui_style::active_theme_cache_key(),
     };
     let cache = CARD_RENDER_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()
@@ -1289,38 +1291,16 @@ fn render_expanded_preview(
         .extension()
         .and_then(|e| e.to_str());
 
-    for hunk in &entry.preview_hunks {
-        let hdr = right_truncate_cells(&hunk.header, body_budget);
-        lines.push(build_bordered_row(
-            pad_left,
-            box_width,
-            vec![
-                Span::raw(indent),
-                Span::styled(hdr, Style::default().fg(file_link_color())),
-            ],
-        ));
+    let structured_rows =
+        rows_from_file_change_hunks(&entry.preview_hunks, Some(&entry.display_path));
+    let rendered_hunk_lines =
+        render_hunk_lines(&structured_rows, file_ext, false, Some(body_budget));
 
-        for raw_line in &hunk.lines {
-            let line_clean = raw_line.trim_end_matches(['\r', '\n']);
-            let mut spans = vec![Span::raw(indent)];
-            if let Some(rest) = line_clean.strip_prefix('+') {
-                spans.push(Span::styled("+", Style::default().fg(diff_add_color())));
-                for span in markdown::highlight_line(rest, file_ext) {
-                    spans.push(tint_span_with_diff_color(span, diff_add_color()));
-                }
-            } else if let Some(rest) = line_clean.strip_prefix('-') {
-                spans.push(Span::styled("-", Style::default().fg(diff_del_color())));
-                for span in markdown::highlight_line(rest, file_ext) {
-                    spans.push(tint_span_with_diff_color(span, diff_del_color()));
-                }
-            } else if let Some(rest) = line_clean.strip_prefix(' ') {
-                spans.push(Span::styled(" ", muted_style()));
-                spans.extend(markdown::highlight_line(rest, file_ext));
-            } else {
-                spans.push(Span::styled(line_clean.to_string(), muted_style()));
-            }
-            lines.push(build_bordered_row(pad_left, box_width, spans));
-        }
+    for hunk_line in rendered_hunk_lines {
+        let mut spans = Vec::with_capacity(hunk_line.spans.len() + 1);
+        spans.push(Span::raw(indent));
+        spans.extend(hunk_line.spans);
+        lines.push(build_bordered_row(pad_left, box_width, spans));
     }
 
     if entry.preview_truncated {

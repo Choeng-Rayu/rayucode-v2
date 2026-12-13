@@ -58,6 +58,21 @@ pub(crate) fn side_panel_dismiss_area(area: Rect) -> Option<Rect> {
         .then(|| Rect::new(area.right().saturating_sub(8), area.y, 8, 1))
 }
 
+/// Clickable ` [o] editor` control directly to the left of ` [close]` in the
+/// side-panel header when viewing a local file and width allows it cleanly.
+pub(crate) fn side_panel_open_editor_area(area: Rect) -> Option<Rect> {
+    const LABEL_WIDTH: u16 = 11; // " [o] editor"
+    const CLOSE_WIDTH: u16 = 8; // " [close]"
+    (area.width >= 26 && area.height >= 3).then(|| {
+        Rect::new(
+            area.right().saturating_sub(CLOSE_WIDTH + LABEL_WIDTH),
+            area.y,
+            LABEL_WIDTH,
+            1,
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_side_panel_markdown(
     frame: &mut ratatui::Frame,
@@ -71,6 +86,17 @@ pub(crate) fn draw_side_panel_markdown(
     super::pinned_ui::draw_side_panel_markdown(
         frame, area, app, snapshot, scroll, focused, centered,
     );
+    let can_open_in_editor = !crate::tui::is_ssh_remote()
+        && snapshot
+            .focused_page()
+            .is_some_and(|page| !page.file_path.trim().is_empty());
+    if can_open_in_editor && let Some(editor_area) = side_panel_open_editor_area(area) {
+        frame.render_widget(
+            ratatui::widgets::Paragraph::new(" [o] editor")
+                .style(Style::default().fg(super::theme_support::file_link_color())),
+            editor_area,
+        );
+    }
     if let Some(close_area) = side_panel_dismiss_area(area) {
         frame.render_widget(
             ratatui::widgets::Paragraph::new(" [close]")

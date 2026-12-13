@@ -41,6 +41,8 @@ fn test_body_cache_state_keeps_multiple_width_entries() {
         image_regions: Vec::new(),
         edit_tool_ranges: Vec::new(),
         copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
         message_boundaries: Vec::new(),
         mermaid_pending_epoch: None,
     });
@@ -57,6 +59,8 @@ fn test_body_cache_state_keeps_multiple_width_entries() {
         image_regions: Vec::new(),
         edit_tool_ranges: Vec::new(),
         copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
         message_boundaries: Vec::new(),
         mermaid_pending_epoch: None,
     });
@@ -174,6 +178,8 @@ fn test_body_cache_state_evicts_oldest_entries() {
             image_regions: Vec::new(),
             edit_tool_ranges: Vec::new(),
             copy_targets: Vec::new(),
+            file_links: Vec::new(),
+            tool_toggles: Vec::new(),
             message_boundaries: Vec::new(),
             mermaid_pending_epoch: None,
         });
@@ -624,6 +630,8 @@ fn test_full_prep_cache_state_keeps_multiple_width_entries() {
         image_regions: Vec::new(),
         edit_tool_ranges: Vec::new(),
         copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
         message_boundaries: Vec::new(),
         mermaid_pending_epoch: None,
     }));
@@ -640,6 +648,8 @@ fn test_full_prep_cache_state_keeps_multiple_width_entries() {
         image_regions: Vec::new(),
         edit_tool_ranges: Vec::new(),
         copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
         message_boundaries: Vec::new(),
         mermaid_pending_epoch: None,
     }));
@@ -761,6 +771,8 @@ fn test_full_prep_cache_state_evicts_oldest_entries() {
             image_regions: Vec::new(),
             edit_tool_ranges: Vec::new(),
             copy_targets: Vec::new(),
+            file_links: Vec::new(),
+            tool_toggles: Vec::new(),
             message_boundaries: Vec::new(),
             mermaid_pending_epoch: None,
         }));
@@ -1130,6 +1142,8 @@ fn test_full_prep_cache_drops_superseded_streaming_frames() {
             image_regions: Vec::new(),
             edit_tool_ranges: Vec::new(),
             copy_targets: Vec::new(),
+            file_links: Vec::new(),
+            tool_toggles: Vec::new(),
             message_boundaries: Vec::new(),
             mermaid_pending_epoch: None,
         }))
@@ -1188,6 +1202,8 @@ fn test_body_cache_drops_superseded_message_versions() {
             image_regions: Vec::new(),
             edit_tool_ranges: Vec::new(),
             copy_targets: Vec::new(),
+            file_links: Vec::new(),
+            tool_toggles: Vec::new(),
             message_boundaries: Vec::new(),
             mermaid_pending_epoch: None,
         })

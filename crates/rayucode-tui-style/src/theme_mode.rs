@@ -176,6 +176,50 @@ pub fn adapt_foreground_for_theme(color: Color, background: Color) -> Color {
     }
 }
 
+/// Ensure a foreground color achieves at least `min_ratio` WCAG contrast against
+/// `background` while preserving its hue when possible.
+///
+/// Used when painting syntax-highlighted tokens over tinted surfaces such as
+/// diff row backgrounds (`diff_added_bg` / `diff_removed_bg` / word highlights)
+/// so comments or same-hue tokens never blend into the row tint.
+pub fn ensure_contrast_on_bg(fg: Color, bg: Color, min_ratio: f32) -> Color {
+    let (Some(fg_rgb), Some(bg_rgb)) = (color_rgb(fg), color_rgb(bg)) else {
+        return fg;
+    };
+    let min_ratio = min_ratio.max(1.0);
+    if contrast(fg_rgb, bg_rgb) >= min_ratio {
+        return fg;
+    }
+
+    let (h, s, l) = rgb_to_hsl(fg_rgb.0, fg_rgb.1, fg_rgb.2);
+    let black_contrast = contrast((0, 0, 0), bg_rgb);
+    let white_contrast = contrast((255, 255, 255), bg_rgb);
+    let (endpoint, endpoint_rgb, max_possible) = if white_contrast >= black_contrast {
+        (1.0f32, (255u8, 255u8, 255u8), white_contrast)
+    } else {
+        (0.0f32, (0u8, 0u8, 0u8), black_contrast)
+    };
+    let target = min_ratio.min(max_possible);
+
+    let mut failing = l;
+    let mut passing = endpoint;
+    let mut result = crate::color::rgb(endpoint_rgb.0, endpoint_rgb.1, endpoint_rgb.2);
+    for _ in 0..12 {
+        let candidate = (failing + passing) / 2.0;
+        let (r, g, b) = hsl_to_rgb(h, s, candidate);
+        let quantized = crate::color::rgb(r, g, b);
+        if let Some(q_rgb) = color_rgb(quantized)
+            && contrast(q_rgb, bg_rgb) >= target
+        {
+            passing = candidate;
+            result = quantized;
+        } else {
+            failing = candidate;
+        }
+    }
+    result
+}
+
 /// Hue/saturation-preserving lightness inversion, quantized through the
 /// capability-aware `rgb()` so 256-color terminals stay palette-bounded.
 fn flip_luminance(r: u8, g: u8, b: u8) -> Color {

@@ -11,12 +11,12 @@ pub use palette::{ALL_ROLES, Palette, Role, palette, role_color, set_palette};
 pub use theme_mode::{
     ThemeMode, adapt_buffer, adapt_buffer_for_display, adapt_buffer_for_theme,
     adapt_color_for_theme, adapt_foreground_for_display, adapt_foreground_for_theme,
-    is_light_theme, set_theme_mode, theme_mode,
+    ensure_contrast_on_bg, is_light_theme, set_theme_mode, theme_mode,
 };
 pub use themes::{
     ALL_THEME_PRESETS, RAYU_DARK_DALTONIZED_TOKENS, RAYU_DARK_TOKENS, RAYU_LIGHT_DALTONIZED_TOKENS,
-    RAYU_LIGHT_TOKENS, RayuThemeTokens, ThemePreset, active_theme_tokens, set_theme_preset,
-    theme_preset, tokens_for_preset,
+    RAYU_LIGHT_TOKENS, RayuThemeTokens, ThemePreset, active_theme_cache_key, active_theme_tokens,
+    set_theme_preset, theme_preset, tokens_for_preset,
 };
 
 /// The active palette and theme mode are process-global. One lock serializes

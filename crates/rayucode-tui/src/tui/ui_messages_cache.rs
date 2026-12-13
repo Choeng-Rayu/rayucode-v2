@@ -36,6 +36,8 @@ where
             tool_call_details: tools_ui::show_tool_call_details(),
             latex_rendering: crate::config::config().display.latex_rendering,
             show_link_urls: crate::config::config().display.show_link_urls,
+            theme_preset_id: rayucode_tui_style::active_theme_cache_key(),
+            tool_expanded: false,
         },
         render,
     )

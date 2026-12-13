@@ -117,6 +117,9 @@ fn test_prepare_messages_renders_anchored_reasoning_message_in_flow() {
 
 #[test]
 fn test_prepare_messages_restored_history_matches_live_tool_rows() {
+    let _guard = crate::storage::lock_test_env();
+    clear_test_render_state_for_tests();
+
     // History restore populates assistant `tool_calls`; live turns do not.
     // The prepared transcript must be identical so a reload never adds a
     // purple `tool: bash` summary above the real tool rows.
@@ -162,7 +165,7 @@ fn test_prepare_messages_restored_history_matches_live_tool_rows() {
     assert!(
         restored
             .iter()
-            .any(|line| line.contains("● Bash(Check repo state)")),
+            .any(|line| line.contains("● Bash(git status)")),
         "restored={restored:#?}"
     );
     assert_eq!(live, restored);

@@ -20,7 +20,7 @@ pub use message::{
 };
 pub use prepared::{
     CopyTarget, EditToolRange, ImageRegion, ImageRegionRender, MessageBoundary, PreparedChatFrame,
-    PreparedMessages, PreparedSection, PreparedSectionKind,
+    PreparedFileLink, PreparedMessages, PreparedSection, PreparedSectionKind, PreparedToolToggle,
 };
 pub use swarm_collapse::{
     CollapsibleSwarmContent, SWARM_INLINE_BODY_MAX_CHARS, collapse_long_swarm_content,

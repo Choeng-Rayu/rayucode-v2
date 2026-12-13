@@ -1413,7 +1413,7 @@ fn login_rayu_api_live_preview_enter_never_launches_browser_oauth() -> anyhow::R
             // Path A: live preview key handler (real TUI key loop when typing `/login <alias>` + Enter).
             app.pending_login = None;
             app.inline_interactive_state = None;
-            app.set_input_for_test(&format!("/login {alias}"));
+            app.set_input_for_test(format!("/login {alias}"));
             app.sync_model_picker_preview_from_input();
             let preview = app
                 .inline_interactive_state
@@ -1449,7 +1449,7 @@ fn login_rayu_api_live_preview_enter_never_launches_browser_oauth() -> anyhow::R
             // Path B: submit_input() -> activate_picker_from_preview().
             app.pending_login = None;
             app.inline_interactive_state = None;
-            app.set_input_for_test(&format!("/login {alias}"));
+            app.set_input_for_test(format!("/login {alias}"));
             app.sync_model_picker_preview_from_input();
             app.submit_input();
             assert!(

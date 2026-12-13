@@ -118,7 +118,7 @@
     "crates/rayucode-tui/src/tui/ui_file_changes_card.rs": 1654,
     "crates/rayucode-tui/src/tui/ui_frame_metrics.rs": 1497,
     "crates/rayucode-tui/src/tui/ui_header.rs": 1201,
-    "crates/rayucode-tui/src/tui/ui_header/account_router.rs": 1476,
+    "crates/rayucode-tui/src/tui/ui_header/account_router.rs": 1475,
     "crates/rayucode-tui/src/tui/ui_inline_interactive.rs": 1233,
     "crates/rayucode-tui/src/tui/ui_input.rs": 4103,
     "crates/rayucode-tui/src/tui/ui_messages.rs": 5222,

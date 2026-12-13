@@ -80,7 +80,7 @@ fn telegram_pairing_wrapped_url_can_be_opened_and_copied() {
         .enumerate()
         .filter(|(_, map)| map.raw_line == url_row);
     let (first, _) = wrapped_rows.next().unwrap();
-    let (last, tail) = wrapped_rows.last().expect("URL should span multiple rows");
+    let (last, tail) = wrapped_rows.next_back().expect("URL should span multiple rows");
     let last_column = tail.end_col - tail.start_col;
     let height = prepared.wrapped_lines.len() as u16;
 
@@ -227,6 +227,8 @@ fn test_active_file_diff_context_resolves_visible_edit() {
             },
         ],
         copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
         message_boundaries: Vec::new(),
         mermaid_pending_epoch: None,
     };

@@ -77,6 +77,8 @@ pub mod test_harness;
 pub mod theme_detect;
 mod ui;
 mod ui_diff;
+pub(crate) mod ui_file_links;
+pub(crate) mod ui_structured_diff;
 pub mod usage_overlay;
 pub mod visual_debug;
 pub mod workspace_client;
@@ -1382,6 +1384,20 @@ pub trait TuiState {
     /// prepared-frame caches that embed anchored image geometry invalidate.
     fn expanded_images_version(&self) -> u64 {
         0
+    }
+    /// Whether a specific tool call (Bash output or inline diff) is expanded
+    /// inline in the main chat transcript.
+    fn is_tool_expanded(&self, _tool_key: &str) -> bool {
+        false
+    }
+    /// Monotonic counter bumped whenever per-tool inline expansion changes.
+    fn expanded_tool_outputs_version(&self) -> u64 {
+        0
+    }
+    /// Target 1-based highlighted line number for a linked code page in the
+    /// Right Side Panel, if opened via a `path:line` link.
+    fn side_panel_highlight_line(&self, _page_id: &str) -> Option<usize> {
+        None
     }
     /// Remaining seconds before the pinned image side pane auto-hides.
     fn pinned_images_auto_hide_remaining_secs(&self) -> Option<u64> {

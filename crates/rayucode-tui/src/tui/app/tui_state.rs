@@ -2290,6 +2290,15 @@ impl crate::tui::TuiState for App {
     fn expanded_images_version(&self) -> u64 {
         self.expanded_images_version
     }
+    fn is_tool_expanded(&self, tool_key: &str) -> bool {
+        self.expanded_tool_ids.contains(tool_key)
+    }
+    fn expanded_tool_outputs_version(&self) -> u64 {
+        self.expanded_tool_outputs_version
+    }
+    fn side_panel_highlight_line(&self, page_id: &str) -> Option<usize> {
+        self.side_panel_highlight_lines.get(page_id).copied()
+    }
     fn pinned_images_auto_hide_remaining_secs(&self) -> Option<u64> {
         if self.side_panel_user_hidden
             || self.side_panel.focused_page().is_some()

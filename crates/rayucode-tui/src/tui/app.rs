@@ -1610,6 +1610,15 @@ pub struct App {
     // `inline_images_visible` toggle does.
     expanded_images: std::collections::HashMap<u64, super::ui::inline_image_ui::ImageExpandLevel>,
     expanded_images_version: u64,
+    // Per-tool inline expand state (Bash output & inline structured diffs),
+    // keyed by `tool_expand_key`. Clicking `… +N lines` / `▾ collapse` toggles
+    // an entry and bumps `expanded_tool_outputs_version` so prepared caches
+    // rebuild immediately.
+    expanded_tool_ids: std::collections::HashSet<String>,
+    expanded_tool_outputs_version: u64,
+    // Target 1-based highlight line per side-panel linked code page id
+    // (`linked-code:<path>`), set when clicking a `file.rs:42` link.
+    side_panel_highlight_lines: std::collections::HashMap<String, usize>,
     // Auto-hide deadline for the pinned image side pane only.
     pinned_images_auto_hide_deadline: Option<Instant>,
     pinned_images_seen_count: usize,

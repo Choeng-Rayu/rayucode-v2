@@ -91,6 +91,8 @@ struct SidePanelMarkdownKey {
     show_link_urls: bool,
     mermaid_epoch: u64,
     mermaid_aspect_bucket: Option<u16>,
+    highlight_line: Option<usize>,
+    theme_preset_id: u8,
 }
 
 #[derive(Default)]
@@ -111,6 +113,8 @@ struct SidePanelRenderKey {
     image_zoom_percent: u8,
     mermaid_epoch: u64,
     mermaid_aspect_bucket: Option<u16>,
+    highlight_line: Option<usize>,
+    theme_preset_id: u8,
 }
 
 #[derive(Default)]
@@ -130,6 +134,8 @@ fn side_panel_cache_keys_include_link_url_visibility() {
         show_link_urls: false,
         mermaid_epoch: 0,
         mermaid_aspect_bucket: None,
+        highlight_line: None,
+        theme_preset_id: 1,
     };
     let expanded_markdown_key = SidePanelMarkdownKey {
         show_link_urls: true,
@@ -148,6 +154,8 @@ fn side_panel_cache_keys_include_link_url_visibility() {
         image_zoom_percent: 100,
         mermaid_epoch: markdown_key.mermaid_epoch,
         mermaid_aspect_bucket: markdown_key.mermaid_aspect_bucket,
+        highlight_line: None,
+        theme_preset_id: 1,
     };
     let expanded_render_key = SidePanelRenderKey {
         show_link_urls: true,
@@ -589,6 +597,7 @@ pub(super) fn draw_side_panel_markdown(
     };
     let has_protocol = mermaid::protocol_type().is_some();
     let image_zoom_percent = app.side_panel_image_zoom_percent();
+    let highlight_line = app.side_panel_highlight_line(&page.id);
     // The first render measures whether a native scrollbar is needed. When one
     // is enabled, use the eventual one-column-narrower content area for Mermaid's
     // aspect profile on that measurement pass too. Otherwise each diagram queues
@@ -604,6 +613,7 @@ pub(super) fn draw_side_panel_markdown(
         has_protocol,
         centered,
         image_zoom_percent,
+        highlight_line,
     );
 
     let mut title_parts = vec![Span::styled(" side ", Style::default().fg(tool_color()))];
@@ -683,12 +693,14 @@ pub(super) fn draw_side_panel_markdown(
         return;
     }
     let rendered = if show_native_scrollbar {
-        render_side_panel_markdown_cached_with_zoom(
+        render_side_panel_markdown_cached_with_zoom_and_profile_area(
             page,
+            content_inner,
             content_inner,
             has_protocol,
             centered,
             image_zoom_percent,
+            highlight_line,
         )
     } else {
         rendered_full_width
@@ -969,9 +981,11 @@ fn render_side_panel_markdown_cached_with_zoom(
         has_protocol,
         centered,
         image_zoom_percent,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_side_panel_markdown_cached_with_zoom_and_profile_area(
     page: &crate::side_panel::SidePanelPage,
     inner: Rect,
@@ -979,11 +993,13 @@ fn render_side_panel_markdown_cached_with_zoom_and_profile_area(
     has_protocol: bool,
     centered: bool,
     image_zoom_percent: u8,
+    highlight_line: Option<usize>,
 ) -> RenderedSidePanelCache {
     let content_signature = side_panel_content_signature(page);
     let mermaid_aspect_ratio =
         side_panel_mermaid_preferred_aspect_ratio(page, mermaid_profile_area, has_protocol);
     let mermaid_aspect_bucket = mermaid::preferred_aspect_ratio_bucket(mermaid_aspect_ratio);
+    let theme_preset_id = rayucode_tui_style::active_theme_cache_key();
     let key = SidePanelRenderKey {
         page_id: page.id.clone(),
         content_signature,
@@ -995,6 +1011,8 @@ fn render_side_panel_markdown_cached_with_zoom_and_profile_area(
         image_zoom_percent,
         mermaid_epoch: crate::tui::mermaid::deferred_render_epoch(),
         mermaid_aspect_bucket,
+        highlight_line,
+        theme_preset_id,
     };
 
     if let Some(rendered) = with_side_panel_render_cache_mut(|cache| {
@@ -1022,9 +1040,12 @@ fn render_side_panel_markdown_cached_with_zoom_and_profile_area(
         centered,
         mermaid_aspect_ratio,
         mermaid_aspect_bucket,
+        highlight_line,
+        theme_preset_id,
     );
 
-    let align = if centered {
+    let is_code_page = page.id.starts_with("linked-code:");
+    let align = if centered && !is_code_page {
         Alignment::Center
     } else {
         Alignment::Left
@@ -1069,7 +1090,7 @@ fn render_side_panel_markdown_cached_with_zoom_and_profile_area(
         text_lines.push(align_if_unset(line.clone(), align));
     }
 
-    if centered {
+    if centered && !is_code_page {
         crate::tui::markdown::recenter_structured_blocks_for_display(
             &mut text_lines,
             inner.width as usize,
@@ -1120,6 +1141,109 @@ fn render_side_panel_markdown_cached_with_zoom_and_profile_area(
     rendered
 }
 
+/// Compute the 0-based visual row index of 1-based `target_line` inside a
+/// `linked-code:` Side Panel viewer wrapped to `inner_width` cells.
+pub(crate) fn linked_code_visual_row_for_line(
+    content: &str,
+    inner_width: usize,
+    target_line: usize,
+) -> usize {
+    let target_zero = target_line.saturating_sub(1);
+    if target_zero == 0 {
+        return 0;
+    }
+    let total_lines = content.lines().count().max(1);
+    let num_w = total_lines.to_string().len().max(3);
+    let gutter_w = 2 + num_w + 3; // `"▶ {num:>num_w$} │ "`
+    let content_budget = inner_width.saturating_sub(gutter_w).max(1);
+    let mut visual_row = 0usize;
+    for line in content.lines().take(target_zero) {
+        visual_row += crate::tui::ui_structured_diff::wrapped_cell_row_count(line, content_budget);
+    }
+    visual_row
+}
+
+/// Render a linked source-code file for the Right Side Panel with stateful
+/// VS Code syntax highlighting, aligned line numbers, soft wrapping for narrow
+/// side panes, and target `:line` selection highlight (`▶ 42 │ ...`).
+fn render_linked_code_page_lines(
+    page: &crate::side_panel::SidePanelPage,
+    inner_width: usize,
+    highlight_line: Option<usize>,
+) -> Vec<Line<'static>> {
+    use crate::tui::ui_structured_diff::{pad_spans_with_bg, wrap_spans_to_cell_width};
+    use rayucode_tui_style::theme::{ensure_contrast_on_bg, selection_bg_color};
+
+    let file_ext = std::path::Path::new(&page.file_path)
+        .extension()
+        .and_then(|e| e.to_str());
+    let highlighted = markdown::highlight_code_lines(&page.content, file_ext);
+    if highlighted.is_empty() {
+        return vec![Line::from(Span::styled(
+            "  (empty file)",
+            Style::default().fg(dim_color()),
+        ))];
+    }
+
+    let num_w = highlighted.len().to_string().len().max(3);
+    let gutter_w = 2 + num_w + 3; // `"▶ {num:>num_w$} │ "`
+    let content_budget = inner_width.saturating_sub(gutter_w).max(1);
+    let blank_num = " ".repeat(num_w);
+    let dim_st = Style::default().fg(dim_color());
+    let sel_bg = selection_bg_color();
+    let default_fg = Color::Rgb(212, 212, 212);
+
+    let mut out = Vec::with_capacity(highlighted.len());
+    for (idx, spans) in highlighted.into_iter().enumerate() {
+        let line_num = idx + 1;
+        let is_target = highlight_line == Some(line_num);
+        let styled_code: Vec<Span<'static>> = if is_target {
+            spans
+                .into_iter()
+                .map(|span| {
+                    let fg =
+                        ensure_contrast_on_bg(span.style.fg.unwrap_or(default_fg), sel_bg, 4.5);
+                    Span::styled(span.content, span.style.fg(fg).bg(sel_bg))
+                })
+                .collect()
+        } else {
+            spans
+        };
+        let wrapped = wrap_spans_to_cell_width(&styled_code, content_budget);
+        for (wrap_idx, chunk) in wrapped.into_iter().enumerate() {
+            if is_target {
+                let gutter_fg = ensure_contrast_on_bg(accent_color(), sel_bg, 4.5);
+                let (gutter_text, gutter_style) = if wrap_idx == 0 {
+                    (
+                        format!("▶ {line_num:>num_w$} │ "),
+                        Style::default().fg(gutter_fg).bg(sel_bg).bold(),
+                    )
+                } else {
+                    (
+                        format!("  {blank_num} ↪ "),
+                        Style::default().fg(gutter_fg).bg(sel_bg),
+                    )
+                };
+                let mut row_spans = vec![Span::styled(gutter_text, gutter_style)];
+                row_spans.extend(chunk);
+                pad_spans_with_bg(&mut row_spans, inner_width, sel_bg);
+                out.push(Line::from(row_spans).left_aligned());
+            } else {
+                let gutter_text = if wrap_idx == 0 {
+                    format!("  {line_num:>num_w$} │ ")
+                } else {
+                    format!("  {blank_num} ↪ ")
+                };
+                let mut row_spans = vec![Span::styled(gutter_text, dim_st)];
+                row_spans.extend(chunk);
+                out.push(Line::from(row_spans).left_aligned());
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_side_panel_markdown_lines_cached(
     page: &crate::side_panel::SidePanelPage,
     content_signature: u64,
@@ -1128,6 +1252,8 @@ fn render_side_panel_markdown_lines_cached(
     centered: bool,
     mermaid_aspect_ratio: Option<f32>,
     mermaid_aspect_bucket: Option<u16>,
+    highlight_line: Option<usize>,
+    theme_preset_id: u8,
 ) -> RenderedSidePanelMarkdown {
     let key = SidePanelMarkdownKey {
         page_id: page.id.clone(),
@@ -1138,6 +1264,8 @@ fn render_side_panel_markdown_lines_cached(
         show_link_urls: crate::config::config().display.show_link_urls,
         mermaid_epoch: crate::tui::mermaid::deferred_render_epoch(),
         mermaid_aspect_bucket,
+        highlight_line,
+        theme_preset_id,
     };
 
     if let Some(rendered) = with_side_panel_markdown_cache_mut(|cache| {
@@ -1156,6 +1284,27 @@ fn render_side_panel_markdown_lines_cached(
     with_side_panel_debug_mut(|debug| {
         debug.stats.markdown_cache_misses += 1;
     });
+
+    if page.id.starts_with("linked-code:") {
+        let lines = render_linked_code_page_lines(page, inner_width as usize, highlight_line);
+        let len = lines.len();
+        let rendered = RenderedSidePanelMarkdown {
+            rendered_markdown: lines,
+            placeholder_hashes: vec![None; len],
+            has_following_content_after: vec![false; len],
+        };
+        with_side_panel_markdown_cache_mut(|cache| {
+            lru_touch(&mut cache.order, &key);
+            cache.entries.insert(key.clone(), rendered.clone());
+            cache.order.push_back(key);
+            while cache.order.len() > SIDE_PANEL_MARKDOWN_CACHE_LIMIT {
+                if let Some(oldest) = cache.order.pop_front() {
+                    cache.entries.remove(&oldest);
+                }
+            }
+        });
+        return rendered;
+    }
 
     let saved_centered = markdown::center_code_blocks();
     markdown::set_center_code_blocks(centered);

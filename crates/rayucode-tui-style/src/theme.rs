@@ -226,6 +226,14 @@ pub fn diff_removed_bg() -> Color {
     let (r, g, b) = crate::themes::active_theme_tokens().diff_removed;
     rgb(r, g, b)
 }
+pub fn diff_added_dimmed_bg() -> Color {
+    let (r, g, b) = crate::themes::active_theme_tokens().diff_added_dimmed;
+    rgb(r, g, b)
+}
+pub fn diff_removed_dimmed_bg() -> Color {
+    let (r, g, b) = crate::themes::active_theme_tokens().diff_removed_dimmed;
+    rgb(r, g, b)
+}
 pub fn diff_added_word_bg() -> Color {
     let (r, g, b) = crate::themes::active_theme_tokens().diff_added_word;
     rgb(r, g, b)
@@ -233,6 +241,11 @@ pub fn diff_added_word_bg() -> Color {
 pub fn diff_removed_word_bg() -> Color {
     let (r, g, b) = crate::themes::active_theme_tokens().diff_removed_word;
     rgb(r, g, b)
+}
+
+/// Ensure a foreground color remains readable over a tinted background surface.
+pub fn ensure_contrast_on_bg(fg: Color, bg: Color, min_ratio: f32) -> Color {
+    crate::theme_mode::ensure_contrast_on_bg(fg, bg, min_ratio)
 }
 
 // Spinner frames for animated status. Keep these single-cell because the fast
@@ -550,5 +563,69 @@ mod tests {
                 "liveness spinner should animate at a smooth, responsive rate"
             );
         }
+    }
+
+    #[test]
+    fn diff_backgrounds_and_contrast_guard_stay_readable_across_presets() {
+        use crate::STYLE_TEST_LOCK;
+        use crate::theme_mode::adapt_buffer_for_display;
+        use crate::themes::{ALL_THEME_PRESETS, ThemePreset, set_theme_preset};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let _lock = STYLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = crate::themes::theme_preset();
+
+        let syntax_fgs = [
+            Color::Rgb(106, 153, 85),  // green comment
+            Color::Rgb(206, 145, 120), // orange string
+            Color::Rgb(86, 156, 214),  // blue keyword
+            Color::Rgb(197, 134, 192), // purple control keyword
+            Color::Rgb(220, 220, 170), // yellow function
+            Color::Rgb(78, 201, 176),  // teal type
+            Color::Rgb(156, 220, 254), // light blue var
+            Color::Rgb(212, 212, 212), // neutral text
+        ];
+
+        for &preset in ALL_THEME_PRESETS {
+            set_theme_preset(preset);
+            let bgs = [
+                diff_added_bg(),
+                diff_removed_bg(),
+                diff_added_dimmed_bg(),
+                diff_removed_dimmed_bg(),
+                diff_added_word_bg(),
+                diff_removed_word_bg(),
+            ];
+            for bg in bgs {
+                assert_ne!(bg, Color::Reset, "preset {preset:?} emitted Reset diff bg");
+                let mut buf = Buffer::empty(Rect::new(0, 0, syntax_fgs.len() as u16, 1));
+                for (cell, &fg) in buf.content.iter_mut().zip(&syntax_fgs) {
+                    cell.fg = ensure_contrast_on_bg(fg, bg, 4.5);
+                    cell.bg = bg;
+                }
+                adapt_buffer_for_display(&mut buf);
+                for cell in &buf.content {
+                    assert_ne!(
+                        cell.fg, cell.bg,
+                        "preset {preset:?}: fg collapsed onto bg {:?}",
+                        cell.bg
+                    );
+                }
+            }
+        }
+
+        // Verify cache key distinguishes dark vs light vs daltonized presets.
+        set_theme_preset(ThemePreset::Dark);
+        let dark_key = crate::themes::active_theme_cache_key();
+        set_theme_preset(ThemePreset::Light);
+        let light_key = crate::themes::active_theme_cache_key();
+        set_theme_preset(ThemePreset::DarkDaltonized);
+        let dalt_key = crate::themes::active_theme_cache_key();
+        assert_ne!(dark_key, light_key);
+        assert_ne!(dark_key, dalt_key);
+        assert_ne!(light_key, dalt_key);
+
+        set_theme_preset(prev);
     }
 }

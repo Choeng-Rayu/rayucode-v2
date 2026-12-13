@@ -246,12 +246,18 @@ fn test_removed_pinned_diff_config_shows_compact_edit_without_side_pane() {
         "removed pinned mode must not allocate a side pane"
     );
     assert!(
-        text.contains("Write(src/demo.rs)") && text.contains("tok") && !text.contains("+1 -0"),
-        "compact edit row must show the operation and metrics: {text}"
+        text.contains("Write(src/demo.rs)") && text.contains("tok") && text.contains("+1 -0"),
+        "inline edit row must show operation, metrics, and structured diff header: {text}"
     );
     assert!(
-        !text.contains("fn demo() {}"),
-        "diff body belongs in details: {text}"
+        text.contains("fn demo() {}"),
+        "structured inline diff renders directly in main chat when diff_mode is Inline: {text}"
+    );
+    app.diff_mode = crate::config::DiffDisplayMode::Off;
+    let hidden = render_and_snap(&app, &mut terminal);
+    assert!(
+        !hidden.contains("fn demo() {}"),
+        "diff body hides in main chat when diff_mode is Off: {hidden}"
     );
     app.open_transcript_view();
     let detail = render_and_snap(&app, &mut terminal);

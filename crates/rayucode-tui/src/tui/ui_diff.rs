@@ -2,11 +2,11 @@ use crate::{message::ToolCall, tui::ui::tools_ui};
 use ratatui::prelude::*;
 
 pub(super) fn diff_add_color() -> Color {
-    Color::Rgb(100, 200, 100)
+    rayucode_tui_style::theme::success_color()
 }
 
 pub(super) fn diff_del_color() -> Color {
-    Color::Rgb(200, 100, 100)
+    rayucode_tui_style::theme::error_color()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,7 +307,7 @@ pub(super) fn collect_diff_lines(content: &str) -> Vec<ParsedDiffLine> {
     lines
 }
 
-fn diff_file_path(raw_line: &str) -> Option<String> {
+pub(crate) fn diff_file_path(raw_line: &str) -> Option<String> {
     let trimmed = raw_line.trim();
     if let Some(path) = trimmed
         .strip_prefix("*** Add File: ")
@@ -409,28 +409,6 @@ fn parse_diff_line(raw_line: &str) -> Option<ParsedDiffLine> {
     }
 
     None
-}
-
-pub(super) fn tint_span_with_diff_color(span: Span<'static>, diff_color: Color) -> Span<'static> {
-    let (dr, dg, db) = match diff_color {
-        Color::Rgb(r, g, b) => (r, g, b),
-        Color::Indexed(n) => super::color_support::indexed_to_rgb(n),
-        _ => return span,
-    };
-
-    let fg = span.style.fg.unwrap_or(Color::White);
-    let (sr, sg, sb) = match fg {
-        Color::Rgb(r, g, b) => (r, g, b),
-        Color::Indexed(n) => super::color_support::indexed_to_rgb(n),
-        Color::White => (255, 255, 255),
-        Color::Black => (0, 0, 0),
-        _ => return span,
-    };
-
-    let blend = |s: u8, d: u8| -> u8 { ((s as u16 * 70 + d as u16 * 30) / 100) as u8 };
-
-    let tinted = Color::Rgb(blend(sr, dr), blend(sg, dg), blend(sb, db));
-    Span::styled(span.content, span.style.fg(tinted))
 }
 
 #[cfg(test)]

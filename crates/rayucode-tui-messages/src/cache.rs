@@ -20,6 +20,8 @@ struct MessageCacheKey {
     tool_call_details: bool,
     latex_rendering: LatexRenderingMode,
     show_link_urls: bool,
+    theme_preset_id: u8,
+    tool_expanded: bool,
 }
 
 #[derive(Default)]
@@ -85,6 +87,8 @@ pub struct MessageCacheContext {
     pub tool_call_details: bool,
     pub latex_rendering: LatexRenderingMode,
     pub show_link_urls: bool,
+    pub theme_preset_id: u8,
+    pub tool_expanded: bool,
 }
 
 pub fn left_pad_lines_for_centered_mode(lines: &mut [Line<'static>], width: u16) {
@@ -138,6 +142,8 @@ where
         tool_call_details: context.tool_call_details,
         latex_rendering: context.latex_rendering,
         show_link_urls: context.show_link_urls,
+        theme_preset_id: context.theme_preset_id,
+        tool_expanded: context.tool_expanded,
     };
 
     let mut cache = match message_cache().lock() {
@@ -173,6 +179,8 @@ mod tests {
             tool_call_details: true,
             latex_rendering: LatexRenderingMode::Image,
             show_link_urls: false,
+            theme_preset_id: 1,
+            tool_expanded: false,
         };
         let mut isolated_cache = MessageCacheState::default();
         isolated_cache.insert(key.clone(), vec![Line::from("image")]);
@@ -187,6 +195,16 @@ mod tests {
             ..key.clone()
         };
         assert!(isolated_cache.get(&link_urls_key).is_none());
+        let theme_key = MessageCacheKey {
+            theme_preset_id: 2,
+            ..key.clone()
+        };
+        assert!(isolated_cache.get(&theme_key).is_none());
+        let expanded_key = MessageCacheKey {
+            tool_expanded: true,
+            ..key.clone()
+        };
+        assert!(isolated_cache.get(&expanded_key).is_none());
         assert!(isolated_cache.get(&key).is_some());
         let weak = {
             let mut cache = message_cache().lock().unwrap();

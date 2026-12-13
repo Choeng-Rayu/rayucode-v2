@@ -6,6 +6,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[path = "ui_tools/transcript.rs"]
 mod transcript;
+pub(crate) use transcript::edit_tool_file_path;
 pub(super) use transcript::*;
 
 /// Source is a dedicated body, independent of the optional technical summary.
