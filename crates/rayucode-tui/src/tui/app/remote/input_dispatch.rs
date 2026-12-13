@@ -202,6 +202,32 @@ pub(in crate::tui::app) async fn submit_prepared_remote_input(
     Ok(())
 }
 
+/// Handle a leading-`/` submission from Enter in both SSH-remote and normal
+/// daemon modes. Built-in AI setup commands (`/claude-code`, `/claude-desktop`)
+/// always route directly as remote turns so the daemon injects their playbooks
+/// on both local-daemon and SSH-remote hosts.
+pub(in crate::tui::app) async fn submit_remote_slash_or_ssh_input(
+    app: &mut App,
+    remote: &mut RemoteConnection,
+    prepared: input::PreparedInput,
+) -> Result<()> {
+    if crate::claude_setup::parse_builtin_claude_command(&prepared.raw_input).is_some() {
+        return submit_prepared_remote_input(app, remote, prepared).await;
+    }
+    if crate::tui::is_ssh_remote() {
+        let trimmed = prepared.raw_input.trim();
+        let token = trimmed.split_whitespace().next();
+        if (app_mod::registered_command_names().any(|name| Some(name) == token)
+            || app_mod::commands_dispatch::ssh_presentation_command(trimmed))
+            && app_mod::commands_dispatch::dispatch_local_command(app, trimmed)
+        {
+            return Ok(());
+        }
+        return submit_prepared_remote_input(app, remote, prepared).await;
+    }
+    submit_remote_slash_input(app, remote, prepared).await
+}
+
 /// Route a slash input through the remote client instead of the local
 /// `submit_input` path. Built-in slash commands still belong to the client,
 /// but a skill invocation with a trailing prompt must become a remote turn.
@@ -234,6 +260,13 @@ pub(in crate::tui::app) async fn submit_remote_slash_input(
     // allowed through explicitly.
     // Resolve registered multi-word skill names before falling back to the
     // existing single-token command handling.
+    // Built-in AI setup workflows (`/claude-code`, `/claude-desktop`) always
+    // run as a remote turn so the daemon injects their setup playbook even when
+    // invoked bare without trailing arguments.
+    if crate::claude_setup::parse_builtin_claude_command(&raw_input).is_some() {
+        return submit_prepared_remote_input(app, remote, prepared).await;
+    }
+
     let snapshot = app.current_skills_snapshot();
     let trimmed = raw_input.trim();
     let is_command_shaped = trimmed == "/?"
@@ -927,6 +960,9 @@ mod ssh_slash_tests {
                 "/improve-custom-skill",
                 "/plan-custom-skill",
                 "/refactor-custom-skill",
+                "/claude-code",
+                "/claude-code restore",
+                "/claude-desktop",
             ] {
                 submit_remote_slash_input(
                     &mut app,

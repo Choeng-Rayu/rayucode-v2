@@ -7,19 +7,23 @@
 //! is testable on any platform.
 
 use anyhow::{Context, Result, anyhow, bail};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::{LaunchOptions, common};
 
 // Declared here rather than from `claude_launch/mod.rs` so this file owns its own
-// profile layer.
+// profile and OS-detection layers.
+#[path = "desktop_detect.rs"]
+mod desktop_detect;
 #[path = "desktop_profile.rs"]
 mod desktop_profile;
 
+use desktop_detect::{
+    DOWNLOAD_URL, DetectedApp, app_is_running, detect_app, find_app, open_app, quit_app,
+};
 use desktop_profile::{CatalogRow, Os, Targets};
 
-const DOWNLOAD_URL: &str = "https://claude.com/download";
 const SUCCESS_MESSAGE: &str =
     "Claude Desktop profile changed to Rayu.\nTo restore: rayu --claude-app-restore";
 const RESTORED_MESSAGE: &str = "Claude Desktop restored to the usual Claude profile.";
@@ -37,7 +41,7 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 /// can substitute fakes that keep state.
 type RunningProbe = Box<dyn Fn() -> Result<bool>>;
 type QuitApp = Box<dyn Fn() -> Result<()>>;
-type OpenApp = Box<dyn Fn(&Path) -> Result<()>>;
+type OpenApp = Box<dyn Fn(&DetectedApp) -> Result<()>>;
 type ConsentPrompt = Box<dyn Fn(&str, bool, bool) -> Result<bool>>;
 type Pause = Box<dyn Fn(Duration)>;
 
@@ -54,7 +58,7 @@ impl Host {
         Self {
             is_running: Box::new(app_is_running),
             quit: Box::new(quit_app),
-            open: Box::new(open_app_path),
+            open: Box::new(open_app),
             consent: Box::new(common::confirm),
             pause: Box::new(std::thread::sleep),
         }
@@ -182,7 +186,7 @@ fn ensure_supported(os: Os) -> Result<()> {
 }
 
 fn targets_for(os: Os, home: &Path) -> Result<Targets> {
-    let local = local_app_data(home);
+    let local = crate::claude_bridge::local_app_data(home);
     desktop_profile::targets_for(os, home, Some(&local))
 }
 
@@ -221,7 +225,7 @@ impl From<&LaunchOptions> for Consent {
 /// quiting Claude Desktop throws away whatever conversation is open.
 fn launch_or_restart(
     host: &Host,
-    app: Option<&Path>,
+    app: Option<&DetectedApp>,
     prompt: &str,
     consent: Consent,
     reapply: &dyn Fn() -> Result<()>,
@@ -239,7 +243,7 @@ fn launch_or_restart(
 
 fn restart_desktop(
     host: &Host,
-    app: Option<&Path>,
+    app: Option<&DetectedApp>,
     reapply: &dyn Fn() -> Result<()>,
     deadline: Duration,
 ) -> Result<()> {
@@ -276,210 +280,11 @@ fn wait_for_exit(host: &Host, timeout: Duration) -> Result<()> {
     }
 }
 
-fn open_desktop(host: &Host, app: Option<&Path>) -> Result<()> {
+fn open_desktop(host: &Host, app: Option<&DetectedApp>) -> Result<()> {
     let app = app.ok_or_else(|| {
         anyhow!("Claude Desktop was not found. Install it from {DOWNLOAD_URL}, then re-run.")
     })?;
-    (host.open)(app).with_context(|| format!("open {}", app.display()))
-}
-
-// ---------------------------------------------------------------------------
-// OS integration
-// ---------------------------------------------------------------------------
-
-fn detect_app(os: Os, home: &Path) -> Result<PathBuf> {
-    find_app(os, home).ok_or_else(|| {
-        anyhow!("Claude Desktop was not found. Install it from {DOWNLOAD_URL}, then re-run.")
-    })
-}
-
-fn find_app(os: Os, home: &Path) -> Option<PathBuf> {
-    let candidates = app_candidates(os, home);
-    let found = candidates
-        .iter()
-        .find(|candidate| candidate.exists())
-        .cloned();
-    if found.is_none() && os == Os::Windows {
-        // A running install whose files moved is still usable: ask the process
-        // where it lives rather than claiming the app is missing.
-        return running_app_path();
-    }
-    found
-}
-
-fn app_candidates(os: Os, home: &Path) -> Vec<PathBuf> {
-    match os {
-        Os::Mac => vec![
-            PathBuf::from("/Applications/Claude.app"),
-            home.join("Applications").join("Claude.app"),
-        ],
-        Os::Windows => windows_app_candidates(home),
-        Os::Linux => Vec::new(),
-    }
-}
-
-fn windows_app_candidates(home: &Path) -> Vec<PathBuf> {
-    windows_app_candidates_at(&local_app_data(home))
-}
-
-fn windows_app_candidates_at(local: &Path) -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = [
-        local.join("Programs").join("Claude"),
-        local.join("Programs").join("Claude Desktop"),
-        local.join("Claude"),
-        local.join("Claude Nest"),
-        local.join("Claude Desktop"),
-        local.join("AnthropicClaude"),
-    ]
-    .into_iter()
-    .map(|dir| dir.join("Claude.exe"))
-    .collect();
-
-    // Squirrel-style installs nest the executable under a versioned `app-*`
-    // directory, so the fixed names above cannot cover them.
-    for base in [
-        local.join("AnthropicClaude"),
-        local.join("Programs").join("Claude"),
-        local.join("Programs").join("Claude Desktop"),
-    ] {
-        candidates.extend(versioned_app_dirs(&base));
-    }
-    dedupe_paths(candidates)
-}
-
-fn versioned_app_dirs(base: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("app-"))
-        .map(|entry| entry.path().join("Claude.exe"))
-        .collect();
-    dirs.sort();
-    dirs
-}
-
-fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut seen = std::collections::HashSet::new();
-    paths
-        .into_iter()
-        .filter(|path| seen.insert(path.to_string_lossy().to_lowercase()))
-        .collect()
-}
-
-/// `%LOCALAPPDATA%`, falling back to `%USERPROFILE%\AppData\Local` and then the
-/// home directory, matching where the app installs and stores profiles.
-fn local_app_data(home: &Path) -> PathBuf {
-    if let Some(value) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(value);
-    }
-    if let Some(value) = std::env::var_os("USERPROFILE") {
-        return PathBuf::from(value).join("AppData").join("Local");
-    }
-    home.join("AppData").join("Local")
-}
-
-fn app_is_running() -> Result<bool> {
-    match Os::current() {
-        Os::Mac => {
-            // Claude runs its binary out of the .app bundle. pgrep exits 1 when
-            // nothing matches and any other failure is a real error, not "not
-            // running".
-            let status = std::process::Command::new("pgrep")
-                .args(["-f", "Claude.app/Contents/MacOS/Claude"])
-                .status()
-                .context("run pgrep")?;
-            match status.code() {
-                Some(0) => Ok(true),
-                Some(1) => Ok(false),
-                _ => bail!("pgrep exited with {status}"),
-            }
-        }
-        Os::Windows => {
-            let script = "(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1).Id";
-            let output = powershell(script)
-                .output()
-                .context("query claude processes")?;
-            Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
-        }
-        Os::Linux => Ok(false),
-    }
-}
-
-fn running_app_path() -> Option<PathBuf> {
-    if Os::current() != Os::Windows {
-        return None;
-    }
-    let script = "(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path } | Select-Object -First 1 -ExpandProperty Path)";
-    let output = powershell(script).output().ok()?;
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
-fn open_app_path(path: &Path) -> Result<()> {
-    match Os::current() {
-        Os::Mac => {
-            let status = std::process::Command::new("/usr/bin/open")
-                .arg(path)
-                .status()
-                .context("run /usr/bin/open")?;
-            if status.success() {
-                Ok(())
-            } else {
-                bail!("/usr/bin/open exited with {status}")
-            }
-        }
-        Os::Windows => {
-            let script = format!("Start-Process -FilePath {}", quote_powershell(path));
-            let status = powershell(&script).status().context("start Claude.exe")?;
-            if status.success() {
-                Ok(())
-            } else {
-                bail!("Start-Process exited with {status}")
-            }
-        }
-        Os::Linux => bail!("Claude Desktop is only available on macOS and Windows"),
-    }
-}
-
-fn quit_app() -> Result<()> {
-    match Os::current() {
-        Os::Mac => {
-            let status = std::process::Command::new("osascript")
-                .args(["-e", r#"tell application "Claude" to quit"#])
-                .status()
-                .context("run osascript")?;
-            if status.success() {
-                Ok(())
-            } else {
-                bail!("osascript exited with {status}")
-            }
-        }
-        Os::Windows => {
-            let script = "Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { [void]$_.CloseMainWindow() }";
-            let status = powershell(script)
-                .status()
-                .context("close Claude windows")?;
-            if status.success() {
-                Ok(())
-            } else {
-                bail!("CloseMainWindow exited with {status}")
-            }
-        }
-        Os::Linux => Ok(()),
-    }
-}
-
-fn powershell(script: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("powershell.exe");
-    command.args(["-NoProfile", "-Command", script]);
-    command
-}
-
-/// PowerShell single-quoted strings are literal except for `'`, which doubles.
-fn quote_powershell(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+    (host.open)(app).with_context(|| format!("open {}", app.display_target()))
 }
 
 // ---------------------------------------------------------------------------

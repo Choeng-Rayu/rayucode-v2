@@ -20,8 +20,11 @@ mod tests;
 // and the server-side bridge reach one definition of the token, health route,
 // and Desktop route slots through `crate::claude_bridge`.
 pub use rayucode_base::claude_bridge::{
-    DESKTOP_ROUTES, DesktopRoute, HEALTH_HEADER, HEALTH_PATH, HEALTH_PRODUCT_HEADER, code_base_url,
-    desktop_accepts_model_id, desktop_base_url, load_or_create_token, probe, probe_for_product,
+    DEFAULT_DESKTOP_PORT, DESKTOP_PROFILE_ID, DESKTOP_PROFILE_NAME, DESKTOP_ROUTES, DesktopOs,
+    DesktopRoute, DesktopTargets, DesktopThirdParty, HEALTH_HEADER, HEALTH_PATH,
+    HEALTH_PRODUCT_HEADER, code_base_url, desktop_accepts_model_id, desktop_base_url,
+    desktop_targets_for, desktop_targets_use_bridge, is_windows_msix_claude_family,
+    load_or_create_token, local_app_data, loopback_port, probe, probe_for_product, strip_utf8_bom,
     token_path,
 };
 

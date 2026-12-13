@@ -16,6 +16,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+mod desktop_targets;
+pub use desktop_targets::{
+    DEFAULT_DESKTOP_PORT, DESKTOP_PROFILE_ID, DESKTOP_PROFILE_NAME, DesktopOs, DesktopTargets,
+    DesktopThirdParty, desktop_targets_for, desktop_targets_use_bridge,
+    is_windows_msix_claude_family, local_app_data, loopback_port, strip_utf8_bom,
+};
+
 /// Unauthenticated liveness endpoint. A listener that does not answer this
 /// with 204 + [`HEALTH_HEADER`] is not a Rayu bridge, so launchers must not
 /// hand their token (or traffic) to it.

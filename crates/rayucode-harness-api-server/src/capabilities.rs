@@ -378,6 +378,26 @@ fn curated_commands() -> Vec<CommandDescriptor> {
                 command: "session_search".into(),
             },
         },
+        CommandDescriptor {
+            name: rayucode_base::claude_setup::CLAUDE_CODE_COMMAND.into(),
+            description: rayucode_base::claude_setup::CLAUDE_CODE_DESCRIPTION.into(),
+            category: CommandCategory::Tools,
+            arg_hint: Some(rayucode_base::claude_setup::CLAUDE_CODE_ARG_HINT.into()),
+            requires_session: false,
+            dispatch: CommandDispatch::Skill {
+                name: rayucode_base::claude_setup::CLAUDE_CODE_COMMAND.into(),
+            },
+        },
+        CommandDescriptor {
+            name: rayucode_base::claude_setup::CLAUDE_DESKTOP_COMMAND.into(),
+            description: rayucode_base::claude_setup::CLAUDE_DESKTOP_DESCRIPTION.into(),
+            category: CommandCategory::Tools,
+            arg_hint: Some(rayucode_base::claude_setup::CLAUDE_DESKTOP_ARG_HINT.into()),
+            requires_session: false,
+            dispatch: CommandDispatch::Skill {
+                name: rayucode_base::claude_setup::CLAUDE_DESKTOP_COMMAND.into(),
+            },
+        },
     ]
 }
 
@@ -783,6 +803,39 @@ mod tests {
                 "non-effort provider `{provider}` must not advertise efforts"
             );
             assert_eq!(non_effort.default_effort, None);
+        }
+    }
+
+    #[test]
+    fn capabilities_advertise_separated_claude_code_and_claude_desktop_commands() {
+        let ApiEvent::Capabilities { commands, .. } = build_capabilities_event(None) else {
+            panic!("expected Capabilities event");
+        };
+        for (name, arg_hint) in [
+            (
+                rayucode_base::claude_setup::CLAUDE_CODE_COMMAND,
+                rayucode_base::claude_setup::CLAUDE_CODE_ARG_HINT,
+            ),
+            (
+                rayucode_base::claude_setup::CLAUDE_DESKTOP_COMMAND,
+                rayucode_base::claude_setup::CLAUDE_DESKTOP_ARG_HINT,
+            ),
+        ] {
+            let cmd = commands
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap_or_else(|| panic!("missing /{name} capability"));
+            assert!(
+                !cmd.requires_session,
+                "/{name} should work before a session starts"
+            );
+            assert_eq!(cmd.arg_hint.as_deref(), Some(arg_hint));
+            assert_eq!(
+                cmd.dispatch,
+                CommandDispatch::Skill {
+                    name: name.to_string(),
+                }
+            );
         }
     }
 }

@@ -42,7 +42,23 @@ impl Agent {
             return;
         }
         self.inject_turn_start_context(user_message).await;
+        if self.maybe_inject_builtin_claude_setup(user_message) {
+            return;
+        }
         self.maybe_auto_activate_skill(user_message);
+    }
+
+    /// Inject the built-in `/claude-code` or `/claude-desktop` AI setup playbook
+    /// when the user explicitly invokes either command. Runs regardless of
+    /// `[skills] auto_activate` and never fires on ordinary chat or escaped
+    /// `" /claude-code"` messages.
+    fn maybe_inject_builtin_claude_setup(&mut self, user_message: &str) -> bool {
+        let Some(cmd) = crate::claude_setup::parse_builtin_claude_command(user_message) else {
+            return false;
+        };
+        let reminder = crate::claude_setup::build_setup_reminder(&cmd);
+        self.push_engine_reminder(reminder);
+        true
     }
 
     /// Mark skills/bootstrap already present in the transcript (restored
@@ -216,5 +232,87 @@ impl Agent {
         );
         self.skill_autoload_scan_index = self.session.messages.len();
         self.persist_session_best_effort("engine turn context");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    #[derive(Clone)]
+    struct DummyProvider;
+
+    #[async_trait]
+    impl Provider for DummyProvider {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[ToolDefinition],
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<crate::provider::EventStream> {
+            anyhow::bail!("not used")
+        }
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn model(&self) -> String {
+            "test-model".into()
+        }
+        fn fork(&self) -> Arc<dyn Provider> {
+            Arc::new(Self)
+        }
+    }
+
+    fn injected_claude_playbooks(agent: &Agent) -> Vec<String> {
+        agent
+            .session
+            .messages
+            .iter()
+            .flat_map(|msg| msg.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. }
+                    if text.contains(crate::claude_setup::CLAUDE_SETUP_PLAYBOOK_MARKER) =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn claude_code_and_claude_desktop_commands_inject_separate_playbooks() {
+        let mut agent = Agent::new(Arc::new(DummyProvider), Registry::empty());
+        agent
+            .prepare_interactive_turn_context("/claude-code", false)
+            .await;
+        let texts = injected_claude_playbooks(&agent);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("`/claude-code`"));
+        assert!(texts[0].contains("~/.claude/settings.json"));
+        assert!(texts[0].contains("~/.claude.json"));
+
+        let mut desktop_agent = Agent::new(Arc::new(DummyProvider), Registry::empty());
+        desktop_agent
+            .prepare_interactive_turn_context("/claude-desktop restore", false)
+            .await;
+        let desktop_texts = injected_claude_playbooks(&desktop_agent);
+        assert_eq!(desktop_texts.len(), 1);
+        assert!(desktop_texts[0].contains("`/claude-desktop`"));
+        assert!(desktop_texts[0].contains("restore"));
+    }
+
+    #[tokio::test]
+    async fn escaped_and_continuation_turns_never_inject_claude_setup_playbook() {
+        let mut agent = Agent::new(Arc::new(DummyProvider), Registry::empty());
+        agent
+            .prepare_interactive_turn_context(" /claude-code", false)
+            .await;
+        agent
+            .prepare_interactive_turn_context("/claude-code", true)
+            .await;
+        assert!(injected_claude_playbooks(&agent).is_empty());
     }
 }
