@@ -255,6 +255,7 @@ pub(super) fn handle_bus_event(
         }
         Ok(BusEvent::AuthInvalidated { provider }) => {
             crate::auth::AuthStatus::invalidate_cache();
+            crate::tui::ui::header::invalidate_account_header_cache();
             app.invalidate_model_picker_cache();
             app.provider.on_auth_changed();
             if provider

@@ -1115,6 +1115,7 @@ pub(super) async fn handle_bus_event(
                 return true;
             }
             crate::auth::AuthStatus::invalidate_cache();
+            crate::tui::ui::header::invalidate_account_header_cache();
             app.invalidate_model_picker_cache();
             if provider
                 .as_deref()

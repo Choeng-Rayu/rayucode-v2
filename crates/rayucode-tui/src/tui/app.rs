@@ -93,6 +93,7 @@ mod idle_heap_release;
 mod idle_hibernation;
 mod inline_interactive;
 mod input;
+pub(crate) use input::read_clipboard_text;
 mod input_help;
 mod local;
 mod misc_ui;

@@ -3093,6 +3093,7 @@ impl App {
             self.rayu_oauth_login_task = None;
         }
         crate::auth::AuthStatus::invalidate_cache();
+        crate::tui::ui::header::invalidate_account_header_cache();
         crate::logging::event_info(
             "login_completed",
             vec![

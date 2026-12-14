@@ -111,11 +111,15 @@ pub(super) async fn execute_authenticate(params: &Value) -> std::result::Result<
 
     match method_id {
         AUTH_METHOD_RAYU_API_KEY | "api_key" | "api-key" => {
-            if let Some(key) = extract_api_key(params) {
-                if !key.starts_with("rayu_sk_live_") {
+            if let Some(raw_key) = extract_api_key(params) {
+                let key = crate::rayu::normalize_api_key_input(&raw_key);
+                if !key.starts_with(crate::rayu::RAYU_API_KEY_PREFIX) {
                     return Err((
                         JSONRPC_INVALID_PARAMS,
-                        "Rayu API keys start with 'rayu_sk_live_'.".to_string(),
+                        format!(
+                            "Rayu API keys start with '{}'.",
+                            crate::rayu::RAYU_API_KEY_PREFIX
+                        ),
                     ));
                 }
                 let verdict = crate::rayu::validate_api_key(&key).await;

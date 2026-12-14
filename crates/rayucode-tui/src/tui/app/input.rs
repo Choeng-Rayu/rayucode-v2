@@ -168,7 +168,7 @@ where
     }
 }
 
-fn read_clipboard_text() -> Option<String> {
+pub(crate) fn read_clipboard_text() -> Option<String> {
     if std::env::var("WAYLAND_DISPLAY").is_ok()
         && let Some(text) = read_wayland_clipboard_text()
     {

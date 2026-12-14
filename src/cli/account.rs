@@ -48,6 +48,7 @@ pub(crate) async fn run_status(json: bool) -> Result<()> {
     }
 
     println!("Rayu Account");
+    let snapshot = rayu::RayuAuthSnapshot::load();
     if let Some(me) = &me {
         if let Some(email) = me.user.email.as_deref() {
             println!("  Email:   {email}");
@@ -56,6 +57,16 @@ pub(crate) async fn run_status(json: bool) -> Result<()> {
             println!("  Name:    {name}");
         }
         println!("  Status:  {}", me.status);
+    } else if let rayu::ActiveRayuCredential::ApiKey {
+        source,
+        masked_preview,
+        ..
+    } = &snapshot.active
+    {
+        println!("  Auth:    API key ({masked_preview} · {})", source.label());
+        if snapshot.env_overrides_saved_key {
+            println!("  Note:    Shell $RAYU_API_KEY overrides saved key in {}", snapshot.env_file_display);
+        }
     } else {
         println!("  Auth:    RAYU_API_KEY configured");
     }

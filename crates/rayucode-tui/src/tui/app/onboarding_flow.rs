@@ -879,45 +879,24 @@ impl super::App {
 
     pub(super) fn start_rayu_api_key_composer_login(&mut self) {
         self.abort_rayu_oauth_login_task();
-        let url = format!("{}/dashboard/api-keys", crate::rayu::web_base());
+        let url = crate::rayu::api_keys_url();
         self.push_display_message(super::DisplayMessage::system(format!(
             "Rayu API Key\n\nGet your key from: {url}\n\nPaste your Rayu API key (rayu_sk_live_...) below (input is masked), or press Esc / type /cancel to abort."
         )));
         self.set_status_notice("Rayu API key: paste rayu_sk_live_...");
-        self.begin_pending_login(super::PendingLogin::ApiKeyProfile {
-            provider_id: "rayu".to_string(),
-            provider: "Rayu".to_string(),
-            auth_method: "api_key".to_string(),
-            docs_url: url,
-            env_file: "rayu.env".to_string(),
-            key_name: crate::rayu::RAYU_API_KEY_ENV.to_string(),
-            default_model: None,
-            endpoint: None,
-            api_key_optional: false,
-            openai_compatible_profile: None,
-        });
+        self.begin_pending_login(Self::rayu_api_key_pending_login());
     }
 
     pub(super) fn complete_rayu_api_key_submission(&mut self, input: String) {
         self.abort_rayu_oauth_login_task();
         let key = crate::rayu::normalize_api_key_input(&input);
         if !key.starts_with(crate::rayu::RAYU_API_KEY_PREFIX) {
-            let url = format!("{}/dashboard/api-keys", crate::rayu::web_base());
+            let url = crate::rayu::api_keys_url();
             self.push_display_message(super::DisplayMessage::error(format!(
-                "Invalid Rayu API key format (keys start with 'rayu_sk_live_'). Get one at {url}, or press Esc / type /cancel to abort."
+                "Invalid Rayu API key format (keys start with '{}'). Get one at {url}, or press Esc / type /cancel to abort.",
+                crate::rayu::RAYU_API_KEY_PREFIX
             )));
-            self.begin_pending_login(super::PendingLogin::ApiKeyProfile {
-                provider_id: "rayu".to_string(),
-                provider: "Rayu".to_string(),
-                auth_method: "api_key".to_string(),
-                docs_url: url,
-                env_file: "rayu.env".to_string(),
-                key_name: crate::rayu::RAYU_API_KEY_ENV.to_string(),
-                default_model: None,
-                endpoint: None,
-                api_key_optional: false,
-                openai_compatible_profile: None,
-            });
+            self.begin_pending_login(Self::rayu_api_key_pending_login());
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -957,6 +936,13 @@ impl super::App {
                 (false, msg)
             } else {
                 match crate::rayu::activate_api_key(&key) {
+                    Ok(path) if verdict == crate::rayu::ApiKeyVerdict::Unavailable => (
+                        true,
+                        format!(
+                            "Rayu API key saved to {} (gateway unreachable — will verify on your first request).",
+                            path.display()
+                        ),
+                    ),
                     Ok(path) => (
                         true,
                         format!(
