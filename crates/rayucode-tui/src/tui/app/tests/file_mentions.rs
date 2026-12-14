@@ -26,15 +26,21 @@ fn at_mention_lists_files_and_folders_and_accepts_in_place_without_clobbering_pr
     app.set_input_for_test("Please inspect @");
     let suggestions = app.command_suggestions();
     assert!(
-        suggestions.iter().any(|(s, d)| s == "@src/" && *d == "Folder"),
+        suggestions
+            .iter()
+            .any(|(s, d)| s == "@src/" && *d == "Folder"),
         "expected @src/ folder in suggestions: {suggestions:?}"
     );
     assert!(
-        suggestions.iter().any(|(s, d)| s == "@empty_folder/" && *d == "Folder"),
+        suggestions
+            .iter()
+            .any(|(s, d)| s == "@empty_folder/" && *d == "Folder"),
         "expected @empty_folder/ in suggestions: {suggestions:?}"
     );
     assert!(
-        suggestions.iter().any(|(s, d)| s == "@Cargo.toml" && *d == "File"),
+        suggestions
+            .iter()
+            .any(|(s, d)| s == "@Cargo.toml" && *d == "File"),
         "expected @Cargo.toml file in suggestions: {suggestions:?}"
     );
 
@@ -52,7 +58,10 @@ fn at_mention_lists_files_and_folders_and_accepts_in_place_without_clobbering_pr
         app.command_suggestions().is_empty(),
         "cursor moved past whitespace, closing @ popup"
     );
-    assert!(!app.pending_turn, "Enter accepted suggestion instead of sending");
+    assert!(
+        !app.pending_turn,
+        "Enter accepted suggestion instead of sending"
+    );
 }
 
 #[test]
@@ -76,11 +85,15 @@ fn at_mention_folder_enter_tags_with_space_and_tab_drills_into_folder() {
     assert_eq!(app.cursor_pos, "Review @docs/".len());
     let children = app.command_suggestions();
     assert!(
-        children.iter().any(|(s, d)| s == "@docs/guides/" && *d == "Folder"),
+        children
+            .iter()
+            .any(|(s, d)| s == "@docs/guides/" && *d == "Folder"),
         "expected child folder inside @docs/: {children:?}"
     );
     assert!(
-        children.iter().any(|(s, d)| s == "@docs/guides/auth.md" && *d == "File"),
+        children
+            .iter()
+            .any(|(s, d)| s == "@docs/guides/auth.md" && *d == "File"),
         "expected nested file inside @docs/: {children:?}"
     );
 
@@ -105,10 +118,16 @@ fn at_mention_supports_multiple_tags_spaces_and_submits_exact_mention_on_enter()
     // Tag file with spaces (`my notes/plan 1.md`) via quoted mention output.
     app.set_input_for_test("Compare @src/main.rs and @plan");
     let suggestions = app.command_suggestions();
-    assert_eq!(suggestions[0], ("@\"my notes/plan 1.md\"".to_string(), "File"));
+    assert_eq!(
+        suggestions[0],
+        ("@\"my notes/plan 1.md\"".to_string(), "File")
+    );
     app.handle_key(KeyCode::Enter, KeyModifiers::NONE)
         .expect("accept quoted mention");
-    assert_eq!(app.input(), "Compare @src/main.rs and @\"my notes/plan 1.md\" ");
+    assert_eq!(
+        app.input(),
+        "Compare @src/main.rs and @\"my notes/plan 1.md\" "
+    );
 
     // Pressing Enter when the user already typed the exact file mention submits directly.
     app.set_input_for_test("Check @Cargo.toml");
@@ -223,3 +242,4 @@ fn at_mention_renders_overlay_and_preserves_cursor_geometry() {
 }
 
 include!("tui_rich_display_tests.rs");
+include!("working_tips_and_selection_tests.rs");

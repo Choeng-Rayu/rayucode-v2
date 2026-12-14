@@ -1466,6 +1466,7 @@ impl App {
                 if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
                     && (self.try_cycle_image_expand_at(mouse.column, mouse.row)
                         || self.try_toggle_swarm_expand_at(mouse.column, mouse.row)
+                        || self.try_handle_rich_chat_click(mouse, false).is_some()
                         || self.try_open_link_at(mouse.column, mouse.row))
                 {
                     finish_mouse_event!(false, "transcript_detail_click");
@@ -1986,8 +1987,7 @@ impl App {
         };
         self.scroll_offset = self.scroll_offset.saturating_add(amount);
         let changed = if self.scroll_offset >= bottom_threshold
-            && (self.transcript_view.is_none()
-                || self.has_bottom_panel_dialog())
+            && (self.transcript_view.is_none() || self.has_bottom_panel_dialog())
         {
             self.follow_chat_bottom();
             true

@@ -73,10 +73,9 @@ impl App {
     }
 
     pub(super) fn resolve_workspace_path(&self, raw_path: &str) -> Option<std::path::PathBuf> {
-        let candidate = std::path::Path::new(raw_path);
-        if candidate.is_absolute() {
-            return Some(candidate.to_path_buf());
-        }
+        let decoded = crate::tui::ui_file_links::normalize_file_url_path(raw_path);
+        let clean = decoded.as_ref().trim();
+        let clean = clean.strip_prefix('@').unwrap_or(clean);
         let base = self
             .session
             .working_dir
@@ -88,8 +87,26 @@ impl App {
                     return None;
                 };
                 Some(dir)
-            })?;
-        Some(base.join(candidate))
+            });
+        if let Some(dir) = base.as_deref() {
+            let session_paths =
+                crate::tui::ui_file_links::collect_session_file_paths(&self.display_messages);
+            if let Some(verified) =
+                crate::tui::ui_file_links::resolve_verified_file_path(dir, clean, &session_paths)
+            {
+                return Some(verified);
+            }
+        }
+        if let Some(rest) = clean.strip_prefix("~/")
+            && let Some(home) = dirs::home_dir()
+        {
+            return Some(home.join(rest));
+        }
+        let candidate = std::path::Path::new(clean);
+        if candidate.is_absolute() {
+            return Some(candidate.to_path_buf());
+        }
+        Some(base?.join(candidate))
     }
 
     pub(super) fn try_open_local_file_link(&mut self, target: &str) -> bool {
@@ -101,8 +118,7 @@ impl App {
         {
             return false;
         }
-        let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-        let (path_only, line_num) = crate::tui::ui_file_links::parse_file_path_with_line(stripped);
+        let (path_only, line_num) = crate::tui::ui_file_links::parse_file_path_with_line(trimmed);
         let path_only = path_only.split(['#', '?']).next().unwrap_or(path_only);
         if path_only.contains("://") {
             return false;
@@ -113,7 +129,7 @@ impl App {
         if !resolved.is_file() {
             return false;
         }
-        self.open_file_in_side_panel(path_only, line_num)
+        self.open_file_in_side_panel(&resolved.to_string_lossy(), line_num)
     }
 
     /// Open a local workspace/repository file in the Right Side Panel as a
@@ -131,10 +147,7 @@ impl App {
             return true;
         }
 
-        let trimmed = raw_path
-            .trim()
-            .strip_prefix("file://")
-            .unwrap_or(raw_path.trim());
+        let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             return false;
         }
@@ -230,6 +243,7 @@ impl App {
         }
         snapshot.focused_page_id = Some(id);
         self.side_panel_user_hidden = false;
+        self.transcript_view = None;
         self.apply_side_panel_snapshot(snapshot);
 
         // Apply target-line scroll AFTER `apply_side_panel_snapshot`, which
@@ -485,6 +499,7 @@ impl App {
         }
         snapshot.focused_page_id = Some(id);
         self.side_panel_user_hidden = false;
+        self.transcript_view = None;
         self.apply_side_panel_snapshot(snapshot);
         self.set_diff_pane_focus(true);
         self.set_status_notice(format!("Opened Markdown: {}", title));
