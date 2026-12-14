@@ -148,6 +148,7 @@ pub enum RayuAuthEffect {
     ValidateApiKey(String),
     SaveApiKeyOffline(String),
     CancelApiKeyValidation,
+    RequestClipboardPaste,
     PerformLogout(LogoutScope),
     RunDiagnostics,
     RefreshSnapshot,
@@ -513,9 +514,27 @@ impl RayuAuthState {
                 *error = None;
                 Vec::new()
             }
+            KeyCode::Char('v' | 'V')
+                if is_paste_shortcut(key.modifiers) && !*exchanging_callback =>
+            {
+                vec![RayuAuthEffect::RequestClipboardPaste]
+            }
             KeyCode::Enter if !*exchanging_callback => {
                 let trimmed = callback_input.trim().to_string();
-                if !trimmed.is_empty() {
+                let normalized_key = normalize_api_key_input(&trimmed);
+                if normalized_key.starts_with(RAYU_API_KEY_PREFIX) {
+                    self.view = RayuAuthView::ApiKeyInput {
+                        cursor: normalized_key.len(),
+                        input: normalized_key.clone(),
+                        checking: true,
+                        unavailable_key: None,
+                        error: None,
+                    };
+                    vec![
+                        RayuAuthEffect::CancelOAuthLogin,
+                        RayuAuthEffect::ValidateApiKey(normalized_key),
+                    ]
+                } else if !trimmed.is_empty() {
                     *exchanging_callback = true;
                     *error = None;
                     *status = "Completing sign-in from pasted callback URL…".to_string();
@@ -605,6 +624,9 @@ impl RayuAuthState {
                 *unavailable_key = None;
                 *error = None;
                 Vec::new()
+            }
+            KeyCode::Char('v' | 'V') if is_paste_shortcut(key.modifiers) => {
+                vec![RayuAuthEffect::RequestClipboardPaste]
             }
             KeyCode::Enter => {
                 let normalized = normalize_api_key_input(input);
@@ -878,6 +900,10 @@ pub(crate) fn build_account_hub_actions(snapshot: &RayuAuthSnapshot) -> Vec<Acco
     actions.push(AccountHubAction::RunDiagnostics);
     actions.push(AccountHubAction::RefreshStatus);
     actions
+}
+
+fn is_paste_shortcut(modifiers: KeyModifiers) -> bool {
+    modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
 fn sanitize_pasted_single_line(raw: &str) -> String {

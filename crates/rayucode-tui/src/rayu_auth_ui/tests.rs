@@ -218,3 +218,52 @@ fn account_hub_transitions_and_renders_cleanly_at_narrow_width_in_light_theme() 
 
     rayucode_tui_style::set_theme_mode(ThemeMode::Dark);
 }
+
+#[test]
+fn ctrl_v_paste_oauth_api_key_autoforward_and_narrow_footer_preservation() {
+    let (mut state, _) = RayuAuthState::new(RayuAuthConfig {
+        dismissible: true,
+        reason: None,
+        notice: None,
+        initial_view: RayuAuthInitialView::OAuthLogin,
+        snapshot: signed_out_snapshot(),
+    });
+
+    // Ctrl+V requests clipboard paste in OAuthLogin.
+    assert_eq!(
+        state.handle_key(ctrl('v')),
+        vec![RayuAuthEffect::RequestClipboardPaste]
+    );
+
+    // Pasting a rayu_sk_live_ key on OAuthLogin + Enter cancels OAuth and validates key directly.
+    let key = "rayu_sk_live_PASTED_IN_OAUTH_1234";
+    state.handle_paste(&format!("\"{key}\""));
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter)),
+        vec![
+            RayuAuthEffect::CancelOAuthLogin,
+            RayuAuthEffect::ValidateApiKey(key.to_string()),
+        ]
+    );
+    assert!(matches!(
+        &state.view,
+        RayuAuthView::ApiKeyInput { checking: true, .. }
+    ));
+
+    // After a long Invalid error message at narrow width, footer and bottom rule MUST stay visible.
+    let _ = state.on_api_key_result(ApiKeyVerdict::Invalid, None, Some(key.to_string()));
+    assert_eq!(
+        state.handle_key(ctrl('v')),
+        vec![RayuAuthEffect::RequestClipboardPaste]
+    );
+    let height = render::panel_height(&state, 56, 20);
+    let narrow = render_docked(&state, 56, height);
+    assert!(
+        narrow.contains("[Enter]"),
+        "footer must not be clipped by wrapped error rows:\n{narrow}"
+    );
+    assert!(
+        narrow.lines().last().is_some_and(|line| line.contains('─')),
+        "bottom border rule must remain visible:\n{narrow}"
+    );
+}

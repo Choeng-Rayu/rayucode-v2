@@ -172,6 +172,18 @@ impl App {
         }
     }
 
+    fn finish_rayu_logout(&mut self, body: String, notice: &'static str) {
+        self.rayu_auth_panel = None;
+        crate::auth::AuthStatus::invalidate_cache();
+        crate::tui::ui::header::invalidate_account_header_cache();
+        self.invalidate_model_picker_cache();
+        self.push_display_message(DisplayMessage::system(body));
+        self.set_status_notice(notice);
+        Bus::global().publish(BusEvent::AuthInvalidated {
+            provider: Some("rayu".to_string()),
+        });
+    }
+
     pub(super) fn start_rayu_account_logout(&mut self) {
         self.clear_pending_rayu_login();
         self.set_status_notice("Rayu account: logging out");
@@ -180,12 +192,6 @@ impl App {
             || crate::rayu::has_saved_api_key();
         match crate::rayu::logout() {
             Ok(()) => {
-                crate::auth::AuthStatus::invalidate_cache();
-                crate::tui::ui::header::invalidate_account_header_cache();
-                self.invalidate_model_picker_cache();
-                Bus::global().publish(BusEvent::AuthInvalidated {
-                    provider: Some("rayu".to_string()),
-                });
                 let mut body = if configured {
                     "Rayu Account Logout\n\nThe local session, saved API key, and Rayu caches were securely cleared.".to_string()
                 } else {
@@ -194,8 +200,7 @@ impl App {
                 if let Some(note) = Self::remaining_rayu_api_key_logout_note() {
                     body.push_str(note);
                 }
-                self.push_display_message(DisplayMessage::system(body));
-                self.set_status_notice("Rayu account logout complete");
+                self.finish_rayu_logout(body, "Rayu account logout complete");
             }
             Err(error) => {
                 self.push_display_message(DisplayMessage::error(format!(
@@ -213,12 +218,6 @@ impl App {
         let has_session = crate::rayu::has_usable_session();
         match crate::rayu::logout_api_key() {
             Ok(()) => {
-                crate::auth::AuthStatus::invalidate_cache();
-                crate::tui::ui::header::invalidate_account_header_cache();
-                self.invalidate_model_picker_cache();
-                Bus::global().publish(BusEvent::AuthInvalidated {
-                    provider: Some("rayu".to_string()),
-                });
                 let mut body = if had_saved_key {
                     "Rayu API Key Logout\n\nCleared the saved RAYU_API_KEY and cached Rayu API-key state.".to_string()
                 } else {
@@ -233,8 +232,7 @@ impl App {
                 if let Some(note) = Self::remaining_rayu_api_key_logout_note() {
                     body.push_str(note);
                 }
-                self.push_display_message(DisplayMessage::system(body));
-                self.set_status_notice("Rayu API key cleared");
+                self.finish_rayu_logout(body, "Rayu API key cleared");
             }
             Err(error) => {
                 self.push_display_message(DisplayMessage::error(format!(
@@ -375,20 +373,23 @@ impl App {
         true
     }
 
-    pub(super) fn rearm_rayu_api_key_pending_login(&mut self) {
-        let url = format!("{}/dashboard/api-keys", crate::rayu::web_base());
-        self.pending_login = Some(PendingLogin::ApiKeyProfile {
+    pub(super) fn rayu_api_key_pending_login() -> PendingLogin {
+        PendingLogin::ApiKeyProfile {
             provider_id: "rayu".to_string(),
             provider: "Rayu".to_string(),
             auth_method: "api_key".to_string(),
-            docs_url: url,
+            docs_url: crate::rayu::api_keys_url(),
             env_file: "rayu.env".to_string(),
             key_name: crate::rayu::RAYU_API_KEY_ENV.to_string(),
             default_model: None,
             endpoint: None,
             api_key_optional: false,
             openai_compatible_profile: None,
-        });
+        }
+    }
+
+    pub(super) fn rearm_rayu_api_key_pending_login(&mut self) {
+        self.pending_login = Some(Self::rayu_api_key_pending_login());
     }
 
     pub(super) fn apply_rayu_auth_outcomes(&mut self, outcomes: Vec<RayuAuthOutcome>) -> bool {
@@ -436,15 +437,7 @@ impl App {
                     }));
                 }
                 RayuAuthOutcome::SignedOut { summary, .. } => {
-                    self.rayu_auth_panel = None;
-                    crate::auth::AuthStatus::invalidate_cache();
-                    crate::tui::ui::header::invalidate_account_header_cache();
-                    self.invalidate_model_picker_cache();
-                    self.push_display_message(DisplayMessage::system(summary));
-                    self.set_status_notice("Signed out of Rayu");
-                    Bus::global().publish(BusEvent::AuthInvalidated {
-                        provider: Some("rayu".to_string()),
-                    });
+                    self.finish_rayu_logout(summary, "Signed out of Rayu");
                 }
                 RayuAuthOutcome::RunDiagnostics => {
                     self.rayu_auth_panel = None;

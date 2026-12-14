@@ -126,6 +126,14 @@ impl RayuAuthRunner {
                     abort_task(&mut self.apikey_task);
                     self.apikey_generation = self.apikey_generation.wrapping_add(1);
                 }
+                RayuAuthEffect::RequestClipboardPaste => {
+                    if let Some(text) = crate::tui::app::read_clipboard_text()
+                        && !text.is_empty()
+                    {
+                        let paste_effects = state.handle_paste(&text);
+                        debug_assert!(paste_effects.is_empty());
+                    }
+                }
                 RayuAuthEffect::PerformLogout(scope) => {
                     if let Some(outcome) = perform_logout(state, scope) {
                         outcomes.push(outcome);

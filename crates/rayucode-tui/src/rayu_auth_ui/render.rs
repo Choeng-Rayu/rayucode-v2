@@ -5,11 +5,12 @@
 //! between fullscreen `pre_ui_setup` and the in-TUI docked bottom panel.
 
 use crate::rayu::{ActiveRayuCredential, ApiKeyVerdict, RayuAuthSnapshot, mask_secret_input};
+use crate::tui::markdown::wrap_line;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use rayucode_tui_render::truncate_line_with_ellipsis_to_width;
 use rayucode_tui_style::theme::{
     accent_color, ai_text, border_color, brand_color, dim_color, error_color, spinner_glyph_color,
@@ -94,12 +95,25 @@ pub fn build_auth_lines(state: &RayuAuthState, max_width: u16, compact: bool) ->
     lines
 }
 
+fn wrap_body_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let w = width.max(1);
+    let mut wrapped = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.spans.is_empty() {
+            wrapped.push(line);
+        } else {
+            wrapped.extend(wrap_line(line, w));
+        }
+    }
+    wrapped
+}
+
 pub fn panel_height(state: &RayuAuthState, width: u16, budget: u16) -> u16 {
     if budget == 0 || width == 0 {
         return 0;
     }
-    let body = build_auth_lines(state, width, true);
-    // Top rule (1) + header (1) + body + footer (1) + bottom rule (1)
+    let body = wrap_body_lines(build_auth_lines(state, width, true), usize::from(width));
+    // Top rule (1) + header (1) + wrapped body + footer (1) + bottom rule (1)
     let desired = body.len().saturating_add(4);
     (desired as u16).min(budget).max(budget.min(6))
 }
@@ -115,7 +129,7 @@ pub fn draw_docked_panel(frame: &mut Frame<'_>, area: Rect, state: &RayuAuthStat
     ));
     let header = build_panel_header(state, w);
     let footer = build_panel_footer(state, w);
-    let body = build_auth_lines(state, area.width, true);
+    let body = wrap_body_lines(build_auth_lines(state, area.width, true), w);
 
     let max_rows = usize::from(area.height);
     let mut rows = Vec::with_capacity(max_rows);
@@ -133,7 +147,7 @@ pub fn draw_docked_panel(frame: &mut Frame<'_>, area: Rect, state: &RayuAuthStat
     if rows.len() < max_rows {
         rows.push(rule);
     }
-    frame.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), area);
+    frame.render_widget(Paragraph::new(rows), area);
 }
 
 fn build_panel_header(state: &RayuAuthState, width: usize) -> Line<'static> {

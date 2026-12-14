@@ -616,23 +616,22 @@ pub(super) async fn login_rayu_api_key_cli(
                 );
             }
             eprintln!("Setting up Rayu API key...");
-            eprintln!(
-                "Create a key at: {}/dashboard/api-keys\n",
-                crate::rayu::web_base()
-            );
+            eprintln!("Create a key at: {}\n", crate::rayu::api_keys_url());
             eprint!("Paste your Rayu API key (rayu_sk_live_...): ");
             std::io::Write::flush(&mut std::io::stderr())?;
             rayucode_terminal_prompt::read_secret_line()?
         }
     };
-    let trimmed = key.trim();
+    let normalized = crate::rayu::normalize_api_key_input(&key);
+    let trimmed = normalized.as_str();
     if trimmed.is_empty() {
         anyhow::bail!("No Rayu API key provided.");
     }
-    if !trimmed.starts_with("rayu_sk_live_") {
+    if !trimmed.starts_with(crate::rayu::RAYU_API_KEY_PREFIX) {
         anyhow::bail!(
-            "Invalid Rayu API key format (keys start with 'rayu_sk_live_'). Get one at {}/dashboard/api-keys.",
-            crate::rayu::web_base()
+            "Invalid Rayu API key format (keys start with '{}'). Get one at {}.",
+            crate::rayu::RAYU_API_KEY_PREFIX,
+            crate::rayu::api_keys_url()
         );
     }
     if !no_validate {
