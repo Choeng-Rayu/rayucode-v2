@@ -16,9 +16,11 @@ use super::urls::{config_dir, gateway_base};
 
 const STATE_FILE: &str = "rayu-apikey-state.json";
 const ENV_FILE: &str = "rayu.env";
-pub(super) const KEY_PREFIX: &str = "rayu_sk_live_";
+pub const RAYU_API_KEY_PREFIX: &str = "rayu_sk_live_";
+pub(super) const KEY_PREFIX: &str = RAYU_API_KEY_PREFIX;
 
 static VALIDATED_FINGERPRINT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static DAEMON_SAVED_KEY_FINGERPRINT: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
 
 fn reset_validated_cache() {
     let lock = VALIDATED_FINGERPRINT.get_or_init(|| Mutex::new(None));
@@ -30,7 +32,73 @@ fn sanitize_env_value(raw: &str) -> &str {
     raw.trim().trim_matches('"').trim_matches('\'').trim()
 }
 
-fn read_api_key_from_env_file() -> Option<String> {
+/// Normalize raw user input for a Rayu API key.
+///
+/// Accepts plain keys, quoted keys (`"rayu_sk_live_…"` / `'rayu_sk_live_…'`),
+/// `RAYU_API_KEY=…`, and `export RAYU_API_KEY="…"`, as well as surrounding
+/// whitespace or newlines.
+pub fn normalize_api_key_input(raw: &str) -> String {
+    let env_prefix = format!("{RAYU_API_KEY_ENV}=");
+    fn strip_assignment<'a>(line: &'a str, env_prefix: &str) -> &'a str {
+        let trimmed = line.trim();
+        let trimmed = trimmed
+            .strip_prefix("export ")
+            .map_or(trimmed, str::trim_start);
+        let trimmed = trimmed
+            .strip_prefix(env_prefix)
+            .map_or(trimmed, str::trim_start);
+        sanitize_env_value(trimmed)
+    }
+    for line in raw.lines() {
+        let candidate = strip_assignment(line, &env_prefix);
+        if candidate.starts_with(KEY_PREFIX) {
+            return candidate.to_string();
+        }
+    }
+    raw.lines()
+        .map(|line| strip_assignment(line, &env_prefix))
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Format a non-secret display preview of an API key (e.g. `rayu_sk_live_••••1234`).
+pub fn mask_api_key_preview(raw: &str) -> String {
+    let key = normalize_api_key_input(raw);
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() < 6 {
+        return "••••".to_string();
+    }
+    let tail: String = chars[chars.len().saturating_sub(4)..].iter().collect();
+    if let Some(rest) = key.strip_prefix(KEY_PREFIX)
+        && rest.chars().count() >= 8
+    {
+        return format!("{KEY_PREFIX}••••{tail}");
+    }
+    format!("••••{tail}")
+}
+
+/// Mask live secret input 1:1 with `*` while preserving newlines so cursor
+/// geometry and test assertions stay exact.
+pub fn mask_secret_input(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch == '\n' { '\n' } else { '*' })
+        .collect()
+}
+
+pub(super) fn read_env_api_key() -> Option<String> {
+    let raw = std::env::var(RAYU_API_KEY_ENV).ok()?;
+    let value = sanitize_env_value(&raw);
+    (!value.is_empty() && value.starts_with(KEY_PREFIX)).then(|| value.to_string())
+}
+
+pub(super) fn env_file_display() -> String {
+    crate::storage::app_config_dir()
+        .map(|dir| dir.join(ENV_FILE).display().to_string())
+        .unwrap_or_else(|_| format!("~/.config/rayucode/{ENV_FILE}"))
+}
+
+pub(super) fn read_api_key_from_env_file() -> Option<String> {
     let config_dir = match crate::storage::app_config_dir() {
         Ok(dir) => dir,
         Err(_) => return None,
@@ -57,7 +125,7 @@ fn read_api_key_from_env_file() -> Option<String> {
     None
 }
 
-fn read_api_key_from_providers_json() -> Option<String> {
+pub(super) fn read_api_key_from_providers_json() -> Option<String> {
     crate::legacy_compat::LegacyProvidersConfig::load()
         .and_then(|cfg| cfg.rayu_api_key().map(ToString::to_string))
 }
@@ -91,20 +159,18 @@ pub fn has_saved_api_key() -> bool {
 
 /// Whether `RAYU_API_KEY` is set directly in the process environment.
 pub fn has_env_api_key() -> bool {
-    std::env::var(RAYU_API_KEY_ENV)
-        .ok()
-        .is_some_and(|raw| sanitize_env_value(&raw).starts_with(KEY_PREFIX))
+    read_env_api_key().is_some()
 }
 
 /// Persist `RAYU_API_KEY` to `app_config_dir()/rayu.env` with `0600` permissions.
 /// Never writes to `providers.json`.
 pub fn save_api_key(key: &str) -> anyhow::Result<PathBuf> {
-    let trimmed = sanitize_env_value(key);
-    if !trimmed.starts_with(KEY_PREFIX) {
+    let normalized = normalize_api_key_input(key);
+    if !normalized.starts_with(KEY_PREFIX) {
         anyhow::bail!("Rayu API keys start with '{}'.", KEY_PREFIX);
     }
     let path = crate::storage::app_config_dir()?.join(ENV_FILE);
-    crate::storage::upsert_env_file_value(&path, RAYU_API_KEY_ENV, Some(trimmed))?;
+    crate::storage::upsert_env_file_value(&path, RAYU_API_KEY_ENV, Some(&normalized))?;
     reset_validated_cache();
     Ok(path)
 }
@@ -119,12 +185,11 @@ pub fn save_api_key(key: &str) -> anyhow::Result<PathBuf> {
 /// browser sign-in. Also refreshes an already-set in-process `RAYU_API_KEY` env
 /// var so it does not shadow the newly saved key.
 pub fn activate_api_key(key: &str) -> anyhow::Result<PathBuf> {
-    let trimmed = sanitize_env_value(key);
-    let path = save_api_key(trimmed)?;
-    super::session::clear_session();
-    super::session::clear_account_caches();
+    let normalized = normalize_api_key_input(key);
+    let path = save_api_key(&normalized)?;
+    super::session::clear_session_and_caches_for(rayucode_core::product::Product::current());
     if std::env::var_os(RAYU_API_KEY_ENV).is_some() {
-        crate::env::set_var(RAYU_API_KEY_ENV, trimmed);
+        crate::env::set_var(RAYU_API_KEY_ENV, &normalized);
     }
     crate::auth::AuthStatus::invalidate_cache();
     Ok(path)
@@ -158,13 +223,56 @@ pub fn logout_api_key() -> anyhow::Result<()> {
 /// `RAYU_API_KEY` in `rayu.env`.
 pub fn sync_after_api_key_file_update(configured: bool) {
     reset_validated_cache();
+    let product = rayucode_core::product::Product::current();
     if configured {
-        super::session::clear_session();
+        super::session::clear_session_and_caches_for(product);
     } else {
         clear_apikey_state();
+        super::session::clear_account_caches();
     }
-    super::session::clear_account_caches();
     crate::auth::AuthStatus::invalidate_cache();
+}
+
+/// Capture the saved `rayu.env` key fingerprint at daemon startup so a
+/// subsequent explicit `/login rayu-api` from a client can refresh a stale
+/// inherited `RAYU_API_KEY` env var in the daemon process without breaking
+/// startup env-var precedence.
+pub fn record_daemon_startup_saved_api_key() {
+    let fp = read_api_key_from_env_file().map(|k| fingerprint(&k));
+    let lock = DAEMON_SAVED_KEY_FINGERPRINT.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(fp);
+}
+
+/// Adopt a newly saved `rayu.env` API key into the daemon's in-process
+/// `RAYU_API_KEY` env var when `rayu.env` changed after startup.
+///
+/// Returns `true` if the daemon's env var was updated.
+pub fn sync_daemon_env_key_from_saved_file() -> bool {
+    let saved = read_api_key_from_env_file();
+    let current_fp = saved.as_deref().map(fingerprint);
+    let lock = DAEMON_SAVED_KEY_FINGERPRINT.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match guard.as_ref() {
+        None => {
+            *guard = Some(current_fp);
+            false
+        }
+        Some(recorded_fp) if *recorded_fp == current_fp => false,
+        Some(_) => {
+            *guard = Some(current_fp);
+            drop(guard);
+            if let Some(new_key) = saved
+                && std::env::var_os(RAYU_API_KEY_ENV).is_some()
+            {
+                crate::env::set_var(RAYU_API_KEY_ENV, &new_key);
+                reset_validated_cache();
+                crate::auth::AuthStatus::invalidate_cache();
+                return true;
+            }
+            false
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +411,19 @@ fn read_state_for_key(key: &str) -> Option<ApiKeyState> {
         Err(_) => return None,
     };
     (state.fingerprint == fingerprint(key)).then_some(state)
+}
+
+pub(super) fn cached_verdict_and_plan_for_key(key: &str) -> (Option<ApiKeyVerdict>, Option<String>) {
+    let Some(state) = read_state_for_key(key) else {
+        return (None, None);
+    };
+    let verdict = match state.verdict.as_str() {
+        "valid" => Some(ApiKeyVerdict::Valid),
+        "invalid" => Some(ApiKeyVerdict::Invalid),
+        "no-credit" => Some(ApiKeyVerdict::NoCredit),
+        _ => None,
+    };
+    (verdict, state.plan_name)
 }
 
 /// Whether the configured `RAYU_API_KEY` is usable (absent cached verdict or
