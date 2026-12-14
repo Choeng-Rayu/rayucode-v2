@@ -397,7 +397,7 @@ fn forwarded_headers(parts: &hyper::http::request::Parts) -> HeaderMap {
             HeaderName::from_bytes(name_str.as_bytes()),
             HeaderValue::from_bytes(value.as_bytes()),
         ) {
-            headers.insert(name, value);
+            headers.append(name, value);
         }
     }
     headers
@@ -433,4 +433,36 @@ fn relay(
     builder
         .body(http_body_util::StreamBody::new(stream).boxed_unsync())
         .unwrap_or_else(|_| Response::new(empty_body()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_headers_preserve_multiple_anthropic_beta_values() {
+        let request = Request::builder()
+            .header("anthropic-beta", "prompt-caching-2024-07-31")
+            .header("anthropic-beta", "interleaved-thinking-2025-05-14")
+            .header("authorization", "Bearer secret")
+            .header("x-rayu-client", "spoofed")
+            .body(())
+            .unwrap();
+        let (parts, _) = request.into_parts();
+        let forwarded = forwarded_headers(&parts);
+        let betas: Vec<&str> = forwarded
+            .get_all("anthropic-beta")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            betas,
+            vec![
+                "prompt-caching-2024-07-31",
+                "interleaved-thinking-2025-05-14"
+            ]
+        );
+        assert!(forwarded.get("authorization").is_none());
+        assert!(forwarded.get("x-rayu-client").is_none());
+    }
 }

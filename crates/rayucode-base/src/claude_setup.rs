@@ -80,22 +80,42 @@ pub fn parse_builtin_claude_command(input: &str) -> Option<BuiltinClaudeCommand>
     }
 }
 
+/// Anthropic-compatible Rayu gateway base URL (`{gateway_base}/anthropic`).
+///
+/// The Rayu gateway mounts Anthropic Messages endpoints at
+/// `/anthropic/v1/models`, `/anthropic/v1/messages`, and
+/// `/anthropic/v1/messages/count_tokens` (bare `/v1/messages` returns HTTP 403).
+/// Both Claude Code (`ANTHROPIC_BASE_URL`) and Claude Desktop
+/// (`inferenceGatewayBaseUrl`) append `/v1/...` directly to this base.
+pub fn anthropic_gateway_base() -> String {
+    anthropic_gateway_base_from(&crate::rayu::gateway_base())
+}
+
+fn anthropic_gateway_base_from(gateway_base: &str) -> String {
+    let trimmed = gateway_base.trim_end_matches('/');
+    if trimmed.ends_with("/anthropic") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/anthropic")
+    }
+}
+
 /// Build the structured `<system-reminder>` playbook injected on the turn where
 /// the user explicitly runs `/claude-code` or `/claude-desktop`.
 pub fn build_setup_reminder(cmd: &BuiltinClaudeCommand) -> String {
-    let gateway_base = crate::rayu::gateway_base();
+    let anthropic_base = anthropic_gateway_base();
     let api_keys_url = crate::rayu::api_keys_url();
     match cmd {
         BuiltinClaudeCommand::ClaudeCode { args } => {
-            build_claude_code_playbook(args, &gateway_base, &api_keys_url)
+            build_claude_code_playbook(args, &anthropic_base, &api_keys_url)
         }
         BuiltinClaudeCommand::ClaudeDesktop { args } => {
-            build_claude_desktop_playbook(args, &gateway_base, &api_keys_url)
+            build_claude_desktop_playbook(args, &anthropic_base, &api_keys_url)
         }
     }
 }
 
-fn build_claude_code_playbook(args: &str, gateway_base: &str, api_keys_url: &str) -> String {
+fn build_claude_code_playbook(args: &str, anthropic_base: &str, api_keys_url: &str) -> String {
     let arg_note = if args.is_empty() {
         "User invoked `/claude-code` with no extra arguments.".to_string()
     } else {
@@ -113,7 +133,7 @@ If the user actually wants **Claude Desktop app**, tell them to run `/claude-des
 ## 1. Determine Mode (ask before mutating files unless already specified)
 - If the user passed `restore`: skip to **Restore Mode** below.
 - Otherwise, briefly check `claude --version` first, then ask which setup mode they prefer (unless they already stated it):
-  1. **Permanent Direct Rayu Gateway (Recommended for Pro / Plus / Max / Team plans):** Configures `~/.claude/settings.json` and `~/.claude.json` directly against `{gateway_base}` using a `RAYU_API_KEY`. After setup, the user runs `claude` directly in any terminal with **zero local proxy** and no daemon dependency.
+  1. **Permanent Direct Rayu Gateway (Recommended for Pro / Plus / Max / Team plans):** Configures `~/.claude/settings.json` and `~/.claude.json` directly against `{anthropic_base}` using a `RAYU_API_KEY`. After setup, the user runs `claude` directly in any terminal with **zero local proxy** and no daemon dependency.
   2. **Local Bridge Mode (`rayu --claude-code`):** Works with browser OAuth and Free/Basic plans too; launches Claude Code through Rayu's local daemon bridge.
   3. **Restore:** Reverts Claude Code back to default Anthropic settings.
 
@@ -127,19 +147,19 @@ If the user actually wants **Claude Desktop app**, tell them to run `/claude-des
 - Direct the user to generate a RayuCode API key (`rayu_sk_live_...`) on the dashboard: `{api_keys_url}` (Pro, Plus, Max, or Team plan).
 - Explicitly ask how they prefer to supply the key:
   - *(Only if a saved key already exists locally)* **Option 0 — Reuse the saved `RAYU_API_KEY`** already configured on this machine.
-  - **Option A — Paste the API key right here into the current Rayu prompt input bar** (works identically in Rayu TUI, VS Code Extension, or Desktop App): once they paste it, validate it against `{gateway_base}/v1/models`, save it with owner-only permissions (`0600` on Unix / user-only ACL on Windows) to `~/.rayu/rayu.env` and `~/.claude/settings.json`, **never repeat the full key back** (only masked `rayu_sk_live_…XXXX`), and verify live connectivity.
+  - **Option A — Paste the API key right here into the current Rayu prompt input bar** (works identically in Rayu TUI, VS Code Extension, or Desktop App): once they paste it, validate it against `{anthropic_base}/v1/models`, save it with owner-only permissions (`0600` on Unix / user-only ACL on Windows) to `~/.rayu/rayu.env` and `~/.claude/settings.json`, **never repeat the full key back** (only masked `rayu_sk_live_…XXXX`), and verify live connectivity.
   - **Option B — Paste the API key directly into Claude's config file yourself** (keep the key out of chat): write `~/.claude/settings.json` using the placeholder `"{API_KEY_PLACEHOLDER}"` (plus `~/.claude.json`), populate the latest model list if accessible via the current Rayu session/bridge (or ask their preferred default model), print the exact path to `~/.claude/settings.json` and the `ANTHROPIC_AUTH_TOKEN` line to replace, and invite them to reply `"done"` if they want you to verify connectivity afterward.
 
 ## 4. Fetch Latest Live Models from Rayu Gateway (NEVER hardcode model IDs)
 - When a real `RAYU_API_KEY` is available, fetch the live catalog:
-  `GET {gateway_base}/v1/models` with header `Authorization: Bearer <key>`.
-- Never hardcode Rayu model IDs. Parse the live `data[]` rows (`id`, `label`, `contextWindow`).
+  `GET {anthropic_base}/v1/models` with header `Authorization: Bearer <key>`.
+- Never hardcode Rayu model IDs. Parse the live `data[]` rows (`id`, `display_name`/`label`, `max_input_tokens`/`contextWindow`).
 - Default model selection:
   - If the user passed a specific `<model>` argument and it exists in `data[]`, use it.
   - Otherwise pick the first usable non-empty model (or ask if they prefer a specific one from the fetched list).
 - Build `modelPicker`:
   - `replaceBuiltInOptions`: `true`
-  - `options`: one entry per usable model `{{"model": id, "label": label || id, "description": "<context> context"}}` (with the selected default first).
+  - `options`: one entry per usable model `{{"model": id, "label": display_name || label || id, "description": "<context> context"}}` (with the selected default first).
 - Build `modelSettings`:
   - For each model with `contextWindow >= 100000`, set `modelSettings[id].autoCompactWindow = min(contextWindow, 1000000)`.
 
@@ -153,7 +173,7 @@ If the user actually wants **Claude Desktop app**, tell them to run `/claude-des
 - **Safe JSON merge (NEVER overwrite unrelated keys like `mcpServers`, `permissions`, `hooks`, or `projects`!):**
   - In `~/.claude/settings.json` (write atomically via temp file + rename, owner-only permissions `0600` on Unix):
     - Merge under `"env"`:
-      - `"ANTHROPIC_BASE_URL": "{gateway_base}"`
+      - `"ANTHROPIC_BASE_URL": "{anthropic_base}"`
       - `"ANTHROPIC_AUTH_TOKEN": "<key or {API_KEY_PLACEHOLDER}>"`
       - `"ANTHROPIC_API_KEY": ""`
       - `"ANTHROPIC_MODEL": "<default_model>"`
@@ -170,7 +190,7 @@ If the user actually wants **Claude Desktop app**, tell them to run `/claude-des
 
 ## 6. Verify & Finish
 - Confirm both `~/.claude/settings.json` and `~/.claude.json` parse as valid JSON.
-- If a real key was configured, run a free verification call to `POST {gateway_base}/v1/messages/count_tokens` with the selected default model (`Authorization: Bearer <key>`, `anthropic-version: 2023-06-01`, minimal message) and verify HTTP 200 without printing the key.
+- If a real key was configured, run a free verification call to `POST {anthropic_base}/v1/messages/count_tokens` with the selected default model (`Authorization: Bearer <key>`, `anthropic-version: 2023-06-01`, minimal message) and verify HTTP 200 without printing the key.
 - Summarize the active default model, number of live Rayu models loaded into `/model`, and remind the user they can now run `claude` directly in any terminal (re-run `/claude-code` anytime to refresh models, or `/claude-code restore` to revert).
 
 ## Restore Mode (`/claude-code restore`)
@@ -180,7 +200,7 @@ If the user actually wants **Claude Desktop app**, tell them to run `/claude-des
     )
 }
 
-fn build_claude_desktop_playbook(args: &str, gateway_base: &str, api_keys_url: &str) -> String {
+fn build_claude_desktop_playbook(args: &str, anthropic_base: &str, api_keys_url: &str) -> String {
     let arg_note = if args.is_empty() {
         "User invoked `/claude-desktop` with no extra arguments.".to_string()
     } else {
@@ -207,20 +227,20 @@ If the user actually wants **Claude Code CLI** (`claude` in the terminal), tell 
 - If the user passed `restore`: run `rayu --claude-app-restore` (or restore `deploymentMode: "1p"` and remove Rayu keys across all standard and Windows MSIX `LocalCache` profile roots), then confirm with the user before restarting Claude Desktop.
 - Otherwise, clearly explain the two supported modes and ask which the user prefers:
   1. **Option 1 — Full Rayu Catalog via Fixed Local Bridge (Recommended for DeepSeek, GLM, Kimi, Qwen, MiniMax + Claude models):**
-     - Why: Claude Desktop enforces an Anthropic model-ID validator (`isLikelyAnthropicModelId`) that rejects raw non-Claude vendor IDs on direct gateways. Rayu's local Desktop bridge maps the top 5 non-Claude Rayu models behind Desktop's allowed Claude route slots (plus Claude-named models directly) and keeps the daemon alive while configured.
+     - Why: Claude Desktop enforces an Anthropic model-ID validator (`isLikelyAnthropicModelId`) that rejects raw non-Claude vendor IDs on direct gateways. Rayu's local Desktop bridge maps the top 5 non-Claude Rayu models behind Desktop's allowed Claude route slots (plus Claude-named models directly) and keeps the shared CLI daemon available while serving.
      - Action: Run `rayu --claude-app` (after confirming Rayu auth via `rayu login` or `RAYU_API_KEY`, and asking before restarting a running Claude Desktop).
   2. **Option 2 — Permanent Direct Rayu Gateway (Zero Local Proxy — Claude-named Rayu models only):**
-     - Works permanently without running the Rayu daemon, using `{gateway_base}` + a `RAYU_API_KEY`, for usable Rayu models whose IDs contain `claude` (e.g. `claude-sonnet-5.5`, `us.anthropic.claude-sonnet-4-6`, `us.anthropic.claude-opus-4-6`). Explain honestly that non-Claude models (DeepSeek/GLM/Kimi/Qwen/MiniMax) require Option 1 because of Claude Desktop's client-side validator.
+     - Works permanently without running the Rayu daemon, using `{anthropic_base}` + a `RAYU_API_KEY`, for usable Rayu models whose IDs contain `claude` (e.g. `claude-sonnet-5.5`, `us.anthropic.claude-sonnet-4-6`, `us.anthropic.claude-opus-4-6`). Explain honestly that non-Claude models (DeepSeek/GLM/Kimi/Qwen/MiniMax) require Option 1 because of Claude Desktop's client-side validator.
      - API Key Preference (REQUIRED for Option 2):
        - Silently check whether `RAYU_API_KEY` already exists in env or `~/.rayu/rayu.env` (**never echo any raw key**).
        - Direct the user to generate a RayuCode API key (`rayu_sk_live_...`) at `{api_keys_url}` and ask whether they prefer to:
          - *(If already saved)* **Reuse the saved `RAYU_API_KEY`**,
-         - **Paste the key into the current Rayu prompt input bar** (TUI, VS Code Extension, or Desktop App) — validate against `GET {gateway_base}/v1/models`, save `0600` to `~/.rayu/rayu.env`, write the managed 3p profile without repeating the raw key back, and verify, OR
+         - **Paste the key into the current Rayu prompt input bar** (TUI, VS Code Extension, or Desktop App) — validate against `GET {anthropic_base}/v1/models`, save `0600` to `~/.rayu/rayu.env`, write the managed 3p profile without repeating the raw key back, and verify, OR
          - **Paste the key directly into Claude Desktop's profile JSON themselves** — write `"{API_KEY_PLACEHOLDER}"` into `inferenceGatewayApiKey`, print the exact profile path (`configLibrary/{DESKTOP_PROFILE_ID}.json`), and offer to verify once they reply `"done"`.
-     - Fetch live models from `GET {gateway_base}/v1/models` (never hardcode!), filter to usable IDs containing `claude` (case-insensitive), back up existing files once (`.rayu-backup`), write UTF-8 **without BOM** atomically, and merge across every active profile root:
+     - Fetch live models from `GET {anthropic_base}/v1/models` (never hardcode!), filter to usable IDs containing `claude` (case-insensitive), back up existing files once (`.rayu-backup`), write UTF-8 **without BOM** atomically, and merge across every active profile root:
        - macOS: `~/Library/Application Support/Claude` and `~/Library/Application Support/Claude-3p`
        - Windows: `%LOCALAPPDATA%\Claude` / `Claude-3p` (or `Claude Nest` / `Claude Nest-3p`), `%APPDATA%\Claude` / `Claude-3p` if present, PLUS any MSIX cache under `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Local\` and `LocalCache\Roaming\`
-       - `Claude-3p/configLibrary/{DESKTOP_PROFILE_ID}.json`: `inferenceProvider: "gateway"`, `inferenceGatewayBaseUrl: "{gateway_base}"`, `inferenceGatewayApiKey: "<key or {API_KEY_PLACEHOLDER}>"`, `inferenceGatewayAuthScheme: "bearer"`, `deploymentDisplayName: "Rayu"`, `chatTabEnabled: true`, `disableDeploymentModeChooser: true`, `coworkEgressAllowedHosts: ["*"]`, `disableEssentialTelemetry: true`, `disableNonessentialTelemetry: true`, `inferenceModels: [...]` (no `behavesAs`).
+       - `Claude-3p/configLibrary/{DESKTOP_PROFILE_ID}.json`: `inferenceProvider: "gateway"`, `inferenceGatewayBaseUrl: "{anthropic_base}"`, `inferenceGatewayApiKey: "<key or {API_KEY_PLACEHOLDER}>"`, `inferenceGatewayAuthScheme: "bearer"`, `deploymentDisplayName: "Rayu"`, `chatTabEnabled: true`, `disableDeploymentModeChooser: true`, `coworkEgressAllowedHosts: ["*"]`, `disableEssentialTelemetry: true`, `disableNonessentialTelemetry: true`, `inferenceModels: [...]` (no `behavesAs`).
        - `Claude-3p/configLibrary/_meta.json`: `appliedId: "{DESKTOP_PROFILE_ID}"` + entry `{{"id": "{DESKTOP_PROFILE_ID}", "name": "Rayu"}}`.
        - `Claude/claude_desktop_config.json` & `Claude-3p/claude_desktop_config.json`: `"deploymentMode": "3p"`.
   3. **Option 3 — Restore:** Revert Claude Desktop to normal Anthropic first-party mode (`rayu --claude-app-restore`).
@@ -304,7 +324,8 @@ mod tests {
         assert!(code.contains("~/.claude/settings.json"));
         assert!(code.contains("~/.claude.json"));
         assert!(code.contains("hasCompletedOnboarding"));
-        assert!(code.contains("/v1/models"));
+        assert!(code.contains("/anthropic/v1/models"));
+        assert!(code.contains("/anthropic/v1/messages/count_tokens"));
         assert!(code.contains("UTF-8 without BOM"));
         assert!(code.contains("/claude-desktop"));
 
@@ -315,8 +336,17 @@ mod tests {
         assert!(desktop.contains("dashboard/api-keys"));
         assert!(desktop.contains(API_KEY_PLACEHOLDER));
         assert!(desktop.contains(DESKTOP_PROFILE_ID));
+        assert!(desktop.contains("/anthropic/v1/models"));
         assert!(desktop.contains("Packages\\Claude_*\\LocalCache"));
         assert!(desktop.contains("isLikelyAnthropicModelId"));
         assert!(desktop.contains("/claude-code"));
+        assert_eq!(
+            anthropic_gateway_base_from("https://gateway.rayucode.com/"),
+            "https://gateway.rayucode.com/anthropic"
+        );
+        assert_eq!(
+            anthropic_gateway_base_from("https://gateway.rayucode.com/anthropic/"),
+            "https://gateway.rayucode.com/anthropic"
+        );
     }
 }

@@ -163,9 +163,8 @@ fn bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
         .get(hyper::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
+            let (scheme, rest) = value.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
         })
         .map(str::trim)
         .filter(|token| !token.is_empty())
@@ -594,5 +593,23 @@ mod tests {
         assert!(!token_matches("abc123", "abc124"));
         assert!(!token_matches("abc123", "abc1234"));
         assert!(!token_matches("abc123", ""));
+    }
+
+    #[test]
+    fn bearer_token_matches_scheme_case_insensitively() {
+        for raw in ["Bearer tok-123", "bearer tok-123", "BEARER tok-123"] {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(
+                hyper::header::AUTHORIZATION,
+                hyper::header::HeaderValue::from_str(raw).unwrap(),
+            );
+            assert_eq!(bearer_token(&headers), Some("tok-123"), "raw={raw}");
+        }
+        let mut basic = hyper::HeaderMap::new();
+        basic.insert(
+            hyper::header::AUTHORIZATION,
+            hyper::header::HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+        );
+        assert_eq!(bearer_token(&basic), None);
     }
 }

@@ -77,8 +77,10 @@ pub(crate) async fn run(opts: &LaunchOptions) -> Result<()> {
     let port = crate::config::config().claude_bridge.desktop_port;
     let base_url = crate::claude_bridge::desktop_base_url(port);
 
-    common::ensure_daemon_and_bridge(&base_url).await?;
+    // Order matters for the messages a user sees: a signed-out user should be
+    // told to log in, not that their daemon is down (matches `code.rs`).
     common::require_rayu_credentials()?;
+    common::ensure_daemon_and_bridge(&base_url).await?;
     let token = common::bridge_token()?;
     let models = fetch_desktop_catalog(&base_url, &token).await;
     let auto_mode = auto_mode_enabled();

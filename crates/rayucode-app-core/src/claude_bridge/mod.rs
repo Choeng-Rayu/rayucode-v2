@@ -95,17 +95,24 @@ impl Bridge {
         token: String,
         desktop_routes: BTreeMap<String, String>,
     ) -> Result<Arc<Self>> {
-        let client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent(rayucode_provider_core::RAYU_USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
             .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(15))
+            .http2_keep_alive_while_idle(true)
+            .pool_idle_timeout(Duration::from_secs(90))
             // A 3xx from the gateway must reach the client as a 3xx: following
             // it could move the Bearer credential to a host we never vetted.
-            .redirect(reqwest::redirect::Policy::none())
-            // Localhost traffic must not leave through an HTTP proxy.
-            .no_proxy()
-            .build()
-            .context("build Claude bridge HTTP client")?;
+            .redirect(reqwest::redirect::Policy::none());
+        // Unit tests point the bridge at a mock localhost gateway and must not
+        // send loopback test traffic through an ambient developer HTTP_PROXY.
+        // Production traffic targets the external Rayu gateway and respects
+        // corporate/VPN proxy settings, matching `rayucode-provider-rayu-runtime`.
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        let client = builder.build().context("build Claude bridge HTTP client")?;
         let desktop_slots_path = match mode {
             Mode::Desktop => routes::sticky_routes_path(),
             Mode::Code => None,
