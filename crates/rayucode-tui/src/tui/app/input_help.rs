@@ -241,7 +241,13 @@ impl App {
                 "/auth\nShow authentication status for all providers.\n\n/login\nInteractive provider selection - pick a provider to log into.\n\n/login <provider>\nStart login flow directly for any provider shown by /login or the /login completions.\n\nUse /login rayu to sign in to your Rayu account in the browser and connect Rayu hosted models with a live catalog. No API key is pasted into the terminal."
             }
             "auth" | "login" => {
-                "/auth\nShow Rayu authentication status.\n\n/login\nChoose between Rayu account login and Rayu API key.\n\n/login rayu\nSign in to your Rayu account in the browser and connect Rayu hosted models with a live catalog.\n\n/login rayu-api\nEnter or replace your RAYU_API_KEY."
+                "/auth\nShow Rayu authentication status.\n\n/login\nOpen the Rayu sign-in panel (browser account or masked API key).\n\n/login rayu\nSign in to your Rayu account in the browser (with manual callback paste support).\n\n/login rayu-api\nEnter or replace your RAYU_API_KEY (masked input, saved to rayu.env)."
+            }
+            "logout" if other_providers => {
+                "/logout\nChoose a provider to log out of.\n\n/logout <provider>\nClear stored credentials for that provider.\n\n/logout all\nClear stored credentials for all providers."
+            }
+            "logout" => {
+                "/logout\nOpen the Rayu sign-out panel to inspect active credentials and sign out.\n\n/logout rayu\nSign out of your Rayu browser session and remove the saved API key.\n\n/logout rayu-api\nRemove only the saved RAYU_API_KEY from rayu.env (keeps browser session)."
             }
             "reset" if other_providers => {
                 "/reset  or  /reset usage limits openai\nCheck available banked OpenAI resets without spending one. Repeating this command shows the same pending confirmation.\n\n/reset usage limits openai confirm\nSpend the reviewed reset. This cannot be undone. On an uncertain error, confirm again to retry the same request safely.\n\n/reset usage limits openai cancel\nClear the pending confirmation. An already submitted reset cannot be cancelled."

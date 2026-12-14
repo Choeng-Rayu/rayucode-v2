@@ -1131,18 +1131,14 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
                     .contains(crate::rayu::other_providers_disabled_message())
         }));
 
-        // /login rayu-api opens Rayu API key entry directly.
+        // /login rayu-api opens the masked RayuAuthPanel directly on ApiKeyInput.
         app.input = "/login rayu-api".to_string();
         app.submit_input();
         assert!(matches!(
-            &app.pending_login,
-            Some(super::auth_types::PendingLogin::ApiKeyProfile {
-                provider_id,
-                key_name,
-                ..
-            }) if provider_id == "rayu" && key_name == "RAYU_API_KEY"
+            app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
+            Some(crate::rayu_auth_ui::RayuAuthView::ApiKeyInput { .. })
         ));
-        app.pending_login = None;
+        app.rayu_auth_panel = None;
 
         // /account inline picker shows ONLY Rayu actions (zero Claude/OpenAI rows).
         app.open_account_picker(None);
@@ -1244,22 +1240,12 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
                     .contains(crate::rayu::other_providers_disabled_message())
         }));
 
-        // Typing `/login` opens an inline preview showing ONLY Rayu options.
+        // Typing `/login` in Rayu-only mode uses slash suggestions instead of
+        // popping open the legacy 3-column model picker preview table.
+        app.inline_interactive_state = None;
         app.set_input_for_test("/login");
         app.sync_model_picker_preview_from_input();
-        let login_preview = app
-            .inline_interactive_state
-            .as_ref()
-            .expect("/login should open inline preview picker");
-        assert_eq!(login_preview.kind, crate::tui::PickerKind::Login);
-        assert!(login_preview.preview);
-        let preview_names: Vec<&str> = login_preview
-            .entries
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        assert_eq!(preview_names, vec!["Rayu", "Rayu API Key"]);
-        app.inline_interactive_state = None;
+        assert!(app.inline_interactive_state.is_none());
         app.input.clear();
         app.cursor_pos = 0;
 
@@ -1332,6 +1318,9 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
         app.onboarding_answer_login_openai(true);
         assert!(
             matches!(
+                app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
+                Some(crate::rayu_auth_ui::RayuAuthView::OAuthLogin { .. })
+            ) || matches!(
                 app.pending_login,
                 Some(
                     super::auth_types::PendingLogin::Rayu
@@ -1346,6 +1335,7 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
                 .as_ref()
                 .is_some_and(|(notice, _)| notice.contains("OpenAI"))
         );
+        app.rayu_auth_panel = None;
         app.pending_login = None;
 
         // `/usage openai` and `/auth doctor openai` are rejected in Rayu-only mode,
@@ -1410,59 +1400,22 @@ fn login_rayu_api_live_preview_enter_never_launches_browser_oauth() -> anyhow::R
         app.inline_interactive_state = None;
 
         for alias in ["rayu-api", "rayu-key", "rayu-apikey", "api-key"] {
-            // Path A: live preview key handler (real TUI key loop when typing `/login <alias>` + Enter).
             app.pending_login = None;
+            app.rayu_auth_panel = None;
             app.inline_interactive_state = None;
             app.set_input_for_test(format!("/login {alias}"));
             app.sync_model_picker_preview_from_input();
-            let preview = app
-                .inline_interactive_state
-                .as_ref()
-                .expect("login preview should be open");
-            assert_eq!(
-                preview.filtered.len(),
-                1,
-                "alias `{alias}` must match only Rayu API Key"
-            );
-            assert!(matches!(
-                preview.entries[preview.filtered[0]].action,
-                crate::tui::PickerAction::LoginRayuApiKey
-            ));
-            let handled = app.handle_inline_interactive_preview_key(
-                &crossterm::event::KeyCode::Enter,
-                crossterm::event::KeyModifiers::NONE,
-            )?;
-            assert!(handled);
             assert!(
-                matches!(
-                    &app.pending_login,
-                    Some(super::auth_types::PendingLogin::ApiKeyProfile {
-                        provider_id,
-                        key_name,
-                        ..
-                    }) if provider_id == "rayu" && key_name == "RAYU_API_KEY"
-                ),
-                "preview Enter for `/login {alias}` opened wrong login state: {:?}",
-                app.pending_login
+                app.inline_interactive_state.is_none(),
+                "Rayu-only `/login {alias}` must not open legacy 3-column preview"
             );
-
-            // Path B: submit_input() -> activate_picker_from_preview().
-            app.pending_login = None;
-            app.inline_interactive_state = None;
-            app.set_input_for_test(format!("/login {alias}"));
-            app.sync_model_picker_preview_from_input();
             app.submit_input();
             assert!(
                 matches!(
-                    &app.pending_login,
-                    Some(super::auth_types::PendingLogin::ApiKeyProfile {
-                        provider_id,
-                        key_name,
-                        ..
-                    }) if provider_id == "rayu" && key_name == "RAYU_API_KEY"
+                    app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
+                    Some(crate::rayu_auth_ui::RayuAuthView::ApiKeyInput { .. })
                 ),
-                "submit_input for `/login {alias}` opened wrong login state: {:?}",
-                app.pending_login
+                "submit_input for `/login {alias}` must open masked ApiKeyInput, never OAuth"
             );
         }
 
@@ -1555,19 +1508,17 @@ fn logout_rayu_api_and_mid_session_login_and_failure_highlight_work_cleanly() ->
             app.display_messages.last().map(|m| (&m.role, &m.content))
         );
 
-        // Bare `/logout` opens the inline 2-option logout picker; `/logout rayu`
+        // Bare `/logout` opens the docked RayuAuthPanel Logout view; `/logout rayu`
         // executes immediately, clears the OAuth session, and warns if shell env
         // RAYU_API_KEY is still set.
-        app.inline_interactive_state = None;
+        app.rayu_auth_panel = None;
         app.set_input_for_test("/logout");
         app.submit_input();
-        assert_eq!(
-            app.inline_interactive_state
-                .as_ref()
-                .map(|p| p.entries.len()),
-            Some(2)
-        );
-        app.inline_interactive_state = None;
+        assert!(matches!(
+            app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
+            Some(crate::rayu_auth_ui::RayuAuthView::Logout { .. })
+        ));
+        app.rayu_auth_panel = None;
 
         let _env_key = GateEnvGuard::set(&[("RAYU_API_KEY", Some("rayu_sk_live_shell_env_key"))]);
         app.set_input_for_test("/logout rayu");
@@ -1582,17 +1533,15 @@ fn logout_rayu_api_and_mid_session_login_and_failure_highlight_work_cleanly() ->
         );
         drop(_env_key);
 
-        // Mid-session `/login` (with existing display messages) opens the inline 2-option picker
-        // instead of activating an invisible welcome card.
+        // Mid-session `/login` opens the docked RayuAuthPanel Choose view.
         assert!(!app.display_messages.is_empty());
-        app.inline_interactive_state = None;
+        app.rayu_auth_panel = None;
         app.show_interactive_login();
-        let picker = app
-            .inline_interactive_state
-            .as_ref()
-            .expect("mid-session /login must open inline picker");
-        assert_eq!(picker.kind, crate::tui::PickerKind::Login);
-        assert_eq!(picker.entries.len(), 2);
+        assert!(matches!(
+            app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
+            Some(crate::rayu_auth_ui::RayuAuthView::Choose { .. })
+        ));
+        app.rayu_auth_panel = None;
 
         // API key failure while in the Rayu gate highlights Option 2 (API key),
         // not Option 1 (browser OAuth).
@@ -1660,7 +1609,7 @@ fn rayu_api_key_submission_clears_existing_oauth_session_so_gateway_uses_api_key
         let _enter = rt.enter();
 
         let mut app = crate::tui::app::tests::create_test_app();
-        app.start_rayu_api_key_login();
+        app.start_rayu_api_key_composer_login();
         let pending = app.pending_login.take().expect("ApiKeyProfile pending");
         let submitted_key = "rayu_sk_live_tui_replaces_oauth_session";
         app.handle_login_input(pending, submitted_key.to_string());

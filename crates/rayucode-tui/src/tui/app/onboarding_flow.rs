@@ -870,10 +870,18 @@ impl super::App {
     }
 
     pub(super) fn start_rayu_api_key_login(&mut self) {
+        if !crate::rayu::other_providers_enabled() && !crate::tui::is_ssh_remote() {
+            self.open_rayu_auth_panel(crate::rayu_auth_ui::RayuAuthInitialView::ApiKeyInput);
+            return;
+        }
+        self.start_rayu_api_key_composer_login();
+    }
+
+    pub(super) fn start_rayu_api_key_composer_login(&mut self) {
         self.abort_rayu_oauth_login_task();
         let url = format!("{}/dashboard/api-keys", crate::rayu::web_base());
         self.push_display_message(super::DisplayMessage::system(format!(
-            "Rayu API Key\n\nGet your key from: {url}\n\nPaste your Rayu API key (rayu_sk_live_...) below, or type /cancel to abort."
+            "Rayu API Key\n\nGet your key from: {url}\n\nPaste your Rayu API key (rayu_sk_live_...) below (input is masked), or press Esc / type /cancel to abort."
         )));
         self.set_status_notice("Rayu API key: paste rayu_sk_live_...");
         self.begin_pending_login(super::PendingLogin::ApiKeyProfile {
@@ -892,11 +900,11 @@ impl super::App {
 
     pub(super) fn complete_rayu_api_key_submission(&mut self, input: String) {
         self.abort_rayu_oauth_login_task();
-        let key = input.trim().to_string();
-        if !key.starts_with("rayu_sk_live_") {
+        let key = crate::rayu::normalize_api_key_input(&input);
+        if !key.starts_with(crate::rayu::RAYU_API_KEY_PREFIX) {
             let url = format!("{}/dashboard/api-keys", crate::rayu::web_base());
             self.push_display_message(super::DisplayMessage::error(format!(
-                "Invalid Rayu API key format (keys start with 'rayu_sk_live_'). Get one at {url}, or type /cancel to abort."
+                "Invalid Rayu API key format (keys start with 'rayu_sk_live_'). Get one at {url}, or press Esc / type /cancel to abort."
             )));
             self.begin_pending_login(super::PendingLogin::ApiKeyProfile {
                 provider_id: "rayu".to_string(),

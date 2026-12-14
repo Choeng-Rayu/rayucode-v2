@@ -110,6 +110,7 @@ pub(crate) mod pop_messages;
 mod productivity;
 mod prompt_history;
 mod question;
+mod rayu_auth_panel;
 mod remote;
 mod remote_header_hint;
 mod remote_notifications;
@@ -1229,6 +1230,7 @@ pub struct App {
     permission_dialog: Option<permission_dialog::PermissionDialog>,
     pub(super) permission_mode: crate::protocol::PermissionMode,
     model_access_dialog: Option<model_access_dialog::ModelAccessDialog>,
+    rayu_auth_panel: Option<rayu_auth_panel::RayuAuthPanel>,
     pending_model_access_select: Option<(String, bool)>,
     // One-shot flag: the next submitted prompt is routed to a new headed session.
     route_next_prompt_to_new_session: bool,

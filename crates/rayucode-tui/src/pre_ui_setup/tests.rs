@@ -4,6 +4,7 @@ use super::state::{
     ThemeChoice,
 };
 use crate::rayu::ApiKeyVerdict;
+use crate::rayu_auth_ui::{RayuAuthEffect, RayuAuthState};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -79,7 +80,10 @@ fn first_run_wizard_runs_theme_then_auth_then_security_and_freezes_steps() {
     );
     assert!(matches!(
         state.current_step(),
-        Some(SetupStep::RayuAuth(AuthSubView::Choose { selected: 0, .. }))
+        Some(SetupStep::RayuAuth(RayuAuthState {
+            view: AuthSubView::Choose { selected: 0, .. },
+            ..
+        }))
     ));
 
     // Esc on root Choose MUST NOT bypass into main UI.
@@ -87,18 +91,24 @@ fn first_run_wizard_runs_theme_then_auth_then_security_and_freezes_steps() {
     assert!(effects.is_empty());
     assert!(matches!(
         state.current_step(),
-        Some(SetupStep::RayuAuth(AuthSubView::Choose {
-            esc_hint: true,
+        Some(SetupStep::RayuAuth(RayuAuthState {
+            view: AuthSubView::Choose { esc_hint: true, .. },
             ..
         }))
     ));
 
     // Selecting option 1 starts OAuth login.
     let effects = state.handle_key(press(KeyCode::Char('1')), now);
-    assert_eq!(effects, vec![SetupEffect::StartOAuthLogin]);
+    assert_eq!(
+        effects,
+        vec![SetupEffect::Auth(RayuAuthEffect::StartOAuthLogin)]
+    );
     assert!(matches!(
         state.current_step(),
-        Some(SetupStep::RayuAuth(AuthSubView::OAuthLogin { .. }))
+        Some(SetupStep::RayuAuth(RayuAuthState {
+            view: AuthSubView::OAuthLogin { .. },
+            ..
+        }))
     ));
 
     // OAuth URL renders visibly so users can copy/paste it.
@@ -133,23 +143,26 @@ fn oauth_cancel_and_error_return_cleanly_without_bypassing() {
 
     assert_eq!(
         state.handle_key(press(KeyCode::Enter), now),
-        vec![SetupEffect::StartOAuthLogin]
+        vec![SetupEffect::Auth(RayuAuthEffect::StartOAuthLogin)]
     );
 
     // Esc cancels the loopback listener and returns to the 2-option menu.
     assert_eq!(
         state.handle_key(press(KeyCode::Esc), now),
-        vec![SetupEffect::CancelOAuthLogin]
+        vec![SetupEffect::Auth(RayuAuthEffect::CancelOAuthLogin)]
     );
     assert!(matches!(
         state.current_step(),
-        Some(SetupStep::RayuAuth(AuthSubView::Choose { selected: 0, .. }))
+        Some(SetupStep::RayuAuth(RayuAuthState {
+            view: AuthSubView::Choose { selected: 0, .. },
+            ..
+        }))
     ));
 
     // Pasted callback URL submits directly for SSH/headless login.
     assert_eq!(
         state.handle_key(press(KeyCode::Char('1')), now),
-        vec![SetupEffect::StartOAuthLogin]
+        vec![SetupEffect::Auth(RayuAuthEffect::StartOAuthLogin)]
     );
     state.on_oauth_prepared(
         "https://rayucode.com/cli-login?port=99&state=abc".into(),
@@ -158,9 +171,9 @@ fn oauth_cancel_and_error_return_cleanly_without_bypassing() {
     state.handle_paste("http://127.0.0.1:99/callback?code=c1&state=abc\n");
     assert_eq!(
         state.handle_key(press(KeyCode::Enter), now),
-        vec![SetupEffect::SubmitCallbackUrl(
+        vec![SetupEffect::Auth(RayuAuthEffect::SubmitCallbackUrl(
             "http://127.0.0.1:99/callback?code=c1&state=abc".to_string()
-        )]
+        ))]
     );
 
     // OAuth failure keeps user inside OAuth screen with retry or Esc back to Choose.
@@ -208,7 +221,9 @@ fn api_key_input_masks_secret_validates_prefix_and_handles_all_verdicts() {
     // Submitting emits ValidateApiKey with trimmed key.
     assert_eq!(
         state.handle_key(press(KeyCode::Enter), now),
-        vec![SetupEffect::ValidateApiKey(secret.to_string())]
+        vec![SetupEffect::Auth(RayuAuthEffect::ValidateApiKey(
+            secret.to_string()
+        ))]
     );
     let checking_screen = render_to_string(&state);
     assert!(checking_screen.contains("Checking your Rayu API key"));
@@ -223,15 +238,33 @@ fn api_key_input_masks_secret_validates_prefix_and_handles_all_verdicts() {
         assert!(effects.is_empty());
         assert!(matches!(
             state.current_step(),
-            Some(SetupStep::RayuAuth(AuthSubView::ApiKeyInput {
-                checking: false,
-                error: Some(_),
+            Some(SetupStep::RayuAuth(RayuAuthState {
+                view: AuthSubView::ApiKeyInput {
+                    checking: false,
+                    error: Some(_),
+                    ..
+                },
                 ..
             }))
         ));
     }
 
-    // Valid verdict completes the auth-only wizard.
+    // Pressing Esc while validating MUST cancel the in-flight validation task.
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), now),
+        vec![SetupEffect::Auth(RayuAuthEffect::ValidateApiKey(
+            secret.to_string()
+        ))]
+    );
+    assert_eq!(
+        state.handle_key(press(KeyCode::Esc), now),
+        vec![SetupEffect::Auth(RayuAuthEffect::CancelApiKeyValidation)]
+    );
+
+    // Re-enter API key and verify Valid verdict completes the auth-only wizard.
+    assert!(state.handle_key(press(KeyCode::Char('2')), now).is_empty());
+    state.handle_paste(secret);
+    let _ = state.handle_key(press(KeyCode::Enter), now);
     assert_eq!(
         state.on_api_key_result(ApiKeyVerdict::Valid, None),
         vec![SetupEffect::Completed]
@@ -349,6 +382,8 @@ fn windows_raw_key_paste_burst_populates_api_key_without_premature_submit() {
     // Explicit user Enter afterward submits the exact sanitized API key.
     assert_eq!(
         state.handle_key(press(KeyCode::Enter), flushed_at + Duration::from_secs(1)),
-        vec![SetupEffect::ValidateApiKey(secret.to_string())]
+        vec![SetupEffect::Auth(RayuAuthEffect::ValidateApiKey(
+            secret.to_string()
+        ))]
     );
 }

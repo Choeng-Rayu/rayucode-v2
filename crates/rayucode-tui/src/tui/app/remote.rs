@@ -17,6 +17,7 @@ use crossterm::event::{
 use ratatui::{DefaultTerminal, Terminal, backend::Backend};
 use std::time::{Duration, Instant};
 
+mod dialog_events;
 mod input_dispatch;
 mod key_handling;
 mod latency;
@@ -383,6 +384,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
             needs_redraw = true;
         }
     }
+    needs_redraw |= app.poll_rayu_auth_panel();
     if let Some((model_code, true)) = app.pending_model_access_select.as_ref().cloned() {
         app.pending_model_access_select = None;
         app.cancel_pending_provider_failover("Provider auto-switch canceled");
@@ -761,30 +763,8 @@ async fn apply_terminal_event<B: Backend>(
     remote: &mut RemoteConnection,
     event: Option<std::result::Result<Event, std::io::Error>>,
 ) -> Result<bool> {
-    if app.model_access_dialog.is_some() {
-        match &event {
-            Some(Ok(Event::Key(key)))
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::Char('c') =>
-            {
-                // Keep normal interrupt/copy behavior.
-            }
-            Some(Ok(Event::Key(key))) => {
-                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                    crate::tui::ui::note_key_event_read();
-                    app.note_client_interaction();
-                    if !(key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
-                        && let Some(dialog) = &mut app.model_access_dialog
-                        && let Some(action) = dialog
-                            .handle_key(rayucode_tui_core::korean_input::normalize_key_event(*key))
-                    {
-                        handle_remote_model_access_action(app, remote, action).await;
-                    }
-                }
-                return Ok(key.kind != KeyEventKind::Release);
-            }
-            _ => {}
-        }
+    if let Some(redraw) = dialog_events::try_handle_bottom_dialog_event(app, remote, &event).await {
+        return Ok(redraw);
     }
     if app.permission_dialog.is_some() {
         match &event {
@@ -1507,6 +1487,7 @@ pub(super) fn handle_disconnect(
     app.question_dialog = None;
     app.permission_dialog = None;
     app.model_access_dialog = None;
+    app.rayu_auth_panel = None;
     app.reset_activity_dashboard_on_disconnect();
     app.remote_model_switch_in_flight = false;
     app.pending_agent_model_request_id = None;

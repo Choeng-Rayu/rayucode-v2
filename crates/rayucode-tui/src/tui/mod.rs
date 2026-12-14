@@ -963,9 +963,8 @@ pub trait TuiState {
 
     // ---- Input ----
     /// Authentication input is never an AI prompt, including async exchanges.
-    fn login_input_hint(&self) -> Option<&'static str> {
-        None
-    }
+    fn login_input_hint(&self) -> Option<&'static str> { None }
+    fn mask_composer_input(&self) -> bool { false }
     fn input(&self) -> &str;
     /// Whether the one-based composer image tag has a pending payload.
     /// This does not acknowledge delivery to a provider.
@@ -1914,8 +1913,8 @@ impl PickerKind {
                 secondary_preview_label: "PROVIDER",
                 tertiary_label: "ACTION",
                 preview_submit_hint: "  ↵ open",
-                active_submit_hint: "  ↑↓ ←→ ↵ Esc",
-                shows_default_shortcut_hint: true,
+                active_submit_hint: "  ↑↓ ↵ Esc",
+                shows_default_shortcut_hint: false,
                 preview_activation_column: 2,
             },
             Self::Usage => InlineInteractiveSchema {
@@ -2400,14 +2399,14 @@ impl PickerEntry {
 
     pub fn account_state_label(&self) -> Option<&'static str> {
         match &self.action {
-            PickerAction::Account(AccountPickerAction::Switch { .. }) => {
-                Some(if self.is_current { "active" } else { "saved" })
-            }
+            PickerAction::Account(AccountPickerAction::Switch { .. }) => Some(if self.is_current { "active" } else { "saved" }),
             PickerAction::Account(AccountPickerAction::Add { .. }) => Some("add"),
             PickerAction::Account(AccountPickerAction::Replace { .. }) => Some("replace"),
-            PickerAction::Account(AccountPickerAction::OpenCenter { .. }) => Some("manage"),
+            PickerAction::Account(AccountPickerAction::OpenCenter { .. } | AccountPickerAction::RayuManage) => Some("manage"),
             PickerAction::Account(AccountPickerAction::RayuStatus) => Some("status"),
-            PickerAction::Account(AccountPickerAction::RayuManage) => Some("manage"),
+            PickerAction::Login(_) => Some(if self.is_current { "active" } else { "sign in" }),
+            PickerAction::LoginRayuApiKey => Some(if self.is_current { "active" } else { "api key" }),
+            PickerAction::Logout(_) | PickerAction::LogoutRayuApiKey => Some("sign out"),
             _ => None,
         }
     }

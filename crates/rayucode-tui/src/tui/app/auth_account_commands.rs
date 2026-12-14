@@ -504,11 +504,7 @@ pub(crate) fn execute_account_command_local(app: &mut App, command: AccountComma
     }
     match command {
         AccountCommand::OpenOverlay { provider_filter } => {
-            if app.should_open_inline_account_picker(provider_filter.as_deref()) {
-                app.open_account_picker(provider_filter.as_deref())
-            } else {
-                app.open_account_center(provider_filter.as_deref())
-            }
+            app.open_account_surface(provider_filter.as_deref())
         }
         AccountCommand::Doctor { provider_id } => app.push_display_message(DisplayMessage::system(
             render_auth_doctor_markdown(provider_id.as_deref()),
@@ -1186,7 +1182,7 @@ fn save_openai_compat_setting(app: &mut App, setting: OpenAiCompatSetting, value
 
 #[path = "auth_account_commands/diagnostics.rs"]
 mod diagnostics;
-use diagnostics::render_auth_doctor_markdown;
+pub(crate) use diagnostics::render_auth_doctor_markdown;
 use diagnostics::render_provider_settings_markdown;
 #[cfg(test)]
 mod tests {

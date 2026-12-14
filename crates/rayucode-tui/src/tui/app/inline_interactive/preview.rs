@@ -14,10 +14,16 @@ impl App {
     }
 
     pub(crate) fn login_picker_preview_filter(input: &str) -> Option<String> {
+        if !crate::rayu::other_providers_enabled() {
+            return None;
+        }
         slash_command_preview_filter(input, &["/login"])
     }
 
     fn account_picker_preview_request(&self, input: &str) -> Option<InlinePickerPreviewRequest> {
+        if !crate::rayu::other_providers_enabled() {
+            return None;
+        }
         if crate::tui::is_ssh_remote()
             && !crate::usage::remote_account_list()
                 .is_some_and(|(claude, openai)| !claude.is_empty() || !openai.is_empty())

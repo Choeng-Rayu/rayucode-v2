@@ -744,6 +744,11 @@ pub(super) async fn handle_remote_key_internal(
         return Ok(());
     }
 
+    if input::is_alternate_enter(code, modifiers) && app.pending_login.is_some() {
+        app.submit_input();
+        return Ok(());
+    }
+
     if input::is_alternate_enter(code, modifiers) && !app.input.trim().starts_with('/') {
         if app.activate_picker_from_preview() {
             return Ok(());
@@ -880,6 +885,8 @@ pub(super) async fn handle_remote_key_internal(
                 .unwrap_or(false)
             {
                 app.inline_interactive_state = None;
+                input::clear_input_for_escape(app);
+            } else if app.cancel_cancellable_pending_login() {
                 input::clear_input_for_escape(app);
             } else if app.is_processing && app.has_pending_user_followup() {
                 // The user typed a new prompt while this turn ran, then hit

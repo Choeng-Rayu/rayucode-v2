@@ -270,13 +270,10 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
 /// hand-written sections have not covered, so a newly registered command can
 /// never be invisible to users.
 pub(crate) fn registered_command_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
-    let other_providers_enabled = crate::rayu::other_providers_enabled();
-    REGISTERED_COMMANDS
-        .iter()
-        .filter(move |command| {
-            !command.hidden && (other_providers_enabled || command.name != "/reset")
-        })
-        .map(|command| (command.name, command.help))
+    let other = crate::rayu::other_providers_enabled();
+    REGISTERED_COMMANDS.iter().filter(move |c| !c.hidden && (other || c.name != "/reset")).map(move |c| {
+        (c.name, if other { c.help } else { super::rayu_auth_panel::rayu_only_command_help(c.name, c.help) })
+    })
 }
 
 pub(crate) fn registered_command_names() -> impl Iterator<Item = &'static str> {

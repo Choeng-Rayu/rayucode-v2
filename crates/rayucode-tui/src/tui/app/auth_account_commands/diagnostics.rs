@@ -153,7 +153,7 @@ pub(super) fn render_provider_settings_markdown(app: &App, provider_id: &str) ->
     lines.join("\n")
 }
 
-pub(super) fn render_auth_doctor_markdown(provider_filter: Option<&str>) -> String {
+pub(crate) fn render_auth_doctor_markdown(provider_filter: Option<&str>) -> String {
     let status = crate::auth::AuthStatus::check();
     let validation = crate::auth::validation::load_all();
     let providers = match provider_filter {
