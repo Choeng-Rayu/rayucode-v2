@@ -17,6 +17,7 @@ struct Inventory {
     logins: Vec<OAuthLogin>,
     pool: AccountPool,
     expired: Vec<(&'static str, String)>,
+    rayu_snapshot: Option<crate::rayu::RayuAuthSnapshot>,
 }
 
 #[derive(Default)]
@@ -26,36 +27,26 @@ struct InventoryCache {
     refreshing: bool,
 }
 
+static INVENTORY_CACHE: OnceLock<Mutex<InventoryCache>> = OnceLock::new();
+pub(crate) fn invalidate_cache() {
+    if let Ok(mut state) = INVENTORY_CACHE.get_or_init(Default::default).lock() { state.updated = None; }
+    GENERATION.fetch_add(1, Ordering::Release);
+}
 fn cached_inventory() -> Inventory {
-    static CACHE: OnceLock<Mutex<InventoryCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let Ok(mut state) = cache.try_lock() else {
-        return Inventory::default();
-    };
+    let cache = INVENTORY_CACHE.get_or_init(Default::default);
+    let Ok(mut state) = cache.try_lock() else { return Inventory::default(); };
     let inventory = state.inventory.clone();
-    if !state.refreshing
-        && state
-            .updated
-            .is_none_or(|when| when.elapsed() >= Duration::from_secs(2))
-    {
+    if !state.refreshing && state.updated.is_none_or(|when| when.elapsed() >= Duration::from_secs(2)) {
         state.refreshing = true;
-        // Never read auth files, migrate credentials, or probe on the render thread.
-        let spawned = std::thread::Builder::new()
-            .name("header-account-inventory".into())
-            .spawn(move || {
-                let inventory = load_inventory();
-                if let Ok(mut state) = cache.lock() {
-                    if state.inventory != inventory {
-                        state.inventory = inventory;
-                        GENERATION.fetch_add(1, Ordering::Release);
-                    }
-                    state.updated = Some(Instant::now());
-                    state.refreshing = false;
-                }
-            });
-        if spawned.is_err() {
-            state.refreshing = false;
-        }
+        let spawned = std::thread::Builder::new().name("header-account-inventory".into()).spawn(move || {
+            let inventory = load_inventory();
+            if let Ok(mut state) = cache.lock() {
+                if state.inventory != inventory { state.inventory = inventory; GENERATION.fetch_add(1, Ordering::Release); }
+                state.updated = Some(Instant::now());
+                state.refreshing = false;
+            }
+        });
+        if spawned.is_err() { state.refreshing = false; }
     }
     inventory
 }
@@ -69,6 +60,7 @@ fn load_inventory() -> Inventory {
             logins: Vec::new(),
             pool,
             expired: Vec::new(),
+            rayu_snapshot: Some(crate::rayu::RayuAuthSnapshot::load()),
         };
     }
     // Local auth files only. Retain metadata, never access/refresh tokens.
@@ -126,6 +118,7 @@ fn load_inventory() -> Inventory {
         logins,
         pool,
         expired,
+        rayu_snapshot: None,
     }
 }
 
@@ -241,10 +234,11 @@ fn inventory_lines(
     selected_label: Option<&str>,
 ) -> Vec<Line<'static>> {
     if !crate::rayu::other_providers_enabled() {
-        if auth.rayu != AuthState::NotConfigured {
-            return vec![detail(auth.rayu, "rayu".into(), true)];
+        if let Some(s) = inventory.rayu_snapshot.as_ref() {
+            let state = if s.is_signed_in() { auth.rayu } else { AuthState::NotConfigured };
+            return vec![detail(state, s.short_status_label(), s.is_signed_in())];
         }
-        return Vec::new();
+        return vec![detail(auth.rayu, if auth.rayu != AuthState::NotConfigured { "rayu".into() } else { "rayu · signed out (/login)".into() }, auth.rayu != AuthState::NotConfigured)];
     }
     use crate::auth::{ActiveCredential, resolve_dual_credential_auth};
     use rayucode_provider_core::ActiveProvider;

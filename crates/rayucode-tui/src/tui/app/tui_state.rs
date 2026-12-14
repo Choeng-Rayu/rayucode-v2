@@ -735,9 +735,7 @@ impl crate::tui::TuiState for App {
     }
 
     fn question_active(&self) -> bool {
-        self.permission_dialog.is_some()
-            || self.question_dialog.is_some()
-            || self.model_access_dialog.is_some()
+        self.has_bottom_panel_dialog()
     }
 
     fn permission_prompt_active(&self) -> bool {
@@ -751,6 +749,8 @@ impl crate::tui::TuiState for App {
             dialog.height(width, budget)
         } else if let Some(dialog) = &self.model_access_dialog {
             dialog.height(width, budget)
+        } else if let Some(panel) = &self.rayu_auth_panel {
+            panel.height(width, budget)
         } else {
             0
         }
@@ -763,6 +763,8 @@ impl crate::tui::TuiState for App {
             dialog.draw(frame, area);
         } else if let Some(dialog) = &self.model_access_dialog {
             dialog.draw(frame, area);
+        } else if let Some(panel) = &self.rayu_auth_panel {
+            panel.draw(frame, area);
         }
     }
 
@@ -884,17 +886,13 @@ impl crate::tui::TuiState for App {
     }
 
     fn login_input_hint(&self) -> Option<&'static str> {
-        match self.pending_login.as_ref()? {
-            PendingLogin::Exchanging { .. } => {
-                Some("Login only: exchanging credentials · not sent to AI · please wait")
-            }
-            PendingLogin::OpenAiAccount { .. }
-            | PendingLogin::Gemini { .. }
-            | PendingLogin::Antigravity { .. } => {
-                Some("Login only: paste callback URL · not sent to AI · /cancel")
-            }
-            _ => Some("Login only: authentication input · not sent to AI · /cancel"),
-        }
+        self.pending_login
+            .as_ref()
+            .map(super::rayu_auth_panel::pending_login_input_hint)
+    }
+
+    fn mask_composer_input(&self) -> bool {
+        super::rayu_auth_panel::pending_login_masks_composer(self.pending_login.as_ref())
     }
 
     fn input(&self) -> &str {

@@ -229,7 +229,7 @@ fn selected_route_notice_text(
 
 fn model_picker_top_hint(picker: &crate::tui::InlineInteractiveState) -> Option<&'static str> {
     if picker.kind == crate::tui::PickerKind::Account {
-        return Some(" [ higher priority · ] lower priority · Ctrl+R automatic · Enter select");
+        return Some(if crate::rayu::other_providers_enabled() { " [ higher priority · ] lower priority · Ctrl+R automatic · Enter select" } else { " ↑/↓ choose · Enter select · Esc close" });
     }
     let is_swarm_agent_model_picker = picker.kind == crate::tui::PickerKind::Model
         && picker.entries.iter().any(|entry| {

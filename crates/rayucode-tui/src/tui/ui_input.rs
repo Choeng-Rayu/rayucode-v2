@@ -3198,9 +3198,13 @@ pub(super) fn draw_input(
     }
 
     let voice_preview = app.voice_composer_preview();
+    let mask_secret = app.mask_composer_input();
+    let masked_pair = mask_secret.then(|| crate::rayu::mask_secret_input_with_cursor(input_text, cursor_pos));
+    let (display_input_text, display_cursor_pos) =
+        masked_pair.as_ref().map_or((input_text, cursor_pos), |(s, c)| (s.as_str(), *c));
     let (all_lines, cursor_line, cursor_col) = wrap_input_text_with_ghost(
-        input_text,
-        cursor_pos,
+        display_input_text,
+        display_cursor_pos,
         line_width,
         &num_str,
         prompt_char,
@@ -3261,7 +3265,7 @@ pub(super) fn draw_input(
     }
 
     if let Some(capture) = debug_capture {
-        capture.rendered_text.input_area = input_text.to_string();
+        capture.rendered_text.input_area = if mask_secret { "[redacted]".into() } else { input_text.to_string() };
         if let Some(hint) = &hint_line {
             capture.rendered_text.input_hint = Some(hint.clone());
         }
@@ -3302,12 +3306,8 @@ pub(super) fn draw_input(
 
     let centered = app.centered_mode();
 
-    // Register the composer's visible rows with the shared copy-selection
-    // machinery so mouse drags can select and copy the text being typed
-    // (issue #430). The prompt prefix / continuation indent is excluded via
-    // per-row left margins, so hit-testing and the copied text only ever
-    // cover the typed text, never the prompt decoration.
-    if visible_input_rows > 0 {
+    // Register visible composer rows with copy-selection (skipped when masked).
+    if visible_input_rows > 0 && !mask_secret {
         let (wrapped_plain, raw_plain, line_map) =
             input_copy_snapshot_parts(input_text, line_width);
         let left_margins: Vec<u16> = (0..visible_input_rows)

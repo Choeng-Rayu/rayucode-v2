@@ -1597,9 +1597,7 @@ impl App {
     /// composer.
     pub(crate) fn handle_activity_dashboard_paste(&mut self, text: &str) -> bool {
         if !self.activity_dashboard.open
-            || self.permission_dialog.is_some()
-            || self.question_dialog.is_some()
-            || self.model_access_dialog.is_some()
+            || self.has_bottom_panel_dialog()
         {
             return false;
         }
@@ -1626,9 +1624,7 @@ impl App {
     /// transcript/composer controls underneath are never activated.
     pub(crate) fn handle_activity_dashboard_mouse(&mut self, mouse: MouseEvent) -> bool {
         if !self.activity_dashboard.open
-            || self.permission_dialog.is_some()
-            || self.question_dialog.is_some()
-            || self.model_access_dialog.is_some()
+            || self.has_bottom_panel_dialog()
         {
             return false;
         }
@@ -1673,9 +1669,7 @@ impl App {
         modifiers: KeyModifiers,
     ) -> bool {
         if !self.activity_dashboard.open
-            || self.permission_dialog.is_some()
-            || self.question_dialog.is_some()
-            || self.model_access_dialog.is_some()
+            || self.has_bottom_panel_dialog()
         {
             return false;
         }

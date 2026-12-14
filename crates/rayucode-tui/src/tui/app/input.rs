@@ -338,7 +338,7 @@ use paste_guard::load_dropped_image;
 pub(crate) use paste_guard::tiny_png_bytes_for_test;
 
 pub(super) fn handle_paste(app: &mut App, text: String) {
-    if app.append_ssh_login_input(&text) {
+    if app.handle_rayu_auth_panel_paste(&text) || app.append_ssh_login_input(&text) {
         return;
     }
     paste_guard::note_paste();
@@ -3162,6 +3162,8 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
             } else if app.inline_view_state.is_some() {
                 app.inline_view_state = None;
                 clear_input_for_escape(app);
+            } else if app.cancel_cancellable_pending_login() {
+                clear_input_for_escape(app);
             } else if app.is_processing && app.has_pending_user_followup() {
                 // The user typed a new prompt while this turn ran, then hit
                 // Esc: stop this turn and run the new prompt next. Keep it in
@@ -3414,16 +3416,7 @@ impl App {
             return Ok(());
         }
 
-        if self.model_access_dialog.is_some()
-            && !(modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c'))
-        {
-            let action = self
-                .model_access_dialog
-                .as_mut()
-                .and_then(|dialog| dialog.handle_key(KeyEvent::new(code, modifiers)));
-            if let Some(action) = action {
-                self.apply_model_access_dialog_action_local(action);
-            }
+        if self.handle_bottom_dialog_local_key(code, modifiers) {
             return Ok(());
         }
 

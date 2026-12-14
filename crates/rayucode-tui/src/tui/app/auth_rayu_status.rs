@@ -5,16 +5,28 @@ impl App {
     /// card fetched from the gateway in the background. No tier or billing
     /// copy — Rayu accounts are plan + credits.
     pub(in crate::tui::app) fn show_rayu_status(&mut self) {
-        let session = crate::rayu::has_usable_session()
-            .then(crate::rayu::read_session)
-            .flatten();
-        let has_api_key = crate::rayu::has_api_key();
+        let snapshot = crate::rayu::RayuAuthSnapshot::load();
+        let has_credentials = snapshot.is_signed_in();
 
         let mut message = String::from("Rayu Account Status\n\n");
         message.push_str(&format!(
             "  - {}\n",
-            rayu_identity_line(session.as_ref(), has_api_key)
+            rayu_snapshot_identity_line(&snapshot)
         ));
+        if snapshot.oauth_shadows_api_key {
+            let key_desc = snapshot
+                .env_api_key_masked
+                .as_deref()
+                .or(snapshot.saved_api_key_masked.as_deref())
+                .unwrap_or("API key");
+            message.push_str(&format!(
+                "  - Note: browser session takes priority over {key_desc}\n"
+            ));
+        } else if snapshot.env_overrides_saved_key {
+            message.push_str(
+                "  - Warning: shell $RAYU_API_KEY overrides the saved key in rayu.env\n",
+            );
+        }
         message.push_str(&format!("  - Gateway: {}\n", crate::rayu::gateway_base()));
         message.push_str(&format!("  - Account: {}\n", crate::rayu::account_url()));
 
@@ -35,15 +47,15 @@ impl App {
             catalog_count
         ));
 
-        if session.is_some() || has_api_key {
+        if has_credentials {
             message.push_str("\nFetching live credits...");
         } else {
-            message.push_str("\nLog in with /login rayu to connect Rayu hosted models.");
+            message.push_str("\nLog in with /login rayu (or /login rayu-api) to connect Rayu hosted models.");
         }
 
         self.push_display_message(DisplayMessage::system(message));
 
-        if session.is_none() && !has_api_key {
+        if !has_credentials {
             return;
         }
         let session_id = self.session.id.clone();
@@ -83,8 +95,40 @@ impl App {
     }
 }
 
+fn rayu_snapshot_identity_line(snapshot: &crate::rayu::RayuAuthSnapshot) -> String {
+    match &snapshot.active {
+        crate::rayu::ActiveRayuCredential::OAuth {
+            email,
+            display_name,
+            ..
+        } => {
+            let name = display_name.as_deref().filter(|s| !s.trim().is_empty());
+            let email = email.as_deref().filter(|s| !s.trim().is_empty());
+            match (name, email) {
+                (Some(name), Some(email)) => format!("Signed in: {name} <{email}>"),
+                (Some(name), None) => format!("Signed in: {name}"),
+                (None, Some(email)) => format!("Signed in: {email}"),
+                (None, None) => "Signed in: browser account".to_string(),
+            }
+        }
+        crate::rayu::ActiveRayuCredential::ApiKey {
+            source,
+            masked_preview,
+            ..
+        } => format!(
+            "Credential: {} API key ({masked_preview} · {})",
+            crate::rayu::RAYU_API_KEY_ENV,
+            source.label()
+        ),
+        crate::rayu::ActiveRayuCredential::SignedOut => {
+            "Credentials: not configured (/login)".to_string()
+        }
+    }
+}
+
 /// One-line identity for the status header: the signed-in user when a session
 /// exists, otherwise the configured API key, otherwise a login hint.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn rayu_identity_line(
     session: Option<&crate::rayu::RayuSession>,
     has_api_key: bool,
