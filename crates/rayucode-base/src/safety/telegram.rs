@@ -114,7 +114,9 @@ pub fn remove(id: &str) {
     if let Ok(guard) = open_decisions_lock()
         && guard.lock().is_ok()
     {
-        let _ = std::fs::remove_file(path);
+        let bak_path = path.with_extension("bak");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak_path);
     }
 }
 
@@ -153,6 +155,12 @@ mod tests {
         assert_ne!(terminal.is_ok(), remote.is_ok());
         assert_eq!(read(&id)?.decision.unwrap().approved, remote.is_ok());
         remove(&id);
+        let bak_path = path(&id)?.with_extension("bak");
+        assert!(
+            !bak_path.exists(),
+            "remove() must delete the .bak sidecar created during decide(): {}",
+            bak_path.display()
+        );
 
         request.created_at -= chrono::Duration::minutes(3);
         publish(&Approval {
