@@ -86,7 +86,8 @@ fn subscribe_request(session: String) -> Request {
         continue_on_disconnect: false,
         terminal_env: Vec::new(),
         client_name: Some("rayu-telegram".into()),
-        client_product: None,
+        client_product: crate::telegram_remote::linked_turn_product()
+            .map(|product| product.as_str().to_owned()),
     }
 }
 
@@ -616,5 +617,29 @@ mod tests {
         let out = sanitize_error_for_telegram(&long);
         assert!(out.ends_with("..."));
         assert!(out.len() <= 243);
+    }
+
+    #[test]
+    fn subscribe_request_carries_linked_turn_product() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let mut link = crate::telegram_remote::Link::new(
+            "rayu_clawbot".into(),
+            rayucode_base::telegram::remote::Mode::Hosted {
+                account: 42,
+                auth_product: Some("desktop".into()),
+            },
+        );
+        link.owner = Some(999);
+        assert!(crate::telegram_remote::replace(None, Some(&link)).unwrap());
+
+        let Request::Subscribe { client_product, .. } = subscribe_request("sess_1".into()) else {
+            panic!("expected Request::Subscribe");
+        };
+        assert_eq!(client_product.as_deref(), Some("desktop"));
+
+        crate::env::remove_var("RAYU_HOME");
     }
 }

@@ -153,6 +153,47 @@ impl Client {
         }
     }
 
+    /// Execute a session-less global runtime command on the connected daemon.
+    pub async fn global_runtime_command(
+        &mut self,
+        command: &str,
+        args: Vec<String>,
+    ) -> Result<(serde_json::Value, String)> {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let request = Request::GlobalRuntimeCommand {
+            id,
+            command: command.to_string(),
+            args,
+            client_product: Some(
+                rayucode_core::product::Product::current()
+                    .as_str()
+                    .to_string(),
+            ),
+        };
+        let json = serde_json::to_string(&request)? + "\n";
+        self.writer.write_all(json.as_bytes()).await?;
+
+        loop {
+            match self.read_event().await? {
+                ServerEvent::RuntimeCommandResult {
+                    id: resp_id,
+                    data,
+                    message,
+                    ..
+                } if resp_id == id => return Ok((data, message)),
+                ServerEvent::Error {
+                    id: err_id,
+                    message,
+                    ..
+                } if err_id == id => anyhow::bail!("{message}"),
+                ServerEvent::Ack { id: ack_id } if ack_id == id => continue,
+                _ => continue,
+            }
+        }
+    }
+
     pub async fn get_state(&mut self) -> Result<ServerEvent> {
         let id = self.next_id;
         self.next_id += 1;

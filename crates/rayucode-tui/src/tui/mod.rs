@@ -1186,6 +1186,10 @@ pub trait TuiState {
     }
     /// Whether a transient remote startup phase is active and should keep redraws responsive.
     fn remote_startup_phase_active(&self) -> bool;
+    /// Whether an in-flight Telegram pairing watch needs active polling even when unfocused.
+    fn telegram_pairing_active(&self) -> bool {
+        false
+    }
     /// Whether mouse-wheel smoothing has queued lines to animate.
     fn has_pending_mouse_scroll_animation(&self) -> bool {
         false

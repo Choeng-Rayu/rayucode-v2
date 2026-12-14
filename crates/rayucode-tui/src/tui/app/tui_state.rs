@@ -1341,6 +1341,10 @@ impl crate::tui::TuiState for App {
         self.remote_startup_phase.is_some()
     }
 
+    fn telegram_pairing_active(&self) -> bool {
+        self.telegram_pairing.is_some() || self.pending_telegram.is_some()
+    }
+
     fn dictation_key_label(&self) -> Option<String> {
         self.dictation_key_label().map(|s| s.to_string())
     }
