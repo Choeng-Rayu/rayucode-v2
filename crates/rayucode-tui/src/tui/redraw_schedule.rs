@@ -488,6 +488,7 @@ fn redraw_interval_focused_policy(
         && !state.has_pending_mouse_scroll_animation()
         && !state.copy_selection_edge_autoscroll_active()
         && !state.remote_startup_phase_active()
+        && !state.telegram_pairing_active()
         && !rate_limit_countdown_redraw_active(state)
         && crate::build::read_build_progress().is_none()
     {
@@ -502,6 +503,7 @@ fn redraw_interval_focused_policy(
         && !state.has_pending_mouse_scroll_animation()
         && !state.copy_selection_edge_autoscroll_active()
         && !state.remote_startup_phase_active()
+        && !state.telegram_pairing_active()
         && !rate_limit_countdown_redraw_active(state)
         && !cache_cold_countdown_redraw_active(state)
         && state.openai_reset_hint().is_none()

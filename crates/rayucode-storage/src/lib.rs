@@ -698,20 +698,52 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
                 let _ = std::fs::remove_file(&bak_path);
                 let _ = std::fs::hard_link(path, &bak_path);
             }
-            // On Windows, rename fails when the destination exists, so the
-            // primary must be moved away first; the brief missing window is
-            // unavoidable without platform-specific replace APIs.
+            // On Windows, Rust's `std::fs::rename` uses `MoveFileExW` with
+            // `MOVEFILE_REPLACE_EXISTING`, so we NEVER rename `path` away before
+            // replacing it (which used to open a missing-file window during
+            // synchronous `set_permissions_owner_only(&bak_path)`). Instead,
+            // create `.bak` via hard_link (or copy fallback) while `path` stays
+            // continuously present for concurrent readers.
             #[cfg(not(unix))]
             {
                 let _ = std::fs::remove_file(&bak_path);
-                let _ = std::fs::rename(path, &bak_path);
+                if std::fs::hard_link(path, &bak_path).is_err() {
+                    let _ = std::fs::copy(path, &bak_path);
+                }
             }
             if secret && bak_path.exists() {
                 rayucode_core::fs::set_permissions_owner_only(&bak_path)?;
             }
         }
 
+        #[cfg(unix)]
         std::fs::rename(&tmp_path, path)?;
+        #[cfg(not(unix))]
+        {
+            let mut last_err = None;
+            for attempt in 0..4 {
+                match std::fs::rename(&tmp_path, path) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err)
+                        if attempt < 3
+                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        last_err = Some(err);
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err.into());
+            }
+        }
         if secret {
             rayucode_core::fs::set_permissions_owner_only(path)?;
         }

@@ -155,3 +155,40 @@ fn parser_handles_unicode_and_fenced_code_boundaries() {
         }]
     );
 }
+
+#[test]
+fn claude_setup_commands_autocomplete_separately_and_bypass_unknown_skill_error() {
+    let mut app = create_test_app();
+    app.input = "/claude".to_string();
+    app.cursor_pos = app.input.len();
+    let suggestions = app.command_suggestions();
+    assert!(
+        suggestions.iter().any(|(cmd, _)| cmd == "/claude-code"),
+        "expected /claude-code in suggestions: {suggestions:?}"
+    );
+    assert!(
+        suggestions.iter().any(|(cmd, _)| cmd == "/claude-desktop"),
+        "expected /claude-desktop in suggestions: {suggestions:?}"
+    );
+
+    // Local dispatcher must not swallow `/claude-code` or `/claude-desktop`
+    // before they reach the agent turn with the engine setup playbook.
+    for input in ["/claude-code", "/claude-desktop", "/claude-code restore"] {
+        let mut fresh = create_test_app();
+        assert!(
+            !super::commands_dispatch::dispatch_local_command(&mut fresh, input),
+            "{input} should pass through to the agent turn"
+        );
+        fresh.input = input.to_string();
+        fresh.cursor_pos = fresh.input.len();
+        fresh.submit_input();
+        assert!(
+            !fresh
+                .display_messages()
+                .iter()
+                .any(|m| m.content.contains("Unknown skill")),
+            "{input} must never trigger Unknown skill: {:?}",
+            fresh.display_messages()
+        );
+    }
+}

@@ -135,6 +135,10 @@ RayuCode is inventing a new form of customizability. One that doesn't limit you 
 
 <!-- Add self-dev demo thumbnail/video and fuller writeup here. -->
 
+## Code Signing
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for the signing scope, build provenance, and approval process.
+
 ## Other
 
 - [Token optimization](docs/HARNESS.md#token-optimization)

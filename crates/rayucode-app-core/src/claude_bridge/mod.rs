@@ -20,15 +20,20 @@ mod tests;
 // and the server-side bridge reach one definition of the token, health route,
 // and Desktop route slots through `crate::claude_bridge`.
 pub use rayucode_base::claude_bridge::{
-    DESKTOP_ROUTES, DesktopRoute, HEALTH_HEADER, HEALTH_PATH, code_base_url, desktop_base_url,
-    load_or_create_token, probe, token_path,
+    DEFAULT_DESKTOP_PORT, DESKTOP_PROFILE_ID, DESKTOP_PROFILE_NAME, DESKTOP_ROUTES, DesktopOs,
+    DesktopRoute, DesktopTargets, DesktopThirdParty, HEALTH_HEADER, HEALTH_PATH,
+    HEALTH_PRODUCT_HEADER, code_base_url, desktop_accepts_model_id, desktop_base_url,
+    desktop_targets_for, desktop_targets_use_bridge, is_windows_msix_claude_family,
+    load_or_create_token, local_app_data, loopback_port, probe, probe_for_product, strip_utf8_bom,
+    token_path,
 };
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -74,6 +79,11 @@ pub struct Bridge {
     token: String,
     /// Explicit Claude Desktop route overrides (`route id -> rayu model id`).
     desktop_routes: BTreeMap<String, String>,
+    /// Cached sticky Desktop slot assignments (`route id -> rayu model id`),
+    /// persisted to [`Self::desktop_slots_path`] when non-default slots change.
+    desktop_slots: Mutex<BTreeMap<String, String>>,
+    /// Persistence path for [`Self::desktop_slots`] (`Mode::Desktop` only).
+    desktop_slots_path: Option<PathBuf>,
     client: reqwest::Client,
     routed: AtomicU64,
 }
@@ -85,22 +95,39 @@ impl Bridge {
         token: String,
         desktop_routes: BTreeMap<String, String>,
     ) -> Result<Arc<Self>> {
-        let client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent(rayucode_provider_core::RAYU_USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
             .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(15))
+            .http2_keep_alive_while_idle(true)
+            .pool_idle_timeout(Duration::from_secs(90))
             // A 3xx from the gateway must reach the client as a 3xx: following
             // it could move the Bearer credential to a host we never vetted.
-            .redirect(reqwest::redirect::Policy::none())
-            // Localhost traffic must not leave through an HTTP proxy.
-            .no_proxy()
-            .build()
-            .context("build Claude bridge HTTP client")?;
+            .redirect(reqwest::redirect::Policy::none());
+        // Unit tests point the bridge at a mock localhost gateway and must not
+        // send loopback test traffic through an ambient developer HTTP_PROXY.
+        // Production traffic targets the external Rayu gateway and respects
+        // corporate/VPN proxy settings, matching `rayucode-provider-rayu-runtime`.
+        #[cfg(test)]
+        let builder = builder.no_proxy();
+        let client = builder.build().context("build Claude bridge HTTP client")?;
+        let desktop_slots_path = match mode {
+            Mode::Desktop => routes::sticky_routes_path(),
+            Mode::Code => None,
+        };
+        let initial_slots = match desktop_slots_path.as_deref() {
+            Some(path) => routes::load_sticky_routes(path),
+            None => BTreeMap::new(),
+        };
         Ok(Arc::new(Self {
             mode,
             port,
             token,
             desktop_routes,
+            desktop_slots: Mutex::new(initial_slots),
+            desktop_slots_path,
             client,
             routed: AtomicU64::new(0),
         }))
@@ -120,6 +147,22 @@ impl Bridge {
 
     fn desktop_routes(&self) -> &BTreeMap<String, String> {
         &self.desktop_routes
+    }
+
+    fn desktop_slots(&self) -> &Mutex<BTreeMap<String, String>> {
+        &self.desktop_slots
+    }
+
+    pub(super) fn sticky_slot_target(&self, slot: &str) -> Option<String> {
+        self.desktop_slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(slot)
+            .cloned()
+    }
+
+    fn desktop_slots_path(&self) -> Option<&Path> {
+        self.desktop_slots_path.as_deref()
     }
 
     fn client(&self) -> &reqwest::Client {

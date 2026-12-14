@@ -3,9 +3,11 @@
 
 use super::*;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 const BASE_URL: &str = "http://127.0.0.1:7645";
 const API_KEY: &str = "test-token";
+const BRIDGE_PORT: u16 = 7645;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -51,14 +53,20 @@ fn write(path: &Path, value: Value) {
 fn catalog() -> Vec<CatalogRow> {
     vec![
         CatalogRow {
-            id: "claude-sonnet-4-5".to_string(),
-            label: "Rayu Sonnet".to_string(),
+            id: "claude-sonnet-5".to_string(),
+            label: "DeepSeek Flash".to_string(),
             family_tier: "sonnet".to_string(),
             is_family_default: true,
         },
         CatalogRow {
-            id: "claude-haiku-4-5".to_string(),
-            label: "claude-haiku-4-5".to_string(),
+            id: "claude-fable-5".to_string(),
+            label: "GLM 5.4".to_string(),
+            family_tier: "fable".to_string(),
+            is_family_default: true,
+        },
+        CatalogRow {
+            id: "claude-haiku-5.5".to_string(),
+            label: "claude-haiku-5.5".to_string(),
             family_tier: String::new(),
             is_family_default: false,
         },
@@ -171,13 +179,28 @@ fn configure_writes_every_profile_key_and_deployment_mode() {
         profile["inferenceModels"],
         json!([
             {
-                "name": "claude-sonnet-4-5",
-                "labelOverride": "Rayu Sonnet",
+                "name": "claude-sonnet-5",
+                "labelOverride": "DeepSeek Flash",
                 "anthropicFamilyTier": "sonnet",
                 "isFamilyDefault": true
             },
-            { "name": "claude-haiku-4-5" }
+            {
+                "name": "claude-fable-5",
+                "labelOverride": "GLM 5.4",
+                "anthropicFamilyTier": "fable",
+                "isFamilyDefault": true
+            },
+            { "name": "claude-haiku-5.5" }
         ])
+    );
+    assert!(
+        profile["inferenceModels"]
+            .as_array()
+            .expect("models")
+            .iter()
+            .all(|entry| entry.get("behavesAs").is_none()),
+        "behavesAs must not be written: {}",
+        profile["inferenceModels"]
     );
 
     let meta = read(&third.meta);
@@ -546,4 +569,132 @@ fn non_object_json_is_rejected() {
         format!("{error:#}").contains("expected a JSON object"),
         "unexpected error: {error:#}"
     );
+}
+
+#[test]
+fn sync_models_replaces_only_the_model_list_of_a_rayu_profile() {
+    let f = fixture();
+    let targets = mac_targets(&f);
+    configure(&targets, BASE_URL, API_KEY, true, &catalog()[..1]).expect("configure");
+    let third = &targets.third_party[0];
+    let mut profile = read(&third.profile);
+    profile["userKey"] = json!("kept");
+    write(&third.profile, profile);
+
+    sync_models(&targets, BRIDGE_PORT, &catalog()).expect("sync");
+
+    let profile = read(&third.profile);
+    let names: Vec<&str> = profile["inferenceModels"]
+        .as_array()
+        .expect("models")
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        ["claude-sonnet-5", "claude-fable-5", "claude-haiku-5.5"]
+    );
+    assert_eq!(profile["userKey"], json!("kept"));
+    assert_eq!(profile["inferenceGatewayApiKey"], json!(API_KEY));
+    assert_eq!(profile["autoModeEnabled"], json!(true));
+}
+
+#[test]
+fn sync_models_leaves_restored_profiles_and_empty_catalogs_alone() {
+    let f = fixture();
+    let targets = mac_targets(&f);
+    let third = &targets.third_party[0];
+
+    // Never configured: nothing is created.
+    sync_models(&targets, BRIDGE_PORT, &catalog()).expect("sync");
+    assert!(!third.profile.exists());
+
+    configure(&targets, BASE_URL, API_KEY, true, &catalog()[..1]).expect("configure");
+    let before = std::fs::read(&third.profile).expect("profile");
+
+    // A failed catalog read must not wipe the pinned list.
+    sync_models(&targets, BRIDGE_PORT, &[]).expect("sync");
+    assert_eq!(std::fs::read(&third.profile).expect("profile"), before);
+
+    // Another bridge port is not ours.
+    sync_models(&targets, BRIDGE_PORT + 1, &catalog()).expect("sync");
+    assert_eq!(std::fs::read(&third.profile).expect("profile"), before);
+
+    // After restore the profile belongs to the user again.
+    restore(&targets).expect("restore");
+    let restored = std::fs::read(&third.profile).expect("profile");
+    sync_models(&targets, BRIDGE_PORT, &catalog()).expect("sync");
+    assert_eq!(std::fs::read(&third.profile).expect("profile"), restored);
+}
+
+#[test]
+fn windows_msix_package_cache_is_configured_synced_and_restored() {
+    let f = fixture();
+    let pkg = f.local.join("Packages").join("Claude_pzs8sxrjxfjjc");
+    std::fs::create_dir_all(&pkg).expect("msix package dir");
+
+    let targets = windows_targets(&f);
+    // Classic `%LOCALAPPDATA%` + MSIX `LocalCache\Local` + MSIX `LocalCache\Roaming`
+    assert_eq!(targets.normal_configs.len(), 3);
+    assert_eq!(targets.third_party.len(), 3);
+
+    configure(&targets, BASE_URL, API_KEY, true, &catalog()[..1]).expect("configure");
+    assert!(uses_bridge_at(&targets, BRIDGE_PORT));
+    assert!(is_configured(&targets, BASE_URL, true));
+
+    for idx in [1usize, 2] {
+        let msix_profile = &targets.third_party[idx].profile;
+        assert!(
+            msix_profile
+                .to_string_lossy()
+                .contains("Claude_pzs8sxrjxfjjc"),
+            "expected MSIX profile path: {}",
+            msix_profile.display()
+        );
+        assert_eq!(
+            read(msix_profile)["inferenceGatewayBaseUrl"],
+            json!(BASE_URL)
+        );
+    }
+
+    sync_models(&targets, BRIDGE_PORT, &catalog()).expect("sync");
+    for idx in [1usize, 2] {
+        assert_eq!(
+            read(&targets.third_party[idx].profile)["inferenceModels"]
+                .as_array()
+                .expect("models")
+                .len(),
+            3
+        );
+    }
+
+    restore(&targets).expect("restore");
+    assert!(!uses_bridge_at(&targets, BRIDGE_PORT));
+    for path in &targets.normal_configs {
+        assert_eq!(read(path)["deploymentMode"], json!("1p"));
+    }
+}
+
+#[test]
+fn utf8_bom_prefixed_existing_config_is_merged_and_written_without_bom() {
+    let f = fixture();
+    let targets = mac_targets(&f);
+    let normal = &targets.normal_configs[0];
+    std::fs::create_dir_all(normal.parent().unwrap()).expect("parent");
+    let bom_config = [
+        &[0xEF, 0xBB, 0xBF][..],
+        br#"{"mcpServers":{"demo":{"command":"echo"}}}"#,
+    ]
+    .concat();
+    std::fs::write(normal, bom_config).expect("write bom config");
+
+    configure(&targets, BASE_URL, API_KEY, true, &catalog()).expect("configure");
+    let raw = std::fs::read(normal).expect("read rewritten config");
+    assert!(
+        !raw.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "rewritten JSON must not carry a UTF-8 BOM"
+    );
+    let parsed = read(normal);
+    assert_eq!(parsed["deploymentMode"], json!("3p"));
+    assert_eq!(parsed["mcpServers"]["demo"]["command"], json!("echo"));
 }

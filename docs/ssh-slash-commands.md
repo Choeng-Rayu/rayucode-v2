@@ -58,6 +58,7 @@ A blocked command must not silently execute against the laptop.
 | `/help`, `/?`, `/commands` | UI | Help overlay and command topics describe the build, not proof of VM capability. |
 | `/model`, `/models` | Wire + UI | Server catalog picker and explicit model selection. `/model refresh` requests a fresh server catalog. |
 | `/telegram-bot`, `/disconnect-telegram`, `/telegram-remote-uninstall` | Blocked | Telegram bot linking, disconnection, and remote-uninstall controls stay local-only in SSH mode; connect to the host directly to manage Telegram for that machine. |
+| `/claude-code`, `/claude-desktop` | Prompt | Built-in AI setup workflows execute on the attached host daemon (injecting the setup playbook for Claude Code CLI or Claude Desktop on that host). |
 | `/refresh-model-list` | Wire | Refresh provider catalogs on the server. |
 | `/provider-test-coverage`, `/model-status` | Runtime | Read persisted verification evidence from the VM, not the laptop. |
 | `/agents`, `/subagent-model`, `/subagent` | Runtime | Session/global role policy and daemon-side swarm spawn. No local headed terminal is opened. |

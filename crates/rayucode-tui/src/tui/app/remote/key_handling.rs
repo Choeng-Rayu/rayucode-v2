@@ -2032,19 +2032,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
         }
 
         if trimmed.starts_with('/') {
-            if crate::tui::is_ssh_remote() {
-                // Known client commands must never fall through as an agent
-                // prompt. Unknown skills and absolute paths belong to the VM.
-                let token = trimmed.split_whitespace().next();
-                if (app_mod::registered_command_names().any(|name| Some(name) == token)
-                    || app_mod::commands_dispatch::ssh_presentation_command(trimmed))
-                    && app_mod::commands_dispatch::dispatch_local_command(app, trimmed)
-                {
-                    return Ok(());
-                }
-                return submit_prepared_remote_input(app, remote, prepared).await;
-            }
-            submit_remote_slash_input(app, remote, prepared).await?;
+            input_dispatch::submit_remote_slash_or_ssh_input(app, remote, prepared).await?;
             return Ok(());
         }
 

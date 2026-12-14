@@ -11,7 +11,7 @@ fn generic_credential_paths_for_provider(
             // RAYU_AUTH_CONFIG_DIR / RAYU_CONFIG_DIR), not the app config dir.
             let rayu_dir = crate::rayu::config_dir();
             vec![
-                rayu_dir.join("rayu-auth.json"),
+                crate::rayu::session_path(),
                 rayu_dir.join("rayu-apikey-state.json"),
             ]
         }

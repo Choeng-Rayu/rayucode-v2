@@ -436,111 +436,285 @@ jobs:
           & $pythonCmd scripts/verify_public_release.py --check-windows-pe "target/${{ matrix.target }}/release/rayu.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Sign Windows binary (optional Authenticode / Azure Trusted Signing)
+      - name: Stage unsigned Windows binary & licenses for x64 signing job
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "unsigned/${{ matrix.artifact }}" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/rayu.exe" "unsigned/${{ matrix.artifact }}/${{ matrix.artifact }}.exe" -Force
+          if (Test-Path "dist/licenses") {
+            Copy-Item "dist/licenses" "unsigned/${{ matrix.artifact }}/licenses" -Recurse -Force
+          }
+
+      - name: Upload unsigned Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-${{ matrix.artifact }}
+          path: unsigned/${{ matrix.artifact }}
+          retention-days: 1
+          if-no-files-found: error
+
+  sign-windows:
+    name: Sign & package Windows (x64 + ARM64)
+    needs: [prepare-release, build-windows]
+    if: needs.prepare-release.outputs.should_release == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    outputs:
+      signing_mode: ${{ steps.detect.outputs.signing_mode }}
+    steps:
+      - name: Checkout signing & packaging helpers
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag_sha }}
+          sparse-checkout: |
+            scripts/release_licenses.py
+            scripts/verify_public_release.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download unsigned Windows x64 and ARM64 builds
+        uses: actions/download-artifact@v4
+        with:
+          path: unsigned
+          pattern: unsigned-rayu-windows-*
+
+      - name: Stage raw unsigned Windows executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "sign-work" | Out-Null
+          foreach ($artifact in @("rayu-windows-x86_64", "rayu-windows-aarch64")) {
+            $src = "unsigned/unsigned-$artifact/$artifact.exe"
+            if (-not (Test-Path -LiteralPath $src)) {
+              throw "Missing unsigned Windows executable: $src"
+            }
+            Copy-Item -LiteralPath $src -Destination "sign-work/$artifact.exe" -Force
+          }
+
+      - name: Detect Windows Authenticode signing backend
+        id: detect
         shell: pwsh
         env:
+          WINDOWS_SIGNING_REQUIRED: ${{ vars.WINDOWS_SIGNING_REQUIRED }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.WINDOWS_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.WINDOWS_SIGNING_ACCOUNT || secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.WINDOWS_SIGNING_CERTIFICATE_PROFILE || secrets.AZURE_SIGNING_PROFILE }}
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $targetExe = (Resolve-Path "target/${{ matrix.target }}/release/rayu.exe").Path
-          $hasAzureSigning = (
+          $hasSignPath = (
+            -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -and
+            -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)
+          )
+          $hasAzureEndpoint = (
             -not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID) -and
             -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID) -and
-            -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET) -and
             -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ENDPOINT) -and
             -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ACCOUNT) -and
             -not [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_PROFILE)
           )
-          $hasPfxSigning = (
+          $hasAzureOidc = $hasAzureEndpoint -and -not [string]::IsNullOrWhiteSpace($env:AZURE_SUBSCRIPTION_ID) -and [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET)
+          $hasAzureSecret = $hasAzureEndpoint -and -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET)
+          $hasPfx = (
             -not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK) -and
             -not [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD)
           )
 
-          if ($hasAzureSigning) {
-            Write-Host "Signing $targetExe with Azure Trusted Signing..."
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
-            Install-Module -Name TrustedSigning -MinimumVersion 0.5.0 -Force -Repository PSGallery -Scope CurrentUser
-            Invoke-TrustedSigning `
-              -Endpoint $env:AZURE_SIGNING_ENDPOINT `
-              -CodeSigningAccountName $env:AZURE_SIGNING_ACCOUNT `
-              -CertificateProfileName $env:AZURE_SIGNING_PROFILE `
-              -Files $targetExe `
-              -FileDigest SHA256 `
-              -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
-              -TimestampDigest SHA256 `
-              -ErrorAction Stop
-          } elseif ($hasPfxSigning) {
-            Write-Host "Signing $targetExe with Authenticode PFX certificate..."
-            $archOrder = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { @('arm64', 'x64', 'x86') } else { @('x64', 'arm64', 'x86') }
-            $signtool = $null
-            foreach ($archDir in $archOrder) {
-              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\$archDir\signtool.exe" -ErrorAction SilentlyContinue |
-                Sort-Object FullName -Descending | Select-Object -First 1
-              if ($signtool) { break }
-            }
-            if (-not $signtool) { throw "signtool.exe not found in Windows Kits" }
-            $pfxPath = Join-Path $env:RUNNER_TEMP "rayu-win-signing.pfx"
-            try {
-              $cscRaw = $env:WIN_CSC_LINK.Trim()
-              $isLocalFile = $false
-              if ($cscRaw.Length -lt 260 -and -not ($cscRaw -match '[\r\n]')) {
-                try { $isLocalFile = Test-Path -LiteralPath $cscRaw -PathType Leaf } catch { $isLocalFile = $false }
-              }
-              if ($isLocalFile) {
-                Copy-Item -LiteralPath $cscRaw -Destination $pfxPath -Force
-              } else {
-                $b64 = $cscRaw -replace '^data:[^,]+,', '' -replace '\s+', ''
-                [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($b64))
-              }
-              & $signtool.FullName sign /f $pfxPath /p $env:WIN_CSC_KEY_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $targetExe
-              if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
-            } finally {
-              Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
-            }
+          if ($hasSignPath) {
+            $mode = "signpath"
+          } elseif ($hasAzureOidc) {
+            $mode = "azure-oidc"
+          } elseif ($hasAzureSecret) {
+            $mode = "azure-secret"
+          } elseif ($hasPfx) {
+            $mode = "pfx"
           } else {
-            Write-Host "Windows code signing credentials not configured; shipping unsigned binary."
-            return
+            $mode = "unsigned"
           }
 
-          $sig = Get-AuthenticodeSignature -LiteralPath $targetExe
-          Write-Host "Authenticode signature status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
-          if ($sig.Status -ne 'Valid') {
-            throw "Signed Windows binary failed Authenticode verification: $($sig.Status) ($($sig.StatusMessage))"
+          Write-Host "Windows code signing mode: $mode"
+          if ($mode -eq "unsigned" -and $env:WINDOWS_SIGNING_REQUIRED -eq "true") {
+            throw "WINDOWS_SIGNING_REQUIRED=true, but no Windows signing credentials (SignPath Foundation, Azure Artifact Signing, or WIN_CSC_LINK) are configured."
           }
+          "signing_mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Package Windows .exe and .tar.gz
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/rayu.exe" "dist/${{ matrix.artifact }}.exe" -Force
-          tar czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}.exe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((Test-Path "scripts/release_licenses.py") -and (Test-Path "dist/licenses")) {
-            $pythonCmd = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
-            & $pythonCmd scripts/release_licenses.py attach "dist/${{ matrix.artifact }}.tar.gz" "dist/licenses"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: Upload Windows release artifacts
+      - name: Upload unsigned Windows bundle for SignPath Foundation
+        if: steps.detect.outputs.signing_mode == 'signpath'
+        id: upload-signpath
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: rayucode-v2-windows-unsigned
+          path: sign-work/*.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign Windows x64 and ARM64 binaries with SignPath Foundation ($0 OSS)
+        if: steps.detect.outputs.signing_mode == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID || secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'rayucode-v2' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'default' }}
+          github-artifact-id: ${{ steps.upload-signpath.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: "1800"
+          output-artifact-directory: signpath-out
+
+      - name: Stage SignPath-signed Windows binaries
+        if: steps.detect.outputs.signing_mode == 'signpath'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($artifact in @("rayu-windows-x86_64", "rayu-windows-aarch64")) {
+            $found = Get-ChildItem -Path "signpath-out" -Filter "$artifact.exe" -File -Recurse | Select-Object -First 1
+            if (-not $found) {
+              throw "SignPath output directory 'signpath-out' is missing signed binary $artifact.exe"
+            }
+            Copy-Item -LiteralPath $found.FullName -Destination "sign-work/$artifact.exe" -Force
+          }
+
+      - name: Authenticate to Azure via GitHub OIDC
+        if: steps.detect.outputs.signing_mode == 'azure-oidc'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign Windows x64 and ARM64 binaries with Azure Artifact Signing (OIDC)
+        if: steps.detect.outputs.signing_mode == 'azure-oidc'
+        uses: Azure/artifact-signing-action@v2.0.0
+        with:
+          endpoint: ${{ vars.WINDOWS_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.WINDOWS_SIGNING_ACCOUNT || secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.WINDOWS_SIGNING_CERTIFICATE_PROFILE || secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\sign-work
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign Windows x64 and ARM64 binaries with Azure Artifact Signing (client secret)
+        if: steps.detect.outputs.signing_mode == 'azure-secret'
+        uses: Azure/artifact-signing-action@v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.WINDOWS_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.WINDOWS_SIGNING_ACCOUNT || secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.WINDOWS_SIGNING_CERTIFICATE_PROFILE || secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\sign-work
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign Windows x64 and ARM64 binaries with legacy Authenticode PFX
+        if: steps.detect.outputs.signing_mode == 'pfx'
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found in Windows Kits" }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "rayu-win-signing.pfx"
+          try {
+            $cscRaw = $env:WIN_CSC_LINK.Trim()
+            $isLocalFile = $false
+            if ($cscRaw.Length -lt 260 -and -not ($cscRaw -match '[\r\n]')) {
+              try { $isLocalFile = Test-Path -LiteralPath $cscRaw -PathType Leaf } catch { $isLocalFile = $false }
+            }
+            if ($isLocalFile) {
+              Copy-Item -LiteralPath $cscRaw -Destination $pfxPath -Force
+            } else {
+              $b64 = $cscRaw -replace '^data:[^,]+,', '' -replace '\s+', ''
+              [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($b64))
+            }
+            foreach ($artifact in @("rayu-windows-x86_64", "rayu-windows-aarch64")) {
+              $targetExe = (Resolve-Path "sign-work/$artifact.exe").Path
+              & $signtool.FullName sign /f $pfxPath /p $env:WIN_CSC_KEY_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $targetExe
+              if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $artifact.exe with exit code $LASTEXITCODE" }
+            }
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify Authenticode signatures and package Windows .exe and .tar.gz
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.detect.outputs.signing_mode }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pythonCmd = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
+          foreach ($artifact in @("rayu-windows-x86_64", "rayu-windows-aarch64")) {
+            $exePath = (Resolve-Path "sign-work/$artifact.exe").Path
+            if ($env:SIGNING_MODE -ne "unsigned") {
+              $sig = Get-AuthenticodeSignature -LiteralPath $exePath
+              Write-Host "[$artifact] Authenticode status: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject) | Timestamp: $($sig.TimeStamperCertificate.Subject)"
+              if ($sig.Status -ne 'Valid') {
+                throw "Signed $artifact.exe failed Authenticode verification: $($sig.Status) ($($sig.StatusMessage))"
+              }
+              if (-not $sig.TimeStamperCertificate) {
+                throw "Signed $artifact.exe is missing an RFC 3161 timestamp signature"
+              }
+              & $pythonCmd scripts/verify_public_release.py --check-windows-pe $exePath --require-signed
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              Write-Host "[$artifact] Shipping unsigned Windows binary (SIGNING_MODE=unsigned)."
+              & $pythonCmd scripts/verify_public_release.py --check-windows-pe $exePath
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+
+            $outDir = "dist/$artifact"
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            Copy-Item -LiteralPath $exePath -Destination "$outDir/$artifact.exe" -Force
+            tar czf "$outDir/$artifact.tar.gz" -C $outDir "$artifact.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $licenseDir = "unsigned/unsigned-$artifact/licenses"
+            if ((Test-Path "scripts/release_licenses.py") -and (Test-Path $licenseDir)) {
+              & $pythonCmd scripts/release_licenses.py attach "$outDir/$artifact.tar.gz" $licenseDir
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
+      - name: Upload Windows x64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rayu-windows-x86_64
           path: |
-            dist/${{ matrix.artifact }}.exe
-            dist/${{ matrix.artifact }}.tar.gz
+            dist/rayu-windows-x86_64/rayu-windows-x86_64.exe
+            dist/rayu-windows-x86_64/rayu-windows-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Windows ARM64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rayu-windows-aarch64
+          path: |
+            dist/rayu-windows-aarch64/rayu-windows-aarch64.exe
+            dist/rayu-windows-aarch64/rayu-windows-aarch64.tar.gz
           if-no-files-found: error
 
   publish-public-release:
     name: Publish GitHub Release & checksums
-    needs: [prepare-release, build-unix, build-windows]
+    needs: [prepare-release, build-unix, sign-windows]
     if: needs.prepare-release.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -551,6 +725,7 @@ jobs:
       PREV_TAG: ${{ needs.prepare-release.outputs.prev_tag }}
       TAG_SHA: ${{ needs.prepare-release.outputs.tag_sha }}
       CREATE_TAG: ${{ needs.prepare-release.outputs.create_tag }}
+      WINDOWS_SIGNING_MODE: ${{ needs.sign-windows.outputs.signing_mode }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -650,6 +825,31 @@ jobs:
             git commit -m "Release metadata ${RELEASE_TAG}"
             git push origin HEAD:refs/heads/release-metadata
           fi
+
+      - name: Append verified Windows signing status to release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo ""
+            echo "## Windows Code Signing"
+            case "${WINDOWS_SIGNING_MODE:-unsigned}" in
+              signpath)
+                echo "Windows executables (\`rayu-windows-x86_64.exe\`, \`rayu-windows-aarch64.exe\`) are Authenticode-signed and RFC 3161 timestamped (\`Get-AuthenticodeSignature\` verified \`Valid\`)."
+                echo ""
+                echo "Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org)."
+                ;;
+              azure-oidc|azure-secret|pfx)
+                echo "Windows executables (\`rayu-windows-x86_64.exe\`, \`rayu-windows-aarch64.exe\`) are Authenticode-signed and RFC 3161 timestamped (\`Get-AuthenticodeSignature\` verified \`Valid\`)."
+                ;;
+              *)
+                echo "Windows executables in this release are **unsigned**. On Windows 11 PCs with Smart App Control enabled, you can build locally from source with:"
+                echo "\`\`\`powershell"
+                echo "& ([scriptblock]::Create((irm https://rayucode.com/install.ps1))) -BuildFromSource"
+                echo "\`\`\`"
+                ;;
+            esac
+          } >> notes/release_notes.md
 
       - name: Create or update public GitHub Release with all assets
         shell: bash

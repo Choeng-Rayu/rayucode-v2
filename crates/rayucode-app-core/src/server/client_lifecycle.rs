@@ -2159,7 +2159,7 @@ pub(super) async fn handle_client(
                         &client_session_id,
                         &client_connection_id,
                         ServerEvent::PeerUserMessage {
-                            content: peer_content,
+                            content: crate::message::redact_secrets(&peer_content),
                             product: (!is_telegram_turn)
                                 .then(|| client_product.as_str().to_string()),
                         },

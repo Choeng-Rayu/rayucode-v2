@@ -73,6 +73,7 @@ pub fn redact_secrets(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
 
     if !text.contains("sk-")
+        && !text.contains("rayu_sk_")
         && !text.contains("ghp_")
         && !text.contains("github_pat_")
         && !text.contains("AIza")
@@ -105,6 +106,7 @@ pub fn redact_secrets(text: &str) -> String {
         compile_static_regexes(&[
             r"sk-ant-(?:oat|ort)01-[A-Za-z0-9_-]{20,}",
             r"sk-or-v1-[A-Za-z0-9_-]{20,}",
+            r"rayu_sk_(?:live|test)_[A-Za-z0-9_-]{8,}",
             r"ghp_[A-Za-z0-9]{20,}",
             r"github_pat_[A-Za-z0-9_]{20,}",
             r"ya29\.[A-Za-z0-9._-]{20,}",
@@ -119,6 +121,7 @@ pub fn redact_secrets(text: &str) -> String {
 
     let assignment_patterns = ASSIGNMENT_PATTERNS.get_or_init(|| {
         compile_static_regexes(&[
+            r"(?m)^\s*(RAYU_API_KEY\s*=\s*)[^\r\n]+",
             r"(?m)^\s*(OPENROUTER_API_KEY\s*=\s*)[^\r\n]+",
             r"(?m)^\s*(CONIFER_API_KEY\s*=\s*)[^\r\n]+",
             r"(?m)^\s*(OPENCODE_API_KEY\s*=\s*)[^\r\n]+",
@@ -160,6 +163,7 @@ pub fn redact_secrets(text: &str) -> String {
 
     let mut redacted = text.to_string();
     let mut redacted_keys: HashSet<String> = [
+        "RAYU_API_KEY",
         "OPENROUTER_API_KEY",
         "CONIFER_API_KEY",
         "OPENCODE_API_KEY",

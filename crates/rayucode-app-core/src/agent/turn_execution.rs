@@ -1482,11 +1482,10 @@ impl Agent {
                 continue;
             }
 
-            // Check for skill invocation. Resolve against the registry (not
-            // the bare tokenizer) so a `SKILL.md` `name:` field containing
-            // spaces, e.g. "My Custom Skill", can still be matched: the
-            // bare parse always stops at the first whitespace.
-            if let Some(invocation) = skills.resolve_invocation(input) {
+            // Built-in `/claude-code` & `/claude-desktop` run directly as turns.
+            if crate::claude_setup::parse_builtin_claude_command(input).is_none()
+                && let Some(invocation) = skills.resolve_invocation(input)
+            {
                 if let Some(skill) = skills.get(invocation.name) {
                     println!("Activating skill: {}", skill.name);
                     println!("{}\n", skill.description);

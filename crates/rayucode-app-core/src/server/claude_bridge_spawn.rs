@@ -1,4 +1,4 @@
-use super::{Server, ServerRuntime, lifecycle};
+use super::{Server, ServerRuntime, lifecycle, product_isolation};
 use std::sync::Arc;
 
 impl Server {
@@ -18,18 +18,12 @@ impl Server {
         if !config.enabled {
             return;
         }
-        // Unit/startup tests build real servers; they must never grab the fixed
-        // 7644/7645 ports. An explicit override (used by the bridge's own tests)
-        // opts back in on port 0, which binds an ephemeral port.
-        if cfg!(test) && self.claude_bridge_config_override.is_none() {
-            return;
-        }
-        // An isolated daemon (`RAYU_TEMP_SERVER`, used by every e2e/one-shot
-        // server) is not the user's long-lived daemon: it must not take the
-        // shared bridge ports away from it.
-        if self.claude_bridge_config_override.is_none()
-            && lifecycle::temporary_server_policy_from_env().is_some()
-        {
+        if !product_isolation::should_spawn_claude_bridge(
+            self.claude_bridge_config_override.is_some(),
+            cfg!(test),
+            lifecycle::temporary_server_policy_from_env().is_some(),
+            rayucode_core::product::Product::current(),
+        ) {
             return;
         }
 

@@ -72,13 +72,18 @@ pub(crate) fn load_from_path(path: &Path) -> Vec<String> {
     deduped
 }
 
+fn contains_secret(text: &str) -> bool {
+    crate::message::redact_secrets(text) != text
+}
+
 /// Append one prompt to the history file, compacting when the append-only
 /// file grows past [`COMPACT_THRESHOLD_LINES`]. Appends (rather than
 /// rewriting) so concurrent rayu processes do not clobber each other;
-/// dedupe happens at load and compaction time.
+/// dedupe happens at load and compaction time. Prompts containing recognized
+/// secrets (e.g. pasted `rayu_sk_live_...` API keys) are never persisted.
 pub(crate) fn append_to_path(path: &Path, text: &str) {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_RECORDED_PROMPT_LEN {
+    if trimmed.is_empty() || trimmed.len() > MAX_RECORDED_PROMPT_LEN || contains_secret(trimmed) {
         return;
     }
     if let Some(parent) = path.parent()
@@ -204,7 +209,7 @@ impl App {
                 .iter()
                 .filter(|message| message.role == "user")
                 .map(|message| message.content.trim().to_string())
-                .filter(|content| !content.is_empty()),
+                .filter(|content| !content.is_empty() && !contains_secret(content)),
         );
         dedupe_keep_last(combined)
     }
@@ -212,8 +217,8 @@ impl App {
     /// Record a submitted prompt into the persistent history. Only new
     /// content is stored: resubmitting an existing prompt moves it to the
     /// most-recent slot instead of adding a duplicate. No-op for empty/huge
-    /// prompts and while a login/account/ssh input interception is pending
-    /// (those inputs can contain secrets).
+    /// prompts, prompts containing secrets (e.g. pasted API keys), and while
+    /// a login/account/ssh input interception is pending.
     pub(super) fn record_prompt_history(&mut self, text: &str) {
         if self.pending_login.is_some()
             || self.pending_account_input.is_some()
@@ -222,7 +227,8 @@ impl App {
             return;
         }
         let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_RECORDED_PROMPT_LEN {
+        if trimmed.is_empty() || trimmed.len() > MAX_RECORDED_PROMPT_LEN || contains_secret(trimmed)
+        {
             return;
         }
         // Slash commands and input-line shell commands are not conversational
@@ -396,5 +402,24 @@ impl App {
                 .collect(),
             selected: state.selected,
         })
+    }
+}
+
+#[cfg(test)]
+mod secret_guard_tests {
+    use super::*;
+
+    #[test]
+    fn append_to_path_never_persists_rayu_api_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("prompt-history.jsonl");
+        let secret = concat!("rayu_sk_live_", "0123456789abcdefABCDEF");
+
+        append_to_path(&path, "normal prompt");
+        append_to_path(&path, secret);
+        append_to_path(&path, &format!("RAYU_API_KEY={secret}"));
+
+        let loaded = load_from_path(&path);
+        assert_eq!(loaded, vec!["normal prompt".to_string()]);
     }
 }

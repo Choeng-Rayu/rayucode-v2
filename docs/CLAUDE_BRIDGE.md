@@ -1,7 +1,7 @@
 # Claude Code & Claude Desktop bridge
 
 > **Status:** Implemented (CLI/TUI engine)
-> **Updated:** 2026-12-11
+> **Updated:** 2026-12-13
 >
 > Claude Code runs on Linux, macOS, and Windows. Claude Desktop's
 > third-party-gateway profile is only read by the macOS and Windows builds;
@@ -20,8 +20,10 @@ they just believe they are talking to Anthropic.
 
 | Command | What it does |
 | --- | --- |
+| `/claude-code [restore \| <model>]` | Built-in AI setup command available across **CLI/TUI**, **Desktop App**, and **VS Code Extension**. Configures Claude Code permanently against `https://gateway.rayucode.com/anthropic` using a `RAYU_API_KEY` (zero local proxy; asks whether to paste the key into the current Rayu prompt bar or directly into `~/.claude/settings.json`), launches the local bridge, or restores Anthropic defaults. |
+| `/claude-desktop [restore]` | Built-in AI setup command available across **CLI/TUI**, **Desktop App**, and **VS Code Extension**. Separately configures **Claude Desktop** either via the fixed 5-slot local bridge (full Rayu catalog) or permanently against `https://gateway.rayucode.com/anthropic` (Claude-named models only), or restores first-party mode. |
 | `rayu --claude-code [-m <model>] [-- ARGS...]` | Start the daemon if needed, pick a Rayu model, exec `claude` with the Rayu bridge as its Anthropic endpoint. `ARGS` are passed to `claude` verbatim. |
-| `rayu --claude-app` | Write Claude Desktop's managed third-party profile to point at the Rayu bridge, then open or (after confirmation) restart the app. macOS/Windows only. |
+| `rayu --claude-app` | Write Claude Desktop's managed third-party profile to point at the Rayu bridge (supporting classic Squirrel/Programs installs, Windows MSIX / Microsoft Store packages, and macOS Spotlight lookup), then open or (after confirmation) restart the app. macOS/Windows only. |
 | `rayu --claude-app-restore` | Undo the profile written by `--claude-app` and reopen Claude Desktop. |
 
 `-y`/`--yes` answers the confirmations (install Claude Code, restart Claude
@@ -149,9 +151,30 @@ Two listeners, both bound to `127.0.0.1` only:
 - **Code** on `port` — used by `--claude-code`; `/v1/models` advertises Rayu model
   ids.
 - **Desktop** on `desktop_port` — used by `--claude-app`; `/v1/models` advertises
-  Claude Desktop's five fixed route ids (`claude-fable-5`, `claude-opus-5`,
-  `claude-sonnet-5`, `claude-haiku-4-5-20251001`, `claude-sonnet-4-6`), each mapped
-  to a Rayu model and labelled with the Rayu name.
+  up to five fixed Claude Desktop route slots (`claude-sonnet-5`,
+  `claude-fable-5`, `claude-opus-5`, `claude-haiku-4-5-20251001`,
+  `claude-sonnet-4-6`), each mapped dynamically to a usable Rayu model and
+  labelled with the Rayu name (`rayu_model` names the target), followed by
+  usable Rayu models whose own ids contain `claude`. Non-Claude raw ids are not
+  listed. Requests for a slot id are rewritten to its mapped Rayu target;
+  Claude-named Rayu ids pass through unchanged.
+
+### Daemon keepalive & runtime upgrades
+
+Neither Claude Code nor Claude Desktop holds a Rayu RPC client connection
+(`client_count == 0`), so the shared CLI daemon stays available while its
+loopback Claude bridge listeners are serving:
+
+- **Listener keepalive:** `Server::spawn_claude_bridge` passes an `Arc<()>`
+  handle to each bound loopback bridge listener; while at least one listener is
+  serving on the shared CLI daemon, the 5-minute idle monitor defers shutdown.
+- **Active-stream upgrade protection:** forwarded `/v1/messages` and
+  `/v1/messages/count_tokens` requests acquire a `runtime_activity` reservation
+  for the full lifetime of the streaming response body so Desktop and VS Code
+  idle runtime upgrades defer until in-flight Claude responses complete.
+- **Product isolation:** only the shared CLI daemon (`Product::Cli`) binds
+  ports `7644` / `7645` and runs Desktop profile sync; product-isolated daemons
+  (`RAYU_PRODUCT=vscode|desktop`) stay off the shared bridge ports.
 
 ### Routes
 
@@ -197,9 +220,11 @@ that authorizes a request:
   verbatim. `x-claude-code-session-id` is mapped onto `x-rayu-session-id`.
 - **Code mode leaves the body byte-identical** unless the model is written with a
   `rayu:` prefix, in which case only the `model` field is rewritten. **Desktop
-  mode rewrites only the `model` field**, because Desktop sends fixed route ids;
-  `system`, `messages`, and every `cache_control` breakpoint are preserved.
-- The response is **streamed** back chunk by chunk (SSE pings and early tokens are
+  mode rewrites only the `model` field** on the five fixed route slots (and
+  passes Claude-named Rayu ids through unchanged); `system`, `messages`, and
+  every `cache_control` breakpoint are preserved.
+- The response (including gateway errors such as context-length errors) is
+  **streamed** back chunk by chunk verbatim (SSE pings and early tokens are
   never buffered), and redirects are **not** followed or relayed-to: a 3xx reaches
   Claude as a 3xx, so the Bearer credential can never move to a host we did not
   vet.
@@ -225,7 +250,8 @@ never by editing its inference settings in place:
   `configLibrary/00000000-0000-4000-8000-0000000072a4.json` named `Rayu`, with
   `inferenceProvider = "gateway"`, `inferenceGatewayBaseUrl =
   http://127.0.0.1:<desktop_port>`, `inferenceGatewayAuthScheme = "bearer"`, the
-  bridge token as `inferenceGatewayApiKey`, and the model rows from `/v1/models`.
+  bridge token as `inferenceGatewayApiKey`, and `inferenceModels` built from
+  `/v1/models`.
 - `configLibrary/_meta.json` names the managed profile as `appliedId`, and every
   Claude config tree gets `deploymentMode = "3p"`.
 - `--claude-app-restore` removes exactly those keys and the managed profile entry,
@@ -236,11 +262,75 @@ Because Claude rewrites its settings while shutting down, the profile is reappli
 after a confirmed quit and before the app is reopened; that reapply is skipped
 when the app was merely started.
 
+### Model list
+
+Claude Desktop validates every `inferenceModels` entry's route id as an
+Anthropic model (`isLikelyAnthropicModelId`) and rejects non-Anthropic vendor
+names (DeepSeek, MiniMax, GLM, GPT, Kimi, Mistral, Qwen, ...) with *"Doesn't
+look like an Anthropic model"* — even when `behavesAs` is set. `behavesAs` does
+not bypass that check, so Rayu follows Ollama's fixed-slot pattern instead and
+writes no `behavesAs`:
+
+- **Five fixed slots (max 5 non-Claude models):**
+  1. Explicit `[claude_bridge].desktop_routes` overrides apply first (valid slot
+     keys pointing to usable catalog ids; invalid keys or unavailable targets
+     are ignored).
+  2. `claude-sonnet-5` (listed first, tier `sonnet`, family default) takes the
+     account's live default model when free and usable. Desktop starts on the
+     first entry and Auto mode's built-in check calls `claude-sonnet-5`.
+  3. The remaining free slots (`claude-fable-5`, `claude-opus-5`,
+     `claude-haiku-4-5-20251001`, `claude-sonnet-4-6`, and `claude-sonnet-5` if
+     there is no default model) are filled dynamically in Rayu catalog order
+     from usable non-Claude models. Each slot carries the Rayu model's display
+     name as `labelOverride`.
+  4. Any additional non-Claude models beyond the five slots are omitted from
+     Desktop's list. To pick a different non-Claude model, pin it to a slot with
+     `[claude_bridge].desktop_routes` in `config.toml` and restart the daemon.
+- **Claude-named passthrough:** usable Rayu models whose ids contain `claude`
+  (for example `claude-sonnet-5.5` or `us.anthropic.claude-sonnet-4-6`) pass
+  Desktop's validator on their own. They are listed after the five slots under
+  their real ids (with `labelOverride` when the label differs from the id and no
+  tier), and never consume a slot automatically.
+- **Sticky slot persistence:** to stop a gateway catalog reorder from silently
+  routing an active Desktop chat to a different model during the profile-sync
+  and config-recheck window, the Desktop bridge persists non-default slot
+  assignments in `<rayu-config-dir>/claude-desktop-routes.json` (written
+  atomically only when assignments change). A saved slot stays pinned while its
+  target remains a usable non-Claude model and automatically refills in catalog
+  order if that model disappears. `claude-sonnet-5` always follows the live
+  account default (or an explicit override), never the saved file. Because slots
+  are sticky once full, a brand-new non-Claude gateway model takes a slot only
+  when a slotted model disappears or via `[claude_bridge].desktop_routes`; new
+  Claude-named models appear automatically.
+- **Trade-offs:**
+  - **Tier aliases:** `claude-opus-5` and `claude-haiku-4-5-20251001` are filled
+    in catalog order rather than from `subagentTiers`, so a Desktop sub-agent
+    asking for the `opus` or `haiku` tier gets whichever Rayu model occupies
+    that slot (or whichever model you pinned via `desktop_routes`).
+  - **Context window:** Desktop assumes the slot's Claude context window (for
+    example 1M on Opus/Sonnet 5). A slotted Rayu model with a smaller window
+    relies on the gateway's context-length error reaching Desktop unchanged so
+    Desktop can compact; the bridge streams gateway errors verbatim.
+
+The daemon keeps this list current: about 30 s after `rayu serve` starts and then
+every 5 minutes (the catalog TTL) it rereads the Desktop `/v1/models` and replaces
+only `inferenceModels` in the managed profile. It does nothing when the profile no
+longer routes Desktop through this bridge (for example after
+`--claude-app-restore`), when the catalog read fails or is empty, or on Linux.
+Claude Desktop rechecks its configuration every `configRecheckIntervalMinutes`
+(default 10), so updates appear without re-running `rayu --claude-app`; a change
+Desktop decides needs a relaunch is applied when it next restarts.
+
 ## See also
 
 - `docs/ECOSYSTEM.md` — how the CLI/TUI, Desktop, and VS Code share one daemon.
 - `crates/rayucode-provider-rayu-runtime/src/catalog.rs` — the shared catalog and
   `bridge_catalog`.
+- `crates/rayucode-base/src/claude_setup.rs` — single-source-of-truth `/claude-code`
+  and `/claude-desktop` AI setup command playbooks and parser.
+- `crates/rayucode-base/src/claude_bridge/desktop_targets.rs` — shared cross-OS
+  Claude Desktop profile paths (including Windows MSIX `LocalCache` trees).
 - `crates/rayucode-app-core/src/claude_bridge/` — the listeners, routes, and
   forwarder.
-- `src/cli/claude_launch/` — the launch flows and the Desktop profile writer.
+- `src/cli/claude_launch/` — the launch flows, Windows MSIX/macOS Desktop
+  detection, and the Desktop profile writer.

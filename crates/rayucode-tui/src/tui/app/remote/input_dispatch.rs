@@ -142,14 +142,15 @@ pub(in crate::tui::app) fn restore_pending_startup_prompt_echo(app: &mut App) {
     let Some(prompt) = app.pending_startup_prompt_echo.take() else {
         return;
     };
+    let visible = crate::message::redact_secrets(&prompt);
     let already_visible = app
         .display_messages()
         .iter()
         .rev()
         .find(|message| message.role == "user")
-        .is_some_and(|message| message.content == prompt);
+        .is_some_and(|message| message.content == visible);
     if !already_visible {
-        app.push_display_message(DisplayMessage::user(prompt));
+        app.push_display_message(DisplayMessage::user(visible));
     }
 }
 
@@ -198,12 +199,15 @@ pub(in crate::tui::app) async fn submit_prepared_remote_input(
     app.clear_pending_fallback_offer();
     let raw_input_for_restore = prepared.raw_input.clone();
     let images_for_restore = prepared.images.clone();
+    let display_content = crate::message::redact_secrets(&prepared.raw_input);
     // Remember the typed prompt so we can restore it to the input box if this turn
-    // fails (e.g. "token refresh needed"), instead of dropping it.
-    app.last_submitted_input = Some(prepared.raw_input.clone());
+    // fails (e.g. "token refresh needed"), instead of dropping it—but never cache
+    // prompts carrying recognized secrets (e.g. pasted `rayu_sk_live_...` keys).
+    app.last_submitted_input =
+        (display_content == prepared.raw_input).then_some(prepared.raw_input);
     app.push_display_message(DisplayMessage {
         role: "user".to_string(),
-        content: prepared.raw_input,
+        content: display_content,
         tool_calls: vec![],
         duration_secs: None,
         title: None,
@@ -243,6 +247,36 @@ pub(in crate::tui::app) async fn submit_prepared_remote_input(
     Ok(())
 }
 
+/// Handle a leading-`/` submission from Enter in both SSH-remote and normal
+/// daemon modes. Built-in AI setup commands (`/claude-code`, `/claude-desktop`)
+/// always route directly as remote turns so the daemon injects their playbooks
+/// on both local-daemon and SSH-remote hosts.
+pub(in crate::tui::app) async fn submit_remote_slash_or_ssh_input(
+    app: &mut App,
+    remote: &mut RemoteConnection,
+    prepared: input::PreparedInput,
+) -> Result<()> {
+    // Route both `/claude-code` and escaped `" /claude-code"` straight to the
+    // daemon turn path so escaped forms never hang in local `pending_turn` or
+    // trigger an SSH local-command block; the engine only injects the playbook
+    // when there is no leading escape whitespace.
+    if crate::claude_setup::parse_builtin_claude_command(prepared.raw_input.trim()).is_some() {
+        return submit_prepared_remote_input(app, remote, prepared).await;
+    }
+    if crate::tui::is_ssh_remote() {
+        let trimmed = prepared.raw_input.trim();
+        let token = trimmed.split_whitespace().next();
+        if (app_mod::registered_command_names().any(|name| Some(name) == token)
+            || app_mod::commands_dispatch::ssh_presentation_command(trimmed))
+            && app_mod::commands_dispatch::dispatch_local_command(app, trimmed)
+        {
+            return Ok(());
+        }
+        return submit_prepared_remote_input(app, remote, prepared).await;
+    }
+    submit_remote_slash_input(app, remote, prepared).await
+}
+
 /// Route a slash input through the remote client instead of the local
 /// `submit_input` path. Built-in slash commands still belong to the client,
 /// but a skill invocation with a trailing prompt must become a remote turn.
@@ -275,6 +309,13 @@ pub(in crate::tui::app) async fn submit_remote_slash_input(
     // allowed through explicitly.
     // Resolve registered multi-word skill names before falling back to the
     // existing single-token command handling.
+    // Built-in AI setup workflows (`/claude-code`, `/claude-desktop`) always
+    // run as a remote turn so the daemon injects their setup playbook even when
+    // invoked bare without trailing arguments.
+    if crate::claude_setup::parse_builtin_claude_command(raw_input.trim()).is_some() {
+        return submit_prepared_remote_input(app, remote, prepared).await;
+    }
+
     let snapshot = app.current_skills_snapshot();
     let trimmed = raw_input.trim();
     let is_command_shaped = trimmed == "/?"
@@ -516,7 +557,7 @@ async fn submit_remote_transcript_input(
             let prepared = input::take_prepared_input(app);
             app.push_display_message(DisplayMessage {
                 role: "user".to_string(),
-                content: prepared.raw_input,
+                content: crate::message::redact_secrets(&prepared.raw_input),
                 tool_calls: vec![],
                 duration_secs: None,
                 title: None,
@@ -968,6 +1009,11 @@ mod ssh_slash_tests {
                 "/improve-custom-skill",
                 "/plan-custom-skill",
                 "/refactor-custom-skill",
+                "/claude-code",
+                "/claude-code restore",
+                " /claude-code",
+                "/claude-desktop",
+                " /claude-desktop",
             ] {
                 submit_remote_slash_input(
                     &mut app,
@@ -986,6 +1032,40 @@ mod ssh_slash_tests {
                 );
                 assert!(!app.pending_turn);
             }
+
+            // Pasting a `rayu_sk_live_...` API key in TUI must still transmit
+            // the real key to the daemon (`expanded`), while redacting the
+            // visible TUI transcript bubble and refusing to cache it in
+            // `last_submitted_input`.
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            remote.mark_history_loaded();
+            let peer = remote.take_dummy_peer().unwrap();
+            let (reader, _writer) = peer.into_split();
+            let mut reader = BufReader::new(reader);
+            let secret = concat!("rayu_sk_live_", "0123456789abcdefABCDEF");
+            submit_prepared_remote_input(
+                &mut app,
+                &mut remote,
+                input::PreparedInput {
+                    raw_input: secret.to_string(),
+                    expanded: secret.to_string(),
+                    images: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let wire_request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(wire_request["content"], secret);
+            assert!(app.last_submitted_input.is_none());
+            assert_eq!(
+                app.display_messages().last().unwrap().content,
+                "[REDACTED_SECRET]"
+            );
         });
     }
 }

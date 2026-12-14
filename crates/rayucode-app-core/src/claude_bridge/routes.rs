@@ -1,18 +1,30 @@
 //! Route table for the Claude bridge.
 
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use hyper::{Method, Request, Response, StatusCode};
 use rayucode_core::product::Product;
 use rayucode_provider_rayu_runtime::{BridgeCatalog, RayuCatalogModel};
+use serde::{Deserialize, Serialize};
 
 use super::forward;
 use super::{Body, Bridge, Mode, anthropic_error, empty_body, full_body, json_response};
 
 /// Anthropic requires a `created_at` for every model row.
 const CREATED_AT: &str = "1970-01-01T00:00:00Z";
+
+/// Slot reserved for the account default (and Auto mode's built-in probe).
+const DEFAULT_SLOT_ID: &str = "claude-sonnet-5";
+
+/// Sticky slot-assignment file stored alongside `claude-bridge.token`.
+const DESKTOP_ROUTES_FILE: &str = "claude-desktop-routes.json";
+const DESKTOP_ROUTES_VERSION: u32 = 1;
 
 pub(super) async fn handle(
     bridge: Arc<Bridge>,
@@ -38,6 +50,10 @@ pub(super) async fn handle(
             Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .header(crate::claude_bridge::HEALTH_HEADER, "1")
+                .header(
+                    crate::claude_bridge::HEALTH_PRODUCT_HEADER,
+                    Product::current().as_str(),
+                )
                 .body(empty_body())
                 .unwrap_or_else(|_| Response::new(empty_body()))
         } else {
@@ -147,9 +163,8 @@ fn bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
         .get(hyper::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
+            let (scheme, rest) = value.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
         })
         .map(str::trim)
         .filter(|token| !token.is_empty())
@@ -242,11 +257,29 @@ fn code_rows(catalog: &BridgeCatalog) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Desktop's five fixed route slots, mapped onto usable Rayu models.
+/// Desktop's fixed route slots mapped onto usable Rayu models, followed by
+/// Claude-named Rayu models under their own ids.
+///
+/// Claude Desktop validates every model id as an Anthropic model even when
+/// `behavesAs` is set, so non-Claude Rayu models sit behind the five fixed
+/// route slots (labelled with their real Rayu display names) and are never
+/// listed under raw non-Claude ids. `claude-sonnet-5` comes first because
+/// Desktop starts on the first entry and Auto mode's built-in check calls it.
 fn desktop_rows(bridge: &Bridge, catalog: &BridgeCatalog) -> Vec<serde_json::Value> {
     let mapping = bridge.desktop_route_mapping_sync(catalog);
     let mut rows = Vec::new();
-    for route in crate::claude_bridge::DESKTOP_ROUTES.iter() {
+    let mut slot_targets = HashSet::new();
+
+    let ordered_routes = crate::claude_bridge::DESKTOP_ROUTES
+        .iter()
+        .filter(|route| route.id == DEFAULT_SLOT_ID)
+        .chain(
+            crate::claude_bridge::DESKTOP_ROUTES
+                .iter()
+                .filter(|route| route.id != DEFAULT_SLOT_ID),
+        );
+
+    for route in ordered_routes {
         let Some(target) = mapping.get(route.id) else {
             continue;
         };
@@ -257,6 +290,7 @@ fn desktop_rows(bridge: &Bridge, catalog: &BridgeCatalog) -> Vec<serde_json::Val
         else {
             continue;
         };
+        slot_targets.insert(model.id.as_str());
         let mut row = serde_json::json!({
             "id": route.id,
             "type": "model",
@@ -264,11 +298,25 @@ fn desktop_rows(bridge: &Bridge, catalog: &BridgeCatalog) -> Vec<serde_json::Val
             "created_at": route.created_at,
             "anthropic_family_tier": route.family,
             "is_family_default": route.family_default,
+            "rayu_model": model.id,
         });
+        if let Some(max_input) = model.max_input_tokens.or(model.context_window) {
+            row["max_input_tokens"] = serde_json::json!(max_input);
+        }
         if let Some(max_output) = model.max_output_tokens {
             row["max_tokens"] = serde_json::json!(max_output);
         }
         rows.push(row);
+    }
+    let mut emitted_passthrough = HashSet::new();
+    for model in catalog.models.iter().filter(|model| model.usable) {
+        if crate::claude_bridge::desktop_accepts_model_id(&model.id)
+            && !slot_targets.contains(model.id.as_str())
+            && !mapping.contains_key(&model.id)
+            && emitted_passthrough.insert(model.id.as_str())
+        {
+            rows.push(code_row(model));
+        }
     }
     rows
 }
@@ -277,37 +325,242 @@ fn desktop_rows(bridge: &Bridge, catalog: &BridgeCatalog) -> Vec<serde_json::Val
 // Route mapping shared by `/v1/models` and the Desktop request rewriter
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedDesktopRoutes {
+    version: u32,
+    #[serde(default)]
+    routes: BTreeMap<String, String>,
+}
+
+fn is_desktop_route_id(id: &str) -> bool {
+    crate::claude_bridge::DESKTOP_ROUTES
+        .iter()
+        .any(|route| route.id == id)
+}
+
+/// Persistence path for sticky Desktop slot assignments.
+///
+/// In test builds, only persist when `RAYU_CONFIG_DIR` points inside the temp
+/// directory (as the bridge's `test_env` sets it), so unit tests can never read
+/// or overwrite a developer's real `~/.rayu/claude-desktop-routes.json`.
+pub(super) fn sticky_routes_path() -> Option<PathBuf> {
+    let dir = rayucode_base::rayu::config_dir();
+    #[cfg(test)]
+    {
+        let explicit = std::env::var_os("RAYU_CONFIG_DIR")?;
+        let explicit_path = PathBuf::from(&explicit);
+        if !explicit_path.starts_with(std::env::temp_dir()) || dir != explicit_path {
+            return None;
+        }
+    }
+    Some(dir.join(DESKTOP_ROUTES_FILE))
+}
+
+pub(super) fn load_sticky_routes(path: &Path) -> BTreeMap<String, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Could not read Claude Desktop slot mapping {}: {error}",
+                path.display()
+            ));
+            return BTreeMap::new();
+        }
+    };
+    let parsed: PersistedDesktopRoutes = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Ignoring malformed Claude Desktop slot mapping {}: {error}",
+                path.display()
+            ));
+            return BTreeMap::new();
+        }
+    };
+    if parsed.version != DESKTOP_ROUTES_VERSION {
+        crate::logging::warn(&format!(
+            "Ignoring unsupported Claude Desktop slot mapping version {} in {}",
+            parsed.version,
+            path.display()
+        ));
+        return BTreeMap::new();
+    }
+    parsed
+        .routes
+        .into_iter()
+        .filter_map(|(slot, target)| {
+            let slot = slot.trim();
+            let target = target.trim();
+            (is_desktop_route_id(slot) && slot != DEFAULT_SLOT_ID && !target.is_empty())
+                .then(|| (slot.to_string(), target.to_string()))
+        })
+        .collect()
+}
+
+fn save_sticky_routes(path: &Path, routes: &BTreeMap<String, String>) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("Claude Desktop slot mapping path has no parent directory")?;
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "create Claude Desktop slot mapping dir {}",
+            parent.display()
+        )
+    })?;
+    let payload = PersistedDesktopRoutes {
+        version: DESKTOP_ROUTES_VERSION,
+        routes: routes.clone(),
+    };
+    let mut encoded =
+        serde_json::to_string_pretty(&payload).context("serialize Claude Desktop slot mapping")?;
+    encoded.push('\n');
+
+    let nonce: u64 = rand::random();
+    let temp = parent.join(format!(
+        ".{DESKTOP_ROUTES_FILE}.{}.{nonce:016x}.tmp",
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> Result<()> {
+        let mut file = options
+            .open(&temp)
+            .with_context(|| format!("create temp slot mapping {}", temp.display()))?;
+        file.write_all(encoded.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        rayucode_base::platform::set_permissions_owner_only(&temp)?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("install Claude Desktop slot mapping {}", path.display()))?;
+        Ok(())
+    })();
+    if write_result.is_err()
+        && let Err(remove_error) = std::fs::remove_file(&temp)
+    {
+        crate::logging::debug(&format!(
+            "Could not clean up temp slot mapping {}: {remove_error}",
+            temp.display()
+        ));
+    }
+    write_result
+}
+
 impl Bridge {
     /// Route id -> Rayu model id for `catalog`.
     ///
-    /// Explicit `[claude_bridge].desktop_routes` entries win. Otherwise the
-    /// family slots follow the catalog's own picks: Sonnet from the default
-    /// model, Opus from the `capable` tier, Haiku from the `fast` tier. A slot
-    /// with no matching usable model is simply not advertised, so Desktop never
-    /// offers a name that cannot be served.
+    /// Rules in order:
+    /// 1. Explicit `[claude_bridge].desktop_routes` overrides (valid slot keys
+    ///    pointing to usable catalog ids).
+    /// 2. `claude-sonnet-5` takes `catalog.default_model` when free and usable
+    ///    (never loaded from sticky state).
+    /// 3. Cached sticky assignments whose target is still a usable, non-Claude
+    ///    model not already claimed by an override or the default rule.
+    /// 4. Remaining free slots in `DESKTOP_ROUTES` order filled from unused,
+    ///    usable non-Claude models in catalog order (up to the 5-slot cap).
+    ///    Claude-named models pass through under their own ids and never take a
+    ///    slot automatically.
     pub(super) fn desktop_route_mapping_sync(
         &self,
         catalog: &BridgeCatalog,
-    ) -> std::collections::BTreeMap<String, String> {
-        let mut mapping = self.desktop_routes().clone();
-        let defaults = [
-            ("claude-sonnet-5", catalog.default_model.clone()),
-            ("claude-opus-5", catalog.tiers.opus.clone()),
-            ("claude-haiku-4-5-20251001", catalog.tiers.haiku.clone()),
-        ];
-        for (route, model) in defaults {
-            if let Some(model) = model.filter(|model| !model.is_empty()) {
-                mapping.entry(route.to_string()).or_insert(model);
+    ) -> BTreeMap<String, String> {
+        let usable: Vec<&RayuCatalogModel> =
+            catalog.models.iter().filter(|model| model.usable).collect();
+        if usable.is_empty() {
+            // A transient cold-start catalog failure returns an empty list;
+            // never wipe the persisted sticky slots on an empty catalog.
+            return BTreeMap::new();
+        }
+        let usable_ids: HashSet<&str> = usable.iter().map(|model| model.id.as_str()).collect();
+
+        let mut mapping = BTreeMap::new();
+        let mut override_slots = HashSet::new();
+        let mut used_targets = HashSet::new();
+
+        for (slot, target) in self.desktop_routes() {
+            let slot = slot.trim();
+            let target = target.trim();
+            if is_desktop_route_id(slot) && usable_ids.contains(target) {
+                mapping.insert(slot.to_string(), target.to_string());
+                override_slots.insert(slot.to_string());
+                used_targets.insert(target.to_string());
             }
         }
+
+        if !mapping.contains_key(DEFAULT_SLOT_ID)
+            && let Some(default) = catalog.default_model.as_deref()
+            && usable_ids.contains(default)
+        {
+            mapping.insert(DEFAULT_SLOT_ID.to_string(), default.to_string());
+            used_targets.insert(default.to_string());
+        }
+
+        let mut sticky = self
+            .desktop_slots()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        for route in crate::claude_bridge::DESKTOP_ROUTES.iter() {
+            if route.id == DEFAULT_SLOT_ID || mapping.contains_key(route.id) {
+                continue;
+            }
+            let Some(saved_target) = sticky.get(route.id) else {
+                continue;
+            };
+            if usable_ids.contains(saved_target.as_str())
+                && !crate::claude_bridge::desktop_accepts_model_id(saved_target)
+                && !used_targets.contains(saved_target.as_str())
+            {
+                mapping.insert(route.id.to_string(), saved_target.clone());
+                used_targets.insert(saved_target.clone());
+            }
+        }
+
+        for route in crate::claude_bridge::DESKTOP_ROUTES.iter() {
+            if mapping.contains_key(route.id) {
+                continue;
+            }
+            let Some(candidate) = usable.iter().map(|model| model.id.as_str()).find(|id| {
+                !used_targets.contains(*id) && !crate::claude_bridge::desktop_accepts_model_id(id)
+            }) else {
+                break;
+            };
+            mapping.insert(route.id.to_string(), candidate.to_string());
+            used_targets.insert(candidate.to_string());
+        }
+
+        let next_sticky: BTreeMap<String, String> = mapping
+            .iter()
+            .filter(|(slot, target)| {
+                slot.as_str() != DEFAULT_SLOT_ID
+                    && !override_slots.contains(slot.as_str())
+                    && !crate::claude_bridge::desktop_accepts_model_id(target)
+            })
+            .map(|(slot, target)| (slot.clone(), target.clone()))
+            .collect();
+        if *sticky != next_sticky {
+            *sticky = next_sticky;
+            if let Some(path) = self.desktop_slots_path()
+                && let Err(error) = save_sticky_routes(path, &sticky)
+            {
+                crate::logging::warn(&format!(
+                    "Could not persist Claude Desktop slot mapping to {}: {error:#}",
+                    path.display()
+                ));
+            }
+        }
+
         mapping
     }
 
     /// Route mapping for an inbound request. Desktop only; the catalog is read
     /// through the shared cache, so this does not add a fetch when it is fresh.
-    pub(super) async fn desktop_route_mapping(
-        &self,
-    ) -> Option<std::collections::BTreeMap<String, String>> {
+    pub(super) async fn desktop_route_mapping(&self) -> Option<BTreeMap<String, String>> {
         if self.mode() != Mode::Desktop {
             return None;
         }
@@ -340,5 +593,23 @@ mod tests {
         assert!(!token_matches("abc123", "abc124"));
         assert!(!token_matches("abc123", "abc1234"));
         assert!(!token_matches("abc123", ""));
+    }
+
+    #[test]
+    fn bearer_token_matches_scheme_case_insensitively() {
+        for raw in ["Bearer tok-123", "bearer tok-123", "BEARER tok-123"] {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(
+                hyper::header::AUTHORIZATION,
+                hyper::header::HeaderValue::from_str(raw).unwrap(),
+            );
+            assert_eq!(bearer_token(&headers), Some("tok-123"), "raw={raw}");
+        }
+        let mut basic = hyper::HeaderMap::new();
+        basic.insert(
+            hyper::header::AUTHORIZATION,
+            hyper::header::HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+        );
+        assert_eq!(bearer_token(&basic), None);
     }
 }

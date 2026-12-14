@@ -275,6 +275,11 @@ fn dispatch_command_sequence(
 }
 
 fn dispatch_single_local_command(app: &mut App, trimmed: &str) -> bool {
+    // Built-in AI setup workflows (`/claude-code`, `/claude-desktop`) are always
+    // prompt turns handled by the engine, never local TUI commands or SSH blocks.
+    if crate::claude_setup::parse_builtin_claude_command(trimmed).is_some() {
+        return false;
+    }
     if super::transcript_inspection::is_transcript_view_command(trimmed) {
         app.open_transcript_view();
         return true;

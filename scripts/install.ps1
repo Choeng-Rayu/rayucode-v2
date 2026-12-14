@@ -1563,6 +1563,14 @@ if (Get-Command rayu -ErrorAction SilentlyContinue) {
     Write-Host ""
     Write-Host "    rayu" -ForegroundColor Green
 }
+if (-not $Quiet) {
+    Write-Host ""
+    Write-Host "  Quick start:" -ForegroundColor Cyan
+    Write-Host "    rayu                        Start an interactive coding session"
+    Write-Host "    rayu login --provider rayu  Sign in to your Rayu account"
+    Write-Host "    rayu --help                 View all commands and options"
+    Write-Host "    Desktop app:                irm https://rayucode.com/install-desktop.ps1 | iex"
+}
 $global:LASTEXITCODE = 0
 }
 

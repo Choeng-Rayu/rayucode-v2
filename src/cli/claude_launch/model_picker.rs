@@ -274,16 +274,9 @@ pub(crate) fn write_settings(path: &Path, document: &Value) -> Result<()> {
     set_private(path)
 }
 
-#[cfg(unix)]
 fn set_private(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    crate::platform::set_permissions_owner_only(path)
         .with_context(|| format!("restrict {}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn set_private(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 /// `<rayu-config-dir>/claude-code-settings.json`.

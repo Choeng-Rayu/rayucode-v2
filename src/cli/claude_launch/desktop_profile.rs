@@ -14,18 +14,14 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// Managed deployment profile id. The shape must stay UUID-like because Claude
-/// Desktop keys its profile library by it. Fixed (not random) so repeated runs
-/// update the same profile instead of accumulating entries.
-pub(crate) const PROFILE_ID: &str = "00000000-0000-4000-8000-0000000072a4";
-
-/// Display name Claude Desktop shows for the managed deployment.
-pub(crate) const PROFILE_NAME: &str = "Rayu";
-
-/// Loopback port the Rayu Desktop bridge listens on by default.
-pub(crate) const DEFAULT_DESKTOP_PORT: u16 = 7645;
+pub(crate) use crate::claude_bridge::{
+    DEFAULT_DESKTOP_PORT, DESKTOP_PROFILE_ID as PROFILE_ID, DESKTOP_PROFILE_NAME as PROFILE_NAME,
+    DesktopOs as Os, DesktopTargets as Targets, DesktopThirdParty as ThirdParty,
+    desktop_targets_for as targets_for, desktop_targets_use_bridge as targets_use_bridge,
+    loopback_port,
+};
 
 /// Cowork needs unrestricted egress for user-configured plugins and MCP
 /// servers. Restore removes this override with the rest of our keys.
@@ -47,99 +43,13 @@ const INJECTED_PROFILE_KEYS: [&str; 9] = [
     "disableNonessentialTelemetry",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Os {
-    Mac,
-    Windows,
-    Linux,
-}
-
-impl Os {
-    pub(crate) fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::Mac
-        } else if cfg!(windows) {
-            Self::Windows
-        } else {
-            Self::Linux
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ThirdParty {
-    pub desktop_config: PathBuf,
-    pub meta: PathBuf,
-    pub profile: PathBuf,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Targets {
-    pub normal_configs: Vec<PathBuf>,
-    pub third_party: Vec<ThirdParty>,
-}
-
-/// One row of the bridge's `/v1/models` catalog.
+/// One `inferenceModels` entry built from the bridge's `/v1/models` catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CatalogRow {
     pub id: String,
     pub label: String,
     pub family_tier: String,
     pub is_family_default: bool,
-}
-
-/// Resolve every file the profile touches for `os` rooted at `home` (and
-/// `localappdata` on Windows, where the app may live under either the `Claude`
-/// or the `Claude Nest` directory).
-pub(crate) fn targets_for(os: Os, home: &Path, localappdata: Option<&Path>) -> Result<Targets> {
-    match os {
-        Os::Mac => {
-            let base = home.join("Library").join("Application Support");
-            Ok(targets_from_roots(
-                vec![base.join("Claude")],
-                vec![base.join("Claude-3p")],
-            ))
-        }
-        Os::Windows => {
-            let local = localappdata.ok_or_else(|| {
-                anyhow!(
-                    "Claude Desktop profile directory could not be resolved: %LOCALAPPDATA% is not set"
-                )
-            })?;
-            let normal = pick_existing(&[local.join("Claude"), local.join("Claude Nest")]);
-            let third_party =
-                pick_existing(&[local.join("Claude-3p"), local.join("Claude Nest-3p")]);
-            Ok(targets_from_roots(vec![normal], vec![third_party]))
-        }
-        Os::Linux => bail!("Claude Desktop is only available on macOS and Windows"),
-    }
-}
-
-fn pick_existing(candidates: &[PathBuf]) -> PathBuf {
-    candidates
-        .iter()
-        .find(|candidate| candidate.exists())
-        .unwrap_or(&candidates[0])
-        .clone()
-}
-
-fn targets_from_roots(normal_roots: Vec<PathBuf>, third_party_roots: Vec<PathBuf>) -> Targets {
-    Targets {
-        normal_configs: normal_roots
-            .into_iter()
-            .map(|root| root.join("claude_desktop_config.json"))
-            .collect(),
-        third_party: third_party_roots
-            .into_iter()
-            .map(|root| ThirdParty {
-                desktop_config: root.join("claude_desktop_config.json"),
-                meta: root.join("configLibrary").join("_meta.json"),
-                profile: root
-                    .join("configLibrary")
-                    .join(format!("{PROFILE_ID}.json")),
-            })
-            .collect(),
-    }
 }
 
 /// Point Claude Desktop at the Rayu bridge, pinning the routes it advertises so
@@ -209,7 +119,6 @@ pub(crate) fn uses_bridge(targets: &Targets) -> bool {
 }
 
 /// [`uses_bridge`] for an explicit bridge port.
-#[allow(dead_code)]
 pub(crate) fn uses_bridge_at(targets: &Targets, port: u16) -> bool {
     targets_use_bridge(targets, port)
 }
@@ -230,38 +139,10 @@ pub(crate) fn is_configured(targets: &Targets, base_url: &str, auto_mode: bool) 
         .all(|target| third_party_configured(target, auto_mode))
 }
 
-fn targets_use_bridge(targets: &Targets, port: u16) -> bool {
-    if targets.normal_configs.is_empty() || targets.third_party.is_empty() {
-        return false;
-    }
-    for path in &targets.normal_configs {
-        if read_string(path, "deploymentMode").as_deref() != Some("3p") {
-            return false;
-        }
-    }
-    for target in &targets.third_party {
-        if read_string(&target.desktop_config, "deploymentMode").as_deref() != Some("3p") {
-            return false;
-        }
-        if read_string(&target.meta, "appliedId").as_deref() != Some(PROFILE_ID) {
-            return false;
-        }
-        if read_string(&target.profile, "inferenceProvider").as_deref() != Some("gateway") {
-            return false;
-        }
-        let Some(url) = read_string(&target.profile, "inferenceGatewayBaseUrl") else {
-            return false;
-        };
-        if loopback_port(&url) != Some(port) {
-            return false;
-        }
-    }
-    true
-}
-
 fn third_party_configured(target: &ThirdParty, auto_mode: bool) -> bool {
-    let Some(profile) = read_object(&target.profile).ok().flatten() else {
-        return false;
+    let profile = match read_object(&target.profile) {
+        Ok(Some(profile)) => profile,
+        _ => return false,
     };
     if profile
         .get("inferenceGatewayApiKey")
@@ -303,21 +184,6 @@ fn third_party_configured(target: &ThirdParty, auto_mode: bool) -> bool {
     profile.get("autoModeEnabled").and_then(Value::as_bool) == Some(auto_mode)
 }
 
-/// Parse `http://127.0.0.1:<port>` and return the port. Anything with a userinfo
-/// section, path, query, fragment, other scheme, or another host is not our
-/// bridge.
-fn loopback_port(url: &str) -> Option<u16> {
-    let rest = url.trim().strip_prefix("http://")?;
-    if rest.contains(['@', '?', '#', '/']) {
-        return None;
-    }
-    let (host, port) = rest.rsplit_once(':')?;
-    if !host.eq_ignore_ascii_case("127.0.0.1") {
-        return None;
-    }
-    port.parse().ok()
-}
-
 fn write_profile(
     path: &Path,
     base_url: &str,
@@ -325,7 +191,32 @@ fn write_profile(
     auto_mode: bool,
     models: &[CatalogRow],
 ) -> Result<()> {
-    let entries: Vec<Value> = models
+    let entries = inference_entries(models);
+
+    write_object(path, &mut |map| {
+        put(map, "inferenceProvider", json!("gateway"));
+        put(map, "inferenceGatewayBaseUrl", json!(base_url));
+        put(map, "inferenceGatewayApiKey", json!(api_key));
+        put(map, "inferenceGatewayAuthScheme", json!("bearer"));
+        put(map, "deploymentDisplayName", json!(PROFILE_NAME));
+        put(map, "chatTabEnabled", json!(true));
+        if entries.is_empty() {
+            map.remove("inferenceModels");
+        } else {
+            put(map, "inferenceModels", Value::Array(entries.clone()));
+        }
+        put(map, "disableDeploymentModeChooser", json!(true));
+        put(map, "coworkEgressAllowedHosts", json!(EGRESS_HOSTS));
+        put(map, "disableEssentialTelemetry", json!(true));
+        put(map, "disableNonessentialTelemetry", json!(true));
+        put(map, "autoModeEnabled", json!(auto_mode));
+        Ok(())
+    })
+}
+
+/// Profile `inferenceModels` entries for `models`, skipping blank ids.
+fn inference_entries(models: &[CatalogRow]) -> Vec<Value> {
+    models
         .iter()
         .filter_map(|row| {
             let id = row.id.trim();
@@ -347,27 +238,25 @@ fn write_profile(
             }
             Some(Value::Object(entry))
         })
-        .collect();
+        .collect()
+}
 
-    write_object(path, &mut |map| {
-        put(map, "inferenceProvider", json!("gateway"));
-        put(map, "inferenceGatewayBaseUrl", json!(base_url));
-        put(map, "inferenceGatewayApiKey", json!(api_key));
-        put(map, "inferenceGatewayAuthScheme", json!("bearer"));
-        put(map, "deploymentDisplayName", json!(PROFILE_NAME));
-        put(map, "chatTabEnabled", json!(true));
-        if entries.is_empty() {
-            map.remove("inferenceModels");
-        } else {
+/// Replace only the model list of a profile that still routes Claude Desktop
+/// through the Rayu bridge on `port`, so models the gateway adds later reach
+/// the picker without another `rayu --claude-app`. A restored or foreign
+/// profile, or an empty catalog (a failed read), is left untouched.
+pub(crate) fn sync_models(targets: &Targets, port: u16, models: &[CatalogRow]) -> Result<()> {
+    let entries = inference_entries(models);
+    if entries.is_empty() || !targets_use_bridge(targets, port) {
+        return Ok(());
+    }
+    for target in &targets.third_party {
+        patch_existing(&target.profile, &mut |map| {
             put(map, "inferenceModels", Value::Array(entries.clone()));
-        }
-        put(map, "disableDeploymentModeChooser", json!(true));
-        put(map, "coworkEgressAllowedHosts", json!(EGRESS_HOSTS));
-        put(map, "disableEssentialTelemetry", json!(true));
-        put(map, "disableNonessentialTelemetry", json!(true));
-        put(map, "autoModeEnabled", json!(auto_mode));
-        Ok(())
-    })
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn write_meta(path: &Path) -> Result<()> {
@@ -448,15 +337,6 @@ fn is_profile_file(path: &Path) -> bool {
     path.file_stem().and_then(|stem| stem.to_str()) == Some(PROFILE_ID)
 }
 
-fn read_string(path: &Path, key: &str) -> Option<String> {
-    read_object(path)
-        .ok()
-        .flatten()?
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
 /// `None` means the file is missing or blank; the caller decides whether that
 /// is a no-op.
 fn read_object(path: &Path) -> Result<Option<Map<String, Value>>> {
@@ -468,10 +348,11 @@ fn read_object(path: &Path) -> Result<Option<Map<String, Value>>> {
                 .with_context(|| format!("read Claude Desktop settings {}", path.display()));
         }
     };
-    if bytes.iter().all(u8::is_ascii_whitespace) {
+    let clean = crate::claude_bridge::strip_utf8_bom(&bytes);
+    if clean.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
-    let value: Value = serde_json::from_slice(&bytes)
+    let value: Value = serde_json::from_slice(clean)
         .with_context(|| format!("parse Claude Desktop settings {}", path.display()))?;
     match value {
         Value::Object(map) => Ok(Some(map)),
@@ -525,8 +406,6 @@ fn backup_once(path: &Path, secret: bool) -> Result<()> {
 fn write_atomic(path: &Path, data: &[u8], owner_only: bool) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NONCE: AtomicU64 = AtomicU64::new(0);
-    #[cfg(not(unix))]
-    let _ = owner_only;
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
@@ -579,6 +458,12 @@ fn write_atomic(path: &Path, data: &[u8], owner_only: bool) -> Result<()> {
     drop(file);
     let result = write_result
         .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            if owner_only {
+                crate::platform::set_permissions_owner_only(&tmp_path)?;
+            }
+            Ok(())
+        })
         .and_then(|()| std::fs::rename(&tmp_path, path).map_err(anyhow::Error::from));
 
     if result.is_err() {

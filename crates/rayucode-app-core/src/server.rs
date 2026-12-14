@@ -57,6 +57,7 @@ mod lane_dispatch;
 mod lifecycle;
 pub(crate) mod live_status;
 mod live_turn;
+mod product_isolation;
 mod provider_control;
 mod reload;
 mod reload_recovery;
@@ -1227,7 +1228,8 @@ impl Server {
             crate::storage::register_product_socket(&self.socket_path);
         }
         if telegram_bridge::enabled(&self.socket_path) {
-            let _ = runtime
+            telegram_bridge::mark_bridge_spawned();
+            if !runtime
                 .spawn_background_task(telegram_bridge::run(
                     self.socket_path.clone(),
                     Arc::clone(&self.sessions),
@@ -1235,7 +1237,10 @@ impl Server {
                     Arc::clone(&self.swarm_state.members),
                     self.identity.name.clone(),
                 ))
-                .await;
+                .await
+            {
+                telegram_bridge::clear_bridge_spawned();
+            }
         }
 
         // Startup recovery can be expensive in multi-session reloads. Run it

@@ -5,12 +5,45 @@ mod turn;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 static BRIDGE_TASK_SPAWNED: AtomicBool = AtomicBool::new(false);
 static BRIDGE_POLLING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BRIDGE_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+static BRIDGE_LAST_ERROR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+
+pub(super) fn mark_bridge_spawned() {
+    BRIDGE_TASK_SPAWNED.store(true, Ordering::Relaxed);
+}
+
+pub(super) fn clear_bridge_spawned() {
+    BRIDGE_TASK_SPAWNED.store(false, Ordering::Relaxed);
+    BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+pub(super) fn notify_bridge() {
+    BRIDGE_WAKE.notify_one();
+}
+
+pub(super) fn set_last_error(error: Option<String>) {
+    if let Ok(mut guard) = BRIDGE_LAST_ERROR.lock() {
+        *guard = error;
+    }
+}
+
+pub(super) fn last_error() -> Option<String> {
+    BRIDGE_LAST_ERROR.lock().ok().and_then(|guard| guard.clone())
+}
+
+struct BridgeTaskGuard;
+
+impl Drop for BridgeTaskGuard {
+    fn drop(&mut self) {
+        clear_bridge_spawned();
+    }
+}
 
 use anyhow::{Result, ensure};
 use rayucode_base::telegram::remote::{Callback, Delivery, Message, Mode, PollFailure, Transport};
@@ -33,24 +66,52 @@ pub(super) async fn run(
     swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
     server_name: String,
 ) {
-    BRIDGE_TASK_SPAWNED.store(true, Ordering::Relaxed);
+    let _guard = BridgeTaskGuard;
+    mark_bridge_spawned();
+    crate::logging::info("Telegram remote bridge started");
+    let mut last_skip_reason: Option<&'static str> = None;
     loop {
         let outcome = async {
             let Some(link) = telegram_remote::load()? else {
                 BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
+                set_last_error(None);
+                last_skip_reason = None;
                 return Ok(());
             };
-            if link.expired() || !link.active_account() {
-                // Never hold `telegram-remote.poll.lock` when this daemon
-                // cannot authenticate for the active link (or pairing expired),
-                // so a signed-in product daemon can take leadership promptly.
+            if link.expired() {
                 BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
+                if last_skip_reason != Some("expired") {
+                    crate::logging::info(
+                        "Telegram remote bridge idle: pending pairing expired",
+                    );
+                    last_skip_reason = Some("expired");
+                }
+                return Ok(());
+            }
+            if !link.active_account() {
+                // Never hold `telegram-remote.poll.lock` when this daemon
+                // cannot authenticate for the active link, so a signed-in
+                // product daemon can take leadership promptly.
+                BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
+                if last_skip_reason != Some("inactive_account") {
+                    crate::logging::info(
+                        "Telegram remote bridge idle: linked Rayu account is not signed in",
+                    );
+                    last_skip_reason = Some("inactive_account");
+                }
                 return Ok(());
             }
             let Some(_leader) = telegram_remote::claim_polling()? else {
                 BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
+                if last_skip_reason != Some("lock_held") {
+                    crate::logging::info(
+                        "Telegram remote bridge standby: another daemon holds telegram-remote.poll.lock",
+                    );
+                    last_skip_reason = Some("lock_held");
+                }
                 return Ok(());
             };
+            last_skip_reason = None;
             BRIDGE_POLLING_ACTIVE.store(true, Ordering::Relaxed);
             let res = Bridge::run(
                 socket.clone(),
@@ -66,26 +127,27 @@ pub(super) async fn run(
         }
         .await;
         if let Err(error) = outcome {
-            crate::logging::warn(&format!("Telegram remote: {error}"));
+            let msg = format!("{error}");
+            set_last_error(Some(msg.clone()));
+            crate::logging::warn(&format!("Telegram remote: {msg}"));
         }
-        tokio::time::sleep(INBOUND_WAIT).await;
+        tokio::select! {
+            _ = tokio::time::sleep(INBOUND_WAIT) => {}
+            _ = BRIDGE_WAKE.notified() => {}
+        }
     }
 }
 
-/// True when a Telegram polling loop is actively polling either inside this
-/// daemon process or in another daemon sharing the same `RAYU_HOME` (indicated
-/// by the advisory `telegram-remote.poll.lock` file being held).
+/// True when the Telegram polling bridge is spawned on this daemon process,
+/// actively polling in this process, or actively polling in another daemon
+/// sharing the same `RAYU_HOME` (advisory `telegram-remote.poll.lock` held).
 pub(super) fn is_polling_active_or_spawned() -> bool {
-    if BRIDGE_POLLING_ACTIVE.load(Ordering::Relaxed) {
+    if BRIDGE_TASK_SPAWNED.load(Ordering::Relaxed)
+        || BRIDGE_POLLING_ACTIVE.load(Ordering::Relaxed)
+    {
         return true;
     }
-    if matches!(telegram_remote::claim_polling(), Ok(None)) {
-        return true;
-    }
-    // When no link is configured yet, report true if the background poller task
-    // is alive and ready to claim leadership as soon as pairing begins.
-    let has_configured_link = telegram_remote::load().ok().flatten().is_some();
-    !has_configured_link && BRIDGE_TASK_SPAWNED.load(Ordering::Relaxed)
+    matches!(telegram_remote::claim_polling(), Ok(None))
 }
 
 struct Bridge {
@@ -138,6 +200,12 @@ impl Bridge {
             // while waiting for the user to scan the QR code and tap Start in
             // Telegram. Dropping the lock every 2s caused `bridge_running` to
             // flap false during QR pairing and let another daemon race for it.
+            if link.owner.is_none() {
+                crate::logging::info(&format!(
+                    "Telegram hosted pairing watch active for @{}",
+                    link.username
+                ));
+            }
             let mut backoff_secs = 2u64;
             loop {
                 let Some(latest) = telegram_remote::load()?.filter(|current| {
@@ -151,6 +219,7 @@ impl Bridge {
                 match transport.link().await {
                     Ok(remote) => {
                         backoff_secs = 2;
+                        set_last_error(None);
                         let owner = remote
                             .chat_id
                             .as_deref()
@@ -164,6 +233,10 @@ impl Bridge {
                                 if !telegram_remote::replace(Some(link.generation), Some(&link))? {
                                     return Ok(());
                                 }
+                                crate::logging::info(&format!(
+                                    "Telegram hosted pairing completed for @{} (chat {owner})",
+                                    link.username
+                                ));
                                 let _ = transport
                                     .send(
                                         owner,
@@ -174,10 +247,17 @@ impl Bridge {
                                 break;
                             }
                             (None, None) => {
-                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                    _ = BRIDGE_WAKE.notified() => {}
+                                }
                             }
                             (Some(local), Some(remote)) if local == remote => break,
                             (Some(_), _) => {
+                                crate::logging::info(&format!(
+                                    "Telegram hosted link for @{} was disconnected remotely",
+                                    link.username
+                                ));
                                 telegram_remote::replace(Some(link.generation), None)?;
                                 return Ok(());
                             }
@@ -189,10 +269,13 @@ impl Bridge {
                             .and_then(|failure| failure.retry_after)
                             .unwrap_or(backoff_secs)
                             .clamp(2, 60);
-                        crate::logging::warn(&format!(
-                            "Telegram hosted link check paused: {error}"
-                        ));
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        let msg = format!("Telegram hosted link check paused: {error}");
+                        set_last_error(Some(msg.clone()));
+                        crate::logging::warn(&msg);
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                            _ = BRIDGE_WAKE.notified() => {}
+                        }
                         backoff_secs = (backoff_secs * 2).min(30);
                     }
                 }
@@ -1310,10 +1393,9 @@ impl Bridge {
     }
 
     async fn snapshot(&self, registered: &mut bool) -> Result<()> {
-        let device = format!("rayu-{}", self.link.generation.simple());
+        let device = stable_device_id(&self.link);
         if !*registered {
-            let device_name = std::env::var("HOSTNAME").unwrap_or_else(|_| "RayuCode".into());
-            let device_name: String = device_name.chars().take(100).collect();
+            let device_name: String = resolve_device_hostname().chars().take(100).collect();
             self.transport
                 .device(&device_name, &device, env!("CARGO_PKG_VERSION"))
                 .await?;
@@ -1590,6 +1672,7 @@ async fn poll(transport: Transport, mut cursor: Cursor, send: mpsc::Sender<Batch
         cursor = cursor.for_poll(&transport.mode, chrono::Utc::now().timestamp());
         match transport.updates(cursor.after, 18).await {
             Ok((linked, mut updates)) => {
+                set_last_error(None);
                 updates.sort_by_key(|update| update.id);
                 let (ack, received) = tokio::sync::oneshot::channel();
                 if send
@@ -1621,8 +1704,13 @@ async fn poll(transport: Transport, mut cursor: Cursor, send: mpsc::Sender<Batch
                             backoff
                         }
                     });
-                crate::logging::warn(&format!("Telegram polling paused: {error}"));
-                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 300))).await;
+                let msg = format!("Telegram polling paused: {error}");
+                set_last_error(Some(msg.clone()));
+                crate::logging::warn(&msg);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait.clamp(1, 300))) => {}
+                    _ = BRIDGE_WAKE.notified() => {}
+                }
                 backoff = (backoff * 2).min(30);
             }
         }
@@ -1637,6 +1725,78 @@ pub(super) fn keeps_daemon_alive() -> bool {
 pub(super) fn enabled(socket: &Path) -> bool {
     super::socket::is_shared_socket(socket)
         && super::lifecycle::temporary_server_policy_from_env().is_none()
+}
+
+/// Resolve a human-readable host name for Mini App device registration across
+/// Linux (systemd often unsets `HOSTNAME`), macOS, and Windows (`COMPUTERNAME`).
+fn resolve_device_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid writable storage of `buf.len()` bytes.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(name) = std::str::from_utf8(&buf[..end]) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(content) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "RayuCode".into()
+}
+
+/// Stable per-(host, account) device ID matching `^[A-Za-z0-9_-]{8,64}$`.
+/// Reusing the same ID across re-pairs prevents orphaned `RayuDevice` rows in
+/// `rayu-backend`, while scoping by Rayu account avoids 409 conflicts when two
+/// accounts sign in on the same machine.
+fn stable_device_id(link: &Link) -> String {
+    let host_token = load_or_create_host_device_token()
+        .unwrap_or_else(|| link.generation.simple().to_string());
+    let suffix = match link.mode {
+        Mode::Hosted { account, .. } => format!("-u{account}"),
+        Mode::BotFather { .. } => String::new(),
+    };
+    let max_host_len = 64usize.saturating_sub("rayu-".len() + suffix.len());
+    let host_part: String = host_token.chars().take(max_host_len).collect();
+    format!("rayu-{host_part}{suffix}")
+}
+
+fn load_or_create_host_device_token() -> Option<String> {
+    let path = crate::storage::rayu_dir()
+        .ok()?
+        .join("telegram-remote.device-id");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 8
+            && trimmed.len() <= 40
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let _ = crate::storage::write_text_secret(&path, &token);
+    Some(token)
 }
 
 /// Telegram Bot API restricts inline-keyboard `callback_data` to 64 bytes.
@@ -1738,5 +1898,107 @@ mod picker_tests {
         crate::storage::unregister_active_pid("session_desktop_unsaved");
         crate::env::remove_var(RAYU_PRODUCT_ENV);
         crate::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn is_polling_active_or_spawned_stays_true_right_after_link_written() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let prev_spawned = BRIDGE_TASK_SPAWNED.swap(true, Ordering::Relaxed);
+        let prev_active = BRIDGE_POLLING_ACTIVE.swap(false, Ordering::Relaxed);
+
+        let link = Link::new(
+            "rayu_clawbot".into(),
+            Mode::Hosted {
+                account: 42,
+                auth_product: Some("cli".into()),
+            },
+        );
+        assert!(telegram_remote::replace(None, Some(&link)).unwrap());
+
+        // Right after link_hosted writes telegram-remote.json and before the
+        // background task wakes to claim poll.lock, bridge_running must stay true.
+        assert!(is_polling_active_or_spawned());
+
+        BRIDGE_TASK_SPAWNED.store(false, Ordering::Relaxed);
+        assert!(!is_polling_active_or_spawned());
+
+        BRIDGE_TASK_SPAWNED.store(prev_spawned, Ordering::Relaxed);
+        BRIDGE_POLLING_ACTIVE.store(prev_active, Ordering::Relaxed);
+        crate::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn stable_device_id_reuses_host_across_generations_and_isolates_accounts() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let first = Link::new(
+            "rayu_clawbot".into(),
+            Mode::Hosted {
+                account: 101,
+                auth_product: Some("cli".into()),
+            },
+        );
+        let second = Link::new(
+            "rayu_clawbot".into(),
+            Mode::Hosted {
+                account: 101,
+                auth_product: Some("desktop".into()),
+            },
+        );
+        let other_account = Link::new(
+            "rayu_clawbot".into(),
+            Mode::Hosted {
+                account: 202,
+                auth_product: Some("cli".into()),
+            },
+        );
+
+        let id1 = stable_device_id(&first);
+        let id2 = stable_device_id(&second);
+        let id_other = stable_device_id(&other_account);
+
+        assert_eq!(id1, id2, "re-pairing same account must reuse deviceId");
+        assert_ne!(
+            id1, id_other,
+            "different accounts on same host must not collide on deviceId"
+        );
+        for id in [&id1, &id_other] {
+            assert!((8..=64).contains(&id.len()), "length out of bounds: {id}");
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                "invalid deviceId characters: {id}"
+            );
+        }
+
+        crate::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn resolve_device_hostname_works_when_hostname_env_unset() {
+        let _guard = crate::storage::lock_test_env();
+        let prev = std::env::var_os("HOSTNAME");
+        crate::env::remove_var("HOSTNAME");
+        let name = resolve_device_hostname();
+        assert!(!name.trim().is_empty());
+        if let Some(val) = prev {
+            crate::env::set_var("HOSTNAME", val);
+        }
+    }
+
+    #[test]
+    fn last_error_roundtrips_and_clears() {
+        set_last_error(Some("Telegram connection failed: dns error".into()));
+        assert_eq!(
+            last_error().as_deref(),
+            Some("Telegram connection failed: dns error")
+        );
+        set_last_error(None);
+        assert_eq!(last_error(), None);
     }
 }
