@@ -300,12 +300,34 @@ pub(super) fn clear_account_caches_for(product: Product, account_user_id: Option
     }
 }
 
+/// Atomically capture the active user id, remove `product`'s session file,
+/// and purge account-scoped caches belonging to that product/user.
+pub(super) fn clear_session_and_caches_for(product: Product) {
+    let logged_out_user_id = read_session_for(product).map(|s| s.user.id);
+    clear_session_for(product);
+    clear_account_caches_for(product, logged_out_user_id);
+}
+
 /// Remove account-scoped caches for the running process product.
 #[allow(dead_code)]
 pub(super) fn clear_account_caches() {
     let product = Product::current();
     let uid = read_session_for(product).map(|s| s.user.id);
     clear_account_caches_for(product, uid);
+}
+
+/// Sign out only the browser OAuth session for the running product, leaving
+/// any separately saved `RAYU_API_KEY` intact.
+pub fn logout_session_only() -> anyhow::Result<()> {
+    logout_session_only_for(Product::current())
+}
+
+/// Sign out only `product`'s browser OAuth session and account-scoped caches,
+/// leaving any shared `RAYU_API_KEY` and other products' sessions untouched.
+pub fn logout_session_only_for(product: Product) -> anyhow::Result<()> {
+    clear_session_and_caches_for(product);
+    crate::auth::AuthStatus::invalidate_cache_for(product);
+    Ok(())
 }
 
 /// Sign out of the running product.
@@ -321,8 +343,6 @@ pub fn logout() -> anyhow::Result<()> {
 /// behavior). The key is shared by every product, so a VS Code or Desktop
 /// sign-out leaves it, and the other products' sign-ins, untouched.
 pub fn logout_for(product: Product) -> anyhow::Result<()> {
-    let logged_out_user_id = read_session_for(product).map(|s| s.user.id);
-    clear_session_for(product);
     if product == Product::Cli
         && let Err(err) = super::apikey::clear_saved_api_key()
     {
@@ -330,9 +350,7 @@ pub fn logout_for(product: Product) -> anyhow::Result<()> {
             "Could not clear saved Rayu API key during logout: {err}"
         ));
     }
-    clear_account_caches_for(product, logged_out_user_id);
-    crate::auth::AuthStatus::invalidate_cache_for(product);
-    Ok(())
+    logout_session_only_for(product)
 }
 
 #[cfg(test)]

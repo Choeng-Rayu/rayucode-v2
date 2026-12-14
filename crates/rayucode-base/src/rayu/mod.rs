@@ -77,6 +77,7 @@ mod onboarding;
 mod pop_messages;
 mod refresh;
 mod session;
+mod snapshot;
 mod urls;
 
 pub use api::{
@@ -89,10 +90,12 @@ pub use api::{
     has_credentials_for, model_request_url,
 };
 pub use apikey::{
-    ApiKeyVerdict, activate_api_key, api_key_verdict_message, clear_apikey_state,
-    clear_saved_api_key, configured_api_key, ensure_api_key_validated_once, has_api_key,
-    has_env_api_key, has_saved_api_key, has_validated_api_key, logout_api_key,
-    relaunch_api_key_issue, save_api_key, sync_after_api_key_file_update, validate_api_key,
+    ApiKeyVerdict, RAYU_API_KEY_PREFIX, activate_api_key, api_key_verdict_message,
+    clear_apikey_state, clear_saved_api_key, configured_api_key, ensure_api_key_validated_once,
+    has_api_key, has_env_api_key, has_saved_api_key, has_validated_api_key, logout_api_key,
+    mask_api_key_preview, mask_secret_input, normalize_api_key_input,
+    record_daemon_startup_saved_api_key, relaunch_api_key_issue, save_api_key,
+    sync_after_api_key_file_update, sync_daemon_env_key_from_saved_file, validate_api_key,
 };
 pub use error::{
     ModelAccessErrorInfo, ParsedRayuError, RAYU_LIMIT_HEADER, RayuAuthKind, RayuErrorContext,
@@ -123,10 +126,11 @@ pub(crate) use refresh::telegram_access_token;
 pub use refresh::{access_token, access_token_for, refresh_access_token, refresh_access_token_for};
 pub use session::{
     RayuSession, RayuSessionUser, clear_session, clear_session_for, find_session_for_account,
-    has_usable_session, has_usable_session_for, logout, logout_for, read_session, read_session_for,
-    session_path, session_path_display, session_path_display_for, session_path_for, write_session,
-    write_session_for,
+    has_usable_session, has_usable_session_for, logout, logout_for, logout_session_only,
+    logout_session_only_for, read_session, read_session_for, session_path, session_path_display,
+    session_path_display_for, session_path_for, write_session, write_session_for,
 };
+pub use snapshot::{ActiveRayuCredential, ApiKeySource, RayuAuthSnapshot};
 pub use urls::{
     account_url, api_base, api_keys_url, config_dir, gateway_base, pricing_url, web_base,
 };
