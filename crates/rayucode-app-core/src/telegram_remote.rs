@@ -33,9 +33,134 @@ pub async fn require_daemon() -> Result<()> {
     anyhow::ensure!(
         capabilities
             .is_some_and(|capabilities| capabilities.iter().any(|cap| cap == DAEMON_CAPABILITY)),
-        "The shared daemon needs a Rayu build with Telegram support. Update it and retry pairing."
+        "The shared daemon does not have an active Telegram polling bridge. Restart the shared daemon and retry pairing."
     );
     Ok(())
+}
+
+/// Ensure the profile's shared daemon with an active Telegram bridge is running,
+/// auto-starting it in the background if offline (e.g. from TUI `--local` mode).
+pub async fn ensure_daemon() -> Result<()> {
+    anyhow::ensure!(
+        !crate::server::socket_path_is_custom(),
+        "Telegram remote runs on the profile's shared daemon socket."
+    );
+    if require_daemon().await.is_ok() {
+        return Ok(());
+    }
+    // Only auto-spawn if the socket is unreachable (not if a daemon IS running
+    // without Telegram support).
+    let reachable = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::server::Client::connect(),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok());
+    if !reachable {
+        let exe = std::env::current_exe().context("Could not determine Rayu executable path")?;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("serve");
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            let mut child = crate::server::spawn_server_notify(&mut cmd).await?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            let _child = crate::platform::spawn_without_new_console_window(&mut cmd)?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline {
+                if crate::server::Client::connect().await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+    require_daemon().await
+}
+
+pub struct DaemonPairingResult {
+    pub generation: uuid::Uuid,
+    pub url: String,
+}
+
+/// Run a `telegram <subcommand>` GlobalRuntimeCommand against the shared daemon
+/// so CLI and TUI share the exact same pairing/status/disconnect codepath and
+/// environment as Desktop and VS Code.
+pub async fn daemon_command(args: Vec<String>) -> Result<(serde_json::Value, String)> {
+    tokio::time::timeout(std::time::Duration::from_secs(35), async {
+        let mut client = crate::server::Client::connect().await?;
+        client.global_runtime_command("telegram", args).await
+    })
+    .await
+    .context("Timed out waiting for the Rayu daemon")?
+}
+
+pub async fn daemon_status() -> Result<serde_json::Value> {
+    let (data, _) = daemon_command(vec!["status".into()]).await?;
+    Ok(data)
+}
+
+pub async fn daemon_link_hosted(replace_existing: bool) -> Result<DaemonPairingResult> {
+    let mut args = vec!["link_hosted".into()];
+    if replace_existing {
+        args.push("replace".into());
+    }
+    let (data, _) = daemon_command(args).await?;
+    parse_daemon_pairing_result(&data)
+}
+
+pub async fn daemon_link_botfather(
+    token: &str,
+    replace_existing: bool,
+) -> Result<DaemonPairingResult> {
+    let mut args = vec!["link_botfather".into(), token.trim().to_owned()];
+    if replace_existing {
+        args.push("replace".into());
+    }
+    let (data, _) = daemon_command(args).await?;
+    parse_daemon_pairing_result(&data)
+}
+
+pub async fn daemon_disconnect(local_only: bool) -> Result<()> {
+    let mut args = vec!["disconnect".into()];
+    if local_only {
+        args.push("local_only".into());
+    }
+    let _ = daemon_command(args).await?;
+    Ok(())
+}
+
+pub async fn daemon_ping() -> Result<(String, i64, i64)> {
+    let (data, _) = daemon_command(vec!["ping".into()]).await?;
+    let username = data["username"]
+        .as_str()
+        .context("Missing username in Telegram ping response")?
+        .to_owned();
+    let chat_id = data["chat_id"]
+        .as_i64()
+        .context("Missing chat_id in Telegram ping response")?;
+    let message_id = data["message_id"].as_i64().unwrap_or_default();
+    Ok((username, chat_id, message_id))
+}
+
+fn parse_daemon_pairing_result(data: &serde_json::Value) -> Result<DaemonPairingResult> {
+    let generation_raw = data["generation"]
+        .as_str()
+        .context("Missing generation in Telegram pairing response")?;
+    let generation = uuid::Uuid::parse_str(generation_raw)
+        .context("Invalid generation UUID in Telegram pairing response")?;
+    let url = data["pairing_url"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .context("Missing pairing URL in Telegram pairing response")?
+        .to_owned();
+    Ok(DaemonPairingResult { generation, url })
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -130,7 +255,7 @@ impl Link {
         self.pairing_code = None;
     }
 
-    pub(crate) fn expired(&self) -> bool {
+    pub fn expired(&self) -> bool {
         self.owner.is_none()
             && self
                 .pending_until
@@ -345,30 +470,58 @@ pub fn claim_setup() -> Result<File> {
     Ok(lock)
 }
 
+/// Pick a usable Rayu session for Hosted Telegram pairing, prioritizing the
+/// requesting product (e.g. Desktop or VS Code over the shared daemon's default
+/// CLI product) and skipping expired token-less sessions.
+pub(crate) fn select_hosted_session_for(
+    preferred_product: Option<rayucode_core::product::Product>,
+) -> Option<(rayucode_core::product::Product, crate::rayu::RayuSession)> {
+    let mut order = Vec::with_capacity(4);
+    for candidate in [
+        preferred_product,
+        Some(rayucode_core::product::Product::current()),
+        Some(rayucode_core::product::Product::Desktop),
+        Some(rayucode_core::product::Product::Vscode),
+        Some(rayucode_core::product::Product::Cli),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !order.contains(&candidate) {
+            order.push(candidate);
+        }
+    }
+    order.into_iter().find_map(|product| {
+        crate::rayu::has_usable_session_for(product)
+            .then(|| crate::rayu::read_session_for(product).map(|session| (product, session)))
+            .flatten()
+    })
+}
+
 pub async fn hosted_pairing(replace_existing: bool) -> Result<(Link, String)> {
     let (link, url, _code) = hosted_pairing_with_code(replace_existing).await?;
     Ok((link, url))
 }
 
 pub async fn hosted_pairing_with_code(replace_existing: bool) -> Result<(Link, String, String)> {
+    hosted_pairing_with_code_for(
+        Some(rayucode_core::product::Product::current()),
+        replace_existing,
+    )
+    .await
+}
+
+pub async fn hosted_pairing_with_code_for(
+    preferred_product: Option<rayucode_core::product::Product>,
+    replace_existing: bool,
+) -> Result<(Link, String, String)> {
     let _setup = claim_setup()?;
     let existing_local = load()?;
-    if existing_local.is_some() && !replace_existing {
+    if existing_local.as_ref().is_some_and(|link| !link.expired()) && !replace_existing {
         bail!("Run rayu telegram disconnect before pairing another bot.");
     }
-    let (auth_product_enum, session) = [
-        rayucode_core::product::Product::current(),
-        rayucode_core::product::Product::Desktop,
-        rayucode_core::product::Product::Vscode,
-        rayucode_core::product::Product::Cli,
-    ]
-    .into_iter()
-    .find_map(|product| {
-        crate::rayu::read_session_for(product)
-            .filter(|session| !session.access_token.is_empty())
-            .map(|session| (product, session))
-    })
-    .context("Sign in locally with rayu login rayu before pairing the hosted bot.")?;
+    let (auth_product_enum, session) = select_hosted_session_for(preferred_product)
+        .context("Sign in locally with rayu login rayu before pairing the hosted bot.")?;
     let account = session.user.id;
     let auth_product = Some(auth_product_enum.as_str().to_string());
     let transport = Transport::new(Mode::Hosted {
@@ -408,7 +561,7 @@ pub async fn botfather_pairing(
 ) -> Result<(Link, Option<(String, String)>)> {
     let _setup = claim_setup()?;
     let existing_local = load()?;
-    if existing_local.is_some() && !replace_existing {
+    if existing_local.as_ref().is_some_and(|link| !link.expired()) && !replace_existing {
         bail!(
             "A Telegram bot is already configured on this host. Disconnect it first or replace the existing link."
         );
@@ -800,5 +953,82 @@ mod tests {
         .await;
 
         crate::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn select_hosted_session_for_prefers_requesting_product_and_skips_dead_sessions() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        let prev_auth = std::env::var_os("RAYU_AUTH_CONFIG_DIR");
+        let prev_home = std::env::var_os("RAYU_HOME");
+        crate::env::set_var("RAYU_HOME", temp.path());
+        crate::env::set_var("RAYU_AUTH_CONFIG_DIR", temp.path());
+
+        let now = chrono::Utc::now().timestamp_millis();
+        // CLI has an expired token with NO refresh_token (dead session)
+        let dead_cli = crate::rayu::RayuSession {
+            access_token: "dead-cli-token".into(),
+            refresh_token: String::new(),
+            expires_at: now - 60_000,
+            user: crate::rayu::RayuSessionUser {
+                id: 111,
+                email: Some("dead@example.invalid".into()),
+                display_name: None,
+                avatar_url: None,
+                role: "user".into(),
+            },
+        };
+        let desktop = crate::rayu::RayuSession {
+            access_token: "desktop-token".into(),
+            refresh_token: "desktop-refresh".into(),
+            expires_at: now + 3_600_000,
+            user: crate::rayu::RayuSessionUser {
+                id: 222,
+                email: Some("desktop@example.invalid".into()),
+                display_name: None,
+                avatar_url: None,
+                role: "user".into(),
+            },
+        };
+        let vscode = crate::rayu::RayuSession {
+            access_token: "vscode-token".into(),
+            refresh_token: "vscode-refresh".into(),
+            expires_at: now + 3_600_000,
+            user: crate::rayu::RayuSessionUser {
+                id: 333,
+                email: Some("vscode@example.invalid".into()),
+                display_name: None,
+                avatar_url: None,
+                role: "user".into(),
+            },
+        };
+        crate::rayu::write_session_for(rayucode_core::product::Product::Cli, &dead_cli).unwrap();
+        crate::rayu::write_session_for(rayucode_core::product::Product::Desktop, &desktop).unwrap();
+        crate::rayu::write_session_for(rayucode_core::product::Product::Vscode, &vscode).unwrap();
+
+        let (p_vsc, s_vsc) =
+            select_hosted_session_for(Some(rayucode_core::product::Product::Vscode)).unwrap();
+        assert_eq!(p_vsc, rayucode_core::product::Product::Vscode);
+        assert_eq!(s_vsc.user.id, 333);
+
+        let (p_desk, s_desk) =
+            select_hosted_session_for(Some(rayucode_core::product::Product::Desktop)).unwrap();
+        assert_eq!(p_desk, rayucode_core::product::Product::Desktop);
+        assert_eq!(s_desk.user.id, 222);
+
+        // Requesting CLI skips dead_cli (111) and falls back to usable Desktop (222)
+        let (p_cli_fallback, s_cli_fallback) =
+            select_hosted_session_for(Some(rayucode_core::product::Product::Cli)).unwrap();
+        assert_ne!(s_cli_fallback.user.id, 111);
+        assert_eq!(p_cli_fallback, rayucode_core::product::Product::Desktop);
+
+        match prev_auth {
+            Some(v) => crate::env::set_var("RAYU_AUTH_CONFIG_DIR", v),
+            None => crate::env::remove_var("RAYU_AUTH_CONFIG_DIR"),
+        }
+        match prev_home {
+            Some(v) => crate::env::set_var("RAYU_HOME", v),
+            None => crate::env::remove_var("RAYU_HOME"),
+        }
     }
 }

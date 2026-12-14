@@ -191,7 +191,7 @@ pub(super) async fn try_execute_lock_free(
         RuntimeCommand::Overnight => overnight_lock_free(&ctx.session_id, args).await,
         RuntimeCommand::Background => background(&ctx.session_id, args).await,
         RuntimeCommand::Mcp => mcp(ctx, args).await,
-        RuntimeCommand::Telegram => telegram(args, ctx.sessions.as_ref()).await,
+        RuntimeCommand::Telegram => telegram(args, ctx.sessions.as_ref(), ctx.client_product).await,
         RuntimeCommand::Features => features(args).await,
         RuntimeCommand::Doctor => doctor(ctx, args).await,
         RuntimeCommand::SessionSearch => session_search(ctx, args).await,
@@ -1394,6 +1394,7 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
 async fn telegram(
     args: &[String],
     sessions: Option<&super::SessionAgents>,
+    client_product: rayucode_core::product::Product,
 ) -> Result<(Value, String)> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
@@ -1403,6 +1404,7 @@ async fn telegram(
                 let uninstall_enabled = crate::telegram_remote::uninstall::enabled();
                 let pending_count = crate::safety::telegram::pending().len();
                 let bridge_running = super::telegram_bridge::is_polling_active_or_spawned();
+                let last_error = super::telegram_bridge::last_error();
                 let auth_path = crate::telegram_remote::settings_path()
                     .ok()
                     .map(|p| p.display().to_string());
@@ -1431,7 +1433,7 @@ async fn telegram(
                                     .to_string(),
                             )
                         } else {
-                            None
+                            last_error.clone()
                         };
                         let (pairing_url, pairing_code, qr_size, qr_path) =
                             if link.owner.is_none() && !expired {
@@ -1467,6 +1469,7 @@ async fn telegram(
                             "pending_approvals_count": pending_count,
                             "bridge_running": effective_bridge_running,
                             "bridge_warning": bridge_warning,
+                            "last_error": last_error,
                         })
                     }
                     None => json!({
@@ -1490,6 +1493,7 @@ async fn telegram(
                         "pending_approvals_count": pending_count,
                         "bridge_running": bridge_running,
                         "bridge_warning": Value::Null,
+                        "last_error": Value::Null,
                     }),
                 };
                 let message = format!(
@@ -1625,6 +1629,8 @@ async fn telegram(
             } else {
                 crate::telegram_remote::disconnect(&link).await?;
             }
+            super::telegram_bridge::set_last_error(None);
+            super::telegram_bridge::notify_bridge();
             let data = json!({
                 "disconnected": true,
                 "was_linked": true,
@@ -1634,12 +1640,22 @@ async fn telegram(
             Ok((data, format!("Disconnected Telegram bot @{username}.")))
         }
         "link_hosted" => {
+            anyhow::ensure!(
+                super::telegram_bridge::is_polling_active_or_spawned(),
+                "Telegram polling bridge is not active on this daemon socket. Connect to the shared Rayu daemon (or restart it) before pairing Telegram."
+            );
             let replace_existing = args
                 .iter()
                 .skip(1)
                 .any(|arg| matches!(arg.as_str(), "replace" | "--replace-existing"));
             let (link, pairing_url, pairing_code) =
-                crate::telegram_remote::hosted_pairing_with_code(replace_existing).await?;
+                crate::telegram_remote::hosted_pairing_with_code_for(
+                    Some(client_product),
+                    replace_existing,
+                )
+                .await?;
+            super::telegram_bridge::set_last_error(None);
+            super::telegram_bridge::notify_bridge();
             let (qr_size, qr_path) = crate::telegram_remote::qr_svg_path(&pairing_url)
                 .map(|(size, path)| (Some(size), Some(path)))
                 .unwrap_or((None, None));
@@ -1663,6 +1679,10 @@ async fn telegram(
             Ok((data, message))
         }
         "link_botfather" => {
+            anyhow::ensure!(
+                super::telegram_bridge::is_polling_active_or_spawned(),
+                "Telegram polling bridge is not active on this daemon socket. Connect to the shared Rayu daemon (or restart it) before pairing Telegram."
+            );
             let Some(token) = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
                 bail!("Usage: telegram link_botfather <bot_token> [allowed_chat_id] [replace]");
             };
@@ -1684,6 +1704,8 @@ async fn telegram(
             let (link, pairing) =
                 crate::telegram_remote::botfather_pairing(token, allowed_chat_id, replace_existing)
                     .await?;
+            super::telegram_bridge::set_last_error(None);
+            super::telegram_bridge::notify_bridge();
             let (pairing_url, pairing_code, qr_size, qr_path) = match pairing {
                 Some((url, code)) => {
                     let (size, path) = crate::telegram_remote::qr_svg_path(&url)
@@ -1732,6 +1754,7 @@ async fn telegram(
             let session_id = session_id.to_owned();
             tokio::task::spawn_blocking(move || {
                 let link = crate::telegram_remote::select_session(&session_id)?;
+                super::telegram_bridge::notify_bridge();
                 let data = json!({
                     "ok": true,
                     "generation": link.generation.to_string(),
@@ -3095,7 +3118,10 @@ endpoint = \"https://example.invalid\"
             .unwrap();
         assert_eq!(triggered["triggered"], true);
         assert_eq!(triggered["schedule"]["enabled"], true);
-        let (tg_status, _) = telegram(&["status".into()], None).await.unwrap();
+        let (tg_status, _) =
+            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
+                .await
+                .unwrap();
         assert!(tg_status.get("bridge_running").is_some());
         let _ = schedules(&global_ctx, &["cancel".into(), cron_id])
             .await
@@ -3306,10 +3332,24 @@ endpoint = \"https://example.invalid\"
         assert!(qr_path.contains("v1h-"));
 
         // 2. Unconfigured status reports configured=false and auth_path.
-        let (unlinked, _) = telegram(&["status".into()], None).await.unwrap();
+        let (unlinked, _) =
+            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
+                .await
+                .unwrap();
         assert_eq!(unlinked["linked"], false);
         assert_eq!(unlinked["configured"], false);
         assert!(unlinked["auth_path"].as_str().is_some());
+
+        // Pairing must fail closed when no telegram_bridge is spawned/active.
+        assert!(
+            telegram(
+                &["link_hosted".into()],
+                None,
+                rayucode_core::product::Product::Desktop,
+            )
+            .await
+            .is_err()
+        );
 
         // 3. Persist a BotFather link and verify status + select_session + disconnect local_only.
         let mut link = crate::telegram_remote::Link::new(
@@ -3323,7 +3363,10 @@ endpoint = \"https://example.invalid\"
         link.pending_until = None;
         assert!(crate::telegram_remote::replace(None, Some(&link)).unwrap());
 
-        let (linked_status, _) = telegram(&["status".into()], None).await.unwrap();
+        let (linked_status, _) =
+            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
+                .await
+                .unwrap();
         assert_eq!(linked_status["linked"], true);
         assert_eq!(linked_status["configured"], true);
         assert_eq!(linked_status["mode"], "botfather");
@@ -3331,32 +3374,53 @@ endpoint = \"https://example.invalid\"
         assert_eq!(linked_status["owner_chat_id"], 987654321);
         assert_eq!(linked_status["generation"], link.generation.to_string());
 
-        let (sessions_data, _) = telegram(&["sessions".into()], None).await.unwrap();
+        let (sessions_data, _) =
+            telegram(&["sessions".into()], None, rayucode_core::product::Product::Cli)
+                .await
+                .unwrap();
         assert!(sessions_data["sessions"].is_array());
 
-        let (selected, _) = telegram(&["select_session".into(), "ses_alpha_42".into()], None)
-            .await
-            .unwrap();
+        let (selected, _) = telegram(
+            &["select_session".into(), "ses_alpha_42".into()],
+            None,
+            rayucode_core::product::Product::Cli,
+        )
+        .await
+        .unwrap();
         assert_eq!(selected["ok"], true);
         assert_eq!(selected["selected_session"], "ses_alpha_42");
 
-        let (after_select, _) = telegram(&["status".into()], None).await.unwrap();
+        let (after_select, _) =
+            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
+                .await
+                .unwrap();
         assert_eq!(after_select["selected_session"], "ses_alpha_42");
 
         // Reject invalid session id traversal.
         assert!(
-            telegram(&["select_session".into(), "../bad".into()], None)
-                .await
-                .is_err()
+            telegram(
+                &["select_session".into(), "../bad".into()],
+                None,
+                rayucode_core::product::Product::Cli,
+            )
+            .await
+            .is_err()
         );
 
         // Local-only disconnect removes local file cleanly without network calls.
-        let (disc, _) = telegram(&["disconnect".into(), "local_only".into()], None)
-            .await
-            .unwrap();
+        let (disc, _) = telegram(
+            &["disconnect".into(), "local_only".into()],
+            None,
+            rayucode_core::product::Product::Cli,
+        )
+        .await
+        .unwrap();
         assert_eq!(disc["disconnected"], true);
         assert_eq!(disc["local_only"], true);
-        let (final_status, _) = telegram(&["status".into()], None).await.unwrap();
+        let (final_status, _) =
+            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
+                .await
+                .unwrap();
         assert_eq!(final_status["configured"], false);
         assert_eq!(final_status["linked"], false);
     }

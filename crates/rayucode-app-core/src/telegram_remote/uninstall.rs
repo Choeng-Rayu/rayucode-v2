@@ -77,7 +77,10 @@ impl Plan {
             builds.canonicalize()? == builds
                 && versions.canonicalize()? == versions
                 && relative.components().count() == 2
-                && binary.file_name().and_then(|name| name.to_str()) == Some("rayu")
+                && binary
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_managed_rayu_binary_name)
                 && binary.is_file(),
             "The running Rayu CLI is outside the managed payload layout"
         );
@@ -156,6 +159,23 @@ impl Plan {
     }
 }
 
+fn is_managed_rayu_binary_name(name: &str) -> bool {
+    if name == "rayu" || name == "rayu.exe" {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("rayu-") else {
+        return false;
+    };
+    let stem = rest
+        .strip_suffix(".bin")
+        .or_else(|| rest.strip_suffix(".exe"));
+    stem.is_some_and(|s| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -182,6 +202,33 @@ mod tests {
         let plan = Plan::detect(&root, &bin, &payload)?;
         assert_eq!(plan.launchers, vec![bin.join("rayu"), stable.join("rayu")]);
         assert!(Plan::detect(&root, &bin, &project).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn managed_plan_accepts_v1_21_versioned_shared_engine_binary_names() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let payload = root.join("builds/versions/3.0.83/rayu-linux-x86_64.bin");
+        let stable = root.join("builds/stable");
+        let bin = root.join("bin");
+        for path in [payload.parent().unwrap(), &stable, &bin] {
+            std::fs::create_dir_all(path)?;
+        }
+        std::fs::write(&payload, "shared-engine")?;
+        symlink(&payload, stable.join("rayu"))?;
+        symlink(stable.join("rayu"), bin.join("rayu"))?;
+
+        let plan = Plan::detect(&root, &bin, &payload)?;
+        assert_eq!(plan.payload, payload);
+        assert_eq!(plan.launchers, vec![bin.join("rayu"), stable.join("rayu")]);
+
+        // Unrelated filenames inside versions/ must still be rejected.
+        let bad_payload = root.join("builds/versions/3.0.83/other-tool.bin");
+        std::fs::write(&bad_payload, "other")?;
+        assert!(Plan::detect(&root, &bin, &bad_payload).is_err());
         Ok(())
     }
 }
