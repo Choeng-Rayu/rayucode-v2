@@ -86,6 +86,21 @@ pub fn mask_secret_input(raw: &str) -> String {
         .collect()
 }
 
+/// Mask secret input and map a UTF-8 byte cursor index into the masked string.
+pub fn mask_secret_input_with_cursor(raw: &str, cursor_pos: usize) -> (String, usize) {
+    let masked = mask_secret_input(raw);
+    let char_idx = raw
+        .get(..cursor_pos.min(raw.len()))
+        .map(|prefix| prefix.chars().count())
+        .unwrap_or_else(|| raw.chars().count());
+    let masked_cursor = masked
+        .char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(masked.len());
+    (masked, masked_cursor)
+}
+
 pub(super) fn read_env_api_key() -> Option<String> {
     let raw = std::env::var(RAYU_API_KEY_ENV).ok()?;
     let value = sanitize_env_value(&raw);

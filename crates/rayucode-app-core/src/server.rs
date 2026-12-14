@@ -2431,6 +2431,7 @@ impl Server {
         if let Some(binary) = self::util::running_server_binary() {
             crate::logging::info(&format!("Server binary: {}", binary.display()));
         }
+        crate::rayu::record_daemon_startup_saved_api_key();
         // Ensure socket directory exists (for named sockets like /run/user/1000/rayu/)
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
