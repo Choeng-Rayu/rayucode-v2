@@ -149,3 +149,62 @@ async fn notify_auth_changed_clears_renewed_claude_login_failure() {
     assert!(crate::provider::provider_unavailability_detail_for_account("claude").is_none());
     crate::auth::claude::set_active_account_override(previous);
 }
+
+#[tokio::test]
+async fn notify_auth_changed_suppresses_catalog_activity_card_when_rayu_signed_out() {
+    let _guard = EnvGuard::save(&["RAYU_HOME", "XDG_CONFIG_HOME", "RAYU_API_KEY"]);
+    let temp = tempfile::tempdir().unwrap();
+    crate::env::set_var("RAYU_HOME", temp.path().to_str().unwrap());
+    crate::env::set_var("XDG_CONFIG_HOME", temp.path().to_str().unwrap());
+    crate::env::remove_var("RAYU_API_KEY");
+    let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
+    crate::auth::AuthStatus::invalidate_cache();
+
+    let provider: Arc<dyn Provider> = Arc::new(AuthChangeMockProvider::new());
+    let agent = Arc::new(Mutex::new(Agent::new(provider.clone(), Registry::empty())));
+    let session_id = agent.lock().await.session_id().to_string();
+    let sessions = Arc::new(crate::server::session_manager::SessionManager::from_agents(
+        HashMap::new(),
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    handle_notify_auth_changed(
+        73,
+        None,
+        None,
+        false,
+        rayucode_core::product::Product::Cli,
+        &provider,
+        &provider,
+        &sessions,
+        &session_id,
+        &agent,
+        &tx,
+    )
+    .await;
+
+    let mut saw_done = false;
+    let mut saw_models = false;
+    let mut saw_catalog_card = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+            Ok(Some(ServerEvent::Done { id: 73 })) => saw_done = true,
+            Ok(Some(ServerEvent::AvailableModelsUpdated { .. })) => saw_models = true,
+            Ok(Some(ServerEvent::Notification {
+                notification_type:
+                    crate::protocol::NotificationType::Message {
+                        scope: Some(scope), ..
+                    },
+                ..
+            })) if scope == "catalog_activity" => saw_catalog_card = true,
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(saw_done, "logout auth refresh must still ack Done");
+    assert!(saw_models, "logout auth refresh must still push updated models");
+    assert!(
+        !saw_catalog_card,
+        "signed-out Rayu logout must NOT emit a misleading 'Model access refreshed' card"
+    );
+}

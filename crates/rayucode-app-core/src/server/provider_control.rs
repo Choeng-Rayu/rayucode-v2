@@ -2,7 +2,9 @@
 
 use crate::agent::Agent;
 use crate::auth::lifecycle::{AuthActivationRequest, AuthActivationResult};
-use crate::protocol::{AuthChanged, NotificationType, ServerEvent};
+use crate::protocol::{AuthChanged, ServerEvent};
+#[cfg(test)]
+use crate::protocol::NotificationType;
 use crate::provider::{ModelCatalogRefreshSummary, ModelRoute, Provider, RouteSelection};
 use rayucode_provider_core::ModelCatalogSnapshot;
 use std::collections::HashMap;
@@ -90,7 +92,7 @@ pub(super) async fn try_available_models_catalog_offloaded(
 
 #[path = "provider_control/catalog_activity.rs"]
 mod catalog_activity;
-use catalog_activity::format_auth_catalog_refresh_complete;
+use catalog_activity::{format_auth_catalog_refresh_complete, send_catalog_activity};
 
 #[path = "provider_control/deferred_operations.rs"]
 mod deferred_operations;
@@ -629,19 +631,6 @@ pub(super) async fn handle_refresh_models(
     let _ = client_event_tx.send(ServerEvent::Done { id });
 }
 
-fn send_catalog_activity(client_event_tx: &mpsc::UnboundedSender<ServerEvent>, message: &str) {
-    let _ = client_event_tx.send(ServerEvent::Notification {
-        from_session: "rayu".to_string(),
-        from_name: Some("Rayu".to_string()),
-        notification_type: NotificationType::Message {
-            scope: Some("catalog_activity".to_string()),
-            channel: None,
-            tldr: None,
-        },
-        message: message.to_string(),
-    });
-}
-
 /// Apply at a turn boundary, without blocking the connection's request reader.
 pub(super) async fn handle_set_context_cap(
     id: u64,
@@ -964,6 +953,8 @@ pub(super) async fn handle_notify_auth_changed(
     let refresh_started = Instant::now();
     let product_scoped =
         is_product_scoped_rayu_auth_change(provider_hint.as_deref(), auth.as_ref());
+    let suppress_logout_catalog_card =
+        catalog_activity::prepare_rayu_auth_sync(product_scoped, client_product);
     let product_filter = product_scoped.then_some(client_product);
     if product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);
@@ -994,13 +985,14 @@ pub(super) async fn handle_notify_auth_changed(
     };
     let auth_refresh_generation = begin_auth_refresh(&session_id);
     let activation_request = AuthActivationRequest::new(provider_hint, auth);
-    crate::bus::Bus::global().publish(crate::bus::BusEvent::UiActivity(
-        crate::bus::UiActivity::auth(
+    if !suppress_logout_catalog_card {
+        let activity = crate::bus::UiActivity::auth(
             Some(session_id.clone()),
             "",
             Some("Auth: refreshing providers..."),
-        ),
-    ));
+        );
+        crate::bus::Bus::global().publish(crate::bus::BusEvent::UiActivity(activity));
+    }
     let targets =
         auth_refresh_targets(provider_template, provider, agent, sessions, product_filter).await;
     let client_event_tx_clone = client_event_tx.clone();
@@ -1070,13 +1062,14 @@ pub(super) async fn handle_notify_auth_changed(
         };
 
         crate::bus::Bus::global().publish_models_updated();
-        crate::bus::Bus::global().publish(crate::bus::BusEvent::UiActivity(
-            crate::bus::UiActivity::catalog(
+        if !suppress_logout_catalog_card {
+            let activity = crate::bus::UiActivity::catalog(
                 Some(session_id.clone()),
                 "",
                 Some("Auth: model routes updating..."),
-            ),
-        ));
+            );
+            crate::bus::Bus::global().publish(crate::bus::BusEvent::UiActivity(activity));
+        }
 
         // Hot-initializing providers is synchronous, while dynamic catalogs may
         // continue refreshing in the background. Push an immediate snapshot so
@@ -1232,7 +1225,7 @@ pub(super) async fn handle_notify_auth_changed(
                 ("timed_out", refresh_timed_out.to_string()),
             ],
         );
-        send_catalog_activity(&client_event_tx_clone, &catalog_message);
+        if !suppress_logout_catalog_card { send_catalog_activity(&client_event_tx_clone, &catalog_message); }
         finish_auth_refresh(&session_id, auth_refresh_generation);
     });
     let _ = client_event_tx.send(ServerEvent::Done { id });
@@ -1254,6 +1247,7 @@ pub(super) async fn handle_unbound_notify_auth_changed(
 ) {
     let product_scoped =
         is_product_scoped_rayu_auth_change(provider_hint.as_deref(), auth.as_ref());
+    catalog_activity::sync_rayu_env_if_relevant(product_scoped);
     let product_filter = product_scoped.then_some(client_product);
     if product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);
