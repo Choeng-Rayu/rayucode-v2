@@ -3,7 +3,7 @@
 ## Repository Scope
 
 - The Rust CLI/daemon (`crates/`, `src/`) is the single coding engine shared across CLI/TUI and the standalone RayuCode client repository (`Choeng-Rayu/rayucode-app`, which houses both RayuCode Desktop and RayuCode for VS Code).
-- `sdk/typescript` and `packages/*` (`session-core`, `ui`) are the shared TypeScript packages consumed by `Choeng-Rayu/rayucode-app` (pinned via `engine.json` and `scripts/sync-engine.mjs`).
+- `sdk/typescript` and `packages/*` (`session-core`, `ui`, `acp-client`) are the shared TypeScript packages (`Choeng-Rayu/rayucode-app` syncs `sdk/typescript`, `packages/session-core`, and `packages/ui` via `engine.json` and `scripts/sync-engine.mjs`).
 - `prototype/` is the frozen HTML/CSS visual golden baseline shared by RayuCode Desktop and VS Code, codified in root `DESIGN.md`.
 - **Both RayuCode Desktop (`desktop/`) and RayuCode for VS Code (`vscode/`) have moved permanently to `Choeng-Rayu/rayucode-app`.** Do not add or duplicate Electron/Desktop or VS Code extension UI code inside `rayucode-v2`; release engine/SDK updates here and bump `engine.json` in `Choeng-Rayu/rayucode-app`.
 
@@ -25,7 +25,7 @@ Before finishing an engine change, check:
    `crates/rayucode-sdk`): additive only, new fields optional with serde
    defaults, `API_VERSION_MINOR` bumped in Rust and `sdk/typescript/src/protocol.ts`,
    new behavior gated by `Capabilities`, schema snapshot tests updated.
-3. **Shared TS packages** (`sdk/typescript`, `packages/*`): `npm run check:ts` passes.
+3. **Shared TS packages** (`sdk/typescript`, `packages/*`): run `pnpm --dir <pkg> run check` (or `npm --prefix <pkg> run check`) on `sdk/typescript`, `packages/session-core`, `packages/ui`, and `packages/acp-client`.
 4. **CLI flags clients spawn** (`rayu api-bridge`, `rayu serve`): added, never renamed or removed.
 5. **Service calls** (`crates/rayucode-base/src/rayu/*`, `crates/rayucode-provider-rayu-runtime`):
    bearer tokens only to validated base URLs, `x-rayu-client` kept, shape
@@ -51,7 +51,7 @@ Every coordinator, sub-agent, and swarm worker touching shared UI (`packages/ui/
 
 1. **Read Authority Files First:** Before writing any UI code, read `DESIGN.md` and the matching `prototype/*.html` reference file.
 2. **Single-Source Semantic Token Styling:**
-   - All theme/accent colors, borders, specular bevels, and surfaces MUST come from semantic CSS tokens (`bg-chrome`, `bg-canvas`, `bg-pane`, `bg-raised`, `bg-inset`, `bg-active`, `text-ink`, `text-body`, `text-muted`, `text-accent`, `border-hairline`, `border-premium`).
+   - All theme/accent colors, borders, specular bevels, and surfaces MUST come from semantic tokens: `--rc-*` / `rc-*` CSS custom properties and Tailwind preset (`packages/ui/src/styles/{tokens.css,components.css,themes/*,tailwind.preset.ts}`) inside `packages/ui/`, and the `DESIGN.md` `src/styles/globals.css` tokens (`bg-chrome`, `bg-canvas`, `bg-pane`, `bg-raised`, `bg-inset`, `bg-active`, `text-ink`, `text-body`, `text-muted`, `text-accent`, `border-hairline`, `border-premium`) in Desktop (`Choeng-Rayu/rayucode-app`).
    - Raw hex literals (`#...`), arbitrary Tailwind color classes (`bg-[#...]`), default shadcn zinc/slate classes, and UI emojis in TSX are forbidden.
 3. **Client Repo Sync Contract (`Choeng-Rayu/rayucode-app`):**
    - `release.yml` compiles the unified `rayu` binary (CLI + TUI + Daemon + `api-bridge`) once for all 6 OS/arch targets with `SHA256SUMS` and notifies `Choeng-Rayu/rayucode-app` (`engine-released` dispatch when `RAYUCODE_APP_DISPATCH_TOKEN` is configured).

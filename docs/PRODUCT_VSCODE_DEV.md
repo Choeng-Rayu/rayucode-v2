@@ -1,89 +1,109 @@
-# VS Code Extension Developer Guide
+# Product 3: VS Code Extension Developer Guide
 
-RayuCode for VS Code lives in [vscode/](../vscode). See [vscode/README.md](../vscode/README.md) for user installation and shortcuts, [vscode/VSCODE_DESIGN.md](../vscode/VSCODE_DESIGN.md) for the binding design token contract, and [vscode/docs/ARCHITECTURE.md](../vscode/docs/ARCHITECTURE.md) for the three-tier architecture.
+RayuCode for VS Code lives permanently in **[`Choeng-Rayu/rayucode-app`](https://github.com/Choeng-Rayu/rayucode-app)** under `vscode/` (sibling checkout `../rayucode-app/vscode`). Do not add VS Code extension code back into `rayucode-v2`.
 
-## Architecture & Entry Points
+- **Extension repository:** [`Choeng-Rayu/rayucode-app/vscode`](https://github.com/Choeng-Rayu/rayucode-app/tree/main/vscode)
+- **Key reference docs in `rayucode-app`:** `vscode/README.md`, `vscode/VSCODE_DESIGN.md`, `vscode/docs/ARCHITECTURE.md`, and `how-to-release-vscode.md`
+- **Public end-user guide:** [RayuCode-Docs](https://github.com/Rayu-Code/RayuCode-Docs) ([rayucode.com/docs/17-vscode-extension](https://rayucode.com/docs/17-vscode-extension))
 
-| Layer | Entry Point | Build Tool | Responsibility |
-| :--- | :--- | :--- | :--- |
-| **Extension Host** | [vscode/host/harnessExtension.ts](../vscode/host/harnessExtension.ts) | `esbuild` (Node 22 CJS) | Extension activation, commands, status bar, `BridgeManager` auto-spawn, `SessionHub` multi-surface fanout, Zod RPC routers, `EditorBridge`, `GitChangesBridge`, and `WorkspacePanelManager` |
-| **Shared Protocol** | [vscode/shared/vscodeProtocol.ts](../vscode/shared/vscodeProtocol.ts) | TypeScript (`zod` only) | Frozen browser-safe Host ↔ Webview message envelopes and typed RPC contracts across all 11 domains |
-| **Webview App** | [vscode/webview/src/main.tsx](../vscode/webview/src/main.tsx) & [App.tsx](../vscode/webview/src/App.tsx) | Vite 6 + Tailwind CSS v4 (ESM) | React 19 dual-form-factor UI (`sidebar` & `editorPanel`), 11 feature-sliced modules, self-hosted Inter/JetBrains Mono fonts, and VS Code polarity observer |
-| **Staging & VSIX** | [vscode/build.mjs](../vscode/build.mjs) & [vscode/package.mjs](../vscode/package.mjs) | Node + `@vscode/vsce` | Stages `dist/extension/{extension.js,media/*,package.json,README.md,LICENSE}` and packages `vscode/dist/rayucode-<version>.vsix` |
+---
 
-## Runtime Contract (Harness API v1.14)
+## Architecture & Entry Points (`../rayucode-app/vscode`)
 
-- **Bridge Auto-Discovery & Auto-Spawn:** `BridgeManager` (`vscode/host/runtime/bridgeManager.ts`) discovers `rayu` from `rayucode.binaryPath`, `RAYU_BINARY`, `~/.local/bin/rayu`, `~/.rayu/builds/{current,stable}/rayu`, or `PATH`, attaches to `rayu-api.sock`, or spawns `rayu --no-update api-bridge` under a lockfile guard when `rayucode.autoStartBridge` is enabled.
-- **Single Connection, Dual Surfaces:** `SessionHub` (`vscode/host/runtime/sessionHub.ts`) holds one `@rayu-dev/rayucode-sdk` connection per window and broadcasts live Harness frames, background process snapshots, and appearance sync events to both the Compact Sidebar (`rayucode.chat`) and the Full Editor Panel (`rayucode.workspace`).
-- **Interactive Tools & Permissions:** Sessions run with full interactive Rust tool execution, Harness API v1.14 `set_permission_mode`, `permission_response`, `question_response`, `BackgroundTool` (`Alt+B`), and `RuntimeCommand` routing.
-- **Security & Secret Handling:** The webview runs under a strict nonce-based CSP (`default-src 'none'`, `connect-src 'none'`, self-hosted fonts/assets via `webview.cspSource`). Provider API keys and Telegram tokens are forwarded straight to the Rust daemon and are never persisted in VS Code state or `settings.json`. Untrusted workspaces are explicitly disabled (`untrustedWorkspaces.supported: false`).
+| Layer | Entry Point (in `rayucode-app`) | Build Tool | Responsibility |
+|---|---|---|---|
+| **Extension Host** | `vscode/host/harnessExtension.ts` | `esbuild` (Node 22 CJS) | Activation (`^1.106.0`), commands, status bar, `BridgeManager` auto-download/spawn, `SessionHub` multi-surface fanout, typed RPC `featureRouters.ts`, `editorBridge.ts`, `gitChangesBridge.ts` (SCM delegation), `workspacePanelManager.ts`, and `rayuHostAuthManager.ts` |
+| **Shared Protocol** | `vscode/shared/vscodeProtocol.ts` | TypeScript (`zod`) | Frozen browser-safe Host ↔ Webview message envelopes and typed RPC contracts |
+| **Webview App** | `vscode/webview/src/main.tsx`, `vscode/webview/src/App.tsx` | Vite 6 + Tailwind CSS v4 (ESM) | React 19 UI across Secondary Sidebar `Workspace` (`rayucode.chat`), Editor Tab (`rayucode.workspace`), and `rayucode.swarm` tab, with 10 feature modules and self-hosted fonts |
+| **Staging & VSIX** | `vscode/build.mjs`, `vscode/package.mjs` | Node + `@vscode/vsce` | Stages `vscode/dist/extension/{extension.js,media/*,package.json,README.md,CHANGELOG.md,LICENSE}` from `vscode/extension.manifest.json` and packages `vscode/dist/rayucode-<version>.vsix` |
 
-## Developer Workflow
+---
 
-### 1. Standalone Webview Dev Preview (Vite + Mock Bridge)
+## Runtime Contract (Harness API v1.21)
 
-Run the React 19 webview directly in your browser on `http://localhost:5174` using [vscode/index.html](../vscode/index.html) and `mock-vscode-bridge.ts`:
+- **Engine Sync (`engine.json`):** `rayucode-app/engine.json` syncs `sdk/typescript`, `packages/session-core`, and `packages/ui` from `../rayucode-v2` (locally) or `Choeng-Rayu/rayucode-v2` releases into `.engine/`.
+- **Binary Discovery & Auto-Download (`vscode/host/runtime/bridgeManagerCore.ts`):**
+  - Resolves `rayu` from `rayucode.binaryPath` (global-scope only in untrusted workspaces), `RAYU_BINARY`, shared managed store (`~/.rayu/builds` / `%LOCALAPPDATA%\rayu\builds` / `$RAYU_HOME/builds`), local trusted repo `./target/{selfdev,release,debug}/rayu`, `~/.local/bin/rayu`, `~/.rayu/builds/{current,stable}/rayu`, absolute `PATH`, bundled fallback, or downloads and SHA-256 verifies a release from `Choeng-Rayu/rayucode-v2` into the shared store.
+  - Checks for newer engine releases on startup and every **1 hour** when `rayucode.autoUpdateEngine` is enabled, applying idle atomic upgrades via `upgrade_runtime_v1`.
+- **Shared Bridge & `Hello.product: "vscode"`:**
+  - Connects to `sharedApiSocketPath()` (`base_runtime_dir()/rayu-api.sock`) or spawns `rayu --no-update api-bridge --api-socket <path>` (stripping `RAYU_PRODUCT`) under a lockfile guard when `rayucode.autoStartBridge` is enabled.
+  - Handshakes with `Hello.product: "vscode"`. `SessionHub` holds one `@rayu-dev/rayucode-sdk` client per window and fans out frames across `rayucode.chat`, `rayucode.workspace`, and `rayucode.swarm`.
+- **Per-Product Auth Isolation:**
+  - `vscode/host/auth/rayuHostAuthManager.ts` (sharing `electron/shared/rayu-product-auth.ts`) stores VS Code's Rayu OAuth session in `~/.rayu/auth/vscode.json` (`RAYU_AUTH_CONFIG_DIR > RAYU_HOME > RAYU_CONFIG_DIR > ~/.rayu`) when `product_isolation` is active, keeping CLI (`rayu-auth.json`) and Desktop (`auth/desktop.json`) sign-ins independent.
+  - Shared `RAYU_API_KEY` (`~/.config/rayucode/rayu.env`) is forwarded to the engine and never persisted in VS Code `settings.json` or extension state. Untrusted and virtual workspaces are disabled (`untrustedWorkspaces.supported: false`).
+- **CSP & Assets:** Webview runs under a strict nonce CSP (`default-src 'none'`, `connect-src 'none'`, self-hosted assets via `webview.cspSource`).
 
-```sh
-npm run dev:webview --workspace @rayu-dev/rayucode-vscode
+---
+
+## Developer Workflow (run from `../rayucode-app`)
+
+### 1. Sync & Build Shared Engine Packages
+
+```bash
+cd /home/rayu/rayu/rayucode-app
+pnpm sync:engine
+pnpm install
+pnpm build:engine
 ```
 
-### 2. Design Token & Architectural Boundary Linting
+### 2. Standalone Webview Dev Preview (Vite + Mock Bridge)
 
-All colors, surfaces, borders, and syntax tokens must come from [vscode/webview/src/styles/globals.css](../vscode/webview/src/styles/globals.css). Run the automated design linter to enforce zero raw hex colors, zero arbitrary Tailwind color classes, zero default gray/zinc/slate/neutral/stone classes, zero raw UI emojis, zero Node built-ins in webview code, and zero cross-feature deep imports:
+Run the React 19 webview directly at `http://localhost:5174` using `vscode/index.html`:
 
-```sh
-npm run lint:design --workspace @rayu-dev/rayucode-vscode
+```bash
+cd /home/rayu/rayu/rayucode-app
+pnpm --filter @rayu-dev/rayucode-vscode dev:webview
 ```
 
-### 3. Typecheck & Tests (Host + Vitest Webview)
+### 3. Design Linter, Typecheck, Tests, & Build
 
-```sh
-# Shared SDK & UI package checks
-npm run check:ts
+All colors, surfaces, borders, and tokens in the webview must come from `vscode/webview/src/styles/globals.css` (zero raw hex literals, zero arbitrary Tailwind colors, zero default gray/zinc/slate classes, zero UI emojis, zero Node builtins in webview code):
 
-# VS Code TypeScript strict check
-npm run typecheck --workspace @rayu-dev/rayucode-vscode
-
-# Host unit tests (node:test via esbuild) + Webview integration tests (Vitest + Testing Library)
-npm test --workspace @rayu-dev/rayucode-vscode
+```bash
+cd /home/rayu/rayu/rayucode-app
+pnpm --filter @rayu-dev/rayucode-vscode lint:design
+pnpm verify:vscode     # typecheck + lint:design + host & webview tests + build
 ```
 
-### 4. Rust Harness API Verification
+Run live Rust contract tests (not executed in CI) when a local `rayu` binary is built:
 
-When modifying Rust Harness API frames or runtime commands:
-
-```sh
-cargo test -p rayucode-harness-api -p rayucode-harness-api-server
-cargo test -p rayucode-app-core --lib runtime_commands
+```bash
+cd /home/rayu/rayu/rayucode-app
+pnpm --filter @rayu-dev/rayucode-vscode test:live-rust
 ```
 
-### 5. Build & Package `.vsix`
+### 4. Rust Harness API Verification (in `rayucode-v2`)
 
-```sh
-# Build SDK, UI, Extension Host (esbuild), and React 19 Webview (Vite 6)
-npm run build:vscode
+When modifying Harness API frames or runtime commands:
 
-# Build + package vscode/dist/rayucode-<version>.vsix
-npm run package:vscode
+```bash
+cd /home/rayu/rayu/rayucode-v2
+CARGO_NET_OFFLINE=true cargo test --offline -p rayucode-harness-api -p rayucode-harness-api-server
+CARGO_NET_OFFLINE=true cargo test --offline -p rayucode-app-core --lib runtime_commands
 ```
 
-### 6. Smoke-Testing in VS Code
+### 5. Package `.vsix` & Smoke-Test in VS Code
 
-Launch an Extension Development Host against the staged directory:
+```bash
+cd /home/rayu/rayu/rayucode-app
+pnpm build:vscode      # Builds engine packages + extension host (esbuild) + webview (Vite 6)
+pnpm package:vscode    # Packages vscode/dist/rayucode-<version>.vsix
+```
 
-```sh
+Launch an Extension Development Host against the staged directory (there is no `.vscode/launch.json` in `rayucode-app`):
+
+```bash
 code --extensionDevelopmentPath="$PWD/vscode/dist/extension" /path/to/trusted-workspace
 ```
 
-Or install the generated VSIX into a dedicated VS Code profile:
+Or install the `.vsix` into a dedicated profile:
 
-```sh
+```bash
 code --profile rayu-dev --install-extension "$PWD/vscode/dist/rayucode-<version>.vsix"
 ```
 
-Verify both the Compact Sidebar (`rayucode.chat`) and the Full Editor Panel (`rayucode.workspace`) across Warm Graphite Dark (Rayu Green & Ocean Blue), Warm Paper Light, and Match VS Code Theme modes.
+Verify the Secondary Sidebar (`rayucode.chat`), Editor Tab (`rayucode.workspace`), `rayucode.swarm` tab, and Source Control (`workbench.view.scm`) integration across Dark, Light, and Match VS Code Theme modes.
 
-### 7. Release
+### 6. Release
 
-Versioning, credentials, Marketplace publishing, and rollback are covered in [how-to-release-vscode.md](../how-to-release-vscode.md). In short: bump `vscode/extension.manifest.json` and `vscode/CHANGELOG.md`, then run `node scripts/publish_vscode.mjs` (package) and `node scripts/publish_vscode.mjs --publish` (upload), or push a `vscode-v*` tag to run [.github/workflows/publish-vscode.yml](../.github/workflows/publish-vscode.yml).
+Release versioning, Marketplace PATs, `pnpm release:vscode` (`scripts/publish_vscode.mjs`), and `.github/workflows/publish-vscode.yml` are documented in `how-to-release-vscode.md` inside `Choeng-Rayu/rayucode-app`.

@@ -5,7 +5,7 @@
  *    via an injected `postMessage` / `addEventListener` bridge (never calling
  *    `acquireVsCodeApi()` directly inside the shared package).
  * 2. `createWebSocketAdapter`: connects a Next.js / browser client directly to a
- *    RayuCode WebSocket harness bridge speaking protocol v1.12 JSON frames.
+ *    RayuCode WebSocket harness bridge speaking protocol v1.21 JSON frames.
  */
 
 import {

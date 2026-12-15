@@ -7,11 +7,11 @@ description: Calm, high-performance mission-control desktop workspace for RayuCo
 
 # RayuCode Desktop — Authoritative Design Contract (`DESIGN.md`)
 
-> **Binding Rule for All Agents & Engineers:** `prototype/` is the frozen visual golden baseline, and `desktop/src/styles/globals.css` is the single source of truth for all colors, surfaces, borders, bevels, and theme/accent tokens. Change a token once in `globals.css` and every screen updates. **Never** write raw hex colors (`#...`), arbitrary Tailwind color classes (`bg-[#...]`), default shadcn zinc/slate palette classes, or UI emojis in TSX.
+> **Binding Rule for All Agents & Engineers:** `prototype/` is the frozen visual golden baseline. In **RayuCode Desktop** (`Choeng-Rayu/rayucode-app`), `src/styles/globals.css` is the single source of truth for all colors, surfaces, borders, bevels, and theme/accent tokens. In this repo's shared `@rayu-dev/rayucode-ui` package (`packages/ui/`), semantic styling maps through `--rc-*` CSS custom properties and `rc-*` Tailwind utilities (`packages/ui/src/styles/tokens.css`, `themes/*.css`, `tailwind.preset.ts`). Change a token once and every surface updates. **Never** write raw hex colors (`#...`), arbitrary Tailwind color classes (`bg-[#...]`), default shadcn zinc/slate palette classes, or UI emojis in TSX.
 
 ---
 
-## 1. Themes & User-Selectable Accents (`desktop/src/styles/globals.css`)
+## 1. Themes & User-Selectable Accents (`rayucode-app/src/styles/globals.css` & `packages/ui/src/styles/`)
 
 ### Warm Graphite Dark (Default — `:root`)
 | Token | Value | Role |
@@ -119,9 +119,9 @@ description: Calm, high-performance mission-control desktop workspace for RayuCo
 
 ---
 
-## 4. Strict Anti-Slop Checklist (Enforced by `pnpm lint:design` & Code Review)
-- [ ] Zero raw hex colors (`#...`) or `bg-[#...]` / `text-[#...]` inside `desktop/src/**/*.{ts,tsx}`.
+## 4. Strict Anti-Slop Checklist (Enforced by `rayucode-app`'s `pnpm lint:design`, `packages/ui` Boundary Tests & Code Review)
+- [ ] Zero raw hex colors (`#...`) or `bg-[#...]` / `text-[#...]` inside React/TSX components (`rayucode-app/src/**/*.{ts,tsx}` and `packages/ui/src/**/*.{ts,tsx}`).
 - [ ] Zero default shadcn zinc/slate/gray/neutral classes (`bg-zinc-*`, `border-slate-*`, etc.).
 - [ ] Zero UI emoji characters in TSX (`lucide-react` or official brand SVGs only).
-- [ ] Every shadcn/Radix primitive checked via `node desktop/scripts/check-shadcn.mjs` before coding.
-- [ ] Every visual change verified at `1440×934` in Dark (Rayu Green), Dark (Ocean Blue), and Light themes against `prototype/`.
+- [ ] In `packages/ui/`, keep shared components purely token-driven (`--rc-*` / `rc-*`) with zero `acquireVsCodeApi` or Node builtins (`pnpm --dir packages/ui run check` / `npm --prefix packages/ui run check`).
+- [ ] Every visual change in Desktop (`Choeng-Rayu/rayucode-app`) verified at `1440×934` in Dark (Rayu Green), Dark (Ocean Blue), and Light themes against `prototype/`.

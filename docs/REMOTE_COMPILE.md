@@ -17,7 +17,7 @@ Account state is reported only in tool results. `action=status` and every
 compile check `/v1/me` with the configured RayuCode account credential, and the
 result distinguishes signed out, subscription required, available, service not
 enabled, and account status unknown. Signed-out and subscription-required
-results tell the agent to link to <https://rayucode.com/pricing>. Using a non-RayuCode
+results tell the agent to link to <https://rayucode.com/plans>. Using a non-RayuCode
 model does not prevent use of a RayuCode subscription.
 
 Every compilation checks access **before reading or uploading source**.

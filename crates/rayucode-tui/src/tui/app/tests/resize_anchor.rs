@@ -144,10 +144,26 @@ fn turn_credit_bar_stays_above_composer_on_short_screens() {
         assert!(frame.messages_area.height > 0);
         let input = frame.input_area.expect("editable input");
         assert_eq!(status.height, 1);
-        assert!(status.y < input.y && input.y - status.y <= 2);
+        let text = buffer_to_text(&terminal);
+        let max_gap = if height >= crate::tui::ui::working_tips::WORKING_TIP_MIN_HEIGHT
+            && width >= crate::tui::ui::working_tips::WORKING_TIP_MIN_WIDTH
+        {
+            assert!(
+                text.lines()
+                    .nth(usize::from(status.y + 1))
+                    .is_some_and(|line| line.contains("└ Tip:")),
+                "expected working tip directly under status at {width}x{height}:\n{text}"
+            );
+            3
+        } else {
+            2
+        };
         assert!(
-            buffer_to_text(&terminal)
-                .lines()
+            status.y < input.y && input.y - status.y <= max_gap,
+            "width={width} height={height} status={status:?} input={input:?}\n{text}"
+        );
+        assert!(
+            text.lines()
                 .nth(usize::from(status.y))
                 .unwrap()
                 .contains("3.75")

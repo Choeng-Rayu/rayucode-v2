@@ -1,106 +1,115 @@
-# Product 2: Desktop App Developer Guide (Rust + Slint)
+# Product 2: Desktop App Developer Guide (Electron + React 19)
 
-The RayuCode Desktop App lives in a dedicated sibling Rust repository (`../rayucode-desktop`) and pairs a **Slint** native UI with **`rayucode-sdk`** (`crates/rayucode-sdk`) so all agent turns, sessions, Rayu credits, and OS logins run natively in Rust on Linux, macOS, and Windows.
+RayuCode Desktop lives in the companion public repository **[`Choeng-Rayu/rayucode-app`](https://github.com/Choeng-Rayu/rayucode-app)** (typical sibling checkout `../rayucode-app`). It pairs an **Electron 45 + React 19 + Tailwind CSS v4** frontend with the shared **`rayu` Rust engine** (`rayu api-bridge` over Harness API `v1.21`) and consumes the shared TypeScript packages synced from `rayucode-v2`.
+
+> **Repository Boundary:** `rayucode-v2` owns the Rust engine, CLI/TUI, `sdk/typescript`, `packages/*`, `DESIGN.md`, and `prototype/`. Do not re-add Desktop UI code inside `rayucode-v2`; release engine/SDK updates here and sync them into `rayucode-app`. End-user Desktop docs live in [RayuCode-Docs](https://github.com/Rayu-Code/RayuCode-Docs) ([rayucode.com/docs/08-desktop-app](https://rayucode.com/docs/08-desktop-app)).
 
 ---
 
-## Tech Stack & Reusable Crates
+## Tech Stack & Architecture (`Choeng-Rayu/rayucode-app`)
 
-| Layer | Crate / Technology | Role | Source |
+| Layer | Technology / Package | Responsibility | Location in `rayucode-app` |
 |---|---|---|---|
-| **Desktop UI** | **Slint** (`slint` + `.slint` declarative views) | Native GPU-accelerated layout, transcript list, model picker, login sheet | `../rayucode-desktop/ui/*.slint` |
-| **Desktop Controller** | `rayucode-desktop-slint` | Maps `RayucodeClient` / `AuthClient` async events into `slint::VecModel` via `slint::invoke_from_event_loop` | `../rayucode-desktop` |
-| **Harness Bridge & Models** | Framework-free crates from `/home/rayu/rayu/jcode-desktop` | `desktop-harness` (sessions, remote targets, accounts), `desktop-model` (diff engine, PDF render, learning), `desktop-api`, `desktop-updater` | Reusable from `../jcode-desktop/crates/{jcode-desktop-harness,jcode-desktop-model,jcode-desktop-api,jcode-desktop-updater}` |
-| **Agent & Auth SDK** | `rayucode-sdk` (`path = "../rayucode-v2/crates/rayucode-sdk"`) | `RayucodeClient`, `AuthClient`, SSH transport, `ResponseStats`, `rayu_credits` | [`crates/rayucode-sdk`](../crates/rayucode-sdk) |
+| **Renderer UI** | React 19 (`19.3.1`), Tailwind CSS v4, Vite 8 (`8.3.8`), Radix UI, Zustand, TanStack Query | Composer (5 permission modes), quiet execution trace, inspector previews, Swarm/Agents/Automations/Plugins/Telegram views | `src/` (`src/App.tsx`, `src/features/*`) |
+| **Desktop Message UI** | `@rayu-dev/rayucode-message-ui` | Shared Desktop + VS Code rich message/trace components | `packages/message-ui/` |
+| **Electron Main & IPC** | Electron 45 (`45.4.1`), sandboxed `BrowserWindow`, `handleTrusted` IPC guard, `rayu-media://` | Daemon lifecycle (`daemon-client.ts`), Rayu OAuth & `RAYU_API_KEY` (`auth-bridge.ts`), Office/Browser/Terminal/Telegram/Git bridges | `electron/` (`electron/main.ts`, `electron/preload.cjs`) |
+| **Shared Engine Packages** | `@rayu-dev/rayucode-sdk`, `@rayu-dev/rayucode-session-core`, `@rayu-dev/rayucode-ui` | Harness NDJSON client, session/turn reducer, socket pool, micro-credit formatting (`rayuCredits`) | `.engine/` (synced from `../rayucode-v2`) |
+| **Rust Agent Engine** | `rayu` (`rayucode-v2`) | Multi-session daemon (`rayu serve`), Harness API (`rayu api-bridge` `v1.21`), tools, Swarm, MCP, gateway inference | `resources/bin/<os>-<arch>/` (packaged) or `../rayucode-v2/target/*` (local dev) |
 
-> **Note on `../jcode-desktop`:** Inspection of `../jcode-desktop` shows its harness, model, updater, and API crates have **zero UI-framework dependency** and already connect to the SDK (`RayucodeClient`). Only its `*-ui` / `*-ui-core` crates depend on GPUI — so **Slint** replaces the GPUI view layer cleanly while reusing the battle-tested harness/model Rust logic!
+### Security & Preload Boundary
+
+- `electron/main.ts` creates sandboxed `BrowserWindow` instances (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webviewTag: true`).
+- `electron/ipc-security.ts` validates every `ipcMain.handle` origin (`VITE_DEV_SERVER_URL` or `dist/index.html`) via `handleTrusted` / `assertTrustedSender`.
+- `electron/preload.cjs` exposes the typed `window.rayu` bridge (`auth`, `harness`, `cloud`, `native`, `office`, `media`, `browser`, `telegram`, `agents`, etc.); raw Node APIs are never exposed to `src/`.
 
 ---
 
-## Connecting `rayucode-desktop` to `rayucode-v2`
+## Syncing Engine Packages & Sidecar Binary (`engine.json`)
 
-In `../rayucode-desktop/Cargo.toml`:
+`rayucode-app/engine.json` configures the engine repository and shared TS packages:
 
-```toml
-[dependencies]
-slint = "1"
-rayucode-sdk = { path = "../rayucode-v2/crates/rayucode-sdk" }
-rayucode-harness-api = { path = "../rayucode-v2/crates/rayucode-harness-api" }
+```json
+{
+  "repo": "Choeng-Rayu/rayucode-v2",
+  "version": "latest",
+  "packages": [
+    "sdk/typescript",
+    "packages/session-core",
+    "packages/ui"
+  ]
+}
 ```
 
-Ensure `rayu` and `rayucode-harness-api-bridge` are installed from `rayucode-v2`:
+- **Local TypeScript package sync (`scripts/sync-engine.mjs`):**
+  - When running locally (`!CI && !--remote`) with a sibling `../rayucode-v2` checkout present, `pnpm sync:engine` copies `sdk/typescript`, `packages/session-core`, and `packages/ui` directly from `../rayucode-v2` into `.engine/` and normalizes workspace dependencies to `workspace:*`.
+  - With `--remote`, `--version <tag>`, or in CI, it resolves `"latest"` (or the pinned tag) from `Choeng-Rayu/rayucode-v2` GitHub Releases / `release-metadata` and clones only the 3 package paths.
+- **Lockstep latest sync + Rust sidecar (`pnpm engine:latest`):**
+  - `scripts/use-latest-engine.mjs` resolves the newest published `rayucode-v2` tag **once**, verifies `SHA256SUMS`, runs `sync-engine.mjs --remote --version <tag>` and `stage-rayu-binary.mjs --engine-version <tag>`, and verifies `.engine/sync-meta.json` and `resources/bin/<os>-<arch>/engine-manifest.json` match. Pass `--pin` (`pnpm engine:latest:pin`) to write the tag to `engine.json`.
+  - Release CI stamps `bundledVersion` without overwriting `"version": "latest"`.
+
+---
+
+## Runtime Connection, `Hello.product`, & Binary Discovery
+
+### 1. Shared Daemon & Harness API `v1.21`
+
+- Desktop connects to `sharedApiSocketPath()` (`base_runtime_dir()/rayu-api.sock` on Unix, named pipe on Windows) via `SessionSocketPool` (`electron/daemon-client.ts`).
+- When no bridge is listening, `electron/shared/shared-bridge-spawn.ts` spawns `rayu --no-update api-bridge --api-socket <path>` under `<socket>.spawn.lock`. `sharedEngineSpawnEnv` **deletes `RAYU_PRODUCT`** and sets `RAYU_NO_AUTO_UPDATE=1` and `RAYU_DEFERRED_AUTH_BOOTSTRAP=1` so the daemon stays shared across CLI, Desktop, and VS Code.
+- On `Hello`, Desktop identifies as **`product: "desktop"`**. The v1.21+ bridge echoes `product_isolation`, `product:desktop`, `shared_daemon_v1`, `multi_product_sessions`, and (for local socket listeners) `upgrade_runtime_v1`.
+- If an older `< v1.21` daemon occupies the socket without `shared_daemon_v1`, Desktop falls back to an isolated `--product desktop` instance until upgraded.
+
+### 2. Local Binary Resolution Order (`resolveLocalRayuBinaryWithMeta`)
+
+1. `RAYU_BINARY` environment override (when set and exists).
+2. Unpackaged dev mode (`!isPackaged && !preferManaged`): newest existing binary in `../rayucode-v2/target/{selfdev,release,debug}/rayu(.exe)`.
+3. Shared managed engine store (`$RAYU_HOME/builds`, `%LOCALAPPDATA%\rayu\builds`, or `~/.rayu/builds`) when `>=` bundled version (or `preferManaged`).
+4. Bundled `resources/bin/<os>-<arch>/rayu(.exe)` (seeded into the shared store on first launch).
+5. Local CLI installs (`~/.local/bin/rayu`, `~/.rayu/builds/{current,stable}/rayu`, `~/.cargo/bin/rayu`, Homebrew/system paths) and absolute `PATH` directories.
+6. Auto-download of SHA-256 verified release assets from `Choeng-Rayu/rayucode-v2` into the shared store, with idle atomic upgrades via `ApiRequest::UpgradeRuntime`.
+
+### 3. Auth, Models & Credits Patterns
+
+- **Rayu Auth:** Implemented in `electron/auth-bridge.ts` and `electron/shared/rayu-product-auth.ts` (see [`DESKTOP_AUTH_SDK.md`](./DESKTOP_AUTH_SDK.md) for the complete flow, `~/.rayu/auth/desktop.json` isolation, loopback OAuth, and `RAYU_API_KEY`).
+- **Gateway Model Order:** `runtime.routes` from `getRuntimeInfo` arrives ordered by the live Rayu gateway's `display_order` — never re-sort routes alphabetically in UI state.
+- **Micro-Credits:** Reuse `@rayu-dev/rayucode-sdk`'s `RayuCreditsAccumulator` and `rayuCredits` helpers rather than reimplementing credit arithmetic.
+
+---
+
+## Local Development & Verification Workflow
+
+### 1. Build the local Rust engine in `rayucode-v2`
 
 ```bash
 cd /home/rayu/rayu/rayucode-v2
-umask 022 && CARGO_NET_OFFLINE=true bash scripts/install_release.sh --fast
+cargo build --profile selfdev -p rayucode --bin rayu
+# Or install into ~/.rayu/builds/current and reload running daemons:
+# umask 022 && CARGO_NET_OFFLINE=true bash scripts/install_release.sh --fast
 ```
 
-`RayucodeClient::connect(ConnectOptions::default())` connects to the shared daemon bridge (`~/.rayu/rayu-api.sock` or `XDG_RUNTIME_DIR/rayu-api.sock`), or `launch_instance(...)` starts an isolated app-owned daemon when running in embedded mode.
+### 2. Sync, build, and run Desktop in `rayucode-app`
 
----
-
-## Core SDK Integration Patterns for Slint
-
-### 1. Streaming Session Events & Rayu Credits into Slint
-
-```rust
-use rayucode_sdk::{
-    ApiEvent, ConnectOptions, RayuCreditsAccumulator, RayucodeClient,
-    rayu_credits_label, rayu_credits_tooltip,
-};
-
-let client = RayucodeClient::connect(ConnectOptions::default())?;
-let events = client.events(None); // Broadcast stream across open panels
-
-std::thread::spawn(move || {
-    let mut credits = RayuCreditsAccumulator::new();
-    while let Some(event) = events.next() {
-        match event {
-            ApiEvent::TextDelta { session_id, text, .. } => {
-                // Marshal onto Slint UI thread:
-                // slint::invoke_from_event_loop(move || { ... });
-            }
-            ApiEvent::RayuCredits { session_id, turn_credits, .. } => {
-                credits.sync_turn_total(turn_credits);
-                let label = credits.formatted_label(true); // "Credits so far: ..."
-                let tooltip = rayu_credits_tooltip(turn_credits);
-                // Update Slint footer property for session_id
-            }
-            ApiEvent::TurnDone { session_id, .. } => {
-                if let Some(total) = credits.total_credits() {
-                    let final_label = rayu_credits_label(total, false); // "Credits: ..."
-                }
-                credits.reset();
-            }
-            _ => {}
-        }
-    }
-});
+```bash
+cd /home/rayu/rayu/rayucode-app
+pnpm sync:engine
+pnpm install
+pnpm build:engine
+pnpm dev:electron     # Builds renderer + Electron main and launches Electron against ../rayucode-v2/target/*
 ```
 
-### 2. Model Selector (Preserving Rayu-First Gateway Order)
+To point Desktop at an explicit `rayu` binary:
 
-Call `client.get_runtime_info(&session_id)` to populate the Slint `ModelPicker` model:
-- `runtime.routes: Vec<ModelRouteInfo>` already orders configured **Rayu Auth / `RAYU_API_KEY`** models at the top in exact live gateway `display_order`.
-- **Do not re-sort `runtime.routes` alphabetically** in Slint/Rust UI state.
-- Call `client.set_model(&session_id, &route.model)` when the user selects a route.
+```bash
+RAYU_BINARY=/home/rayu/rayu/rayucode-v2/target/selfdev/rayu pnpm dev:electron
+```
 
-### 3. Native Desktop Login (`AuthClient`)
+### 3. Verify & Package
 
-Follow the full native login contract in [`DESKTOP_AUTH_SDK.md`](./DESKTOP_AUTH_SDK.md):
-- Intercept `/login` before `send_message`.
-- Populate providers with `AuthClient::providers()` and match selections using `resolve_provider()`.
-- For `LoginMethod::ApiKey`, submit via `RayucodeClient::set_api_key(&provider.id, &key)` and immediately zero/clear the Slint `TextInput` buffer.
-- For Rayu / OAuth / device flows, run `flow.start()`, `flow.wait_for_callback()`, and `flow.cancel()` on background threads and open `prompt.auth_url` with `rayucode-desktop-open` (never print raw URLs or secrets to chat).
+```bash
+cd /home/rayu/rayu/rayucode-app
+pnpm verify          # typecheck + eslint + lint:design + vitest + build
+pnpm test:release-scripts
+# Packaging (stages binary + builds electron-builder target):
+# pnpm package:mac | pnpm package:win | pnpm package:linux
+```
 
----
-
-## Development & Verification Checklist
-
-1. Keep non-UI business logic (session store, diff parsing, credit accumulation, remote SSH managers) in Slint-free crates so tests run in ~1 second without opening GUI windows:
-   ```bash
-   cargo test --offline -p rayucode-desktop-harness
-   cargo test --offline -p rayucode-desktop-model
-   ```
-2. Keep Slint `.slint` components focused on presentation bound to lightweight properties and `VecModel` rows.
-3. Verify parity with CLI: open the same workspace session in both `rayu` and Desktop — messages, `/model` ordering, tool approvals, and `Credits: X.XX` footers should match identically.
+For Desktop-specific UI tokens and visual parity rules, inspect `../rayucode-v2/DESIGN.md`, `../rayucode-v2/prototype/`, and `../rayucode-app/scripts/lint-design.mjs`.

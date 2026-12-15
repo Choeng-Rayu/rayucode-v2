@@ -4,6 +4,8 @@ pub enum CopySelectionPane {
     SidePane,
     /// The prompt composer (input box) where the user types the next message.
     Input,
+    /// Pinned tasks, working status, tips, notifications, and footer chrome.
+    Status,
 }
 
 impl CopySelectionPane {
@@ -12,6 +14,7 @@ impl CopySelectionPane {
             Self::Chat => "Chat",
             Self::SidePane => "Side pane",
             Self::Input => "Input",
+            Self::Status => "Status",
         }
     }
 }

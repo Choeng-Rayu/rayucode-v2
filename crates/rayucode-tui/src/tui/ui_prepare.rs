@@ -10,8 +10,9 @@ use rayucode_tui_messages::{PreparedFileLink, PreparedToolToggle};
 #[path = "ui_prepare/live_and_links.rs"]
 mod live_and_links;
 use live_and_links::{
-    extend_prepared_links_and_toggles, prepare_live_reasoning, prepare_streaming_cached,
-    prepend_prepared_links_and_toggles, remap_wrapped_links_and_toggles, resolve_working_dir,
+    empty_prepared_messages, extend_prepared_links_and_toggles, linkify_assistant_range_into,
+    prepare_live_reasoning, prepare_streaming_cached, prepend_prepared_links_and_toggles,
+    remap_wrapped_links_and_toggles, resolve_working_dir,
 };
 
 /// Memoized auxiliary render data for an assistant message (markdown line
@@ -239,27 +240,6 @@ fn push_user_prompt_lines(
             end_col: prompt_width,
         }));
         line_copy_offsets.push(prefix_width);
-    }
-}
-
-fn empty_prepared_messages() -> PreparedMessages {
-    PreparedMessages {
-        wrapped_lines: Vec::new(),
-        wrapped_plain_lines: Arc::new(Vec::new()),
-        wrapped_copy_offsets: Arc::new(Vec::new()),
-        raw_plain_lines: Arc::new(Vec::new()),
-        wrapped_line_map: Arc::new(Vec::new()),
-        wrapped_user_indices: Vec::new(),
-        wrapped_user_prompt_starts: Vec::new(),
-        wrapped_user_prompt_ends: Vec::new(),
-        user_prompt_texts: Vec::new(),
-        image_regions: Vec::new(),
-        edit_tool_ranges: Vec::new(),
-        copy_targets: Vec::new(),
-        file_links: Vec::new(),
-        tool_toggles: Vec::new(),
-        message_boundaries: Vec::new(),
-        mermaid_pending_epoch: None,
     }
 }
 
@@ -1536,6 +1516,7 @@ struct BodyAcc {
     file_links: Vec<PreparedFileLink>,
     tool_toggles: Vec<PreparedToolToggle>,
     assistant_line_ranges: Vec<std::ops::Range<usize>>,
+    session_paths_cache: std::cell::OnceCell<Vec<String>>,
     /// One entry per rendered message, in order: `(msg_hash, lines_len_after,
     /// raw_len_after, user_prompt_len_after)`. `lines_len_after` counts any
     /// separator blank pushed at the start of that message, so truncating the
@@ -1727,10 +1708,14 @@ fn render_message_into(
                     ));
                 }
             }
-            if acc.lines.len() > assistant_start_line {
-                acc.assistant_line_ranges
-                    .push(assistant_start_line..acc.lines.len());
-            }
+            linkify_assistant_range_into(
+                &mut acc.lines,
+                assistant_start_line,
+                ctx.working_dir.as_deref(),
+                ctx.messages,
+                &acc.session_paths_cache,
+                &mut acc.file_links,
+            );
         }
         "meta" => {
             let raw_line = acc.raw_plain_lines.len();

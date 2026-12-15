@@ -1,11 +1,10 @@
 # Public release build routing
 
-The tagged public release workflow (`.github/workflows/release.yml`) uses
-`CARGO_PROFILE_RELEASE_OPT_LEVEL=3`. Local Cargo profiles are unchanged:
-`release` remains level 1 and `selfdev` remains level 0, with existing
-per-package overrides retained.
+> **Current `Choeng-Rayu/rayucode-v2` Pipeline (v3+):** `.github/workflows/release.yml` sets **`RAYU_USE_PLAIN_CARGO: "1"`** and installs **`dtolnay/rust-toolchain@stable`** directly (with `sccache` and `Swatinem/rust-cache@v2`, `CARGO_PROFILE_RELEASE_OPT_LEVEL=3`, `LTO=thin`) across the **6 targets** (`x86_64-unknown-linux-gnu` via `scripts/build_linux_compat.sh`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`), followed by `sign-windows`, `zstd` binary deltas, `SHA256SUMS`, `release-metadata`, anonymous `verify-public-release`, and `notify-desktop-repo` (`engine-released` dispatch to `Choeng-Rayu/rayucode-app`). See [`RELEASE_CICD_GUIDE.md`](./RELEASE_CICD_GUIDE.md).
+>
+> **Historical Note:** The `justrust`, FreeBSD, and `v0.96.0`/`v0.97.0` recovery sections below document the earlier `Choeng-Rayu/rayucode` v0.9x build-routing setup prior to switching `release.yml` to plain Cargo + `dtolnay/rust-toolchain@stable`. Local Cargo profiles remain level 1 for `release` and level 0 for `selfdev`.
 
-## justrust integration
+## Historical: `justrust` integration (pre-`RAYU_USE_PLAIN_CARGO=1`)
 
 Linux, macOS, and Windows compilation uses the pinned justrust client installed
 by `scripts/install_justrust_ci.sh`. The installer selects the compiler host,

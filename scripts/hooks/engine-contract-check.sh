@@ -41,7 +41,7 @@ while IFS= read -r path; do
     crates/rayucode-harness-api/*|crates/rayucode-harness-api-server/*|\
     crates/rayucode-protocol/*|crates/rayucode-sdk/*)
       protocol=1 ;;
-    sdk/typescript/*|packages/session-core/*|packages/ui/*)
+    sdk/typescript/*|packages/session-core/*|packages/ui/*|packages/acp-client/*)
       ts=1 ;;
     src/cli/args.rs|src/cli/args/*|crates/rayucode-app-core/src/server/*)
       cli=1 ;;
@@ -87,10 +87,10 @@ fi
 
 if [ $ts = 1 ]; then
   if first_time ts; then
-    add "- Shared TS packages (sdk/typescript, packages/session-core, packages/ui): consumed by Desktop and VS Code. Keep /browser free of Node builtins; UI follows DESIGN.md tokens."
-    add "  Run: npm run typecheck:ts && npm run check:ts. After release, rayucode-app: pnpm sync:engine && pnpm build:engine && pnpm verify && pnpm verify:vscode"
+    add "- Shared TS packages (sdk/typescript, packages/session-core, packages/ui, packages/acp-client): consumed by Desktop and VS Code. Keep /browser free of Node builtins; UI follows DESIGN.md tokens (--rc-* / rc-* in packages/ui)."
+    add "  Run: pnpm --dir sdk/typescript run check && pnpm --dir packages/session-core run check && pnpm --dir packages/ui run check && pnpm --dir packages/acp-client run check (or npm --prefix <pkg> run check). After release, rayucode-app: pnpm sync:engine && pnpm build:engine && pnpm verify && pnpm verify:vscode"
   else
-    add "- Shared TS packages: npm run check:ts, then the rayucode-app follow-up."
+    add "- Shared TS packages: run per-package checks (pnpm --dir sdk/typescript run check, etc.), then the rayucode-app follow-up."
   fi
 fi
 

@@ -1,6 +1,8 @@
 # RayuCode Agent Client Protocol (ACP)
 
-`rayu acp` exposes the shared Rayu daemon over **ACP v1** (newline-delimited JSON-RPC 2.0 over stdio or any bidirectional async stream) so **RayuCode Desktop**, **RayuCode VS Code Extension**, **Zed**, **JetBrains IDEs**, **Neovim**, and any other ACP-compatible host share the exact same engine, credentials, models, skills, and session history.
+`rayu acp` exposes the shared Rayu daemon over **ACP v1** (newline-delimited JSON-RPC 2.0 over stdio or any bidirectional async stream) so **Zed**, **JetBrains IDEs**, **Neovim**, and other external ACP-compatible hosts share the same engine, credentials, models, skills, and session history.
+
+> **First-Party Apps (`Choeng-Rayu/rayucode-app`):** RayuCode Desktop and RayuCode for VS Code (both in `Choeng-Rayu/rayucode-app`, with VS Code under `vscode/`) do **not** use `rayu acp` — they connect directly over **`rayu api-bridge`** (Harness API `v1.21`, `Hello.product: "desktop" | "vscode"`). See [`PRODUCT_DESKTOP_DEV.md`](./PRODUCT_DESKTOP_DEV.md) and [`PRODUCT_VSCODE_DEV.md`](./PRODUCT_VSCODE_DEV.md).
 
 ## Architecture
 
@@ -8,9 +10,9 @@
   - Backed by the shared Rayu daemon (`~/.rayu`), so sessions created in CLI, TUI, Desktop, VS Code, Zed, JetBrains, or Neovim are immediately shared via `session/list`, `session/load`, `session/resume`, and `session/fork`.
   - **Profiles**:
     - `standard` (default): strict ACP v1 spec for third-party IDEs (`rayu acp`).
-    - `extended` / `full`: standard ACP v1 **plus** `_rayu/server_event` notifications for first-party Rayu hosts (`rayu acp --profile extended --product studio` for Desktop, `rayu acp --profile extended --product rayucode` for VS Code, or per-connection `_meta.rayu.profile` in `initialize`).
+    - `extended` / `full`: standard ACP v1 **plus** `_rayu/server_event` notifications for custom ACP hosts (`rayu acp --profile extended --product <cli|studio|rayucode>` or per-connection `_meta.rayu.profile` in `initialize`).
 - **Shared TypeScript Client (`packages/acp-client` — `@rayu-dev/rayucode-acp-client`)**:
-  - Reusable across `desktop/`, `vscode/`, and Node tooling.
+  - Reusable across external ACP integrations and Node tooling.
   - Typed bidirectional JSON-RPC 2.0 client (`AcpClient.spawn(...)` or custom `AcpTransport`), permission prompt handler (`onPermissionRequest`), update streams (`onSessionUpdate`, `onRayuServerEvent`), structured `-32000` auth error detection (`isAuthRequiredError`), and IDE config builders (`buildIdeAcpConfig`).
 
 ## Supported ACP Methods
@@ -65,17 +67,17 @@
 }
 ```
 
-### RayuCode Desktop / VS Code Extension (TypeScript)
+### Custom Node / TypeScript ACP Client (`@rayu-dev/rayucode-acp-client`)
 ```ts
 import { AcpClient } from "@rayu-dev/rayucode-acp-client";
 
-const client = AcpClient.spawn({ profile: "extended", product: "studio" }); // or "rayucode" for VS Code
+const client = AcpClient.spawn({ profile: "extended", product: "cli" });
 client.onPermissionRequest(async (req) => ({
   outcome: { outcome: "selected", optionId: "allow_once" },
 }));
 await client.initialize({
-  clientInfo: { name: "rayucode-desktop", version: "0.1.0" },
+  clientInfo: { name: "custom-acp-host", version: "0.1.0" },
   profile: "extended",
-  product: "studio",
+  product: "cli",
 });
 ```
