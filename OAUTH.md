@@ -1,4 +1,6 @@
-# Auth Notes: OAuth + API-key Providers
+# Auth Notes: Rayu Authentication (+ Legacy / Test-Harness Providers)
+
+> **Production Build Scope:** Release and source builds of `rayucode-v2` are **unconditionally Rayu-only** (`other_providers_enabled() == false` in `crates/rayucode-build-meta/src/lib.rs`; `src/cli/startup.rs` registers only `RayuProvider`, and `src/cli/dispatch.rs` rejects other `--provider` / `--provider-profile` values). Sections below after **Rayu (RayuCode)** cover dormant third-party auth code retained in `crates/rayucode-base/src/auth/` (with disconnected provider runtimes in `crates/un-use-provider/`) for Cargo test harnesses and historical reference.
 
 This document explains how authentication works in RayuCode (`rayu`).
 
@@ -12,7 +14,11 @@ for future sessions and still leaves the original file untouched (no move,
 rewrite, or permission mutation). Symlinked external auth files are rejected.
 
 Credentials are stored locally:
-- Rayu (RayuCode) account session (if logged in via `rayu login --provider rayu`): `~/.rayu/rayu-auth.json` (shared with the Rayu TypeScript CLI), or the `RAYU_API_KEY` env var
+- Rayu (RayuCode) account session (`rayu login --provider rayu`):
+  - CLI/TUI: `~/.rayu/rayu-auth.json` (shared with legacy `rayu-cli`)
+  - RayuCode Desktop (`Hello.product = "desktop"`): `~/.rayu/auth/desktop.json`
+  - RayuCode for VS Code (`Hello.product = "vscode"`): `~/.rayu/auth/vscode.json`
+  - Key-only auth: `RAYU_API_KEY` env var or `~/.config/rayucode/rayu.env` (written at `0600` by `rayu login --provider rayu-api` or `rayu account` / `--api-key`)
 - RayuCode Claude OAuth (if logged in via `rayu login --provider claude`): `~/.rayu/auth.json`
 - Claude Code CLI: `~/.claude/.credentials.json` (Linux/Windows), or the **macOS login Keychain** item `Claude Code-credentials` (the default on macOS, where the JSON file usually does not exist), or the `CLAUDE_CODE_OAUTH_TOKEN` env var (set by `claude setup-token`)
 - OpenCode (optional provider/OAuth import source): `~/.local/share/opencode/auth.json`
@@ -59,14 +65,14 @@ login provider id is `rayu` (display "Rayu", aliases `rayucode` and
 4. The session is saved to `~/.rayu/rayu-auth.json` (0600). Login times out after
    5 minutes if no callback arrives.
 
-### Shared session file
-- Path: `~/.rayu/rayu-auth.json`, shared byte-for-byte with the Rayu TypeScript
-  CLI (rayu-cli). Signing in with either tool signs the other in.
+### Per-Product Session Files (`v1.21+`)
+- CLI/TUI: `<auth_dir>/rayu-auth.json`, shared byte-for-byte with legacy `rayu-cli`.
+- Desktop / VS Code: `<auth_dir>/auth/desktop.json` and `<auth_dir>/auth/vscode.json` (isolated sign-in per product on the shared daemon, while `RAYU_API_KEY`, config, and sessions remain shared).
 - Shape (camelCase): `accessToken`, `refreshToken`, `expiresAt` (epoch
   **milliseconds**), and `user` (`id` numeric, `email`, `displayName`,
   `avatarUrl`, `role`).
-- Written atomically with 0600 permissions; never logged.
-- Config dir resolution: `RAYU_AUTH_CONFIG_DIR` > `RAYU_CONFIG_DIR` > `~/.rayu`.
+- Written atomically with `0600` permissions (`0700` on `auth/`); never logged.
+- Auth dir precedence: `RAYU_AUTH_CONFIG_DIR` > `RAYU_HOME` > `RAYU_CONFIG_DIR` > `~/.rayu`.
 
 ### Token refresh
 - Proactive refresh once `expiresAt - 60_000` (60s skew) is reached; single-flight
@@ -89,7 +95,8 @@ login provider id is `rayu` (display "Rayu", aliases `rayucode` and
 - `RAYU_API_URL` (default `https://api.rayucode.com/api`)
 - `RAYU_WEB_URL` (default `https://rayucode.com`)
 - `RAYU_GATEWAY_URL` (default `https://gateway.rayucode.com`)
-- `RAYU_CONFIG_DIR` / `RAYU_AUTH_CONFIG_DIR` (session directory)
+- `RAYU_AUTH_CONFIG_DIR` / `RAYU_HOME` / `RAYU_CONFIG_DIR` (session directory)
+- `~/.config/rayucode/rayu.env` (`RAYU_API_KEY`, `RAYU_FALLBACK_MODEL`)
 
 Trailing slashes are stripped. HTTPS is accepted anywhere; plain HTTP is allowed
 only for loopback hosts; URLs with embedded userinfo are rejected. An invalid
@@ -105,7 +112,7 @@ credential-embedded endpoints are refused before any Bearer credential is sent.
 ### Chat wire
 - `POST {gateway}/anthropic/v1/messages` (Anthropic Messages API).
 - Headers: `Authorization: Bearer <credential>`, `anthropic-version: 2023-06-01`,
-  `x-rayu-client: cli`. Never `x-api-key`. Redirects are rejected so the Bearer
+  `x-rayu-client: <product>` (Rust engine sends `cli`, `rayucode`, `studio`, or `api`; Desktop/VS Code TS clients send `desktop` / `vscode` on account/gateway calls; accepted by newer gateways alongside legacy aliases). Never `x-api-key`. Redirects are rejected so the Bearer
   credential cannot be moved off-origin.
 
 ### Live model discovery

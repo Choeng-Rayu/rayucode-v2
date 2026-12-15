@@ -1299,6 +1299,22 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
 
+        if app_mod::auth::handle_removed_account_command(app, trimmed) {
+            return Ok(());
+        }
+
+        if app_mod::auth::is_rayu_logout_reauth_command(trimmed) {
+            if app.is_processing
+                && let Err(err) = remote.cancel_with_reason("logout").await
+            {
+                crate::logging::warn(&format!(
+                    "Could not cancel active remote turn before /logout: {err}"
+                ));
+            }
+            app.trigger_rayu_logout_reauth();
+            return Ok(());
+        }
+
         if app_mod::commands::handle_goals_command(app, trimmed) {
             return Ok(());
         }

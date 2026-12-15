@@ -12,8 +12,8 @@ pub(super) use auth_muse as auth_muse_helpers;
 #[path = "auth_types.rs"]
 mod auth_types;
 pub(crate) use self::auth_account_commands::{
-    handle_auth_command, handle_ssh_auth_doctor_remote, handle_ssh_usage_command_remote,
-    save_openai_fast_setting_local,
+    handle_auth_command, handle_removed_account_command, handle_ssh_auth_doctor_remote,
+    handle_ssh_usage_command_remote, is_rayu_logout_reauth_command, save_openai_fast_setting_local,
 };
 pub(super) use self::auth_types::PendingLogin;
 
@@ -214,7 +214,7 @@ impl App {
     /// `RAYU_API_KEY`), clear any in-process `RAYU_API_KEY` env var, notify
     /// listeners silently, and exit the TUI back to the First-Launch Auth
     /// Screen (`RunResult.logout_reauth = true`).
-    pub(super) fn trigger_rayu_logout_reauth(&mut self) {
+    pub(in crate::tui::app) fn trigger_rayu_logout_reauth(&mut self) {
         self.clear_pending_rayu_login();
         let had_env_key = crate::rayu::has_env_api_key();
         let had_saved_key = crate::rayu::has_saved_api_key();
@@ -348,8 +348,8 @@ impl App {
                 Ok("Logged out of Gemini.".to_string())
             }
             _ => Ok(format!(
-                "Logout for {} is not automated yet. Remove its saved API key or external CLI session from /account {} settings.",
-                provider.display_name, provider.id
+                "Logout for {} is not automated yet. Remove its saved API key or external CLI session manually.",
+                provider.display_name
             )),
         })();
 

@@ -8,7 +8,7 @@ Unix socket. Schema drift is guarded from both sides: a Rust test fails if a
 variant is added without mirroring it here, and a Node test fails if the tag
 sets diverge.
 
-Full documentation: **[rayucode.com/sdk](https://rayucode.com/sdk)**
+Full documentation: **[rayucode.com/docs](https://rayucode.com/docs)** ([`sdk/typescript`](https://github.com/Choeng-Rayu/rayucode-v2/tree/main/sdk/typescript))
 
 ## Install
 
@@ -92,7 +92,7 @@ Swap `launch` for `connect` to drive the user's own rayu instead of a private
 instance; everything after that line is identical.
 
 A complete runnable application is available in
-[`examples/demo-app`](https://github.com/Choeng-Rayu/rayucode/tree/master/sdk/typescript/examples/demo-app).
+[`examples/demo-app`](https://github.com/Choeng-Rayu/rayucode-v2/tree/main/sdk/typescript/examples/demo-app).
 
 ```ts
 import { RayucodeClient } from "@rayu-dev/rayucode-sdk";

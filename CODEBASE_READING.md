@@ -16,27 +16,20 @@ It is one engine with four surfaces:
 
 | Surface | UI | Language | Talks to the core via |
 | --- | --- | --- | --- |
-| CLI / TUI | Ratatui | Rust | direct, plus the daemon socket |
-| Desktop | Slint | Rust | `crates/rayucode-sdk` over the harness API bridge |
-| VS Code | React webview | TypeScript | `@rayu-dev/rayucode-sdk` + `@rayu-dev/rayucode-ui` |
-| Web | Next.js | TypeScript | same TS SDK + UI packages |
+| CLI / TUI | Ratatui | Rust | direct, plus the daemon socket (`rayu.sock`) |
+| Desktop | Electron + React 19 | TypeScript | `rayu api-bridge` (`v1.21` NDJSON on `rayu-api.sock`) + `@rayu-dev/rayucode-sdk` (`Choeng-Rayu/rayucode-app`) |
+| VS Code | React webview | TypeScript | Extension Host + `rayu api-bridge` (`v1.21`), `@rayu-dev/rayucode-sdk`, `@rayu-dev/rayucode-ui` (`Choeng-Rayu/rayucode-app`) |
+| Web | Next.js | TypeScript | `@rayu-dev/rayucode-sdk` + `@rayu-dev/rayucode-ui` (`Choeng-Rayu/rayu-web`) |
 
-The shared TypeScript engine packages live in this repo (`sdk/typescript`,
-`packages/session-core`, `packages/ui`); the React Desktop and VS Code clients
-live in `Choeng-Rayu/rayucode-app`.
+The shared TypeScript packages live in this repo (`sdk/typescript`,
+`packages/session-core`, `packages/ui`, `packages/acp-client`); the React
+Desktop and VS Code clients live in `Choeng-Rayu/rayucode-app`.
 
-## 2. Number check
+## 2. Workspace Shape (Current v3)
 
-| Measure | Value |
-| --- | ---: |
-| Workspace crates | 90 |
-| Rust files | ~2,079 |
-| Rust lines (incl. tests) | ~974,000 |
-| TypeScript/TSX lines | ~47,700 |
-| Root `src/` files | 95 |
-| Files in `rayucode-tui` | 550 |
-| Registered base tools | 24 + conditional |
-| `Request` variants in the protocol | 93 |
+> Note: exact file/line counts evolve; see `Cargo.toml` (`workspace.members`) for
+> the active crate list (currently 77 members; third-party providers are excluded
+> under `crates/un-use-provider/`).
 
 Roughly 68% of the Rust sits in three crates: `rayucode-tui` (292k lines),
 `rayucode-app-core` (193k), `rayucode-base` (169k). Everything else is a leaf.
@@ -68,11 +61,12 @@ concluding a module lives where the path suggests.
   batch, side-panel). Serde shapes and pure helpers only: no tokio, no
   filesystem, no network, no globals. Split out so a contract edit does not
   recompile the heavy graph.
-- **Provider crates**: `provider-<name>` holds the wire schema,
-  `provider-<name>-runtime` holds the client. Present for anthropic, openai,
-  openrouter, gemini, copilot, bedrock, antigravity, cursor, grok-build, rayu.
-  Shared abstractions live in `provider-core`; static catalogs in
-  `provider-metadata`; diagnostics in `provider-doctor`.
+- **Provider crates**: active workspace crates are
+  `rayucode-provider-rayu-runtime` (hosted Rayu runtime), `provider-core`,
+  `provider-metadata`, `provider-doctor`, and `provider-env`. Archived
+  third-party provider crates (`anthropic`, `openai`, `openrouter`, `gemini`,
+  `copilot`, `bedrock`, `antigravity`, `cursor`, `grok-build`) live excluded in
+  `crates/un-use-provider/`.
 - **Tool infrastructure**: `tool-core` (`Tool` trait, `intent` /
   `accept_large_output` schema injection), `tool-types` (`ToolOutput`),
   `command-risk` (destructive-command classification), `codemode` (sandboxed JS
@@ -131,7 +125,7 @@ Design decisions that are easy to mistake for accidents:
 - **Tools run under a foreground budget.** `agent/tool_handoff.rs` runs the tool
   on a session-scoped task; past `tools.auto_background_timeout_ms` the call is
   adopted as a background task and the turn keeps streaming.
-- **Two tools are excluded from that handoff by name**: `ask_user` and
+- **Two tools are excluded from that handoff by name**: `ask_user_question` and
   `bg(action=wait)`. A human decision, or a deliberate wait, must stay on the
   live turn that owns the response channel.
 - **Retry budgets are per failure mode**, not one counter: context-limit,
@@ -149,10 +143,11 @@ once in a `OnceLock` and shared across sessions by `Arc` clone; `base_tools`
 then clones that map and adds the two it must build per session. `Registry::new`
 layers the remaining per-session tools on top.
 
-Verified cached base set (`base_tools`, `OnceLock`): `read`, `write`,
-`agentgrep`, `side_panel`, `panel`, `edit`, `apply_patch`, `bash`, `browser`,
-`open`, `webfetch`, `websearch`, `maintainer_feedback`, `rayu_docs`, `todo`,
-`bg`, `session_search`, `memory`, `gmail`, `calendar`, `schedule`, `selfdev`,
+Verified cached base set (`base_tools_for_working_dir`, `OnceLock`): `read`, `write`,
+`agentgrep`, `side_panel`, `panel`, `edit`, `notebook_edit`, `apply_patch`,
+`bash`, `browser`, `open`, `webfetch`, `websearch`, `maintainer_feedback`,
+`rayu_docs`, `ask_user_question`, `exit_plan_mode`, `todo`, `bg`,
+`session_search`, `memory`, `gmail`, `calendar`, `schedule`, `selfdev`,
 `desktop_selfdev`, plus `macos_computer_use` on macOS only.
 
 Added on every call after the cached map: `skill_manage` and `swarm`. Both need
@@ -161,9 +156,10 @@ registry, and `swarm` builds its description from the user-editable swarm prompt
 once per session (so existing sessions keep a stable tool definition and KV
 cache while new ones pick up prompt edits).
 
-Added by `Registry::new` per session or conditionally: `batch`,
-`conversation_search`, `codemode` (only when `[tools] codemode = true`), and
-`integration_tools` (only when `[sponsors] enabled = true`).
+Added per session or conditionally: `batch`, `conversation_search`, `codemode`
+(only when `[tools] codemode = true`), and `integration_tools` (only when
+`[sponsors] enabled = true`), plus dynamic MCP tools (`mcp__*` / `mcp_search` /
+`mcp_call`).
 
 Two aliases survive for compatibility: `multiedit` → `edit`, `patch` →
 `apply_patch`, resolved in `resolve_tool_name`.
@@ -179,14 +175,9 @@ Rules enforced centrally instead of per tool:
   Desktop checkouts and `desktop_selfdev` in non-Desktop ones, because subcalls
   reach the registry without passing `validate_tool_allowed`.
 
-Notable absence, confirmed by grep: **there is no `ask_user` tool in this
-build.** The string appears only in Telegram approvals, the `tool_handoff`
-exclusion list, and permission plumbing. There is no constructor and no
-registration. `user_response.rs` is the nearest relative.
-
-Second finding: tool registration is stringly typed. Names are literals in
-`base_tools`, so nothing catches a typo or a missing tool at compile time. That
-is how the `ask_user` gap stays invisible.
+Note that tool registration is stringly typed in `base_tools_for_working_dir`:
+`ask_user_question` and `exit_plan_mode` are active base tools, while user
+response plumbing also lives in `user_response.rs`.
 
 ## 8. Providers and auth
 
@@ -210,30 +201,25 @@ and [`OAUTH.md`](OAUTH.md).
 
 ## 9. Build identity and the working tree
 
-`rayucode-build-meta` computes every `RAYU_*` compile-time value in one build
-script: version, git hash/date/tag, semver, changelog. Its own package version is
-deliberately unrelated to rayu's, so it parses the root `Cargo.toml` for the base
-semver. It uses no `rerun-if-changed`, so git state cannot loop the build.
+`rayucode-build-meta` computes compile-time metadata in one build script:
+version, git hash/date/tag, semver, changelog, and `RAYU_FALLBACK_MODEL`
+(read from `.env` or process env). Its own package version is deliberately
+unrelated to rayu's, so it parses the root `Cargo.toml` for the base semver.
+It avoids unnecessary git reruns while re-running on `.env` / root manifest edits.
 
-The uncommitted work in this tree is one coherent feature plus its fallout:
-**an `ENABLE_OTHER_PROVIDER` compile-time switch.** 53 files, ~2,084 insertions.
+Production binaries are **unconditionally Rayu-only**:
 
-- The flag resolves from process env, falling back to the workspace `.env`, and
-  is exposed as `other_providers_enabled()` from `rayucode-build-meta`.
-- When false, the binary is Rayu-only: `login_providers()` returns one entry,
-  `openai_compatible_profiles()` is empty, the catalog scheduler no-ops, SSH
-  account import is gated, and user-facing guidance rewrites to Rayu-only text.
-- `is_known_other_provider_id` lets an explicit `--provider claude` fail with a
-  real explanation instead of "unknown provider".
-- `ScopedOtherProvidersGuard` makes both modes testable from a single build.
-- The auth status cache key now includes the flag, so flipping it in tests
-  cannot serve a stale snapshot from the other mode. This is the same bug class
-  as the `RAYU_HOME` cache-key issue (#361).
-- Alongside it: a `ServerEvent::RayuCredits` event (credits, turn_credits,
-  optional `billable_tokens` / `tokens_per_credit`, omitted from the wire when
-  absent, tested in `crates/rayucode-protocol/src/protocol_tests/rayu_credits.rs`),
-  a browser-safe TypeScript SDK entrypoint at `sdk/typescript/src/browser.ts`
-  with zero Node builtins (consumed by Desktop and VS Code in `Choeng-Rayu/rayucode-app`).
+- `other_providers_enabled()` in `crates/rayucode-build-meta/src/lib.rs` returns
+  `false` in production builds (`true` only under Cargo test harnesses unless
+  explicitly overridden via `ScopedOtherProvidersGuard` in tests).
+- `register_external_provider_runtimes()` in `src/cli/startup.rs` registers
+  only `rayucode_provider_rayu_runtime::RayuProvider`; non-Rayu `--provider`
+  or `--provider-profile` values are rejected in `src/cli/dispatch.rs`.
+- `ServerEvent::RayuCredits` streams per-turn credit telemetry (omitted when
+  absent, tested in `crates/rayucode-protocol/src/protocol_tests/rayu_credits.rs`).
+- Shared TypeScript packages in this repo: `sdk/typescript` (`@rayu-dev/rayucode-sdk`,
+  incl. zero-Node-builtin `./browser`), `packages/session-core`, `packages/ui`, and
+  `packages/acp-client` (protocol `v1.21`).
 
 ## 10. Compile-time layout, and why it looks this way
 
@@ -293,8 +279,9 @@ incidental.
 
 ## 13. The three things most likely to cost you an afternoon
 
-1. **You edited the wrong binary.** Builds are inert until
-   `~/.rayu/builds/shared-server/rayu` is repointed and the daemon restarted.
+1. **You edited the wrong binary.** Daemon upgrades aren't picked up until
+   the target binary symlink (`~/.rayu/builds/current/rayu` / `shared-server/rayu`)
+   is updated and the daemon reloaded (`rayu server reload` or `rayu self-dev --build`).
    Verify with `readlink -f`; `strings` on the symlink reads a path, not a
    program.
 2. **You instrumented with the wrong printer.** `crate::logging::info` writes to

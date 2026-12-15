@@ -1,5 +1,5 @@
 /**
- * Deterministic Harness API v1.14 session state reducer shared by RayuCode Web
+ * Deterministic Harness API v1.21 session state reducer shared by RayuCode Web
  * (Next.js) and the VS Code Extension Webview.
  *
  * Uses `RayuCreditsAccumulator` from `@rayu-dev/rayucode-sdk/browser` so live
@@ -231,7 +231,7 @@ export function setLocalPermissionMode(
 }
 
 /**
- * Pure reducer applying any Harness API v1.14 event frame to `ChatSessionState`.
+ * Pure reducer applying any Harness API v1.21 event frame to `ChatSessionState`.
  * Events targeting a different session (when `state.sessionId` is set) are ignored
  * except global events (`sessions`, `error`).
  */

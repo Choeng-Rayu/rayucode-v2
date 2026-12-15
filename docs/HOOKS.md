@@ -10,20 +10,26 @@ sessions appear*); lifecycle hooks tell you *what is happening inside them*.
 ```toml
 # ~/.rayu/config.toml
 [hooks]
-turn_start    = "~/bin/rayu-turn-busy"       # observer
-turn_end      = "~/bin/rayu-turn-notify"     # observer
-session_start = ""                            # observer
-session_end   = ""                            # observer
-pre_tool      = "~/bin/rayu-tool-policy"     # gate
-post_tool     = ""                            # observer
-post_tool_feedback = "~/bin/rayu-vale"       # feeds output back to the model
+turn_start            = "~/bin/rayu-turn-busy"       # observer
+turn_end              = "~/bin/rayu-turn-notify"     # observer
+session_start         = ""                           # observer
+session_end           = ""                           # observer
+pre_tool_transform    = ""                           # synchronous input transformer
+pre_tool              = "~/bin/rayu-tool-policy"     # gate
+post_tool             = ""                           # observer
+post_tool_feedback    = "~/bin/rayu-vale"            # feeds output back to the model
+session_start_context = ""                           # injects context on session start/resume/compact
+turn_start_context    = ""                           # injects context at the start of each turn
+pre_tool_transform_timeout_ms = 500
 pre_tool_timeout_ms = 5000
 post_tool_feedback_timeout_ms = 10000
+context_timeout_ms = 2000
 ```
 
-All eight command keys (`pre_tool_transform`, `turn_start`, `turn_end`,
-`session_start`, `session_end`, `pre_tool`, `post_tool`, and
-`post_tool_feedback`) accept either a command string or an array of strings.
+All ten command keys (`pre_tool_transform`, `turn_start`, `turn_end`,
+`session_start`, `session_end`, `pre_tool`, `post_tool`,
+`post_tool_feedback`, `session_start_context`, and `turn_start_context`) accept
+either a command string or an array of strings.
 Independent plugins can share an event without a dispatcher:
 
 ```toml
@@ -39,10 +45,8 @@ the first blocking result is returned. Transformers and feedback hooks also
 run sequentially in declaration order, as described below.
 
 Env overrides (always win; empty value disables a config hook):
-`RAYU_HOOK_TURN_START`, `RAYU_HOOK_TURN_END`, `RAYU_HOOK_SESSION_START`, `RAYU_HOOK_SESSION_END`,
-`RAYU_HOOK_PRE_TOOL`, `RAYU_HOOK_POST_TOOL`, `RAYU_HOOK_PRE_TOOL_TIMEOUT_MS`,
-`RAYU_HOOK_POST_TOOL_FEEDBACK`, `RAYU_HOOK_POST_TOOL_FEEDBACK_TIMEOUT_MS`,
-`RAYU_HOOK_PRE_TOOL_TRANSFORM`, `RAYU_HOOK_PRE_TOOL_TRANSFORM_TIMEOUT_MS`.
+- Commands: `RAYU_HOOK_PRE_TOOL_TRANSFORM`, `RAYU_HOOK_TURN_START`, `RAYU_HOOK_TURN_END`, `RAYU_HOOK_SESSION_START`, `RAYU_HOOK_SESSION_END`, `RAYU_HOOK_PRE_TOOL`, `RAYU_HOOK_POST_TOOL`, `RAYU_HOOK_POST_TOOL_FEEDBACK`, `RAYU_HOOK_SESSION_START_CONTEXT`, `RAYU_HOOK_TURN_START_CONTEXT`.
+- Timeouts: `RAYU_HOOK_PRE_TOOL_TRANSFORM_TIMEOUT_MS`, `RAYU_HOOK_PRE_TOOL_TIMEOUT_MS`, `RAYU_HOOK_POST_TOOL_FEEDBACK_TIMEOUT_MS`, `RAYU_HOOK_CONTEXT_TIMEOUT_MS`.
 Command overrides accept a command string or a TOML array of strings, for
 example `RAYU_HOOK_TURN_END='["notify-one", "notify-two"]'`.
 
@@ -56,7 +60,7 @@ example `RAYU_HOOK_TURN_END='["notify-one", "notify-two"]'`.
 
 | Variable | Meaning |
 | --- | --- |
-| `RAYU_HOOK_EVENT` | `turn_start`, `turn_end`, `session_start`, `session_end`, `pre_tool`, `post_tool`, `post_tool_feedback`, `pre_tool_transform` |
+| `RAYU_HOOK_EVENT` | `pre_tool_transform`, `turn_start`, `turn_end`, `session_start`, `session_end`, `pre_tool`, `post_tool`, `post_tool_feedback`, `session_start_context`, `turn_start_context` |
 | `RAYU_HOOK_SESSION_ID` | Session the event belongs to |
 | `RAYU_HOOK_CWD` | Session working directory |
 | `RAYU_HOOK_PAYLOAD` | JSON object mirroring all fields (capped at 16 KB) |
@@ -168,7 +172,15 @@ one-line reminder after that.
 post_tool_feedback = ["~/rayu/rayucode-v2/scripts/hooks/engine-contract-check.sh"]
 ```
 
-See `docs/ECOSYSTEM.md` for the contract itself.
+See [`ECOSYSTEM.md`](./ECOSYSTEM.md) for the contract itself.
+
+## Context hooks: `session_start_context` and `turn_start_context`
+
+Context hooks run **synchronously** and inject context into the model's session as system reminders. Both share the `context_timeout_ms` deadline (default `2000` ms, overridden via `RAYU_HOOK_CONTEXT_TIMEOUT_MS`) and fail open on timeout, spawn failure, or empty output.
+
+- **`session_start_context`**: Runs when a session becomes active (`RAYU_HOOK_SOURCE` = `"create"`, `"attach"`, `"resume"`, or `"compact"` after compaction). Useful for bootstrapping project instructions or skills context.
+- **`turn_start_context`**: Runs at the start of each user turn (`RAYU_HOOK_MODEL`, `RAYU_HOOK_SOURCE`). The user message is passed on **stdin**.
+- **Output format**: Plain non-empty stdout is injected verbatim (up to 8 KB per hook). If stdout is a JSON object, `rayu` extracts `hookSpecificOutput.additionalContext`, top-level `additionalContext` / `additional_context`, and `systemMessage` (compatible with Claude Code `SessionStart` / `UserPromptSubmit` shapes). Non-zero exit codes do not discard stdout; stderr is ignored. Multiple hooks run sequentially in declaration order.
 
 ## Gate hook: `pre_tool`
 

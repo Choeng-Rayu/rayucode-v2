@@ -1,7 +1,6 @@
 packages:
   - "sdk/typescript"
   - "packages/*"
-  - "vscode"
 
 linkWorkspacePackages: true
 onlyBuiltDependencies:

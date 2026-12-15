@@ -424,8 +424,8 @@ fn test_narrow_widths_keep_side_panel_editor_button_and_tool_chrome_bounded() {
 
 #[test]
 fn test_side_panel_code_viewer_wraps_long_lines_scrolls_to_target_and_reuses_tab() {
-    let _lock = scroll_render_test_lock();
     let _env_guard = crate::storage::lock_test_env();
+    let _lock = scroll_render_test_lock();
     crate::tui::ui_file_links::clear_path_exists_cache();
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -472,8 +472,8 @@ fn test_side_panel_code_viewer_wraps_long_lines_scrolls_to_target_and_reuses_tab
 
 #[test]
 fn test_light_theme_full_frame_inline_diff_and_links_adapt_cleanly() {
-    let _lock = scroll_render_test_lock();
     let _env_guard = crate::storage::lock_test_env();
+    let _lock = scroll_render_test_lock();
     let prev_preset = rayucode_tui_style::theme_preset();
     let prev_mode = rayucode_tui_style::theme_mode();
 

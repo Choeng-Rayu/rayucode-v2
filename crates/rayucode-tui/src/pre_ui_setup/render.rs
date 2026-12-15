@@ -29,7 +29,7 @@ pub(crate) fn render(frame: &mut Frame, state: &PreUiSetupState) {
         height: area.height.saturating_sub(2),
     };
 
-    let mut lines = build_header_lines(content_area.width);
+    let mut lines = build_header_lines(content_area.width, content_area.height);
     lines.push(Line::from(""));
 
     match state.current_step() {
@@ -59,8 +59,14 @@ pub(crate) fn render(frame: &mut Frame, state: &PreUiSetupState) {
     frame.render_widget(paragraph, content_area);
 }
 
-fn build_header_lines(max_width: u16) -> Vec<Line<'static>> {
-    let mut lines = brand_banner::banner_lines(BannerVariant::Welcome, max_width);
+fn build_header_lines(max_width: u16, max_height: u16) -> Vec<Line<'static>> {
+    // Omit the tall ASCII banner on compact terminals (such as 80x24) so the
+    // auth URL, error banner, and footer bar never clip off the bottom edge.
+    let mut lines = if max_height >= 26 {
+        brand_banner::banner_lines(BannerVariant::Welcome, max_width)
+    } else {
+        Vec::new()
+    };
     if !lines.is_empty() {
         lines.push(Line::from(""));
     }

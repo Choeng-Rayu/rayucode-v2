@@ -1,6 +1,8 @@
 # RayuCode Telemetry
 
-RayuCode (`rayu`) supports optional **minimal usage statistics** (disabled by default unless `RAYU_TELEMETRY=1` and `RAYU_TELEMETRY_URL` are configured) to help understand how many people use `rayu`, what providers/models are popular, whether onboarding works, which feature families are used, how often sessions succeed, and whether performance/regressions are improving. Ordinary telemetry does **not** contain prompts, source code, model responses, or conversation transcripts.
+> See also the user-facing privacy summary at [`rayucode.com/docs/09-telemetry-and-privacy`](https://rayucode.com/docs/09-telemetry-and-privacy). *(Note: current `rayucode-v2` production builds use only the hosted `rayu` provider; schema examples below showing third-party provider names reflect general payload fields supported by the telemetry schema.)*
+
+RayuCode (`rayu`) supports optional **minimal usage statistics** (disabled by default unless `RAYU_TELEMETRY=1` and `RAYU_TELEMETRY_URL` are configured) to help understand how many people use `rayu`, what models/features are popular, whether onboarding works, which feature families are used, how often sessions succeed, and whether performance/regressions are improving. Ordinary telemetry does **not** contain prompts, source code, model responses, or conversation transcripts.
 
 RayuCode also offers a separate, optional transcript-sharing program. It is off by
 default and requires choosing **Share full transcripts** in the telemetry

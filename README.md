@@ -42,6 +42,13 @@ irm https://raw.githubusercontent.com/Choeng-Rayu/rayucode-v2/main/scripts/insta
 
 Prebuilt binaries and `SHA256SUMS` for Linux, macOS, and Windows are published on [GitHub Releases](https://github.com/Choeng-Rayu/rayucode-v2/releases/latest).
 
+## Product Family & Documentation
+
+- **CLI, TUI & Shared Rust Engine** (`rayu` binary, `rayu serve`, `rayu api-bridge`, `rayu acp`, TypeScript SDK & shared packages): this repository (`Choeng-Rayu/rayucode-v2`).
+- **RayuCode Desktop & RayuCode for VS Code**: [`Choeng-Rayu/rayucode-app`](https://github.com/Choeng-Rayu/rayucode-app) (Desktop installers at [`rayucode.com/desktop`](https://rayucode.com/desktop)).
+- **User Documentation**: [rayucode.com/docs](https://rayucode.com/docs) ([`Rayu-Code/RayuCode-Docs`](https://github.com/Rayu-Code/RayuCode-Docs)).
+- **Engine Build & Contributor Guide**: [`how-to-run.md`](how-to-run.md).
+
 <div align="center">
 
 ## Benches
@@ -51,54 +58,37 @@ Prebuilt binaries and `SHA256SUMS` for Linux, macOS, and Windows are published o
 Measure headless memory usage on your build with
 [`scripts/bench_headless_memory.py`](scripts/bench_headless_memory.py).
 
-<div align="center">
+## Key CLI & TUI Capabilities
 
-## Screenshots
-
-[Browse the interactive gallery on rayucode.com](https://rayucode.com/#screenshots).
-
-<table>
-  <tr>
-    <td align="center"><a href="https://rayucode.com/screenshots/inline-image-rendering.webp"><img src="https://rayucode.com/screenshots/thumbs/inline-image-rendering.webp" alt="RayuCode rendering screenshots inline after reading image files" width="440" /></a><br>Inline images</td>
-    <td align="center"><a href="https://rayucode.com/screenshots/resume-menu.webp"><img src="https://rayucode.com/screenshots/thumbs/resume-menu.webp" alt="RayuCode resume menu with a session list and preview" width="440" /></a><br>Resume menu</td>
-  </tr>
-  <tr>
-    <td align="center"><a href="https://rayucode.com/screenshots/latex-math-rendering.webp"><img src="https://rayucode.com/screenshots/thumbs/latex-math-rendering.webp" alt="RayuCode rendering LaTeX mathematics inline" width="440" /></a><br>Inline LaTeX</td>
-    <td align="center"><a href="https://rayucode.com/screenshots/cache-cold-notification.webp"><img src="https://rayucode.com/screenshots/thumbs/cache-cold-notification.webp" alt="RayuCode warning that the prompt cache went cold" width="440" /></a><br>Cache cold notification</td>
-  </tr>
-</table>
-
-</div>
+- **Interactive TUI (`rayu`)**: Cycle 5 permission modes with `Shift+Tab` (`FullManage -> Plan -> Default -> AcceptEdits -> Orchestrator`), manage live workers and background tasks in `/activity` (`Alt+N`) or `/bg`, plan/iterate with `/plan`, `/improve`, `/refactor`, and `/overnight`, review edits with `/changes` (`Alt+R`, `/keep`, `/undo`, `/redo`), and switch sessions/workspaces with `/resume`, `/workspace`, `/back` (`Alt+B`).
+- **Headless, Daemon & Bridge Surfaces**: `rayu run [--json|--ndjson]`, persistent `rayu serve` + `rayu server <start|promote|reload|stop>`, `rayu api-bridge` (Harness API v1.21), `rayu acp` (ACP adapter), `rayu --claude-code` / `--claude-app`, and native SSH attach via `rayu --ssh <HOST>`.
+- **Tools, Extensions & Cloud**: Manage MCP servers (`rayu mcp`), Agent Skills (`rayu skills`, `/skills`), persistent memory (`rayu memory`), scheduled ambient mode (`rayu ambient`), device pairing (`rayu pair`), dictation/voice (`rayu dictate`, `/voice`), cloud session migration (`rayu cloud`), session replay (`rayu replay`), and release update channels (`rayu update --channel preview|stable`).
 
 ## Swarm
 
-Spawn two or more agents in the same repo, and they will automatically be managed by the server to allow native collaboration. When agent A edits a file that agent B has read (code shifting under its feet), the server notifies agent B. Agent B can ignore it if it is not relevant, or it can check the diff to make sure that it doesn't conflict. Each agent has messaging abilities, capable of DMing just one agent, broadcasting to all other agents hosted by the server, or just agents working in that repo. This allows you to spawn multiple sessions in the same repo, and have all conflicts automatically resolved.
+Spawn two or more agents in the same repo, and they will automatically be managed by the server to allow native collaboration. When agent A edits a file that agent B has read (code shifting under its feet), the server notifies agent B. Agent B can ignore it if it is not relevant, or it can check the diff to make sure that it doesn't conflict. Each agent has messaging abilities, capable of DMing just one agent, broadcasting to all other agents hosted by the server, or just agents working in that repo.
 
-Agents are also able to spawn their own swarms autonomously. They have a swarm tool which allows them to spawn in their own teamates to accomplish tasks in parallel. Doing so turns the main agent into a coordinator and the spawned agents into workers. Groups of agents, their messaging channels, their completion statuses, etc are all automatically managed. This can be done headlessly or headed.
+Agents can also spawn teammates in parallel via the built-in `swarm` runtime tool. In the TUI, switch into **Orchestrator** mode with `Shift+Tab`, monitor workers in the Project Activity Dashboard (`/activity` or `Alt+N`), configure role models with `/agents`, or edit swarm instructions via `/swarm-prompt` (the legacy `/swarm` slash command has been removed).
 
+## Authentication & Rayu Models
 
-## OAuth and Providers
-
-Sign in with **Rayu** for hosted models, or bring your own API keys for
-[supported providers](https://rayucode.com/docs#providers).
+Production `rayucode-v2` builds route through **Rayu** hosted models using either your Rayu account sign-in or a `RAYU_API_KEY`.
 
 ### Quickstart auth
 
 ```bash
 # Recommended: browser loopback login to your Rayu/RayuCode account.
-# The session is shared with the Rayu CLI at ~/.rayu/rayu-auth.json.
+# Saved for CLI/TUI at ~/.rayu/rayu-auth.json (Desktop/VS Code isolate in ~/.rayu/auth/).
 rayu login --provider rayu
 
 # Or use a Rayu API key (no browser needed):
 export RAYU_API_KEY=rayu_sk_live_...
 
 # Then run a prompt against the live Rayu model catalog:
-rayu --provider rayu run "Say hello from rayu"
+rayu run "Say hello from rayu"
 ```
 
-Rayu models are discovered live from your account entitlements (or the gateway
-catalog for API keys), so new models appear without a `rayu` update. See
-[OAUTH.md](OAUTH.md) for the full auth contract, env overrides, and other providers.
+Rayu models are discovered live from your account entitlements (or the gateway catalog for API keys), so new models appear without a `rayu` update. See [rayucode.com/docs](https://rayucode.com/docs#models-and-providers) and [`OAUTH.md`](OAUTH.md) for the auth specification and env overrides.
 
 ## Telegram remote
 
@@ -107,16 +97,16 @@ Rayu account, or pair a dedicated BotFather bot with
 `rayu telegram link --botfather`. Open the pairing link or scan the QR code
 in a private Telegram chat. In the terminal UI, `/telegram-bot` starts pairing
 with the shared bot when disconnected. Use `/telegram-bot status` to check
-the link. To move an existing hosted link from the legacy CLI, run
+the link. To move an existing hosted link from a prior install, run
 `rayu telegram link --replace-existing`. This disconnects the old chat before
 creating the new pairing.
 
 Use `/sessions` to select a session, then send a prompt or an image. Use
-`/model` and `/provider` to choose among configured routes, `/interrupt` to
+`/model` to pick among available models, `/interrupt` to
 cancel a Telegram turn, and `/stop` to disconnect. The bot can request
 approval for tool use or a plan and ask you a question. You can also review
 these requests on the host with `rayu permissions`. Run `rayu login` on the
-host when `/connect` prompts you to set up a provider.
+host when `/connect` prompts you to sign in.
 
 `rayu telegram status` and `rayu telegram disconnect` manage the link from
 the host. A BotFather bot can receive generated images and MP4 files. The
@@ -130,14 +120,7 @@ launcher links while preserving projects and Rayu session data.
 
 ## Customizability / Self-Dev
 
-RayuCode is inventing a new form of customizability. One that doesn't limit you to what a plugin or extension can do. Tell your `rayu` agent to enter self dev mode, and it will start modifying its own source code. RayuCode is optimized to iterate on itself. There is significant infrastructure around self development, which allows it to edit, build, and test its own source code, then reload its own binary and continue work in your (potentially many) sessions, fully automatically.
-
-
-<!-- Add self-dev demo thumbnail/video and fuller writeup here. -->
-
-## Code Signing
-
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for the signing scope, build provenance, and approval process.
+Tell your `rayu` agent to enter self dev mode (`rayu self-dev --build` or `/selfdev`) to iterate on its own source code, build, test, and gracefully reload (`rayu server reload` / `/reload`) while preserving active sessions.
 
 ## Other
 

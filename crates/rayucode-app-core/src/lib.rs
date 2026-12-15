@@ -67,6 +67,12 @@ pub fn set_current_session(session_id: &str) {
     }
 }
 
+pub fn clear_current_session() {
+    if let Ok(mut guard) = CURRENT_SESSION_ID.lock() {
+        *guard = None;
+    }
+}
+
 pub fn get_current_session() -> Option<String> {
     CURRENT_SESSION_ID.lock().ok()?.clone()
 }

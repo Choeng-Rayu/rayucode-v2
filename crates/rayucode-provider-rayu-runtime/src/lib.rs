@@ -3,7 +3,8 @@
 //! Chat goes to the Rayu gateway's Anthropic Messages surface
 //! (`{gateway_base()}/anthropic/v1/messages`) with a Bearer credential from
 //! [`rayucode_base::rayu::gateway_credential`] — the signed-in JWT wins over
-//! `RAYU_API_KEY`. Requests carry `anthropic-version` and `x-rayu-client: cli`
+//! `RAYU_API_KEY`. Requests carry `anthropic-version` and `x-rayu-client`
+//! (`cli`, `rayucode`, `studio`, or `api` via `client_product_for(...)`)
 //! and NEVER `x-api-key`; redirects are rejected so a credential can never be
 //! moved off the vetted gateway URL. Model ids on the wire are BARE (the
 //! `rayu:` routing prefix is stripped before sending).

@@ -1,11 +1,10 @@
 # Codebase Map
 
-A single-file orientation to the rayucode repository: what each layer owns, how a
-turn flows, where the tools and providers live, and which parts are easy to
-misread. Written from a read-only pass over the tree at `v0.99.1-dev` (commit
-`b5d6b14`, 2026-11-20).
+A single-file orientation to the `rayucode-v2` Rust repository: what each layer owns, how a
+turn flows, where tools and providers live, and which parts are easy to
+misread. *(Note: the size snapshot below reflects the earlier `v0.99.1-dev` tree; current `Cargo.toml` defines **77** workspace members — root `.` + 74 `crates/*` + 2 `vendor/*`, excluding `crates/un-use-provider/` — and both Desktop and VS Code live in `Choeng-Rayu/rayucode-app`.)*
 
-Read this before `CRATE_OWNERSHIP_BOUNDARIES.md`. That document states the rules
+Read this before [`CRATE_OWNERSHIP_BOUNDARIES.md`](./CRATE_OWNERSHIP_BOUNDARIES.md). That document states the rules
 for *where new code belongs*; this one states what is *already there*.
 
 ## Size
@@ -52,12 +51,7 @@ Consequences worth internalizing:
 Serde shapes and small pure helpers. Splitting these out keeps contract edits
 from recompiling the heavy graph.
 
-**Provider crates**: a `provider-<name>` crate for the request/response schema
-and a `provider-<name>-runtime` crate where the client lives. Present for
-anthropic, openai, openrouter, gemini, copilot, bedrock, antigravity, cursor,
-grok-build, rayu. `provider-core` holds the shared transport abstractions,
-`provider-metadata` the static catalogs (login providers, OpenAI-compatible
-profiles, pricing), `provider-doctor` the diagnostics command.
+**Provider crates**: active workspace crates are `rayucode-provider-core` (shared transport abstractions), `rayucode-provider-metadata` (static catalogs/metadata), `rayucode-provider-env` (env loading), `rayucode-provider-doctor` (diagnostics), and **`rayucode-provider-rayu-runtime`** (the sole active production provider runtime). Legacy third-party provider crates are archived under excluded `crates/un-use-provider/` (not compiled in production builds).
 
 **Tool infrastructure**: `tool-core` (the `Tool` trait, `intent` and
 `accept_large_output` schema injection), `tool-types` (`ToolOutput`),
@@ -83,9 +77,10 @@ rayu (client) ──socket──▶ rayu serve (daemon)
 ```
 
 `/reload` execs the daemon into a new binary in the same PID; clients reconnect
-and resume. This is why the self-dev workflow repoints
-`~/.rayu/builds/shared-server/rayu` and restarts, rather than starting a second
-server: a rebuilt binary that is not in that path is never executed.
+and resume. This is why `rayu self-dev --build` repoints
+`~/.rayu/builds/shared-server/rayu` and restarts (and `scripts/install_release.sh`
+updates `builds/current/` + calls `rayu server reload`, which repairs `shared-server`):
+a rebuilt binary that is not on the server path is never executed.
 
 Naming: the daemon gets an adjective ("blazing"), each session an animal noun
 ("fox"), displayed as "blazing fox".
@@ -110,7 +105,7 @@ Design choices that are easy to misread as incidental:
 - **Tools run under a foreground budget.** `agent/tool_handoff.rs` runs the tool
   on a session-scoped task; past `tools.auto_background_timeout_ms` the call is
   adopted as a background task and the turn continues streaming.
-- **`ask_user` is excluded from that handoff by name.** A human decision must
+- **`ask_user_question` is excluded from that handoff by name.** A human decision must
   stay on the live turn that owns the response channel. `bg` with `action=wait`
   is excluded for the same reason.
 - **Retry budgets are per failure mode, not one counter.** Context-limit,
@@ -126,12 +121,13 @@ Design choices that are easy to misread as incidental:
 Base tools are built once in a `OnceLock` and shared across sessions by `Arc`
 clone; per-session additions layer on top.
 
-Registered base set: `read`, `write`, `edit`, `apply_patch`, `bash`,
-`agentgrep`, `side_panel`, `panel`, `browser`, `open`, `macos`,
-`macos_computer_use`, `webfetch`, `websearch`, `maintainer_feedback`,
-`rayu_docs`, `todo`, `bg`, `session_search`, `memory`, `gmail`, `calendar`,
-`schedule`, `selfdev`, `desktop_selfdev`, `skill_manage`, `swarm`, `batch`,
-`conversation_search`, `codemode`, `mcp`, plus conditional and ambient tools.
+Registered base set: `read`, `write`, `agentgrep`, `side_panel`, `panel`, `edit`,
+`notebook_edit`, `apply_patch`, `bash`, `browser`, `open`, `macos_computer_use`
+(macOS only), `webfetch`, `websearch`, `maintainer_feedback`, `rayu_docs`,
+`ask_user_question`, `exit_plan_mode`, `todo`, `bg`, `session_search`, `memory`,
+`gmail`, `calendar`, `schedule`, `selfdev`, `desktop_selfdev`, plus per-session
+`skill_manage` and `swarm`, and conditional `codemode`, integration, and `mcp__*`
+tools.
 
 Rules enforced centrally rather than per tool:
 
@@ -158,7 +154,7 @@ last-good preserved on failure, cache keyed by endpoint. The
 
 Auth lives in `crates/rayucode-base/src/auth/` (status, credential sources,
 account failover) with OAuth specifics per provider and in `external_auth.rs`.
-`docs/AUTH_CREDENTIAL_SOURCES.md` and `docs/OAUTH.md` are the authorities.
+[`AUTH_CREDENTIAL_SOURCES.md`](./AUTH_CREDENTIAL_SOURCES.md) and [`../OAUTH.md`](../OAUTH.md) are the authorities.
 
 ## Build identity
 
@@ -171,9 +167,7 @@ This crate is also where compile-time `RAYU_FALLBACK_MODEL` resolves. Production
 binaries are unconditionally Rayu-only (`rayu::other_providers_enabled()` is
 always `false`).
 
-## Current uncommitted work (as of this pass)
-
-The working tree is mid-change, 56 modified files plus new untracked ones:
+## Notes on the current `rayucode-v2` workspace
 
 - **Rayu-only build mode.** Production binaries are unconditionally Rayu-only
   (`rayu::other_providers_enabled()` returns `false` with no compile-time
@@ -186,17 +180,20 @@ The working tree is mid-change, 56 modified files plus new untracked ones:
 - **`RayuCredits` server event**: credits, turn_credits, and optional
   billable_tokens / tokens_per_credit, omitted from the wire when absent.
 - **Browser-safe TypeScript SDK entrypoint** (`sdk/typescript/src/browser.ts`):
-  pure protocol types and error classes, zero Node builtins, for Next.js client
-  components and VS Code webviews.
-- **`vscode/`** extension tree, untracked.
+  pure protocol types and error classes, zero Node builtins, for shared UI and
+  client webviews.
+- **Desktop & VS Code repository split**: Both RayuCode Desktop and RayuCode for
+  VS Code (`vscode/`) live permanently in `Choeng-Rayu/rayucode-app`, consuming
+  `sdk/typescript`, `packages/session-core`, and `packages/ui`.
 
-## Findings from this pass
+## Findings from codebase review
 
-1. **There is no `ask_user` tool in this build.** The string appears only in
-   Telegram remote approvals, `tool_handoff`'s exclusion list, and permission
-   plumbing. No constructor, no registration in `base_tools`, no schema. The
-   `vscode/` tree references an `AskUserQuestion` tool from a different codebase.
-   Anything planning against `ask_user` should know it does not exist here yet.
+1. **`ask_user_question` is the registered question tool.**
+   `crates/rayucode-app-core/src/tool/mod.rs` registers `ask_user_question`
+   (`rayucode_tool_types::questions::ASK_USER_QUESTION`), alongside `exit_plan_mode`
+   and `notebook_edit`. Do not look for a standalone `ask_user` constructor;
+   interactive question prompts flow through `ask_user_question` and Harness API
+   `question_response` (`QuestionResponse`).
 2. **Tool registration is stringly typed.** Names are literals in `base_tools`,
    so nothing catches a typo'd or missing tool at compile time. This is how (1)
    stays invisible.

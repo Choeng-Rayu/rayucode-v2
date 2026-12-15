@@ -2079,7 +2079,7 @@ impl App {
                 Some(filter) => format!(
                     "*none\tno match\n- No connected provider matches \"{filter}\".\n- Run `/usage` to see every connected provider."
                 ),
-                None if !crate::rayu::other_providers_enabled() => "*none\tnot connected\n- Rayu is not connected yet.\n- Run `/login rayu` or `/login rayu-api`, then `/usage` again.".to_string(),
+                None if !crate::rayu::other_providers_enabled() => "*none\tnot connected\n- Rayu is not connected yet.\n- Run `/logout` to sign in to Rayu, then `/usage` again.".to_string(),
                 None => "*none\tnot connected\n- No providers are connected yet.\n- Run `/login claude` or `/login openai`, then `/usage` again.".to_string(),
             };
             return vec![(title, content)];

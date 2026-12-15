@@ -267,9 +267,9 @@ pub struct RayuModelAccessDetail {
 }
 
 async fn bearer_jwt_for(product: Product) -> anyhow::Result<String> {
-    super::access_token_for(product)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Not signed in to Rayu. Run /login to sign in."))
+    super::access_token_for(product).await.ok_or_else(|| {
+        anyhow::anyhow!("Not signed in to Rayu. Sign in with RayuCode Auth or a Rayu API key.")
+    })
 }
 
 async fn http_response_error(

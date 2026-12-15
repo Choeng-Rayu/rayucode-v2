@@ -47,12 +47,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Choeng-Rayu/rayucode.git",
+    "url": "git+https://github.com/Choeng-Rayu/rayucode-v2.git",
     "directory": "sdk/typescript"
   },
-  "homepage": "https://github.com/Choeng-Rayu/rayucode/tree/master/sdk/typescript#readme",
+  "homepage": "https://github.com/Choeng-Rayu/rayucode-v2/tree/main/sdk/typescript#readme",
   "bugs": {
-    "url": "https://github.com/Choeng-Rayu/rayucode/issues"
+    "url": "https://github.com/Choeng-Rayu/rayucode-v2/issues"
   },
   "author": "Rayu",
   "sideEffects": false,

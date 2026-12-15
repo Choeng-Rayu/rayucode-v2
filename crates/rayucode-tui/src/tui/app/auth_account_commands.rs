@@ -1,7 +1,43 @@
 use super::*;
 
+pub(crate) fn handle_removed_account_command(app: &mut App, trimmed: &str) -> bool {
+    if crate::tui::is_ssh_remote() {
+        return false;
+    }
+    let is_account = trimmed == "/account"
+        || trimmed.starts_with("/account ")
+        || trimmed == "/accounts"
+        || trimmed.starts_with("/accounts ");
+    if !is_account {
+        return false;
+    }
+    app.push_display_message(DisplayMessage::system(
+        "The /account command has been removed. Use /auth to check status or /logout to switch between RayuCode Auth and a Rayu API key."
+            .to_string(),
+    ));
+    true
+}
+
+pub(crate) fn is_rayu_logout_reauth_command(trimmed: &str) -> bool {
+    if crate::rayu::other_providers_enabled() || crate::tui::is_ssh_remote() {
+        return false;
+    }
+    if trimmed == "/logout" {
+        return true;
+    }
+    trimmed.strip_prefix("/logout ").is_some_and(|rest| {
+        let target = rest.trim();
+        matches!(target, "all" | "*" | "rayu" | "rayucode")
+            || crate::rayu::is_rayu_api_key_alias(target)
+    })
+}
+
 pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
-    if trimmed == "/auth" {
+    if handle_removed_account_command(app, trimmed) {
+        return true;
+    }
+
+    if trimmed == "/auth" || trimmed == "/auth status" {
         if !crate::rayu::other_providers_enabled() {
             app.show_rayu_status();
         } else {

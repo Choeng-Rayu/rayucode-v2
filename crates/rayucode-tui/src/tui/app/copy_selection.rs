@@ -72,6 +72,9 @@ impl App {
                 crate::tui::ui::side_pane_line_text(abs_line)
             }
             crate::tui::CopySelectionPane::Input => crate::tui::ui::input_pane_line_text(abs_line),
+            crate::tui::CopySelectionPane::Status => {
+                crate::tui::ui::status_pane_line_text(abs_line)
+            }
         }
     }
 
@@ -84,6 +87,7 @@ impl App {
             crate::tui::CopySelectionPane::Chat => crate::tui::ui::copy_viewport_line_count(),
             crate::tui::CopySelectionPane::SidePane => crate::tui::ui::side_pane_line_count(),
             crate::tui::CopySelectionPane::Input => crate::tui::ui::input_pane_line_count(),
+            crate::tui::CopySelectionPane::Status => crate::tui::ui::status_pane_line_count(),
         }
     }
 
@@ -133,9 +137,9 @@ impl App {
             crate::tui::CopySelectionPane::SidePane => {
                 self.diff_pane_auto_scroll = false;
             }
-            // The composer has no auto-scroll to pause; selecting the text
-            // being typed must not disturb the transcript view.
-            crate::tui::CopySelectionPane::Input => {}
+            // The composer and status/task chrome have no transcript auto-scroll
+            // to pause; selecting them must not disturb the chat view.
+            crate::tui::CopySelectionPane::Input | crate::tui::CopySelectionPane::Status => {}
         }
     }
 
@@ -490,8 +494,8 @@ impl App {
         match pane {
             crate::tui::CopySelectionPane::Chat => Some(super::MouseScrollTarget::Chat),
             crate::tui::CopySelectionPane::SidePane => Some(super::MouseScrollTarget::SidePane),
-            // The composer scrolls with the caret, not the mouse wheel.
-            crate::tui::CopySelectionPane::Input => None,
+            // The composer and status/task chrome do not wheel-autoscroll.
+            crate::tui::CopySelectionPane::Input | crate::tui::CopySelectionPane::Status => None,
         }
     }
 
@@ -589,15 +593,19 @@ impl App {
                     let point = point
                         .filter(|point| point.pane == pending.pane)
                         .or_else(|| {
-                            (pending.pane == crate::tui::CopySelectionPane::Input)
-                                .then(|| {
-                                    crate::tui::ui::copy_pane_drag_point(
-                                        pending.pane,
-                                        mouse.column,
-                                        mouse.row,
-                                    )
-                                })
-                                .flatten()
+                            matches!(
+                                pending.pane,
+                                crate::tui::CopySelectionPane::Input
+                                    | crate::tui::CopySelectionPane::Status
+                            )
+                            .then(|| {
+                                crate::tui::ui::copy_pane_drag_point(
+                                    pending.pane,
+                                    mouse.column,
+                                    mouse.row,
+                                )
+                            })
+                            .flatten()
                         })?;
                     // Kitty reports mouse motion at pixel granularity, so a
                     // plain click with sub-cell hand jitter still delivers

@@ -97,6 +97,7 @@ impl RayuAuthRunner {
                 RayuAuthEffect::ValidateApiKey(key) => self.validate_api_key(state, key),
                 RayuAuthEffect::SaveApiKeyOffline(key) => match rayu::activate_api_key(&key) {
                     Ok(_) => {
+                        crate::tui::invalidate_account_header_cache();
                         let masked = mask_api_key_preview(&key);
                         state.refresh_snapshot(RayuAuthSnapshot::load());
                         outcomes.push(RayuAuthOutcome::SignedInApiKey {
@@ -147,6 +148,7 @@ impl RayuAuthRunner {
                 {
                     self.oauth_task = None;
                     crate::auth::AuthStatus::invalidate_cache();
+                    crate::tui::invalidate_account_header_cache();
                     state.refresh_snapshot(RayuAuthSnapshot::load());
                     let effects = state.on_oauth_succeeded();
                     debug_assert!(!effects.is_empty());
@@ -179,6 +181,7 @@ impl RayuAuthRunner {
                     let masked = mask_api_key_preview(&key);
                     let effects = state.on_api_key_result(verdict, save_error, Some(key));
                     if effects.contains(&RayuAuthEffect::AuthSucceeded) {
+                        crate::tui::invalidate_account_header_cache();
                         state.refresh_snapshot(RayuAuthSnapshot::load());
                         outcomes.push(RayuAuthOutcome::SignedInApiKey {
                             masked_preview: masked,

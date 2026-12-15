@@ -14,7 +14,7 @@ const DEFAULT_GATEWAY_BASE: &str = "https://gateway.rayucode.com";
 
 /// Directory holding the Rayu session shared with rayu-cli.
 ///
-/// Precedence: `RAYU_AUTH_CONFIG_DIR` > `RAYU_CONFIG_DIR` > `~/.rayu`.
+/// Precedence: `RAYU_AUTH_CONFIG_DIR` > `RAYU_HOME` > `RAYU_CONFIG_DIR` > `~/.rayu`.
 /// The auth override lets a second entrypoint keep an independent credential
 /// profile without moving the shared config home.
 pub fn config_dir() -> PathBuf {
