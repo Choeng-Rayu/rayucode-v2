@@ -147,7 +147,7 @@ pub fn is_rayu_api_key_alias(arg: &str) -> bool {
 /// Error guidance shown whenever a non-Rayu provider is requested in this
 /// Rayu-only build.
 pub fn other_providers_disabled_message() -> &'static str {
-    "Only the Rayu provider is supported in this build. Use Rayu authentication ('rayu login --provider rayu' / '/login rayu') or set RAYU_API_KEY."
+    "Only the Rayu provider is supported in this build. Use RayuCode Auth ('rayu login') or a Rayu API key (RAYU_API_KEY)."
 }
 
 /// Returns `Err` when third-party / non-Rayu providers are disabled.
@@ -241,9 +241,9 @@ pub fn auth_gate_active_for(product: rayucode_core::product::Product) -> bool {
 /// on Rayu authentication.
 pub fn auth_gate_error_message() -> &'static str {
     if !other_providers_enabled() {
-        "Rayu authentication required. Run 'rayu login --provider rayu' (or '/login rayu' in TUI), or set RAYU_API_KEY."
+        "Rayu authentication required. Launch 'rayu', run 'rayu login', or set RAYU_API_KEY."
     } else {
-        "Rayu authentication required before using Rayu or third-party providers. Run 'rayu login --provider rayu' (or '/login rayu' in TUI), or set RAYU_API_KEY."
+        "Rayu authentication required before using Rayu or third-party providers. Run 'rayu login --provider rayu', or set RAYU_API_KEY."
     }
 }
 

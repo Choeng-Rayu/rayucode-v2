@@ -195,7 +195,7 @@ impl RayuAuthSnapshot {
                     }
                 }
             }
-            ActiveRayuCredential::SignedOut => "rayu · signed out (/login)".to_string(),
+            ActiveRayuCredential::SignedOut => "rayu · signed out".to_string(),
         }
     }
 }
@@ -258,7 +258,7 @@ mod tests {
 
         let empty = RayuAuthSnapshot::load();
         assert!(!empty.is_signed_in());
-        assert_eq!(empty.short_status_label(), "rayu · signed out (/login)");
+        assert_eq!(empty.short_status_label(), "rayu · signed out");
 
         save_api_key("rayu_sk_live_saved_key_1111").unwrap();
         let saved = RayuAuthSnapshot::load();
@@ -337,5 +337,11 @@ mod tests {
             crate::rayu::configured_api_key().as_deref(),
             Some("rayu_sk_live_updated_saved_0002")
         );
+
+        // Clearing rayu.env (e.g. via /logout or RayuCode Auth sign-in) clears
+        // the adopted in-process daemon env copy too.
+        crate::rayu::clear_saved_api_key().unwrap();
+        assert!(sync_daemon_env_key_from_saved_file());
+        assert!(crate::rayu::configured_api_key().is_none());
     }
 }

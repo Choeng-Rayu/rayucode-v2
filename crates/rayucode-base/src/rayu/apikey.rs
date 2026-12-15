@@ -260,7 +260,8 @@ pub fn record_daemon_startup_saved_api_key() {
 }
 
 /// Adopt a newly saved `rayu.env` API key into the daemon's in-process
-/// `RAYU_API_KEY` env var when `rayu.env` changed after startup.
+/// `RAYU_API_KEY` env var when `rayu.env` changed after startup, and clear an
+/// adopted in-process copy if `rayu.env` was cleared by logout or OAuth login.
 ///
 /// Returns `true` if the daemon's env var was updated.
 pub fn sync_daemon_env_key_from_saved_file() -> bool {
@@ -274,13 +275,21 @@ pub fn sync_daemon_env_key_from_saved_file() -> bool {
             false
         }
         Some(recorded_fp) if *recorded_fp == current_fp => false,
-        Some(_) => {
+        Some(recorded_fp) => {
+            let previous_fp = recorded_fp.clone();
             *guard = Some(current_fp);
             drop(guard);
-            if let Some(new_key) = saved
-                && std::env::var_os(RAYU_API_KEY_ENV).is_some()
+            if let Some(new_key) = saved {
+                if std::env::var_os(RAYU_API_KEY_ENV).is_some() {
+                    crate::env::set_var(RAYU_API_KEY_ENV, &new_key);
+                    reset_validated_cache();
+                    crate::auth::AuthStatus::invalidate_cache();
+                    return true;
+                }
+            } else if let Some(prev_fp) = previous_fp
+                && read_env_api_key().as_deref().map(fingerprint) == Some(prev_fp)
             {
-                crate::env::set_var(RAYU_API_KEY_ENV, &new_key);
+                crate::env::remove_var(RAYU_API_KEY_ENV);
                 reset_validated_cache();
                 crate::auth::AuthStatus::invalidate_cache();
                 return true;
