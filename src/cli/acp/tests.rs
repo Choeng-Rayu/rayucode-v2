@@ -588,6 +588,7 @@ fn acp_turn_outcome_maps_terminal_limits_and_refusals() {
         reason: TurnStopReason::LimitReached,
         message: msg.to_string(),
         provider_stop_reason: raw.map(str::to_string),
+        notice: None,
     };
     let mut o = TurnOutcome::default();
     o.observe(&ServerEvent::Ack { id: 7 }, 7);
@@ -599,6 +600,36 @@ fn acp_turn_outcome_maps_terminal_limits_and_refusals() {
     assert_eq!(o.stop_reason(false), "end_turn");
     o.observe(&limit(Some("max_turn_requests"), "limit"), 7);
     assert_eq!(o.stop_reason(false), "max_turn_requests");
+
+    // Usage/pacing TurnNotice on LimitReached must not silently collapse to end_turn.
+    let mut o = TurnOutcome::default();
+    o.observe(&ServerEvent::Ack { id: 8 }, 8);
+    o.observe(
+        &ServerEvent::TurnStopped {
+            reason: TurnStopReason::LimitReached,
+            message: "Weekly credit allowance reached".to_string(),
+            provider_stop_reason: None,
+            notice: Some(Box::new(crate::protocol::TurnNotice {
+                severity: crate::protocol::TurnNoticeSeverity::Limit,
+                category: "pacing_limit".to_string(),
+                reason: Some("weekly_limit".to_string()),
+                title: "Weekly credit allowance reached".to_string(),
+                message: "Turn on Use all credits".to_string(),
+                scope: Some("personal".to_string()),
+                reset_seconds: Some(3600),
+                transient: false,
+                http_status: Some(429),
+                request_id: None,
+                action_url: None,
+                secondary_url: None,
+                model_code: None,
+                credit_limit: None,
+                can_enable_use_all_credits: true,
+            })),
+        },
+        8,
+    );
+    assert_eq!(o.stop_reason(false), "refusal");
 
     let mut o = TurnOutcome::default();
     o.observe(&ServerEvent::Ack { id: 7 }, 7);

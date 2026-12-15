@@ -1824,6 +1824,8 @@ pub struct App {
     consecutive_credential_failures: u32,
     // Last turn-level stream error (used by /fix to choose recovery actions)
     last_stream_error: Option<String>,
+    pending_turn_notice: Option<crate::protocol::TurnNotice>,
+    last_turn_was_limit: bool,
     // Raw text of the most recent user prompt that started a turn. Restored to the
     // input box if the turn fails (e.g. "token refresh needed") so the user does not
     // lose what they typed and can resend after recovering.

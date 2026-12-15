@@ -5309,6 +5309,7 @@ dependencies = [
 name = "rayucode-agent-runtime"
 version = "0.1.0"
 dependencies = [
+ "rayucode-message-types",
  "thiserror 1.0.69",
  "tokio",
 ]

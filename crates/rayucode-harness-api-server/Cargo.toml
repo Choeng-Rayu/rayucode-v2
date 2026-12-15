@@ -29,6 +29,7 @@ libc = "0.2"
 # of its output: a change to the wire prose then fails here instead of silently
 # turning every client's progress bar off.
 rayucode-background-types = { path = "../rayucode-background-types" }
+rayucode-build-meta = { path = "../rayucode-build-meta", features = ["test-support"] }
 tempfile = "3"
 
 [[bin]]

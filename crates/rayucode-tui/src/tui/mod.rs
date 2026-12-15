@@ -839,6 +839,7 @@ pub enum TurnFooterOutcome {
     Running,
     Completed,
     Interrupted,
+    LimitReached,
     Failed,
 }
 

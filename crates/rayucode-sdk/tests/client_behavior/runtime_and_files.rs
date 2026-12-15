@@ -65,6 +65,8 @@ fn runtime_commands_preserve_an_old_bridge_rejection_without_retrying() {
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
             writer,
         );

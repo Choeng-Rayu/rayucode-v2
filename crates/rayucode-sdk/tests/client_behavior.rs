@@ -175,6 +175,8 @@ fn an_error_frame_becomes_a_typed_failure() {
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
             writer,
         );
@@ -423,6 +425,8 @@ fn an_error_mid_turn_fails_the_run_instead_of_hanging() {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
                 writer,
             );
@@ -558,6 +562,8 @@ fn model_switch_refusal_is_a_typed_error_not_a_success() {
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
             writer,
         );
@@ -876,6 +882,8 @@ fn session_tool_methods_propagate_harness_errors() {
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
             writer,
         );
@@ -1081,6 +1089,8 @@ fn set_session_env_rejects_correlated_error_then_accepts_valid_map() {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 }
             } else {
                 ApiEvent::Ok
@@ -1123,6 +1133,7 @@ fn run_retains_abnormal_stop_and_filters_other_sessions() {
                     reason: TurnStopReason::Crash,
                     message: "Other session crashed".into(),
                     provider_stop_reason: None,
+                    notice: None,
                 },
                 writer,
             );
@@ -1132,6 +1143,7 @@ fn run_retains_abnormal_stop_and_filters_other_sessions() {
                     reason: TurnStopReason::Interrupted,
                     message: "Cancelled by the user".into(),
                     provider_stop_reason: None,
+                    notice: None,
                 },
                 writer,
             );
@@ -1169,6 +1181,7 @@ fn failure_callback_receives_structured_stop_before_error() {
                     reason: TurnStopReason::Crash,
                     message: "Caught runtime panic".into(),
                     provider_stop_reason: None,
+                    notice: None,
                 },
                 writer,
             );
@@ -1179,6 +1192,8 @@ fn failure_callback_receives_structured_stop_before_error() {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
                 writer,
             );

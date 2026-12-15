@@ -1477,7 +1477,7 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_402.contains("HTTP 402") && err_402.contains("/plans"),
+        err_402.contains("team has no active credit plan") && err_402.contains("/dashboard/plan"),
         "{err_402}"
     );
 
@@ -1488,7 +1488,8 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_plan.contains("not available on your current Rayu plan") && err_plan.contains("/plans"),
+        err_plan.contains("not available on your current Rayu plan")
+            && err_plan.contains("/dashboard/plan"),
         "{err_plan}"
     );
 
@@ -1499,7 +1500,8 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_weekly.contains("use all credits") && err_weekly.contains("one-way until weekly reset"),
+        err_weekly.to_ascii_lowercase().contains("use all credits")
+            && err_weekly.contains("next billing renewal"),
         "{err_weekly}"
     );
 
@@ -1510,7 +1512,8 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_team_weekly.contains("team admin") && !err_team_weekly.contains("use all credits"),
+        err_team_weekly.contains("team admin")
+            && !err_team_weekly.to_ascii_lowercase().contains("use all credits"),
         "{err_team_weekly}"
     );
 
@@ -1523,7 +1526,8 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .to_string();
     assert!(
         err_period.contains("credit limit for this billing period")
-            && err_period.contains("/plans"),
+            && err_period.contains("/dashboard/plan")
+            && err_period.contains("/dashboard/credits"),
         "{err_period}"
     );
     assert_eq!(server2.join().unwrap().len(), 5);

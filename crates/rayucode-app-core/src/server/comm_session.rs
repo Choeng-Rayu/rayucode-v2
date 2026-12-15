@@ -1005,16 +1005,32 @@ async fn spawn_swarm_agent_with_policy(
                         let _ = events.sender().send(ServerEvent::Done { id: 0 });
                     }
                     Err(error) => {
+                        let notice = crate::rayu::extract_turn_notice_from_anyhow(&error);
+                        let effective_stop_reason = if stop_reason
+                            != crate::protocol::TurnStopReason::Crash
+                            && notice.as_ref().is_some_and(|n| {
+                                n.severity == crate::protocol::TurnNoticeSeverity::Limit
+                            })
+                        {
+                            crate::protocol::TurnStopReason::LimitReached
+                        } else {
+                            stop_reason
+                        };
+                        let retry_after_secs = notice
+                            .as_ref()
+                            .filter(|n| n.transient)
+                            .and_then(|n| n.reset_seconds);
                         let message = crate::util::format_error_chain(&error);
                         let _ = events.sender().send(ServerEvent::TurnStopped {
-                            reason: stop_reason,
+                            reason: effective_stop_reason,
                             message: message.clone(),
                             provider_stop_reason: None,
+                            notice: notice.map(Box::new),
                         });
                         let _ = events.sender().send(ServerEvent::Error {
                             id: 0,
                             message,
-                            retry_after_secs: None,
+                            retry_after_secs,
                         });
                     }
                 }
@@ -1490,6 +1506,7 @@ pub(super) async fn handle_comm_stop(
                 reason: crate::protocol::TurnStopReason::Interrupted,
                 message: format!("Stopped by coordinator {req_session_id}"),
                 provider_stop_reason: None,
+                notice: None,
             },
         )
         .await;

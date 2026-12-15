@@ -99,9 +99,11 @@ pub use apikey::{
 };
 pub use error::{
     ModelAccessErrorInfo, ParsedRayuError, RAYU_LIMIT_HEADER, RayuAuthKind, RayuErrorContext,
-    RayuErrorKind, RayuGatewayError, extract_model_access_error_from_anyhow,
-    extract_model_access_error_from_text, extract_rayu_limit_header, format_reset_eta,
-    is_rayu_account_wide_failure, is_self_contained_rayu_guidance, sanitize_custom_error_message,
+    RayuErrorKind, RayuGatewayError, TurnNotice, TurnNoticeSeverity,
+    extract_model_access_error_from_anyhow, extract_model_access_error_from_text,
+    extract_rayu_limit_header, extract_turn_notice_from_anyhow, extract_turn_notice_from_text,
+    format_reset_eta, is_rayu_account_wide_failure, is_self_contained_rayu_guidance,
+    sanitize_custom_error_message,
 };
 pub use login::{
     PreparedRayuLogin, RayuLoginOptions, exchange_callback_url, exchange_callback_url_for, login,
@@ -132,7 +134,8 @@ pub use session::{
 };
 pub use snapshot::{ActiveRayuCredential, ApiKeySource, RayuAuthSnapshot};
 pub use urls::{
-    account_url, api_base, api_keys_url, config_dir, gateway_base, pricing_url, web_base,
+    account_url, api_base, api_keys_url, config_dir, credits_url, gateway_base, plan_url,
+    pricing_url, settings_url, team_url, usage_url, web_base,
 };
 
 /// Whether a login/logout provider argument explicitly targets the Rayu API

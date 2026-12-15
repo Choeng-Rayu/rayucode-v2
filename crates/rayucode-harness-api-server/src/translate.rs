@@ -14,14 +14,40 @@ use rayucode_harness_api::{
     MessageVisibility, ModelRouteInfo, ServerFrame, SessionInfo, TextMatch,
 };
 
-pub(super) fn api_error_from_daemon_message(code: ErrorCode, message: String) -> ApiEvent {
+pub(super) fn api_error_from_daemon_message(
+    code: ErrorCode,
+    message: String,
+    retry_after_secs: Option<u64>,
+    notice: Option<Box<rayucode_harness_api::TurnNotice>>,
+) -> ApiEvent {
     let gov = rayucode_base::rayu::extract_model_access_error_from_text(&message);
+    let notice = notice
+        .or_else(|| rayucode_base::rayu::extract_turn_notice_from_text(&message).map(Box::new));
+    let retry_after_secs = retry_after_secs.or_else(|| {
+        notice
+            .as_deref()
+            .filter(|n| n.transient)
+            .and_then(|n| n.reset_seconds)
+    });
+    let detail_code = gov
+        .as_ref()
+        .map(|g| g.code.clone())
+        .or_else(|| notice.as_deref().and_then(|n| n.reason.clone()));
+    let model_code = gov
+        .as_ref()
+        .and_then(|g| g.model_code.clone())
+        .or_else(|| notice.as_deref().and_then(|n| n.model_code.clone()));
+    let request_url = gov
+        .and_then(|g| g.request_url)
+        .or_else(|| notice.as_deref().and_then(|n| n.action_url.clone()));
     ApiEvent::Error {
         code,
         message,
-        detail_code: gov.as_ref().map(|g| g.code.clone()),
-        model_code: gov.as_ref().and_then(|g| g.model_code.clone()),
-        request_url: gov.and_then(|g| g.request_url),
+        detail_code,
+        model_code,
+        request_url,
+        retry_after_secs,
+        notice,
     }
 }
 use rusqlite::{Connection, params};
@@ -193,6 +219,9 @@ pub struct BridgeState {
     observed_turn_active: bool,
     /// Deduplicate specific limit/cancel notices from the subsequent failure.
     turn_stop_reported: bool,
+    /// Structured notice captured from the most recent `turn_stopped` event so the
+    /// paired `error` frame carries the exact same authoritative `TurnNotice`.
+    pending_turn_notice: Option<Box<rayucode_harness_api::TurnNotice>>,
     activity_version: u64,
     pending_activity_snapshots: std::collections::HashMap<u64, u64>,
     /// Control requests also emit done, sometimes after their richer reply.
@@ -479,6 +508,8 @@ impl BridgeState {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             ))];
         }
@@ -503,6 +534,8 @@ impl BridgeState {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             ))];
         }
@@ -1345,9 +1378,16 @@ impl BridgeState {
                     return Self::error_reply(
                         api_id,
                         ErrorCode::InvalidRequest,
-                        "unsupported API-key provider; supported: claude-api, openai-api, openrouter, cursor, gemini, rayu",
+                        "unsupported API-key provider; supported: rayu",
                     );
                 };
+                if provider != "rayu" && !rayucode_base::rayu::other_providers_enabled() {
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        rayucode_base::rayu::other_providers_disabled_message(),
+                    );
+                }
                 let configured = req == "set_api_key";
                 let key = request["api_key"].as_str().unwrap_or("");
                 if configured
@@ -1656,6 +1696,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     ))];
                 }
@@ -1678,6 +1720,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     ))];
                 }
@@ -1933,6 +1977,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     ))];
                 }
@@ -1974,6 +2020,8 @@ impl BridgeState {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             ))],
         }
@@ -2368,6 +2416,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 )];
             };
@@ -2446,8 +2496,10 @@ impl BridgeState {
                             &message,
                             ErrorCode::Internal,
                         );
+                        let retry_after_secs = event["retry_after_secs"].as_u64();
+                        let notice = self.pending_turn_notice.take();
                         let mut err_frames = vec![ServerFrame::event(
-                            api_error_from_daemon_message(code, message),
+                            api_error_from_daemon_message(code, message, retry_after_secs, notice),
                         )];
                         self.stamp_stream_frames(&mut err_frames, active_turn_id.as_deref());
                         return err_frames;
@@ -2465,9 +2517,10 @@ impl BridgeState {
                     let message = event["message"].as_str().unwrap_or("").to_string();
                     let code =
                         crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal);
+                    let retry_after_secs = event["retry_after_secs"].as_u64();
                     return vec![ServerFrame::reply(
                         api_id,
-                        api_error_from_daemon_message(code, message),
+                        api_error_from_daemon_message(code, message, retry_after_secs, None),
                     )];
                 }
                 if self.pending_control_done_ids.contains(&id)
@@ -2550,6 +2603,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 )];
             };
@@ -2622,6 +2677,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -3067,6 +3124,8 @@ impl BridgeState {
                                     detail_code: None,
                                     model_code: None,
                                     request_url: None,
+                                    retry_after_secs: None,
+                                    notice: None,
                                 },
                             )],
                             None => vec![],
@@ -3112,6 +3171,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -3134,6 +3195,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -3246,6 +3309,7 @@ impl BridgeState {
                     self.session_id = None;
                     self.turn_fence.reset_for_session("");
                     self.turn_stop_reported = false;
+                    self.pending_turn_notice = None;
                     self.observed_turn_active = false;
                     self.text_message_id = None;
                     self.text_attempt.clear();
@@ -3262,6 +3326,7 @@ impl BridgeState {
                 if completed_message || completed_idle_interrupt || observed_done {
                     self.observed_turn_active = false;
                     self.turn_stop_reported = false;
+                    self.pending_turn_notice = None;
                     self.activity_version += 1;
                     self.pending_message_id = None;
                     // Any other retained soft interrupts were queued into the
@@ -3284,27 +3349,48 @@ impl BridgeState {
                 }
                 self.turn_stop_reported = true;
                 self.observed_turn_active = true;
+                let message = event["message"]
+                    .as_str()
+                    .unwrap_or("The turn stopped unexpectedly.")
+                    .to_string();
                 let reason = if kind == "provider_guardrail" {
                     rayucode_harness_api::TurnStopReason::ProviderGuardrail
                 } else {
                     serde_json::from_value(event["reason"].clone())
                         .unwrap_or(rayucode_harness_api::TurnStopReason::Unknown)
                 };
+                let notice = event
+                    .get("notice")
+                    .and_then(|value| {
+                        serde_json::from_value::<rayucode_harness_api::TurnNotice>(value.clone())
+                            .ok()
+                    })
+                    .or_else(|| rayucode_base::rayu::extract_turn_notice_from_text(&message))
+                    .map(Box::new);
+                let reason = if reason == rayucode_harness_api::TurnStopReason::Failure
+                    && notice.as_deref().is_some_and(|n| {
+                        n.severity == rayucode_harness_api::TurnNoticeSeverity::Limit
+                    })
+                {
+                    rayucode_harness_api::TurnStopReason::LimitReached
+                } else {
+                    reason
+                };
+                self.pending_turn_notice = notice.clone();
                 vec![ServerFrame::event(ApiEvent::TurnStopped {
                     session_id: session(self),
                     reason,
-                    message: event["message"]
-                        .as_str()
-                        .unwrap_or("The turn stopped unexpectedly.")
-                        .to_string(),
+                    message,
                     provider_stop_reason: event["provider_stop_reason"]
                         .as_str()
                         .or_else(|| event["stop_reason"].as_str())
                         .map(str::to_string),
+                    notice,
                 })]
             }
             "interrupted" => {
                 self.activity_version += 1;
+                self.pending_turn_notice = None;
                 let mut frames = vec![];
                 // Older runtimes may only emit Interrupted. An idle cancel is
                 // not an abnormal turn, and a late notice after Done is not a
@@ -3318,6 +3404,7 @@ impl BridgeState {
                         reason: rayucode_harness_api::TurnStopReason::Interrupted,
                         message: "The turn was interrupted by a cancellation request.".into(),
                         provider_stop_reason: None,
+                        notice: None,
                     }));
                 }
                 frames.push(ServerFrame::event(ApiEvent::SessionStatus {
@@ -3707,6 +3794,8 @@ impl BridgeState {
                             ErrorCode::InvalidRequest,
                         ),
                         error.to_string(),
+                        None,
+                        None,
                     );
                     return match reply_to {
                         Some(api_id) => vec![ServerFrame::reply(api_id, frame)],
@@ -3785,6 +3874,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     )],
                     None => std::iter::once(ServerFrame::reply(api_id, ApiEvent::Ok))
@@ -3814,6 +3905,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     )];
                 }
@@ -4037,6 +4130,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     )];
                 }
@@ -4071,9 +4166,17 @@ impl BridgeState {
                         .position(|(legacy_id, _, _)| *legacy_id == id)
                         .map(|index| self.pending_simple.remove(index).1)
                 });
+                let retry_after_secs = event["retry_after_secs"].as_u64();
+                let notice = if reply_to.is_none() {
+                    self.pending_turn_notice.take()
+                } else {
+                    None
+                };
                 let frame_event = api_error_from_daemon_message(
                     crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal),
                     message,
+                    retry_after_secs,
+                    notice,
                 );
                 let mut frames = vec![match reply_to {
                     Some(api_id) => ServerFrame::reply(api_id, frame_event),
@@ -4888,6 +4991,8 @@ impl BridgeState {
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
         ))]
     }
@@ -5207,6 +5312,8 @@ pub fn import_external_sessions_reply(api_id: u64, request: &Value) -> ServerFra
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
         );
     };

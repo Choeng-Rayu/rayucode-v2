@@ -125,6 +125,30 @@ const PERMANENT_MARKERS: &[&str] = &[
     "usage limit",
     "quota exceeded",
     "quota_exceeded",
+    "daily turn limit",
+    "daily_turn_limit",
+    "weekly credit allowance",
+    "session credit allowance",
+    "5-hour credit pacing",
+    "weekly_limit",
+    "session_window_limit",
+    "period_limit",
+    "pool_limit",
+    "bucket_limit",
+    "team has no active credit plan",
+    "team doesn't have an active credit plan",
+    "team_plan_required",
+    "credit limit reached",
+    "api key credit limit",
+    "api_key_credit_limit",
+    "not available on your current rayu plan",
+    "not available on your plan",
+    "not allowed for this api key",
+    "model_access_request_required",
+    "model_access_request_pending",
+    "model_policy_acceptance_required",
+    "model_identity_verification_required",
+    "model_permission_required",
     // Request shape.
     "400 bad request",
     "invalid_request_error",
@@ -426,15 +450,17 @@ impl TurnRetry {
     /// Observe one event from the session's stream.
     pub fn observe(&mut self, event: &ApiEvent, now: Instant) -> RetryDecision {
         match event {
-            ApiEvent::TurnStopped { reason, .. } => {
+            ApiEvent::TurnStopped { reason, notice, .. } => {
                 self.stop = Some(*reason);
+                let transient_limit = *reason == TurnStopReason::LimitReached
+                    && notice.as_ref().is_some_and(|n| n.transient);
                 if matches!(
                     reason,
                     TurnStopReason::Interrupted
                         | TurnStopReason::Crash
                         | TurnStopReason::ProviderGuardrail
-                        | TurnStopReason::LimitReached
-                ) {
+                ) || (*reason == TurnStopReason::LimitReached && !transient_limit)
+                {
                     self.suppressed = true;
                     return self.cancel_pending();
                 }
@@ -467,14 +493,38 @@ impl TurnRetry {
                 self.suppressed = false;
                 self.cancel_pending()
             }
-            ApiEvent::Error { code, message, .. } => self.observe_error(*code, message, now),
+            ApiEvent::Error {
+                code,
+                message,
+                retry_after_secs,
+                notice,
+                ..
+            } => self.observe_error(*code, message, *retry_after_secs, notice.as_deref(), now),
             _ => RetryDecision::None,
         }
     }
 
-    fn observe_error(&mut self, code: ErrorCode, message: &str, now: Instant) -> RetryDecision {
+    fn observe_error(
+        &mut self,
+        code: ErrorCode,
+        message: &str,
+        retry_after_secs: Option<u64>,
+        notice: Option<&rayucode_harness_api::TurnNotice>,
+        now: Instant,
+    ) -> RetryDecision {
         let stop = self.stop.take();
         if self.suppressed {
+            return RetryDecision::GaveUp {
+                attempts: self.attempts,
+                exhausted: false,
+            };
+        }
+        if let Some(n) = notice
+            && n.severity == rayucode_harness_api::TurnNoticeSeverity::Limit
+            && !n.transient
+        {
+            self.due = None;
+            self.awaiting_close = false;
             return RetryDecision::GaveUp {
                 attempts: self.attempts,
                 exhausted: false,
@@ -486,8 +536,10 @@ impl TurnRetry {
         if code != ErrorCode::Internal || message.contains("Already processing") {
             return RetryDecision::None;
         }
+        let transient_limit = notice.is_some_and(|n| n.transient);
         match stop {
             Some(TurnStopReason::Failure | TurnStopReason::Unknown) | None => {}
+            Some(TurnStopReason::LimitReached) if transient_limit => {}
             Some(
                 TurnStopReason::Interrupted
                 | TurnStopReason::Crash
@@ -500,7 +552,17 @@ impl TurnRetry {
                 };
             }
         }
-        let kind = classify_failure(message, None);
+        let explicit_retry_after = retry_after_secs
+            .or_else(|| notice.filter(|n| n.transient).and_then(|n| n.reset_seconds))
+            .filter(|&secs| secs > 0 && secs <= 300)
+            .map(Duration::from_secs);
+        let kind = if transient_limit {
+            FailureKind::RateLimited {
+                retry_after: explicit_retry_after,
+            }
+        } else {
+            classify_failure(message, explicit_retry_after)
+        };
         if kind == FailureKind::Permanent {
             self.due = None;
             self.awaiting_close = false;

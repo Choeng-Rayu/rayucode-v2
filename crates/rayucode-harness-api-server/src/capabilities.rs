@@ -639,6 +639,10 @@ pub fn classify_daemon_error(message: &str, default: ErrorCode) -> ErrorCode {
     if lower.contains("authentication required")
         || lower.contains("no configured ai provider is ready")
         || lower.contains("rayu login")
+        || lower.contains("/login rayu")
+        || lower.contains("rayu session expired")
+        || lower.contains("rayu api key rejected")
+        || lower.contains("not signed in to rayu")
     {
         return ErrorCode::AuthRequired;
     }

@@ -220,15 +220,30 @@ pub(super) async fn spawn_tracked_live_turn(
                     Some(&swarm.event_tx),
                 )
                 .await;
+                let notice = crate::rayu::extract_turn_notice_from_anyhow(&error);
+                let effective_stop_reason = if stop_reason != crate::protocol::TurnStopReason::Crash
+                    && notice
+                        .as_ref()
+                        .is_some_and(|n| n.severity == crate::protocol::TurnNoticeSeverity::Limit)
+                {
+                    crate::protocol::TurnStopReason::LimitReached
+                } else {
+                    stop_reason
+                };
+                let retry_after_secs = notice
+                    .as_ref()
+                    .filter(|n| n.transient)
+                    .and_then(|n| n.reset_seconds);
                 let _ = event_tx.send(ServerEvent::TurnStopped {
-                    reason: stop_reason,
+                    reason: effective_stop_reason,
                     message: message.clone(),
                     provider_stop_reason: None,
+                    notice: notice.map(Box::new),
                 });
                 let _ = event_tx.send(ServerEvent::Error {
                     id: 0,
                     message,
-                    retry_after_secs: None,
+                    retry_after_secs,
                 });
             }
         }

@@ -158,6 +158,64 @@ pub(super) fn sanitize_error_for_telegram(raw: &str) -> String {
     }
 }
 
+pub(super) fn format_turn_stopped_for_telegram(
+    reason: crate::protocol::TurnStopReason,
+    message: &str,
+    notice: Option<&crate::protocol::TurnNotice>,
+) -> String {
+    if let Some(n) = notice {
+        let mut lines = Vec::new();
+        let icon = match n.severity {
+            crate::protocol::TurnNoticeSeverity::Limit => "⏳",
+            crate::protocol::TurnNoticeSeverity::Error => "⚠️",
+        };
+        lines.push(format!("{icon} {}", n.title));
+        let body = sanitize_error_for_telegram(&n.message);
+        if !body.is_empty() {
+            lines.push(body);
+        }
+        if let Some(secs) = n.reset_seconds.filter(|&s| s > 0) {
+            let eta = crate::rayu::format_reset_eta(secs as i64);
+            let label = if n.transient {
+                format!("Retry {eta}.")
+            } else if n.reason.as_deref() == Some("period_limit") {
+                format!("Renews {eta}.")
+            } else {
+                format!("Resets {eta}.")
+            };
+            lines.push(label);
+        }
+        if let Some(url) = n.action_url.as_deref().filter(|u| !u.is_empty()) {
+            lines.push(url.to_string());
+        }
+        return lines.join("\n\n");
+    }
+
+    match reason {
+        crate::protocol::TurnStopReason::Interrupted => "Turn interrupted.".to_string(),
+        crate::protocol::TurnStopReason::LimitReached => {
+            if !message.trim().is_empty() {
+                format!("⏳ Usage limit reached\n\n{}", sanitize_error_for_telegram(message))
+            } else {
+                "⏳ Usage limit reached. Check your plan or usage on rayucode.com.".to_string()
+            }
+        }
+        crate::protocol::TurnStopReason::ProviderGuardrail => {
+            "Turn stopped by provider safety guardrail.".to_string()
+        }
+        crate::protocol::TurnStopReason::Crash => {
+            "Turn stopped unexpectedly on the host.".to_string()
+        }
+        crate::protocol::TurnStopReason::Failure | crate::protocol::TurnStopReason::Unknown => {
+            if !message.trim().is_empty() {
+                format!("⚠️ Turn stopped\n\n{}", sanitize_error_for_telegram(message))
+            } else {
+                "Turn stopped due to an error. Check the local session for details.".to_string()
+            }
+        }
+    }
+}
+
 /// Inspect provider/model/routes for a session live in another product daemon.
 pub(super) async fn fetch_remote_session_info(
     socket: &Path,
@@ -414,16 +472,19 @@ pub(super) async fn run(
                             crate::logging::warn(&format!("Telegram stream update delayed: {error}"));
                         }
                     }
-                    ServerEvent::TurnStopped { reason, .. } => {
+                    ServerEvent::TurnStopped {
+                        reason,
+                        message,
+                        notice,
+                        ..
+                    } => {
                         output.flush(transport, chat).await?;
-                        let notice = match reason {
-                            crate::protocol::TurnStopReason::Interrupted => "Turn interrupted.",
-                            crate::protocol::TurnStopReason::LimitReached => "Turn stopped: usage or turn limit reached.",
-                            crate::protocol::TurnStopReason::ProviderGuardrail => "Turn stopped by provider safety guardrail.",
-                            crate::protocol::TurnStopReason::Crash => "Turn stopped unexpectedly on the host.",
-                            crate::protocol::TurnStopReason::Failure | crate::protocol::TurnStopReason::Unknown => "Turn stopped due to an error. Check the local session for details.",
-                        };
-                        transport.send(chat, notice, None).await?;
+                        let text = format_turn_stopped_for_telegram(
+                            reason,
+                            &message,
+                            notice.as_deref(),
+                        );
+                        transport.send(chat, &text, None).await?;
                         return Ok(());
                     }
                     ServerEvent::Done { id: 2 } => {
@@ -641,5 +702,35 @@ mod tests {
         assert_eq!(client_product.as_deref(), Some("desktop"));
 
         crate::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn format_turn_stopped_for_telegram_surfaces_limit_notice_instead_of_generic_error() {
+        let notice = crate::protocol::TurnNotice {
+            severity: crate::protocol::TurnNoticeSeverity::Limit,
+            category: "pacing_limit".into(),
+            reason: Some("weekly_limit".into()),
+            title: "Weekly credit allowance reached".into(),
+            message: "You've used this week's credit pacing allowance.".into(),
+            scope: Some("personal".into()),
+            reset_seconds: Some(172_800),
+            transient: false,
+            http_status: Some(429),
+            request_id: Some("rv2_tg".into()),
+            action_url: Some("https://rayucode.com/dashboard/plan".into()),
+            secondary_url: None,
+            model_code: None,
+            credit_limit: None,
+            can_enable_use_all_credits: true,
+        };
+        let rendered = format_turn_stopped_for_telegram(
+            crate::protocol::TurnStopReason::LimitReached,
+            "raw",
+            Some(&notice),
+        );
+        assert!(rendered.starts_with("⏳ Weekly credit allowance reached"), "{rendered}");
+        assert!(rendered.contains("Resets in about 2 days."), "{rendered}");
+        assert!(rendered.contains("https://rayucode.com/dashboard/plan"), "{rendered}");
+        assert!(!rendered.contains("Turn stopped due to an error"), "{rendered}");
     }
 }

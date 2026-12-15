@@ -1328,7 +1328,12 @@ fn handle_server_event_inner(
             cancelled,
             not_queued,
         } => app.finish_soft_interrupt_recovery(id, &cancelled, &not_queued),
+        ServerEvent::TurnStopped { notice, .. } => {
+            app.pending_turn_notice = notice.map(|b| *b);
+            false
+        }
         ServerEvent::Interrupted => {
+            app.pending_turn_notice = None;
             app.permission_dialog = None;
             if app.is_processing {
                 app.finish_turn_footer(crate::tui::TurnFooterOutcome::Interrupted);
@@ -1431,10 +1436,14 @@ fn handle_server_event_inner(
             app.offer_guardrail_reroute();
             true
         }
+        ServerEvent::TurnStarted { .. } => {
+            app.pending_turn_notice = None;
+            false
+        }
         ServerEvent::TurnState { .. }
-        | ServerEvent::TurnStarted { .. }
         | ServerEvent::TurnEvent { .. } => false,
         ServerEvent::Done { id } => {
+            app.pending_turn_notice = None;
             let mut auto_poked = false;
             let mut completed_current_message = false;
             crate::logging::info(&format!(
@@ -1633,14 +1642,42 @@ fn handle_server_event_inner(
             // Account rotation already ran on the server. A structured offer
             // to switch providers must not become another retry of the spent
             // account just because its reason includes quota/reset timing.
+            let turn_notice = app
+                .pending_turn_notice
+                .take()
+                .or_else(|| crate::rayu::extract_turn_notice_from_text(&message));
+            let is_non_transient_limit = turn_notice.as_ref().is_some_and(|n| {
+                n.severity == crate::protocol::TurnNoticeSeverity::Limit && !n.transient
+            });
+            let is_permanent_notice = turn_notice.as_ref().is_some_and(|n| {
+                !n.transient
+                    && matches!(
+                        n.category.as_str(),
+                        "auth_required"
+                            | "account_inactive"
+                            | "invalid_request"
+                            | "plan_access"
+                            | "model_access"
+                    )
+            });
             let is_failover_prompt =
                 crate::provider::parse_failover_prompt_message(&message).is_some();
             let is_permanent_refresh_rejection =
                 crate::auth::refresh_state::error_is_permanent_rejection(&message);
-            let reset_duration = if is_failover_prompt || is_permanent_refresh_rejection {
+            let reset_duration = if is_failover_prompt
+                || is_permanent_refresh_rejection
+                || is_non_transient_limit
+                || is_permanent_notice
+            {
                 None
             } else {
                 retry_after_secs
+                    .or_else(|| {
+                        turn_notice
+                            .as_ref()
+                            .filter(|n| n.transient)
+                            .and_then(|n| n.reset_seconds)
+                    })
                     .map(|secs| Duration::from_secs(secs.min(MAX_TURN_HOLD_SECS)))
                     .or_else(|| parse_rate_limit_error(&message))
             };
@@ -1690,8 +1727,16 @@ fn handle_server_event_inner(
                 remote.reset_call_output_tokens_seen();
                 return true;
             }
+            let is_limit_notice = turn_notice
+                .as_ref()
+                .is_some_and(|n| n.severity == crate::protocol::TurnNoticeSeverity::Limit);
+            app.last_turn_was_limit = is_limit_notice;
             if app.is_processing {
-                app.finish_turn_footer(crate::tui::TurnFooterOutcome::Failed);
+                app.finish_turn_footer(if is_limit_notice {
+                    crate::tui::TurnFooterOutcome::LimitReached
+                } else {
+                    crate::tui::TurnFooterOutcome::Failed
+                });
             }
             // Snapshot the failed turn's payload before the cleanup below (and
             // the retry-budget bookkeeping) clears it, so a fallback offer
@@ -1709,14 +1754,21 @@ fn handle_server_event_inner(
                 }
             });
             if !is_failover_prompt {
-                app.push_display_message(DisplayMessage {
-                    role: "error".to_string(),
-                    content: App::compact_provider_failure(&message),
-                    tool_calls: vec![],
-                    duration_secs: None,
-                    title: None,
-                    tool_data: None,
-                });
+                if let Some(notice) = turn_notice.as_ref() {
+                    app.push_display_message(App::display_message_for_turn_notice(notice));
+                    if is_limit_notice {
+                        app.set_status_notice(notice.title.clone());
+                    }
+                } else {
+                    app.push_display_message(DisplayMessage {
+                        role: "error".to_string(),
+                        content: App::compact_provider_failure(&message),
+                        tool_calls: vec![],
+                        duration_secs: None,
+                        title: None,
+                        tool_data: None,
+                    });
+                }
                 if app.maybe_open_model_access_dialog_from_error(&message) {
                     app.set_status_notice("Model access action required");
                 }
@@ -1913,7 +1965,10 @@ fn handle_server_event_inner(
                 );
                 return true;
             }
-            if !is_failover_prompt && !app.schedule_pending_remote_retry("⚠ Remote request failed.")
+            let skip_remote_connection_retry =
+                is_failover_prompt || is_non_transient_limit || is_permanent_notice;
+            if skip_remote_connection_retry
+                || !app.schedule_pending_remote_retry("⚠ Remote request failed.")
             {
                 app.clear_pending_remote_retry();
                 // No automatic retry will resend this turn, so restore the prompt the

@@ -14,7 +14,12 @@
 
 use std::fmt;
 
-use super::urls::{account_url, api_keys_url, pricing_url};
+pub use rayucode_message_types::{TurnNotice, TurnNoticeSeverity};
+
+use super::urls::{
+    account_url, api_keys_url, credits_url, plan_url, pricing_url, settings_url, team_url,
+    usage_url,
+};
 
 /// Gateway API-key prefix family (`rayu-gateway-rust/crates/gateway/src/auth.rs`).
 /// Matches `rayu_sk_live_…` as well as any future `rayu_sk_test_…` keys.
@@ -328,6 +333,470 @@ impl RayuGatewayError {
         self.status == Some(401) || self.kind == RayuErrorKind::Unauthorized
     }
 
+    /// Whether this error is a usage, credit, pacing, daily turn, team pool, API key,
+    /// plan/model access, or temporary rate limit rather than a system failure.
+    pub fn is_usage_limit(&self) -> bool {
+        match self.kind {
+            RayuErrorKind::CreditLimitReached
+            | RayuErrorKind::TeamPoolExhausted
+            | RayuErrorKind::DailyTurnLimit
+            | RayuErrorKind::PacingWindowLimit
+            | RayuErrorKind::ApiKeyCreditLimit
+            | RayuErrorKind::ApiKeyRpmLimit
+            | RayuErrorKind::ProviderRateLimited
+            | RayuErrorKind::TeamPlanRequired
+            | RayuErrorKind::PlanModelNotAvailable
+            | RayuErrorKind::ApiKeyModelNotAllowed
+            | RayuErrorKind::ModelAccessRestricted => true,
+            RayuErrorKind::TransientCapacity => self.status == Some(429),
+            _ => false,
+        }
+    }
+
+    /// Whether this error is a short transient rate/capacity limit safe for brief retry.
+    /// Hard quota/credit/pacing/daily/team/key-credit limits MUST return `false`.
+    pub fn is_transient_rate_limit(&self) -> bool {
+        match self.kind {
+            RayuErrorKind::TransientCapacity
+            | RayuErrorKind::ProviderRateLimited
+            | RayuErrorKind::ApiKeyRpmLimit => true,
+            _ => false,
+        }
+    }
+
+    /// Convert this typed gateway error into a structured [`TurnNotice`] for
+    /// CLI/TUI, Desktop, VS Code, and Telegram surfaces.
+    pub fn to_turn_notice(&self) -> TurnNotice {
+        let reset_seconds = self
+            .parsed
+            .reset_seconds
+            .and_then(|s| (s > 0).then_some(s as u64));
+        let reason = self
+            .parsed
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let raw_msg = self.parsed.message.as_deref().map(str::trim).unwrap_or("");
+        let is_team = self.parsed.is_team_scope();
+        let base = |severity: TurnNoticeSeverity,
+                    category: &str,
+                    reason_val: Option<String>,
+                    title: String,
+                    message: String| TurnNotice {
+            severity,
+            category: category.to_string(),
+            reason: reason_val,
+            title,
+            message,
+            scope: if is_team {
+                Some("team".to_string())
+            } else {
+                Some("personal".to_string())
+            },
+            reset_seconds,
+            transient: false,
+            http_status: self.status,
+            request_id: self.request_id.clone(),
+            action_url: None,
+            secondary_url: None,
+            model_code: self.parsed.model_code.clone(),
+            credit_limit: self.parsed.credit_limit,
+            can_enable_use_all_credits: false,
+        };
+
+        match self.kind {
+            RayuErrorKind::PacingWindowLimit => {
+                let lower_msg = self.message.to_ascii_lowercase();
+                let is_weekly = reason.as_deref() == Some("weekly_limit")
+                    || lower_msg.contains("weekly")
+                    || lower_msg.contains("week's credit allowance");
+                let r = Some(
+                    if is_weekly {
+                        "weekly_limit"
+                    } else {
+                        "session_window_limit"
+                    }
+                    .to_string(),
+                );
+                if is_team {
+                    let window = if is_weekly { "weekly" } else { "session" };
+                    let mut n = base(
+                        TurnNoticeSeverity::Limit,
+                        "pacing_limit",
+                        r,
+                        format!("Team {window} allowance reached"),
+                        format!(
+                            "Your team has reached its {window} credit pacing allowance. Ask a team admin to turn off credit pacing at {}, or wait for it to reset.",
+                            team_url()
+                        ),
+                    );
+                    n.action_url = Some(team_url());
+                    n.secondary_url = Some(usage_url());
+                    n
+                } else {
+                    let usage = usage_url();
+                    let (title, body) = if is_weekly {
+                        (
+                            "Weekly credit allowance reached".to_string(),
+                            format!(
+                                "You've used this week's credit pacing allowance. Turn on \"Use all credits\" at {usage} to remove 5-hour and weekly credit limits and keep using your remaining monthly credits (pacing stays off until your next billing renewal), or wait for the weekly reset."
+                            ),
+                        )
+                    } else {
+                        (
+                            "Session credit allowance reached".to_string(),
+                            format!(
+                                "You've used your 5-hour credit pacing allowance. Turn on \"Use all credits\" at {usage} to remove 5-hour and weekly credit limits and keep using your remaining monthly credits (pacing stays off until your next billing renewal), or wait for the window to reset."
+                            ),
+                        )
+                    };
+                    let mut n = base(TurnNoticeSeverity::Limit, "pacing_limit", r, title, body);
+                    n.can_enable_use_all_credits = true;
+                    n.action_url = Some(plan_url());
+                    n.secondary_url = Some(usage);
+                    n
+                }
+            }
+            RayuErrorKind::CreditLimitReached => {
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "credit_limit",
+                    Some("period_limit".to_string()),
+                    "Monthly credit limit reached".to_string(),
+                    format!(
+                        "You've used all available credits for this billing period. Upgrade your plan at {} or add top-up credits at {} to continue, or wait for your plan to renew.",
+                        plan_url(),
+                        credits_url()
+                    ),
+                );
+                n.action_url = Some(plan_url());
+                n.secondary_url = Some(credits_url());
+                n
+            }
+            RayuErrorKind::DailyTurnLimit => {
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "daily_limit",
+                    Some("daily_turn_limit".to_string()),
+                    "Daily limit reached".to_string(),
+                    format!(
+                        "You've reached your plan's daily turn limit. Upgrade your plan at {} or add credits at {} to continue without daily caps, or wait for tomorrow's reset.",
+                        plan_url(),
+                        credits_url()
+                    ),
+                );
+                n.action_url = Some(plan_url());
+                n.secondary_url = Some(credits_url());
+                n
+            }
+            RayuErrorKind::TeamPoolExhausted => {
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "team_limit",
+                    reason.or_else(|| Some("pool_limit".to_string())),
+                    "Team credit pool exhausted".to_string(),
+                    "Your team has used all available credits for this period. Ask a team admin to add credits or upgrade the team plan.".to_string(),
+                );
+                n.scope = Some("team".to_string());
+                n.action_url = Some(team_url());
+                n
+            }
+            RayuErrorKind::TeamPlanRequired => {
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "team_limit",
+                    Some("team_plan_required".to_string()),
+                    "Team plan required".to_string(),
+                    "This team doesn't have an active credit plan yet. Purchase a team plan to start using RayuCode in this workspace.".to_string(),
+                );
+                n.scope = Some("team".to_string());
+                n.action_url = Some(plan_url());
+                n
+            }
+            RayuErrorKind::ApiKeyCreditLimit => {
+                let cap = self
+                    .parsed
+                    .credit_limit
+                    .map(|limit| format!(" ({} credits)", format_compact_number(limit)))
+                    .unwrap_or_default();
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "api_key_limit",
+                    Some("api_key_credit_limit".to_string()),
+                    "API key credit limit reached".to_string(),
+                    format!(
+                        "This API key has reached its{cap} credit spending cap for the current billing period. Raise the key's limit or switch to another key to continue."
+                    ),
+                );
+                n.scope = Some("api_key".to_string());
+                n.action_url = Some(api_keys_url());
+                n
+            }
+            RayuErrorKind::ApiKeyRpmLimit => {
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "rate_limit",
+                    reason.or_else(|| Some("api_key_rpm_limit".to_string())),
+                    "API key rate limit reached".to_string(),
+                    "Too many requests were sent with this API key in the last minute. Wait a moment and retry, or adjust the key's rate limit.".to_string(),
+                );
+                n.scope = Some("api_key".to_string());
+                n.transient = true;
+                n.action_url = Some(api_keys_url());
+                n
+            }
+            RayuErrorKind::TransientCapacity => {
+                if self.status == Some(429) {
+                    let is_concurrency = reason.as_deref() == Some("concurrency");
+                    let (title, body) = if is_concurrency {
+                        (
+                            "Too many active requests".to_string(),
+                            "Another request is already running on your account. This is a temporary concurrency limit, not your credit balance.".to_string(),
+                        )
+                    } else {
+                        (
+                            "Temporarily rate limited".to_string(),
+                            "Requests are arriving faster than the short-term rate limit allows. This is a temporary pause, not your credit balance.".to_string(),
+                        )
+                    };
+                    let mut n = base(
+                        TurnNoticeSeverity::Limit,
+                        "rate_limit",
+                        reason.or_else(|| Some("requests".to_string())),
+                        title,
+                        body,
+                    );
+                    n.transient = true;
+                    n
+                } else {
+                    let mut n = base(
+                        TurnNoticeSeverity::Error,
+                        "service_unavailable",
+                        reason.or_else(|| Some("gateway_capacity".to_string())),
+                        "Service temporarily unavailable".to_string(),
+                        "The AI service is experiencing high demand right now. No credits were charged — please retry shortly.".to_string(),
+                    );
+                    n.transient = true;
+                    n
+                }
+            }
+            RayuErrorKind::ProviderRateLimited => {
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "provider_limit",
+                    reason.or_else(|| Some("provider_rate_limited".to_string())),
+                    "Model temporarily busy".to_string(),
+                    "The model provider is rate-limiting requests right now. Wait a moment and retry, or switch to another model.".to_string(),
+                );
+                n.transient = true;
+                n
+            }
+            RayuErrorKind::PlanModelNotAvailable => {
+                let model = self
+                    .parsed
+                    .model_code
+                    .clone()
+                    .or_else(|| extract_colon_suffix(raw_msg).map(ToString::to_string));
+                let target = model
+                    .as_deref()
+                    .map(|m| format!("\"{}\"", sanitize_inline(m, 80)))
+                    .unwrap_or_else(|| "This model".to_string());
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "plan_access",
+                    self.parsed
+                        .rayu_code
+                        .clone()
+                        .or_else(|| Some("plan_model_not_available".to_string())),
+                    "Model not included on your plan".to_string(),
+                    format!(
+                        "{target} isn't available on your current plan. Switch to another model or upgrade your plan."
+                    ),
+                );
+                n.model_code = model;
+                n.action_url = Some(plan_url());
+                n.secondary_url = Some(credits_url());
+                n
+            }
+            RayuErrorKind::ApiKeyModelNotAllowed => {
+                let model = self
+                    .parsed
+                    .model_code
+                    .clone()
+                    .or_else(|| extract_colon_suffix(raw_msg).map(ToString::to_string));
+                let target = model
+                    .as_deref()
+                    .map(|m| format!("\"{}\"", sanitize_inline(m, 80)))
+                    .unwrap_or_else(|| "This model".to_string());
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "plan_access",
+                    Some("api_key_model_not_allowed".to_string()),
+                    "Model not allowed for this API key".to_string(),
+                    format!(
+                        "{target} isn't in this API key's allowed models list. Switch to an allowed model or update the key's model scope."
+                    ),
+                );
+                n.scope = Some("api_key".to_string());
+                n.model_code = model;
+                n.action_url = Some(api_keys_url());
+                n
+            }
+            RayuErrorKind::ModelAccessRestricted => {
+                let info = self.model_access_info();
+                let title = if info.as_ref().is_some_and(|i| {
+                    i.code.eq_ignore_ascii_case("model_identity_verification_required")
+                }) {
+                    "Identity verification required".to_string()
+                } else {
+                    "Model access required".to_string()
+                };
+                let mut n = base(
+                    TurnNoticeSeverity::Limit,
+                    "model_access",
+                    info.as_ref().map(|i| i.code.clone()),
+                    title,
+                    strip_trailing_http_status_suffix(&self.message),
+                );
+                if let Some(info) = info {
+                    n.model_code = info.model_code;
+                    n.action_url = info.request_url;
+                }
+                n
+            }
+            RayuErrorKind::Unauthorized => {
+                let is_api_key = self.message.to_ascii_lowercase().contains("api key");
+                let mut n = base(
+                    TurnNoticeSeverity::Error,
+                    "auth_required",
+                    Some(
+                        if is_api_key {
+                            "invalid_api_key"
+                        } else {
+                            "session_expired"
+                        }
+                        .to_string(),
+                    ),
+                    if is_api_key {
+                        "Invalid API key".to_string()
+                    } else {
+                        "Session expired".to_string()
+                    },
+                    if is_api_key {
+                        "Your Rayu API key was rejected (invalid, revoked, or expired). Update your API key or sign in with your Rayu account to continue.".to_string()
+                    } else {
+                        "Your Rayu sign-in has expired. Sign in again to continue — your conversation is preserved.".to_string()
+                    },
+                );
+                if is_api_key {
+                    n.scope = Some("api_key".to_string());
+                    n.action_url = Some(api_keys_url());
+                }
+                n
+            }
+            RayuErrorKind::AccountInactive => {
+                let status_label = strip_prefix_ci(raw_msg, "account is ")
+                    .map(|s| sanitize_inline(s, 40))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "inactive".to_string());
+                let mut n = base(
+                    TurnNoticeSeverity::Error,
+                    "account_inactive",
+                    Some("account_inactive".to_string()),
+                    "Account unavailable".to_string(),
+                    format!(
+                        "Your Rayu account is currently {status_label}. Check your account settings or contact support."
+                    ),
+                );
+                n.action_url = Some(settings_url());
+                n
+            }
+            RayuErrorKind::CustomModelNotice => {
+                let custom = sanitize_custom_error_message(raw_msg);
+                let body = if custom.is_empty() {
+                    self.message.clone()
+                } else {
+                    custom
+                };
+                base(
+                    TurnNoticeSeverity::Error,
+                    "custom_model_notice",
+                    Some("custom_model_notice".to_string()),
+                    "Model notice".to_string(),
+                    body,
+                )
+            }
+            RayuErrorKind::ProviderUnavailable | RayuErrorKind::GatewayTemporaryUnavailable => {
+                let mut n = base(
+                    TurnNoticeSeverity::Error,
+                    "service_unavailable",
+                    reason.or_else(|| {
+                        Some(
+                            if self.kind == RayuErrorKind::ProviderUnavailable {
+                                "provider_unavailable"
+                            } else {
+                                "gateway_unavailable"
+                            }
+                            .to_string(),
+                        )
+                    }),
+                    "Service temporarily unavailable".to_string(),
+                    "The AI service is experiencing high demand or a brief interruption. No credits were charged — please retry shortly.".to_string(),
+                );
+                n.transient = true;
+                n
+            }
+            RayuErrorKind::ModelCapabilityUnsupported => {
+                let code = self.parsed.rayu_code.as_deref().unwrap_or("");
+                let title = match code {
+                    "model_no_image_support" => "Model doesn't support images",
+                    "model_no_thinking_support" => "Model doesn't support extended thinking",
+                    _ => "Unsupported model capability",
+                };
+                let body = if !raw_msg.is_empty() {
+                    sanitize_inline(raw_msg, 240)
+                } else {
+                    self.message.clone()
+                };
+                base(
+                    TurnNoticeSeverity::Error,
+                    "invalid_request",
+                    self.parsed.rayu_code.clone(),
+                    title.to_string(),
+                    body,
+                )
+            }
+            RayuErrorKind::InvalidRequest => {
+                let title = if self.status == Some(413) {
+                    "Request too large"
+                } else {
+                    "Request couldn't be processed"
+                };
+                let body = if self.status == Some(413) {
+                    "This request exceeds the size limit. Compact the conversation or remove large attachments and try again.".to_string()
+                } else {
+                    fallback_detail(raw_msg, "The request was rejected by the gateway.")
+                };
+                base(
+                    TurnNoticeSeverity::Error,
+                    "invalid_request",
+                    reason.or_else(|| self.parsed.rayu_code.clone()),
+                    title.to_string(),
+                    body,
+                )
+            }
+            RayuErrorKind::GatewayInternalError | RayuErrorKind::Other => base(
+                TurnNoticeSeverity::Error,
+                "internal",
+                reason,
+                "Something went wrong".to_string(),
+                "The turn stopped unexpectedly. Please try again.".to_string(),
+            ),
+        }
+    }
+
     /// Extract structured governance details when this error is a restricted-model
     /// permission or usage-policy refusal (`RayuErrorKind::ModelAccessRestricted`).
     pub fn model_access_info(&self) -> Option<ModelAccessErrorInfo> {
@@ -372,7 +841,11 @@ pub struct ModelAccessErrorInfo {
 
 fn infer_model_access_code_from_text(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("model_policy_acceptance_required")
+    if lower.contains("model_identity_verification_required")
+        || lower.contains("identity verification")
+    {
+        "model_identity_verification_required".to_string()
+    } else if lower.contains("model_policy_acceptance_required")
         || lower.contains("accept the active usage policy")
         || lower.contains("usage policy acceptance")
     {
@@ -457,12 +930,507 @@ pub fn extract_model_access_error_from_anyhow(err: &anyhow::Error) -> Option<Mod
     extract_model_access_error_from_text(&err.to_string())
 }
 
+/// Extract structured [`TurnNotice`] from a live `anyhow::Error` chain,
+/// checking typed [`RayuGatewayError`] and [`rayucode_agent_runtime::StreamError`]
+/// before falling back to [`extract_turn_notice_from_text`].
+pub fn extract_turn_notice_from_anyhow(err: &anyhow::Error) -> Option<TurnNotice> {
+    for cause in err.chain() {
+        if let Some(rayu_err) = cause.downcast_ref::<RayuGatewayError>() {
+            return Some(rayu_err.to_turn_notice());
+        }
+        if let Some(stream_err) = cause.downcast_ref::<rayucode_agent_runtime::StreamError>()
+            && let Some(notice) = stream_err.notice.as_deref()
+        {
+            return Some(notice.clone());
+        }
+    }
+    extract_turn_notice_from_text(&err.to_string())
+}
+
+/// Extract an optional `request_id:` diagnostic line from a formatted error string.
+fn extract_request_id_from_text(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = strip_prefix_ci(trimmed, "request_id:") {
+            let id = rest.trim();
+            if !id.is_empty() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn strip_trailing_http_status_suffix(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some(open) = trimmed.rfind("(HTTP ")
+        && trimmed.ends_with(')')
+    {
+        let code = &trimmed[open + 6..trimmed.len() - 1];
+        if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
+            let before = trimmed[..open].trim_end();
+            if !before.is_empty() {
+                return before.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn extract_reset_seconds_from_text(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    for key in ["\"resetseconds\"", "\"reset_seconds\"", "\"retry_after\""] {
+        if let Some(idx) = lower.find(key) {
+            let rest = &lower[idx + key.len()..];
+            if let Some(colon) = rest.find(':') {
+                let digits: String = rest[colon + 1..]
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(secs) = digits.parse::<u64>()
+                    && secs > 0
+                {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+    if let Some(idx) = lower.find("resets in ") {
+        let mut slice = lower[idx + "resets in ".len()..].trim_start();
+        if let Some(after_about) = slice.strip_prefix("about ") {
+            slice = after_about.trim_start();
+        }
+        let clause = slice
+            .split(['.', '\n', ',', ';', ')'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let tokens: Vec<&str> = clause.split_whitespace().collect();
+        let mut total: u64 = 0;
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            let digit_len = tok.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digit_len > 0 {
+                if let Ok(val) = tok[..digit_len].parse::<u64>() {
+                    let suffix = &tok[digit_len..];
+                    let unit = if !suffix.is_empty() {
+                        suffix
+                    } else if i + 1 < tokens.len() {
+                        i += 1;
+                        tokens[i]
+                    } else {
+                        ""
+                    };
+                    if unit.starts_with("day") || unit == "d" {
+                        total = total.saturating_add(val.saturating_mul(86_400));
+                    } else if unit.starts_with("hour") || unit.starts_with("hr") || unit == "h" {
+                        total = total.saturating_add(val.saturating_mul(3_600));
+                    } else if unit.starts_with("min") || unit == "m" {
+                        total = total.saturating_add(val.saturating_mul(60));
+                    } else if unit.starts_with("sec") || unit == "s" {
+                        total = total.saturating_add(val);
+                    }
+                }
+            }
+            i += 1;
+        }
+        if total > 0 {
+            return Some(total);
+        }
+    }
+    None
+}
+
+/// Fallback text classifier when only a serialized error string is available
+/// (e.g. older daemon connections or serialized gateway text).
+pub fn extract_turn_notice_from_text(text: &str) -> Option<TurnNotice> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let request_id = extract_request_id_from_text(trimmed);
+    let body_only: String = trimmed
+        .lines()
+        .filter(|line| {
+            !line
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("request_id:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    let reset_seconds = extract_reset_seconds_from_text(&body_only);
+    let lower = body_only.to_ascii_lowercase();
+
+    if let Some(info) = extract_model_access_error_from_text(&body_only) {
+        let title = if info
+            .code
+            .eq_ignore_ascii_case("model_identity_verification_required")
+        {
+            "Identity verification required".to_string()
+        } else {
+            "Model access required".to_string()
+        };
+        return Some(TurnNotice {
+            severity: TurnNoticeSeverity::Limit,
+            category: "model_access".to_string(),
+            reason: Some(info.code),
+            title,
+            message: strip_trailing_http_status_suffix(&body_only),
+            scope: Some("personal".to_string()),
+            reset_seconds,
+            transient: false,
+            http_status: Some(403),
+            request_id,
+            action_url: info.request_url,
+            secondary_url: None,
+            model_code: info.model_code,
+            credit_limit: None,
+            can_enable_use_all_credits: false,
+        });
+    }
+
+    let make_limit = |category: &str,
+                      reason: &str,
+                      title: &str,
+                      message: &str,
+                      scope: &str,
+                      transient: bool,
+                      action_url: Option<String>,
+                      secondary_url: Option<String>,
+                      can_use_all: bool| {
+        Some(TurnNotice {
+            severity: TurnNoticeSeverity::Limit,
+            category: category.to_string(),
+            reason: Some(reason.to_string()),
+            title: title.to_string(),
+            message: message.to_string(),
+            scope: Some(scope.to_string()),
+            reset_seconds,
+            transient,
+            http_status: Some(if reason == "team_plan_required" {
+                402
+            } else if category == "plan_access" {
+                403
+            } else {
+                429
+            }),
+            request_id: request_id.clone(),
+            action_url,
+            secondary_url,
+            model_code: None,
+            credit_limit: None,
+            can_enable_use_all_credits: can_use_all,
+        })
+    };
+
+    if lower.contains("weekly credit allowance")
+        || lower.contains("week's credit allowance")
+        || lower.contains("weekly credit pacing")
+        || lower.contains("weekly_limit")
+    {
+        if lower.contains("team") {
+            let team_msg = format!(
+                "Your team has reached its weekly credit pacing allowance. Ask a team admin to turn off credit pacing at {}, or wait for it to reset.",
+                team_url()
+            );
+            return make_limit(
+                "pacing_limit",
+                "weekly_limit",
+                "Team weekly allowance reached",
+                &team_msg,
+                "team",
+                false,
+                Some(team_url()),
+                Some(usage_url()),
+                false,
+            );
+        }
+        let usage = usage_url();
+        let personal_msg = format!(
+            "You've used this week's credit pacing allowance. Turn on \"Use all credits\" at {usage} to remove 5-hour and weekly credit limits and keep using your remaining monthly credits (pacing stays off until your next billing renewal), or wait for the weekly reset."
+        );
+        return make_limit(
+            "pacing_limit",
+            "weekly_limit",
+            "Weekly credit allowance reached",
+            &personal_msg,
+            "personal",
+            false,
+            Some(plan_url()),
+            Some(usage),
+            true,
+        );
+    }
+
+    if lower.contains("session credit allowance")
+        || lower.contains("this session's credit allowance")
+        || lower.contains("5-hour session's credit allowance")
+        || lower.contains("session credit pacing")
+        || lower.contains("5-hour credit pacing")
+        || lower.contains("session_window_limit")
+        || lower.contains("team's credit allowance")
+    {
+        if lower.contains("team") {
+            let team_msg = format!(
+                "Your team has reached its credit pacing allowance for this window. Ask a team admin to turn off credit pacing at {}, or wait for it to reset.",
+                team_url()
+            );
+            return make_limit(
+                "pacing_limit",
+                "session_window_limit",
+                "Team session allowance reached",
+                &team_msg,
+                "team",
+                false,
+                Some(team_url()),
+                Some(usage_url()),
+                false,
+            );
+        }
+        let usage = usage_url();
+        let personal_msg = format!(
+            "You've used your 5-hour credit pacing allowance. Turn on \"Use all credits\" at {usage} to remove 5-hour and weekly credit limits and keep using your remaining monthly credits (pacing stays off until your next billing renewal), or wait for the window to reset."
+        );
+        return make_limit(
+            "pacing_limit",
+            "session_window_limit",
+            "Session credit allowance reached",
+            &personal_msg,
+            "personal",
+            false,
+            Some(plan_url()),
+            Some(usage),
+            true,
+        );
+    }
+
+    if lower.contains("daily turn limit") || lower.contains("daily_turn_limit") {
+        let daily_msg = format!(
+            "You've reached your plan's daily turn limit. Upgrade your plan at {} or add credits at {} to continue without daily caps, or wait for tomorrow's reset.",
+            plan_url(),
+            credits_url()
+        );
+        return make_limit(
+            "daily_limit",
+            "daily_turn_limit",
+            "Daily limit reached",
+            &daily_msg,
+            "personal",
+            false,
+            Some(plan_url()),
+            Some(credits_url()),
+            false,
+        );
+    }
+
+    if lower.contains("team's credit pool is exhausted")
+        || lower.contains("team credit pool")
+        || lower.contains("pool_limit")
+        || lower.contains("bucket_limit")
+    {
+        return make_limit(
+            "team_limit",
+            "pool_limit",
+            "Team credit pool exhausted",
+            "Your team has used all available credits for this period. Ask a team admin to add credits or upgrade the team plan.",
+            "team",
+            false,
+            Some(team_url()),
+            None,
+            false,
+        );
+    }
+
+    if lower.contains("team has no active credit plan")
+        || lower.contains("team_plan_required")
+        || lower.contains("team has no credit until you buy a team plan")
+    {
+        return make_limit(
+            "team_limit",
+            "team_plan_required",
+            "Team plan required",
+            "This team doesn't have an active credit plan yet. Purchase a team plan to start using RayuCode in this workspace.",
+            "team",
+            false,
+            Some(plan_url()),
+            None,
+            false,
+        );
+    }
+
+    if lower.contains("api key credit limit") || lower.contains("api_key_credit_limit") {
+        return make_limit(
+            "api_key_limit",
+            "api_key_credit_limit",
+            "API key credit limit reached",
+            "This API key has reached its credit spending cap for the current billing period. Raise the key's limit or switch to another key to continue.",
+            "api_key",
+            false,
+            Some(api_keys_url()),
+            None,
+            false,
+        );
+    }
+
+    if lower.contains("api key rate limit")
+        || lower.contains("api_key_rpm_limit")
+        || lower.contains("api_key_rate_limit")
+    {
+        return make_limit(
+            "rate_limit",
+            "api_key_rpm_limit",
+            "API key rate limit reached",
+            "Too many requests were sent with this API key in the last minute. Wait a moment and retry, or adjust the key's rate limit.",
+            "api_key",
+            true,
+            Some(api_keys_url()),
+            None,
+            false,
+        );
+    }
+
+    if lower.contains("credit limit for this billing period")
+        || lower.contains("credit limit reached")
+        || lower.contains("monthly credit limit reached")
+        || lower.contains("period_limit")
+        || lower.contains("credits have run out")
+        || lower.contains("credit balance is too low")
+        || lower.contains("insufficient credit")
+    {
+        let credit_msg = format!(
+            "You've used all available credits for this billing period. Upgrade your plan at {} or add top-up credits at {} to continue, or wait for your plan to renew.",
+            plan_url(),
+            credits_url()
+        );
+        return make_limit(
+            "credit_limit",
+            "period_limit",
+            "Monthly credit limit reached",
+            &credit_msg,
+            "personal",
+            false,
+            Some(plan_url()),
+            Some(credits_url()),
+            false,
+        );
+    }
+
+    if lower.contains("quota_exceeded")
+        || lower.contains("quota exceeded")
+        || lower.contains("exceeded your current quota")
+        || rayucode_provider_core::is_definitive_usage_exhaustion(&body_only)
+    {
+        return make_limit(
+            "provider_limit",
+            "provider_quota_exceeded",
+            "Model quota limit reached",
+            "This model has reached its upstream quota or capacity limit. Switch to another Rayu model or try again shortly.",
+            "personal",
+            true,
+            None,
+            None,
+            false,
+        );
+    }
+
+    if lower.contains("concurrency limit") || lower.contains("too many concurrent requests") {
+        return make_limit(
+            "rate_limit",
+            "concurrency",
+            "Too many active requests",
+            "Another request is already running on your account. This is a temporary concurrency limit, not your credit balance.",
+            "personal",
+            true,
+            None,
+            None,
+            false,
+        );
+    }
+
+    if lower.contains("not your credit balance")
+        || lower.contains("too many requests to the rayu gateway")
+        || lower.contains("account_rate_limit")
+        || lower.contains("ingress_rate_limit")
+    {
+        return make_limit(
+            "rate_limit",
+            "requests",
+            "Temporarily rate limited",
+            "Requests are arriving faster than the short-term rate limit allows. This is a temporary pause, not your credit balance.",
+            "personal",
+            true,
+            None,
+            None,
+            false,
+        );
+    }
+
+    if lower.contains("model provider is rate limiting")
+        || lower.contains("rate_limit_exceeded")
+        || lower.contains("rayu rate limit exceeded")
+    {
+        return make_limit(
+            "provider_limit",
+            "provider_rate_limited",
+            "Model temporarily busy",
+            "The model provider is rate-limiting requests right now. Wait a moment and retry, or switch to another model.",
+            "personal",
+            true,
+            None,
+            None,
+            false,
+        );
+    }
+
+    if lower.contains("not available on your current rayu plan")
+        || lower.contains("not available on your plan")
+        || lower.contains("not enabled on your current plan")
+        || lower.contains("not included on your plan")
+    {
+        return make_limit(
+            "plan_access",
+            "plan_model_not_available",
+            "Model not included on your plan",
+            &body_only,
+            "personal",
+            false,
+            Some(plan_url()),
+            Some(credits_url()),
+            false,
+        );
+    }
+
+    if lower.contains("api key does not have access to")
+        || lower.contains("not allowed for this api key")
+    {
+        return make_limit(
+            "plan_access",
+            "api_key_model_not_allowed",
+            "Model not allowed for this API key",
+            &body_only,
+            "api_key",
+            false,
+            Some(api_keys_url()),
+            None,
+            false,
+        );
+    }
+
+    None
+}
+
 /// Fallback text classifier for model-access governance errors serialized over legacy wires.
 pub fn extract_model_access_error_from_text(text: &str) -> Option<ModelAccessErrorInfo> {
     let lower = text.to_ascii_lowercase();
     let is_governance = lower.contains("model_access_request_required")
         || lower.contains("model_access_request_pending")
         || lower.contains("model_policy_acceptance_required")
+        || lower.contains("model_identity_verification_required")
         || lower.contains("model_permission_required")
         || lower.contains("/dashboard/models/request/")
         || lower.contains("don't have permission to use model")
@@ -558,9 +1526,12 @@ pub fn is_rayu_account_wide_failure(error: &str) -> bool {
         || lower.contains("api key does not have access to")
         || lower.contains("not available on your plan")
         || lower.contains("not available on your current rayu plan")
+        || lower.contains("not enabled on your current plan")
         || lower.contains("model_access_request_required")
         || lower.contains("model_access_request_pending")
         || lower.contains("model_policy_acceptance_required")
+        || lower.contains("model_identity_verification_required")
+        || lower.contains("identity verification")
         || lower.contains("model_permission_required")
         || lower.contains("/dashboard/models/request/")
         || lower.contains("don't have permission to use model")
@@ -634,6 +1605,9 @@ fn has_http_status_token(lower: &str, code: &str) -> bool {
 pub fn is_self_contained_rayu_guidance(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     let plans = pricing_url().to_ascii_lowercase();
+    let plan = plan_url().to_ascii_lowercase();
+    let credits = credits_url().to_ascii_lowercase();
+    let team = team_url().to_ascii_lowercase();
     let dashboard = account_url().to_ascii_lowercase();
     let api_keys = api_keys_url().to_ascii_lowercase();
     lower.contains("/login rayu")
@@ -642,6 +1616,9 @@ pub fn is_self_contained_rayu_guidance(error: &str) -> bool {
         || lower.contains("don't have permission to use model")
         || lower.contains("request access from the rayucode team")
         || lower.contains(&plans)
+        || lower.contains(&plan)
+        || lower.contains(&credits)
+        || lower.contains(&team)
         || lower.contains(&dashboard)
         || lower.contains(&api_keys)
         || lower.contains("with /model")
@@ -749,6 +1726,21 @@ fn format_custom_or_capability_notice(
             };
             Some((RayuErrorKind::ModelCapabilityUnsupported, text))
         }
+        "image_generation_disabled"
+        | "video_generation_disabled"
+        | "ocr_access_disabled"
+        | "audio_access_disabled" => {
+            let text = if !clean_cap_msg.is_empty() {
+                format!("{clean_cap_msg} Upgrade at {}.", plan_url())
+            } else {
+                format!(
+                    "This media feature is not enabled on your current plan. Upgrade at {} or add credits at {}.",
+                    plan_url(),
+                    credits_url()
+                )
+            };
+            Some((RayuErrorKind::PlanModelNotAvailable, text))
+        }
         _ => None,
     }
 }
@@ -855,15 +1847,15 @@ fn classify_and_format_http(
                 return (
                     RayuErrorKind::TeamPlanRequired,
                     format!(
-                        "Your team has no active credit plan (HTTP 402). Purchase a team plan to continue: {}",
-                        pricing_url()
+                        "Your team has no active credit plan. Purchase a team plan to continue: {}",
+                        plan_url()
                     ),
                 );
             }
             let detail = fallback_detail(raw_msg, "payment required");
             (
                 RayuErrorKind::TeamPlanRequired,
-                format!("Rayu payment required (HTTP 402): {detail}"),
+                format!("Rayu payment required: {detail}"),
             )
         }
 
@@ -955,8 +1947,8 @@ fn classify_and_format_http(
                 return (
                     RayuErrorKind::PlanModelNotAvailable,
                     format!(
-                        "{target} is not available on your current Rayu plan (HTTP 403). Upgrade at {}, or run /model.",
-                        pricing_url()
+                        "{target} is not available on your current Rayu plan. Upgrade at {}, or run /model.",
+                        plan_url()
                     ),
                 );
             }
@@ -1137,7 +2129,7 @@ fn classify_and_format_429(
         // Transient reserve denial: concurrency slot full (NOT a credit limit!).
         "concurrency" => (
             RayuErrorKind::TransientCapacity,
-            "Too many concurrent requests for this account (HTTP 429) — this is a concurrency limit, not your credit balance. Retry shortly or reduce parallel requests."
+            "Too many active requests for this account — this is a temporary concurrency limit, not your credit balance. Retry shortly or reduce parallel requests."
                 .to_string(),
         ),
         // Transient short-window abuse cap (NOT a credit limit!).
@@ -1149,7 +2141,7 @@ fn classify_and_format_429(
             (
                 RayuErrorKind::TransientCapacity,
                 format!(
-                    "Too many requests in a short window (HTTP 429) — this is a rate limit, not your credit balance.{wait}"
+                    "Too many requests in a short window — this is a temporary rate limit, not your credit balance.{wait}"
                 ),
             )
         }
@@ -1162,7 +2154,7 @@ fn classify_and_format_429(
             (
                 RayuErrorKind::ApiKeyRpmLimit,
                 format!(
-                    "Rayu API key rate limit exceeded (HTTP 429).{wait}, or adjust key limits at {}.",
+                    "Rayu API key rate limit reached.{wait}, or adjust key limits at {}.",
                     api_keys_url()
                 ),
             )
@@ -1176,7 +2168,7 @@ fn classify_and_format_429(
             (
                 RayuErrorKind::ApiKeyCreditLimit,
                 format!(
-                    "Rayu API key credit limit{cap} reached for this billing period (HTTP 429). Update key limits at {} or use another key.",
+                    "Rayu API key credit limit{cap} reached for this billing period. Update key limits at {} or switch to another key.",
                     api_keys_url()
                 ),
             )
@@ -1185,13 +2177,14 @@ fn classify_and_format_429(
         "daily_turn_limit" => {
             let reset = reset_eta
                 .as_deref()
-                .map(|eta| format!("It resets {eta}."))
-                .unwrap_or_else(|| "It resets at 00:00 UTC.".to_string());
+                .map(|eta| format!("Resets {eta}."))
+                .unwrap_or_else(|| "Resets at 00:00 UTC.".to_string());
             (
                 RayuErrorKind::DailyTurnLimit,
                 format!(
-                    "You've reached your plan's daily turn limit (HTTP 429). {reset} Upgrade at {}",
-                    pricing_url()
+                    "You've reached your plan's daily turn limit. {reset} Upgrade at {} or add credits at {}.",
+                    plan_url(),
+                    credits_url()
                 ),
             )
         }
@@ -1210,15 +2203,16 @@ fn classify_and_format_429(
                 (
                     RayuErrorKind::PacingWindowLimit,
                     format!(
-                        "You've used your share of the team's {window} credit allowance (HTTP 429).{reset} Ask your team admin to turn off credit pacing, or wait for it to reset."
+                        "You've used your share of the team's {window} credit allowance.{reset} Ask your team admin to turn off credit pacing at {}, or wait for it to reset.",
+                        team_url()
                     ),
                 )
             } else {
                 (
                     RayuErrorKind::PacingWindowLimit,
                     format!(
-                        "You've used this {window} credit allowance (HTTP 429).{reset} Turn on \"use all credits\" at {} (one-way until weekly reset), or wait.",
-                        account_url()
+                        "You've used this {window} credit allowance.{reset} You still have monthly credits remaining — turn on \"Use all credits\" at {} (disables pacing until your next billing renewal), or wait.",
+                        plan_url()
                     ),
                 )
             }
@@ -1232,7 +2226,8 @@ fn classify_and_format_429(
             (
                 RayuErrorKind::TeamPoolExhausted,
                 format!(
-                    "Your team's credit pool is exhausted (HTTP 429).{reset} Ask your team admin to buy more credits or upgrade the team plan."
+                    "Your team's credit pool is exhausted.{reset} Ask your team admin to add credits or upgrade the team plan at {}.",
+                    team_url()
                 ),
             )
         }
@@ -1245,8 +2240,9 @@ fn classify_and_format_429(
             (
                 RayuErrorKind::CreditLimitReached,
                 format!(
-                    "You've reached your plan's credit limit for this billing period (HTTP 429).{reset} Renew or add credits at {}, or run /model.",
-                    pricing_url()
+                    "You've reached your plan's credit limit for this billing period.{reset} Upgrade at {} or add top-up credits at {}.",
+                    plan_url(),
+                    credits_url()
                 ),
             )
         }
@@ -1258,7 +2254,7 @@ fn classify_and_format_429(
                 .unwrap_or_else(|| " Please retry shortly.".to_string());
             (
                 RayuErrorKind::TransientCapacity,
-                format!("Too many requests to the Rayu gateway (HTTP 429).{wait}"),
+                format!("Too many requests to the Rayu gateway.{wait}"),
             )
         }
         // Unrecognised explicit reason or no reason: check team scope or upstream
@@ -1273,7 +2269,7 @@ fn classify_and_format_429(
                 let detail = detail.trim_end_matches('.');
                 return (
                     RayuErrorKind::TeamPoolExhausted,
-                    format!("{detail} (HTTP 429).{reset}"),
+                    format!("{detail}.{reset}"),
                 );
             }
             let wait = reset_eta
@@ -1284,7 +2280,7 @@ fn classify_and_format_429(
                 (
                     RayuErrorKind::ProviderRateLimited,
                     format!(
-                        "The model provider is rate limiting requests right now (HTTP 429).{wait}, or switch models with /model."
+                        "The model provider is rate limiting requests right now.{wait}, or switch models with /model."
                     ),
                 )
             } else {
@@ -1292,7 +2288,7 @@ fn classify_and_format_429(
                 let detail = detail.trim_end_matches('.');
                 (
                     RayuErrorKind::ProviderRateLimited,
-                    format!("Rayu rate limit exceeded (HTTP 429): {detail}.{wait}."),
+                    format!("Rayu rate limit reached: {detail}.{wait}."),
                 )
             }
         }
@@ -1611,7 +2607,7 @@ mod tests {
         assert!(
             custom_web_err
                 .message
-                .contains("https://staging.rayu.example/plans"),
+                .contains("https://staging.rayu.example/dashboard/plan"),
             "{}",
             custom_web_err.message
         );
@@ -1689,8 +2685,8 @@ mod tests {
             ctx(RayuAuthKind::AccountJwt),
         );
         assert_eq!(err.kind, RayuErrorKind::TeamPlanRequired);
-        assert!(err.message.contains("HTTP 402"));
-        assert!(err.message.contains("/plans"));
+        assert!(err.message.contains("/dashboard/plan"));
+        assert!(!err.message.contains("HTTP 402"));
 
         // 403 account suspended
         let err = RayuGatewayError::from_http_response(
@@ -1727,7 +2723,7 @@ mod tests {
         );
         assert_eq!(err.kind, RayuErrorKind::PlanModelNotAvailable);
         assert!(err.message.contains("claude-opus-4-6"));
-        assert!(err.message.contains("/plans"));
+        assert!(err.message.contains("/dashboard/plan"));
     }
 
     #[test]
@@ -1756,7 +2752,10 @@ mod tests {
         );
         assert_eq!(err.kind, RayuErrorKind::CreditLimitReached);
         assert!(err.message.contains("in about 3 days"));
-        assert!(err.message.contains("/plans"));
+        assert!(err.message.contains("/dashboard/plan"));
+        assert!(err.message.contains("/dashboard/credits"));
+        assert!(!err.message.contains("/model"));
+        assert!(!err.message.contains("HTTP 429"));
 
         // Team pool_limit
         let err = RayuGatewayError::from_http_response(
@@ -1791,9 +2790,10 @@ mod tests {
             ctx(RayuAuthKind::AccountJwt),
         );
         assert_eq!(err.kind, RayuErrorKind::PacingWindowLimit);
-        assert!(err.message.contains("use all credits"));
-        assert!(err.message.contains("one-way until weekly reset"));
+        assert!(err.message.to_ascii_lowercase().contains("use all credits"));
+        assert!(err.message.contains("next billing renewal"));
         assert!(err.message.contains("in about 2 days"));
+        assert!(!err.message.contains("HTTP 429"));
 
         // Team session_window_limit points at the team admin, NOT the personal switch
         let err = RayuGatewayError::from_http_response(
@@ -2045,5 +3045,137 @@ mod tests {
             from_text.request_url.as_deref(),
             Some("https://rayucode.com/dashboard/models/request/uncensored-pro")
         );
+    }
+
+    #[test]
+    fn to_turn_notice_separates_usage_limits_from_real_errors() {
+        let _env = super::super::test_support::RayuTestEnv::new();
+
+        // Personal weekly pacing limit -> Limit severity, non-transient, Use all credits enabled
+        let weekly = RayuGatewayError::from_http_response(
+            429,
+            r#"{"error":{"message":"weekly limit","type":"rate_limit_exceeded"},"reason":"weekly_limit","transient":false,"resetSeconds":172800}"#,
+            Some("weekly_limit"),
+            Some(172800),
+            RayuErrorContext {
+                auth: RayuAuthKind::AccountJwt,
+                model: Some("claude-sonnet-4-6"),
+                request_id: Some("rv2_weekly_1"),
+            },
+        );
+        let notice = weekly.to_turn_notice();
+        assert_eq!(notice.severity, TurnNoticeSeverity::Limit);
+        assert_eq!(notice.category, "pacing_limit");
+        assert_eq!(notice.reason.as_deref(), Some("weekly_limit"));
+        assert_eq!(notice.title, "Weekly credit allowance reached");
+        assert!(!notice.title.contains("429"));
+        assert!(!notice.message.contains("429"));
+        assert!(!notice.message.contains("rv2_weekly_1"));
+        assert_eq!(notice.request_id.as_deref(), Some("rv2_weekly_1"));
+        assert_eq!(notice.reset_seconds, Some(172_800));
+        assert!(!notice.transient);
+        assert!(notice.can_enable_use_all_credits);
+        assert_eq!(notice.action_url.as_deref(), Some("https://rayucode.com/dashboard/plan"));
+
+        // Monthly period limit -> Limit severity, non-transient, no /model hint, plan + credits URLs
+        let period = RayuGatewayError::from_http_response(
+            429,
+            r#"{"error":{"message":"Monthly credit limit reached","type":"rate_limit_exceeded"},"reason":"period_limit","transient":false,"resetSeconds":864000}"#,
+            Some("period_limit"),
+            Some(864000),
+            ctx(RayuAuthKind::AccountJwt),
+        );
+        let pnotice = period.to_turn_notice();
+        assert_eq!(pnotice.severity, TurnNoticeSeverity::Limit);
+        assert_eq!(pnotice.category, "credit_limit");
+        assert!(!pnotice.transient);
+        assert!(!pnotice.can_enable_use_all_credits);
+        assert_eq!(pnotice.action_url.as_deref(), Some("https://rayucode.com/dashboard/plan"));
+        assert_eq!(
+            pnotice.secondary_url.as_deref(),
+            Some("https://rayucode.com/dashboard/credits")
+        );
+
+        // Concurrency 429 -> Limit severity, transient = true
+        let conc = RayuGatewayError::from_http_response(
+            429,
+            r#"{"error":{"message":"too many concurrent requests","type":"rate_limit_exceeded"},"reason":"concurrency","transient":true}"#,
+            Some("concurrency"),
+            Some(2),
+            ctx(RayuAuthKind::AccountJwt),
+        );
+        let cnotice = conc.to_turn_notice();
+        assert_eq!(cnotice.severity, TurnNoticeSeverity::Limit);
+        assert_eq!(cnotice.category, "rate_limit");
+        assert!(cnotice.transient);
+        assert_eq!(cnotice.reset_seconds, Some(2));
+
+        // 401 Unauthorized -> Error severity (real error, NOT limit)
+        let auth = RayuGatewayError::from_http_response(
+            401,
+            r#"{"error":{"message":"invalid token","type":"authentication_error"}}"#,
+            None,
+            None,
+            ctx(RayuAuthKind::AccountJwt),
+        );
+        let an = auth.to_turn_notice();
+        assert_eq!(an.severity, TurnNoticeSeverity::Error);
+        assert_eq!(an.category, "auth_required");
+        assert_eq!(an.title, "Session expired");
+
+        // 503 gateway capacity -> Error severity, transient = true
+        let cap = RayuGatewayError::from_http_response(
+            503,
+            r#"{"error":{"type":"gateway_capacity","message":"High demand","reason":"gateway_capacity","rayu_source":"gateway"},"reason":"gateway_capacity"}"#,
+            None,
+            Some(5),
+            ctx(RayuAuthKind::AccountJwt),
+        );
+        let capn = cap.to_turn_notice();
+        assert_eq!(capn.severity, TurnNoticeSeverity::Error);
+        assert_eq!(capn.category, "service_unavailable");
+        assert!(capn.transient);
+
+        // Downcast extraction from anyhow::Error chain preserves structured TurnNotice
+        let wrapped = anyhow::Error::new(weekly).context("provider turn failed");
+        let extracted = extract_turn_notice_from_anyhow(&wrapped).expect("extracted notice");
+        assert_eq!(extracted.reason.as_deref(), Some("weekly_limit"));
+        assert_eq!(extracted.reset_seconds, Some(172_800));
+
+        // Legacy text fallback classifies weekly pacing and preserves request_id + reset ETA
+        let from_text = extract_turn_notice_from_text(
+            "You've used this week's credit allowance. Resets in about 2 days.\n  request_id: rv2_legacy",
+        )
+        .expect("fallback notice");
+        assert_eq!(from_text.severity, TurnNoticeSeverity::Limit);
+        assert_eq!(from_text.reason.as_deref(), Some("weekly_limit"));
+        assert!(from_text.can_enable_use_all_credits);
+        assert_eq!(from_text.reset_seconds, Some(172_800));
+        assert!(from_text.message.contains("Use all credits"));
+        assert!(from_text.message.contains("remove 5-hour and weekly credit limits"));
+        assert!(from_text.message.contains("https://rayucode.com/dashboard/usage"));
+        assert_eq!(from_text.request_id.as_deref(), Some("rv2_legacy"));
+
+        // Team pacing phrasing ("team's credit allowance") maps to team scope, never personal use-all-credits
+        let team_text = extract_turn_notice_from_text(
+            "You've used your share of the team's credit allowance for this window — ask your team admin to turn off credit pacing.",
+        )
+        .expect("team pacing notice");
+        assert_eq!(team_text.scope.as_deref(), Some("team"));
+        assert!(!team_text.can_enable_use_all_credits);
+
+        // Upstream-only quota strings do NOT claim Rayu monthly credit exhaustion
+        let upstream = extract_turn_notice_from_text("upstream error: quota_exceeded")
+            .expect("upstream quota notice");
+        assert_eq!(upstream.category, "provider_limit");
+        assert_eq!(upstream.title, "Model quota limit reached");
+        assert!(upstream.action_url.is_none());
+
+        // Plan feature gate ("not enabled on your current plan") and identity verification are NOT account-wide
+        let feature = extract_turn_notice_from_text("Image generation is not enabled on your current plan.")
+            .expect("plan feature notice");
+        assert_eq!(feature.category, "plan_access");
+        assert!(!is_rayu_account_wide_failure("HTTP 403 model_identity_verification_required"));
+        assert!(!is_rayu_account_wide_failure("HTTP 403 Image generation is not enabled on your current plan."));
     }
 }

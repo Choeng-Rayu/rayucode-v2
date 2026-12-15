@@ -377,20 +377,28 @@ impl TurnOutcome {
                 reason,
                 message,
                 provider_stop_reason,
+                notice,
             } => match reason {
                 crate::protocol::TurnStopReason::LimitReached => {
-                    let raw = provider_stop_reason.as_deref().unwrap_or_default();
-                    let lower = message.to_ascii_lowercase();
-                    self.terminal = Some(
-                        if raw.contains("turn_requests")
-                            || lower.contains("request limit")
-                            || lower.contains("max turn")
-                        {
-                            "max_turn_requests"
-                        } else {
-                            "max_tokens"
-                        },
-                    );
+                    let is_usage_limit = notice.as_deref().is_some_and(|n| {
+                        n.severity == crate::protocol::TurnNoticeSeverity::Limit
+                    });
+                    if is_usage_limit {
+                        self.terminal = Some("refusal");
+                    } else {
+                        let raw = provider_stop_reason.as_deref().unwrap_or_default();
+                        let lower = message.to_ascii_lowercase();
+                        self.terminal = Some(
+                            if raw.contains("turn_requests")
+                                || lower.contains("request limit")
+                                || lower.contains("max turn")
+                            {
+                                "max_turn_requests"
+                            } else {
+                                "max_tokens"
+                            },
+                        );
+                    }
                 }
                 crate::protocol::TurnStopReason::ProviderGuardrail => {
                     self.terminal = Some("refusal");

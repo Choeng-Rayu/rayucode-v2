@@ -80,6 +80,7 @@ async fn test_stream_error() -> Result<()> {
         StreamEvent::Error {
             message: "Something went wrong".to_string(),
             retry_after_secs: None,
+            notice: None,
         },
     ]);
 

@@ -121,6 +121,7 @@ pub(crate) fn is_transient_capacity(
 #[derive(Debug)]
 pub(crate) struct CapacityError {
     message: String,
+    source: Option<rayucode_base::rayu::RayuGatewayError>,
     retry_after: Option<rayucode_provider_core::retry_after::RetryAfter>,
 }
 
@@ -159,12 +160,14 @@ impl std::error::Error for TransientGatewayError {
 }
 
 impl CapacityError {
-    pub(crate) fn new(
-        message: String,
+    pub(crate) fn from_gateway(
+        gateway_error: rayucode_base::rayu::RayuGatewayError,
         retry_after: Option<rayucode_provider_core::retry_after::RetryAfter>,
     ) -> Self {
+        let message = gateway_error.to_string();
         Self {
             message,
+            source: Some(gateway_error),
             retry_after,
         }
     }
@@ -183,7 +186,13 @@ impl std::fmt::Display for CapacityError {
     }
 }
 
-impl std::error::Error for CapacityError {}
+impl std::error::Error for CapacityError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// The wait a capacity error asks for, or `None` for any other error.
 fn capacity_wait(error: &anyhow::Error) -> Option<Duration> {

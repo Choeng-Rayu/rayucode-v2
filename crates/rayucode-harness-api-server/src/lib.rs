@@ -794,6 +794,8 @@ async fn handle_upgrade_runtime_request(
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             ),
             None,
@@ -1300,6 +1302,8 @@ where
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             });
             let _ = tokio::time::timeout(
                 std::time::Duration::from_millis(200),
@@ -1321,6 +1325,8 @@ where
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             });
             write_json_line(&mut write_half, &frame).await?;
             return Ok(());
@@ -1344,6 +1350,8 @@ where
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
         );
         write_json_line(&mut write_half, &frame).await?;
@@ -1370,6 +1378,8 @@ where
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 );
                 write_json_line(&mut write_half, &frame).await?;
@@ -1385,6 +1395,8 @@ where
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             );
             write_json_line(&mut write_half, &frame).await?;
@@ -1415,6 +1427,8 @@ where
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
         );
         write_json_line(&mut write_half, &frame).await?;
@@ -1603,6 +1617,8 @@ where
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         });
                         write_json_line(&mut write_half, &frame).await?;
                         return Ok(());
@@ -1628,6 +1644,8 @@ where
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         });
                         write_json_line(&mut write_half, &frame).await?;
                         continue;
@@ -1659,6 +1677,8 @@ where
                                     detail_code: None,
                                     model_code: None,
                                     request_url: None,
+                                    retry_after_secs: None,
+                                    notice: None,
                                 },
                             )).await?;
                             continue;
@@ -1693,6 +1713,8 @@ where
                                 detail_code: None,
                                 model_code: None,
                                 request_url: None,
+                                retry_after_secs: None,
+                                notice: None,
                             },
                         )
                     });
@@ -1830,6 +1852,8 @@ where
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         });
                         let _ = write_json_line(&mut write_half, &frame).await;
                         return Err(error.into());
@@ -1842,6 +1866,8 @@ where
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     });
                     write_json_line(&mut write_half, &frame).await?;
                     return Ok(());
@@ -1911,6 +1937,8 @@ async fn send_unattached_lightweight_control(
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             )];
         }
@@ -1923,6 +1951,8 @@ async fn send_unattached_lightweight_control(
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             )];
         }
@@ -1938,6 +1968,8 @@ async fn send_unattached_lightweight_control(
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
         )];
     }
@@ -1981,6 +2013,8 @@ async fn send_unattached_lightweight_control(
             detail_code: None,
             model_code: None,
             request_url: None,
+            retry_after_secs: None,
+            notice: None,
         },
     )]
 }

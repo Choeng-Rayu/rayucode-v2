@@ -33,6 +33,7 @@ impl Provider for SimpleFailureProvider {
                 Ok(StreamEvent::Error {
                     message: "stream failed".into(),
                     retry_after_secs: None,
+                    notice: None,
                 })
             } else {
                 Err(anyhow::Error::new(std::io::Error::other("stream failed")))

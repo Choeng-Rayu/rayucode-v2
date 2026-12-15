@@ -574,22 +574,41 @@ pub(super) async fn start_processing_message(
         // Keep the terminal event on the same ordered fanout channel as the
         // stream. Sending it later from the owning client's event loop could
         // race ahead of the final MessageEnd for newly attached clients.
+        let extracted_notice = result
+            .as_ref()
+            .err()
+            .and_then(crate::rayu::extract_turn_notice_from_anyhow);
+        if let Some(notice) = extracted_notice.as_ref()
+            && stop_reason != crate::protocol::TurnStopReason::Crash
+            && notice.severity == crate::protocol::TurnNoticeSeverity::Limit
+        {
+            stop_reason = crate::protocol::TurnStopReason::LimitReached;
+        }
         if let Err(error) = &result {
+            let formatted = crate::util::format_error_chain(error);
             let _ = tx.send(ServerEvent::TurnStopped {
                 reason: stop_reason,
-                message: crate::util::format_error_chain(error),
+                message: formatted,
                 provider_stop_reason: None,
+                notice: extracted_notice.clone().map(Box::new),
             });
         }
         let terminal_event = match &result {
             Ok(()) => ServerEvent::Done { id },
-            Err(error) => ServerEvent::Error {
-                id,
-                message: crate::util::format_error_chain(error),
-                retry_after_secs: error
-                    .downcast_ref::<StreamError>()
-                    .and_then(|stream_error| stream_error.retry_after_secs),
-            },
+            Err(error) => {
+                let retry_after_secs = match extracted_notice.as_ref() {
+                    Some(notice) if notice.transient => notice.reset_seconds,
+                    Some(_) => None,
+                    None => error
+                        .downcast_ref::<StreamError>()
+                        .and_then(|stream_error| stream_error.retry_after_secs),
+                };
+                ServerEvent::Error {
+                    id,
+                    message: crate::util::format_error_chain(error),
+                    retry_after_secs,
+                }
+            }
         };
         // Interrupts still queued here were never seen by this turn. Report
         // them on the ordered stream so a client can reconcile its own view.
@@ -719,6 +738,7 @@ pub(super) async fn cancel_processing_message(
             reason: crate::protocol::TurnStopReason::Interrupted,
             message: "The turn was interrupted by a cancellation request.".into(),
             provider_stop_reason: None,
+            notice: None,
         };
         // Publish before signalling: the worker can finish cooperatively and
         // emit Done immediately after request_cancel.
@@ -830,6 +850,7 @@ pub(super) async fn cancel_processing_message(
             reason: crate::protocol::TurnStopReason::Interrupted,
             message: "The turn was interrupted by a cancellation request.".into(),
             provider_stop_reason: None,
+            notice: None,
         };
         // Publish before signalling: the worker can finish cooperatively and
         // emit Done immediately after request_cancel.

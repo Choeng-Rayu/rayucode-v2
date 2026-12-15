@@ -7,6 +7,8 @@ fn error(message: &str) -> ApiEvent {
         detail_code: None,
         model_code: None,
         request_url: None,
+        retry_after_secs: None,
+        notice: None,
     }
 }
 
@@ -16,6 +18,7 @@ fn stopped(reason: TurnStopReason) -> ApiEvent {
         reason,
         message: String::new(),
         provider_stop_reason: None,
+        notice: None,
     }
 }
 
@@ -241,6 +244,8 @@ fn request_errors_and_busy_rejections_are_ignored() {
         detail_code: None,
         model_code: None,
         request_url: None,
+        retry_after_secs: None,
+        notice: None,
     };
     assert_eq!(retry.observe(&unknown, now), RetryDecision::None);
     assert_eq!(
@@ -248,6 +253,64 @@ fn request_errors_and_busy_rejections_are_ignored() {
         RetryDecision::None
     );
     assert_eq!(retry.pending(), None);
+}
+
+#[test]
+fn rayu_hard_usage_limits_are_never_retried() {
+    let now = Instant::now();
+    for msg in [
+        "You've reached your plan's daily turn limit (HTTP 429). It resets in about 5 hours.",
+        "You've used this weekly credit allowance (HTTP 429). Resets in about 2 days.",
+        "You've used this session credit allowance (HTTP 429). Resets in about 3 hours.",
+        "Your team has no active credit plan (HTTP 402).",
+        "You've reached your plan's credit limit for this billing period.",
+    ] {
+        let mut retry = TurnRetry::default();
+        assert_eq!(
+            retry.observe(&error(msg), now),
+            RetryDecision::GaveUp {
+                attempts: 0,
+                exhausted: false,
+            },
+            "hard quota limit must never auto-retry: {msg}"
+        );
+    }
+
+    // Structured non-transient TurnNotice suppresses retry even on generic text.
+    let mut retry = TurnRetry::default();
+    let hard_notice = rayucode_harness_api::TurnNotice {
+        severity: rayucode_harness_api::TurnNoticeSeverity::Limit,
+        category: "pacing_limit".into(),
+        reason: Some("weekly_limit".into()),
+        title: "Weekly credit allowance reached".into(),
+        message: "Pacing reached".into(),
+        scope: Some("personal".into()),
+        reset_seconds: Some(172_800),
+        transient: false,
+        http_status: Some(429),
+        request_id: None,
+        action_url: None,
+        secondary_url: None,
+        model_code: None,
+        credit_limit: None,
+        can_enable_use_all_credits: true,
+    };
+    let ev = ApiEvent::Error {
+        code: ErrorCode::Internal,
+        message: "HTTP 429".into(),
+        detail_code: Some("weekly_limit".into()),
+        model_code: None,
+        request_url: None,
+        retry_after_secs: None,
+        notice: Some(Box::new(hard_notice)),
+    };
+    assert_eq!(
+        retry.observe(&ev, now),
+        RetryDecision::GaveUp {
+            attempts: 0,
+            exhausted: false,
+        }
+    );
 }
 
 #[test]

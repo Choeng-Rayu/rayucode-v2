@@ -4,7 +4,11 @@ pub(crate) fn is_non_retryable_auto_poke_error(error: &str) -> bool {
     // Include locally cached refresh rejections, which have neither an HTTP
     // status nor the original provider error code. Do not classify generic
     // refresh failures here: network and 5xx failures must remain retryable.
-    if crate::auth::refresh_state::error_is_permanent_rejection(error) {
+    if crate::auth::refresh_state::error_is_permanent_rejection(error)
+        || rayucode_provider_core::is_definitive_usage_exhaustion(error)
+        || crate::rayu::extract_turn_notice_from_text(error)
+            .is_some_and(|n| !n.transient && n.severity == crate::rayu::TurnNoticeSeverity::Limit)
+    {
         return true;
     }
     let lower = error.to_ascii_lowercase();
@@ -57,14 +61,30 @@ pub(crate) fn is_non_retryable_auto_poke_error(error: &str) -> bool {
         "billing",
         "credit balance",
         "out of credits",
-        // Plan/usage-window exhaustion (e.g. OpenAI OAuth
-        // `usage_limit_reached`). These reset hours-to-days later, so
-        // re-poking the same request just burns refused API calls in a loop.
+        // Plan/usage-window exhaustion (Rayu + third-party OAuth). These reset
+        // hours-to-days later, so re-poking just burns refused API calls.
         "usage_limit_reached",
         "usage limit has been reached",
         "usage limit reached",
         "quota exceeded",
         "quota_exceeded",
+        "daily turn limit",
+        "weekly credit allowance",
+        "week's credit allowance",
+        "session credit allowance",
+        "this session's credit allowance",
+        "5-hour session's credit allowance",
+        "5-hour credit pacing",
+        "team's credit allowance",
+        "team has no active credit plan",
+        "team doesn't have an active credit plan",
+        "team's credit pool",
+        "api key credit limit",
+        "credit limit reached",
+        "not available on your current rayu plan",
+        "not available on your plan",
+        "not enabled on your current plan",
+        "not allowed for this api key",
     ];
 
     deterministic_markers

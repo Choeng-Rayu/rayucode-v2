@@ -254,13 +254,24 @@ impl RayuProvider {
             // the wait it expects in `Retry-After` and the machine-readable
             // denial tag in `X-Rayu-Limit`.
             let retry_after = rayucode_provider_core::retry_after::retry_after(response.headers());
-            let retry_after_secs = retry_after
-                .map(|r| {
-                    let d = r.remaining();
-                    let secs = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
-                    secs.min(i64::MAX as u64) as i64
-                })
+            // Keep the raw unclamped Retry-After seconds for quota/reset ETA
+            // formatting (days/hours), while `retry_after` remains capped at
+            // `MAX_RETRY_AFTER` for short transient retry sleeps.
+            let raw_retry_after_secs = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
                 .filter(|&s| s > 0);
+            let retry_after_secs = raw_retry_after_secs.or_else(|| {
+                retry_after
+                    .map(|r| {
+                        let d = r.remaining();
+                        let secs = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
+                        secs.min(i64::MAX as u64) as i64
+                    })
+                    .filter(|&s| s > 0)
+            });
             let limit_header = rayucode_base::rayu::extract_rayu_limit_header(response.headers());
             let should_retry = response
                 .headers()
@@ -287,12 +298,12 @@ impl RayuProvider {
                 && retry::is_transient_capacity_for_parsed(
                     status.as_u16(),
                     &gateway_error.parsed,
-                    retry_after.map(|r| r.remaining()),
+                    raw_retry_after_secs
+                        .map(|s| std::time::Duration::from_secs(s as u64))
+                        .or_else(|| retry_after.map(|r| r.remaining())),
                 )
             {
-                return Err(
-                    retry::CapacityError::new(gateway_error.to_string(), retry_after).into(),
-                );
+                return Err(retry::CapacityError::from_gateway(gateway_error, retry_after).into());
             }
             if should_retry
                 && retry::is_transient_gateway_status(status.as_u16(), &gateway_error.parsed)
