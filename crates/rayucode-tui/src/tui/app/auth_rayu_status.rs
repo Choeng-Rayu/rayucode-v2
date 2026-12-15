@@ -12,7 +12,11 @@ impl App {
             "  - {}\n",
             rayu_snapshot_identity_line(&snapshot)
         ));
-        if snapshot.env_overrides_saved_key {
+        if snapshot.oauth_shadows_api_key {
+            message.push_str(
+                "  - Note: a separate RAYU_API_KEY is also present and ignored while RayuCode Auth is active (run /logout to clear local credentials)\n",
+            );
+        } else if snapshot.env_overrides_saved_key {
             message.push_str(
                 "  - Warning: shell $RAYU_API_KEY overrides the saved key in rayu.env\n",
             );
@@ -20,18 +24,9 @@ impl App {
         message.push_str(&format!("  - Gateway: {}\n", crate::rayu::gateway_base()));
         message.push_str(&format!("  - Account: {}\n", crate::rayu::account_url()));
 
-        // The picker's Rayu rows come from the runtime's live catalog cache;
-        // counting them reports what this client can actually route to.
-        let catalog_count = self
-            .provider
-            .model_routes()
-            .iter()
-            .filter(|route| {
-                route
-                    .api_method
-                    .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
-            })
-            .count();
+        // The picker's Rayu rows come from the daemon's synced route catalog in
+        // remote mode and from the in-process provider in local mode.
+        let catalog_count = self.rayu_live_catalog_route_count();
         message.push_str(&format!(
             "  - Catalog: {} hosted model(s) in the live catalog\n",
             catalog_count
@@ -50,7 +45,10 @@ impl App {
         if !has_credentials {
             return;
         }
-        let session_id = self.session.id.clone();
+        let session_id = self
+            .active_client_session_id()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.session.id.clone());
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -84,6 +82,24 @@ impl App {
                 ),
             }
         });
+    }
+
+    pub(super) fn rayu_live_catalog_route_count(&self) -> usize {
+        let count_rayu = |routes: &[crate::provider::ModelRoute]| {
+            routes
+                .iter()
+                .filter(|route| {
+                    route
+                        .api_method
+                        .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+                })
+                .count()
+        };
+        if self.is_remote {
+            count_rayu(&self.remote_model_options)
+        } else {
+            count_rayu(&self.provider.model_routes())
+        }
     }
 }
 

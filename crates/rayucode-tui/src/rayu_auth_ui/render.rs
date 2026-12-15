@@ -205,19 +205,27 @@ fn append_oauth_lines(
         width,
     ));
 
+    let has_callback_text = !callback_input.trim().is_empty();
     if let Some(err) = error {
         lines.push(Line::from(Span::styled(
             format!("! {err}"),
             Style::default().fg(error_color()),
         )));
+        let recovery_hint = if has_callback_text {
+            "Edit/paste a valid callback URL and press Enter, Ctrl+U to clear, or Esc to go back."
+        } else {
+            "Press Enter to retry browser sign-in, or Esc to go back."
+        };
         lines.push(Line::from(Span::styled(
-            "Press Enter to retry browser sign-in, or Esc to go back.",
+            recovery_hint,
             Style::default().fg(dim_color()),
         )));
     }
     lines.push(Line::from(""));
     let footer = if exchanging_callback {
         "Completing sign-in… · Esc to cancel"
+    } else if error.is_some() && has_callback_text {
+        "Enter to submit URL · Ctrl+U clear · Esc to go back"
     } else if error.is_some() {
         "Enter to retry · Esc to go back · Ctrl+C twice to exit"
     } else {

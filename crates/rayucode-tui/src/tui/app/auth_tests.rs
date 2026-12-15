@@ -1123,6 +1123,21 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
             m.role == "system" && m.content.contains("/logout")
         }));
 
+        // /auth status shows Rayu status (not the /login guidance).
+        app.input = "/auth status".to_string();
+        app.submit_input();
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.role == "system" && m.content.contains("Rayu Auth Status")
+        }));
+
+        // Typing removed /account is caught locally (never starts an AI turn).
+        app.input = "/account".to_string();
+        app.submit_input();
+        assert!(!app.pending_turn && !app.is_processing);
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.role == "system" && m.content.contains("removed") && m.content.contains("/logout")
+        }));
+
         // /account, /accounts, /login, and /reset are absent from registered commands in Rayu-only mode.
         assert!(
             !super::state_ui_input_helpers::registered_command_entries()

@@ -164,3 +164,46 @@ fn credits_lines_render_team_pacing_windows_and_daily_turns() {
     assert!(joined.contains("Daily turns: 25 / 100 used"), "{joined}");
     assert!(!joined.to_ascii_lowercase().contains("billing"));
 }
+
+#[test]
+fn rayu_status_counts_remote_catalog_routes_in_remote_mode() {
+    let mut app = crate::tui::app::tests::create_test_app();
+    app.is_remote = true;
+    app.remote_session_id = Some("ses_remote_actual".to_string());
+    app.remote_model_options = vec![
+        crate::provider::ModelRoute {
+            model: "rayu:glm-5.1".to_string(),
+            provider: "Rayu".to_string(),
+            api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
+            available: true,
+            presentation: None,
+            detail: String::new(),
+            usage: None,
+            cheapness: None,
+            access: None,
+        },
+        crate::provider::ModelRoute {
+            model: "rayu:kimi-k2".to_string(),
+            provider: "Rayu".to_string(),
+            api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
+            available: true,
+            presentation: None,
+            detail: String::new(),
+            usage: None,
+            cheapness: None,
+            access: None,
+        },
+    ];
+    assert_eq!(app.rayu_live_catalog_route_count(), 2);
+    assert_eq!(app.active_client_session_id(), Some("ses_remote_actual"));
+    app.show_rayu_status();
+    let msg = app
+        .display_messages()
+        .last()
+        .expect("status message should be shown");
+    assert!(
+        msg.content.contains("Catalog: 2 hosted model(s)"),
+        "expected remote catalog count in /auth status, got:\n{}",
+        msg.content
+    );
+}

@@ -45,7 +45,7 @@ fn activate_cloud(app: &mut App) {
     let account_line = if crate::rayu::has_credentials() {
         "Signed in to your Rayu account.".to_string()
     } else {
-        "Not signed in yet. Run /login rayu to connect your Rayu account.".to_string()
+        "Not signed in yet. Run /logout to sign in to your Rayu account.".to_string()
     };
 
     let opened = super::helpers::open_path_or_url_detached(&account_url).is_ok();

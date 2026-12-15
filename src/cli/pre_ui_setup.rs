@@ -84,17 +84,28 @@ fn decide_pre_ui_action(ctx: LaunchContext) -> PreUiAction {
     }
 }
 
-fn relaunch_notice_for_verdict(verdict: ApiKeyVerdict) -> Option<(AuthPromptReason, String)> {
+fn relaunch_notice_for_verdict(
+    verdict: ApiKeyVerdict,
+    from_env: bool,
+) -> Option<(AuthPromptReason, String)> {
     match verdict {
         ApiKeyVerdict::Invalid => Some((
             AuthPromptReason::RelaunchInvalidKey,
-            "Your saved Rayu API key was rejected — it may have been revoked, expired, or regenerated."
-                .to_string(),
+            if from_env {
+                "Your $RAYU_API_KEY environment variable was rejected — it may be revoked, expired, or mistyped."
+            } else {
+                "Your saved Rayu API key was rejected — it may have been revoked, expired, or regenerated."
+            }
+            .to_string(),
         )),
         ApiKeyVerdict::NoCredit => Some((
             AuthPromptReason::RelaunchNoCredit,
-            "Your Rayu account has no credits left, so the saved API key cannot be used right now."
-                .to_string(),
+            if from_env {
+                "Your Rayu account has no credits left, so $RAYU_API_KEY cannot be used right now."
+            } else {
+                "Your Rayu account has no credits left, so the saved API key cannot be used right now."
+            }
+            .to_string(),
         )),
         ApiKeyVerdict::Valid | ApiKeyVerdict::Unavailable => None,
     }
@@ -163,7 +174,8 @@ pub(crate) async fn ensure_ready_for_interactive_launch(args: &Args) -> Result<b
         }
         PreUiAction::ValidateApiKeyThenMaybePrompt => {
             if let Some(verdict) = rayu::ensure_api_key_validated_once().await
-                && let Some((reason, notice)) = relaunch_notice_for_verdict(verdict)
+                && let Some((reason, notice)) =
+                    relaunch_notice_for_verdict(verdict, rayu::has_env_api_key())
             {
                 return run_auth_only_screen(reason, Some(notice)).await;
             }
@@ -314,14 +326,22 @@ mod tests {
     #[test]
     fn relaunch_verdict_only_interrupts_on_invalid_or_no_credit() {
         assert!(matches!(
-            relaunch_notice_for_verdict(ApiKeyVerdict::Invalid),
-            Some((AuthPromptReason::RelaunchInvalidKey, _))
+            relaunch_notice_for_verdict(ApiKeyVerdict::Invalid, false),
+            Some((AuthPromptReason::RelaunchInvalidKey, ref msg)) if msg.contains("saved Rayu API key")
         ));
         assert!(matches!(
-            relaunch_notice_for_verdict(ApiKeyVerdict::NoCredit),
-            Some((AuthPromptReason::RelaunchNoCredit, _))
+            relaunch_notice_for_verdict(ApiKeyVerdict::Invalid, true),
+            Some((AuthPromptReason::RelaunchInvalidKey, ref msg)) if msg.contains("$RAYU_API_KEY")
         ));
-        assert!(relaunch_notice_for_verdict(ApiKeyVerdict::Valid).is_none());
-        assert!(relaunch_notice_for_verdict(ApiKeyVerdict::Unavailable).is_none());
+        assert!(matches!(
+            relaunch_notice_for_verdict(ApiKeyVerdict::NoCredit, false),
+            Some((AuthPromptReason::RelaunchNoCredit, ref msg)) if msg.contains("saved API key")
+        ));
+        assert!(matches!(
+            relaunch_notice_for_verdict(ApiKeyVerdict::NoCredit, true),
+            Some((AuthPromptReason::RelaunchNoCredit, ref msg)) if msg.contains("$RAYU_API_KEY")
+        ));
+        assert!(relaunch_notice_for_verdict(ApiKeyVerdict::Valid, false).is_none());
+        assert!(relaunch_notice_for_verdict(ApiKeyVerdict::Unavailable, false).is_none());
     }
 }

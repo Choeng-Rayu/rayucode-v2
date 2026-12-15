@@ -31,8 +31,8 @@ fn first_run_config() -> PreUiSetupConfig {
     }
 }
 
-fn render_to_string(state: &PreUiSetupState) -> String {
-    let backend = TestBackend::new(90, 32);
+fn render_to_string_sized(state: &PreUiSetupState, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| render::render(frame, state)).unwrap();
     let buf = terminal.backend().buffer();
@@ -44,6 +44,10 @@ fn render_to_string(state: &PreUiSetupState) -> String {
         out.push('\n');
     }
     out
+}
+
+fn render_to_string(state: &PreUiSetupState) -> String {
+    render_to_string_sized(state, 90, 32)
 }
 
 #[test]
@@ -409,4 +413,34 @@ fn logged_out_reason_shows_reauth_prompt_and_blocks_esc_bypass() {
     assert!(state.handle_key(press(KeyCode::Esc), Instant::now()).is_empty());
     let after_esc = render_to_string(&state);
     assert!(after_esc.contains("Rayu sign-in is required before entering the CLI"));
+}
+
+#[test]
+fn standard_80x24_terminal_keeps_oauth_error_and_footer_visible() {
+    let mut state = PreUiSetupState::new(PreUiSetupConfig {
+        include_theme: false,
+        include_auth: true,
+        include_security: false,
+        reason: AuthPromptReason::LoggedOut,
+        notice: None,
+        initial_theme: ThemeChoice::Dark,
+        detected_theme: ThemeMode::Dark,
+    });
+    let now = Instant::now();
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('1')), now),
+        vec![SetupEffect::Auth(RayuAuthEffect::StartOAuthLogin)]
+    );
+    state.on_oauth_prepared(
+        "https://rayucode.com/cli-login?port=41234&state=0123456789abcdef0123456789abcdef".into(),
+        true,
+    );
+    state.handle_paste("http://127.0.0.1:41234/callback?bad=1");
+    state.on_oauth_failed("The callback URL contains no authorization code.".into());
+
+    let compact = render_to_string_sized(&state, 80, 24);
+    assert!(compact.contains("Welcome to Rayu-CLI"), "{compact}");
+    assert!(compact.contains("The callback URL contains no authorization code."), "{compact}");
+    assert!(compact.contains("Ctrl+U"), "{compact}");
+    assert!(compact.contains("Esc to go back"), "{compact}");
 }

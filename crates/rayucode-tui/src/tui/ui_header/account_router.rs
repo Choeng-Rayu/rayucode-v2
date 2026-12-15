@@ -395,9 +395,7 @@ fn inventory_lines(
         })
         .collect();
     if lines.is_empty() {
-        lines.push(Line::raw(
-            "No auto-routing accounts · /login to add credential",
-        ));
+        lines.push(Line::raw(if crate::rayu::other_providers_enabled() { "No auto-routing accounts · /login to add credential" } else { "No auto-routing accounts · signed out" }));
     }
     lines
 }

@@ -995,7 +995,7 @@ impl super::App {
             self.onboarding_flow = Some(OnboardingFlow::begin_at_login(None));
         }
         self.push_display_message(super::DisplayMessage::system(
-            "Rayu sign-in required first: choose 1 (Sign in with Rayu account) or 2 (Enter Rayu API key), or run /login rayu or /login rayu-api."
+            "Rayu sign-in required first: choose 1 (Sign in with RayuCode Auth) or 2 (Use a Rayu API key)."
                 .to_string(),
         ));
         self.set_status_notice("Rayu sign-in required first");
@@ -1022,9 +1022,9 @@ impl super::App {
             }
             Err(error) => {
                 let retry = if callback_mode {
-                    "Paste the full callback URL again, or retry /login rayu."
+                    "Paste the full callback URL again, or run /logout to restart Rayu sign-in."
                 } else {
-                    "Retry /login rayu. No credential was saved."
+                    "Run /logout to retry Rayu sign-in. No credential was saved."
                 };
                 (false, format!("Rayu Account Login\n\n{error}\n\n{retry}"))
             }

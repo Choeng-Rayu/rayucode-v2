@@ -75,6 +75,9 @@ pub mod terminal_setup;
 pub mod test_harness;
 pub mod theme_detect;
 mod ui;
+pub(crate) fn invalidate_account_header_cache() {
+    ui::header::invalidate_account_header_cache();
+}
 mod ui_diff;
 pub mod ui_file_links;
 pub(crate) mod ui_structured_diff;

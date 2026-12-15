@@ -306,7 +306,7 @@ pub(super) async fn wait_for_callback(
             let _ = writer
                 .write_all(http_response("400 Bad Request", "Invalid state parameter.").as_bytes())
                 .await;
-            bail!("OAuth state mismatch (possible CSRF). Start /login again.");
+            bail!("OAuth state mismatch (possible CSRF). Please try signing in again.");
         }
         let body = format!(
             "<html><body style=\"font-family:sans-serif\"><h3>Signed in to Rayu.</h3><p>You can close this tab and return to your terminal.</p><p>View your dashboard: <a href=\"{}\" target=\"_blank\">here</a></p></body></html>",
@@ -375,19 +375,17 @@ pub(super) async fn exchange_code_for(
     let previous_user_id = super::session::read_session_for(product).map(|s| s.user.id);
     write_session_for(product, &session).context("Could not save the Rayu session")?;
     // RayuCode Auth and Rayu API key are strictly mutually exclusive for the
-    // CLI: a browser sign-in clears any saved RAYU_API_KEY in rayu.env (plus a
-    // matching in-process env copy) so the CLI never holds two credentials.
+    // CLI: a browser sign-in clears any saved RAYU_API_KEY in rayu.env AND any
+    // in-process RAYU_API_KEY env copy so the CLI process never holds two
+    // credentials (even when recovering from an invalid shell-exported key).
     // Desktop and VS Code keep their own sessions isolated from shared rayu.env.
     if product == Product::Cli {
-        let cleared_key = super::apikey::read_api_key_from_env_file();
         if let Err(err) = super::apikey::clear_saved_api_key() {
             crate::logging::warn(&format!(
                 "Could not clear saved Rayu API key during CLI login: {err}"
             ));
         }
-        if let Some(cleared) = cleared_key
-            && super::apikey::read_env_api_key().as_deref() == Some(cleared.as_str())
-        {
+        if std::env::var_os(super::RAYU_API_KEY_ENV).is_some() {
             crate::env::remove_var(super::RAYU_API_KEY_ENV);
         }
     } else {
@@ -501,7 +499,8 @@ mod tests {
 
         let key = "rayu_sk_live_prior_cli_key_1234";
         crate::rayu::activate_api_key(key).unwrap();
-        crate::env::set_var(crate::rayu::RAYU_API_KEY_ENV, key);
+        // Even an independent shell-exported key must be cleared in-process on CLI OAuth sign-in.
+        crate::env::set_var(crate::rayu::RAYU_API_KEY_ENV, "rayu_sk_live_shell_env_9999");
         assert!(crate::rayu::has_saved_api_key());
         assert!(!crate::rayu::has_usable_session());
 

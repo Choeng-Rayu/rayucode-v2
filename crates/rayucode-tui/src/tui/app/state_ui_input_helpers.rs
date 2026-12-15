@@ -953,8 +953,10 @@ impl App {
         }
 
         if prefix.starts_with("/auth ") {
-            let mut suggestions: Vec<(String, &'static str)> =
-                vec![("/auth doctor".into(), "Diagnose authentication status")];
+            let mut suggestions: Vec<(String, &'static str)> = vec![
+                ("/auth status".into(), "Show active authentication status"),
+                ("/auth doctor".into(), "Diagnose authentication status"),
+            ];
             if crate::rayu::other_providers_enabled() {
                 suggestions.extend(
                     crate::provider_catalog::tui_login_providers()

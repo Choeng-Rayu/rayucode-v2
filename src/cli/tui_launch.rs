@@ -13,7 +13,8 @@ use crate::{
 use super::hot_exec::{execute_requested_action, has_requested_action};
 
 use super::terminal::{
-    init_tui_runtime, print_session_resume_hint, set_current_session, spawn_session_signal_watchers,
+    clear_current_session, init_tui_runtime, print_session_resume_hint, set_current_session,
+    spawn_session_signal_watchers,
 };
 
 pub(crate) use crate::session_launch::resumed_window_title;
@@ -270,6 +271,7 @@ pub async fn run_tui_client(
         tui_runtime.finish_for_run_result(&run_result, false);
 
         if run_result.logout_reauth {
+            clear_current_session();
             super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
             if !super::pre_ui_setup::run_logout_reauth_screen(run_result.logout_reauth_notice)
                 .await?
