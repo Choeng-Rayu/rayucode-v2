@@ -832,7 +832,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
 
-        if crate::tui::app::auth::handle_account_command_remote(app, trimmed, remote).await? {
+        if crate::tui::app::auth::handle_ssh_auth_doctor_remote(trimmed, remote).await? {
             return Ok(());
         }
 

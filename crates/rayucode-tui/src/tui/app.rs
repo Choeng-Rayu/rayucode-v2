@@ -58,7 +58,6 @@ pub enum AppRuntimeMode {
 pub(crate) mod activity_dashboard;
 pub use activity_dashboard::ActivityDashboardRenderData;
 mod auth;
-mod auth_account_picker_saved_accounts;
 mod auth_remote;
 mod cache_diagnostics;
 mod catchup;
@@ -111,7 +110,6 @@ pub(crate) mod pop_messages;
 mod productivity;
 mod prompt_history;
 mod question;
-mod rayu_auth_panel;
 mod remote;
 mod remote_header_hint;
 mod remote_notifications;
@@ -599,6 +597,10 @@ pub struct RunResult {
     pub hibernate_session: Option<String>,
     /// After `/cloud` or `/local`: exec into the session at its new location.
     pub cloud_handoff: Option<CloudHandoff>,
+    /// `/logout` in the CLI TUI: return to the first-launch auth screen.
+    pub logout_reauth: bool,
+    /// Optional notice displayed on the first-launch auth screen after `/logout`.
+    pub logout_reauth_notice: Option<String>,
     /// Exit code to use (for canary wrapper communication)
     pub exit_code: Option<i32>,
     /// The session ID that was active (for resume hints on exit)
@@ -785,7 +787,6 @@ struct CommandSuggestionsCache {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CommandSuggestionsSignature {
     pending_login: bool,
-    pending_account_input: bool,
     pending_ssh_remote_name: bool,
     /// `Some(kind)` while an inline picker preview is open, which suppresses
     /// the textual suggestion list for the matching command.
@@ -1231,7 +1232,8 @@ pub struct App {
     permission_dialog: Option<permission_dialog::PermissionDialog>,
     pub(super) permission_mode: crate::protocol::PermissionMode,
     model_access_dialog: Option<model_access_dialog::ModelAccessDialog>,
-    rayu_auth_panel: Option<rayu_auth_panel::RayuAuthPanel>,
+    logout_reauth_requested: bool,
+    logout_reauth_notice: Option<String>,
     pending_model_access_select: Option<(String, bool)>,
     // One-shot flag: the next submitted prompt is routed to a new headed session.
     route_next_prompt_to_new_session: bool,
@@ -1660,10 +1662,6 @@ pub struct App {
     /// User echo for a headed fork prompt sent before bootstrap History arrives.
     /// History replaces the transcript, so the echo must be applied afterwards.
     pending_startup_prompt_echo: Option<String>,
-    // Pending account switch from inline picker (for remote mode async processing)
-    pending_account_picker_action: Option<crate::tui::AccountPickerAction>,
-    /// Last sent account switch, used only as the cycle cursor until acknowledged.
-    pending_account_switch_target: Option<crate::tui::AccountPickerAction>,
     // Keybindings for model switching
     model_switch_keys: ModelSwitchKeys,
     // Keybindings for effort switching
@@ -1846,8 +1844,6 @@ pub struct App {
     rayu_oauth_login_task: Option<tokio::task::AbortHandle>,
     remote_login: Option<auth_remote::RemoteLogin>,
     remote_login_onboarding: auth_remote::Onboarding,
-    /// Pending account picker follow-up input (new label or setting value)
-    pending_account_input: Option<auth::PendingAccountInput>,
     /// Pending SSH remote target prompt. Stores the friendly remote name.
     pending_ssh_remote_name: Option<String>,
     /// One-shot flag: force the next paint to clear the terminal first.
@@ -1916,8 +1912,6 @@ pub struct App {
     in_flight_catchup_resume: Option<PendingCatchupResume>,
     /// Login picker overlay (None = not visible)
     login_picker_overlay: Option<RefCell<super::login_picker::LoginPicker>>,
-    /// Account picker overlay (None = not visible)
-    account_picker_overlay: Option<RefCell<super::account_picker::AccountPicker>>,
     /// Usage overlay (None = not visible)
     usage_overlay: Option<RefCell<super::usage_overlay::UsageOverlay>>,
     /// Whether a usage refresh request is currently in flight.

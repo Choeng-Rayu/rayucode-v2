@@ -136,7 +136,6 @@ pub(super) fn handle_tick(app: &mut App) -> bool {
     needs_redraw |= app.refresh_side_panel_linked_content_if_due();
     needs_redraw |= app.poll_model_picker_load();
     needs_redraw |= app.poll_model_access_dialog_local();
-    needs_redraw |= app.poll_rayu_auth_panel();
     needs_redraw |= app.poll_pop_messages();
     needs_redraw |= app.poll_session_picker_load();
     needs_redraw |= app.poll_session_picker_presence();

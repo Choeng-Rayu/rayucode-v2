@@ -3113,7 +3113,6 @@ fn handle_server_event_inner(
                 })
             });
             if let Some(err) = error {
-                let account_switch_failed = app.pending_account_switch_target.take().is_some();
                 if let Some(prepared) = app.pending_prompt_after_model_switch.take() {
                     super::input_dispatch::restore_prepared_remote_input(app, prepared);
                 }
@@ -3128,11 +3127,7 @@ fn handle_server_event_inner(
                 if app.maybe_open_model_access_dialog_from_error(&err) {
                     app.set_status_notice("Model access action required");
                 } else {
-                    app.set_status_notice(if account_switch_failed {
-                        "Account switch failed"
-                    } else {
-                        "Model switch failed"
-                    });
+                    app.set_status_notice("Model switch failed");
                 }
             } else {
                 // ModelChanged predates capability metadata. Fetch the typed
@@ -3178,21 +3173,6 @@ fn handle_server_event_inner(
                     .remote_provider_name
                     .as_deref()
                     .and_then(rayucode_provider_core::parse_provider_hint);
-                let account_switch_acknowledged = matches!(
-                    app.pending_account_switch_target.as_ref(),
-                    Some(crate::tui::AccountPickerAction::Switch { provider_id, label })
-                        if app.remote_provider_oauth_account_label.as_ref() == Some(label)
-                            && acknowledged_provider.is_some()
-                            && rayucode_provider_core::parse_provider_hint(provider_id)
-                                == acknowledged_provider
-                );
-                if account_switch_acknowledged {
-                    app.pending_account_switch_target = None;
-                }
-                // Several cycles may be queued while the daemon is busy. An
-                // earlier acknowledgement updates confirmed state, but must
-                // not discard the newer target used to anchor the next cycle.
-                // Persist the daemon's label, never the optimistic target.
                 if crate::rayu::other_providers_enabled()
                     && resolved_credential
                         == Some(rayucode_provider_core::ResolvedCredential::Oauth)
@@ -3276,7 +3256,7 @@ fn handle_server_event_inner(
                 }
                 if model_actually_changed {
                     app.set_status_notice(format!("Model → {}", display_model));
-                } else if account_actually_changed || account_switch_acknowledged {
+                } else if account_actually_changed {
                     let label = crate::tui::TuiState::startup_oauth_account_label(app);
                     app.set_status_notice(match label {
                         Some(label) => format!("Account → {}", label),

@@ -575,7 +575,7 @@ pub(super) async fn rayu_gate_auto_provider(
             crate::rayu::auth_gate_error_message()
         ));
     }
-    super::login::run_rayu_login(false, false, None).await?;
+    run_rayu_login_cli(&super::login::LoginOptions::default()).await?;
     let provider = crate::provider::external::instantiate_external_provider(
         crate::provider::external::RAYU_RUNTIME,
     )
@@ -761,6 +761,33 @@ pub(super) async fn run_rayu_login_cli(options: &super::login::LoginOptions) -> 
             .or(user.display_name.as_deref())
             .unwrap_or("your Rayu account");
         eprintln!("Signed in to Rayu as {id}.");
+    }
+    Ok(())
+}
+
+/// CLI `rayu logout` entry point: unconditionally clears both local Rayu
+/// session and saved `RAYU_API_KEY` plus caches, and notifies the daemon.
+pub(crate) async fn run_rayu_logout_cli() -> Result<()> {
+    let had_credential = crate::rayu::has_credentials()
+        || crate::rayu::read_session().is_some()
+        || crate::rayu::has_saved_api_key();
+    anyhow::Context::context(
+        crate::rayu::logout(),
+        "Failed to securely clear local Rayu credentials",
+    )?;
+    crate::auth::AuthStatus::invalidate_cache();
+    super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
+    if had_credential {
+        println!("Rayu session, saved API key, and cached catalogs were securely cleared.");
+    } else {
+        println!("No local Rayu credential was present. Local account cache is clear.");
+    }
+    if crate::rayu::has_env_api_key() {
+        println!("Note: RAYU_API_KEY is still set in the environment; unset it to stop using it.");
+    } else if crate::rayu::has_api_key() {
+        println!(
+            "Note: RAYU_API_KEY is still present in read-only ~/.rayu/providers.json; remove it there to stop using it."
+        );
     }
     Ok(())
 }

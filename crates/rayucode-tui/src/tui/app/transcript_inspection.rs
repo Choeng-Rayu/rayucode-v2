@@ -13,7 +13,6 @@ impl App {
             .is_some_and(|picker| !picker.preview)
             || self.session_picker_overlay.is_some()
             || self.login_picker_overlay.is_some()
-            || self.account_picker_overlay.is_some()
             || self.help_scroll.is_some()
             || self.file_review_overlay.is_some()
             || self.prompt_history_search.is_some()

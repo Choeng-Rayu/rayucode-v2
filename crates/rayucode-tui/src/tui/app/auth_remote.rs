@@ -74,31 +74,6 @@ impl Drop for RemoteLogin {
 }
 
 impl App {
-    pub(super) fn start_ssh_account_signin(&mut self, provider: &str, label: &str) {
-        if !crate::tui::is_ssh_remote() {
-            return;
-        }
-        if !crate::rayu::other_providers_enabled() {
-            self.push_display_message(DisplayMessage::error(
-                crate::rayu::other_providers_disabled_message().to_string(),
-            ));
-            return;
-        }
-        if !matches!(provider, "claude" | "openai") {
-            self.push_display_message(DisplayMessage::error(
-                "Named SSH login is supported only for Claude and OpenAI. No login was started.",
-            ));
-            return;
-        }
-        if label.trim().is_empty() || label.chars().any(char::is_control) {
-            self.push_display_message(DisplayMessage::error(
-                "Invalid account label. No login was started.",
-            ));
-            return;
-        }
-        self.handle_ssh_login_with_label(&format!("/login {provider}"), Some(label));
-    }
-
     pub(super) fn handle_ssh_login_command(&mut self, input: &str) -> bool {
         self.handle_ssh_login_with_label(input, None)
     }

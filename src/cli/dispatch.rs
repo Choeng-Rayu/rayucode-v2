@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    account, acp, commands, debug, hot_exec, login, output, provider_init, selfdev, terminal,
+    acp, commands, debug, hot_exec, login, output, provider_init, selfdev, terminal,
     tui_launch,
 };
 use provider_init::ProviderChoice;
@@ -526,29 +526,20 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         }) => {
             let target = logout_provider.unwrap_or(args.provider);
             match target {
-                ProviderChoice::Auto | ProviderChoice::Rayu => account::run_logout().await?,
-                ProviderChoice::RayuApi => account::run_logout_api_key().await?,
+                ProviderChoice::Auto | ProviderChoice::Rayu | ProviderChoice::RayuApi => {
+                    super::startup::run_rayu_logout_cli().await?;
+                }
                 _ => {
                     if !crate::rayu::other_providers_enabled() {
                         anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
                     }
                     anyhow::bail!(
-                        "CLI `rayu logout` supports `rayu` or `rayu-api`. Use `/logout {}` in the TUI for other providers.",
+                        "CLI `rayu logout` supports `rayu`. Use `/logout {}` in the TUI for other providers.",
                         target.as_arg_value()
                     );
                 }
             }
         }
-        Some(Command::Account { action }) => match action {
-            super::args::AccountCommand::Login {
-                no_browser,
-                print_auth_url,
-                callback_url,
-            } => account::run_login(no_browser, print_auth_url, callback_url).await?,
-            super::args::AccountCommand::Status { json } => account::run_status(json).await?,
-            super::args::AccountCommand::Manage => account::run_manage()?,
-            super::args::AccountCommand::Logout => account::run_logout().await?,
-        },
         Some(Command::Repl) => {
             super::startup::require_cli_auth_gate()?;
             let (provider, registry) =

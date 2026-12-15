@@ -1,6 +1,8 @@
 //! Shared Rayu authentication state machine, async runner, and theme-aware
-//! ratatui renderer reused by both the standalone pre-UI setup wizard and the
-//! in-TUI docked `/login`, `/logout`, and `/account` panel.
+//! ratatui renderer for the standalone first-launch & post-logout auth screen.
+//!
+//! Enforces the CLI single-auth rule: users choose either RayuCode Auth
+//! (browser OAuth) or a Rayu API key — never both simultaneously.
 
 pub mod render;
 pub mod runner;
@@ -11,6 +13,6 @@ mod tests;
 
 pub use runner::{RayuAuthOutcome, RayuAuthRunner};
 pub use state::{
-    AccountHubAction, AuthPromptReason, LogoutOption, LogoutScope, RayuAuthConfig, RayuAuthEffect,
-    RayuAuthInitialView, RayuAuthState, RayuAuthView,
+    AuthPromptReason, RayuAuthConfig, RayuAuthEffect, RayuAuthInitialView, RayuAuthState,
+    RayuAuthView,
 };

@@ -1,4 +1,3 @@
-pub mod account_picker;
 pub(crate) mod app;
 pub mod justrust_status;
 
@@ -1454,8 +1453,6 @@ pub trait TuiState {
     fn session_picker_overlay(&self) -> Option<&std::cell::RefCell<session_picker::SessionPicker>>;
     /// Login picker overlay for /login command
     fn login_picker_overlay(&self) -> Option<&std::cell::RefCell<login_picker::LoginPicker>>;
-    /// Account picker overlay for /account command
-    fn account_picker_overlay(&self) -> Option<&std::cell::RefCell<account_picker::AccountPicker>>;
     /// Usage overlay for /usage command
     fn usage_overlay(&self) -> Option<&std::cell::RefCell<usage_overlay::UsageOverlay>>;
     /// Working directory for this session
@@ -1704,7 +1701,6 @@ pub(crate) use cache_diagnostics::detect_kv_cache_problem;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
     Model,
-    Account,
     Login,
     Usage,
 }
@@ -1835,14 +1831,7 @@ pub struct LoginImportRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InlineInteractiveLayout {
-    Compact,
-    ThreeColumn,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineInteractiveSchema {
-    pub layout: InlineInteractiveLayout,
     pub primary_label: &'static str,
     pub secondary_label: &'static str,
     pub secondary_preview_label: &'static str,
@@ -1889,7 +1878,6 @@ impl PickerKind {
     pub fn schema(&self) -> InlineInteractiveSchema {
         match self {
             Self::Model => InlineInteractiveSchema {
-                layout: InlineInteractiveLayout::ThreeColumn,
                 primary_label: "MODEL",
                 secondary_label: "PROVIDER",
                 secondary_preview_label: "PROVIDER",
@@ -1899,19 +1887,7 @@ impl PickerKind {
                 shows_default_shortcut_hint: true,
                 preview_activation_column: 2,
             },
-            Self::Account => InlineInteractiveSchema {
-                layout: InlineInteractiveLayout::Compact,
-                primary_label: "ACCOUNT",
-                secondary_label: "STATE",
-                secondary_preview_label: "STATE",
-                tertiary_label: "",
-                preview_submit_hint: "  ↵ select",
-                active_submit_hint: "  ↑↓/jk ↵ Esc",
-                shows_default_shortcut_hint: false,
-                preview_activation_column: 0,
-            },
             Self::Login => InlineInteractiveSchema {
-                layout: InlineInteractiveLayout::ThreeColumn,
                 primary_label: "ITEM",
                 secondary_label: "PROVIDER",
                 secondary_preview_label: "PROVIDER",
@@ -1922,7 +1898,6 @@ impl PickerKind {
                 preview_activation_column: 2,
             },
             Self::Usage => InlineInteractiveSchema {
-                layout: InlineInteractiveLayout::ThreeColumn,
                 primary_label: "ITEM",
                 secondary_label: "STATUS",
                 secondary_preview_label: "ITEM",
@@ -1935,20 +1910,8 @@ impl PickerKind {
         }
     }
 
-    pub fn uses_compact_navigation(&self) -> bool {
-        self.schema().layout == InlineInteractiveLayout::Compact
-    }
-
     pub fn filter_text(&self, entry: &PickerEntry) -> String {
         match self {
-            Self::Account => {
-                let provider = entry
-                    .active_option()
-                    .map(|option| option.provider.as_str())
-                    .unwrap_or("");
-                let state = entry.account_state_label().unwrap_or("");
-                format!("{} {} {}", entry.name, provider, state)
-            }
             Self::Login => {
                 let auth_kind = entry
                     .active_option()
@@ -2004,16 +1967,6 @@ impl PickerKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AccountPickerAction {
-    Switch { provider_id: String, label: String },
-    Add { provider_id: String },
-    Replace { provider_id: String, label: String },
-    OpenCenter { provider_filter: Option<String> },
-    RayuStatus,
-    RayuManage,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentModelTarget {
     Swarm,
@@ -2026,7 +1979,6 @@ pub enum AgentModelTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerAction {
     Model,
-    Account(AccountPickerAction),
     Login(crate::provider_catalog::LoginProviderDescriptor),
     LoginRayuApiKey,
     /// Native SSH actions never dispatch through laptop-local authentication.
@@ -2039,7 +1991,6 @@ pub enum PickerAction {
         accept: bool,
     },
     Logout(crate::provider_catalog::LoginProviderDescriptor),
-    LogoutRayuApiKey,
     LogoutAll,
     Usage {
         id: String,
@@ -2097,29 +2048,12 @@ fn estimate_picker_action_bytes(action: &PickerAction) -> usize {
     match action {
         PickerAction::Model
         | PickerAction::LoginRayuApiKey
-        | PickerAction::LogoutRayuApiKey
-        | PickerAction::Account(
-            AccountPickerAction::RayuStatus | AccountPickerAction::RayuManage,
-        )
         | PickerAction::RemoteLogin { .. }
         | PickerAction::RemoteImportDecision { .. }
         | PickerAction::AgentTarget(_)
         | PickerAction::AgentModelChoice { .. }
         | PickerAction::SubagentModelChoice { .. }
         | PickerAction::LogoutAll => 0,
-        PickerAction::Account(AccountPickerAction::Switch { provider_id, label }) => {
-            provider_id.capacity() + label.capacity()
-        }
-        PickerAction::Account(AccountPickerAction::Add { provider_id }) => provider_id.capacity(),
-        PickerAction::Account(AccountPickerAction::Replace { provider_id, label }) => {
-            provider_id.capacity() + label.capacity()
-        }
-        PickerAction::Account(AccountPickerAction::OpenCenter { provider_filter }) => {
-            provider_filter
-                .as_ref()
-                .map(|value| value.capacity())
-                .unwrap_or(0)
-        }
         PickerAction::Login(descriptor) | PickerAction::Logout(descriptor) => {
             descriptor.id.len()
                 + descriptor.display_name.len()
@@ -2176,7 +2110,6 @@ impl InlineInteractiveState {
     pub fn schema(&self) -> InlineInteractiveSchema {
         if self.is_agent_target_picker() {
             InlineInteractiveSchema {
-                layout: InlineInteractiveLayout::ThreeColumn,
                 primary_label: "TARGET",
                 secondary_label: "MODEL",
                 secondary_preview_label: "MODEL",
@@ -2214,10 +2147,6 @@ impl InlineInteractiveState {
                 .all(|entry| matches!(entry.action, PickerAction::AgentTarget(_)))
     }
 
-    pub fn uses_compact_navigation(&self) -> bool {
-        self.schema().layout == InlineInteractiveLayout::Compact
-    }
-
     pub fn preview_submit_hint(&self) -> &'static str {
         self.schema().preview_submit_hint
     }
@@ -2231,19 +2160,11 @@ impl InlineInteractiveState {
     }
 
     pub fn max_navigable_column(&self) -> usize {
-        match self.schema().layout {
-            InlineInteractiveLayout::Compact => 0,
-            InlineInteractiveLayout::ThreeColumn => 2,
-        }
+        2
     }
 
     pub fn header_layout(&self, preview: bool) -> ([&'static str; 3], [usize; 3]) {
-        if self.uses_compact_navigation() {
-            (
-                [self.primary_label(), self.secondary_label(preview), ""],
-                [0, 0, 0],
-            )
-        } else if preview {
+        if preview {
             (
                 [
                     self.secondary_label(true),
@@ -2367,28 +2288,6 @@ impl PickerEntry {
         ))
     }
 
-    pub fn account_pool_key(&self) -> Option<String> {
-        match &self.action {
-            PickerAction::Account(AccountPickerAction::Switch { provider_id, label }) => Some(
-                crate::auth::account_pool::account_key(provider_id, Some(label)),
-            ),
-            PickerAction::Login(provider)
-                if !matches!(
-                    provider.target,
-                    crate::provider_catalog::LoginProviderTarget::AutoImport
-                ) =>
-            {
-                Some(provider.id.to_string())
-            }
-            _ => None,
-        }
-    }
-
-    pub fn account_priority(&self) -> Option<u32> {
-        self.account_pool_key()?;
-        u32::try_from(self.recommendation_rank).ok()
-    }
-
     pub fn active_option(&self) -> Option<&PickerOption> {
         self.options.get(self.selected_option)
     }
@@ -2399,20 +2298,6 @@ impl PickerEntry {
 
     pub fn option_count(&self) -> usize {
         self.options.len()
-    }
-
-    pub fn account_state_label(&self) -> Option<&'static str> {
-        match &self.action {
-            PickerAction::Account(AccountPickerAction::Switch { .. }) => Some(if self.is_current { "active" } else { "saved" }),
-            PickerAction::Account(AccountPickerAction::Add { .. }) => Some("add"),
-            PickerAction::Account(AccountPickerAction::Replace { .. }) => Some("replace"),
-            PickerAction::Account(AccountPickerAction::OpenCenter { .. } | AccountPickerAction::RayuManage) => Some("manage"),
-            PickerAction::Account(AccountPickerAction::RayuStatus) => Some("status"),
-            PickerAction::Login(_) => Some(if self.is_current { "active" } else { "sign in" }),
-            PickerAction::LoginRayuApiKey => Some(if self.is_current { "active" } else { "api key" }),
-            PickerAction::Logout(_) | PickerAction::LogoutRayuApiKey => Some("sign out"),
-            _ => None,
-        }
     }
 }
 

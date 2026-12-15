@@ -20,109 +20,10 @@ impl App {
         slash_command_preview_filter(input, &["/login"])
     }
 
-    fn account_picker_preview_request(&self, input: &str) -> Option<InlinePickerPreviewRequest> {
-        if !crate::rayu::other_providers_enabled() {
-            return None;
-        }
-        if crate::tui::is_ssh_remote()
-            && !crate::usage::remote_account_list()
-                .is_some_and(|(claude, openai)| !claude.is_empty() || !openai.is_empty())
-        {
-            // Enter still requests inventory and explains pending/empty state.
-            // Preview must not append a notice on every keystroke.
-            return None;
-        }
-        let trimmed = input.trim_start();
-        let rest = trimmed
-            .strip_prefix("/accounts")
-            .or_else(|| trimmed.strip_prefix("/account"))?;
-
-        if rest.is_empty() {
-            return Some(InlinePickerPreviewRequest::Account {
-                provider_filter: None,
-                filter: String::new(),
-            });
-        }
-
-        if !rest
-            .chars()
-            .next()
-            .map(|c| c.is_whitespace())
-            .unwrap_or(false)
-        {
-            return None;
-        }
-
-        let rest = rest.trim_start();
-        if rest.is_empty() {
-            return Some(InlinePickerPreviewRequest::Account {
-                provider_filter: None,
-                filter: String::new(),
-            });
-        }
-
-        let mut parts = rest.split_whitespace();
-        let first = parts.next()?;
-        let remainder = parts.collect::<Vec<_>>().join(" ");
-        let remainder = remainder.trim();
-
-        match first {
-            "doctor" | "switch" | "use" | "add" | "login" | "remove" | "rm" | "delete"
-            | "default-provider" | "default-model" => return None,
-            "list" | "ls" => {
-                return Some(InlinePickerPreviewRequest::Account {
-                    provider_filter: None,
-                    filter: String::new(),
-                });
-            }
-            _ => {}
-        }
-
-        let provider = crate::provider_catalog::resolve_login_provider(first);
-        let provider_filter =
-            provider.and_then(|provider| self.inline_account_picker_scope_key(Some(provider.id)));
-
-        if provider.is_some() && provider_filter.is_none() {
-            return None;
-        }
-
-        if let Some(provider_filter) = provider_filter {
-            if remainder.is_empty() {
-                return Some(InlinePickerPreviewRequest::Account {
-                    provider_filter: Some(provider_filter),
-                    filter: String::new(),
-                });
-            }
-
-            let subcommand = remainder.split_whitespace().next().unwrap_or_default();
-            match subcommand {
-                "list" | "ls" => Some(InlinePickerPreviewRequest::Account {
-                    provider_filter: Some(provider_filter),
-                    filter: String::new(),
-                }),
-                "doctor" | "settings" | "login" | "add" | "switch" | "use" | "remove" | "rm"
-                | "delete" | "transport" | "effort" | "fast" | "premium" | "api-base"
-                | "api-key-name" | "env-file" | "default-model" => None,
-                _ => Some(InlinePickerPreviewRequest::Account {
-                    provider_filter: Some(provider_filter),
-                    filter: remainder.to_string(),
-                }),
-            }
-        } else {
-            Some(InlinePickerPreviewRequest::Account {
-                provider_filter: None,
-                filter: rest.to_string(),
-            })
-        }
-    }
-
     fn inline_picker_preview_request(&self, input: &str) -> Option<InlinePickerPreviewRequest> {
         if crate::tui::is_ssh_remote() {
-            // Model and account previews consume daemon snapshots only.
-            // Other setup previews must not inspect laptop auth/config.
             return Self::model_picker_preview_filter(input)
-                .map(|filter| InlinePickerPreviewRequest::Model { filter })
-                .or_else(|| self.account_picker_preview_request(input));
+                .map(|filter| InlinePickerPreviewRequest::Model { filter });
         }
         Self::model_picker_preview_filter(input)
             .map(|filter| InlinePickerPreviewRequest::Model { filter })
@@ -134,7 +35,6 @@ impl App {
                 Self::login_picker_preview_filter(input)
                     .map(|filter| InlinePickerPreviewRequest::Login { filter })
             })
-            .or_else(|| self.account_picker_preview_request(input))
     }
 
     pub(crate) fn sync_model_picker_preview_from_input(&mut self) {
@@ -263,10 +163,9 @@ impl App {
             .inline_interactive_state
             .as_ref()
             .map(|picker| {
-                (picker.kind == PickerKind::Login
+                picker.kind == PickerKind::Login
                     && picker.filter.is_empty()
-                    && picker.selected == 0)
-                    || (picker.kind == PickerKind::Account && picker.filter.is_empty())
+                    && picker.selected == 0
             })
             .unwrap_or(false)
         {

@@ -3210,19 +3210,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         return;
     }
 
-    if !question_active && let Some(picker_cell) = app.account_picker_overlay() {
-        let mut picker = picker_cell.borrow_mut();
-        picker.render(frame);
-        finalize_frame_metrics(
-            app,
-            total_start,
-            Duration::ZERO,
-            total_start.elapsed(),
-            None,
-        );
-        return;
-    }
-
     if !question_active
         && app.activity_dashboard_open()
         && let Some(data) = app.activity_dashboard_render_data()

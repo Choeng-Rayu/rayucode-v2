@@ -135,158 +135,183 @@ mod turn_envelope_tests {
 }
 
 pub async fn run_tui_client(
-    resume_session: Option<String>,
-    startup_hints: Option<setup_hints::StartupHints>,
-    server_spawning: bool,
-    fresh_spawn: bool,
+    mut resume_session: Option<String>,
+    mut startup_hints: Option<setup_hints::StartupHints>,
+    mut server_spawning: bool,
+    mut fresh_spawn: bool,
     remote_working_dir: Option<String>,
-    onboarding_sim: bool,
-    update_sim: bool,
+    mut onboarding_sim: bool,
+    mut update_sim: bool,
 ) -> Result<()> {
-    startup_profile::mark("tui_client_enter");
-    let (terminal, tui_runtime) = init_tui_runtime()?;
-    startup_profile::mark("tui_terminal_init");
-    startup_profile::mark("mermaid_picker");
-    startup_profile::mark("config_load");
-    startup_profile::mark("keyboard_enhancement");
-    startup_profile::mark("terminal_modes");
-
-    if let Some(ref session_id) = resume_session {
-        set_current_session(session_id);
-    }
     let native_ssh = std::env::var_os("RAYU_SSH_REMOTE").is_some();
     if !native_ssh {
         spawn_session_signal_watchers();
     }
     super::companion_autostart::spawn_if_needed(native_ssh);
 
-    if native_ssh {
-        let host = std::env::var("RAYU_SSH_REMOTE").unwrap_or_default();
-        let label = resume_session.as_deref().unwrap_or("new session");
-        crate::process_title::set_client_remote_display_title(
-            &host,
-            label,
-            super::selfdev::client_selfdev_requested(),
-        );
-        let _ = crossterm::execute!(
-            std::io::stdout(),
-            crossterm::terminal::SetTitle(format!("rayu SSH {host} {label}"))
-        );
-    } else if let Some(ref session_id) = resume_session {
-        let session_name = id::extract_session_name(session_id)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| session_id.clone());
-        let is_selfdev = super::selfdev::client_selfdev_requested();
-        if let Some(server_info) =
-            crate::registry::find_server_by_socket_sync(&server::socket_path())
-        {
+    loop {
+        startup_profile::mark("tui_client_enter");
+        let (terminal, tui_runtime) = init_tui_runtime()?;
+        startup_profile::mark("tui_terminal_init");
+        startup_profile::mark("mermaid_picker");
+        startup_profile::mark("config_load");
+        startup_profile::mark("keyboard_enhancement");
+        startup_profile::mark("terminal_modes");
+
+        if let Some(ref session_id) = resume_session {
+            set_current_session(session_id);
+        }
+
+        if native_ssh {
+            let host = std::env::var("RAYU_SSH_REMOTE").unwrap_or_default();
+            let label = resume_session.as_deref().unwrap_or("new session");
             crate::process_title::set_client_remote_display_title(
-                &server_info.name,
-                &session_name,
-                is_selfdev,
+                &host,
+                label,
+                super::selfdev::client_selfdev_requested(),
+            );
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::SetTitle(format!("rayu SSH {host} {label}"))
+            );
+        } else if let Some(ref session_id) = resume_session {
+            let session_name = id::extract_session_name(session_id)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| session_id.clone());
+            let is_selfdev = super::selfdev::client_selfdev_requested();
+            if let Some(server_info) =
+                crate::registry::find_server_by_socket_sync(&server::socket_path())
+            {
+                crate::process_title::set_client_remote_display_title(
+                    &server_info.name,
+                    &session_name,
+                    is_selfdev,
+                );
+            } else {
+                crate::process_title::set_client_display_title(&session_name, is_selfdev);
+            }
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::SetTitle(resumed_window_title(session_id))
             );
         } else {
-            crate::process_title::set_client_display_title(&session_name, is_selfdev);
+            crate::process_title::set_client_generic_title(
+                super::selfdev::client_selfdev_requested(),
+            );
+            let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle("rayu"));
         }
-        let _ = crossterm::execute!(
-            std::io::stdout(),
-            crossterm::terminal::SetTitle(resumed_window_title(session_id))
-        );
-    } else {
-        crate::process_title::set_client_generic_title(super::selfdev::client_selfdev_requested());
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle("rayu"));
-    }
-    startup_profile::mark("terminal_title");
+        startup_profile::mark("terminal_title");
 
-    let mut app = tui::App::new_for_remote_with_options(resume_session.clone(), fresh_spawn);
-    if should_show_server_spawning(server_spawning).await {
-        app.set_server_spawning();
-    }
-    if onboarding_sim {
-        app.start_onboarding_simulator_on_launch();
-    }
-    if update_sim {
-        app.start_update_simulator_on_launch();
-    }
-    startup_profile::mark("app_new_for_remote");
-    if resume_session.is_none()
-        && let Some(hints) = startup_hints
-    {
-        apply_startup_hints(&mut app, hints);
-    }
+        let mut app = tui::App::new_for_remote_with_options(resume_session.clone(), fresh_spawn);
+        if should_show_server_spawning(server_spawning).await {
+            app.set_server_spawning();
+        }
+        if onboarding_sim {
+            app.start_onboarding_simulator_on_launch();
+        }
+        if update_sim {
+            app.start_update_simulator_on_launch();
+        }
+        startup_profile::mark("app_new_for_remote");
+        if resume_session.is_none()
+            && let Some(hints) = startup_hints.take()
+        {
+            apply_startup_hints(&mut app, hints);
+        }
 
-    startup_profile::mark("pre_run_remote");
-    startup_profile::report_to_log();
+        startup_profile::mark("pre_run_remote");
+        startup_profile::report_to_log();
 
-    let result = app.run_remote(terminal, remote_working_dir).await;
+        let result = app.run_remote(terminal, remote_working_dir.clone()).await;
 
-    // On the error path, `?` returns here while `tui_runtime` is still alive, so
-    // its `Drop` guarantees the terminal is restored (issue #214). On the happy
-    // path we hand the run result to the guard so it can skip the restore when
-    // we are about to exec a follow-up process.
-    let run_result = result?;
+        // On the error path, `?` returns here while `tui_runtime` is still alive, so
+        // its `Drop` guarantees the terminal is restored (issue #214). On the happy
+        // path we hand the run result to the guard so it can skip the restore when
+        // we are about to exec a follow-up process.
+        let run_result = result?;
 
-    if native_ssh {
-        // No local exec/reload may escape the SSH lifetime guard or inherit
-        // remote session IDs as if they referred to laptop session files.
-        tui_runtime.finish(true);
+        if native_ssh {
+            // No local exec/reload may escape the SSH lifetime guard or inherit
+            // remote session IDs as if they referred to laptop session files.
+            tui_runtime.finish(true);
+            if let Some(handoff) = run_result.cloud_handoff.clone() {
+                // `/local` from a cloud attach: the SSH guard in `ssh.rs` must
+                // close before we exec, so hand the target back to it.
+                super::cloud_move::stash_handoff(handoff);
+                return Ok(());
+            }
+            if let Some(session_id) = run_result.reload_session.as_deref() {
+                // The owning SSH guard closes its transport before the re-exec.
+                // Never hand a remote ID to hot_reload, which resumes locally.
+                super::ssh::stash_client_reload(session_id.to_string());
+                return Ok(());
+            }
+            if has_requested_action(&run_result) {
+                anyhow::bail!(
+                    "local reload/update actions are unavailable during SSH attach; reconnect after updating explicitly"
+                );
+            }
+            if run_result.exit_code.is_some_and(|code| code != 0) {
+                anyhow::bail!(
+                    "SSH client exited with code {}",
+                    run_result.exit_code.unwrap()
+                );
+            }
+            if let Some(ref session_id) = run_result.session_id {
+                print_session_resume_hint(session_id);
+            }
+            crate::tui::herdr::release();
+            return Ok(());
+        }
+
+        // A cloud handoff execs a fresh client that does not adopt the inherited
+        // terminal (no RAYU_RESUMING) and prints SSH progress first. Restore fully
+        // so it starts on a clean screen instead of drawing over the stale frame.
+        tui_runtime.finish_for_run_result(&run_result, false);
+
+        if run_result.logout_reauth {
+            super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
+            if !super::pre_ui_setup::run_logout_reauth_screen(run_result.logout_reauth_notice)
+                .await?
+            {
+                crate::tui::herdr::release();
+                return Ok(());
+            }
+            // Start a fresh session after re-authenticating so transcripts never
+            // mix across Rayu accounts or auth methods.
+            crate::env::remove_var("RAYU_RESUMING");
+            resume_session = None;
+            startup_hints = None;
+            server_spawning = false;
+            fresh_spawn = false;
+            onboarding_sim = false;
+            update_sim = false;
+            continue;
+        }
+
+        if let Some(code) = run_result.exit_code {
+            std::process::exit(code);
+        }
+
         if let Some(handoff) = run_result.cloud_handoff.clone() {
-            // `/local` from a cloud attach: the SSH guard in `ssh.rs` must
-            // close before we exec, so hand the target back to it.
-            super::cloud_move::stash_handoff(handoff);
-            return Ok(());
+            return super::cloud_move::exec_handoff(handoff);
         }
-        if let Some(session_id) = run_result.reload_session.as_deref() {
-            // The owning SSH guard closes its transport before the re-exec.
-            // Never hand a remote ID to hot_reload, which resumes locally.
-            super::ssh::stash_client_reload(session_id.to_string());
-            return Ok(());
-        }
-        if has_requested_action(&run_result) {
-            anyhow::bail!(
-                "local reload/update actions are unavailable during SSH attach; reconnect after updating explicitly"
-            );
-        }
-        if run_result.exit_code.is_some_and(|code| code != 0) {
-            anyhow::bail!(
-                "SSH client exited with code {}",
-                run_result.exit_code.unwrap()
-            );
-        }
-        if let Some(ref session_id) = run_result.session_id {
+
+        execute_requested_action(&run_result)?;
+
+        if !has_requested_action(&run_result)
+            && let Some(ref session_id) = run_result.session_id
+        {
             print_session_resume_hint(session_id);
         }
-        crate::tui::herdr::release();
+        if !has_requested_action(&run_result) {
+            // The user quit (reload/update exec back into rayu in this pane and
+            // keep reporting, so they must not release it).
+            crate::tui::herdr::release();
+        }
+
         return Ok(());
     }
-
-    // A cloud handoff execs a fresh client that does not adopt the inherited
-    // terminal (no RAYU_RESUMING) and prints SSH progress first. Restore fully
-    // so it starts on a clean screen instead of drawing over the stale frame.
-    tui_runtime.finish_for_run_result(&run_result, false);
-
-    if let Some(code) = run_result.exit_code {
-        std::process::exit(code);
-    }
-
-    if let Some(handoff) = run_result.cloud_handoff.clone() {
-        return super::cloud_move::exec_handoff(handoff);
-    }
-
-    execute_requested_action(&run_result)?;
-
-    if !has_requested_action(&run_result)
-        && let Some(ref session_id) = run_result.session_id
-    {
-        print_session_resume_hint(session_id);
-    }
-    if !has_requested_action(&run_result) {
-        // The user quit (reload/update exec back into rayu in this pane and
-        // keep reporting, so they must not release it).
-        crate::tui::herdr::release();
-    }
-
-    Ok(())
 }
 
 async fn should_show_server_spawning(server_spawning: bool) -> bool {

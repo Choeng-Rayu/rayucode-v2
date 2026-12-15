@@ -338,7 +338,7 @@ use paste_guard::load_dropped_image;
 pub(crate) use paste_guard::tiny_png_bytes_for_test;
 
 pub(super) fn handle_paste(app: &mut App, text: String) {
-    if app.handle_rayu_auth_panel_paste(&text) || app.append_ssh_login_input(&text) {
+    if app.append_ssh_login_input(&text) {
         return;
     }
     paste_guard::note_paste();
@@ -2416,28 +2416,11 @@ pub(super) fn handle_alt_key(app: &mut App, code: KeyCode) -> bool {
     }
 }
 
-pub(super) fn handle_account_shortcut(
-    app: &mut App,
-    code: KeyCode,
-    modifiers: KeyModifiers,
-) -> bool {
-    if modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT)
-        && matches!(code, KeyCode::Char('j' | 'k'))
-    {
-        app.cycle_account(code == KeyCode::Char('j'));
-        return true;
-    }
-    false
-}
-
 pub(super) fn handle_navigation_shortcuts(
     app: &mut App,
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> bool {
-    if handle_account_shortcut(app, code, modifiers) {
-        return true;
-    }
     if let Some(amount) = app.scroll_keys.scroll_amount(code, modifiers) {
         if amount < 0 {
             app.scroll_up((-amount) as usize);
@@ -2597,9 +2580,6 @@ pub(super) fn handle_pre_control_shortcuts(
     modifiers: KeyModifiers,
 ) -> bool {
     if handle_shortcut_help_key(app, code, modifiers) {
-        return true;
-    }
-    if handle_account_shortcut(app, code, modifiers) {
         return true;
     }
     // Plain Ctrl+K kills to end of line (emacs habit). Ctrl+Shift+K must fall
@@ -2913,17 +2893,6 @@ pub(super) fn handle_modal_key(
             return Ok(true);
         }
         app.handle_login_picker_key(code, modifiers)?;
-        return Ok(true);
-    }
-
-    if app.account_picker_overlay.is_some() {
-        if super::commands_dispatch::ssh_local_action_blocked(app, "Local account picker") {
-            app.account_picker_overlay = None;
-            return Ok(true);
-        }
-        if let Some(command) = app.next_account_picker_action(code, modifiers)? {
-            app.handle_account_picker_command(command);
-        }
         return Ok(true);
     }
 
@@ -4177,7 +4146,6 @@ impl App {
         self.cursor_pos = 0;
         self.clear_input_undo_history();
         if self.pending_login.is_none()
-            && self.pending_account_input.is_none()
             && self.pending_ssh_remote_name.is_none()
             && super::transcript_inspection::is_transcript_view_command(input.trim())
         {
@@ -4195,11 +4163,6 @@ impl App {
 
         if let Some(pending) = self.pending_login.take() {
             self.handle_login_input(pending, input);
-            return;
-        }
-
-        if let Some(pending) = self.pending_account_input.take() {
-            self.handle_pending_account_input(pending, input);
             return;
         }
 

@@ -258,7 +258,7 @@ impl App {
         crate::telemetry::record_setup_step_once("login_picker_opened");
         if !crate::rayu::other_providers_enabled() {
             self.start_rayu_login();
-            self.set_status_notice("Login: opening Rayu sign-in (or type /login for options)");
+            self.set_status_notice("Login: opening Rayu sign-in");
             return;
         }
         self.start_login_provider(crate::provider_catalog::OPENAI_LOGIN_PROVIDER);
@@ -359,10 +359,7 @@ impl App {
         // command in the composer (for example `/login rayu-api`), the
         // onboarding welcome prompt must not steal navigation/commit keys
         // (`h/j/k/l/y/n/1/2/Space/Enter`) from the composer.
-        if self.pending_login.is_some()
-            || self.pending_account_input.is_some()
-            || !self.input.is_empty()
-        {
+        if self.pending_login.is_some() || !self.input.is_empty() {
             return false;
         }
         // Universal escape hatch. From any guided pre-ready phase, Esc always
@@ -378,7 +375,6 @@ impl App {
             && !self.onboarding_telemetry_page_open()
             && self.session_picker_overlay.is_none()
             && self.login_picker_overlay.is_none()
-            && self.account_picker_overlay.is_none()
             && matches!(
                 self.onboarding_phase(),
                 Some(
@@ -727,9 +723,9 @@ impl App {
                 self.onboarding_start_default_login();
             } else {
                 self.onboarding_finish();
-                let hint = "No problem. When you're ready to log in, run /login rayu (or /login rayu-api) to connect Rayu.";
+                let hint = "No problem. When you're ready to sign in, run /logout to open the Rayu sign-in screen.";
                 self.push_display_message(DisplayMessage::system(hint.to_string()));
-                self.set_status_notice("Run /login rayu when you're ready");
+                self.set_status_notice("Run /logout to open Rayu sign-in");
             }
             return;
         }

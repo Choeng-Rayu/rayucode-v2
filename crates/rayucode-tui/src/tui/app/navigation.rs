@@ -1451,10 +1451,6 @@ impl App {
             picker_cell.borrow_mut().handle_overlay_mouse(mouse);
             finish_mouse_event!(false, "login_picker_overlay");
         }
-        if !question_active && let Some(ref picker_cell) = self.account_picker_overlay {
-            picker_cell.borrow_mut().handle_overlay_mouse(mouse);
-            finish_mouse_event!(false, "account_picker_overlay");
-        }
         if !question_active && let Some(view) = crate::tui::TuiState::transcript_view(self) {
             let editing = view.editing.is_some();
             if self.copy_selection_mode

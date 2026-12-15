@@ -3,8 +3,6 @@ mod rayu_status;
 
 #[path = "auth_account_commands.rs"]
 mod auth_account_commands;
-#[path = "auth_account_picker.rs"]
-mod auth_account_picker;
 #[path = "auth/auth_muse.rs"]
 pub(super) mod auth_muse;
 #[path = "auth_progress.rs"]
@@ -14,74 +12,56 @@ pub(super) use auth_muse as auth_muse_helpers;
 #[path = "auth_types.rs"]
 mod auth_types;
 pub(crate) use self::auth_account_commands::{
-    account_command_from_picker, execute_account_command_local, execute_account_command_remote,
-    handle_account_command_remote, handle_auth_command, handle_ssh_usage_command_remote,
-    render_auth_doctor_markdown, resolve_account_provider_descriptor,
+    handle_auth_command, handle_ssh_auth_doctor_remote, handle_ssh_usage_command_remote,
     save_openai_fast_setting_local,
 };
-pub(super) use self::auth_types::{AccountCommand, PendingAccountInput, PendingLogin};
+pub(super) use self::auth_types::PendingLogin;
+
+pub(super) fn pending_login_input_hint(pending: &PendingLogin) -> &'static str {
+    match pending {
+        PendingLogin::Exchanging { .. } => {
+            "Login only: exchanging credentials · not sent to AI · please wait"
+        }
+        PendingLogin::RayuApiKeyValidating => {
+            "Login only: validating API key · not sent to AI · please wait"
+        }
+        PendingLogin::OpenAiAccount { .. }
+        | PendingLogin::Gemini { .. }
+        | PendingLogin::Antigravity { .. }
+        | PendingLogin::RayuCallback => {
+            "Login only: paste callback URL · not sent to AI · Esc or /cancel"
+        }
+        PendingLogin::ApiKeyProfile { .. }
+        | PendingLogin::CursorApiKey
+        | PendingLogin::AzureApiKey { .. } => {
+            "Login only: API key input (masked) · not sent to AI · Esc or /cancel"
+        }
+        _ => "Login only: authentication input · not sent to AI · Esc or /cancel",
+    }
+}
+
+pub(super) fn pending_login_masks_composer(pending: Option<&PendingLogin>) -> bool {
+    matches!(
+        pending,
+        Some(
+            PendingLogin::ApiKeyProfile { .. }
+                | PendingLogin::CursorApiKey
+                | PendingLogin::AzureApiKey { .. }
+        )
+    )
+}
+
+pub(super) fn rayu_only_command_help(name: &str, fallback: &'static str) -> &'static str {
+    match name {
+        "/auth" => "Show active Rayu auth status and credits",
+        "/logout" => "Sign out and return to the Rayu sign-in screen",
+        _ => fallback,
+    }
+}
 
 use super::*;
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::sync::Arc;
-
-fn saved_account_route_selection(
-    provider_id: &str,
-    label: &str,
-    current_provider: &str,
-    current_model: &str,
-    configured_default: Option<&str>,
-) -> anyhow::Result<crate::provider::RouteSelection> {
-    if !matches!(provider_id, "claude" | "openai") {
-        anyhow::bail!("Saved OAuth accounts are not supported for provider {provider_id}");
-    }
-    let (runtime_key, provider_label, method) = if provider_id == "claude" {
-        (
-            crate::provider::RuntimeKey::ClaudeOAuth,
-            "Claude",
-            "claude-oauth",
-        )
-    } else {
-        (
-            crate::provider::RuntimeKey::OpenAIOAuth,
-            "OpenAI",
-            "openai-oauth",
-        )
-    };
-    let same_provider = current_provider.eq_ignore_ascii_case(provider_label)
-        || (provider_id == "claude" && current_provider.eq_ignore_ascii_case("anthropic"));
-    let configured_model = configured_default
-        .and_then(|spec| {
-            rayucode_provider_core::selection::explicit_model_provider_prefix(spec.trim())
-        })
-        .filter(|(provider, _, _)| {
-            matches!(
-                (provider_id, provider),
-                ("claude", rayucode_provider_core::ActiveProvider::Claude)
-                    | ("openai", rayucode_provider_core::ActiveProvider::OpenAI)
-            )
-        })
-        .map(|(_, _, model)| model.trim())
-        .filter(|model| !model.is_empty());
-    let model = if same_provider && !current_model.trim().is_empty() {
-        current_model
-    } else {
-        configured_model
-            .or_else(|| crate::auth::lifecycle::default_model_for_provider(provider_id))
-            .ok_or_else(|| anyhow::anyhow!("No default model is configured for {provider_label}"))?
-    };
-    Ok(crate::provider::RouteSelection {
-        model: model.to_string(),
-        runtime_key,
-        api_method: format!("{method}@{label}"),
-        provider_label: provider_label.to_string(),
-        detail: format!("Saved account {label}"),
-    })
-}
-
-#[cfg(test)]
-#[path = "saved_account_route_tests.rs"]
-mod saved_account_route_tests;
 
 impl App {
     pub(super) fn open_auth_browser(url: &str) -> bool {
@@ -182,11 +162,11 @@ impl App {
         }
         if !crate::rayu::other_providers_enabled() {
             message.push_str(
-                "\nUse /login rayu to sign in with your Rayu account, /login rayu-api to configure RAYU_API_KEY, /account to manage your Rayu account and credits, or /auth doctor to inspect Rayu authentication status.",
+                "\nUse /auth doctor to inspect Rayu authentication status, or /logout to sign out and choose RayuCode Auth or a Rayu API key.",
             );
         } else {
             message.push_str(
-                "\nUse /login <provider> to authenticate. /login rayu signs in to your Rayu account for hosted models; /account opens the provider/account management center, /account <provider> settings shows provider-specific controls, and /auth doctor or /account <provider> doctor shows recovery steps.",
+                "\nUse /login <provider> to authenticate, /logout to sign out, or /auth doctor to inspect recovery steps.",
             );
         }
         self.push_display_message(DisplayMessage::system(message));
@@ -194,26 +174,94 @@ impl App {
 
     pub(super) fn show_interactive_login(&mut self) {
         if !crate::rayu::other_providers_enabled() && !crate::tui::is_ssh_remote() {
-            crate::telemetry::record_setup_step_once("login_picker_opened");
-            self.open_rayu_auth_panel(crate::rayu_auth_ui::RayuAuthInitialView::Choose);
+            self.push_display_message(DisplayMessage::system(
+                "Rayu CLI uses one active sign-in at a time. Run /logout to sign out and choose RayuCode Auth or a Rayu API key."
+                    .to_string(),
+            ));
             return;
         }
-        if crate::rayu::other_providers_enabled() && self.display_messages.is_empty() && self.rayu_gate_show_login() {
+        if crate::rayu::other_providers_enabled()
+            && self.display_messages.is_empty()
+            && self.rayu_gate_show_login()
+        {
             return;
         }
         crate::telemetry::record_setup_step_once("login_picker_opened");
         self.open_login_picker_inline();
-        let multi = crate::rayu::other_providers_enabled() && !super::onboarding_flow::rayu_auth_gate_active_in_tui();
-        self.set_status_notice(if multi { "Login: choose a provider" } else { "Login: choose Rayu account or API key" });
+        let multi = crate::rayu::other_providers_enabled()
+            && !super::onboarding_flow::rayu_auth_gate_active_in_tui();
+        self.set_status_notice(if multi {
+            "Login: choose a provider"
+        } else {
+            "Login: choose Rayu account or API key"
+        });
     }
 
     pub(super) fn show_interactive_logout(&mut self) {
         if !crate::rayu::other_providers_enabled() && !crate::tui::is_ssh_remote() {
-            self.open_rayu_auth_panel(crate::rayu_auth_ui::RayuAuthInitialView::Logout);
+            self.trigger_rayu_logout_reauth();
             return;
         }
         self.open_logout_picker_inline();
-        self.set_status_notice(if crate::rayu::other_providers_enabled() { "Logout: choose a provider" } else { "Logout: confirm Rayu logout" });
+        self.set_status_notice(if crate::rayu::other_providers_enabled() {
+            "Logout: choose a provider"
+        } else {
+            "Logout: confirm Rayu logout"
+        });
+    }
+
+    /// Clear all local CLI Rayu credentials (both OAuth session and saved
+    /// `RAYU_API_KEY`), clear any in-process `RAYU_API_KEY` env var, notify
+    /// listeners silently, and exit the TUI back to the First-Launch Auth
+    /// Screen (`RunResult.logout_reauth = true`).
+    pub(super) fn trigger_rayu_logout_reauth(&mut self) {
+        self.clear_pending_rayu_login();
+        let had_env_key = crate::rayu::has_env_api_key();
+        let had_saved_key = crate::rayu::has_saved_api_key();
+        let had_legacy_key = crate::rayu::RayuAuthSnapshot::load()
+            .legacy_api_key_masked
+            .is_some();
+        match crate::rayu::logout() {
+            Ok(()) => {
+                if had_env_key {
+                    crate::env::remove_var(crate::rayu::RAYU_API_KEY_ENV);
+                }
+                crate::auth::AuthStatus::invalidate_cache();
+                crate::tui::ui::header::invalidate_account_header_cache();
+                self.invalidate_model_picker_cache();
+                Bus::global().publish(BusEvent::AuthInvalidated {
+                    provider: Some("rayu".to_string()),
+                });
+                let notice = if had_env_key && !had_saved_key {
+                    Some(
+                        "Signed out of Rayu. Note: $RAYU_API_KEY is exported in your shell — run `unset RAYU_API_KEY` after exiting so future launches stay signed out."
+                            .to_string(),
+                    )
+                } else if had_env_key {
+                    Some(
+                        "Signed out of Rayu. Note: $RAYU_API_KEY is also exported in your shell — run `unset RAYU_API_KEY` after exiting if you want future launches to stay signed out."
+                            .to_string(),
+                    )
+                } else if had_legacy_key {
+                    Some(
+                        "Signed out of Rayu. Note: RAYU_API_KEY is still present in read-only ~/.rayu/providers.json — remove it there to stop using it."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                self.logout_reauth_requested = true;
+                self.logout_reauth_notice = notice;
+                self.should_quit = true;
+                self.set_status_notice("Signed out of Rayu");
+            }
+            Err(error) => {
+                self.push_display_message(DisplayMessage::error(format!(
+                    "Rayu Logout\n\nFailed to securely clear local credentials: {error}"
+                )));
+                self.set_status_notice("Rayu logout failed");
+            }
+        }
     }
 
     pub(super) fn start_logout_provider(
@@ -223,7 +271,7 @@ impl App {
         use crate::provider_catalog::LoginProviderTarget;
 
         if matches!(provider.target, LoginProviderTarget::Rayu) {
-            self.start_rayu_account_logout();
+            self.trigger_rayu_logout_reauth();
             return;
         }
         if !crate::rayu::other_providers_enabled() {
@@ -327,7 +375,7 @@ impl App {
 
     pub(super) fn start_logout_all(&mut self) {
         if !crate::rayu::other_providers_enabled() {
-            self.start_rayu_account_logout();
+            self.trigger_rayu_logout_reauth();
             return;
         }
         let mut summary: Vec<String> = Vec::new();
@@ -593,10 +641,6 @@ impl App {
     /// and waits for the 127.0.0.1 callback; the headless path prints the
     /// login URL guidance and accepts a pasted callback URL instead.
     pub(super) fn start_rayu_login(&mut self) {
-        if !crate::rayu::other_providers_enabled() && !crate::tui::is_ssh_remote() {
-            self.open_rayu_auth_panel(crate::rayu_auth_ui::RayuAuthInitialView::OAuthLogin);
-            return;
-        }
         self.abort_rayu_oauth_login_task();
         let headless = crate::auth::browser_suppressed(false);
         if headless {
@@ -665,21 +709,6 @@ impl App {
             .await;
             super::App::publish_rayu_oauth_login_result(result, true);
         });
-    }
-
-    pub(super) fn open_rayu_account_management(&mut self) {
-        let url = crate::rayu::account_url();
-        let opened = Self::open_auth_browser(&url);
-        self.push_display_message(DisplayMessage::system(format!(
-            "Rayu Account Management\n\n{}{}",
-            url,
-            if opened {
-                "\n\nOpened in your browser."
-            } else {
-                "\n\nThe browser could not be opened automatically. Open the public URL above manually."
-            }
-        )));
-        self.set_status_notice("Rayu account management");
     }
 
     pub(super) fn clear_pending_rayu_login(&mut self) {
@@ -851,125 +880,6 @@ impl App {
         .map_err(|e| format!("Callback failed: {}", e))?;
 
         Self::claude_token_exchange(verifier, code, &label, Some(redirect_uri)).await
-    }
-
-    pub(super) fn switch_account(&mut self, label: &str) {
-        self.switch_saved_oauth_account("claude", label);
-    }
-
-    fn switch_saved_oauth_account(&mut self, provider_id: &str, label: &str) {
-        let selection = match saved_account_route_selection(
-            provider_id,
-            label,
-            self.provider.name(),
-            &self.provider.model(),
-            crate::config::config().provider.default_model.as_deref(),
-        ) {
-            Ok(selection) => selection,
-            Err(error) => {
-                self.push_display_message(DisplayMessage::error(format!(
-                    "Failed to select saved account {label}: {error}"
-                )));
-                return;
-            }
-        };
-        let model_request = selection.routed_model_spec();
-        if let Err(error) = self.provider.set_route_selection(&selection) {
-            self.push_display_message(DisplayMessage::error(format!(
-                "Failed to switch {} account: {}",
-                selection.provider_label, error
-            )));
-            return;
-        }
-        // Reset upstream conversation state and persist the qualified account
-        // route, not just the process-wide saved-login preference.
-        self.finalize_model_switch(&model_request);
-        let saved = if provider_id == "claude" {
-            crate::auth::claude::set_active_account(label)
-        } else {
-            crate::auth::codex::set_active_account(label)
-        };
-        if let Err(error) = saved {
-            self.push_display_message(DisplayMessage::error(format!(
-                "Selected {} account {} for this session, but could not save the active login: {}",
-                selection.provider_label, label, error
-            )));
-        } else {
-            self.push_display_message(DisplayMessage::system(format!(
-                "Switched to {} account {}.",
-                selection.provider_label, label
-            )));
-        }
-        crate::auth::AuthStatus::invalidate_cache();
-        let provider = self.provider.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                provider.invalidate_credentials().await;
-            });
-        }
-        self.set_context_limit_and_sync_budget(self.provider.context_window());
-    }
-
-    pub(super) fn switch_account_by_label(&mut self, label: &str) {
-        let has_anthropic = crate::auth::claude::list_accounts()
-            .unwrap_or_default()
-            .iter()
-            .any(|account| account.label == label);
-        let has_openai = crate::auth::codex::list_accounts()
-            .unwrap_or_default()
-            .iter()
-            .any(|account| account.label == label);
-
-        match (has_anthropic, has_openai) {
-            (true, false) => self.switch_account(label),
-            (false, true) => self.switch_openai_account(label),
-            (true, true) => self.push_display_message(DisplayMessage::error(format!(
-                "Account label {} exists for both Anthropic and OpenAI. Use /account switch {} or /account openai switch {} explicitly.",
-                label, label, label
-            ))),
-            (false, false) => self.push_display_message(DisplayMessage::error(format!(
-                "No Anthropic or OpenAI account with label {} found.",
-                label
-            ))),
-        }
-    }
-
-    pub(super) fn remove_account(&mut self, label: &str) {
-        match crate::auth::claude::remove_account(label) {
-            Ok(()) => {
-                self.push_display_message(DisplayMessage::system(format!(
-                    "Removed Anthropic account {}.",
-                    label
-                )));
-            }
-            Err(e) => {
-                self.push_display_message(DisplayMessage::error(format!(
-                    "Failed to remove account: {}",
-                    e
-                )));
-            }
-        }
-    }
-
-    pub(super) fn switch_openai_account(&mut self, label: &str) {
-        self.switch_saved_oauth_account("openai", label);
-    }
-
-    pub(super) fn remove_openai_account(&mut self, label: &str) {
-        match crate::auth::codex::remove_account(label) {
-            Ok(()) => {
-                self.push_display_message(DisplayMessage::system(format!(
-                    "Removed OpenAI account {}.",
-                    label
-                )));
-            }
-            Err(e) => {
-                self.push_display_message(DisplayMessage::error(format!(
-                    "Failed to remove OpenAI account: {}",
-                    e
-                )));
-            }
-        }
     }
 
     fn start_openai_login(&mut self) {

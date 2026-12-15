@@ -384,7 +384,6 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
             needs_redraw = true;
         }
     }
-    needs_redraw |= app.poll_rayu_auth_panel();
     if let Some((model_code, true)) = app.pending_model_access_select.as_ref().cloned() {
         app.pending_model_access_select = None;
         app.cancel_pending_provider_failover("Provider auto-switch canceled");
@@ -950,22 +949,6 @@ async fn apply_terminal_event<B: Backend>(
                         }
                     }
                 }
-                if let Some(selection) = app.pending_account_picker_action.take() {
-                    if let crate::tui::AccountPickerAction::Switch { provider_id, label } =
-                        selection
-                    {
-                        let command = super::auth::AccountCommand::Switch { provider_id, label };
-                        if let Err(error) =
-                            super::auth::execute_account_command_remote(app, command, remote).await
-                        {
-                            app.push_display_message(DisplayMessage::error(format!(
-                                "Failed to request remote account switch: {error}"
-                            )));
-                        }
-                    } else {
-                        app.remote_account_management_notice();
-                    }
-                }
             }
             needs_redraw =
                 before_release.is_none_or(|before| before != app.key_release_visible_state());
@@ -1488,7 +1471,6 @@ pub(super) fn handle_disconnect(
     app.question_dialog = None;
     app.permission_dialog = None;
     app.model_access_dialog = None;
-    app.rayu_auth_panel = None;
     app.reset_activity_dashboard_on_disconnect();
     app.remote_model_switch_in_flight = false;
     app.pending_agent_model_request_id = None;
@@ -2554,10 +2536,6 @@ fn handle_disconnected_key_internal(
     }
 
     if input::handle_scroll_overlay_key(app, code)? {
-        return Ok(());
-    }
-
-    if input::handle_account_shortcut(app, code, modifiers) {
         return Ok(());
     }
 

@@ -1,9 +1,8 @@
-//! Pure, deterministic state machine for Rayu authentication flows.
+//! Pure, deterministic state machine for the Rayu CLI authentication screen.
 //!
-//! Shared between the pre-UI setup wizard (`dismissible = false`) and the
-//! in-TUI docked auth panel (`dismissible = true`). Performs no I/O or task
-//! spawning directly; instead returns `RayuAuthEffect` values executed by
-//! `RayuAuthRunner`.
+//! Used by the standalone pre-UI first-launch & post-logout wizard. Performs no
+//! I/O or task spawning directly; instead returns `RayuAuthEffect` values
+//! executed by `RayuAuthRunner`.
 
 use crate::rayu::{
     ApiKeyVerdict, RAYU_API_KEY_PREFIX, RayuAuthSnapshot, api_key_verdict_message,
@@ -15,6 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub enum AuthPromptReason {
     FirstRun,
     MissingCredentials,
+    LoggedOut,
     RelaunchInvalidKey,
     RelaunchNoCredit,
 }
@@ -24,85 +24,6 @@ pub enum RayuAuthInitialView {
     Choose,
     OAuthLogin,
     ApiKeyInput,
-    Logout,
-    AccountHub,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogoutScope {
-    All,
-    SessionOnly,
-    ApiKeyOnly,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LogoutOption {
-    SignOutAll { label: String, detail: String },
-    SignOutSessionOnly { label: String, detail: String },
-    RemoveSavedApiKey { label: String, detail: String },
-    SwitchToApiKey,
-    SwitchToBrowserAccount,
-    SignInNow,
-}
-
-impl LogoutOption {
-    pub fn title(&self) -> &str {
-        match self {
-            Self::SignOutAll { label, .. }
-            | Self::SignOutSessionOnly { label, .. }
-            | Self::RemoveSavedApiKey { label, .. } => label,
-            Self::SwitchToApiKey => "Switch to a Rayu API key instead",
-            Self::SwitchToBrowserAccount => "Sign in with browser account instead",
-            Self::SignInNow => "Sign in to Rayu now",
-        }
-    }
-
-    pub fn detail(&self) -> &str {
-        match self {
-            Self::SignOutAll { detail, .. }
-            | Self::SignOutSessionOnly { detail, .. }
-            | Self::RemoveSavedApiKey { detail, .. } => detail,
-            Self::SwitchToApiKey => "Paste a rayu_sk_live_ key and replace current browser sign-in",
-            Self::SwitchToBrowserAccount => "Browser OAuth takes priority over API keys",
-            Self::SignInNow => "Choose browser sign-in or Rayu API key",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountHubAction {
-    SignInOAuth,
-    SetApiKey,
-    OpenLogout,
-    RunDiagnostics,
-    RefreshStatus,
-}
-
-impl AccountHubAction {
-    pub fn title(self, snapshot: &RayuAuthSnapshot) -> &'static str {
-        match self {
-            Self::SignInOAuth if snapshot.has_oauth_session => "Switch browser account (OAuth)",
-            Self::SignInOAuth => "Sign in with browser account (OAuth)",
-            Self::SetApiKey if snapshot.has_saved_api_key() => "Update saved Rayu API key",
-            Self::SetApiKey => "Use a Rayu API key",
-            Self::OpenLogout => "Sign out or remove credentials…",
-            Self::RunDiagnostics => "Diagnose authentication (/auth doctor)",
-            Self::RefreshStatus => "Refresh account status",
-        }
-    }
-
-    pub fn detail(self, snapshot: &RayuAuthSnapshot) -> &'static str {
-        match self {
-            Self::SignInOAuth => "Full account, plan & credits via rayucode.com",
-            Self::SetApiKey => "Masked entry, validated and saved to rayu.env",
-            Self::OpenLogout if snapshot.has_env_api_key() => {
-                "Clear saved credentials (shell $RAYU_API_KEY requires unset)"
-            }
-            Self::OpenLogout => "Sign out browser session and/or remove saved API key",
-            Self::RunDiagnostics => "Check session, API key, endpoints & token state",
-            Self::RefreshStatus => "Reload credential state from disk and environment",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,16 +49,6 @@ pub enum RayuAuthView {
         unavailable_key: Option<String>,
         error: Option<String>,
     },
-    Logout {
-        selected: usize,
-        options: Vec<LogoutOption>,
-        error: Option<String>,
-    },
-    AccountHub {
-        selected: usize,
-        actions: Vec<AccountHubAction>,
-        notice: Option<String>,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,16 +60,11 @@ pub enum RayuAuthEffect {
     SaveApiKeyOffline(String),
     CancelApiKeyValidation,
     RequestClipboardPaste,
-    PerformLogout(LogoutScope),
-    RunDiagnostics,
-    RefreshSnapshot,
     AuthSucceeded,
-    Closed,
 }
 
 #[derive(Debug, Clone)]
 pub struct RayuAuthConfig {
-    pub dismissible: bool,
     pub reason: Option<AuthPromptReason>,
     pub notice: Option<String>,
     pub initial_view: RayuAuthInitialView,
@@ -168,54 +74,33 @@ pub struct RayuAuthConfig {
 #[derive(Debug, Clone)]
 pub struct RayuAuthState {
     pub view: RayuAuthView,
-    pub dismissible: bool,
     pub reason: Option<AuthPromptReason>,
     pub notice: Option<String>,
     pub snapshot: RayuAuthSnapshot,
     pub spinner_tick: usize,
-    choose_return_view: ChooseReturnTarget,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChooseReturnTarget {
-    Choose,
-    AccountHub,
 }
 
 impl RayuAuthState {
     pub fn new(config: RayuAuthConfig) -> (Self, Vec<RayuAuthEffect>) {
         let mut initial_effects = Vec::new();
-        let (view, choose_return_view) = match config.initial_view {
-            RayuAuthInitialView::Choose => (
-                RayuAuthView::Choose {
-                    selected: 0,
-                    error: None,
-                    esc_hint: false,
-                },
-                ChooseReturnTarget::Choose,
-            ),
+        let view = match config.initial_view {
+            RayuAuthInitialView::Choose => RayuAuthView::Choose {
+                selected: 0,
+                error: None,
+                esc_hint: false,
+            },
             RayuAuthInitialView::OAuthLogin => {
                 initial_effects.push(RayuAuthEffect::StartOAuthLogin);
-                (new_oauth_view(), ChooseReturnTarget::Choose)
+                new_oauth_view()
             }
-            RayuAuthInitialView::ApiKeyInput => (new_api_key_view(), ChooseReturnTarget::Choose),
-            RayuAuthInitialView::Logout => (
-                new_logout_view(&config.snapshot),
-                ChooseReturnTarget::Choose,
-            ),
-            RayuAuthInitialView::AccountHub => (
-                new_account_hub_view(&config.snapshot, None),
-                ChooseReturnTarget::AccountHub,
-            ),
+            RayuAuthInitialView::ApiKeyInput => new_api_key_view(),
         };
         let state = Self {
             view,
-            dismissible: config.dismissible,
             reason: config.reason,
             notice: config.notice,
             snapshot: config.snapshot,
             spinner_tick: 0,
-            choose_return_view,
         };
         (state, initial_effects)
     }
@@ -229,40 +114,8 @@ impl RayuAuthState {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
     }
 
-    pub fn choose_option_count(&self) -> usize {
-        if self.dismissible && self.snapshot.is_signed_in() {
-            3
-        } else {
-            2
-        }
-    }
-
-    pub fn refresh_snapshot(&mut self, snapshot: RayuAuthSnapshot, notice: Option<String>) {
+    pub fn refresh_snapshot(&mut self, snapshot: RayuAuthSnapshot) {
         self.snapshot = snapshot;
-        match &mut self.view {
-            RayuAuthView::Logout {
-                selected, options, ..
-            } => {
-                *options = build_logout_options(&self.snapshot);
-                if *selected >= options.len() {
-                    *selected = 0;
-                }
-            }
-            RayuAuthView::AccountHub {
-                selected,
-                actions,
-                notice: hub_notice,
-            } => {
-                *actions = build_account_hub_actions(&self.snapshot);
-                if *selected >= actions.len() {
-                    *selected = 0;
-                }
-                if notice.is_some() {
-                    *hub_notice = notice;
-                }
-            }
-            _ => {}
-        }
     }
 
     pub fn on_oauth_prepared(&mut self, url: String, browser_suppressed: bool) {
@@ -335,12 +188,6 @@ impl RayuAuthState {
         Vec::new()
     }
 
-    pub fn on_logout_failed(&mut self, message: String) {
-        if let RayuAuthView::Logout { error, .. } = &mut self.view {
-            *error = Some(message);
-        }
-    }
-
     pub fn handle_paste(&mut self, pasted: &str) -> Vec<RayuAuthEffect> {
         let cleaned = sanitize_pasted_single_line(pasted);
         if cleaned.is_empty() {
@@ -381,24 +228,19 @@ impl RayuAuthState {
             RayuAuthView::Choose { .. } => self.handle_choose_key(key),
             RayuAuthView::OAuthLogin { .. } => self.handle_oauth_key(key),
             RayuAuthView::ApiKeyInput { .. } => self.handle_api_key_key(key),
-            RayuAuthView::Logout { .. } => self.handle_logout_key(key),
-            RayuAuthView::AccountHub { .. } => self.handle_account_hub_key(key),
         }
     }
 
-    fn return_from_subview(&mut self, choose_selected: usize) {
-        self.view = match self.choose_return_view {
-            ChooseReturnTarget::AccountHub => new_account_hub_view(&self.snapshot, None),
-            ChooseReturnTarget::Choose => RayuAuthView::Choose {
-                selected: choose_selected.min(self.choose_option_count().saturating_sub(1)),
-                error: None,
-                esc_hint: false,
-            },
+    fn return_to_choose(&mut self, selected: usize) {
+        self.view = RayuAuthView::Choose {
+            selected: selected.min(1),
+            error: None,
+            esc_hint: false,
         };
     }
 
     fn handle_choose_key(&mut self, key: KeyEvent) -> Vec<RayuAuthEffect> {
-        let count = self.choose_option_count();
+        const OPTION_COUNT: usize = 2;
         let RayuAuthView::Choose {
             selected,
             error,
@@ -409,12 +251,12 @@ impl RayuAuthState {
         };
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                *selected = (*selected + count - 1) % count;
+                *selected = (*selected + OPTION_COUNT - 1) % OPTION_COUNT;
                 *esc_hint = false;
                 Vec::new()
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                *selected = (*selected + 1) % count;
+                *selected = (*selected + 1) % OPTION_COUNT;
                 *esc_hint = false;
                 Vec::new()
             }
@@ -428,36 +270,20 @@ impl RayuAuthState {
                 self.view = new_api_key_view();
                 Vec::new()
             }
-            KeyCode::Char('3') if count >= 3 => {
-                *error = None;
-                self.view = new_logout_view(&self.snapshot);
-                Vec::new()
-            }
             KeyCode::Enter => {
                 let chosen = *selected;
                 *error = None;
-                match chosen {
-                    0 => {
-                        self.view = new_oauth_view();
-                        vec![RayuAuthEffect::StartOAuthLogin]
-                    }
-                    1 => {
-                        self.view = new_api_key_view();
-                        Vec::new()
-                    }
-                    _ => {
-                        self.view = new_logout_view(&self.snapshot);
-                        Vec::new()
-                    }
+                if chosen == 0 {
+                    self.view = new_oauth_view();
+                    vec![RayuAuthEffect::StartOAuthLogin]
+                } else {
+                    self.view = new_api_key_view();
+                    Vec::new()
                 }
             }
             KeyCode::Esc => {
-                if self.dismissible {
-                    vec![RayuAuthEffect::Closed]
-                } else {
-                    *esc_hint = true;
-                    Vec::new()
-                }
+                *esc_hint = true;
+                Vec::new()
             }
             _ => Vec::new(),
         }
@@ -477,7 +303,7 @@ impl RayuAuthState {
         };
         match key.code {
             KeyCode::Esc => {
-                self.return_from_subview(0);
+                self.return_to_choose(0);
                 vec![RayuAuthEffect::CancelOAuthLogin]
             }
             KeyCode::Left if !*exchanging_callback => {
@@ -572,7 +398,7 @@ impl RayuAuthState {
         };
         if *checking {
             if key.code == KeyCode::Esc {
-                self.return_from_subview(1);
+                self.return_to_choose(1);
                 return vec![RayuAuthEffect::CancelApiKeyValidation];
             }
             return Vec::new();
@@ -587,7 +413,7 @@ impl RayuAuthState {
         }
         match key.code {
             KeyCode::Esc => {
-                self.return_from_subview(1);
+                self.return_to_choose(1);
                 Vec::new()
             }
             KeyCode::Left => {
@@ -661,153 +487,6 @@ impl RayuAuthState {
             _ => Vec::new(),
         }
     }
-
-    fn handle_logout_key(&mut self, key: KeyEvent) -> Vec<RayuAuthEffect> {
-        let RayuAuthView::Logout {
-            selected,
-            options,
-            error,
-        } = &mut self.view
-        else {
-            return Vec::new();
-        };
-        let count = options.len().max(1);
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *selected = (*selected + count - 1) % count;
-                Vec::new()
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                *selected = (*selected + 1) % count;
-                Vec::new()
-            }
-            KeyCode::Char(ch @ '1'..='9') => {
-                let idx = (ch as usize).saturating_sub('1' as usize);
-                if let Some(option) = options.get(idx).cloned() {
-                    *error = None;
-                    self.activate_logout_option(option)
-                } else {
-                    Vec::new()
-                }
-            }
-            KeyCode::Enter => {
-                if let Some(option) = options.get(*selected).cloned() {
-                    *error = None;
-                    self.activate_logout_option(option)
-                } else {
-                    Vec::new()
-                }
-            }
-            KeyCode::Esc => {
-                if self.choose_return_view == ChooseReturnTarget::AccountHub {
-                    self.view = new_account_hub_view(&self.snapshot, None);
-                    Vec::new()
-                } else if self.dismissible {
-                    vec![RayuAuthEffect::Closed]
-                } else {
-                    self.return_from_subview(0);
-                    Vec::new()
-                }
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn activate_logout_option(&mut self, option: LogoutOption) -> Vec<RayuAuthEffect> {
-        match option {
-            LogoutOption::SignOutAll { .. } => {
-                vec![RayuAuthEffect::PerformLogout(LogoutScope::All)]
-            }
-            LogoutOption::SignOutSessionOnly { .. } => {
-                vec![RayuAuthEffect::PerformLogout(LogoutScope::SessionOnly)]
-            }
-            LogoutOption::RemoveSavedApiKey { .. } => {
-                vec![RayuAuthEffect::PerformLogout(LogoutScope::ApiKeyOnly)]
-            }
-            LogoutOption::SwitchToApiKey => {
-                self.view = new_api_key_view();
-                Vec::new()
-            }
-            LogoutOption::SwitchToBrowserAccount => {
-                self.view = new_oauth_view();
-                vec![RayuAuthEffect::StartOAuthLogin]
-            }
-            LogoutOption::SignInNow => {
-                self.view = RayuAuthView::Choose {
-                    selected: 0,
-                    error: None,
-                    esc_hint: false,
-                };
-                Vec::new()
-            }
-        }
-    }
-
-    fn handle_account_hub_key(&mut self, key: KeyEvent) -> Vec<RayuAuthEffect> {
-        let RayuAuthView::AccountHub {
-            selected,
-            actions,
-            notice,
-        } = &mut self.view
-        else {
-            return Vec::new();
-        };
-        let count = actions.len().max(1);
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *selected = (*selected + count - 1) % count;
-                *notice = None;
-                Vec::new()
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                *selected = (*selected + 1) % count;
-                *notice = None;
-                Vec::new()
-            }
-            KeyCode::Char(ch @ '1'..='9') => {
-                let idx = (ch as usize).saturating_sub('1' as usize);
-                if let Some(&action) = actions.get(idx) {
-                    self.activate_account_hub_action(action)
-                } else {
-                    Vec::new()
-                }
-            }
-            KeyCode::Enter => {
-                if let Some(&action) = actions.get(*selected) {
-                    self.activate_account_hub_action(action)
-                } else {
-                    Vec::new()
-                }
-            }
-            KeyCode::Esc => {
-                if self.dismissible {
-                    vec![RayuAuthEffect::Closed]
-                } else {
-                    Vec::new()
-                }
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn activate_account_hub_action(&mut self, action: AccountHubAction) -> Vec<RayuAuthEffect> {
-        match action {
-            AccountHubAction::SignInOAuth => {
-                self.view = new_oauth_view();
-                vec![RayuAuthEffect::StartOAuthLogin]
-            }
-            AccountHubAction::SetApiKey => {
-                self.view = new_api_key_view();
-                Vec::new()
-            }
-            AccountHubAction::OpenLogout => {
-                self.view = new_logout_view(&self.snapshot);
-                Vec::new()
-            }
-            AccountHubAction::RunDiagnostics => vec![RayuAuthEffect::RunDiagnostics],
-            AccountHubAction::RefreshStatus => vec![RayuAuthEffect::RefreshSnapshot],
-        }
-    }
 }
 
 fn new_oauth_view() -> RayuAuthView {
@@ -830,76 +509,6 @@ fn new_api_key_view() -> RayuAuthView {
         unavailable_key: None,
         error: None,
     }
-}
-
-fn new_logout_view(snapshot: &RayuAuthSnapshot) -> RayuAuthView {
-    RayuAuthView::Logout {
-        selected: 0,
-        options: build_logout_options(snapshot),
-        error: None,
-    }
-}
-
-fn new_account_hub_view(snapshot: &RayuAuthSnapshot, notice: Option<String>) -> RayuAuthView {
-    RayuAuthView::AccountHub {
-        selected: 0,
-        actions: build_account_hub_actions(snapshot),
-        notice,
-    }
-}
-
-pub(crate) fn build_logout_options(snapshot: &RayuAuthSnapshot) -> Vec<LogoutOption> {
-    let mut options = Vec::new();
-    match (snapshot.has_oauth_session, snapshot.saved_api_key_masked.as_deref()) {
-        (true, Some(masked)) => {
-            let who = snapshot.oauth_label().unwrap_or("browser account");
-            options.push(LogoutOption::SignOutAll {
-                label: "Sign out of everything".to_string(),
-                detail: format!("Removes browser session ({who}) and saved API key ({masked})"),
-            });
-            options.push(LogoutOption::SignOutSessionOnly {
-                label: format!("Sign out browser account ({who})"),
-                detail: format!("Keeps saved API key ({masked}) active"),
-            });
-            options.push(LogoutOption::RemoveSavedApiKey {
-                label: format!("Remove saved API key ({masked})"),
-                detail: format!("Keeps browser session ({who}) signed in"),
-            });
-        }
-        (true, None) => {
-            let who = snapshot.oauth_label().unwrap_or("browser account");
-            options.push(LogoutOption::SignOutAll {
-                label: format!("Sign out browser account ({who})"),
-                detail: "Clears local Rayu session and account caches".to_string(),
-            });
-            options.push(LogoutOption::SwitchToApiKey);
-        }
-        (false, Some(masked)) => {
-            options.push(LogoutOption::RemoveSavedApiKey {
-                label: format!("Remove saved API key ({masked})"),
-                detail: format!("Deletes RAYU_API_KEY from {}", snapshot.env_file_display),
-            });
-            options.push(LogoutOption::SwitchToBrowserAccount);
-        }
-        (false, None) => {
-            if snapshot.has_env_api_key() {
-                options.push(LogoutOption::SwitchToBrowserAccount);
-            } else {
-                options.push(LogoutOption::SignInNow);
-            }
-        }
-    }
-    options
-}
-
-pub(crate) fn build_account_hub_actions(snapshot: &RayuAuthSnapshot) -> Vec<AccountHubAction> {
-    let mut actions = vec![AccountHubAction::SignInOAuth, AccountHubAction::SetApiKey];
-    if snapshot.is_signed_in() || snapshot.has_saved_api_key() {
-        actions.push(AccountHubAction::OpenLogout);
-    }
-    actions.push(AccountHubAction::RunDiagnostics);
-    actions.push(AccountHubAction::RefreshStatus);
-    actions
 }
 
 fn is_paste_shortcut(modifiers: KeyModifiers) -> bool {

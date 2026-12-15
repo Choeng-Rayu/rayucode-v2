@@ -362,15 +362,9 @@ pub(crate) enum Command {
 
     /// Log out of Rayu (clear local session, saved API key, and cached catalogs)
     Logout {
-        /// Optional provider target (`rayu` clears session + saved API key; `rayu-api` clears only saved RAYU_API_KEY).
+        /// Optional provider target (Rayu CLI clears the single active Rayu sign-in).
         #[arg(value_enum, id = "logout_provider", value_name = "PROVIDER")]
         provider: Option<ProviderChoice>,
-    },
-
-    /// Log in to and manage your Rayu account
-    Account {
-        #[command(subcommand)]
-        action: AccountCommand,
     },
 
     /// Run in simple REPL mode (no TUI)
@@ -781,32 +775,6 @@ pub(crate) enum TelemetryCommand {
     Enable,
     /// Disable all telemetry persistently
     Disable,
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum AccountCommand {
-    /// Open the Rayu browser sign-in page and wait for the loopback redirect
-    Login {
-        /// Do not open a browser automatically; print the sign-in URL instead
-        #[arg(long, alias = "headless")]
-        no_browser: bool,
-        /// Print the sign-in URL without opening a browser
-        #[arg(long, conflicts_with = "callback_url")]
-        print_auth_url: bool,
-        /// Complete sign-in with a full callback URL pasted from the browser
-        #[arg(long)]
-        callback_url: Option<String>,
-    },
-    /// Show Rayu account, plan, and credit status
-    Status {
-        /// Emit JSON instead of human-readable output
-        #[arg(long)]
-        json: bool,
-    },
-    /// Open the Rayu dashboard
-    Manage,
-    /// Securely clear the local Rayu session and API-key state
-    Logout,
 }
 
 #[derive(Subcommand, Debug)]

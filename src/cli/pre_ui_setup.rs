@@ -159,54 +159,52 @@ pub(crate) async fn ensure_ready_for_interactive_launch(args: &Args) -> Result<b
             Ok(true)
         }
         PreUiAction::RunAuthOnly { reason, notice } => {
-            let detected_theme = crate::tui::theme_detect::init_theme_mode();
-            let initial_theme =
-                ThemeChoice::from_config_str(&crate::config::config().display.theme);
-            let outcome = run_pre_ui_setup(PreUiSetupConfig {
-                include_theme: false,
-                include_auth: true,
-                include_security: false,
-                reason,
-                notice,
-                initial_theme,
-                detected_theme,
-            })
-            .await?;
-            if outcome == PreUiSetupOutcome::Cancelled {
-                return Ok(false);
-            }
-            crate::auth::AuthStatus::invalidate_cache();
-            super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
-            Ok(true)
+            run_auth_only_screen(reason, notice).await
         }
         PreUiAction::ValidateApiKeyThenMaybePrompt => {
             if let Some(verdict) = rayu::ensure_api_key_validated_once().await
                 && let Some((reason, notice)) = relaunch_notice_for_verdict(verdict)
             {
-                let detected_theme = crate::tui::theme_detect::init_theme_mode();
-                let initial_theme =
-                    ThemeChoice::from_config_str(&crate::config::config().display.theme);
-                let outcome = run_pre_ui_setup(PreUiSetupConfig {
-                    include_theme: false,
-                    include_auth: true,
-                    include_security: false,
-                    reason,
-                    notice: Some(notice),
-                    initial_theme,
-                    detected_theme,
-                })
-                .await?;
-                if outcome == PreUiSetupOutcome::Cancelled {
-                    return Ok(false);
-                }
-                crate::auth::AuthStatus::invalidate_cache();
-                super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
-                return Ok(true);
+                return run_auth_only_screen(reason, Some(notice)).await;
             }
             crate::tui::theme_detect::prewarm_theme_mode();
             Ok(true)
         }
     }
+}
+
+/// Run the standalone auth-only pre-UI screen (used both for missing/invalid
+/// credentials on launch and when returning from `/logout` inside the TUI).
+///
+/// Returns `Ok(true)` once the user has signed in with either RayuCode Auth or
+/// a Rayu API key, or `Ok(false)` when they exited via double `Ctrl+C`.
+pub(crate) async fn run_auth_only_screen(
+    reason: AuthPromptReason,
+    notice: Option<String>,
+) -> Result<bool> {
+    let detected_theme = crate::tui::theme_detect::init_theme_mode();
+    let initial_theme = ThemeChoice::from_config_str(&crate::config::config().display.theme);
+    let outcome = run_pre_ui_setup(PreUiSetupConfig {
+        include_theme: false,
+        include_auth: true,
+        include_security: false,
+        reason,
+        notice,
+        initial_theme,
+        detected_theme,
+    })
+    .await?;
+    if outcome == PreUiSetupOutcome::Cancelled {
+        return Ok(false);
+    }
+    crate::auth::AuthStatus::invalidate_cache();
+    super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
+    Ok(true)
+}
+
+/// Return directly to the first-launch auth screen after `/logout` inside the TUI.
+pub(crate) async fn run_logout_reauth_screen(notice: Option<String>) -> Result<bool> {
+    run_auth_only_screen(AuthPromptReason::LoggedOut, notice).await
 }
 
 #[cfg(test)]

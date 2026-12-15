@@ -1,50 +1,6 @@
 use super::*;
 
 #[test]
-fn account_priority_titles_and_normalized_colors_are_width_safe() {
-    let mut picker = sample_account_picker(false);
-    let entry = &mut picker.entries[0];
-    entry.recommendation_rank = 0;
-    entry.name = "界界 very.long.account@example.com · Pro".into();
-    let (title, prefix) = account_picker_entry_title(entry, false);
-    assert!(!title.starts_with("P1"));
-    assert_eq!(prefix, 0);
-    entry.recommendation_rank = u32::MAX as usize;
-    assert_eq!(account_picker_entry_title(entry, false).0, title);
-    for available in [0, 1, 4, 8, 12, 16, 24, 40, 80, 160] {
-        assert!(picker_render_width(&picker, available) <= available);
-        assert!(display_width(&pad_left_display(&title, available)) <= available);
-    }
-    let base = Color::Rgb(200, 200, 220);
-    let bright = account_priority_color(base, 40, [40, 50, 90].into_iter());
-    let middle = account_priority_color(base, 50, [40, 50, 90].into_iter());
-    let dim = account_priority_color(base, 90, [40, 50, 90].into_iter());
-    assert_eq!(bright, base);
-    assert_eq!(middle, Color::Rgb(160, 160, 176));
-    assert_eq!(dim, Color::Rgb(120, 120, 132));
-    let indexed = Color::Indexed(239);
-    assert_eq!(
-        account_priority_color(indexed, 0, [0, 1].into_iter()),
-        indexed
-    );
-    assert_ne!(
-        account_priority_color(indexed, 1, [0, 1].into_iter()),
-        indexed
-    );
-    assert_ne!(bright, middle);
-    assert_ne!(middle, dim);
-    assert_eq!(
-        bright,
-        account_priority_color(base, 0, [0, 1, 2].into_iter())
-    );
-    assert_eq!(
-        bright,
-        account_priority_color(base, 90, [90, 90].into_iter())
-    );
-    assert!(model_picker_top_hint(&picker).unwrap().contains("Ctrl+R"));
-}
-
-#[test]
 fn format_elapsed_uses_whole_seconds_below_one_minute() {
     assert_eq!(format_elapsed(0.0), "0s");
     assert_eq!(format_elapsed(1.2), "1s");
@@ -168,74 +124,6 @@ fn model_suggestions_measure_only_visible_filtered_rows() {
         baseline[0].spans
     );
     assert!(model_suggestion_lines(&picker, 0).is_empty());
-}
-
-fn sample_account_picker(mixed_providers: bool) -> crate::tui::InlineInteractiveState {
-    let mut models = vec![crate::tui::PickerEntry {
-        name: "work".to_string(),
-        options: vec![crate::tui::PickerOption {
-            provider: "Claude".to_string(),
-            api_method: "active".to_string(),
-            available: true,
-            presentation: None,
-            detail: String::new(),
-            estimated_reference_cost_micros: None,
-            access: None,
-        }],
-        action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Switch {
-            provider_id: "claude".to_string(),
-            label: "work".to_string(),
-        }),
-        selected_option: 0,
-        is_current: true,
-        is_default: false,
-        is_favorite: false,
-        recommended: false,
-        recommendation_rank: usize::MAX,
-        usage_score: 0,
-        old: false,
-        created_date: None,
-        effort: None,
-    }];
-
-    if mixed_providers {
-        models.push(crate::tui::PickerEntry {
-            name: "personal".to_string(),
-            options: vec![crate::tui::PickerOption {
-                provider: "OpenAI".to_string(),
-                api_method: "saved".to_string(),
-                available: true,
-                presentation: None,
-                detail: String::new(),
-                estimated_reference_cost_micros: None,
-                access: None,
-            }],
-            action: crate::tui::PickerAction::Account(crate::tui::AccountPickerAction::Switch {
-                provider_id: "openai".to_string(),
-                label: "personal".to_string(),
-            }),
-            selected_option: 0,
-            is_current: false,
-            is_default: false,
-            is_favorite: false,
-            recommended: false,
-            recommendation_rank: usize::MAX,
-            usage_score: 0,
-            old: false,
-            created_date: None,
-            effort: None,
-        });
-    }
-
-    crate::tui::InlineInteractiveState {
-        kind: crate::tui::PickerKind::Account,
-        filtered: (0..models.len()).collect(),
-        selected: 0,
-        column: 0,
-        filter: String::new(),
-        preview: false,
-        entries: models,
-    }
 }
 
 fn sample_agent_target_picker() -> crate::tui::InlineInteractiveState {
@@ -568,45 +456,6 @@ fn picker_entry_display_name_labels_favorites() {
     entry.recommended = true;
 
     assert!(picker_entry_display_name(entry).contains("♥"));
-}
-
-#[test]
-fn account_picker_width_uses_compact_two_column_layout() {
-    let picker = sample_account_picker(true);
-    let width = picker_render_width(&picker, 120);
-    assert!(width < 60, "account picker should stay compact");
-    assert!(
-        width >= 18,
-        "account picker should still fit title and state"
-    );
-}
-
-#[test]
-fn account_picker_only_shows_provider_badges_when_needed() {
-    let mixed = sample_account_picker(true);
-    let single = sample_account_picker(false);
-
-    assert!(account_picker_shows_provider_badge(&mixed));
-    assert!(!account_picker_shows_provider_badge(&single));
-
-    let (mixed_title, _) = account_picker_entry_title(&mixed.entries[0], true);
-    let (single_title, _) = account_picker_entry_title(&single.entries[0], false);
-    assert!(mixed_title.starts_with("Claude · "));
-    assert_eq!(single_title, "work");
-}
-
-#[test]
-fn account_picker_fits_full_email_and_clamps_to_narrow_terminals() {
-    for mixed in [false, true] {
-        let mut picker = sample_account_picker(mixed);
-        picker.entries[0].name = "Claude Otter · personal.account@example.com".to_string();
-        let (title, _) = account_picker_entry_title(&picker.entries[0], mixed);
-        let width = picker_render_width(&picker, 120);
-        assert!(width >= display_width(&title) + 3 + 7);
-        for available in [16, 24, 40] {
-            assert!(picker_render_width(&picker, available) <= available);
-        }
-    }
 }
 
 #[test]

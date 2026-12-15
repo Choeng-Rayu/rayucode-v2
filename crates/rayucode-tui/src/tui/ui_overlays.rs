@@ -616,29 +616,23 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
     lines.push(separator());
     lines.push(Line::from(""));
 
-    lines.push(Line::from(Span::styled("  Auth & Accounts", section_style)));
+    lines.push(Line::from(Span::styled("  Auth", section_style)));
     lines.push(Line::from(""));
-    lines.push(help_entry("/auth", "Show authentication status"));
     if crate::rayu::other_providers_enabled() {
+        lines.push(help_entry("/auth", "Show authentication status"));
         lines.push(help_entry(
             "/login [provider]",
             "Interactive or direct login",
         ));
-        lines.push(help_entry(
-            "/account",
-            "Open combined Claude/OpenAI account picker",
-        ));
+        lines.push(help_entry("/logout [provider]", "Sign out of a provider"));
     } else {
-        lines.push(help_entry("/login", "Sign in with Rayu account or API key"));
+        lines.push(help_entry("/auth", "Show active Rayu auth status and credits"));
+        lines.push(help_entry("/auth doctor", "Diagnose Rayu authentication"));
         lines.push(help_entry(
-            "/account",
-            "Manage Rayu account, API key, and defaults",
+            "/logout",
+            "Sign out and return to the Rayu sign-in screen",
         ));
     }
-    lines.push(help_entry(
-        "/account rayu status",
-        "Show Rayu account, plan, and credits",
-    ));
 
     lines.push(Line::from(""));
     lines.push(separator());

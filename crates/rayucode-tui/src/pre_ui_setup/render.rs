@@ -37,7 +37,7 @@ pub(crate) fn render(frame: &mut Frame, state: &PreUiSetupState) {
             append_theme_lines(&mut lines, *selected);
         }
         Some(SetupStep::RayuAuth(auth_state)) => {
-            lines.extend(build_auth_lines(auth_state, content_area.width, false));
+            lines.extend(build_auth_lines(auth_state, content_area.width));
         }
         Some(SetupStep::Security) => {
             append_security_lines(&mut lines);

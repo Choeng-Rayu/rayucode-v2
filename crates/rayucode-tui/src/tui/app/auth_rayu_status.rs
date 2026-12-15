@@ -1,28 +1,18 @@
 use super::*;
 
 impl App {
-    /// `/account rayu status`: local credential snapshot plus a live credits
-    /// card fetched from the gateway in the background. No tier or billing
-    /// copy — Rayu accounts are plan + credits.
+    /// `/auth` (Rayu-only): local single-auth credential snapshot plus a live
+    /// credits card fetched from the gateway in the background.
     pub(in crate::tui::app) fn show_rayu_status(&mut self) {
         let snapshot = crate::rayu::RayuAuthSnapshot::load();
         let has_credentials = snapshot.is_signed_in();
 
-        let mut message = String::from("Rayu Account Status\n\n");
+        let mut message = String::from("Rayu Auth Status\n\n");
         message.push_str(&format!(
             "  - {}\n",
             rayu_snapshot_identity_line(&snapshot)
         ));
-        if snapshot.oauth_shadows_api_key {
-            let key_desc = snapshot
-                .env_api_key_masked
-                .as_deref()
-                .or(snapshot.saved_api_key_masked.as_deref())
-                .unwrap_or("API key");
-            message.push_str(&format!(
-                "  - Note: browser session takes priority over {key_desc}\n"
-            ));
-        } else if snapshot.env_overrides_saved_key {
+        if snapshot.env_overrides_saved_key {
             message.push_str(
                 "  - Warning: shell $RAYU_API_KEY overrides the saved key in rayu.env\n",
             );
@@ -48,9 +38,11 @@ impl App {
         ));
 
         if has_credentials {
-            message.push_str("\nFetching live credits...");
+            message.push_str(
+                "\nFetching live credits… (Use /logout to sign out or switch between RayuCode Auth and a Rayu API key.)",
+            );
         } else {
-            message.push_str("\nLog in with /login rayu (or /login rayu-api) to connect Rayu hosted models.");
+            message.push_str("\nSigned out. Run /logout to open the Rayu sign-in screen.");
         }
 
         self.push_display_message(DisplayMessage::system(message));
@@ -70,9 +62,9 @@ impl App {
             };
             let Some(credential) = crate::rayu::gateway_credential().await else {
                 publish(
-                    "Rayu Account Status\n\nNo usable credential. Use /login rayu to sign in."
+                    "Rayu Auth Status\n\nNo usable credential. Run /logout to sign in again."
                         .to_string(),
-                    "Rayu account status unavailable",
+                    "Rayu auth status unavailable",
                 );
                 return;
             };
@@ -86,9 +78,9 @@ impl App {
                 }
                 Err(error) => publish(
                     format!(
-                        "Rayu Account Status\n\nCould not load live credits: {error}\n\nThe local credential was retained. Retry /account rayu status, open /account rayu manage, or use /account rayu logout."
+                        "Rayu Auth Status\n\nCould not load live credits: {error}\n\nThe local credential was retained. Retry /auth, run /auth doctor, or use /logout."
                     ),
-                    "Rayu account status unavailable",
+                    "Rayu auth status unavailable",
                 ),
             }
         });
@@ -120,9 +112,7 @@ fn rayu_snapshot_identity_line(snapshot: &crate::rayu::RayuAuthSnapshot) -> Stri
             crate::rayu::RAYU_API_KEY_ENV,
             source.label()
         ),
-        crate::rayu::ActiveRayuCredential::SignedOut => {
-            "Credentials: not configured (/login)".to_string()
-        }
+        crate::rayu::ActiveRayuCredential::SignedOut => "Credentials: signed out".to_string(),
     }
 }
 
@@ -153,7 +143,7 @@ pub(super) fn rayu_identity_line(
     if has_api_key {
         return format!("Credential: {} API key", crate::rayu::RAYU_API_KEY_ENV);
     }
-    "Credentials: not configured (/login rayu)".to_string()
+    "Credentials: not configured".to_string()
 }
 
 /// Pure render of the gateway credits payload so the wording is unit-testable

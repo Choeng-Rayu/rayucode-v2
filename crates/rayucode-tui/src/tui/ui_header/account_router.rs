@@ -238,7 +238,8 @@ fn inventory_lines(
             let state = if s.is_signed_in() { auth.rayu } else { AuthState::NotConfigured };
             return vec![detail(state, s.short_status_label(), s.is_signed_in())];
         }
-        return vec![detail(auth.rayu, if auth.rayu != AuthState::NotConfigured { "rayu".into() } else { "rayu · signed out (/login)".into() }, auth.rayu != AuthState::NotConfigured)];
+        let label = if auth.rayu != AuthState::NotConfigured { "rayu" } else { "rayu · signed out" };
+        return vec![detail(auth.rayu, label.into(), auth.rayu != AuthState::NotConfigured)];
     }
     use crate::auth::{ActiveCredential, resolve_dual_credential_auth};
     use rayucode_provider_core::ActiveProvider;
@@ -1288,7 +1289,8 @@ mod tests {
             None,
         ));
         assert!(rendered.contains("No auto-routing accounts"));
-        assert!(rendered.contains("/login"));
+        assert!(rendered.contains("signed out"));
+        assert!(!rendered.contains("/login"));
     }
 
     #[test]

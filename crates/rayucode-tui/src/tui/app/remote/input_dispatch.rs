@@ -2,47 +2,6 @@ use super::super::{PendingRemoteMessage, PendingSplitPrompt};
 use super::*;
 use crate::tui::app as app_mod;
 
-impl App {
-    pub(super) async fn handle_account_picker_command_remote(
-        &mut self,
-        remote: &mut RemoteConnection,
-        command: crate::tui::account_picker::AccountPickerCommand,
-    ) -> Result<()> {
-        match command {
-            crate::tui::account_picker::AccountPickerCommand::OpenAccountCenter {
-                provider_filter,
-            } => self.open_account_center(provider_filter.as_deref()),
-            crate::tui::account_picker::AccountPickerCommand::OpenAddReplaceFlow {
-                provider_filter,
-            } => self.open_account_add_replace_flow(provider_filter.as_deref()),
-            crate::tui::account_picker::AccountPickerCommand::SubmitInput(input) => {
-                let prepared = input::PreparedInput {
-                    raw_input: input.clone(),
-                    expanded: input,
-                    images: Vec::new(),
-                };
-                key_handling::submit_prepared_remote_enter_input(self, remote, prepared).await?;
-            }
-            crate::tui::account_picker::AccountPickerCommand::PromptValue {
-                prompt,
-                command_prefix,
-                empty_value,
-                status_notice,
-            } => self.prompt_account_value(prompt, command_prefix, empty_value, status_notice),
-            crate::tui::account_picker::AccountPickerCommand::PromptNew { provider } => {
-                self.prompt_new_account_label(provider)
-            }
-            other => {
-                if let Some(command) = crate::tui::app::auth::account_command_from_picker(&other) {
-                    crate::tui::app::auth::execute_account_command_remote(self, command, remote)
-                        .await?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "remote send needs explicit message payload, reminders, retry metadata, and image attachments"

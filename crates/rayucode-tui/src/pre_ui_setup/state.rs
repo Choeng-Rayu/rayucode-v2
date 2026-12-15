@@ -1,8 +1,7 @@
 //! Pure state machine for the standalone pre-UI first-launch & Rayu Auth wizard.
 //!
-//! Delegates the Rayu authentication step directly to the shared
-//! `crate::rayu_auth_ui::RayuAuthState` so OAuth and API-key flows have a single
-//! implementation across pre-UI setup and the in-TUI auth panel.
+//! Delegates the Rayu authentication step directly to `crate::rayu_auth_ui::RayuAuthState`
+//! so first-launch and post-logout sign-in share a single implementation.
 
 pub use crate::rayu_auth_ui::{AuthPromptReason, RayuAuthView as AuthSubView};
 
@@ -126,7 +125,6 @@ impl PreUiSetupState {
         }
         if config.include_auth {
             let (auth_state, _) = RayuAuthState::new(RayuAuthConfig {
-                dismissible: false,
                 reason: Some(config.reason),
                 notice: config.notice,
                 initial_view: RayuAuthInitialView::Choose,
@@ -241,7 +239,6 @@ impl PreUiSetupState {
         for effect in auth_effects {
             match effect {
                 RayuAuthEffect::AuthSucceeded => out.extend(self.advance_step()),
-                RayuAuthEffect::Closed => {}
                 other => out.push(SetupEffect::Auth(other)),
             }
         }

@@ -219,8 +219,9 @@ fn test_mask_email_censors_local_part() {
 }
 
 #[test]
-fn test_account_rayu_status_shows_scaffold_without_credentials() {
+fn test_auth_rayu_only_shows_status_scaffold_without_credentials() {
     let _guard = crate::storage::lock_test_env();
+    let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
     let temp = tempfile::tempdir().expect("tempdir");
     let prev_rayu_dir = std::env::var_os("RAYU_AUTH_CONFIG_DIR");
     let prev_rayu_key = std::env::var_os("RAYU_API_KEY");
@@ -228,16 +229,16 @@ fn test_account_rayu_status_shows_scaffold_without_credentials() {
     crate::env::remove_var("RAYU_API_KEY");
 
     let mut app = create_test_app();
-    app.input = "/account rayu status".to_string();
+    app.input = "/auth".to_string();
     app.submit_input();
 
     let msg = app
         .display_messages()
         .last()
-        .expect("missing /account rayu status response");
+        .expect("missing /auth response");
     assert_eq!(msg.role, "system");
-    assert!(msg.content.contains("Rayu Account Status"));
-    assert!(msg.content.contains("not configured (/login rayu)"));
+    assert!(msg.content.contains("Rayu Auth Status"));
+    assert!(msg.content.contains("signed out"));
     assert!(msg.content.contains("Gateway:"));
     assert!(msg.content.contains("Catalog:"));
     assert!(!msg.content.contains("monthly spending limit"));
@@ -251,22 +252,6 @@ fn test_account_rayu_status_shows_scaffold_without_credentials() {
         Some(value) => crate::env::set_var("RAYU_API_KEY", value),
         None => crate::env::remove_var("RAYU_API_KEY"),
     }
-}
-
-#[test]
-fn test_account_rayu_manage_prints_dashboard_url() {
-    let _guard = crate::storage::lock_test_env();
-    let mut app = create_test_app();
-    app.input = "/account rayu manage".to_string();
-    app.submit_input();
-
-    let msg = app
-        .display_messages()
-        .last()
-        .expect("missing /account rayu manage response");
-    assert_eq!(msg.role, "system");
-    assert!(msg.content.contains("Rayu Account Management"));
-    assert!(msg.content.contains(&crate::rayu::account_url()));
 }
 
 #[test]

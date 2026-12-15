@@ -41,7 +41,7 @@ fn identity_reports_api_key_then_missing_credentials() {
     assert!(rayu_identity_line(None, true).contains("RAYU_API_KEY"));
     let missing = rayu_identity_line(None, false);
     assert!(missing.contains("not configured"));
-    assert!(missing.contains("/login rayu"));
+    assert!(!missing.contains("/login"));
 }
 
 #[test]

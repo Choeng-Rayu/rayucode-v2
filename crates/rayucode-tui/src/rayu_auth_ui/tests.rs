@@ -1,11 +1,12 @@
 use super::{
-    AccountHubAction, AuthPromptReason, LogoutOption, LogoutScope, RayuAuthConfig, RayuAuthEffect,
-    RayuAuthInitialView, RayuAuthState, RayuAuthView, render,
+    AuthPromptReason, RayuAuthConfig, RayuAuthEffect, RayuAuthInitialView, RayuAuthState,
+    RayuAuthView, render,
 };
-use crate::rayu::{ActiveRayuCredential, ApiKeySource, ApiKeyVerdict, RayuAuthSnapshot};
+use crate::rayu::{ActiveRayuCredential, ApiKeyVerdict, RayuAuthSnapshot};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::widgets::{Paragraph, Wrap};
 use rayucode_tui_style::ThemeMode;
 
 fn press(code: KeyCode) -> KeyEvent {
@@ -33,32 +34,14 @@ fn signed_out_snapshot() -> RayuAuthSnapshot {
     }
 }
 
-fn dual_credential_snapshot() -> RayuAuthSnapshot {
-    RayuAuthSnapshot {
-        active: ActiveRayuCredential::OAuth {
-            email: Some("dev@rayu.dev".to_string()),
-            display_name: Some("Dev".to_string()),
-            expires_at: 9_999_999_999_000,
-        },
-        has_oauth_session: true,
-        oauth_email: Some("dev@rayu.dev".to_string()),
-        oauth_display_name: Some("Dev".to_string()),
-        saved_api_key_masked: Some("rayu_sk_live_••••1234".to_string()),
-        env_api_key_masked: Some("rayu_sk_live_••••9999".to_string()),
-        legacy_api_key_masked: None,
-        oauth_shadows_api_key: true,
-        env_overrides_saved_key: true,
-        api_key_verdict: Some(ApiKeyVerdict::Valid),
-        api_key_plan_name: Some("Pro".to_string()),
-        env_file_display: "~/.config/rayucode/rayu.env".to_string(),
-    }
-}
-
-fn render_docked(state: &RayuAuthState, width: u16, height: u16) -> String {
+fn render_screen(state: &RayuAuthState, width: u16, height: u16) -> String {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
-        .draw(|frame| render::draw_docked_panel(frame, frame.area(), state))
+        .draw(|frame| {
+            let lines = render::build_auth_lines(state, frame.area().width);
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), frame.area());
+        })
         .unwrap();
     let buf = terminal.backend().buffer();
     let mut out = String::new();
@@ -72,10 +55,40 @@ fn render_docked(state: &RayuAuthState, width: u16, height: u16) -> String {
 }
 
 #[test]
+fn choose_view_offers_only_single_auth_options_and_blocks_esc_bypass() {
+    let (mut state, effects) = RayuAuthState::new(RayuAuthConfig {
+        reason: Some(AuthPromptReason::LoggedOut),
+        notice: None,
+        initial_view: RayuAuthInitialView::Choose,
+        snapshot: signed_out_snapshot(),
+    });
+    assert!(effects.is_empty());
+
+    let screen = render_screen(&state, 84, 18);
+    assert!(screen.contains("Signed out of Rayu"));
+    assert!(screen.contains("RayuCode Auth"));
+    assert!(screen.contains("Use a Rayu API key"));
+
+    // Esc MUST show hint instead of dismissing.
+    assert!(state.handle_key(press(KeyCode::Esc)).is_empty());
+    assert!(matches!(
+        state.view,
+        RayuAuthView::Choose { esc_hint: true, .. }
+    ));
+    let hint_screen = render_screen(&state, 84, 18);
+    assert!(hint_screen.contains("Choose option 1 or 2"));
+
+    // Down toggles cleanly between the 2 options only.
+    assert!(state.handle_key(press(KeyCode::Down)).is_empty());
+    assert!(matches!(state.view, RayuAuthView::Choose { selected: 1, .. }));
+    assert!(state.handle_key(press(KeyCode::Down)).is_empty());
+    assert!(matches!(state.view, RayuAuthView::Choose { selected: 0, .. }));
+}
+
+#[test]
 fn api_key_esc_during_validation_emits_cancel_and_unavailable_allows_offline_save() {
     let (mut state, effects) = RayuAuthState::new(RayuAuthConfig {
-        dismissible: true,
-        reason: None,
+        reason: Some(AuthPromptReason::FirstRun),
         notice: None,
         initial_view: RayuAuthInitialView::ApiKeyInput,
         snapshot: signed_out_snapshot(),
@@ -85,7 +98,7 @@ fn api_key_esc_during_validation_emits_cancel_and_unavailable_allows_offline_sav
     // Quoted export assignment normalizes cleanly and never renders plaintext.
     let secret = "rayu_sk_live_SUPER_SECRET_KEY_4321";
     state.handle_paste(&format!("export RAYU_API_KEY=\"{secret}\"\n"));
-    let masked_frame = render_docked(&state, 80, 14);
+    let masked_frame = render_screen(&state, 80, 14);
     assert!(!masked_frame.contains(secret));
     assert!(masked_frame.contains("****"));
 
@@ -113,8 +126,8 @@ fn api_key_esc_during_validation_emits_cancel_and_unavailable_allows_offline_sav
             .on_api_key_result(ApiKeyVerdict::Unavailable, None, Some(secret.to_string()))
             .is_empty()
     );
-    let warn_frame = render_docked(&state, 84, 14);
-    assert!(warn_frame.contains("Save anyway"));
+    let warn_frame = render_screen(&state, 84, 16);
+    assert!(warn_frame.contains("save anyway"));
 
     assert_eq!(
         state.handle_key(press(KeyCode::Char('s'))),
@@ -123,117 +136,27 @@ fn api_key_esc_during_validation_emits_cancel_and_unavailable_allows_offline_sav
 }
 
 #[test]
-fn logout_view_adapts_to_credentials_and_warns_on_env_var() {
+fn ctrl_v_paste_oauth_api_key_autoforward_and_light_theme_render() {
+    rayucode_tui_style::set_theme_mode(ThemeMode::Light);
     let (mut state, _) = RayuAuthState::new(RayuAuthConfig {
-        dismissible: true,
-        reason: None,
-        notice: None,
-        initial_view: RayuAuthInitialView::Logout,
-        snapshot: dual_credential_snapshot(),
-    });
-
-    let frame = render_docked(&state, 88, 16);
-    assert!(frame.contains("dev@rayu.dev"));
-    assert!(frame.contains("unset RAYU_API_KEY"));
-
-    assert_eq!(
-        state.handle_key(press(KeyCode::Char('1'))),
-        vec![RayuAuthEffect::PerformLogout(LogoutScope::All)]
-    );
-    assert_eq!(
-        state.handle_key(press(KeyCode::Char('2'))),
-        vec![RayuAuthEffect::PerformLogout(LogoutScope::SessionOnly)]
-    );
-    assert_eq!(
-        state.handle_key(press(KeyCode::Char('3'))),
-        vec![RayuAuthEffect::PerformLogout(LogoutScope::ApiKeyOnly)]
-    );
-
-    // Already signed out shows a single "Sign in to Rayu now" shortcut.
-    let (mut empty_state, _) = RayuAuthState::new(RayuAuthConfig {
-        dismissible: true,
-        reason: None,
-        notice: None,
-        initial_view: RayuAuthInitialView::Logout,
+        reason: Some(AuthPromptReason::LoggedOut),
+        notice: Some("Note: $RAYU_API_KEY is exported in your shell.".to_string()),
+        initial_view: RayuAuthInitialView::OAuthLogin,
         snapshot: signed_out_snapshot(),
     });
-    assert!(matches!(
-        &empty_state.view,
-        RayuAuthView::Logout { options, .. } if options == &vec![LogoutOption::SignInNow]
-    ));
-    empty_state.handle_key(press(KeyCode::Enter));
-    assert!(matches!(empty_state.view, RayuAuthView::Choose { .. }));
-}
 
-#[test]
-fn account_hub_transitions_and_renders_cleanly_at_narrow_width_in_light_theme() {
-    rayucode_tui_style::set_theme_mode(ThemeMode::Light);
-    let snapshot = RayuAuthSnapshot {
-        active: ActiveRayuCredential::ApiKey {
-            source: ApiKeySource::SavedEnvFile,
-            masked_preview: "rayu_sk_live_••••7777".to_string(),
-            verdict: Some(ApiKeyVerdict::Valid),
-            plan_name: Some("Pro".to_string()),
-        },
-        saved_api_key_masked: Some("rayu_sk_live_••••7777".to_string()),
-        ..signed_out_snapshot()
-    };
-    let (mut state, _) = RayuAuthState::new(RayuAuthConfig {
-        dismissible: true,
-        reason: Some(AuthPromptReason::FirstRun),
-        notice: None,
-        initial_view: RayuAuthInitialView::AccountHub,
-        snapshot,
-    });
-
-    assert!(matches!(
-        &state.view,
-        RayuAuthView::AccountHub { actions, .. }
-            if actions.contains(&AccountHubAction::OpenLogout)
-                && actions.contains(&AccountHubAction::RunDiagnostics)
-    ));
-
-    let narrow = render_docked(&state, 54, 14);
-    assert!(narrow.contains("[ACCOUNT]"));
-    assert!(narrow.contains("rayu_sk_live_••••7777") || narrow.contains("••••7777"));
-
-    // Quick-pick [4] runs diagnostics; Esc closes when dismissible.
     assert_eq!(
-        state.handle_key(press(KeyCode::Char('4'))),
-        vec![RayuAuthEffect::RunDiagnostics]
-    );
-    assert_eq!(
-        state.handle_key(press(KeyCode::Esc)),
-        vec![RayuAuthEffect::Closed]
+        state.handle_key(ctrl('v')),
+        vec![RayuAuthEffect::RequestClipboardPaste]
     );
 
-    // Ctrl+U clears cursor cleanly on OAuth callback input.
-    state.handle_key(press(KeyCode::Char('1')));
+    // Ctrl+U clears OAuth callback input cleanly.
     state.handle_paste("http://127.0.0.1:9999/callback?code=abc");
     state.handle_key(ctrl('u'));
     assert!(matches!(
         &state.view,
         RayuAuthView::OAuthLogin { callback_input, cursor: 0, .. } if callback_input.is_empty()
     ));
-
-    rayucode_tui_style::set_theme_mode(ThemeMode::Dark);
-}
-
-#[test]
-fn ctrl_v_paste_oauth_api_key_autoforward_and_narrow_footer_preservation() {
-    let (mut state, _) = RayuAuthState::new(RayuAuthConfig {
-        dismissible: true,
-        reason: None,
-        notice: None,
-        initial_view: RayuAuthInitialView::OAuthLogin,
-        snapshot: signed_out_snapshot(),
-    });
-
-    // Ctrl+V requests clipboard paste in OAuthLogin.
-    assert_eq!(
-        state.handle_key(ctrl('v')),
-        vec![RayuAuthEffect::RequestClipboardPaste]
-    );
 
     // Pasting a rayu_sk_live_ key on OAuthLogin + Enter cancels OAuth and validates key directly.
     let key = "rayu_sk_live_PASTED_IN_OAUTH_1234";
@@ -250,20 +173,13 @@ fn ctrl_v_paste_oauth_api_key_autoforward_and_narrow_footer_preservation() {
         RayuAuthView::ApiKeyInput { checking: true, .. }
     ));
 
-    // After a long Invalid error message at narrow width, footer and bottom rule MUST stay visible.
     let _ = state.on_api_key_result(ApiKeyVerdict::Invalid, None, Some(key.to_string()));
     assert_eq!(
         state.handle_key(ctrl('v')),
         vec![RayuAuthEffect::RequestClipboardPaste]
     );
-    let height = render::panel_height(&state, 56, 20);
-    let narrow = render_docked(&state, 56, height);
-    assert!(
-        narrow.contains("[Enter]"),
-        "footer must not be clipped by wrapped error rows:\n{narrow}"
-    );
-    assert!(
-        narrow.lines().last().is_some_and(|line| line.contains('─')),
-        "bottom border rule must remain visible:\n{narrow}"
-    );
+    let narrow = render_screen(&state, 56, 20);
+    assert!(narrow.contains("Enter to validate"));
+
+    rayucode_tui_style::set_theme_mode(ThemeMode::Dark);
 }

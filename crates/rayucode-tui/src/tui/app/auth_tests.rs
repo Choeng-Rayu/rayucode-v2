@@ -954,7 +954,7 @@ fn rayu_auth_gate_forces_rayu_onboarding_and_blocks_esc_3p_and_turns() -> anyhow
         assert!(app.handle_onboarding_continue_prompt_key(KeyCode::Char('n')));
         assert!(app.onboarding_flow_active());
 
-        // Attempting 3P login (including `/account add claude|openai`) is blocked before Rayu Auth.
+        // Attempting 3P login is blocked before Rayu Auth.
         app.start_login_provider(crate::provider_catalog::OPENAI_LOGIN_PROVIDER);
         assert!(app.pending_login.is_none());
         assert!(
@@ -962,22 +962,6 @@ fn rayu_auth_gate_forces_rayu_onboarding_and_blocks_esc_3p_and_turns() -> anyhow
                 .last()
                 .is_some_and(|m| m.role == "error" && m.content.contains("Rayu"))
         );
-        super::execute_account_command_local(
-            &mut app,
-            super::AccountCommand::Add {
-                provider_id: "claude".to_string(),
-                label: None,
-            },
-        );
-        assert!(app.pending_login.is_none());
-        super::execute_account_command_local(
-            &mut app,
-            super::AccountCommand::Add {
-                provider_id: "openai".to_string(),
-                label: Some("work".to_string()),
-            },
-        );
-        assert!(app.pending_login.is_none());
 
         // Returning users (`launch_count > 5`) without Rayu credentials still enter Rayu onboarding.
         let mut hints = crate::setup_hints::SetupHintsState::load();
@@ -1106,20 +1090,16 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
             crate::tui::PickerAction::LoginRayuApiKey
         ));
 
-        // /logout inline picker shows ONLY Rayu + Rayu API Key (no "All providers" or 3P providers).
+        // /logout inline picker shows ONLY Rayu (no "All providers", split rayu-api, or 3P providers).
         app.open_logout_picker_inline();
         let logout_picker = app
             .inline_interactive_state
             .as_ref()
             .expect("logout picker should open");
-        assert_eq!(logout_picker.entries.len(), 2);
+        assert_eq!(logout_picker.entries.len(), 1);
         assert!(matches!(
             logout_picker.entries[0].action,
             crate::tui::PickerAction::Logout(provider) if provider.id == "rayu"
-        ));
-        assert!(matches!(
-            logout_picker.entries[1].action,
-            crate::tui::PickerAction::LogoutRayuApiKey
         ));
 
         // /login openai is blocked with the Rayu-only error message.
@@ -1131,72 +1111,26 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
                     .contains(crate::rayu::other_providers_disabled_message())
         }));
 
-        // /login rayu-api opens the masked RayuAuthPanel directly on ApiKeyInput.
+        // /login and /login rayu-api guide the user to /logout (single-auth CLI rule).
+        app.input = "/login".to_string();
+        app.submit_input();
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.role == "system" && m.content.contains("/logout")
+        }));
         app.input = "/login rayu-api".to_string();
         app.submit_input();
-        assert!(matches!(
-            app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
-            Some(crate::rayu_auth_ui::RayuAuthView::ApiKeyInput { .. })
-        ));
-        app.rayu_auth_panel = None;
+        assert!(app.display_messages.last().is_some_and(|m| {
+            m.role == "system" && m.content.contains("/logout")
+        }));
 
-        // /account inline picker shows ONLY Rayu actions (zero Claude/OpenAI rows).
-        app.open_account_picker(None);
-        let account_picker = app
-            .inline_interactive_state
-            .as_ref()
-            .expect("account picker should open");
-        assert!(!account_picker.entries.is_empty());
-        for entry in &account_picker.entries {
-            let lower = entry.name.to_ascii_lowercase();
-            assert!(
-                !lower.contains("claude") && !lower.contains("openai"),
-                "unexpected 3P entry in /account picker: {}",
-                entry.name
-            );
-        }
-
-        // Slash suggestions for /login and /account contain ONLY Rayu items, and /reset is hidden.
-        app.set_input_for_test("/login ");
-        let login_suggestions = app.command_suggestions();
-        assert!(
-            login_suggestions
-                .iter()
-                .any(|(cmd, _)| cmd == "/login rayu")
-        );
-        assert!(
-            login_suggestions
-                .iter()
-                .any(|(cmd, _)| cmd == "/login rayu-api")
-        );
-        assert!(
-            !login_suggestions
-                .iter()
-                .any(|(cmd, _)| cmd.contains("openai") || cmd.contains("claude"))
-        );
-
-        app.set_input_for_test("/account ");
-        let account_suggestions = app.command_suggestions();
-        assert!(
-            account_suggestions
-                .iter()
-                .any(|(cmd, _)| cmd == "/account rayu status")
-        );
-        assert!(
-            account_suggestions
-                .iter()
-                .any(|(cmd, _)| cmd == "/account rayu api-key")
-        );
-        assert!(
-            !account_suggestions
-                .iter()
-                .any(|(cmd, _)| cmd.contains("openai") || cmd.contains("claude"))
-        );
-
+        // /account, /accounts, /login, and /reset are absent from registered commands in Rayu-only mode.
         assert!(
             !super::state_ui_input_helpers::registered_command_entries()
-                .any(|(name, _)| name == "/reset")
+                .any(|(name, _)| matches!(name, "/reset" | "/login" | "/account" | "/accounts"))
         );
+
+        // Welcome screen never offers a `/login` button.
+        assert!(app.suggestion_prompts().is_empty());
 
         // /reset command itself is rejected in Rayu-only mode.
         app.input = "/reset".to_string();
@@ -1211,37 +1145,10 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
         let usage_cards = app.usage_cards(&[], false, 0, 0, false);
         assert_eq!(usage_cards.len(), 1);
         let usage_body = usage_cards[0].1.to_ascii_lowercase();
-        assert!(usage_body.contains("/login rayu"));
+        assert!(usage_body.contains("rayu"));
         assert!(!usage_body.contains("claude") && !usage_body.contains("openai"));
 
-        // Direct AccountCommand execution for 3P actions is blocked even if constructed programmatically.
-        super::auth_account_commands::execute_account_command_local(
-            &mut app,
-            super::auth_types::AccountCommand::Switch {
-                provider_id: "claude".to_string(),
-                label: "work".to_string(),
-            },
-        );
-        assert!(app.display_messages.last().is_some_and(|m| {
-            m.role == "error"
-                && m.content
-                    .contains(crate::rayu::other_providers_disabled_message())
-        }));
-        super::auth_account_commands::execute_account_command_local(
-            &mut app,
-            super::auth_types::AccountCommand::Remove {
-                provider_id: "openai".to_string(),
-                label: "work".to_string(),
-            },
-        );
-        assert!(app.display_messages.last().is_some_and(|m| {
-            m.role == "error"
-                && m.content
-                    .contains(crate::rayu::other_providers_disabled_message())
-        }));
-
-        // Typing `/login` in Rayu-only mode uses slash suggestions instead of
-        // popping open the legacy 3-column model picker preview table.
+        // Typing `/login` in Rayu-only mode does not open any legacy picker preview.
         app.inline_interactive_state = None;
         app.set_input_for_test("/login");
         app.sync_model_picker_preview_from_input();
@@ -1318,9 +1225,6 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
         app.onboarding_answer_login_openai(true);
         assert!(
             matches!(
-                app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
-                Some(crate::rayu_auth_ui::RayuAuthView::OAuthLogin { .. })
-            ) || matches!(
                 app.pending_login,
                 Some(
                     super::auth_types::PendingLogin::Rayu
@@ -1335,7 +1239,6 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
                 .as_ref()
                 .is_some_and(|(notice, _)| notice.contains("OpenAI"))
         );
-        app.rayu_auth_panel = None;
         app.pending_login = None;
 
         // `/usage openai` and `/auth doctor openai` are rejected in Rayu-only mode,
@@ -1401,7 +1304,6 @@ fn login_rayu_api_live_preview_enter_never_launches_browser_oauth() -> anyhow::R
 
         for alias in ["rayu-api", "rayu-key", "rayu-apikey", "api-key"] {
             app.pending_login = None;
-            app.rayu_auth_panel = None;
             app.inline_interactive_state = None;
             app.set_input_for_test(format!("/login {alias}"));
             app.sync_model_picker_preview_from_input();
@@ -1411,11 +1313,14 @@ fn login_rayu_api_live_preview_enter_never_launches_browser_oauth() -> anyhow::R
             );
             app.submit_input();
             assert!(
-                matches!(
-                    app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
-                    Some(crate::rayu_auth_ui::RayuAuthView::ApiKeyInput { .. })
-                ),
-                "submit_input for `/login {alias}` must open masked ApiKeyInput, never OAuth"
+                app.pending_login.is_none(),
+                "Rayu-only `/login {alias}` must not start browser OAuth"
+            );
+            assert!(
+                app.display_messages
+                    .last()
+                    .is_some_and(|m| m.role == "system" && m.content.contains("/logout")),
+                "submit_input for `/login {alias}` must guide user to /logout"
             );
         }
 
@@ -1458,14 +1363,14 @@ fn typing_login_rayu_api_during_onboarding_gate_is_not_hijacked() -> anyhow::Res
 }
 
 #[test]
-fn logout_rayu_api_and_mid_session_login_and_failure_highlight_work_cleanly() -> anyhow::Result<()>
-{
+fn logout_in_rayu_only_mode_clears_all_credentials_and_requests_first_launch_reauth()
+-> anyhow::Result<()> {
     with_temp_rayu_home(|| {
         let _rayu_dir = RayuConfigDirGuard::new();
         let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
         let mut app = crate::tui::app::tests::create_test_app();
 
-        // Seed both an OAuth session and a saved RAYU_API_KEY.
+        // Seed both a legacy session and a saved key, plus an ambient env var.
         crate::rayu::write_session(&crate::rayu::RayuSession {
             access_token: "session-jwt".into(),
             refresh_token: "session-rt".into(),
@@ -1479,69 +1384,26 @@ fn logout_rayu_api_and_mid_session_login_and_failure_highlight_work_cleanly() ->
             },
         })?;
         crate::rayu::save_api_key("rayu_sk_live_tui_logout_api_test")?;
+        let _env_key = GateEnvGuard::set(&[("RAYU_API_KEY", Some("rayu_sk_live_shell_env_key"))]);
         crate::auth::AuthStatus::invalidate_cache();
 
-        // `/logout ` suggestions include both `/logout rayu` and `/logout rayu-api`.
-        app.set_input_for_test("/logout ");
-        let logout_suggestions = app.command_suggestions();
-        assert!(
-            logout_suggestions
-                .iter()
-                .any(|(cmd, _)| cmd == "/logout rayu")
-        );
-        assert!(
-            logout_suggestions
-                .iter()
-                .any(|(cmd, _)| cmd == "/logout rayu-api")
-        );
-
-        // `/logout rayu-api` removes saved API key without error and preserves OAuth session.
-        app.set_input_for_test("/logout rayu-api");
-        app.submit_input();
-        assert!(!crate::rayu::has_saved_api_key());
-        assert!(crate::rayu::has_usable_session());
-        assert!(
-            app.display_messages.last().is_some_and(
-                |m| m.role == "system" && m.content.contains("Cleared the saved RAYU_API_KEY")
-            ),
-            "unexpected /logout rayu-api message: {:?}",
-            app.display_messages.last().map(|m| (&m.role, &m.content))
-        );
-
-        // Bare `/logout` opens the docked RayuAuthPanel Logout view; `/logout rayu`
-        // executes immediately, clears the OAuth session, and warns if shell env
-        // RAYU_API_KEY is still set.
-        app.rayu_auth_panel = None;
+        // Bare `/logout` clears OAuth session + saved key + in-process env key,
+        // sets `logout_reauth_requested` + `should_quit`, and carries shell env notice.
         app.set_input_for_test("/logout");
         app.submit_input();
-        assert!(matches!(
-            app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
-            Some(crate::rayu_auth_ui::RayuAuthView::Logout { .. })
-        ));
-        app.rayu_auth_panel = None;
-
-        let _env_key = GateEnvGuard::set(&[("RAYU_API_KEY", Some("rayu_sk_live_shell_env_key"))]);
-        app.set_input_for_test("/logout rayu");
-        app.submit_input();
         assert!(!crate::rayu::has_usable_session());
+        assert!(!crate::rayu::has_saved_api_key());
+        assert!(!crate::rayu::has_env_api_key());
+        assert!(app.logout_reauth_requested);
+        assert!(app.should_quit);
         assert!(
-            app.display_messages
-                .last()
-                .is_some_and(|m| m.content.contains("still set in your shell environment")),
-            "expected shell env warning on /logout rayu: {:?}",
-            app.display_messages.last().map(|m| &m.content)
+            app.logout_reauth_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("unset RAYU_API_KEY")),
+            "expected shell env reminder on logout_reauth_notice: {:?}",
+            app.logout_reauth_notice
         );
         drop(_env_key);
-
-        // Mid-session `/login` opens the docked RayuAuthPanel Choose view.
-        assert!(!app.display_messages.is_empty());
-        app.rayu_auth_panel = None;
-        app.show_interactive_login();
-        assert!(matches!(
-            app.rayu_auth_panel.as_ref().map(|p| &p.state.view),
-            Some(crate::rayu_auth_ui::RayuAuthView::Choose { .. })
-        ));
-        app.rayu_auth_panel = None;
 
         // API key failure while in the Rayu gate highlights Option 2 (API key),
         // not Option 1 (browser OAuth).

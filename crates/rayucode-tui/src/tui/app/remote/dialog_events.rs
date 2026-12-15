@@ -1,7 +1,32 @@
-//! Remote terminal-event routing for docked bottom dialogs (`model_access_dialog`
-//! and `rayu_auth_panel`).
+//! Terminal-event routing for docked bottom dialogs (`permission_dialog`,
+//! `question_dialog`, and `model_access_dialog`).
 
 use super::*;
+
+impl App {
+    pub(in crate::tui::app) fn has_bottom_panel_dialog(&self) -> bool {
+        self.permission_dialog.is_some()
+            || self.question_dialog.is_some()
+            || self.model_access_dialog.is_some()
+    }
+
+    pub(in crate::tui::app) fn handle_bottom_dialog_local_key(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) -> bool {
+        if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
+            return false;
+        }
+        if let Some(dialog) = &mut self.model_access_dialog {
+            if let Some(action) = dialog.handle_key(KeyEvent::new(code, modifiers)) {
+                self.apply_model_access_dialog_action_local(action);
+            }
+            return true;
+        }
+        false
+    }
+}
 
 pub(super) async fn try_handle_bottom_dialog_event(
     app: &mut App,
@@ -30,21 +55,5 @@ pub(super) async fn try_handle_bottom_dialog_event(
             _ => {}
         }
     }
-
-    match app.handle_rayu_auth_panel_remote_event(event) {
-        super::super::rayu_auth_panel::RemoteRayuPanelEvent::NotActive
-        | super::super::rayu_auth_panel::RemoteRayuPanelEvent::PassThrough => None,
-        super::super::rayu_auth_panel::RemoteRayuPanelEvent::ScrollHistory(delta) => {
-            if delta < 0 {
-                app.scroll_up((-delta) as usize);
-            } else {
-                app.scroll_down(delta as usize);
-            }
-            dispatch_compacted_history_load(app, remote).await;
-            Some(true)
-        }
-        super::super::rayu_auth_panel::RemoteRayuPanelEvent::Consumed { needs_redraw } => {
-            Some(needs_redraw)
-        }
-    }
+    None
 }
