@@ -99,6 +99,6 @@ export interface RayucodePlatformAdapter {
   openExternalUrl(url: string): Promise<void>;
   copyToClipboard(text: string): Promise<void>;
 
-  // Real-time event stream from Harness API v1.12
+  // Real-time event stream from Harness API v1.21
   subscribe(listener: (event: AnyApiEvent) => void): () => void;
 }

@@ -13,7 +13,7 @@ The terminal product (`rayu`) is the reference runtime and owns the multi-sessio
   2. **TUI Presentation** (`crates/rayucode-tui/`) — Ratatui rendering, input handling, `/model` picker, remote daemon client, markdown/mermaid rendering, per-turn `Credits:` footers.
   3. **Application & Agent Core** (`crates/rayucode-app-core/`) — Daemon server (`rayu serve`), streaming turn loop (`agent/turn_streaming_mpsc.rs`), tool execution, swarm coordination.
   4. **Foundation** (`crates/rayucode-base/`) — Providers (`provider/`), Rayu Auth (`rayu/`), session persistence (`session/`), config, usage/credits.
-  5. **Leaf & Harness Crates** — `rayucode-message-types` (including canonical `rayu_credits`), `rayucode-provider-rayu-runtime`, `rayucode-harness-api` (`v1.12`), `rayucode-harness-api-server` (`rayucode-harness-api-bridge`), `rayucode-sdk`.
+  5. **Leaf & Harness Crates** — `rayucode-message-types` (including canonical `rayu_credits`), `rayucode-provider-rayu-runtime`, `rayucode-harness-api` (`v1.21`), `rayucode-harness-api-server` (`rayu api-bridge` and standalone `rayucode-harness-api-bridge`), `rayucode-sdk`.
 
 See [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) for the detailed internal map.
 
@@ -21,7 +21,7 @@ See [`CODEBASE_MAP.md`](./CODEBASE_MAP.md) for the detailed internal map.
 
 ## Local Build, Install & Live Reload Workflow
 
-### Build and install both `rayu` and `rayucode-harness-api-bridge`
+### Build and install `rayu` (plus standalone `rayucode-harness-api-bridge`)
 
 ```bash
 cd /home/rayu/rayu/rayucode-v2
@@ -33,7 +33,7 @@ umask 022 && CARGO_NET_OFFLINE=true bash scripts/install_release.sh --fast
 umask 022 && CARGO_NET_OFFLINE=true bash scripts/install_release.sh
 ```
 
-This installs both `~/.local/bin/rayu` (plus `rayucode` alias) and `~/.local/bin/rayucode-harness-api-bridge` into `~/.rayu/builds/current/` and reloads any active background `rayu` daemon.
+This installs `~/.local/bin/rayu` (plus the `rayucode` alias, including `rayu api-bridge` / `rayu serve`) and `~/.local/bin/rayucode-harness-api-bridge` into `~/.rayu/builds/current/` and reloads any active background `rayu` daemon.
 
 See also [`how-to-run.md`](../how-to-run.md).
 
@@ -79,6 +79,6 @@ Never mutate your real `~/.rayu/` directory when testing: run with a temporary `
 ```bash
 SANDBOX="$(mktemp -d)"
 HOME="$SANDBOX/home" XDG_RUNTIME_DIR="$SANDBOX/run" \
-  rayu --no-selfdev --provider rayu run --json "Reply with exactly: OK"
+  rayu --no-update --no-selfdev run --json "Reply with exactly: OK"
 rm -rf "$SANDBOX"
 ```

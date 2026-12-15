@@ -14,9 +14,12 @@ release pipeline.
 | RayuCode Desktop | `Choeng-Rayu/rayucode-app` (`src/`, `electron/`, Electron + React 19) | Stages the `rayu` binary at build time, talks to `rayu api-bridge` | `@rayu-dev/rayucode-sdk`, `@rayu-dev/rayucode-session-core`, `@rayu-dev/rayucode-ui` |
 | RayuCode for VS Code | `Choeng-Rayu/rayucode-app` (`vscode/`) | Downloads and auto-updates the verified `rayu` binary from this repo's GitHub Releases | Same three TS packages |
 
-Desktop and VS Code pin an engine release in `rayucode-app/engine.json`
-(`version`, plus `sdk/typescript`, `packages/session-core`, `packages/ui`).
-That pin usually lags `main`, so at any moment users run mixed versions:
+Desktop and VS Code configure their engine source in `rayucode-app/engine.json`
+(currently tracking `"version": "latest"` with `bundledVersion` stamped in
+release CI, or a pinned release via `pnpm engine:latest --pin`, plus
+`sdk/typescript`, `packages/session-core`, and `packages/ui`). Clients and
+CLI binaries can be at different versions, so at any moment users run mixed
+versions:
 
 - a new daemon with an older Desktop or VS Code client,
 - an older daemon (already running, or auto-update pending) with a newer client,
@@ -32,7 +35,7 @@ As of protocol **1.21** (`API_VERSION_MINOR = 21`), CLI/TUI, RayuCode Desktop, a
 | --- | --- |
 | Rayu account sign-in file (`rayu-auth.json`, `auth/desktop.json`, `auth/vscode.json`) | Single versioned binary store (`~/.rayu/builds/versions/<ver>/rayu` on Unix; `%LOCALAPPDATA%\rayu\builds\versions\<ver>\rayu.exe` on Windows; `$RAYU_HOME/builds` when set) under one cross-language `install.lock` |
 | Backend sign-in row (`client_auth_sessions`), per-product refresh lock, and isolated model/entitlement/usage caches | Single local daemon (`rayu serve` at `base_runtime_dir()/rayu.sock`) and single Harness API bridge (`rayu api-bridge` at `base_runtime_dir()/rayu-api.sock`) |
-| `x-rayu-client` header (`cli`, `studio`, `rayucode`) and active-product session badges (`SessionInfo.active_products`) | Sessions (attached simultaneously by multiple UIs with live `PeerUserMessage` + stream mirroring), skills, MCP servers, `config.toml`, memory, provider credentials, and shared Rayu API key |
+| `x-rayu-client` header (`cli`, `desktop`, `vscode`, plus Rust wire IDs `studio`, `rayucode`) and active-product session badges (`SessionInfo.active_products`) | Sessions (attached simultaneously by multiple UIs with live `PeerUserMessage` + stream mirroring), skills, MCP servers, `config.toml`, memory, provider credentials, and shared Rayu API key |
 
 - **Connection recovery**: A successful Harness API handshake requires the native daemon. If the API listener survives a daemon exit, the Desktop and VS Code launcher starts the daemon through the same `rayu api-bridge` entry point and reuses the listening bridge. On Linux, a GUI without `XDG_RUNTIME_DIR` can discover the current user's private `/run/user/<uid>`. Claude Code and Claude Desktop use HTTP listeners in the shared daemon. Those listeners keep it available between requests, and active forwarded responses defer packaged runtime upgrades.
 - **Per-connection product identity**: Clients connect to `sharedApiSocketPath()` (`base_runtime_dir()/rayu-api.sock`) and declare `Hello.product` (`"cli"`, `"desktop"`, or `"vscode"`). The shared bridge validates `Hello.product` strictly, echoes `product_isolation`, `product:<id>`, `shared_daemon_v1`, `multi_product_sessions`, and (on local listeners only, omitted on `--stdio`) `upgrade_runtime_v1`, and tags daemon requests with `client_product`.
@@ -54,8 +57,9 @@ As of protocol **1.21** (`API_VERSION_MINOR = 21`), CLI/TUI, RayuCode Desktop, a
 | Daemon protocol | `crates/rayucode-protocol` | CLI/TUI clients of the daemon, bridge |
 | Rust SDK | `crates/rayucode-sdk` | Rust clients |
 | TS SDK | `sdk/typescript` (`@rayu-dev/rayucode-sdk`, plus the `/browser` subpath with no Node builtins) | Desktop, VS Code extension host and webviews |
-| Session reducer | `packages/session-core` | Desktop, VS Code |
-| Shared UI | `packages/ui` (rules in `DESIGN.md`, baseline in `prototype/`) | Desktop, VS Code |
+| Session reducer | `packages/session-core` (`@rayu-dev/rayucode-session-core`) | Desktop, VS Code |
+| Shared UI | `packages/ui` (`@rayu-dev/rayucode-ui`, rules in `DESIGN.md`, baseline in `prototype/`) | Shared React UI components, theme tokens, adapters |
+| ACP client | `packages/acp-client` (`@rayu-dev/rayucode-acp-client`) | External ACP IDEs & Node tooling (`rayu acp`) |
 | CLI flags and subcommands spawned by clients (`rayu api-bridge`, `rayu serve`, `--socket`, ...) | `src/cli` | Desktop, VS Code launchers |
 | Release artifacts | `.github/workflows/release.yml` (6 OS/arch binaries + `SHA256SUMS`, `engine-released` dispatch) | Desktop packaging, VS Code downloader, installers |
 | Rayu service calls | `crates/rayucode-base/src/rayu/*`, `crates/rayucode-provider-rayu-runtime` | All three products (login, credits, models) |
@@ -73,7 +77,8 @@ As of protocol **1.21** (`API_VERSION_MINOR = 21`), CLI/TUI, RayuCode Desktop, a
 4. Update the schema snapshot and capability coverage tests
    (`crates/rayucode-harness-api/src/harness_api_tests/`) in the same change.
 5. If the TS packages change, update `sdk/typescript`, `packages/session-core`,
-   and `packages/ui` together and keep `npm run check:ts` green.
+   `packages/ui`, and `packages/acp-client` together and run each package's
+   `pnpm --dir <pkg> check` (`typecheck`, `test`, `build`).
 6. Keep CLI flags the clients spawn stable. Add new flags; deprecate old ones
    without removing them.
 7. Do not add Desktop or VS Code UI code here. Ship engine and package changes
@@ -85,7 +90,7 @@ As of protocol **1.21** (`API_VERSION_MINOR = 21`), CLI/TUI, RayuCode Desktop, a
 
 These services live in separate repositories that are not part of this
 checkout. This section covers only the contract the engine depends on. For
-the full service map and the Web Bridge relay, see `rayu-web/AGENTS.md`.
+`rayu-web` (including Option A doc sync from [`Rayu-Code/RayuCode-Docs`](https://github.com/Rayu-Code/RayuCode-Docs) published at [`https://rayucode.com/docs`](https://rayucode.com/docs)), see [`PRODUCT_WEB_DEV.md`](./PRODUCT_WEB_DEV.md) and `rayu-web/AGENTS.md`.
 
 | Service | Role | Engine base URL (default) | Override |
 | --- | --- | --- | --- |
@@ -116,7 +121,7 @@ Rules for service code:
   `RAYU_API_KEY`) are sent only to validated base URLs: https to any host,
   plain http only to loopback, and no embedded userinfo. An invalid override
   falls back to the production default. Keep this guarantee.
-- Every request sends `x-rayu-client` derived from the active connection's product identity (`Hello.product` / `client_product` in the v1.21+ shared daemon, or `RAYU_CLIENT_PRODUCT` / `RAYU_PRODUCT` fallback: `cli`, `rayucode`, `studio`, `api`). The backend and gateway use it for attribution.
+- Every request sends `x-rayu-client` derived from the active connection's product identity: Rust sends `cli`, `studio` (Desktop), `rayucode` (VS Code), or `api` (`RAYU_CLIENT_PRODUCT=api`), while `rayucode-app` TypeScript auth/notification clients (`electron/auth-bridge.ts`, `vscode/host/auth/rayuHostAuthManager.ts`) send `"desktop"` and `"vscode"` directly (accepted by current gateways). The backend and gateway use this header for attribution.
 - The model catalog comes from the services. Follow "Provider model discovery"
   in `AGENTS.md`: cache, force-refresh, keep the last good catalog, and keep
   the gateway's `display_order`.
@@ -131,7 +136,7 @@ Rules for service code:
 | You touched | Run in `rayucode-v2` |
 | --- | --- |
 | `crates/rayucode-harness-api*`, `crates/rayucode-protocol`, `crates/rayucode-sdk` | `cargo test -p rayucode-harness-api -p rayucode-harness-api-server` |
-| `sdk/typescript`, `packages/*` | `npm run typecheck:ts && npm run check:ts` |
+| `sdk/typescript`, `packages/*` | `pnpm --dir sdk/typescript check && pnpm --dir packages/session-core check && pnpm --dir packages/ui check && pnpm --dir packages/acp-client check` |
 | `crates/rayucode-base/src/rayu/*`, `crates/rayucode-provider-rayu-runtime` | `cargo test -p rayucode-provider-rayu-runtime` and `cargo test -p rayucode-base --lib rayu::` |
 | `src/cli` flags or subcommands | `cargo test -p rayucode --lib cli::` and smoke-test `rayu api-bridge --help` |
 | `.github/workflows/release.yml`, `packaging/` | Keep all 6 targets, the `SHA256SUMS` step and the `engine-released` dispatch. Check with a preview release (`preview.yml`, see `RELEASING.md`) |

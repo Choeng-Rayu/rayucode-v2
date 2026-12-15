@@ -1,12 +1,69 @@
-# How to Compile and Run `rayucode-v2`
+# How to Compile, Run, and Develop `rayucode-v2`
 
 ```bash
 cd /home/rayu/rayu/rayucode-v2
 ```
 
-## 1. Build & Install (Recommended)
+> **Product Scope:** `rayucode-v2` holds the shared Rust engine (`rayu`, CLI/TUI, `rayu serve` daemon, `rayu api-bridge`, `rayu acp`) and the shared TypeScript packages (`sdk/typescript`, `packages/*`). **RayuCode Desktop** and **RayuCode for VS Code** live in [`Choeng-Rayu/rayucode-app`](https://github.com/Choeng-Rayu/rayucode-app). End-user guides live at **[rayucode.com/docs](https://rayucode.com/docs)** ([`Rayu-Code/RayuCode-Docs`](https://github.com/Rayu-Code/RayuCode-Docs)).
 
-Fast release build (updates `~/.local/bin/rayu`, `rayucode`, and `rayucode-harness-api-bridge`, and reloads any running `rayu` daemon):
+---
+
+## 0. Quick Start (Users & Engine Developers)
+
+### Install or Uninstall Prebuilt Releases
+
+```bash
+# Install latest release (Linux & macOS) -> ~/.rayu/builds/versions/<ver>/rayu + ~/.local/bin/rayu
+curl -fsSL https://rayucode.com/install | bash
+
+# Update channels (or switch back to stable from preview)
+rayu update
+rayu update --channel preview
+rayu update --channel stable
+# Note: config.toml update_channel = "main" falls back to checking stable on public release builds.
+
+# Uninstall local managed install
+bash scripts/uninstall.sh
+```
+
+### Authenticate (`Rayu`-Only Production Builds)
+
+Production `rayucode-v2` builds are unconditionally **Rayu-only** (third-party provider runtimes are disconnected in `crates/un-use-provider/`).
+
+```bash
+# Recommended: browser loopback OAuth -> ~/.rayu/rayu-auth.json (CLI)
+rayu login --provider rayu
+
+# Or API key -> persisted in ~/.config/rayucode/rayu.env or passed via env:
+export RAYU_API_KEY=rayu_sk_live_...
+```
+
+### Key CLI Subcommands & Flags
+
+- `rayu` — Launch the interactive Ratatui TUI (auto-starts shared `rayu serve` daemon at `$XDG_RUNTIME_DIR/rayu.sock` / `/run/user/$UID/rayu.sock`)
+- `rayu run [--json|--ndjson] "<prompt>"` — Headless one-shot turn (`tool_profile=coding`)
+- `rayu serve [--server-name NAME] [--product cli|vscode|desktop]` — Persistent background daemon
+- `rayu api-bridge [--api-socket PATH | --stdio] [--product ...]` — Harness API `v1.21` NDJSON bridge (`rayu-api.sock`) for Desktop, VS Code, and SDKs
+- `rayu acp [--profile ...] [--product ...]` — Agent Client Protocol server for external editors
+- `rayu self-dev [--build]` — Enter/build canary self-development session
+- `rayu update [--channel preview|stable]` — Self-update binary
+- `rayu server <start|promote|reload|stop --force>` — Lifecycle management for the shared daemon
+- `rayu mcp <list|test|login|logout>`, `rayu skills <list|install|enable|disable>` — Manage MCP servers & Agent Skills
+- `rayu cloud <move|return|where|replace|env|sessions>`, `rayu ambient <status|log|trigger|stop>`, `rayu pair` — Cloud handoff, background ambient mode, and mobile/web pairing
+- `rayu --claude-code [-- <args>]` / `rayu --claude-app` / `rayu --claude-app-restore` — Route Claude Code or Claude Desktop through the local Rayu bridge
+- `rayu --ssh <HOST>` — Attach local TUI to a remote `rayu serve` daemon over SSH
+
+### Essential TUI Controls & Slash Commands
+
+- **Modes (`Shift+Tab`):** Cycles `FullManage -> Plan -> Default -> AcceptEdits -> Orchestrator -> FullManage`.
+- **Multi-agent & Swarm:** `/swarm` was removed in favor of **`Orchestrator` mode (`Shift+Tab`)**, **`/activity` (`Alt+N`)**, `/bg`, `/agents`, `/swarm-prompt`, and the model's `swarm` tool.
+- **Core Slash Commands:** `/plan`, `/improve`, `/refactor`, `/overnight`, `/changes` (`Alt+R`), `/keep`, `/undo`, `/redo`, `/model`, `/effort`, `/fast`, `/skills`, `/workspace`, `/resume`, `/back` (`Alt+B`), `/activity` (`Alt+N`).
+
+---
+
+## 1. Build & Install from Source (Recommended for Engine Dev)
+
+Fast release build (builds and installs `~/.local/bin/rayu`, `rayucode`, and standalone `rayucode-harness-api-bridge` via `scripts/install_release.sh`, updates `stable` and `current` channel symlinks, and reloads any running `rayu` daemon; public releases and clients use the unified `rayu api-bridge` subcommand inside `rayu`):
 
 ```bash
 umask 022 && bash scripts/install_release.sh --fast
@@ -33,13 +90,11 @@ it yourself.
 | `RAYU_FALLBACK_MODEL` | compile-time default | rebuild; or export it / put it in `~/.config/rayucode/rayu.env` (no rebuild) |
 | `RAYU_API_URL`, `RAYU_GATEWAY_URL`, `RAYU_WEB_URL` | process env only | source it before launching, then restart the daemon |
 | `RAYU_TELEMETRY`, `RAYU_NO_TELEMETRY`, `RAYU_NO_AUTO_UPDATE`, `RAYU_API_KEY` | process env only | same: export before launching |
-| `RAYU_COMMIT_EMAIL`, `RAYU_STUDIO_URL`, `RAYU_GITHUB_*` | nothing in this repo reads them | editing them changes nothing |
 
-The current file also sets `RAYU_API_URL`, `RAYU_GATEWAY_URL`, and
-`RAYU_WEB_URL` to `http://localhost:...`, which is a local-backend override.
-`http` is only accepted for loopback hosts; anything else silently falls back
-to the production `https://` default rather than sending a token to an
-untrusted origin.
+If `.env` sets `RAYU_API_URL`, `RAYU_GATEWAY_URL`, and `RAYU_WEB_URL` to
+`http://localhost:...`, that is a local-backend override. `http` is only accepted
+for loopback hosts; anything else silently falls back to the production `https://`
+default rather than sending a token to an untrusted origin.
 
 ### 2.1 Compile-time default (`RAYU_FALLBACK_MODEL`)
 
@@ -75,7 +130,8 @@ does. That is why a rebuild only ever reflects the file as it stood when the
 compile started.
 
 `rayucode-v2` builds are unconditionally Rayu-only (Rayu Account OAuth or
-`RAYU_API_KEY`); archived third-party provider crates are not compiled in.
+`RAYU_API_KEY`); archived third-party provider crates in `crates/un-use-provider/`
+are not compiled in.
 
 ### 2.2 Runtime keys (endpoints, auth gate, telemetry)
 
@@ -182,8 +238,9 @@ crate that did not change, so pick the smallest target that covers your edit.
 | Server, agent loop, tools | `cargo check -p rayucode-app-core` | Rebuilds `rayucode-base` only if it changed |
 | Providers, auth, config, sessions | `cargo check -p rayucode-base` | Everything above it is then stale, so check again after |
 | CLI args / dispatch (`src/cli/`) | `cargo check -p rayucode --bin rayu` | Root crate only |
-| One provider | `cargo check -p rayucode-provider-anthropic-runtime` | Same for `-openai-runtime`, `-gemini-runtime`, `-rayu-runtime`, ... |
-| Shared React UI / TS SDK | `npm run typecheck:ts` | No Rust build at all |
+| Hosted Rayu provider / metadata | `cargo check -p rayucode-provider-rayu-runtime` | Swap in `-core`, `-doctor`, `-env`, `-metadata` |
+| Harness API & bridge (`v1.21`) | `cargo check -p rayucode-harness-api -p rayucode-harness-api-server` | Protocol + NDJSON bridge |
+| Shared TS SDK / session-core / UI / ACP | `pnpm --dir sdk/typescript run typecheck` | Swap in `packages/session-core`, `packages/ui`, `packages/acp-client` (or use `npm --prefix <pkg> run typecheck`) |
 | Docs only | nothing | Skip the build |
 
 `cargo check` runs the compiler front-end and skips codegen plus linking, so it
@@ -196,7 +253,7 @@ one real build at the end.
 # Typecheck only, no binary, no link
 cargo check -p rayucode-tui --lib
 
-# Skip pdf + bedrock (drops a large dependency stack) during iteration
+# Skip default features (pdf + bedrock no-op) during iteration
 cargo check -p rayucode-tui --lib --no-default-features
 
 # Lint a single crate without re-linting its dependencies
@@ -244,7 +301,7 @@ The release profile directories are `target/release` (fast) and
 `RAYU_DEV_FEATURE_PROFILE`:
 
 ```bash
-RAYU_DEV_FEATURE_PROFILE=minimal scripts/test_fast.sh   # no pdf/embeddings/bedrock
+RAYU_DEV_FEATURE_PROFILE=minimal scripts/test_fast.sh   # no default features (skips pdf/bedrock)
 RAYU_DEV_FEATURE_PROFILE=pdf       scripts/dev_cargo.sh check -p rayucode-tui
 RAYU_DEV_FEATURE_PROFILE=full      scripts/dev_cargo.sh build --profile selfdev -p rayucode --bin rayu
 ```
@@ -252,15 +309,19 @@ RAYU_DEV_FEATURE_PROFILE=full      scripts/dev_cargo.sh build --profile selfdev 
 Keep the same value between runs. Switching feature sets invalidates the
 incremental cache for every crate whose features changed.
 
-### 4.5 Front end only (Web / VS Code)
+### 4.5 Shared TypeScript Packages (Desktop, VS Code & Web)
+
+There is no root `package.json`; run scripts directly per workspace package (`sdk/typescript`, `packages/session-core`, `packages/ui`, `packages/acp-client`):
 
 ```bash
-npm install              # once
-npm run typecheck:ts     # typecheck SDK + shared UI, no output emitted
-npm run build:sdk        # @rayu-dev/rayucode-sdk -> sdk/typescript/dist
-npm run build:ui         # @rayu-dev/rayucode-ui  -> packages/ui/dist
-npm run check:ts         # typecheck + unit tests for both
+# Typecheck + test + build every TS package (use `pnpm --dir <pkg>` or `npm --prefix <pkg>`)
+pnpm --dir sdk/typescript run check
+pnpm --dir packages/session-core run check
+pnpm --dir packages/ui run check
+pnpm --dir packages/acp-client run check
 ```
+
+> If `pnpm` / Corepack cache is not populated locally, replace `pnpm --dir <pkg>` with `npm --prefix <pkg>` (using the already-installed dependencies).
 
 ## 5. Run
 
@@ -282,7 +343,13 @@ rayu login --provider rayu
 RAYU_API_KEY=rayu_sk_live_... rayu
 ```
 
-## 6. Useful Commands
+### Running Local Desktop & VS Code Against a Local `rayu` Engine Build
+
+1. Build `rayu` locally (for example `scripts/dev_cargo.sh build --profile selfdev -p rayucode --bin rayu`).
+2. In sibling [`../rayucode-app`](https://github.com/Choeng-Rayu/rayucode-app), unpackaged Electron Desktop and VS Code dev hosts automatically pick up `../rayucode-v2/target/{selfdev,release,debug}/rayu`, or you can pin an exact binary via `RAYU_BINARY=/abs/path/to/rayu`.
+3. Both Desktop and VS Code connect via the shared v1.21 `rayu api-bridge` at `base_runtime_dir()/rayu-api.sock` (`$XDG_RUNTIME_DIR/rayu-api.sock`) while keeping product sign-ins isolated (`~/.rayu/auth/desktop.json`, `~/.rayu/auth/vscode.json`).
+
+## 6. Useful Verification Commands
 
 ```bash
 # Check installed version
@@ -291,26 +358,27 @@ rayu --version
 # Reload running shared server onto the newest installed build
 rayu server reload
 
-# Run quick offline unit tests
+# Run quick offline Rust tests
 cargo test --offline -p rayucode-message-types -- rayu_credits
 cargo test --offline -p rayucode-provider-rayu-runtime
 cargo test --offline -p rayucode-harness-api
 
-# Build & test shared TypeScript SDK + shared React UI
-npm install
-npm run check:ts
+# Verify engine contract hook tests
+bash scripts/hooks/test_engine_contract_check.sh
+
+# Build & test all four shared TypeScript packages
+npm --prefix sdk/typescript run check
+npm --prefix packages/session-core run check
+npm --prefix packages/ui run check
+npm --prefix packages/acp-client run check
 ```
 
 ## 7. Multi-Product Developer Docs
 
-- Overview & Architecture: [docs/MULTI_PRODUCT_ARCHITECTURE.md](docs/MULTI_PRODUCT_ARCHITECTURE.md)
-- Shared Packages (`rayucode-sdk`, `@rayu-dev/rayucode-sdk`, `@rayu-dev/rayucode-ui`): [docs/SHARED_PACKAGES_DEV.md](docs/SHARED_PACKAGES_DEV.md)
+- Overview & Contract: [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md), [docs/MULTI_PRODUCT_ARCHITECTURE.md](docs/MULTI_PRODUCT_ARCHITECTURE.md)
+- Shared Packages (`rayucode-sdk`, `@rayu-dev/rayucode-sdk`, `@rayu-dev/rayucode-session-core`, `@rayu-dev/rayucode-ui`, `@rayu-dev/rayucode-acp-client`): [docs/SHARED_PACKAGES_DEV.md](docs/SHARED_PACKAGES_DEV.md)
 - CLI & TUI (Ratatui): [docs/PRODUCT_CLI_DEV.md](docs/PRODUCT_CLI_DEV.md)
-- Desktop App (Slint + Rust): [docs/PRODUCT_DESKTOP_DEV.md](docs/PRODUCT_DESKTOP_DEV.md)
-- VS Code Extension: [docs/PRODUCT_VSCODE_DEV.md](docs/PRODUCT_VSCODE_DEV.md)
+- Desktop App (Electron + React 19 in `Choeng-Rayu/rayucode-app`): [docs/PRODUCT_DESKTOP_DEV.md](docs/PRODUCT_DESKTOP_DEV.md)
+- VS Code Extension (`Choeng-Rayu/rayucode-app/vscode`): [docs/PRODUCT_VSCODE_DEV.md](docs/PRODUCT_VSCODE_DEV.md)
 - RayuCode Web (Next.js): [docs/PRODUCT_WEB_DEV.md](docs/PRODUCT_WEB_DEV.md)
-
-
-
-
-desktop/scripts/dev.sh
+- Public User Docs (`Rayu-Code/RayuCode-Docs`): [https://rayucode.com/docs](https://rayucode.com/docs)

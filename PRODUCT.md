@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-Existing Rust CLI/TUI codebase (`rayucode-v2`) with a TypeScript/React workspace (SDK, shared UI, VS Code extension). The desktop UI prototype in `prototype/` is pinned by the user's brief: pure HTML5 + modular variable-driven CSS, minimal vanilla JS strictly for the dark/light theme switcher and basic tab/collapsible states.
+Existing Rust CLI/TUI engine and shared TypeScript packages (`sdk/typescript`, `packages/session-core`, `packages/ui`, `packages/acp-client`) in `Choeng-Rayu/rayucode-v2`. **RayuCode Desktop** (Electron + React 19) and **RayuCode for VS Code** live in [`Choeng-Rayu/rayucode-app`](https://github.com/Choeng-Rayu/rayucode-app). The frozen desktop HTML/CSS visual golden baseline in `prototype/` uses pure HTML5 + modular CSS variables with minimal vanilla JS strictly for dark/light theme switching and basic tab/collapsible states.
 
 ## Users
 
@@ -16,7 +16,7 @@ Developers who run RayuCode as their AI coding agent. The desktop prototype targ
 
 ## Product Purpose
 
-RayuCode is a high-performance AI coding agent: "Run dozens of agents in parallel without melting your machine. More agents, less RAM, no lag." The desktop prototype architects the premium desktop workspace experience before production application logic is built. Success for the prototype: it looks and clicks like a shipping desktop app for rayucode.com.
+RayuCode is a high-performance AI coding agent: "Run dozens of agents in parallel without melting your machine. More agents, less RAM, no lag." The frozen desktop prototype in `prototype/` defines the visual design baseline implemented by RayuCode Desktop (`Choeng-Rayu/rayucode-app`) for `rayucode.com`.
 
 ## Positioning
 
@@ -24,7 +24,7 @@ Parallel-agent throughput at low resource cost (Rust core), sold with a hosted p
 
 ## Operating Context
 
-Desktop window usage at developer-desk sizes, long sessions, both dark and light environments; dark theme is the default per the brief. The product family: CLI + VS Code extension (this repo), rayu-backend + rayu-gateway-rust (billing/AI routing), rayu-web (site/dashboard), Rayu Studio (separate). Desktop inspiration references live in `../desktop-inspration/` (Antigravity, Claude, Devin, Qoder, Codex screenshots): they set the craft bar and workflow ergonomics, not the identity.
+Desktop window usage at developer-desk sizes, long sessions, both dark and light environments; dark theme is the default per the brief. The product family: **CLI/TUI + Rust engine + shared TS packages** (`Choeng-Rayu/rayucode-v2`), **RayuCode Desktop + RayuCode for VS Code** (`Choeng-Rayu/rayucode-app`), **`rayu-backend` + `rayu-gateway-rust`** (accounts/billing/AI routing), **`rayu-web`** (`rayucode.com`), and **`RayuCode-Docs`** ([`Rayu-Code/RayuCode-Docs`](https://github.com/Rayu-Code/RayuCode-Docs)). Desktop inspiration references live outside this repository: they set the craft bar and workflow ergonomics, not the identity.
 
 ## Capabilities and Constraints
 
@@ -47,9 +47,8 @@ Pinned by the user's brief (binding):
 ## Evidence on Hand
 
 - Real brand mark: `assets/brand/rayucode-mark.png`.
-- Reference screenshots: `../desktop-inspration/{atigravity,claude,devin,qoder,codex}.png`.
-- Real product facts: README (installation commands, release badges), AGENTS.md (service map, TUI conventions).
-- No real desktop screenshots, testimonials, or benchmarks exist; all session/diff/terminal content in the prototype is synthetic demonstration data and must not be presented as real usage.
+- Real product facts: `README.md` (installation commands, release badges), `AGENTS.md` (repo split, service map, TUI conventions).
+- Session/diff/terminal data rendered inside the frozen `prototype/` mock pages is synthetic demonstration data; live client implementations live in `Choeng-Rayu/rayucode-app` (`Desktop` and `VS Code`) and `rayucode-v2` (`CLI/TUI`).
 
 ## Product Principles
 

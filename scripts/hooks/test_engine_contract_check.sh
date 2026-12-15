@@ -30,7 +30,7 @@ expect_contains "protocol edit names products" "$out" "RayuCode Desktop and Rayu
 expect_contains "protocol edit lists checks" "$out" "cargo test -p rayucode-harness-api"
 
 out=$(run_hook write "sdk/typescript/src/protocol.ts")
-expect_contains "relative TS path resolved via cwd" "$out" "npm run check:ts"
+expect_contains "relative TS path resolved via cwd" "$out" "pnpm --dir sdk/typescript run check"
 
 out=$(run_hook apply_patch "$repo/crates/rayucode-base/src/rayu/api.rs")
 expect_contains "service edit names gateway" "$out" "rayu-gateway-rust"

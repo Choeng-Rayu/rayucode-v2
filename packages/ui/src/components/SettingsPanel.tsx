@@ -1,5 +1,9 @@
 import { useState, type ReactNode } from "react";
-import type { ModelRouteInfo } from "@rayu-dev/rayucode-sdk/browser";
+import {
+  API_VERSION_MAJOR,
+  API_VERSION_MINOR,
+  type ModelRouteInfo,
+} from "@rayu-dev/rayucode-sdk/browser";
 import type { RayucodePlatformKind, SettingsAccountSummary } from "../adapter/types.js";
 
 export type SettingsTabId = "general" | "account" | "models" | "about";
@@ -178,7 +182,7 @@ export function SettingsPanel({
       {tab === "about" ? (
         <div style={{ color: "var(--rc-muted)" }}>
           RayuCode Shared UI ({platform === "vscode" ? "VS Code Extension" : "Web"}) · Harness API
-          v1.12
+          {`v${API_VERSION_MAJOR}.${API_VERSION_MINOR}`}
         </div>
       ) : null}
     </section>

@@ -1,6 +1,6 @@
 # `@rayu-dev/rayucode-ui`
 
-Shared React 18/19 + TypeScript component library, Harness API `v1.12` state engine, sanitized Markdown/code renderer, diff viewer, and dual theme token system powering **RayuCode Web (Next.js)** and **RayuCode VS Code Extension**.
+Shared React 18/19 + TypeScript component library, Harness API `v1.21` state engine, sanitized Markdown/code renderer, diff viewer, and dual theme token system powering **RayuCode Web (Next.js)**, **RayuCode Desktop**, and **RayuCode for VS Code**.
 
 ## Exports
 
@@ -17,7 +17,8 @@ Shared React 18/19 + TypeScript component library, Harness API `v1.12` state eng
 ## Commands
 
 ```bash
-npm --workspace @rayu-dev/rayucode-ui run check
+pnpm --dir packages/ui run check
+# or: npm --prefix packages/ui run check
 ```
 
 See [Shared Packages Developer Guide](../../docs/SHARED_PACKAGES_DEV.md) for architecture and extension rules.

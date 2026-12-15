@@ -2,6 +2,8 @@
 
 > **Status:** Design
 > **Updated:** 2026-02-08
+>
+> **Shipped CLI Note:** This document is a **design draft**. The `rayu safety` subcommand (`review`, `list`, `approve`, `deny`, `log`) does **not** exist in the shipped CLI (`src/cli/args.rs`). Currently shipped CLI commands for permissions and ambient mode are **`rayu permissions`** and **`rayu ambient <status|log|trigger|stop>`** (alongside interactive permission prompts in TUI, Desktop, and VS Code).
 
 A human-in-the-loop safety layer for unmonitored agent operations. Designed as an independent subsystem that any rayu feature can integrate with. Currently the only consumer is ambient mode, but the system is intentionally decoupled so it can be reused for future features.
 
@@ -414,9 +416,10 @@ A review panel showing pending requests:
 ╰───────────────────────────────────────────────╯
 ```
 
-**2. CLI**
+**2. CLI (Planned in this design draft — not yet shipped; see `rayu permissions` and `rayu ambient` for shipped commands)**
 
 ```bash
+# Design-draft commands (not implemented in src/cli/args.rs):
 rayu safety review           # Interactive review of pending requests
 rayu safety list             # List all pending requests
 rayu safety approve <id>     # Approve a specific request

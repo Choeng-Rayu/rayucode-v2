@@ -1,10 +1,11 @@
 //! Harness API bridge: exposes the stable versioned harness API on its own
 //! Unix socket and translates to the internal (legacy) rayu protocol.
 //!
-//! Architecture (milestone 2 of docs/HARNESS_API_AND_DESKTOP_REWRITE.md):
-//! - Listens on `~/.rayu/rayu-api.sock` (or `RAYU_API_SOCKET`).
-//! - For each API client, dials the legacy daemon socket (`RAYU_SOCKET` or
-//!   `~/.rayu/rayu.sock`) and speaks `subscribe`/`message`/... on its
+//! Architecture (see `docs/ECOSYSTEM.md` and `docs/MULTI_PRODUCT_ARCHITECTURE.md`):
+//! - Listens on `base_runtime_dir()/rayu-api.sock` (`$XDG_RUNTIME_DIR/rayu-api.sock`,
+//!   or `RAYU_API_SOCKET`).
+//! - For each API client, dials the daemon socket (`RAYU_SOCKET` or
+//!   `base_runtime_dir()/rayu.sock`) and speaks `subscribe`/`message`/... on its
 //!   behalf.
 //! - Translation is JSON-to-JSON so this crate does not depend on the heavy
 //!   internal protocol types and cannot be broken by additive internal

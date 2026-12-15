@@ -18,10 +18,7 @@ Enable `nix-command` and `flakes` in your Nix configuration, or use:
 nix --extra-experimental-features 'nix-command flakes' develop
 ```
 
-Inside the shell, use the normal development workflow. If you have `justrust`
-installed, use `justrust check` and `justrust test`. The shell does not install
-justrust or configure its hosted service. The Nix-provided Cargo also works for
-contributors without justrust. Leave the shell with `exit`.
+Inside the shell, use standard Cargo (`cargo check`, `cargo test`, `cargo clippy`, `cargo fmt`), matching GitHub Actions CI (`RAYU_USE_PLAIN_CARGO=1` with `dtolnay/rust-toolchain@stable`). Optional wrappers like `justrust` remain supported if installed locally, and leaving the shell works with `exit`.
 
 `flake.lock` pins nixpkgs, including the Rust toolchain and native libraries.
 `Cargo.lock` still pins Rust crates. The shell does not replace your rustup
@@ -36,8 +33,8 @@ nix flake update
 nix flake check --all-systems
 nix develop --command rustc --version
 nix develop --command pkg-config --modversion openssl
-nix develop --command justrust check
-# Without justrust: nix develop --command cargo check
+nix develop --command cargo check
+nix develop --command cargo test -p rayucode-message-types
 ```
 
 Review and commit the resulting `flake.lock` change. Add new native build

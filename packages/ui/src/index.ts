@@ -1,7 +1,7 @@
 /**
  * `@rayu-dev/rayucode-ui` — Shared React/TypeScript UI component system,
- * Harness API v1.12 state engine, sanitized Markdown/code renderer, diff viewer,
- * and platform transport adapters for RayuCode Web (Next.js) and VS Code Extension.
+ * Harness API v1.21 state engine, sanitized Markdown/code renderer, diff viewer,
+ * and platform transport adapters for RayuCode Desktop, Web, and VS Code Extension.
  */
 
 export * from "./adapter/types.js";

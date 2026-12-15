@@ -12,7 +12,7 @@ RayuCode supports Windows as a first-class platform. The Windows implementation 
 | Native IPC and process lifecycle | Covered by targeted and end-to-end Windows tests |
 | `rayu update` | Supported with SHA-256 verification |
 | Release assets | x64 and ARM64 `.exe` and `.tar.gz` assets |
-| Authenticode signing | Release pipeline ready (`sign-windows` x64 job supporting SignPath Foundation $0 OSS and Azure Artifact Signing); requires one-time setup below |
+| Authenticode signing | Release pipeline ready (`sign-windows` x64 job supporting SignPath Foundation $0 OSS, Azure Artifact Signing, or legacy PFX `WIN_CSC_LINK`); requires one-time setup below |
 
 PowerShell 5.1 or later is required by the installer. The x64 build is the default for Intel and AMD Windows computers. The ARM64 build is selected automatically on ARM64 Windows.
 
@@ -68,7 +68,7 @@ Get-Command rayu
 Get-FileHash (Get-Command rayu).Source -Algorithm SHA256
 ```
 
-Compare the hash with `SHA256SUMS` on the matching [GitHub release](https://github.com/Choeng-Rayu/rayucode/releases/latest).
+Compare the hash with `SHA256SUMS` on the matching [GitHub release](https://github.com/Choeng-Rayu/rayucode-v2/releases/latest).
 
 After Authenticode signing is enabled, this must report `Valid`:
 
@@ -127,15 +127,19 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
    - Variable: `WINDOWS_SIGNING_REQUIRED=true` (enforces fail-closed signing so misconfiguration can never publish unsigned Windows binaries)
 5. Trigger a release and approve the single signing request in SignPath (covers both x64 and ARM64 binaries at once). Confirm `Get-AuthenticodeSignature` reports `Valid` with an RFC 3161 timestamp.
 
-### Option B (Paid alternative): Azure Artifact Signing (GitHub OIDC)
+### Option B (Paid alternative): Azure Artifact Signing (GitHub OIDC or client secret)
 
 If eligible for [Azure Artifact Signing](https://azure.microsoft.com/products/artifact-signing) (note: individual accounts require US/Canada residency; organization accounts require a registered business in supported regions):
 
 1. Create an Artifact Signing account and a public-trust certificate profile.
-2. Create a Microsoft Entra application with a federated OIDC credential for `Choeng-Rayu/rayucode-v2` GitHub Actions and grant it the **Artifact Signing Certificate Profile Signer** role.
-3. Add GitHub Actions secrets: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` (or `AZURE_CLIENT_SECRET` if not using OIDC).
-4. Add GitHub Actions variables: `WINDOWS_SIGNING_ENDPOINT` (e.g. `https://eus.codesigning.azure.net/`), `WINDOWS_SIGNING_ACCOUNT`, `WINDOWS_SIGNING_CERTIFICATE_PROFILE`, and `WINDOWS_SIGNING_REQUIRED=true`.
+2. Create a Microsoft Entra application with either a federated OIDC credential for `Choeng-Rayu/rayucode-v2` GitHub Actions or a client secret, and grant it the **Artifact Signing Certificate Profile Signer** role.
+3. Add GitHub Actions secrets: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, plus `AZURE_SUBSCRIPTION_ID` (for OIDC) or `AZURE_CLIENT_SECRET` (for client-secret auth).
+4. Add GitHub Actions variables (or secrets): `WINDOWS_SIGNING_ENDPOINT` (or `AZURE_SIGNING_ENDPOINT`, e.g. `https://eus.codesigning.azure.net/`), `WINDOWS_SIGNING_ACCOUNT` (or `AZURE_SIGNING_ACCOUNT`), `WINDOWS_SIGNING_CERTIFICATE_PROFILE` (or `AZURE_SIGNING_PROFILE`), and `WINDOWS_SIGNING_REQUIRED=true`.
 5. Trigger a release and confirm `sign-windows` signs both executables via `Azure/artifact-signing-action@v2.0.0` and `Get-AuthenticodeSignature` returns `Valid`.
+
+### Option C (Legacy PFX): `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD`
+
+`.github/workflows/release.yml` also supports legacy PFX signing with `signtool.exe` when secrets `WIN_CSC_LINK` (file path or base64 PFX) and `WIN_CSC_KEY_PASSWORD` are configured.
 
 The workflow applies SHA-256 Authenticode signatures and RFC 3161 timestamps before packaging, checksum generation, and release upload. Both x64 and ARM64 executables are signed on the x64 `windows-latest` `sign-windows` runner and verified with `scripts/verify_public_release.py --check-windows-pe --require-signed`.
 
@@ -162,11 +166,11 @@ Windows is covered by:
 
 - `.github/workflows/ci.yml`: release build, test compilation, targeted platform tests, runtime smoke tests, lifecycle end-to-end tests, installer verification, and PowerShell syntax checks.
 - `.github/workflows/windows-smoke.yml`: manually dispatchable x64 and ARM64 smoke validation.
-- `.github/workflows/release.yml`: x64 and ARM64 builds, managed signing required for Windows publication, signature verification, packaging, and checksums. Every platform and architecture publishes independently, so a Windows failure cannot block any successful Unix asset.
+- `.github/workflows/release.yml`: x64 and ARM64 builds (`build-windows`), x64 `sign-windows` job (supports SignPath Foundation, Azure Artifact Signing OIDC/secret, or `WIN_CSC_LINK`; optional unless `WINDOWS_SIGNING_REQUIRED=true`), signature verification, `.tar.gz` packaging, `zstd` binary deltas, and `SHA256SUMS`. `publish-public-release` enforces that all 8 assets across all 6 OS/arch targets exist before publishing (so a missing Windows asset fails the release), followed by `verify-public-release` and `notify-desktop-repo` (`engine-released` dispatch to `Choeng-Rayu/rayucode-app`).
 
 ## Architecture notes
 
-Unix domain sockets are replaced by Windows named pipes under `crates/rayucode-base/src/transport/windows.rs`. Platform-specific filesystem, process, update, and replacement behavior is selected at compile time with `#[cfg(windows)]`, so Windows support does not add runtime branching to Unix builds.
+Unix domain sockets are replaced by Windows named pipes under `crates/rayucode-transport/src/windows.rs`. Platform-specific filesystem, process, update, and replacement behavior is selected at compile time with `#[cfg(windows)]`, so Windows support does not add runtime branching to Unix builds.
 
 Windows launch-hotkey setup is implemented in `crates/rayucode-setup-hints/src/windows_setup.rs` and is only installed after explicit user consent.
 

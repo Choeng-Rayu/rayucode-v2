@@ -10,32 +10,33 @@ If you are debugging "does provider X have a credential?", read this first.
 
 ## Rayu (RayuCode): session file or API key
 
-Rayu (login provider id `rayu`, display "Rayu") is the recommended first-party
-provider. Like Anthropic/OpenAI it has two independent credential paths, but the
-session lives in a **shared** file outside `~/.rayu`:
+Rayu (login provider id `rayu`, display "Rayu") is the **only active provider in production builds** (`crates/rayucode-build-meta/src/lib.rs`: `other_providers_enabled()` returns `false` outside test harnesses, and `src/cli/dispatch.rs` rejects non-Rayu `--provider` / `--provider-profile` flags). It has two independent credential paths:
 
 | Concept        | Auth kind | Where the credential lives                                            |
 |----------------|-----------|-----------------------------------------------------------------------|
-| Rayu account   | Session   | Per product. CLI: `~/.rayu/rayu-auth.json` (`accessToken`/`refreshToken`/`expiresAt`/`user`), shared byte-for-byte with the Rayu TypeScript CLI. VS Code: `~/.rayu/auth/vscode.json`. Desktop: `~/.rayu/auth/desktop.json`. Same format. The product comes from `RAYU_PRODUCT` / `--product`; see "Product isolation" in `ECOSYSTEM.md` |
-| Rayu API key   | API key   | `RAYU_API_KEY` env (`rayu_sk_live_…` prefix)                          |
+| Rayu account   | Session   | Per product inside the resolved auth dir (`~/.rayu` by default). CLI: `~/.rayu/rayu-auth.json` (`accessToken`/`refreshToken`/`expiresAt`/`user`), shared byte-for-byte with legacy `rayu-cli`. VS Code: `~/.rayu/auth/vscode.json`. Desktop: `~/.rayu/auth/desktop.json`. Same format. On Harness API `v1.21+`, the product comes from `Hello.product` (`"cli"`, `"desktop"`, `"vscode"`) over shared `rayu-api.sock`; `< v1.21` falls back to `RAYU_PRODUCT` / `--product`. See [`ECOSYSTEM.md`](./ECOSYSTEM.md) |
+| Rayu API key   | API key   | `RAYU_API_KEY` env (`rayu_sk_live_…` prefix) **or** `~/.config/rayucode/rayu.env` (macOS: `~/Library/Application Support/rayucode/rayu.env`; Windows: `%APPDATA%\rayucode\rayu.env`; or `$RAYU_HOME/config/rayucode/rayu.env` / `$RAYU_CONFIG_DIR/config/rayucode/rayu.env`) |
 
 Key facts:
 
-- The session file is **not** under `~/.rayu`. Its directory resolves as
-  `RAYU_AUTH_CONFIG_DIR` > `RAYU_CONFIG_DIR` > `~/.rayu`. Grepping `~/.rayu` for
-  a Rayu credential will miss it.
-- `expiresAt` is epoch **milliseconds**; `user.id` is numeric; the file is 0600.
+- The Rayu session directory defaults to `~/.rayu`, and resolves as:
+  `RAYU_AUTH_CONFIG_DIR` > `RAYU_HOME` > `RAYU_CONFIG_DIR` > `~/.rayu` (`crates/rayucode-base/src/rayu/urls.rs`).
+  If one of those env vars is set, grepping `~/.rayu` alone will miss the active session file.
+- `RAYU_API_KEY` is stored in the app config `rayu.env` file (`~/.config/rayucode/rayu.env` on Linux) when saved via Desktop/VS Code/CLI, so `printenv RAYU_API_KEY` returning nothing does **not** mean no API key is configured.
+- `expiresAt` is epoch **milliseconds**; `user.id` is numeric; the session and env files are `0600`.
 - When both a session and `RAYU_API_KEY` are present, the account JWT wins
-  (`rayucode_base::rayu::gateway_credential()`).
+  (`rayucode_base::rayu::gateway_credential()` / `gateway_credential_for()`).
 - The session is reported as `credential_source = "rayu session"`
   (`AuthCredentialSource::RayuSessionFile`). The API key is reported as an env
-  var source.
+  var / config file source.
 - A cached `auth-validation.json` verdict for the API key is historical, not live
   (see below). Re-validate with `rayu auth-test --provider rayu`.
 
-Implementation: `crates/rayucode-base/src/rayu/` (session, apikey, refresh, api).
+Implementation: `crates/rayucode-base/src/rayu/` (session, apikey, refresh, api, urls).
 
-## The two "dual-auth" providers: Anthropic and OpenAI
+## Historical / test-harness providers (Anthropic and OpenAI)
+
+> **Production Runtime Note:** Release and local production `rayu` binaries compile with `other_providers_enabled() == false` (third-party provider crates are archived under excluded `crates/un-use-provider/`). The direct Anthropic, OpenAI, and external importer credential paths below are gated off in production binaries and remain documented for test harnesses and historical context.
 
 Anthropic/Claude and OpenAI each support **two completely independent credential
 paths**, surfaced as **two separate login providers**:
@@ -125,7 +126,9 @@ rayu auth-test --provider <id>
 3. Ignore `auth-validation.json` verdicts older than 7 days (shown as `stale`);
    re-run `rayu auth-test` instead.
 
-## Importing credentials from other agent tools
+## Importing credentials from other agent tools (test-harness / historical)
+
+> **Note:** In production Rayu-only builds (`other_providers_enabled() == false`), third-party external provider importers are gated off. In test harnesses / legacy multi-provider builds, rayu can reuse logins left behind by other coding agents:
 
 On a fresh install rayu can **reuse logins left behind by other coding
 agents**, both OAuth tokens and API keys. Detection is consent-gated: rayu
