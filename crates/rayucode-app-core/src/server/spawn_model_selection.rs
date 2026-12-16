@@ -766,6 +766,7 @@ pub(super) async fn resolve_coordinator_routing_context(
 
 /// Resolve the coordinator's model/auth identity without blocking on its agent
 /// mutex. Kept as a convenience wrapper for read-only callers and unit tests.
+#[cfg(test)]
 pub(super) async fn resolve_coordinator_spawn_identity(
     req_session_id: &str,
     sessions: &SessionAgents,
@@ -889,6 +890,7 @@ pub(super) fn selection_for_concrete_model(
     }
 }
 
+#[cfg(test)]
 pub(super) async fn session_swarm_model(
     req_session_id: &str,
     sessions: &SessionAgents,

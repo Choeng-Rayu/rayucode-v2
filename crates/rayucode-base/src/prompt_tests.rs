@@ -521,7 +521,18 @@ fn test_default_swarm_prompt_defines_lane_ownership_and_parallel_work() {
         "swarm prompt should stay lean, got {} chars",
         DEFAULT_SWARM_PROMPT.len()
     );
-    assert!(DEFAULT_SWARM_PROMPT.contains("pass a user `profile`"));
+    assert!(
+        !DEFAULT_SWARM_PROMPT.contains("pass a user `profile`"),
+        "swarm prompt must not tell the coordinator to override worker models"
+    );
+    assert!(
+        !DEFAULT_SWARM_PROMPT.contains("else a `model`"),
+        "swarm prompt must not tell the coordinator to pick per-task worker models"
+    );
+    assert!(
+        DEFAULT_SWARM_PROMPT.contains("cannot be overridden by the coordinator"),
+        "swarm prompt should state that worker models follow user/admin policy"
+    );
     assert!(!DEFAULT_SWARM_PROMPT.contains("<!--"));
     assert!(DEFAULT_SWARM_PROMPT.contains("named todo lane is the source of truth"));
     assert!(DEFAULT_SWARM_PROMPT.contains("prepopulated into the worker"));

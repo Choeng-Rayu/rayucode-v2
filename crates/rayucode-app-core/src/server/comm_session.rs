@@ -192,10 +192,11 @@ pub use spawn_model_selection::{
     resolve_subagent_model_decision,
 };
 #[cfg(test)]
-use spawn_model_selection::resolve_swarm_spawn_selection;
+use spawn_model_selection::{
+    resolve_coordinator_spawn_identity, resolve_swarm_spawn_selection, session_swarm_model,
+};
 use spawn_model_selection::{
     SwarmSpawnSelection, provider_key_for_spawn_model, resolve_coordinator_routing_context,
-    resolve_coordinator_spawn_identity, session_swarm_model,
 };
 
 fn persist_headed_startup_message(session_id: &str, message: &str) {
@@ -639,15 +640,29 @@ async fn spawn_swarm_agent_with_policy(
 ) -> anyhow::Result<String> {
     let agents_config = &crate::config::config().agents;
     let profiles = crate::session::effective_agent_profiles_for(req_session_id);
-    if enforce_agent_model_policy {
-        let (_, _, profile_name) =
-            resolve_requested_profile(requested_model.clone(), &profiles)?;
-        if profile_name.is_none() {
-            agents_config
-                .validate_swarm_model_request(requested_model.as_deref())
-                .map_err(anyhow::Error::msg)?;
+    // Enforce who may override on the server regardless of cached prompts, old
+    // clients, alternative task routes, or legacy `swarm_model_autoselect`:
+    // agent-initiated spawns (`enforce_agent_model_policy = true`) cannot supply
+    // a raw model, suggested profile, or effort to beat the effective worker
+    // policy. Authenticated human launches (`enforce_agent_model_policy = false`)
+    // and user-selected session/global pins or profiles remain honored.
+    let (effective_requested_model, effective_requested_effort) = if enforce_agent_model_policy {
+        if requested_model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+            || requested_effort
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+        {
+            crate::logging::info(&format!(
+                "Ignoring agent-supplied swarm worker override (model={:?}, effort={:?}) for coordinator {}; worker model follows user/admin policy",
+                requested_model, requested_effort, req_session_id
+            ));
         }
-    }
+        (None, None)
+    } else {
+        (requested_model, requested_effort)
+    };
     let explicit_working_dir = working_dir
         .as_deref()
         .map(str::trim)
@@ -686,8 +701,8 @@ async fn spawn_swarm_agent_with_policy(
         client_terminal_env_for_session(req_session_id, client_connections).await;
     let resolved_spawn_mode = resolve_swarm_spawn_mode(spawn_mode, agents_config.swarm_spawn_mode);
     let decision = resolve_subagent_model_decision(&SubagentModelResolutionInput {
-        explicit_human_model: requested_model.as_deref(),
-        explicit_effort: requested_effort.as_deref(),
+        explicit_human_model: effective_requested_model.as_deref(),
+        explicit_effort: effective_requested_effort.as_deref(),
         session_swarm_override: routing_ctx.session_swarm_override.as_deref(),
         legacy_session_subagent_model: routing_ctx.legacy_session_subagent_model.as_deref(),
         global_swarm_model: agents_config.swarm_model.as_deref(),
@@ -707,8 +722,8 @@ async fn spawn_swarm_agent_with_policy(
         decision.source,
         decision.fallback_reason,
         decision.profile_name,
-        requested_model,
-        requested_effort,
+        effective_requested_model,
+        effective_requested_effort,
         agents_config.swarm_effort,
         coordinator.model,
         coordinator.provider_key,
@@ -1464,9 +1479,39 @@ pub(super) async fn handle_comm_list_models(
     req_session_id: &str,
     sessions: &SessionAgents,
     provider_template: &Arc<dyn Provider>,
+    client_connections: &ClientConnections,
     send_event: impl FnOnce(ServerEvent),
 ) {
-    let coordinator = resolve_coordinator_spawn_identity(req_session_id, sessions).await;
+    let routing_ctx = resolve_coordinator_routing_context(
+        req_session_id,
+        sessions,
+        provider_template,
+        client_connections,
+    )
+    .await;
+    let config = crate::config::Config::load();
+    let profiles = crate::session::effective_agent_profiles_for(req_session_id);
+    let effective_worker_model = resolve_subagent_model_decision(&SubagentModelResolutionInput {
+        explicit_human_model: None,
+        explicit_effort: None,
+        session_swarm_override: routing_ctx.session_swarm_override.as_deref(),
+        legacy_session_subagent_model: routing_ctx.legacy_session_subagent_model.as_deref(),
+        global_swarm_model: config.agents.swarm_model.as_deref(),
+        configured_swarm_effort: config.agents.swarm_effort.as_deref(),
+        profiles: &profiles,
+        coordinator: &routing_ctx.coordinator,
+        rayu_admin_default: routing_ctx.rayu_admin_default,
+    })
+    .ok()
+    .and_then(|decision| {
+        if decision.source == SubagentModelSource::InheritParent {
+            None
+        } else {
+            decision
+                .model
+                .map(|model| format!("{model} ({})", decision.source.label()))
+        }
+    });
 
     let agent = {
         let agent_sessions = sessions.read().await;
@@ -1481,13 +1526,8 @@ pub(super) async fn handle_comm_list_models(
 
     send_event(ServerEvent::CommListModelsResponse {
         id,
-        current_model: coordinator.model,
-        configured_swarm_model: session_swarm_model(
-            req_session_id,
-            sessions,
-            crate::config::Config::load().agents.swarm_model,
-        )
-        .await,
+        current_model: routing_ctx.coordinator.model,
+        configured_swarm_model: effective_worker_model,
         model_routes,
     });
 }

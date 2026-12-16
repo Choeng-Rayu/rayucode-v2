@@ -5103,6 +5103,7 @@ pub(super) async fn handle_client(
                     &req_session_id,
                     &sessions,
                     &provider_template,
+                    &client_connections,
                     |event| {
                         if let Err(error) = client_event_tx.send(event) {
                 crate::logging::debug(&format!("Client disconnected before event delivery: {error}"));
