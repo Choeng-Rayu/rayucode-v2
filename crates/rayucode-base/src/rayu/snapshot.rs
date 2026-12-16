@@ -337,5 +337,21 @@ mod tests {
             crate::rayu::configured_api_key().as_deref(),
             Some("rayu_sk_live_updated_saved_0002")
         );
+
+        // Clearing rayu.env removes the previously adopted env key cleanly.
+        crate::rayu::clear_saved_api_key().unwrap();
+        assert!(sync_daemon_env_key_from_saved_file());
+        assert_eq!(crate::rayu::configured_api_key(), None);
+        assert!(std::env::var_os(RAYU_API_KEY_ENV).is_none());
+
+        // Saving a key when no env var is set still signals a rayu.env change
+        // so daemon caches and validation verdicts reset.
+        save_api_key("rayu_sk_live_file_only_0003").unwrap();
+        assert!(sync_daemon_env_key_from_saved_file());
+        assert!(!sync_daemon_env_key_from_saved_file());
+        assert_eq!(
+            crate::rayu::configured_api_key().as_deref(),
+            Some("rayu_sk_live_file_only_0003")
+        );
     }
 }

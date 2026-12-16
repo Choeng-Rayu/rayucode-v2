@@ -452,7 +452,10 @@ impl MultiProvider {
 
     #[cfg(test)]
     pub(crate) fn install_rayu_provider_for_tests(&self, provider: Arc<dyn Provider>) {
-        ProviderRegistry::new(self).install_compatible_profile(RAYU_PROFILE_ID, provider);
+        let registry = ProviderRegistry::new(self);
+        registry.install_compatible_profile(RAYU_PROFILE_ID, provider);
+        registry.set_active_compatible_profile(RAYU_PROFILE_ID);
+        self.set_active_provider(ActiveProvider::OpenRouter);
     }
 
     pub(super) fn resolved_client_product(&self) -> rayucode_core::product::Product {
@@ -1899,6 +1902,12 @@ impl Provider for MultiProvider {
         if crate::rayu::has_credentials_for(product) {
             if let Some(existing) = registry.compatible_profile(RAYU_PROFILE_ID) {
                 existing.set_client_product(product);
+                if !crate::rayu::other_providers_enabled()
+                    || !self.provider_is_configured(self.active_provider())
+                {
+                    registry.set_active_compatible_profile(RAYU_PROFILE_ID);
+                    self.set_active_provider(ActiveProvider::OpenRouter);
+                }
             } else if let Some(rayu) =
                 external::instantiate_expected_external_provider(external::RAYU_RUNTIME)
             {
