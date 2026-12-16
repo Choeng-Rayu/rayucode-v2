@@ -953,10 +953,19 @@ pub(super) async fn handle_notify_auth_changed(
     let refresh_started = Instant::now();
     let product_scoped =
         is_product_scoped_rayu_auth_change(provider_hint.as_deref(), auth.as_ref());
-    let suppress_logout_catalog_card =
+    let (suppress_logout_catalog_card, shared_env_changed) =
         catalog_activity::prepare_rayu_auth_sync(product_scoped, client_product);
-    let product_filter = product_scoped.then_some(client_product);
-    if product_scoped {
+    let shared_api_key_change = shared_env_changed
+        || auth.as_ref().and_then(|a| a.credential_source.as_ref()).is_some_and(|src| {
+            matches!(
+                src,
+                crate::protocol::AuthCredentialSource::ApiKeyFile
+                    | crate::protocol::AuthCredentialSource::ProcessEnv
+            )
+        });
+    let effective_product_scoped = product_scoped && !shared_api_key_change;
+    let product_filter = effective_product_scoped.then_some(client_product);
+    if effective_product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);
     } else {
         crate::auth::AuthStatus::invalidate_cache();
@@ -1247,9 +1256,18 @@ pub(super) async fn handle_unbound_notify_auth_changed(
 ) {
     let product_scoped =
         is_product_scoped_rayu_auth_change(provider_hint.as_deref(), auth.as_ref());
-    catalog_activity::sync_rayu_env_if_relevant(product_scoped);
-    let product_filter = product_scoped.then_some(client_product);
-    if product_scoped {
+    let shared_env_changed = catalog_activity::sync_rayu_env_if_relevant(product_scoped);
+    let shared_api_key_change = shared_env_changed
+        || auth.as_ref().and_then(|a| a.credential_source.as_ref()).is_some_and(|src| {
+            matches!(
+                src,
+                crate::protocol::AuthCredentialSource::ApiKeyFile
+                    | crate::protocol::AuthCredentialSource::ProcessEnv
+            )
+        });
+    let effective_product_scoped = product_scoped && !shared_api_key_change;
+    let product_filter = effective_product_scoped.then_some(client_product);
+    if effective_product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);
     } else {
         crate::auth::AuthStatus::invalidate_cache();

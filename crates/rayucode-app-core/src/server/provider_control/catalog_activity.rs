@@ -3,25 +3,29 @@ use crate::protocol::{NotificationType, ServerEvent};
 use tokio::sync::mpsc;
 
 /// Synchronize a newly saved `rayu.env` API key into the daemon process when
-/// relevant to Rayu auth.
-pub(super) fn sync_rayu_env_if_relevant(product_scoped: bool) {
+/// relevant to Rayu auth. Returns `true` when `rayu.env` changed on disk.
+pub(super) fn sync_rayu_env_if_relevant(product_scoped: bool) -> bool {
     if product_scoped || !crate::rayu::other_providers_enabled() {
-        crate::rayu::sync_daemon_env_key_from_saved_file();
+        crate::rayu::sync_daemon_env_key_from_saved_file()
+    } else {
+        false
     }
 }
 
 /// Synchronize a newly saved `rayu.env` API key into the daemon process when
-/// relevant and return `true` when the client product is now signed out (so
-/// logout suppresses the misleading "Model access refreshed" card).
+/// relevant and return `(suppress_logout_catalog_card, shared_env_changed)`.
 pub(super) fn prepare_rayu_auth_sync(
     product_scoped: bool,
     client_product: rayucode_core::product::Product,
-) -> bool {
+) -> (bool, bool) {
     let rayu_relevant = product_scoped || !crate::rayu::other_providers_enabled();
-    if rayu_relevant {
-        crate::rayu::sync_daemon_env_key_from_saved_file();
-    }
-    rayu_relevant && !crate::rayu::has_credentials_for(client_product)
+    let shared_env_changed = if rayu_relevant {
+        crate::rayu::sync_daemon_env_key_from_saved_file()
+    } else {
+        false
+    };
+    let suppress_logout = rayu_relevant && !crate::rayu::has_credentials_for(client_product);
+    (suppress_logout, shared_env_changed)
 }
 
 pub(super) fn send_catalog_activity(

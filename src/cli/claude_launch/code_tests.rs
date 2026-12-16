@@ -17,6 +17,7 @@ fn catalog() -> BridgeModels {
             row("rayu-haiku-4-6", Some(100_000), Some(8_000)),
         ],
         rayu_default_model: Some("rayu-sonnet-4-6".to_string()),
+        rayu_default_subagent_model: None,
         rayu_tiers: BridgeTiers {
             opus: Some("rayu-opus-4-6".to_string()),
             sonnet: Some("rayu-sonnet-4-6".to_string()),
@@ -43,6 +44,8 @@ fn env_pins_the_bridge_and_clears_competing_providers() {
         "rayu-sonnet-4-6",
         limits,
         &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        None,
         &models.data,
         no_overrides,
     ));
@@ -80,6 +83,8 @@ fn env_routes_each_tier_to_its_catalog_model() {
         "rayu-sonnet-4-6",
         models.get("rayu-sonnet-4-6"),
         &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        None,
         &models.data,
         no_overrides,
     ));
@@ -91,10 +96,134 @@ fn env_routes_each_tier_to_its_catalog_model() {
 }
 
 #[test]
+fn env_passes_worker_default_to_subagent_setting_without_changing_main_aliases() {
+    let mut models = catalog();
+    models.rayu_default_subagent_model = Some("rayu-haiku-4-6".to_string());
+    let env = env_map(&claude_env(
+        "http://127.0.0.1:7644",
+        "tok",
+        "rayu-sonnet-4-6",
+        models.get("rayu-sonnet-4-6"),
+        &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        None,
+        &models.data,
+        no_overrides,
+    ));
+    // Distinct external family aliases stay untouched.
+    assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "rayu-opus-4-6");
+    assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "rayu-sonnet-4-6");
+    assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "rayu-haiku-4-6");
+    // Dedicated subagent setting receives the eligible Rayu worker default.
+    assert_eq!(env["CLAUDE_CODE_SUBAGENT_MODEL"], "rayu-haiku-4-6");
+}
+
+#[test]
+fn env_does_not_map_main_aliases_to_worker_default_when_compat_tiers_collapse() {
+    let models = BridgeModels {
+        data: vec![
+            row("rayu-opus-4-6", Some(200_000), Some(32_000)),
+            row("rayu-worker-b", Some(128_000), Some(16_000)),
+        ],
+        rayu_default_model: Some("rayu-opus-4-6".to_string()),
+        rayu_default_subagent_model: Some("rayu-worker-b".to_string()),
+        rayu_tiers: BridgeTiers {
+            opus: Some("rayu-worker-b".to_string()),
+            sonnet: Some("rayu-worker-b".to_string()),
+            haiku: Some("rayu-worker-b".to_string()),
+        },
+    };
+    let env = env_map(&claude_env(
+        "http://127.0.0.1:7644",
+        "tok",
+        "rayu-opus-4-6",
+        models.get("rayu-opus-4-6"),
+        &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        None,
+        &models.data,
+        no_overrides,
+    ));
+    assert_eq!(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "rayu-opus-4-6");
+    assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "rayu-opus-4-6");
+    assert_eq!(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "rayu-opus-4-6");
+    assert_eq!(env["CLAUDE_CODE_SUBAGENT_MODEL"], "rayu-worker-b");
+}
+
+#[test]
+fn env_respects_explicit_user_subagent_env_and_rayucode_worker_choice() {
+    let mut models = catalog();
+    models.rayu_default_subagent_model = Some("rayu-haiku-4-6".to_string());
+
+    // 1. Existing CLAUDE_CODE_SUBAGENT_MODEL env var is never overwritten.
+    let env_with_user_env = env_map(&claude_env(
+        "http://127.0.0.1:7644",
+        "tok",
+        "rayu-sonnet-4-6",
+        models.get("rayu-sonnet-4-6"),
+        &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        Some("rayu:rayu-opus-4-6"),
+        &models.data,
+        |key| (key == "CLAUDE_CODE_SUBAGENT_MODEL").then(|| "user-explicit-subagent".to_string()),
+    ));
+    assert!(!env_with_user_env.contains_key("CLAUDE_CODE_SUBAGENT_MODEL"));
+
+    // 2. Explicit user RayuCode worker pin beats admin default.
+    let env_with_pin = env_map(&claude_env(
+        "http://127.0.0.1:7644",
+        "tok",
+        "rayu-sonnet-4-6",
+        models.get("rayu-sonnet-4-6"),
+        &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        Some("rayu:rayu-opus-4-6"),
+        &models.data,
+        no_overrides,
+    ));
+    assert_eq!(env_with_pin["CLAUDE_CODE_SUBAGENT_MODEL"], "rayu-opus-4-6");
+
+    // 3. Explicit user `inherit` beats admin default and follows the selected main model.
+    let env_with_inherit = env_map(&claude_env(
+        "http://127.0.0.1:7644",
+        "tok",
+        "rayu-sonnet-4-6",
+        models.get("rayu-sonnet-4-6"),
+        &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        Some("inherit"),
+        &models.data,
+        no_overrides,
+    ));
+    assert_eq!(
+        env_with_inherit["CLAUDE_CODE_SUBAGENT_MODEL"],
+        "rayu-sonnet-4-6"
+    );
+
+    // 4. Ineligible/missing worker default falls back cleanly to selected main model.
+    let env_ineligible = env_map(&claude_env(
+        "http://127.0.0.1:7644",
+        "tok",
+        "rayu-sonnet-4-6",
+        models.get("rayu-sonnet-4-6"),
+        &models.rayu_tiers,
+        Some("rayu-locked-worker"),
+        None,
+        &models.data,
+        no_overrides,
+    ));
+    assert_eq!(
+        env_ineligible["CLAUDE_CODE_SUBAGENT_MODEL"],
+        "rayu-sonnet-4-6"
+    );
+}
+
+#[test]
 fn env_falls_back_to_the_selected_model_when_a_tier_is_absent_or_unknown() {
     let models = BridgeModels {
         data: vec![row("rayu-sonnet-4-6", Some(200_000), Some(64_000))],
         rayu_default_model: Some("rayu-sonnet-4-6".to_string()),
+        rayu_default_subagent_model: None,
         rayu_tiers: BridgeTiers {
             opus: None,
             // Not in `data`, so Claude Code would 404 on it.
@@ -108,6 +237,8 @@ fn env_falls_back_to_the_selected_model_when_a_tier_is_absent_or_unknown() {
         "rayu-sonnet-4-6",
         models.get("rayu-sonnet-4-6"),
         &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        None,
         &models.data,
         no_overrides,
     ));
@@ -130,6 +261,8 @@ fn env_carries_context_and_caps_output_and_autocompact() {
         "rayu-sonnet-4-6",
         Some(limits),
         &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        None,
         &models.data,
         no_overrides,
     ));
@@ -150,6 +283,8 @@ fn env_clamps_huge_output_and_omits_small_autocompact() {
         "big",
         limits.get("big"),
         &BridgeTiers::default(),
+        None,
+        None,
         &limits.data,
         no_overrides,
     ));
@@ -169,6 +304,8 @@ fn env_preserves_user_overrides() {
         "rayu-sonnet-4-6",
         Some(limits),
         &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        None,
         &models.data,
         |key| match key {
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS" => Some("4096".to_string()),
@@ -191,6 +328,8 @@ fn env_omits_limits_when_the_row_is_unknown() {
         "rayu-unknown",
         None,
         &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        None,
         &models.data,
         no_overrides,
     ));

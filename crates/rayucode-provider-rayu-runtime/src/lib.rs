@@ -106,9 +106,16 @@ impl RayuProvider {
         }
     }
 
-    /// Whether any Rayu credential (usable session or API key) is configured.
+    /// Whether any Rayu credential (usable session or API key) is configured
+    /// for the running process product.
     pub fn has_credentials() -> bool {
         rayucode_base::rayu::has_credentials()
+    }
+
+    /// Whether any Rayu credential (usable session or API key) is configured
+    /// for `product` on a shared multi-product daemon.
+    pub fn has_credentials_for(product: Product) -> bool {
+        rayucode_base::rayu::has_credentials_for(product)
     }
 
     fn lock_model(&self) -> std::sync::MutexGuard<'_, String> {

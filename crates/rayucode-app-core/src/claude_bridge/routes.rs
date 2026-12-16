@@ -222,6 +222,7 @@ async fn serve_models(bridge: &Bridge) -> Response<Body> {
             "first_id": first_id,
             "last_id": last_id,
             "rayu_default_model": catalog.default_model,
+            "rayu_default_subagent_model": catalog.default_subagent_model,
             "rayu_tiers": {
                 "opus": catalog.tiers.opus,
                 "sonnet": catalog.tiers.sonnet,

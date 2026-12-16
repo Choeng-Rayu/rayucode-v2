@@ -19,8 +19,14 @@ const ENV_FILE: &str = "rayu.env";
 pub const RAYU_API_KEY_PREFIX: &str = "rayu_sk_live_";
 pub(super) const KEY_PREFIX: &str = RAYU_API_KEY_PREFIX;
 
+#[derive(Debug, Clone)]
+struct DaemonSavedKeyState {
+    fingerprint: Option<String>,
+    adopted_into_env: bool,
+}
+
 static VALIDATED_FINGERPRINT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static DAEMON_SAVED_KEY_FINGERPRINT: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
+static DAEMON_SAVED_KEY_STATE: OnceLock<Mutex<Option<DaemonSavedKeyState>>> = OnceLock::new();
 
 fn reset_validated_cache() {
     let lock = VALIDATED_FINGERPRINT.get_or_init(|| Mutex::new(None));
@@ -263,47 +269,60 @@ pub fn sync_after_api_key_file_update_for(
 /// startup env-var precedence.
 pub fn record_daemon_startup_saved_api_key() {
     let fp = read_api_key_from_env_file().map(|k| fingerprint(&k));
-    let lock = DAEMON_SAVED_KEY_FINGERPRINT.get_or_init(|| Mutex::new(None));
+    let lock = DAEMON_SAVED_KEY_STATE.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = Some(fp);
+    *guard = Some(DaemonSavedKeyState {
+        fingerprint: fp,
+        adopted_into_env: false,
+    });
 }
 
-/// Adopt a newly saved `rayu.env` API key into the daemon's in-process
-/// `RAYU_API_KEY` env var when `rayu.env` changed after startup, and clear an
-/// adopted in-process copy if `rayu.env` was cleared by logout or OAuth login.
+/// Synchronize the daemon's in-process `RAYU_API_KEY` env var and cached
+/// validation state whenever `rayu.env` changes after startup (added, rotated,
+/// or cleared), clearing an adopted or matching in-process copy when `rayu.env`
+/// is removed by logout or OAuth sign-in.
 ///
-/// Returns `true` if the daemon's env var was updated.
+/// Returns `true` if `rayu.env` changed since the last observed fingerprint.
 pub fn sync_daemon_env_key_from_saved_file() -> bool {
     let saved = read_api_key_from_env_file();
     let current_fp = saved.as_deref().map(fingerprint);
-    let lock = DAEMON_SAVED_KEY_FINGERPRINT.get_or_init(|| Mutex::new(None));
+    let lock = DAEMON_SAVED_KEY_STATE.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    match guard.as_ref() {
+    match guard.as_mut() {
         None => {
-            *guard = Some(current_fp);
+            *guard = Some(DaemonSavedKeyState {
+                fingerprint: current_fp,
+                adopted_into_env: false,
+            });
             false
         }
-        Some(recorded_fp) if *recorded_fp == current_fp => false,
-        Some(recorded_fp) => {
-            let previous_fp = recorded_fp.clone();
-            *guard = Some(current_fp);
-            drop(guard);
-            if let Some(new_key) = saved {
-                if std::env::var_os(RAYU_API_KEY_ENV).is_some() {
-                    crate::env::set_var(RAYU_API_KEY_ENV, &new_key);
-                    reset_validated_cache();
-                    crate::auth::AuthStatus::invalidate_cache();
-                    return true;
+        Some(state) if state.fingerprint == current_fp => false,
+        Some(state) => {
+            let previous_fp = state.fingerprint.clone();
+            state.fingerprint = current_fp;
+            let update_env = match saved {
+                Some(new_key) if std::env::var_os(RAYU_API_KEY_ENV).is_some() => {
+                    state.adopted_into_env = true;
+                    Some(Some(new_key))
                 }
-            } else if let Some(prev_fp) = previous_fp
-                && read_env_api_key().as_deref().map(fingerprint) == Some(prev_fp)
-            {
-                crate::env::remove_var(RAYU_API_KEY_ENV);
-                reset_validated_cache();
-                crate::auth::AuthStatus::invalidate_cache();
-                return true;
+                None if state.adopted_into_env
+                    || (previous_fp.is_some()
+                        && read_env_api_key().as_deref().map(fingerprint) == previous_fp) =>
+                {
+                    state.adopted_into_env = false;
+                    Some(None)
+                }
+                _ => None,
+            };
+            drop(guard);
+            match update_env {
+                Some(Some(new_key)) => crate::env::set_var(RAYU_API_KEY_ENV, &new_key),
+                Some(None) => crate::env::remove_var(RAYU_API_KEY_ENV),
+                None => {}
             }
-            false
+            reset_validated_cache();
+            crate::auth::AuthStatus::invalidate_cache();
+            true
         }
     }
 }

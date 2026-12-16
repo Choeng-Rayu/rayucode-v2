@@ -339,9 +339,20 @@ mod tests {
         );
 
         // Clearing rayu.env (e.g. via /logout or RayuCode Auth sign-in) clears
-        // the adopted in-process daemon env copy too.
+        // the previously adopted in-process daemon env copy too.
         crate::rayu::clear_saved_api_key().unwrap();
         assert!(sync_daemon_env_key_from_saved_file());
-        assert!(crate::rayu::configured_api_key().is_none());
+        assert_eq!(crate::rayu::configured_api_key(), None);
+        assert!(std::env::var_os(RAYU_API_KEY_ENV).is_none());
+
+        // Saving a key when no env var is set still signals a rayu.env change
+        // so daemon caches and validation verdicts reset.
+        save_api_key("rayu_sk_live_file_only_0003").unwrap();
+        assert!(sync_daemon_env_key_from_saved_file());
+        assert!(!sync_daemon_env_key_from_saved_file());
+        assert_eq!(
+            crate::rayu::configured_api_key().as_deref(),
+            Some("rayu_sk_live_file_only_0003")
+        );
     }
 }

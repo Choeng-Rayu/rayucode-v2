@@ -486,6 +486,7 @@ async fn code_models_advertise_only_usable_rows_with_limits_default_and_tiers() 
     assert_eq!(body["last_id"], "us.anthropic.claude-opus-4-6");
     // API-key default: first id that is not a cheap tier.
     assert_eq!(body["rayu_default_model"], "rayu-opus-big");
+    assert!(body["rayu_default_subagent_model"].is_null());
     assert_eq!(body["rayu_tiers"]["opus"], "rayu-opus-big");
     assert_eq!(body["rayu_tiers"]["sonnet"], "rayu-sonnet-mid");
     assert_eq!(body["rayu_tiers"]["haiku"], "rayu-haiku-small");
@@ -494,6 +495,47 @@ async fn code_models_advertise_only_usable_rows_with_limits_default_and_tiers() 
     assert_eq!(requests.len(), 1);
     assert!(requests[0].line.starts_with("GET /v1/models "));
     assert_eq!(requests[0].header("x-rayu-client"), Some("cli"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_models_expose_worker_default_without_collapsing_main_aliases() {
+    let compat_body = serde_json::json!({
+        "object": "list",
+        "data": [
+            {"id": "rayu-opus-big", "label": "Opus Big", "context_window": 200_000, "max_input_tokens": 400_000, "max_output_tokens": 32_000, "tier": "pro"},
+            {"id": "rayu-worker-b", "label": "Worker B", "context_window": 128_000, "max_output_tokens": 16_000, "tier": "free"}
+        ],
+        "defaultSubagentModel": "rayu-worker-b",
+        "subagentTiers": {
+            "capable": "rayu-worker-b",
+            "balanced": "rayu-worker-b",
+            "fast": "rayu-worker-b"
+        }
+    })
+    .to_string();
+    let upstream = spawn_upstream(vec![fixed("200 OK", compat_body)]);
+    let _env = test_env(&upstream.base_url());
+    let bridge = start_bridge(Mode::Code, Default::default()).await;
+
+    let body: Value = client()
+        .get(bridge.url("/v1/models"))
+        .bearer_auth(&bridge.token)
+        .send()
+        .await
+        .expect("models request")
+        .json()
+        .await
+        .expect("models body");
+
+    // Parent main model stays on the catalog's main model.
+    assert_eq!(body["rayu_default_model"], "rayu-opus-big");
+    // Dedicated worker default carries the admin-selected worker model.
+    assert_eq!(body["rayu_default_subagent_model"], "rayu-worker-b");
+    // Collapsed Phase 2 compatibility tiers must NOT overwrite all three main
+    // Claude family aliases with the worker default.
+    assert!(body["rayu_tiers"]["opus"].is_null());
+    assert!(body["rayu_tiers"]["sonnet"].is_null());
+    assert!(body["rayu_tiers"]["haiku"].is_null());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

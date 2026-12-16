@@ -891,12 +891,35 @@ pub struct BridgeCatalog {
 /// The gateway names its tiers by capability/cost (`capable`, `balanced`,
 /// `fast`), which maps one-to-one onto Opus/Sonnet/Haiku — the same three-way
 /// split Claude clients understand, from strongest to cheapest.
-fn bridge_tiers(raw: &HashMap<String, String>) -> BridgeTiers {
-    BridgeTiers {
+///
+/// During the mixed-version compatibility rollout, newer gateways/backends
+/// publish `defaultSubagentModel` and mirror that single worker model into all
+/// three legacy `subagentTiers` keys for old consumers. Do not map all three
+/// main Claude family aliases onto the worker default in that case; leave
+/// family tiers unset so Claude clients preserve their main model selection.
+fn bridge_tiers(
+    raw: &HashMap<String, String>,
+    default_subagent_model: Option<&str>,
+) -> BridgeTiers {
+    let tiers = BridgeTiers {
         opus: raw.get("capable").cloned(),
         sonnet: raw.get("balanced").cloned(),
         haiku: raw.get("fast").cloned(),
+    };
+    if let Some(worker_default) = default_subagent_model {
+        let non_empty: Vec<&str> = [
+            tiers.opus.as_deref(),
+            tiers.sonnet.as_deref(),
+            tiers.haiku.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !non_empty.is_empty() && non_empty.iter().all(|id| *id == worker_default) {
+            return BridgeTiers::default();
+        }
     }
+    tiers
 }
 
 /// Best-known Rayu catalog for `product`, prefetching only when the shared
@@ -924,7 +947,7 @@ pub async fn bridge_catalog(product: Product) -> Result<BridgeCatalog> {
     let default_subagent_model =
         parse_default_subagent_model(known.default_subagent_model.as_deref(), &known.models);
     Ok(BridgeCatalog {
-        tiers: bridge_tiers(&known.subagent_tiers),
+        tiers: bridge_tiers(&known.subagent_tiers, default_subagent_model.as_deref()),
         default_subagent_model,
         models: known.models,
         default_model,
