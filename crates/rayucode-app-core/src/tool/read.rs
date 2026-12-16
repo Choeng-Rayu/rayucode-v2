@@ -7,10 +7,16 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 
 pub(crate) const DEFAULT_LIMIT: usize = 500;
 const MAX_LINE_LEN: usize = 2000;
+/// Cap per-line buffering in `read_text_file_bounded` so a single multi-MB
+/// minified line never causes unbounded allocation. `+ 4` guarantees that when
+/// a line exceeds the cap, the valid UTF-8 prefix before any split multi-byte
+/// character is still strictly longer than `MAX_LINE_LEN` and any `\r\n` ending
+/// on a `MAX_LINE_LEN`-byte line fits completely inside the buffer.
+const LINE_CAPTURE_LIMIT: usize = MAX_LINE_LEN + 4;
 /// Soft byte ceiling applied to implicit (fallback-limit) text reads so wide or
 /// minified files break cleanly at a line boundary instead of flooding context.
 /// Explicit `limit` / `end_line` or `accept_large_output: true` requests bypass
@@ -54,12 +60,6 @@ pub(crate) struct NormalizedReadRange {
 impl NormalizedReadRange {
     pub(crate) fn start_line_1based(self) -> usize {
         self.offset.saturating_add(1)
-    }
-
-    pub(crate) fn end_line_1based(self) -> usize {
-        self.offset
-            .saturating_add(self.limit)
-            .max(self.start_line_1based())
     }
 
     pub(crate) fn next_offset(self) -> usize {
@@ -114,28 +114,6 @@ pub(crate) fn delivered_read_range_from_output(output: &str) -> Option<(usize, u
         last = Some(num);
     }
     first.zip(last)
-}
-
-/// Shared read-range normalization from raw tool JSON input. Used by both
-/// `ReadTool` and `agentgrep` exposure tracking so defaults never drift apart.
-pub(crate) fn normalize_read_range_from_value(input: &Value) -> Result<NormalizedReadRange> {
-    let start_line = input
-        .get("start_line")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as usize);
-    let end_line = input
-        .get("end_line")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as usize);
-    let offset = input
-        .get("offset")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as usize);
-    let limit = input
-        .get("limit")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as usize);
-    normalize_read_range_fields(start_line, end_line, offset, limit)
 }
 
 fn normalize_read_range(params: &ReadInput) -> Result<NormalizedReadRange> {
@@ -228,6 +206,80 @@ struct BoundedTextRead {
     truncated_by_byte_budget: bool,
 }
 
+enum BoundedLine {
+    Eof,
+    Line { truncated_at_cap: bool },
+}
+
+/// Advance `reader` past one `\n`-terminated line (or to EOF) using O(1) memory.
+/// Returns `Ok(false)` when EOF was reached before consuming any bytes.
+async fn skip_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<bool> {
+    let mut saw_any = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(saw_any);
+        }
+        saw_any = true;
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            reader.consume(nl + 1);
+            return Ok(true);
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
+/// Read one `\n`-terminated line (or to EOF) into `buf`, capping buffered bytes
+/// at `LINE_CAPTURE_LIMIT` and draining any remainder in O(1) memory.
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let mut saw_any = false;
+    let mut truncated_at_cap = false;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(if saw_any {
+                BoundedLine::Line { truncated_at_cap }
+            } else {
+                BoundedLine::Eof
+            });
+        }
+        saw_any = true;
+
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            let line_chunk = &chunk[..=nl];
+            let room = LINE_CAPTURE_LIMIT.saturating_sub(buf.len());
+            if line_chunk.len() <= room {
+                buf.extend_from_slice(line_chunk);
+            } else {
+                if room > 0 {
+                    buf.extend_from_slice(&line_chunk[..room]);
+                }
+                truncated_at_cap = true;
+            }
+            reader.consume(nl + 1);
+            return Ok(BoundedLine::Line { truncated_at_cap });
+        }
+
+        let room = LINE_CAPTURE_LIMIT.saturating_sub(buf.len());
+        if chunk.len() <= room {
+            buf.extend_from_slice(chunk);
+        } else {
+            if room > 0 {
+                buf.extend_from_slice(&chunk[..room]);
+            }
+            truncated_at_cap = true;
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
 async fn read_text_file_bounded(
     path: &Path,
     range: NormalizedReadRange,
@@ -253,31 +305,57 @@ async fn read_text_file_bounded(
         if lines_seen >= end_exclusive {
             break;
         }
-        buf.clear();
-        let bytes_read = reader.read_until(b'\n', &mut buf).await?;
-        if bytes_read == 0 {
-            hit_eof = true;
-            break;
-        }
-        let line_index = lines_seen;
-        lines_seen += 1;
-        if line_index < range.offset {
+        if lines_seen < range.offset {
+            if !skip_line(&mut reader).await? {
+                hit_eof = true;
+                break;
+            }
+            lines_seen += 1;
             continue;
         }
-        let raw_line = std::str::from_utf8(&buf).map_err(|err| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("stream did not contain valid UTF-8: {err}"),
-            )
-        })?;
-        let line = raw_line
-            .strip_suffix("\r\n")
-            .or_else(|| raw_line.strip_suffix('\n'))
-            .unwrap_or(raw_line);
+        let truncated_at_cap = match read_line_bounded(&mut reader, &mut buf).await? {
+            BoundedLine::Eof => {
+                hit_eof = true;
+                break;
+            }
+            BoundedLine::Line { truncated_at_cap } => truncated_at_cap,
+        };
+        let line_index = lines_seen;
+        lines_seen += 1;
+
+        let raw_line = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(err) if truncated_at_cap && err.error_len().is_none() => {
+                // Capture cap split a trailing multi-byte UTF-8 sequence;
+                // `LINE_CAPTURE_LIMIT = MAX_LINE_LEN + 4` ensures `valid_up_to`
+                // still exceeds `MAX_LINE_LEN`.
+                std::str::from_utf8(&buf[..err.valid_up_to()]).map_err(|inner| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("stream did not contain valid UTF-8: {inner}"),
+                    )
+                })?
+            }
+            Err(err) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("stream did not contain valid UTF-8: {err}"),
+                )
+                .into());
+            }
+        };
+        let line = if truncated_at_cap {
+            raw_line
+        } else {
+            raw_line
+                .strip_suffix("\r\n")
+                .or_else(|| raw_line.strip_suffix('\n'))
+                .unwrap_or(raw_line)
+        };
         let line_num = line_index + 1;
 
         line_scratch.clear();
-        let line_was_truncated = if line.len() > MAX_LINE_LEN {
+        let line_was_truncated = if truncated_at_cap || line.len() > MAX_LINE_LEN {
             let _ = writeln!(
                 line_scratch,
                 "{:>5}\t{}...",
@@ -469,7 +547,8 @@ impl Tool for ReadTool {
             )));
         }
 
-        // Read file using a bounded streaming reader (stop after range + 1-line lookahead).
+        // Read file using a bounded streaming reader (stop after range + O(1)
+        // lookahead, with bounded per-line buffering).
         let soft_byte_budget = (!explicit_range_size && !accept_large_output)
             .then_some(READ_DEFAULT_MAX_BYTES);
         let read_result = read_text_file_bounded(&path, range, soft_byte_budget).await?;

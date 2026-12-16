@@ -716,19 +716,29 @@ async fn read_tool_implicit_byte_budget_breaks_at_line_boundary_with_continuatio
 }
 
 #[test]
-fn shared_normalize_read_range_from_value_matches_default_limit() {
-    let default_range = normalize_read_range_from_value(&json!({"file_path": "a.rs"})).unwrap();
+fn normalize_read_range_uses_default_limit_for_both_styles() {
+    let default_range = normalize_read_range(&ReadInput {
+        file_path: "a.rs".into(),
+        start_line: None,
+        end_line: None,
+        offset: None,
+        limit: None,
+    })
+    .unwrap();
     assert_eq!(default_range.start_line_1based(), 1);
-    assert_eq!(default_range.end_line_1based(), DEFAULT_LIMIT);
+    assert_eq!(default_range.limit, DEFAULT_LIMIT);
     assert_eq!(default_range.style, ReadRangeStyle::StartEnd);
 
-    let offset_range = normalize_read_range_from_value(&json!({
-        "file_path": "a.rs",
-        "offset": 100
-    }))
+    let offset_range = normalize_read_range(&ReadInput {
+        file_path: "a.rs".into(),
+        start_line: None,
+        end_line: None,
+        offset: Some(100),
+        limit: None,
+    })
     .unwrap();
     assert_eq!(offset_range.start_line_1based(), 101);
-    assert_eq!(offset_range.end_line_1based(), 100 + DEFAULT_LIMIT);
+    assert_eq!(offset_range.limit, DEFAULT_LIMIT);
     assert_eq!(offset_range.style, ReadRangeStyle::OffsetLimit);
 }
 
@@ -759,4 +769,122 @@ async fn read_tool_handles_crlf_and_preserves_bare_cr_at_eof() {
     assert!(output.output.contains("    1\talpha\n"));
     assert!(!output.output.contains("alpha\r"));
     assert!(output.output.contains("    2\tbeta\r\n"));
+}
+
+#[tokio::test]
+async fn read_line_bounded_caps_memory_for_huge_single_line() {
+    // 256 KiB minified single line followed by a second short line.
+    let mut payload = vec![b'x'; 256 * 1024];
+    payload.push(b'\n');
+    payload.extend_from_slice(b"second line\n");
+
+    let mut reader = BufReader::with_capacity(4096, std::io::Cursor::new(payload));
+    let mut buf = Vec::with_capacity(256);
+
+    let first = read_line_bounded(&mut reader, &mut buf)
+        .await
+        .expect("first line");
+    assert!(matches!(first, BoundedLine::Line { truncated_at_cap: true }));
+    assert_eq!(buf.len(), LINE_CAPTURE_LIMIT);
+    assert!(
+        buf.capacity() <= LINE_CAPTURE_LIMIT * 2,
+        "buffer capacity grew beyond bounded capture limit: {}",
+        buf.capacity()
+    );
+
+    let second = read_line_bounded(&mut reader, &mut buf)
+        .await
+        .expect("second line");
+    assert!(matches!(second, BoundedLine::Line { truncated_at_cap: false }));
+    assert_eq!(buf, b"second line\n");
+
+    let eof = read_line_bounded(&mut reader, &mut buf)
+        .await
+        .expect("eof");
+    assert!(matches!(eof, BoundedLine::Eof));
+}
+
+#[tokio::test]
+async fn read_tool_skips_huge_line_and_handles_capture_cap_utf8_and_crlf_boundaries() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let tool = ReadTool::new();
+
+    // 1. Skipping a huge line before start_line=2 reads line 2 cleanly with O(1) skip.
+    let skip_path = temp.path().join("huge_first.txt");
+    let mut skip_bytes = vec![b'a'; 512 * 1024];
+    skip_bytes.push(b'\n');
+    skip_bytes.extend_from_slice(b"target line two\n");
+    std::fs::write(&skip_path, skip_bytes).expect("write huge_first");
+    let skipped = tool
+        .execute(
+            json!({"file_path": "huge_first.txt", "start_line": 2, "limit": 5}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("skip huge line");
+    assert_eq!(skipped.output, "    2\ttarget line two\n");
+
+    // 2. Boundary cases around MAX_LINE_LEN (2000) and LINE_CAPTURE_LIMIT (2004):
+    // - Line 1: exactly 2000 ASCII bytes + "\r\n" -> MUST NOT truncate.
+    // - Line 2: 2001 ASCII bytes + 4-byte emoji (split across capture cap!) + "\n" -> truncates cleanly to 2000 ASCII bytes + "...".
+    // - Line 3: 1998 ASCII bytes + 4-byte emoji + "\r\n" (2004 bytes total) -> truncates cleanly to 1998 ASCII bytes + "...".
+    // - Line 4: 64 KiB single line with no trailing newline -> truncates cleanly to 2000 bytes + "...".
+    let boundary_path = temp.path().join("boundaries.txt");
+    let mut data = Vec::new();
+    data.extend_from_slice(&vec![b'a'; MAX_LINE_LEN]);
+    data.extend_from_slice(b"\r\n");
+    data.extend_from_slice(&vec![b'b'; MAX_LINE_LEN + 1]);
+    data.extend_from_slice("🦀\n".as_bytes());
+    data.extend_from_slice(&vec![b'c'; MAX_LINE_LEN - 2]);
+    data.extend_from_slice("🦀\r\n".as_bytes());
+    data.extend_from_slice(&vec![b'd'; 64 * 1024]);
+    std::fs::write(&boundary_path, data).expect("write boundaries");
+
+    let out = tool
+        .execute(
+            json!({"file_path": "boundaries.txt"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("read boundaries");
+
+    let lines: Vec<&str> = out.output.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0], format!("    1\t{}", "a".repeat(MAX_LINE_LEN)));
+    assert_eq!(lines[1], format!("    2\t{}...", "b".repeat(MAX_LINE_LEN)));
+    assert_eq!(
+        lines[2],
+        format!("    3\t{}...", "c".repeat(MAX_LINE_LEN - 2))
+    );
+    assert_eq!(lines[3], format!("    4\t{}...", "d".repeat(MAX_LINE_LEN)));
+
+    // 3. Genuine invalid UTF-8 in prefix and truncated UTF-8 at exact capture-cap EOF still error.
+    let bad_prefix = temp.path().join("bad_prefix.txt");
+    let mut bad_bytes = b"hello ".to_vec();
+    bad_bytes.push(0xFF);
+    bad_bytes.extend_from_slice(&vec![b'z'; 4096]);
+    std::fs::write(&bad_prefix, bad_bytes).expect("write bad_prefix");
+    assert!(
+        tool.execute(
+            json!({"file_path": "bad_prefix.txt"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .is_err(),
+        "invalid UTF-8 byte in prefix must fail"
+    );
+
+    let bad_eof = temp.path().join("bad_eof.txt");
+    let mut eof_bytes = vec![b'e'; LINE_CAPTURE_LIMIT - 1];
+    eof_bytes.push(0xF0); // incomplete 4-byte UTF-8 sequence at exact cap EOF
+    std::fs::write(&bad_eof, eof_bytes).expect("write bad_eof");
+    assert!(
+        tool.execute(
+            json!({"file_path": "bad_eof.txt"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .is_err(),
+        "incomplete UTF-8 at EOF without trailing line bytes must fail"
+    );
 }

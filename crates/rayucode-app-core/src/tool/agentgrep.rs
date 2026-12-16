@@ -217,6 +217,7 @@ struct PendingTraceRegion {
 struct ToolExposureObservation {
     tool: ToolCall,
     content: String,
+    is_error: bool,
     timestamp: Option<DateTime<Utc>>,
     message_index: usize,
 }
