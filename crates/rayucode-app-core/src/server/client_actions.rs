@@ -248,9 +248,14 @@ pub(super) fn handle_input_shell(
 }
 
 fn normalize_saved_agent_model(model: Option<String>) -> Option<String> {
-    model
+    let trimmed = model
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty() && !super::comm_session::is_clear_default_sentinel(value))
+        .filter(|value| !value.is_empty() && !super::comm_session::is_clear_default_sentinel(value))?;
+    if super::comm_session::is_inherit_sentinel(&trimmed) {
+        Some("inherit".to_string())
+    } else {
+        Some(trimmed)
+    }
 }
 
 /// Broadcast updated session agent-model overrides to every client attached to
@@ -1145,6 +1150,8 @@ fn clone_split_session_with_boundary(
     // them, and another account rejects the whole request with a 400.
     child.provider_key = parent.provider_key.clone();
     child.route_api_method = parent.route_api_method.clone();
+    child.agent_model_overrides = parent.current_agent_model_overrides();
+    child.subagent_model = parent.effective_subagent_model();
     child.status = crate::session::SessionStatus::Closed;
     // The parent agent keeps ownership of any in-flight request; tell the
     // forked agent so it treats the next prompt as fresh work instead of
@@ -1188,7 +1195,8 @@ fn create_transfer_child_session(
     child.model = parent.model.clone();
     child.provider_key = parent.provider_key.clone();
     child.route_api_method = parent.route_api_method.clone();
-    child.subagent_model = parent.subagent_model.clone();
+    child.agent_model_overrides = parent.current_agent_model_overrides();
+    child.subagent_model = parent.effective_subagent_model();
     child.improve_mode = parent.improve_mode;
     child.autoreview_enabled = parent.autoreview_enabled;
     child.autojudge_enabled = parent.autojudge_enabled;

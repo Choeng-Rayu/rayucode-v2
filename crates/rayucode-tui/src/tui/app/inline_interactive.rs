@@ -2445,6 +2445,17 @@ impl App {
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> Result<bool> {
+        let is_agent_preview = self
+            .inline_interactive_state
+            .as_ref()
+            .is_some_and(|picker| picker.preview && agent_models_picker_view(picker).is_some());
+        if is_agent_preview
+            && modifiers.contains(KeyModifiers::CONTROL)
+            && key_char_eq_ignore_ascii_case(code, 'g')
+        {
+            self.handle_inline_interactive_key(code, modifiers)?;
+            return Ok(true);
+        }
         let active = self
             .inline_interactive_state
             .as_ref()

@@ -620,3 +620,32 @@ fn transfer_and_subagent_errors_reset_launch_and_status_state() {
     super::super::handle_disconnect(&mut app, &mut run_state, None);
     assert!(!app.pending_transfer_request);
 }
+
+#[test]
+fn read_only_subagent_model_result_preserves_legacy_subagent_model_pin() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.session.subagent_model = Some("legacy-pin".into());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let mut remote = RemoteConnection::dummy();
+
+    // A read-only `/subagent-model show` snapshot on a legacy-only session has
+    // empty `overrides: {}` and `model: "legacy-pin"`. The client must keep
+    // `app.session.subagent_model` instead of wiping it to None.
+    assert!(handle_server_event(
+        &mut app,
+        ServerEvent::RuntimeCommandResult {
+            id: 55,
+            command: "subagent_model".into(),
+            data: serde_json::json!({
+                "scope": "session",
+                "model": "legacy-pin",
+                "overrides": {},
+            }),
+            message: "Subagent model: legacy-pin (session pin (legacy))".into(),
+        },
+        &mut remote,
+    ));
+    assert_eq!(app.session.subagent_model.as_deref(), Some("legacy-pin"));
+}

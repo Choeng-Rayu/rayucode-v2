@@ -216,6 +216,51 @@ fn env_respects_explicit_user_subagent_env_and_rayucode_worker_choice() {
         env_ineligible["CLAUDE_CODE_SUBAGENT_MODEL"],
         "rayu-sonnet-4-6"
     );
+
+    // 5. Global agent profiles (`profile:<name>` or bare profile name), mixed-case
+    //    `Rayu:` prefix, and clear sentinels resolve properly for Claude Code.
+    let profiles = vec![crate::config::AgentProfile {
+        name: "coder".to_string(),
+        model: "Rayu:rayu-opus-4-6".to_string(),
+        description: "Deep coding worker".to_string(),
+        effort: Some("high".to_string()),
+    }];
+    let from_prefixed_profile =
+        super::resolve_configured_claude_subagent_model(Some("profile:coder"), &profiles);
+    let env_from_profile = env_map(&claude_env(
+        "http://127.0.0.1:7644",
+        "tok",
+        "rayu-sonnet-4-6",
+        models.get("rayu-sonnet-4-6"),
+        &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        from_prefixed_profile.as_deref(),
+        &models.data,
+        no_overrides,
+    ));
+    assert_eq!(
+        env_from_profile["CLAUDE_CODE_SUBAGENT_MODEL"],
+        "rayu-opus-4-6"
+    );
+
+    let from_clear_sentinel =
+        super::resolve_configured_claude_subagent_model(Some("default"), &profiles);
+    assert_eq!(from_clear_sentinel, None);
+    let env_from_clear = env_map(&claude_env(
+        "http://127.0.0.1:7644",
+        "tok",
+        "rayu-sonnet-4-6",
+        models.get("rayu-sonnet-4-6"),
+        &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        Some("default"),
+        &models.data,
+        no_overrides,
+    ));
+    assert_eq!(
+        env_from_clear["CLAUDE_CODE_SUBAGENT_MODEL"],
+        "rayu-haiku-4-6"
+    );
 }
 
 #[test]

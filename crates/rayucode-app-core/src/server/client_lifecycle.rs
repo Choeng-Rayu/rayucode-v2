@@ -4541,9 +4541,17 @@ pub(super) async fn handle_client(
                                 _ => unreachable!(),
                             }
                         };
-                        if outcome.is_ok() {
-                            let overrides =
-                                crate::session::Session::read_agent_model_overrides(&client_session_id);
+                        if let Ok((ref data, _)) = outcome
+                            && super::runtime_commands::command_mutates_agent_models(parsed, &args)
+                        {
+                            let overrides = serde_json::from_value::<
+                                crate::session::AgentModelOverrides,
+                            >(data["overrides"].clone())
+                            .unwrap_or_else(|_| {
+                                crate::session::Session::read_agent_model_overrides(
+                                    &client_session_id,
+                                )
+                            });
                             super::client_actions::broadcast_agent_models_changed(
                                 &swarm_members,
                                 &client_session_id,

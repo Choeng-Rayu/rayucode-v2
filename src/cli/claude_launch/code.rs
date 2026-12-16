@@ -58,7 +58,11 @@ pub(crate) async fn run(opts: &LaunchOptions) -> Result<()> {
     save_model(&state_path, &choice.id)?;
 
     let limits = limits_for(&choice.id, &opts.extra_args, &models.data);
-    let configured_subagent_model = crate::config::Config::load().agents.swarm_model;
+    let config = crate::config::Config::load();
+    let configured_subagent_model = resolve_configured_claude_subagent_model(
+        config.agents.swarm_model.as_deref(),
+        &config.agents.profiles,
+    );
     let mut env = claude_env(
         &base_url,
         &token,
@@ -546,6 +550,27 @@ fn tiers_collapsed_to_worker_default(
     !non_empty.is_empty() && non_empty.iter().all(|id| *id == worker_default)
 }
 
+/// Resolve a saved global `agents.swarm_model` preference (including optional
+/// `profile:<name>` or bare profile references) before passing it into
+/// `claude_env`. Clear-default sentinels normalize to `None`.
+pub(crate) fn resolve_configured_claude_subagent_model(
+    configured_subagent_model: Option<&str>,
+    profiles: &[crate::config::AgentProfile],
+) -> Option<String> {
+    let raw = configured_subagent_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "default" | "reset" | "clear" | "none"
+    ) {
+        return None;
+    }
+    let resolved = crate::session::resolve_profile_reference(profiles, raw);
+    let trimmed = resolved.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Resolve `CLAUDE_CODE_SUBAGENT_MODEL`: explicit RayuCode user worker choice
 /// (`inherit`/`coordinator` or an eligible Rayu bridge model id) > eligible
 /// admin `default_subagent_model` > selected main `model`.
@@ -559,16 +584,22 @@ fn subagent_model_for_claude_code(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if raw.eq_ignore_ascii_case("inherit") || raw.eq_ignore_ascii_case("coordinator") {
+        if matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "default" | "reset" | "clear" | "none"
+        ) {
+            // Fall through to admin default / selected main model.
+        } else if raw.eq_ignore_ascii_case("inherit") || raw.eq_ignore_ascii_case("coordinator") {
             return selected.to_string();
-        }
-        let candidate = raw
-            .strip_prefix("rayu:")
-            .or_else(|| raw.strip_prefix("RAYU:"))
-            .unwrap_or(raw)
-            .trim();
-        if rows.iter().any(|row| row.id == candidate) {
-            return candidate.to_string();
+        } else {
+            let candidate = raw
+                .split_once(':')
+                .filter(|(prefix, _)| prefix.trim().eq_ignore_ascii_case("rayu"))
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or(raw);
+            if rows.iter().any(|row| row.id == candidate) {
+                return candidate.to_string();
+            }
         }
     }
     if let Some(worker_default) = default_subagent_model

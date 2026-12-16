@@ -1493,7 +1493,8 @@ pub(super) async fn handle_comm_list_models(
         } else {
             decision
                 .model
-                .map(|model| format!("{model} ({})", decision.source.label()))
+                .as_deref()
+                .map(|model| format!("{model} ({})", decision.source_summary()))
         }
     });
 

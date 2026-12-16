@@ -1663,4 +1663,109 @@ fn test_agent_singular_alias_and_subagent_model_share_one_picker_and_scope_toggl
     });
 }
 
+#[test]
+fn test_subagent_picker_highlights_saved_profile_without_false_conflict_and_preserves_effort() {
+    with_temp_rayu_home(|| {
+        let mut app = create_test_app();
+        configure_test_remote_models(&mut app);
+        app.session
+            .upsert_session_agent_profile(crate::config::AgentProfile {
+                name: "coder".to_string(),
+                model: "openai-api:gpt-5.4".to_string(),
+                description: "Code worker".to_string(),
+                effort: Some("high".to_string()),
+            })
+            .unwrap();
+        app.session
+            .set_agent_model_override("swarm", Some("profile:coder".to_string()))
+            .unwrap();
+
+        // Status resolves the profile once with its name & effort and reports no false conflict.
+        let (decision, conflict) =
+            crate::tui::app::inline_interactive::resolve_tui_subagent_decision(&app, false, false);
+        assert!(
+            conflict.is_none(),
+            "synced canonical+legacy profile pin must never be reported as a conflict: {conflict:?}"
+        );
+        let decision = decision.expect("profile:coder should resolve cleanly");
+        assert_eq!(decision.profile_name.as_deref(), Some("coder"));
+        assert_eq!(decision.effort.as_deref(), Some("high"));
+
+        // Reopening the shared picker highlights `profile:coder` and does not add a bogus saved-override row.
+        app.open_agent_model_picker(crate::tui::AgentModelTarget::Swarm);
+        let picker = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("picker should open");
+        let profile_row = picker
+            .entries
+            .iter()
+            .find(|e| e.name == "profile:coder")
+            .expect("profile:coder row should exist");
+        assert!(profile_row.is_current, "profile:coder must be highlighted as current");
+        assert!(
+            !picker
+                .entries
+                .iter()
+                .any(|e| e.options.iter().any(|o| o.provider == "saved override")),
+            "matching profile row must not duplicate a synthetic saved override row"
+        );
+    });
+}
+
+#[test]
+fn test_remote_subagent_model_preview_enter_dispatches_set_agent_model_and_ctrl_g_toggles_scope() {
+    with_temp_rayu_home(|| {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt_guard = rt.enter();
+        let mut app = create_test_app();
+        configure_test_remote_models(&mut app);
+        app.is_remote = true;
+
+        // Typing `/subagent-model` opens preview mode.
+        app.input = "/subagent-model".to_string();
+        app.cursor_pos = app.input.len();
+        app.sync_model_picker_preview_from_input();
+        assert!(
+            app.inline_interactive_state
+                .as_ref()
+                .is_some_and(|p| p.preview),
+            "/subagent-model should open inline preview"
+        );
+        // Move to row 1 (`Inherit main model`) and press Enter while in preview!
+        app.inline_interactive_state.as_mut().unwrap().selected = 1;
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+        rt.block_on(app.handle_remote_key(KeyCode::Enter, KeyModifiers::NONE, &mut remote))
+            .unwrap();
+        assert!(
+            app.pending_agent_model_request_id.is_some(),
+            "Enter from /subagent-model preview in remote mode must dispatch Request::SetAgentModel"
+        );
+        assert!(app.inline_interactive_state.is_none());
+
+        // Ctrl+G while in `/subagent-model` preview switches scope from session to global.
+        app.agent_models_global_scope = false;
+        app.input = "/subagent-model".to_string();
+        app.cursor_pos = app.input.len();
+        app.sync_model_picker_preview_from_input();
+        assert!(
+            app.inline_interactive_state
+                .as_ref()
+                .is_some_and(|p| p.preview)
+        );
+        rt.block_on(app.handle_remote_key(KeyCode::Char('g'), KeyModifiers::CONTROL, &mut remote))
+            .unwrap();
+        assert!(
+            app.agent_models_global_scope,
+            "Ctrl+G in /subagent-model preview must toggle to global scope"
+        );
+        assert!(
+            app.inline_interactive_state
+                .as_ref()
+                .is_some_and(|p| !p.preview),
+            "Ctrl+G should focus the reopened picker in the toggled scope"
+        );
+    });
+}
+
 include!("panel_image_preview.rs");

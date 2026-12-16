@@ -412,18 +412,20 @@ impl App {
         let configured = if global_scope {
             load_agent_model_override(target)
         } else {
-            let canonical = self.session.effective_agent_model_for(
-                &session_id,
-                agent_model_target_slug(target),
-                None,
-            );
+            let canonical = self
+                .session
+                .raw_agent_model_override_for(&session_id, agent_model_target_slug(target));
             if target == AgentModelTarget::Swarm {
                 canonical.or_else(|| {
-                    self.session
-                        .subagent_model
-                        .clone()
-                        .map(|m| m.trim().to_string())
-                        .filter(|m| !m.is_empty())
+                    (!crate::session::Session::swarm_override_is_synced(&session_id))
+                        .then(|| {
+                            self.session
+                                .subagent_model
+                                .clone()
+                                .map(|m| m.trim().to_string())
+                                .filter(|m| !m.is_empty())
+                        })
+                        .flatten()
                 })
             } else {
                 canonical
@@ -533,7 +535,9 @@ impl App {
             && !is_inherit_saved
         {
             let already_present = picker.entries.iter().any(|entry| {
-                model_entry_saved_spec(entry) == saved || model_entry_base_name(entry) == saved
+                entry.is_current
+                    || model_entry_saved_spec(entry) == saved
+                    || model_entry_base_name(entry) == saved
             });
             if !already_present {
                 picker.entries.insert(
@@ -569,8 +573,9 @@ impl App {
         }
 
         if target == AgentModelTarget::Swarm {
-            let (default_decision, conflict) =
-                resolve_tui_subagent_model_decision(self, true, global_scope);
+            let (default_decision, _) =
+                resolve_tui_subagent_model_decision(self, global_scope, true);
+            let (_, conflict) = resolve_tui_subagent_model_decision(self, global_scope, false);
             let default_resolved = match default_decision {
                 Ok(decision) => format_subagent_decision_short(&decision),
                 Err(error) => format!("invalid ({error})"),

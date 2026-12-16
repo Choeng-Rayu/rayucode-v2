@@ -1186,9 +1186,9 @@ export type TurnStopReason = "interrupted" | "failure" | "crash" | "provider_gua
 
 /** Decision source reported by v1.22+ daemons (`subagent_default_v1`). */
 export type SubagentModelSource =
-  | "explicit_human_one_run"
+  | "explicit_human"
   | "session_override"
-  | "legacy_session_fallback"
+  | "legacy_session_pin"
   | "global_config"
   | "rayu_admin_default"
   | "inherit_parent"
@@ -1216,16 +1216,23 @@ export interface SubagentModelDecision {
   source_label: string;
   fallback_reason: SubagentModelFallbackReason | null;
   fallback_summary: string | null;
+  inherited_parent: boolean;
 }
 
 export interface ParsedSubagentModelSnapshot {
-  /** Authoritative decision when the daemon supports `subagent_default_v1`; synthesized or null on older daemons. */
+  /** Authoritative decision when the daemon supports `subagent_default_v1`; null on older daemons or decision error. */
   decision: SubagentModelDecision | null;
+  /** Actionable resolution error when a saved user pin (e.g. unknown `profile:`) could not resolve. */
+  decision_error: string | null;
   legacy_conflict: LegacySubagentModelConflict | null;
   /** Session-scoped saved choice (`agent_model_overrides.swarm` or legacy `subagent_model`). */
   session_choice: string | null;
   /** Global saved choice (`config.agents.swarm_model`). */
   global_choice: string | null;
+  /** Effective display model string, if present. */
+  effective_model: string | null;
+  /** Admin-configured Rayu default subagent model from the active catalog, if available. */
+  rayu_default_subagent_model: string | null;
 }
 
 function asNonEmptyString(value: unknown): string | null {
@@ -1238,39 +1245,109 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function defaultSubagentSourceLabel(source: string): string {
+  switch (source) {
+    case "explicit_human":
+      return "one-run override";
+    case "session_override":
+      return "session override";
+    case "legacy_session_pin":
+      return "session pin (legacy)";
+    case "global_config":
+      return "global default";
+    case "rayu_admin_default":
+      return "Rayu default";
+    case "inherit_parent":
+      return "inherit main model";
+    default:
+      return source;
+  }
+}
+
+function defaultSubagentFallbackSummary(reason: string | null): string | null {
+  switch (reason) {
+    case "explicit_inherit":
+      return "explicitly set to inherit main model";
+    case "rayu_catalog_cold":
+      return "Rayu model catalog not yet loaded";
+    case "rayu_default_unavailable":
+      return "no eligible Rayu default subagent model";
+    case "external_provider_coordinator":
+      return "coordinator uses a non-Rayu provider";
+    default:
+      return reason;
+  }
+}
+
 /**
  * Parse a typed `SubagentModelDecision` and legacy-compatible fields from an
  * `agents` or `subagent_model` `RuntimeCommandOutput.data` payload.
  *
- * Tolerates older (< v1.22) daemons where `decision`, `subagent_decision`,
- * `source`, or `legacy_conflict` are omitted.
+ * Matches both `RuntimeCommand::SubagentModel` (`decision`, `configured_default`,
+ * `model`, `source_label`, `decision_error`) and `RuntimeCommand::Agents`
+ * (`subagent_decision`, `defaults.swarm`, `overrides.swarm`, `subagent_model`),
+ * and tolerates older (< v1.22) daemons where `decision` / `source` are omitted.
  */
 export function parseSubagentModelSnapshot(data: unknown): ParsedSubagentModelSnapshot {
   const root = asRecord(data);
   if (!root) {
     return {
       decision: null,
+      decision_error: null,
       legacy_conflict: null,
       session_choice: null,
       global_choice: null,
+      effective_model: null,
+      rayu_default_subagent_model: null,
     };
   }
 
+  const scope = asNonEmptyString(root.scope);
   const overrides = asRecord(root.overrides);
+  const defaults = asRecord(root.defaults);
   const globalMap = asRecord(root.global);
-  const session_choice =
-    asNonEmptyString(overrides?.swarm) ??
-    asNonEmptyString(root.session_subagent_model) ??
-    asNonEmptyString(root.subagent_model);
+  const effectiveMap = asRecord(root.effective);
+
   const global_choice =
+    asNonEmptyString(defaults?.swarm) ??
+    asNonEmptyString(root.configured_default) ??
     asNonEmptyString(globalMap?.swarm) ??
     asNonEmptyString(root.global_subagent_model);
 
+  const rawSessionFallback =
+    asNonEmptyString(root.session_subagent_model) ??
+    asNonEmptyString(root.subagent_model) ??
+    asNonEmptyString(root.model);
+  const isSessionlessGlobal =
+    scope === "global" &&
+    !asNonEmptyString(overrides?.swarm) &&
+    rawSessionFallback !== null &&
+    rawSessionFallback === global_choice;
+
+  const session_choice =
+    asNonEmptyString(overrides?.swarm) ??
+    (isSessionlessGlobal ? null : rawSessionFallback);
+
   const rawDecision = asRecord(root.decision) ?? asRecord(root.subagent_decision);
+  const decision_error =
+    asNonEmptyString(root.decision_error) ?? asNonEmptyString(rawDecision?.error);
+
   let decision: SubagentModelDecision | null = null;
-  if (rawDecision) {
-    const source = asNonEmptyString(rawDecision.source) ?? "unknown";
-    const source_label = asNonEmptyString(rawDecision.source_label) ?? source;
+  if (rawDecision && !asNonEmptyString(rawDecision.error)) {
+    const source = asNonEmptyString(rawDecision.source) ?? asNonEmptyString(root.source) ?? "unknown";
+    const fallback_reason =
+      asNonEmptyString(rawDecision.fallback_reason) ?? asNonEmptyString(root.fallback_reason);
+    const source_label =
+      asNonEmptyString(rawDecision.source_label) ??
+      asNonEmptyString(root.source_label) ??
+      defaultSubagentSourceLabel(source);
+    const fallback_summary =
+      asNonEmptyString(rawDecision.fallback_summary) ??
+      defaultSubagentFallbackSummary(fallback_reason);
+    const inherited_parent =
+      typeof rawDecision.inherited_parent === "boolean"
+        ? rawDecision.inherited_parent
+        : source === "inherit_parent" || fallback_reason === "explicit_inherit";
     decision = {
       model: asNonEmptyString(rawDecision.model),
       provider_key: asNonEmptyString(rawDecision.provider_key),
@@ -1279,12 +1356,16 @@ export function parseSubagentModelSnapshot(data: unknown): ParsedSubagentModelSn
       profile_name: asNonEmptyString(rawDecision.profile_name),
       source,
       source_label,
-      fallback_reason: asNonEmptyString(rawDecision.fallback_reason),
-      fallback_summary: asNonEmptyString(rawDecision.fallback_summary),
+      fallback_reason,
+      fallback_summary,
+      inherited_parent,
     };
   }
 
-  const rawConflict = asRecord(root.legacy_conflict) ?? asRecord(root.subagent_legacy_conflict);
+  const rawConflict =
+    asRecord(root.legacy_conflict) ??
+    asRecord(root.subagent_legacy_conflict) ??
+    asRecord(rawDecision?.legacy_conflict);
   let legacy_conflict: LegacySubagentModelConflict | null = null;
   if (rawConflict) {
     const canonical = asNonEmptyString(rawConflict.canonical);
@@ -1294,10 +1375,21 @@ export function parseSubagentModelSnapshot(data: unknown): ParsedSubagentModelSn
     }
   }
 
+  const effective_model =
+    asNonEmptyString(root.effective_model) ??
+    asNonEmptyString(effectiveMap?.swarm) ??
+    decision?.model ??
+    null;
+
+  const rayu_default_subagent_model = asNonEmptyString(root.rayu_default_subagent_model);
+
   return {
     decision,
+    decision_error,
     legacy_conflict,
     session_choice,
     global_choice,
+    effective_model,
+    rayu_default_subagent_model,
   };
 }

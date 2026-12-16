@@ -147,19 +147,7 @@ pub(super) fn save_agent_model_override(
     target: AgentModelTarget,
     model: Option<&str>,
 ) -> anyhow::Result<()> {
-    let mut cfg = crate::config::Config::load();
-    let value = model
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    match target {
-        AgentModelTarget::Swarm => cfg.agents.swarm_model = value,
-        AgentModelTarget::Review => cfg.autoreview.model = value,
-        AgentModelTarget::Judge => cfg.autojudge.model = value,
-        AgentModelTarget::Memory => cfg.agents.memory_model = value,
-        AgentModelTarget::Ambient => cfg.ambient.model = value,
-    }
-    cfg.save()
+    crate::config::Config::set_agent_model_default(agent_model_target_slug(target), model)
 }
 
 pub(super) fn model_entry_base_name(entry: &PickerEntry) -> String {
@@ -348,8 +336,8 @@ pub(in crate::tui::app) fn tui_coordinator_identity(
 
 pub(in crate::tui::app) fn resolve_tui_subagent_model_decision(
     app: &App,
-    clear_session: bool,
-    clear_global: bool,
+    global_scope: bool,
+    clear_current_scope: bool,
 ) -> (
     anyhow::Result<crate::server::SubagentModelDecision>,
     Option<crate::server::LegacySubagentModelConflict>,
@@ -357,18 +345,24 @@ pub(in crate::tui::app) fn resolve_tui_subagent_model_decision(
     let coordinator = tui_coordinator_identity(app);
     let config = crate::config::Config::load();
     let session_id = app.agent_models_session_id();
-    let profiles = if clear_session && !clear_global {
+    let clear_session = global_scope || clear_current_scope;
+    let clear_global = global_scope && clear_current_scope;
+    let profiles = if global_scope {
         config.agents.profiles.clone()
     } else {
         crate::session::effective_agent_profiles_for(&session_id)
     };
+    // Read raw saved choices without pre-resolving profile references so
+    // profile names, profile effort, and conflict comparisons stay exact.
     let session_override = if clear_session {
         None
     } else {
         app.session
-            .effective_agent_model_for(&session_id, "swarm", None)
+            .raw_agent_model_override_for(&session_id, "swarm")
     };
-    let legacy_session = if clear_session {
+    let legacy_session = if clear_session
+        || crate::session::Session::swarm_override_is_synced(&session_id)
+    {
         None
     } else {
         app.session
@@ -462,7 +456,8 @@ pub(in crate::tui::app) fn format_subagent_decision_status(app: &App, global_sco
 
 pub(super) fn agent_model_default_summary(target: AgentModelTarget, app: &App) -> String {
     if target == AgentModelTarget::Swarm {
-        let (result, _) = resolve_tui_subagent_model_decision(app, true, app.agent_models_global_scope);
+        let (result, _) =
+            resolve_tui_subagent_model_decision(app, app.agent_models_global_scope, true);
         return match result {
             Ok(decision) => format_subagent_decision_short(&decision),
             Err(error) => format!("invalid ({error})"),

@@ -120,62 +120,13 @@ pub(super) async fn create_headless_session(
     let client_session_id = new_agent.session_id().to_string();
 
     if let Some(model) = model_override {
-        // Build a model-switch request that preserves the coordinator's auth
-        // route (e.g. claude-api vs claude-oauth, or an openai-compatible
-        // profile) so the spawned headless agent reconstructs the exact
-        // provider/auth the coordinator was using instead of a config default.
-        let model_request = crate::provider::MultiProvider::model_switch_request_for_session_route(
+        apply_and_verify_worker_model_switch(
+            &mut new_agent,
             &model,
             provider_key_override.as_deref(),
             route_api_method_override.as_deref(),
-        );
-        // A worker that silently runs a model other than the requested one burns
-        // the wrong quota and produces results the caller attributes to the wrong
-        // model, with only a log line to explain it (#512, #514, #519). So check
-        // the *outcome*, not whether `set_model` returned Ok: a provider that
-        // cannot switch is fine as long as it already serves the requested model,
-        // and a switch that "succeeds" onto a different model is not.
-        let mut switch_error = new_agent.set_model(&model_request).err();
-        // Only inherited (non-pinned, non-Rayu) routes may heal a stale
-        // persisted credential pin; explicit user pins and Rayu routes must
-        // never silently switch providers or billing routes.
-        if allow_stale_credential_fallback
-            && let Some(error) = switch_error.as_ref()
-            && let Some((fallback, _)) =
-                crate::provider::stale_credential_route_fallback(&model_request)
-        {
-            crate::logging::warn(&format!(
-                "Headless session route '{model_request}' is not usable ({error}); retrying via '{fallback}'"
-            ));
-            if new_agent.set_model(&fallback).is_ok() {
-                switch_error = None;
-            }
-        }
-        if let Some(error) = switch_error.as_ref() {
-            crate::logging::warn(&format!(
-                "Failed to set headless session model override '{model}' (request '{model_request}'): {error}"
-            ));
-        }
-        let resolved = new_agent.provider_model();
-        let route_violated = !allow_stale_credential_fallback
-            && switch_error.is_some()
-            && !explicit_route_matches_agent(
-                &new_agent,
-                &model_request,
-                provider_key_override.as_deref(),
-                route_api_method_override.as_deref(),
-            );
-        if !models_are_equivalent(&resolved, &model) || route_violated {
-            let detail = switch_error
-                .map(|error| format!(": {error}"))
-                .unwrap_or_else(|| " (the switch reported success)".to_string());
-            anyhow::bail!(
-                "Cannot spawn session on model '{model}' (request '{model_request}'){detail}. \
-                 Refusing to silently switch models, providers, or billing routes (active route would run '{resolved}' on '{}'). \
-                 Check the model id, provider authentication, or update `/subagent-model` / `/agent`.",
-                new_agent.provider_handle().display_name(),
-            );
-        }
+            allow_stale_credential_fallback,
+        )?;
     }
 
     if let Some(effort) = effort_override
@@ -361,9 +312,81 @@ pub(super) async fn create_headless_session(
     .to_string())
 }
 
+/// Switch `agent` onto the resolved worker model + route and verify that it did
+/// not silently fall back to a different model, provider, or billing route.
+///
+/// Shared by both `create_headless_session` (swarm/subagent spawns) and
+/// `run_swarm_task` (the inline swarm task runner) so route enforcement stays
+/// identical across every worker path.
+pub(super) fn apply_and_verify_worker_model_switch(
+    agent: &mut Agent,
+    model: &str,
+    provider_key_override: Option<&str>,
+    route_api_method_override: Option<&str>,
+    allow_stale_credential_fallback: bool,
+) -> Result<()> {
+    let model_request = crate::provider::MultiProvider::model_switch_request_for_session_route(
+        model,
+        provider_key_override,
+        route_api_method_override,
+    );
+    if model_request.is_empty() {
+        return Ok(());
+    }
+    // A worker that silently runs a model other than the requested one burns
+    // the wrong quota and produces results the caller attributes to the wrong
+    // model, with only a log line to explain it (#512, #514, #519). So check
+    // the *outcome*, not whether `set_model` returned Ok: a provider that
+    // cannot switch is fine as long as it already serves the requested model,
+    // and a switch that "succeeds" onto a different model is not.
+    let mut switch_error = agent.set_model(&model_request).err();
+    // Only inherited (non-pinned, non-Rayu-default) routes may heal a stale
+    // persisted credential pin; explicit user pins and Rayu admin defaults must
+    // never silently switch providers or billing routes.
+    if allow_stale_credential_fallback
+        && let Some(error) = switch_error.as_ref()
+        && let Some((fallback, _)) =
+            crate::provider::stale_credential_route_fallback(&model_request)
+    {
+        crate::logging::warn(&format!(
+            "Worker session route '{model_request}' is not usable ({error}); retrying via '{fallback}'"
+        ));
+        if agent.set_model(&fallback).is_ok() {
+            switch_error = None;
+        }
+    }
+    if let Some(error) = switch_error.as_ref() {
+        crate::logging::warn(&format!(
+            "Failed to set worker session model override '{model}' (request '{model_request}'): {error}"
+        ));
+    }
+    let resolved = agent.provider_model();
+    let route_violated = !allow_stale_credential_fallback
+        && switch_error.is_some()
+        && !explicit_route_matches_agent(
+            agent,
+            &model_request,
+            provider_key_override,
+            route_api_method_override,
+        );
+    if !models_are_equivalent(&resolved, model) || route_violated {
+        let detail = switch_error
+            .map(|error| format!(": {error}"))
+            .unwrap_or_else(|| " (the switch reported success)".to_string());
+        anyhow::bail!(
+            "Cannot spawn session on model '{model}' (request '{model_request}'){detail}. \
+             Refusing to silently switch models, providers, or billing routes (active route would run '{resolved}' on '{}'). \
+             Check the model id, provider authentication, or update `/subagent-model` / `/agent`.",
+            agent.provider_handle().display_name(),
+        );
+    }
+    Ok(())
+}
+
 /// Whether a failed `set_model` for an explicit/pinned route still landed on
 /// the requested provider and credential route. Returns `false` if a Rayu route
-/// would run on a non-Rayu provider, or if an explicit auth-route prefix
+/// would run on a non-Rayu provider, if a non-Rayu explicit route would run on
+/// Rayu or a mismatched provider, or if an explicit credential route prefix
 /// (`openai-api:`, `claude-oauth:`, ...) failed to switch.
 fn explicit_route_matches_agent(
     agent: &Agent,
@@ -371,19 +394,82 @@ fn explicit_route_matches_agent(
     provider_key_override: Option<&str>,
     route_api_method_override: Option<&str>,
 ) -> bool {
+    let trimmed = model_request.trim();
+    let agent_is_rayu = super::comm_session::provider_is_rayu_hosted(agent.provider_handle().as_ref());
     let requests_rayu = route_api_method_override
         .is_some_and(|m| m.eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD))
         || provider_key_override
             .is_some_and(|k| k.eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD))
-        || model_request.trim().starts_with("rayu:");
+        || trimmed
+            .split_once(':')
+            .is_some_and(|(prefix, rest)| {
+                !rest.trim().is_empty()
+                    && prefix.trim().eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+            });
     if requests_rayu {
-        return super::comm_session::provider_is_rayu_hosted(agent.provider_handle().as_ref());
+        return agent_is_rayu;
     }
-    if let Some((_, prefix, _)) = crate::provider::explicit_model_provider_prefix(model_request)
-        && rayucode_provider_core::AuthRoute::parse_explicit_credential_prefix(prefix).is_some()
+
+    // Explicit dual-auth credential or named OAuth account prefixes cannot be
+    // verified as satisfied when `set_model` failed.
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && !rest.trim().is_empty()
+        && rayucode_provider_core::oauth_account_label(prefix.trim()).is_some()
     {
         return false;
     }
+    if let Some((provider_id, prefix, _)) = crate::provider::explicit_model_provider_prefix(trimmed) {
+        if rayucode_provider_core::AuthRoute::parse_explicit_credential_prefix(prefix).is_some() {
+            return false;
+        }
+        if agent_is_rayu {
+            return false;
+        }
+        let active_name = agent.provider_name();
+        return crate::provider::provider_from_model_key(&active_name) == Some(provider_id)
+            || active_name.eq_ignore_ascii_case(prefix);
+    }
+
+    // OpenRouter `@Provider` explicit routing.
+    if trimmed.contains('@') {
+        if agent_is_rayu {
+            return false;
+        }
+        return agent.provider_name().eq_ignore_ascii_case("openrouter");
+    }
+
+    // Explicit custom OpenAI-compatible profile prefix (e.g. `mygw:gpt-5.5`).
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let prefix = prefix.trim();
+        if !prefix.is_empty()
+            && !rest.trim().is_empty()
+            && (crate::provider_catalog::resolve_openai_compatible_profile_selection(prefix)
+                .is_some()
+                || crate::config::config().providers.contains_key(prefix))
+        {
+            if agent_is_rayu {
+                return false;
+            }
+            let route_matches = agent
+                .session_route_api_method()
+                .is_some_and(|m| m.eq_ignore_ascii_case(prefix) || m.ends_with(&format!(":{prefix}")));
+            return route_matches || agent.provider_name().eq_ignore_ascii_case(prefix);
+        }
+    }
+
+    // Explicit non-Rayu `route_api_method_override` or `provider_key_override`
+    // must never silently land on a Rayu-hosted agent.
+    if agent_is_rayu
+        && (route_api_method_override
+            .map(str::trim)
+            .is_some_and(|m| !m.is_empty())
+            || provider_key_override
+                .map(str::trim)
+                .is_some_and(|k| !k.is_empty()))
+    {
+        return false;
+    }
+
     true
 }
 
@@ -453,5 +539,113 @@ mod tests {
             "deepseek-v4-flash"
         ));
         assert!(!models_are_equivalent("gpt-5.6-sol", "gpt-5.5"));
+    }
+
+    struct FixedProvider {
+        name: &'static str,
+        display_name: &'static str,
+        model: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for FixedProvider {
+        async fn complete(
+            &self,
+            _messages: &[crate::message::Message],
+            _tools: &[crate::message::ToolDefinition],
+            _system: &str,
+            _resume_session_id: Option<&str>,
+        ) -> anyhow::Result<crate::provider::EventStream> {
+            anyhow::bail!("unused")
+        }
+
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn display_name(&self) -> String {
+            self.display_name.to_string()
+        }
+
+        fn model(&self) -> String {
+            self.model.to_string()
+        }
+
+        fn set_model(&self, model: &str) -> anyhow::Result<()> {
+            anyhow::bail!("provider {} cannot switch to '{model}'", self.name)
+        }
+
+        fn fork(&self) -> std::sync::Arc<dyn crate::provider::Provider> {
+            std::sync::Arc::new(Self {
+                name: self.name,
+                display_name: self.display_name,
+                model: self.model,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_non_rayu_provider_prefix_refuses_silent_fallback_to_rayu() {
+        let rayu: std::sync::Arc<dyn crate::provider::Provider> =
+            std::sync::Arc::new(FixedProvider {
+                name: "rayu",
+                display_name: "Rayu",
+                model: "gpt-5.5",
+            });
+        let registry = crate::tool::Registry::new(std::sync::Arc::clone(&rayu)).await;
+        let mut agent = crate::agent::Agent::new(rayu, registry);
+
+        // Even though the Rayu agent already serves bare `gpt-5.5`, an explicit
+        // non-Rayu provider prefix (copilot, claude, bedrock, openrouter) must
+        // fail with an actionable error instead of silently billing Rayu.
+        for pinned in [
+            "copilot:gpt-5.5",
+            "claude:gpt-5.5",
+            "bedrock:gpt-5.5",
+            "openai/gpt-5.5@OpenAI",
+        ] {
+            let err = super::apply_and_verify_worker_model_switch(
+                &mut agent,
+                pinned,
+                None,
+                None,
+                false,
+            )
+            .expect_err(&format!("must refuse silent Rayu fallback for {pinned}"));
+            assert!(
+                err.to_string().contains("Refusing to silently switch"),
+                "unexpected error for {pinned}: {err}"
+            );
+        }
+
+        // An explicit Rayu route on a non-Rayu provider must also fail.
+        let openai: std::sync::Arc<dyn crate::provider::Provider> =
+            std::sync::Arc::new(FixedProvider {
+                name: "openai",
+                display_name: "OpenAI",
+                model: "gpt-5.5",
+            });
+        let openai_registry = crate::tool::Registry::new(std::sync::Arc::clone(&openai)).await;
+        let mut openai_agent = crate::agent::Agent::new(openai, openai_registry);
+        let err = super::apply_and_verify_worker_model_switch(
+            &mut openai_agent,
+            "gpt-5.5",
+            Some("rayu"),
+            Some("rayu"),
+            false,
+        )
+        .expect_err("must refuse silent external fallback for Rayu route");
+        assert!(err.to_string().contains("Refusing to silently switch"));
+
+        // Inherited routes (`allow_stale_credential_fallback = true`) on a
+        // non-switching provider already serving the model still succeed.
+        super::apply_and_verify_worker_model_switch(
+            &mut openai_agent,
+            "gpt-5.5",
+            Some("openai"),
+            None,
+            true,
+        )
+        .expect("inherited route on matching model should succeed");
     }
 }

@@ -652,18 +652,37 @@ fn handle_server_event_inner(
             app.auto_poke_default_on = enabled;
         }
         // Keep the client's mirror of the daemon session's agent models in
-        // sync so /review, /judge and the /agents picker see the change.
+        // sync so /review, /judge and the /agents picker see the change, while
+        // preserving legacy-only `subagent_model` pins returned on read-only
+        // snapshots before migration.
         if matches!(command.as_str(), "agents" | "subagent_model")
             && let Ok(overrides) = serde_json::from_value::<crate::session::AgentModelOverrides>(
                 data["overrides"].clone(),
             )
         {
-            app.session.agent_model_overrides = overrides;
-            app.session.subagent_model = app
-                .session
-                .agent_model_overrides
+            let snapshot_subagent = overrides
                 .get("swarm")
-                .cloned();
+                .cloned()
+                .or_else(|| {
+                    data["subagent_model"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    (command == "subagent_model" && data["scope"].as_str() != Some("global"))
+                        .then(|| {
+                            data["model"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .flatten()
+                });
+            app.session.agent_model_overrides = overrides;
+            app.session.subagent_model = snapshot_subagent;
         }
         app.push_display_message(DisplayMessage::system(message));
         return true;
