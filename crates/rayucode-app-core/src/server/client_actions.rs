@@ -247,6 +247,38 @@ pub(super) fn handle_input_shell(
     });
 }
 
+fn normalize_saved_agent_model(model: Option<String>) -> Option<String> {
+    model
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && !super::comm_session::is_clear_default_sentinel(value))
+}
+
+/// Broadcast updated session agent-model overrides to every client attached to
+/// `session_id` (falling back to `client_event_tx` if the session is not yet
+/// registered in `swarm_members`).
+pub(super) async fn broadcast_agent_models_changed(
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    session_id: &str,
+    id: u64,
+    overrides: crate::session::AgentModelOverrides,
+    client_event_tx: Option<&mpsc::UnboundedSender<ServerEvent>>,
+) {
+    let event = ServerEvent::AgentModelsChanged {
+        id,
+        session_id: session_id.to_string(),
+        overrides,
+    };
+    let delivered = fanout_session_event(swarm_members, session_id, event.clone()).await;
+    if delivered == 0
+        && let Some(tx) = client_event_tx
+        && let Err(error) = tx.send(event)
+    {
+        crate::logging::debug(&format!(
+            "Client disconnected before event delivery: {error}"
+        ));
+    }
+}
+
 /// Routing for future workers is metadata, so it can be updated during a turn.
 pub(super) async fn set_session_agent_model(
     agent: &Arc<Mutex<Agent>>,
@@ -254,12 +286,14 @@ pub(super) async fn set_session_agent_model(
     target: &str,
     model: Option<String>,
 ) -> anyhow::Result<crate::session::AgentModelOverrides> {
+    let normalized = normalize_saved_agent_model(model);
     if let Ok(mut guard) = agent.try_lock() {
-        guard.set_agent_model_override(target, model)?;
-        Ok(guard.session_for_split().agent_model_overrides.clone())
+        guard.set_agent_model_override(target, normalized)?;
+        Ok(guard.session_for_split().current_agent_model_overrides())
     } else {
-        let mut session = Session::load_startup_stub(session_id)?;
-        session.set_agent_model_override(target, model)?;
+        let mut session = Session::load_startup_stub(session_id)
+            .unwrap_or_else(|_| Session::create_with_id(session_id.to_string(), None, None));
+        session.set_agent_model_override(target, normalized)?;
         Ok(session.agent_model_overrides)
     }
 }
@@ -272,25 +306,34 @@ pub(super) async fn set_global_agent_model(
     target: &str,
     model: Option<String>,
 ) -> anyhow::Result<crate::session::AgentModelOverrides> {
-    crate::config::Config::set_agent_model_default(target, model.as_deref())?;
+    let normalized = normalize_saved_agent_model(model);
+    crate::config::Config::set_agent_model_default(target, normalized.as_deref())?;
     // Report the session's current overrides so the client view stays exact.
     if let Ok(guard) = agent.try_lock() {
-        Ok(guard.session_for_split().agent_model_overrides.clone())
+        Ok(guard.session_for_split().current_agent_model_overrides())
     } else {
-        Ok(Session::load_startup_stub(session_id)?.agent_model_overrides)
+        Ok(Session::load_startup_stub(session_id)
+            .map(|s| s.current_agent_model_overrides())
+            .unwrap_or_else(|_| Session::read_agent_model_overrides(session_id)))
     }
 }
 
+/// Legacy `Request::SetSubagentModel` boundary: writes into canonical
+/// `agent_model_overrides["swarm"]` lock-free, synchronizes/clears legacy
+/// `Session.subagent_model`, replies `Done { id }` for older clients, and
+/// broadcasts `AgentModelsChanged` to all attached clients on this session.
 pub(super) async fn handle_set_subagent_model(
     id: u64,
+    session_id: &str,
     model: Option<String>,
     agent: &Arc<Mutex<Agent>>,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
-    let mut agent_guard = agent.lock().await;
-    match agent_guard.set_subagent_model(model) {
-        Ok(()) => {
+    match set_session_agent_model(agent, session_id, "swarm", model).await {
+        Ok(overrides) => {
             let _ = client_event_tx.send(ServerEvent::Done { id });
+            broadcast_agent_models_changed(swarm_members, session_id, 0, overrides, None).await;
         }
         Err(error) => {
             let _ = client_event_tx.send(ServerEvent::Error {

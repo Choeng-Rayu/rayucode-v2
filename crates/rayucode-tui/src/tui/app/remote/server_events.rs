@@ -653,12 +653,17 @@ fn handle_server_event_inner(
         }
         // Keep the client's mirror of the daemon session's agent models in
         // sync so /review, /judge and the /agents picker see the change.
-        if command == "agents"
+        if matches!(command.as_str(), "agents" | "subagent_model")
             && let Ok(overrides) = serde_json::from_value::<crate::session::AgentModelOverrides>(
                 data["overrides"].clone(),
             )
         {
             app.session.agent_model_overrides = overrides;
+            app.session.subagent_model = app
+                .session
+                .agent_model_overrides
+                .get("swarm")
+                .cloned();
         }
         app.push_display_message(DisplayMessage::system(message));
         return true;
@@ -1301,6 +1306,11 @@ fn handle_server_event_inner(
                 return false;
             }
             app.session.agent_model_overrides = overrides;
+            app.session.subagent_model = app
+                .session
+                .agent_model_overrides
+                .get("swarm")
+                .cloned();
             if app.pending_agent_model_request_id == Some(id) {
                 app.pending_agent_model_request_id = None;
                 app.set_status_notice(if app.agent_models_global_scope {

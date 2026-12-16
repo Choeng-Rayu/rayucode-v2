@@ -667,9 +667,14 @@ pub(super) async fn resolve_coordinator_routing_context(
     {
         let coordinator = CoordinatorSpawnIdentity::from_agent(&agent_guard);
         let session = agent_guard.session_for_split();
-        let session_swarm_override = sidecar_swarm
-            .or_else(|| session.agent_model_overrides.get("swarm").cloned());
-        let legacy_session_subagent_model = session.subagent_model.clone();
+        let session_swarm_override = sidecar_swarm.or_else(|| {
+            (!Session::swarm_override_is_synced(req_session_id))
+                .then(|| session.agent_model_overrides.get("swarm").cloned())
+                .flatten()
+        });
+        let legacy_session_subagent_model = (!Session::swarm_override_is_synced(req_session_id))
+            .then(|| session.subagent_model.clone())
+            .flatten();
         let rayu_admin_default = if coordinator.is_rayu_hosted {
             hosted_default_subagent_model_for_provider(
                 agent_guard.provider_handle().as_ref(),
@@ -960,10 +965,14 @@ pub fn resolve_agent_subagent_model_decision(
     let config = crate::config::Config::load();
     let coordinator = CoordinatorSpawnIdentity::from_agent(agent);
     let session = agent.session_for_split();
-    let canonical = Session::read_agent_model_overrides(&session.id)
-        .get("swarm")
-        .cloned()
-        .or_else(|| session.agent_model_overrides.get("swarm").cloned());
+    let sidecar = Session::read_agent_model_overrides(&session.id);
+    let synced = Session::swarm_override_is_synced(&session.id);
+    let canonical = sidecar.get("swarm").cloned().or_else(|| {
+        (!synced)
+            .then(|| session.agent_model_overrides.get("swarm").cloned())
+            .flatten()
+    });
+    let legacy = (!synced).then(|| session.subagent_model.clone()).flatten();
     let profiles = session.effective_agent_profiles();
     let rayu_admin_default = if coordinator.is_rayu_hosted {
         hosted_default_subagent_model_for_provider(
@@ -977,7 +986,7 @@ pub fn resolve_agent_subagent_model_decision(
         explicit_human_model,
         explicit_effort,
         session_swarm_override: canonical.as_deref(),
-        legacy_session_subagent_model: session.subagent_model.as_deref(),
+        legacy_session_subagent_model: legacy.as_deref(),
         global_swarm_model: config.agents.swarm_model.as_deref(),
         configured_swarm_effort: config.agents.swarm_effort.as_deref(),
         profiles: &profiles,
@@ -1004,11 +1013,15 @@ pub fn resolve_session_subagent_model_decision(
         client_product,
     );
     let sidecar = Session::read_agent_model_overrides(effective_id);
-    let canonical = sidecar
-        .get("swarm")
-        .cloned()
-        .or_else(|| session.agent_model_overrides.get("swarm").cloned());
-    let legacy = if effective_id == session.id {
+    let synced = Session::swarm_override_is_synced(effective_id);
+    let canonical = sidecar.get("swarm").cloned().or_else(|| {
+        (!synced)
+            .then(|| session.agent_model_overrides.get("swarm").cloned())
+            .flatten()
+    });
+    let legacy = if synced {
+        None
+    } else if effective_id == session.id {
         session.subagent_model.clone()
     } else {
         Session::load_startup_stub(effective_id)

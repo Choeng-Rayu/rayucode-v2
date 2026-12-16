@@ -3803,27 +3803,41 @@ pub(super) async fn handle_client(
                         &agent, &client_session_id, &target, model,
                     ).await
                 };
-                let event = match result {
-                    Ok(overrides) => ServerEvent::AgentModelsChanged { id, session_id: client_session_id.clone(), overrides },
-                    Err(error) => ServerEvent::Error { id, message: error.to_string(), retry_after_secs: None },
-                };
-                if let Err(error) = client_event_tx.send(event) {
-                crate::logging::debug(&format!("Client disconnected before event delivery: {error}"));
-            }
+                match result {
+                    Ok(overrides) => {
+                        super::client_actions::broadcast_agent_models_changed(
+                            &swarm_members,
+                            &client_session_id,
+                            id,
+                            overrides,
+                            Some(&client_event_tx),
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        if let Err(send_err) = client_event_tx.send(ServerEvent::Error {
+                            id,
+                            message: error.to_string(),
+                            retry_after_secs: None,
+                        }) {
+                            crate::logging::debug(&format!(
+                                "Client disconnected before event delivery: {send_err}"
+                            ));
+                        }
+                    }
+                }
             }
 
             Request::SetSubagentModel { id, model } => {
-                if reject_if_agent_busy_for_request(
+                handle_set_subagent_model(
                     id,
-                    "set_subagent_model",
                     &client_session_id,
-                    client_is_processing,
+                    model,
                     &agent,
+                    &swarm_members,
                     &client_event_tx,
-                ) {
-                    continue;
-                }
-                handle_set_subagent_model(id, model, &agent, &client_event_tx).await;
+                )
+                .await;
             }
 
             Request::RunSubagent {
@@ -4468,9 +4482,13 @@ pub(super) async fn handle_client(
                             return res;
                         }
                     }
-                    if parsed == rayucode_harness_api::RuntimeCommand::Agents {
-                        if let Ok(mut guard) = agent.try_lock() {
-                            return super::runtime_commands::execute_for_product(
+                    if matches!(
+                        parsed,
+                        rayucode_harness_api::RuntimeCommand::Agents
+                            | rayucode_harness_api::RuntimeCommand::SubagentModel
+                    ) {
+                        let outcome = if let Ok(mut guard) = agent.try_lock() {
+                            super::runtime_commands::execute_for_product(
                                 &mut guard,
                                 parsed,
                                 &args,
@@ -4478,16 +4496,44 @@ pub(super) async fn handle_client(
                                 serde_json::Value::Null,
                                 effective_product,
                             )
+                            .await
+                        } else {
+                            let active_provider = session_control
+                                .provider_handle()
+                                .unwrap_or_else(|| Arc::clone(&provider));
+                            match parsed {
+                                rayucode_harness_api::RuntimeCommand::Agents => {
+                                    super::runtime_commands::execute_agents_lock_free(
+                                        &client_session_id,
+                                        &active_provider,
+                                        effective_product,
+                                        &args,
+                                    )
+                                }
+                                rayucode_harness_api::RuntimeCommand::SubagentModel => {
+                                    super::runtime_commands::execute_subagent_model_lock_free(
+                                        &client_session_id,
+                                        &active_provider,
+                                        effective_product,
+                                        &args,
+                                    )
+                                }
+                                _ => unreachable!(),
+                            }
+                        };
+                        if outcome.is_ok() {
+                            let overrides =
+                                crate::session::Session::read_agent_model_overrides(&client_session_id);
+                            super::client_actions::broadcast_agent_models_changed(
+                                &swarm_members,
+                                &client_session_id,
+                                0,
+                                overrides,
+                                None,
+                            )
                             .await;
                         }
-                        let active_provider = session_control
-                            .provider_handle()
-                            .unwrap_or_else(|| Arc::clone(&provider));
-                        return super::runtime_commands::execute_agents_lock_free(
-                            &client_session_id,
-                            &active_provider,
-                            &args,
-                        );
+                        return outcome;
                     }
                     if matches!(
                         parsed,
