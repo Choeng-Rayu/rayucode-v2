@@ -838,7 +838,7 @@ async fn send_history_from_persisted_session(
     // serialized wire bytes simultaneously.
     let provider_name = history_provider_name(&session, provider.as_ref());
     let provider_model = session.model.clone().or_else(|| Some(provider.model()));
-    let subagent_model = session.subagent_model.clone();
+    let subagent_model = session.effective_subagent_model();
     let autoreview_enabled = session.autoreview_enabled;
     let autojudge_enabled = session.autojudge_enabled;
     let is_canary = session.is_canary;
@@ -846,7 +846,7 @@ async fn send_history_from_persisted_session(
         .reasoning_effort
         .clone()
         .or_else(|| provider.reasoning_effort());
-    let agent_model_overrides = session.agent_model_overrides.clone();
+    let agent_model_overrides = session.current_agent_model_overrides();
     let inferred_interrupted = was_interrupted
         .is_none()
         .then(|| session_interrupted_by_reload(&session));

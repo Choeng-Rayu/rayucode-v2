@@ -25,14 +25,48 @@ const PRODUCT_AUTH_DIR: &str = "auth";
 /// Refresh this many milliseconds before the access token actually expires.
 pub(super) const REFRESH_SKEW_MS: i64 = 60 * 1000;
 
+fn default_user_role() -> String {
+    "user".to_string()
+}
+
+fn deserialize_user_id<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|v| i64::try_from(v).ok()))
+            .unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn deserialize_user_role<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_user_role))
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RayuSessionUser {
+    #[serde(default, deserialize_with = "deserialize_user_id")]
     pub id: i64,
     pub email: Option<String>,
     #[serde(rename = "displayName")]
     pub display_name: Option<String>,
     #[serde(rename = "avatarUrl")]
     pub avatar_url: Option<String>,
+    #[serde(default = "default_user_role", deserialize_with = "deserialize_user_role")]
     pub role: String,
 }
 
@@ -93,8 +127,22 @@ pub fn read_session() -> Option<RayuSession> {
 
 /// Read the persisted Rayu account session for a specific product.
 pub fn read_session_for(product: Product) -> Option<RayuSession> {
-    let text = std::fs::read_to_string(session_path_for(product)).ok()?;
-    serde_json::from_str(&text).ok()
+    let path = session_path_for(product);
+    let text = std::fs::read_to_string(&path).ok()?;
+    match serde_json::from_str(&text) {
+        Ok(session) => Some(session),
+        Err(err) => {
+            if !text.trim().is_empty() {
+                crate::logging::warn(&format!(
+                    "Ignoring malformed Rayu session file for {} ({}): {}",
+                    product.as_str(),
+                    path.display(),
+                    err
+                ));
+            }
+            None
+        }
+    }
 }
 
 /// Locate a usable Rayu session belonging to `account` across products.

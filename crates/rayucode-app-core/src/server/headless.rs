@@ -53,6 +53,8 @@ pub(super) async fn create_headless_session(
     report_back_to_session_id: Option<String>,
     memory_scope: HeadlessMemoryScope,
     spawn_mode: Option<crate::config::SwarmSpawnMode>,
+    client_product: Option<rayucode_core::product::Product>,
+    allow_stale_credential_fallback: bool,
 ) -> Result<String> {
     let _runtime_activity = crate::runtime_activity::global().try_enter()?;
     let memory_enabled = crate::config::config().features.memory;
@@ -70,6 +72,11 @@ pub(super) async fn create_headless_session(
     };
 
     let provider = provider_template.fork();
+    if let Some(product) = client_product
+        && provider.client_product() != product
+    {
+        provider.set_client_product(product);
+    }
     let registry = Registry::new(provider.clone()).await;
 
     if memory_scope == HeadlessMemoryScope::IsolatedTest {
@@ -129,11 +136,11 @@ pub(super) async fn create_headless_session(
         // cannot switch is fine as long as it already serves the requested model,
         // and a switch that "succeeds" onto a different model is not.
         let mut switch_error = new_agent.set_model(&model_request).err();
-        // The inherited route can name a credential this process no longer
-        // has (the coordinator's session predates a credential-type change).
-        // Keep the requested model on the credential that does exist instead
-        // of refusing the spawn; the outcome check below still guards the model.
-        if let Some(error) = switch_error.as_ref()
+        // Only inherited (non-pinned, non-Rayu) routes may heal a stale
+        // persisted credential pin; explicit user pins and Rayu routes must
+        // never silently switch providers or billing routes.
+        if allow_stale_credential_fallback
+            && let Some(error) = switch_error.as_ref()
             && let Some((fallback, _)) =
                 crate::provider::stale_credential_route_fallback(&model_request)
         {
@@ -150,14 +157,23 @@ pub(super) async fn create_headless_session(
             ));
         }
         let resolved = new_agent.provider_model();
-        if !models_are_equivalent(&resolved, &model) {
+        let route_violated = !allow_stale_credential_fallback
+            && switch_error.is_some()
+            && !explicit_route_matches_agent(
+                &new_agent,
+                &model_request,
+                provider_key_override.as_deref(),
+                route_api_method_override.as_deref(),
+            );
+        if !models_are_equivalent(&resolved, &model) || route_violated {
             let detail = switch_error
                 .map(|error| format!(": {error}"))
                 .unwrap_or_else(|| " (the switch reported success)".to_string());
             anyhow::bail!(
                 "Cannot spawn session on model '{model}' (request '{model_request}'){detail}. \
-                 It would run '{resolved}' instead; refusing to silently use a different \
-                 model. Check the model id and that its provider is authenticated."
+                 Refusing to silently switch models, providers, or billing routes (active route would run '{resolved}' on '{}'). \
+                 Check the model id, provider authentication, or update `/subagent-model` / `/agent`.",
+                new_agent.provider_handle().display_name(),
             );
         }
     }
@@ -343,6 +359,32 @@ pub(super) async fn create_headless_session(
         "is_canary": selfdev_requested,
     })
     .to_string())
+}
+
+/// Whether a failed `set_model` for an explicit/pinned route still landed on
+/// the requested provider and credential route. Returns `false` if a Rayu route
+/// would run on a non-Rayu provider, or if an explicit auth-route prefix
+/// (`openai-api:`, `claude-oauth:`, ...) failed to switch.
+fn explicit_route_matches_agent(
+    agent: &Agent,
+    model_request: &str,
+    provider_key_override: Option<&str>,
+    route_api_method_override: Option<&str>,
+) -> bool {
+    let requests_rayu = route_api_method_override
+        .is_some_and(|m| m.eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD))
+        || provider_key_override
+            .is_some_and(|k| k.eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD))
+        || model_request.trim().starts_with("rayu:");
+    if requests_rayu {
+        return super::comm_session::provider_is_rayu_hosted(agent.provider_handle().as_ref());
+    }
+    if let Some((_, prefix, _)) = crate::provider::explicit_model_provider_prefix(model_request)
+        && rayucode_provider_core::AuthRoute::parse_explicit_credential_prefix(prefix).is_some()
+    {
+        return false;
+    }
+    true
 }
 
 /// Whether a resolved provider model satisfies a requested model id.

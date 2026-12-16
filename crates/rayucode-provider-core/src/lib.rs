@@ -76,6 +76,35 @@ use std::time::Duration;
 /// Stream of events from a provider.
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
 
+/// Status of the provider-managed (admin) default subagent model from the live
+/// catalog, resolved without performing a synchronous network fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "model", rename_all = "snake_case")]
+pub enum HostedDefaultSubagentModel {
+    /// Catalog loaded for the active product/endpoint/credential and published
+    /// an eligible (enabled, tool-capable, usable) default subagent model code.
+    Configured(String),
+    /// Catalog loaded for the active product/endpoint/credential, and no
+    /// eligible default subagent model was published (unset, restricted, or
+    /// legacy endpoint without `defaultSubagentModel`).
+    Unset,
+    /// Hosted credentials are configured, but no catalog has been fetched or
+    /// cached for the active product/endpoint/credential yet.
+    CatalogCold,
+    /// Provider does not publish a hosted admin default (or has no credentials).
+    NotApplicable,
+}
+
+impl HostedDefaultSubagentModel {
+    /// Returns the configured public model code if available.
+    pub fn configured_model(&self) -> Option<&str> {
+        match self {
+            Self::Configured(model) => Some(model.as_str()),
+            Self::Unset | Self::CatalogCold | Self::NotApplicable => None,
+        }
+    }
+}
+
 /// Provider trait for LLM backends.
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -310,6 +339,23 @@ pub trait Provider: Send + Sync {
             self.available_models_display(),
             self.model_routes(),
         )
+    }
+
+    /// Cached provider-managed (admin) default subagent model status for the
+    /// active product and credential scope. Never blocks on network I/O.
+    fn hosted_default_subagent_model(&self) -> HostedDefaultSubagentModel {
+        HostedDefaultSubagentModel::NotApplicable
+    }
+
+    /// Cached provider-managed (admin) default subagent model status for an
+    /// explicit initiating product (CLI, Desktop, VS Code) without mutating
+    /// this provider handle or taking session locks. Never blocks on network I/O.
+    fn hosted_default_subagent_model_for(
+        &self,
+        product: rayucode_core::product::Product,
+    ) -> HostedDefaultSubagentModel {
+        let _ = product;
+        self.hosted_default_subagent_model()
     }
 
     /// Prefetch any dynamic model lists (default: no-op).

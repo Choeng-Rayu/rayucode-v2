@@ -1314,7 +1314,12 @@ impl Agent {
                             }
                         }
                     });
-                    let wave_results = futures::future::join_all(futs).await;
+                    let mut wave_results = futures::future::join_all(futs).await;
+                    crate::tool::batch::apply_parallel_wave_budget(
+                        &wave_calls,
+                        &mut wave_results,
+                        crate::tool::batch::PARALLEL_OUTPUT_TOTAL_BUDGET_BYTES,
+                    );
                     let mut wave_interrupted = false;
                     for (tc, (result, elapsed, interrupted)) in
                         wave_calls.into_iter().zip(wave_results)

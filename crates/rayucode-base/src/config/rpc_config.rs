@@ -1174,11 +1174,24 @@ fn resolve_sections(sections: Option<&[String]>) -> Result<Vec<String>> {
     }
 }
 
+fn is_third_party_only_provider_key(key: &str) -> bool {
+    matches!(
+        key,
+        "provider.default_provider"
+            | "provider.openai_service_tier"
+            | "provider.openai_transport"
+    )
+}
+
 fn build_snapshot(cfg: &Config, path: String, sections: Vec<String>) -> ConfigSnapshot {
+    let other_providers_enabled = crate::rayu::other_providers_enabled();
     let mut values = Map::new();
     let mut schema = Vec::new();
     for spec in field_specs() {
         if !sections.iter().any(|s| s == spec.section) {
+            continue;
+        }
+        if !other_providers_enabled && is_third_party_only_provider_key(spec.key) {
             continue;
         }
         values.insert(spec.key.to_string(), (spec.read_fn)(cfg));
@@ -1334,6 +1347,17 @@ pub fn patch_curated_config(patch: &Map<String, Value>) -> Result<ConfigPatchOut
         let Some(spec) = spec_for_key(key) else {
             bail!("unknown or unsupported config key `{key}`");
         };
+        if !crate::rayu::other_providers_enabled() && is_third_party_only_provider_key(spec.key) {
+            let allows_rayu_reset = spec.key == "provider.default_provider"
+                && (value.is_null()
+                    || value
+                        .as_str()
+                        .map(str::trim)
+                        .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case("rayu")));
+            if !allows_rayu_reset {
+                bail!("{}", crate::rayu::other_providers_disabled_message());
+            }
+        }
         let toml_patch = validate_field_value(spec, value)?;
         validated.push((spec, toml_patch));
     }
@@ -1643,5 +1667,46 @@ mod tests {
 
         assert!(read_curated_config(Some(&["providers".into()])).is_err());
         assert!(read_curated_config(Some(&["auth".into()])).is_err());
+    }
+
+    #[test]
+    fn rayu_only_mode_hides_and_blocks_third_party_provider_config_keys() {
+        let _guard = lock_test_env();
+        let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
+        let home = tempdir().unwrap();
+        let _reset = RayuHomeReset(std::env::var_os("RAYU_HOME"));
+        unsafe {
+            std::env::set_var("RAYU_HOME", home.path());
+        }
+        Config::invalidate_cache();
+
+        let snap = read_curated_config(Some(&["provider".into()])).unwrap();
+        assert!(!snap.values.contains_key("provider.default_provider"));
+        assert!(!snap.values.contains_key("provider.openai_service_tier"));
+        assert!(!snap.values.contains_key("provider.openai_transport"));
+        assert!(snap.values.contains_key("provider.default_model"));
+        assert!(snap.values.contains_key("provider.anthropic_cache_ttl_1h"));
+        assert!(
+            snap.values
+                .contains_key("provider.anthropic_reasoning_effort")
+        );
+        assert!(snap.values.contains_key("provider.openai_reasoning_effort"));
+
+        let mut bad_provider = Map::new();
+        bad_provider.insert("provider.default_provider".into(), json!("openai"));
+        assert!(patch_curated_config(&bad_provider).is_err());
+
+        let mut bad_transport = Map::new();
+        bad_transport.insert("provider.openai_transport".into(), json!("websocket"));
+        assert!(patch_curated_config(&bad_transport).is_err());
+
+        let mut bad_tier = Map::new();
+        bad_tier.insert("provider.openai_service_tier".into(), json!("priority"));
+        assert!(patch_curated_config(&bad_tier).is_err());
+
+        // Resetting legacy default_provider back to null or "rayu" remains allowed.
+        let mut reset_provider = Map::new();
+        reset_provider.insert("provider.default_provider".into(), Value::Null);
+        assert!(patch_curated_config(&reset_provider).is_ok());
     }
 }

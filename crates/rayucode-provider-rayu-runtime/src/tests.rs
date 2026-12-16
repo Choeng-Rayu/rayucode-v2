@@ -1814,3 +1814,271 @@ async fn shared_daemon_forks_isolate_product_tokens_headers_and_catalogs() {
     desktop.on_auth_changed();
     assert_eq!(vscode.available_models_display(), vec!["vscode-lite-model"]);
 }
+
+#[tokio::test]
+async fn default_subagent_model_api_key_lifecycle_refresh_clear_and_failure_preservation() {
+    use rayucode_provider_core::HostedDefaultSubagentModel;
+
+    let test = test_env();
+    let provider_no_creds = RayuProvider::new();
+    assert_eq!(
+        provider_no_creds.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::NotApplicable
+    );
+
+    test.env
+        .set("RAYU_API_KEY", "rayu_sk_live_subagent_default_lifecycle");
+    let first = r#"{
+        "object": "list",
+        "data": [
+            {"id": "rayu-main-future-7", "object": "model", "owned_by": "rayu", "supportsTools": true},
+            {"id": "rayu-worker-future-9", "object": "model", "owned_by": "rayu", "supportsTools": true}
+        ],
+        "defaultSubagentModel": "rayu-worker-future-9",
+        "subagentTiers": {"fast": "rayu-main-future-7", "balanced": "rayu-main-future-7", "capable": "rayu-main-future-7"}
+    }"#
+    .to_string();
+    let reassigned = r#"{
+        "object": "list",
+        "data": [
+            {"id": "rayu-main-future-7", "object": "model", "owned_by": "rayu", "supportsTools": true},
+            {"id": "rayu-worker-future-10", "object": "model", "owned_by": "rayu", "supportsTools": true}
+        ],
+        "defaultSubagentModel": "rayu-worker-future-10"
+    }"#
+    .to_string();
+    let cleared = r#"{
+        "object": "list",
+        "data": [
+            {"id": "rayu-main-future-7", "object": "model", "owned_by": "rayu", "supportsTools": true},
+            {"id": "rayu-worker-future-10", "object": "model", "owned_by": "rayu", "supportsTools": true}
+        ]
+    }"#
+    .to_string();
+    let (address, server) = spawn_mock(vec![
+        ("200 OK", first),
+        ("200 OK", reassigned),
+        ("503 Service Unavailable", r#"{"error":"down"}"#.to_string()),
+        ("200 OK", "not-valid-json".to_string()),
+        (
+            "200 OK",
+            r#"{"object":"list","data":[],"defaultSubagentModel":42}"#.to_string(),
+        ),
+        ("200 OK", cleared),
+    ]);
+    test.env
+        .set("RAYU_GATEWAY_URL", format!("http://{address}"));
+
+    let provider = RayuProvider::new();
+    // Cold cache before first fetch.
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::CatalogCold
+    );
+
+    // Normal prefetch loads arbitrary future model ID from defaultSubagentModel (ignoring subagentTiers).
+    provider.prefetch_models().await.unwrap();
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-worker-future-9".into())
+    );
+    assert_eq!(
+        default_subagent_model_for(Product::Cli),
+        HostedDefaultSubagentModel::Configured("rayu-worker-future-9".into())
+    );
+
+    // Forced refresh bypasses fresh memory + disk cache and picks up reassignment.
+    provider.refresh_model_catalog().await.unwrap();
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-worker-future-10".into())
+    );
+
+    // 503, malformed JSON, and non-string defaultSubagentModel all preserve last-good default.
+    assert!(provider.refresh_model_catalog().await.is_err());
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-worker-future-10".into())
+    );
+    assert!(provider.refresh_model_catalog().await.is_err());
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-worker-future-10".into())
+    );
+    assert!(provider.refresh_model_catalog().await.is_err());
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-worker-future-10".into())
+    );
+
+    // Successful refresh omitting defaultSubagentModel clears the previous default (memory + disk).
+    provider.refresh_model_catalog().await.unwrap();
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Unset
+    );
+    // Fresh RayuProvider reading from disk also sees Unset (not the old default).
+    let fresh_provider = RayuProvider::new();
+    assert_eq!(
+        fresh_provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Unset
+    );
+
+    assert_eq!(server.join().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn default_subagent_model_jwt_older_endpoint_and_ineligible_values() {
+    use rayucode_provider_core::HostedDefaultSubagentModel;
+
+    let test = test_env();
+    write_test_session();
+
+    // Older endpoint: only legacy subagentTiers, no defaultSubagentModel -> Unset.
+    let legacy = r#"{
+        "allowedModels": [{"code": "rayu-main-a", "supportsTools": true}],
+        "hostedModels": [
+            {"code": "rayu-main-a", "supportsTools": true},
+            {"code": "rayu-locked-b", "supportsTools": true}
+        ],
+        "subagentTiers": {"fast": "rayu-main-a", "balanced": "rayu-main-a", "capable": "rayu-main-a"}
+    }"#
+    .to_string();
+    // Ineligible defaultSubagentModel (locked / not in allowedModels) -> Unset.
+    let ineligible_locked = r#"{
+        "allowedModels": [{"code": "rayu-main-a", "supportsTools": true}],
+        "hostedModels": [
+            {"code": "rayu-main-a", "supportsTools": true},
+            {"code": "rayu-locked-b", "supportsTools": true}
+        ],
+        "defaultSubagentModel": "rayu-locked-b"
+    }"#
+    .to_string();
+    // Eligible arbitrary future model ID -> Configured.
+    let eligible = r#"{
+        "allowedModels": [
+            {"code": "rayu-main-a", "supportsTools": true},
+            {"code": "rayu-future-worker-2030", "supportsTools": true}
+        ],
+        "defaultSubagentModel": "rayu-future-worker-2030"
+    }"#
+    .to_string();
+    // Explicit null clears it -> Unset.
+    let cleared_null = r#"{
+        "allowedModels": [
+            {"code": "rayu-main-a", "supportsTools": true},
+            {"code": "rayu-future-worker-2030", "supportsTools": true}
+        ],
+        "defaultSubagentModel": null
+    }"#
+    .to_string();
+
+    let (address, server) = spawn_mock(vec![
+        ("200 OK", legacy),
+        ("200 OK", ineligible_locked),
+        ("200 OK", eligible),
+        ("200 OK", cleared_null),
+    ]);
+    test.env.set("RAYU_API_URL", format!("http://{address}"));
+
+    let provider = RayuProvider::new();
+    provider.prefetch_models().await.unwrap();
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Unset
+    );
+
+    provider.refresh_model_catalog().await.unwrap();
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Unset
+    );
+
+    provider.refresh_model_catalog().await.unwrap();
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-future-worker-2030".into())
+    );
+
+    provider.refresh_model_catalog().await.unwrap();
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Unset
+    );
+
+    assert_eq!(server.join().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn default_subagent_model_is_isolated_across_endpoints_auth_changes_and_revocations() {
+    use rayucode_provider_core::HostedDefaultSubagentModel;
+
+    let test = test_env();
+    let (addr_a, server_a) = spawn_mock(vec![(
+        "200 OK",
+        r#"{"object":"list","data":[{"id":"rayu-ep-a-worker","supportsTools":true}],"defaultSubagentModel":"rayu-ep-a-worker"}"#
+            .to_string(),
+    )]);
+    let (addr_b, server_b) = spawn_mock(vec![(
+        "200 OK",
+        r#"{"object":"list","data":[{"id":"rayu-ep-b-worker","supportsTools":true}]}"#
+            .to_string(),
+    )]);
+
+    // Endpoint A sets a default.
+    test.env.set("RAYU_API_KEY", "rayu_sk_live_iso_key_1");
+    test.env
+        .set("RAYU_GATEWAY_URL", format!("http://{addr_a}"));
+    let provider_a = RayuProvider::new();
+    provider_a.prefetch_models().await.unwrap();
+    assert_eq!(
+        provider_a.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-ep-a-worker".into())
+    );
+
+    // Endpoint B has no default and must not inherit Endpoint A's default.
+    test.env
+        .set("RAYU_GATEWAY_URL", format!("http://{addr_b}"));
+    let provider_b = RayuProvider::new();
+    assert_eq!(
+        provider_b.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::CatalogCold
+    );
+    provider_b.prefetch_models().await.unwrap();
+    assert_eq!(
+        provider_b.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Unset
+    );
+
+    // Back to Endpoint A, switch API key: must not reuse key 1's cached default.
+    test.env
+        .set("RAYU_GATEWAY_URL", format!("http://{addr_a}"));
+    test.env.set("RAYU_API_KEY", "rayu_sk_live_iso_key_2");
+    assert_eq!(
+        provider_a.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::CatalogCold
+    );
+
+    // Back to key 1, then revoke/invalidate credentials -> memory AND disk cleared.
+    test.env.set("RAYU_API_KEY", "rayu_sk_live_iso_key_1");
+    assert_eq!(
+        provider_a.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-ep-a-worker".into())
+    );
+    provider_a.invalidate_credentials().await;
+    assert_eq!(
+        provider_a.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::CatalogCold
+    );
+
+    // Sign-out (no credentials) -> NotApplicable.
+    test.env.remove("RAYU_API_KEY");
+    provider_a.on_auth_changed();
+    assert_eq!(
+        provider_a.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::NotApplicable
+    );
+
+    assert_eq!(server_a.join().unwrap().len(), 1);
+    assert_eq!(server_b.join().unwrap().len(), 1);
+}

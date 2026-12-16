@@ -30,7 +30,21 @@ fn build_harness_context(
     ctx: &ToolContext,
 ) -> Option<AgentGrepHarnessContext> {
     let session = Session::load(&ctx.session_id).ok()?;
-    let observations = collect_tool_exposures(&session);
+    build_harness_context_from_session(&session, params, ctx)
+}
+
+fn is_context_guard_withheld(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    trimmed.starts_with("⚠️ OUTPUT WITHHELD:")
+        || trimmed.starts_with("⚠️ CONTEXT LIMIT REACHED:")
+}
+
+pub(super) fn build_harness_context_from_session(
+    session: &Session,
+    params: &AgentGrepInput,
+    ctx: &ToolContext,
+) -> Option<AgentGrepHarnessContext> {
+    let observations = collect_tool_exposures(session);
     let search_root = params
         .path
         .as_deref()
@@ -50,6 +64,9 @@ fn build_harness_context(
     let mut focus = HashSet::new();
 
     for observation in observations {
+        if observation.is_error || is_context_guard_withheld(&observation.content) {
+            continue;
+        }
         let exposure = ExposureDescriptor {
             timestamp: observation.timestamp,
             message_index: observation.message_index,
@@ -59,6 +76,7 @@ fn build_harness_context(
         match observation.tool.name.as_str() {
             "read" => collect_read_exposure(
                 &observation.tool,
+                &observation.content,
                 &search_root,
                 ctx,
                 &mut context,
@@ -128,7 +146,7 @@ fn collect_tool_exposures(session: &Session) -> Vec<ToolExposureObservation> {
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,
-                    ..
+                    is_error,
                 } => {
                     let tool = tool_map
                         .get(tool_use_id)
@@ -143,6 +161,7 @@ fn collect_tool_exposures(session: &Session) -> Vec<ToolExposureObservation> {
                     observations.push(ToolExposureObservation {
                         tool,
                         content: content.clone(),
+                        is_error: *is_error == Some(true),
                         timestamp: msg.timestamp,
                         message_index,
                     });
@@ -155,8 +174,40 @@ fn collect_tool_exposures(session: &Session) -> Vec<ToolExposureObservation> {
     observations
 }
 
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test hook forwarding to collect_read_exposure"
+)]
+pub(super) fn collect_read_exposure_for_test(
+    tool: &ToolCall,
+    content: &str,
+    search_root: &Path,
+    ctx: &ToolContext,
+    context: &mut AgentGrepHarnessContext,
+    focus: &mut HashSet<String>,
+    exposure: ExposureDescriptor,
+    file_mtime_cache: &mut HashMap<String, Option<DateTime<Utc>>>,
+) {
+    collect_read_exposure(
+        tool,
+        content,
+        search_root,
+        ctx,
+        context,
+        focus,
+        exposure,
+        file_mtime_cache,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "read exposure collection needs tool payload, delivered output, search root, context, focus set, exposure metadata, and mtime cache"
+)]
 fn collect_read_exposure(
     tool: &ToolCall,
+    content: &str,
     search_root: &Path,
     ctx: &ToolContext,
     context: &mut AgentGrepHarnessContext,
@@ -170,7 +221,14 @@ fn collect_read_exposure(
     let Some(path) = normalize_context_path(file_path, search_root, ctx) else {
         return;
     };
-    let (start_line, end_line) = normalize_read_range_from_tool_input(&tool.input);
+    // Only record regions that were actually delivered as numbered source lines.
+    // Failed reads, empty files/ranges, binary/image/PDF summaries, and
+    // context-guard refusals (`OUTPUT WITHHELD` / `CONTEXT LIMIT REACHED`) have
+    // no delivered numbered lines and must never mark unread lines as seen.
+    let Some((start_line, end_line)) = crate::tool::read::delivered_read_range_from_output(content)
+    else {
+        return;
+    };
     focus.insert(path.clone());
     let region = tune_known_region(
         AgentGrepKnownRegion {
@@ -376,38 +434,6 @@ fn normalize_context_path(path: &str, search_root: &Path, ctx: &ToolContext) -> 
         return Some(path.to_string());
     }
     None
-}
-
-fn normalize_read_range_from_tool_input(input: &Value) -> (usize, usize) {
-    if let Some(start_line) = input.get("start_line").and_then(|value| value.as_u64()) {
-        let start_line = start_line as usize;
-        let end_line = input
-            .get("end_line")
-            .and_then(|value| value.as_u64())
-            .map(|value| value as usize)
-            .unwrap_or(
-                start_line
-                    .saturating_add(
-                        input
-                            .get("limit")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(200) as usize,
-                    )
-                    .saturating_sub(1),
-            );
-        return (start_line.max(1), end_line.max(start_line.max(1)));
-    }
-    let offset = input
-        .get("offset")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0) as usize;
-    let limit = input
-        .get("limit")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(200) as usize;
-    let start_line = offset + 1;
-    let end_line = start_line + limit.saturating_sub(1);
-    (start_line, end_line)
 }
 
 fn collect_outline_symbols(

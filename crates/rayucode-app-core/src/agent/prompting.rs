@@ -42,7 +42,7 @@ impl Agent {
     }
 
     pub(crate) fn runtime_agent_model_overrides(&self) -> serde_json::Value {
-        serde_json::json!(self.session.agent_model_overrides)
+        serde_json::json!(self.session.current_agent_model_overrides())
     }
 
     pub(crate) async fn runtime_context_snapshot(&self) -> serde_json::Value {

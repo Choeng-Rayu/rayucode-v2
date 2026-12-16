@@ -7,9 +7,21 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 
-const DEFAULT_LIMIT: usize = 5000;
+pub(crate) const DEFAULT_LIMIT: usize = 500;
 const MAX_LINE_LEN: usize = 2000;
+/// Cap per-line buffering in `read_text_file_bounded` so a single multi-MB
+/// minified line never causes unbounded allocation. `+ 4` guarantees that when
+/// a line exceeds the cap, the valid UTF-8 prefix before any split multi-byte
+/// character is still strictly longer than `MAX_LINE_LEN` and any `\r\n` ending
+/// on a `MAX_LINE_LEN`-byte line fits completely inside the buffer.
+const LINE_CAPTURE_LIMIT: usize = MAX_LINE_LEN + 4;
+/// Soft byte ceiling applied to implicit (fallback-limit) text reads so wide or
+/// minified files break cleanly at a line boundary instead of flooding context.
+/// Explicit `limit` / `end_line` or `accept_large_output: true` requests bypass
+/// this soft cap (and remain bounded by the registry's context guard).
+pub(crate) const READ_DEFAULT_MAX_BYTES: usize = 32 * 1024;
 
 pub struct ReadTool;
 
@@ -33,31 +45,94 @@ struct ReadInput {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReadRangeStyle {
+pub(crate) enum ReadRangeStyle {
     OffsetLimit,
     StartEnd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NormalizedReadRange {
-    offset: usize,
-    limit: usize,
-    style: ReadRangeStyle,
+pub(crate) struct NormalizedReadRange {
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
+    pub(crate) style: ReadRangeStyle,
 }
 
 impl NormalizedReadRange {
-    fn next_offset(self) -> usize {
-        self.offset + self.limit
+    pub(crate) fn start_line_1based(self) -> usize {
+        self.offset.saturating_add(1)
     }
 
-    fn next_start_line(self) -> usize {
-        self.next_offset() + 1
+    pub(crate) fn next_offset(self) -> usize {
+        self.offset.saturating_add(self.limit)
+    }
+
+    pub(crate) fn next_start_line(self) -> usize {
+        self.next_offset().saturating_add(1)
     }
 }
 
+pub(crate) fn continuation_hint_for_delivered_end(
+    style: ReadRangeStyle,
+    delivered_end: usize,
+) -> String {
+    match style {
+        ReadRangeStyle::OffsetLimit => format!("offset={delivered_end}"),
+        ReadRangeStyle::StartEnd => format!("start_line={}", delivered_end.saturating_add(1)),
+    }
+}
+
+/// Parse the contiguous 1-based `(first_line, last_line)` actually delivered
+/// from the start of a `read` tool output (lines formatted as `{:>5}\t...`).
+///
+/// Stops at the first non-numbered or non-contiguous line so continuation
+/// footers, `[post_tool_feedback]`, or `[pre_tool context]` cannot spoof the
+/// delivered range.
+pub(crate) fn delivered_read_range_from_output(output: &str) -> Option<(usize, usize)> {
+    let mut first: Option<usize> = None;
+    let mut last: Option<usize> = None;
+    for line in output.lines() {
+        let Some((prefix, _)) = line.split_once('\t') else {
+            break;
+        };
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        let Ok(num) = trimmed.parse::<usize>() else {
+            break;
+        };
+        if num == 0 {
+            break;
+        }
+        if let Some(prev) = last {
+            if num != prev.saturating_add(1) {
+                break;
+            }
+        } else {
+            first = Some(num);
+        }
+        last = Some(num);
+    }
+    first.zip(last)
+}
+
 fn normalize_read_range(params: &ReadInput) -> Result<NormalizedReadRange> {
-    let has_start_end = params.start_line.is_some() || params.end_line.is_some();
-    let has_mixed_offset = match (params.start_line, params.end_line, params.offset) {
+    normalize_read_range_fields(
+        params.start_line,
+        params.end_line,
+        params.offset,
+        params.limit,
+    )
+}
+
+fn normalize_read_range_fields(
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<NormalizedReadRange> {
+    let has_start_end = start_line.is_some() || end_line.is_some();
+    let has_mixed_offset = match (start_line, end_line, offset) {
         (Some(start_line), _, Some(offset)) => {
             if start_line == 0 {
                 true
@@ -66,7 +141,7 @@ fn normalize_read_range(params: &ReadInput) -> Result<NormalizedReadRange> {
             }
         }
         (None, Some(_), Some(offset)) => offset != 0,
-        _ => params.offset.is_some(),
+        _ => offset.is_some(),
     };
 
     if has_start_end && has_mixed_offset {
@@ -76,14 +151,14 @@ fn normalize_read_range(params: &ReadInput) -> Result<NormalizedReadRange> {
     }
 
     if has_start_end {
-        let start_line = params.start_line.unwrap_or(1);
+        let start_line = start_line.unwrap_or(1);
         if start_line == 0 {
             return Err(anyhow::anyhow!(
                 "start_line must be 1 or greater (it is 1-based)."
             ));
         }
 
-        let limit = if let Some(end_line) = params.end_line {
+        let limit = if let Some(end_line) = end_line {
             if end_line == 0 {
                 return Err(anyhow::anyhow!(
                     "end_line must be 1 or greater (it is 1-based)."
@@ -98,7 +173,7 @@ fn normalize_read_range(params: &ReadInput) -> Result<NormalizedReadRange> {
             }
             end_line - start_line + 1
         } else {
-            params.limit.unwrap_or(DEFAULT_LIMIT)
+            limit.unwrap_or(DEFAULT_LIMIT)
         };
 
         return Ok(NormalizedReadRange {
@@ -108,10 +183,224 @@ fn normalize_read_range(params: &ReadInput) -> Result<NormalizedReadRange> {
         });
     }
 
+    let style = if offset.is_some() {
+        ReadRangeStyle::OffsetLimit
+    } else {
+        ReadRangeStyle::StartEnd
+    };
+
     Ok(NormalizedReadRange {
-        offset: params.offset.unwrap_or(0),
-        limit: params.limit.unwrap_or(DEFAULT_LIMIT),
-        style: ReadRangeStyle::OffsetLimit,
+        offset: offset.unwrap_or(0),
+        limit: limit.unwrap_or(DEFAULT_LIMIT),
+        style,
+    })
+}
+
+struct BoundedTextRead {
+    output: String,
+    delivered_start: Option<usize>,
+    delivered_end: Option<usize>,
+    lines_seen: usize,
+    has_more: bool,
+    truncated_line_count: usize,
+    truncated_by_byte_budget: bool,
+}
+
+enum BoundedLine {
+    Eof,
+    Line { truncated_at_cap: bool },
+}
+
+/// Advance `reader` past one `\n`-terminated line (or to EOF) using O(1) memory.
+/// Returns `Ok(false)` when EOF was reached before consuming any bytes.
+async fn skip_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<bool> {
+    let mut saw_any = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(saw_any);
+        }
+        saw_any = true;
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            reader.consume(nl + 1);
+            return Ok(true);
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
+/// Read one `\n`-terminated line (or to EOF) into `buf`, capping buffered bytes
+/// at `LINE_CAPTURE_LIMIT` and draining any remainder in O(1) memory.
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let mut saw_any = false;
+    let mut truncated_at_cap = false;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(if saw_any {
+                BoundedLine::Line { truncated_at_cap }
+            } else {
+                BoundedLine::Eof
+            });
+        }
+        saw_any = true;
+
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            let line_chunk = &chunk[..=nl];
+            let room = LINE_CAPTURE_LIMIT.saturating_sub(buf.len());
+            if line_chunk.len() <= room {
+                buf.extend_from_slice(line_chunk);
+            } else {
+                if room > 0 {
+                    buf.extend_from_slice(&line_chunk[..room]);
+                }
+                truncated_at_cap = true;
+            }
+            reader.consume(nl + 1);
+            return Ok(BoundedLine::Line { truncated_at_cap });
+        }
+
+        let room = LINE_CAPTURE_LIMIT.saturating_sub(buf.len());
+        if chunk.len() <= room {
+            buf.extend_from_slice(chunk);
+        } else {
+            if room > 0 {
+                buf.extend_from_slice(&chunk[..room]);
+            }
+            truncated_at_cap = true;
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
+async fn read_text_file_bounded(
+    path: &Path,
+    range: NormalizedReadRange,
+    soft_byte_budget: Option<usize>,
+) -> Result<BoundedTextRead> {
+    let file = tokio::fs::File::open(path).await?;
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut buf = Vec::with_capacity(256);
+    let mut output = String::with_capacity(range.limit.min(500) * 64);
+    let mut lines_seen = 0usize;
+    let mut delivered_start: Option<usize> = None;
+    let mut delivered_end: Option<usize> = None;
+    let mut truncated_line_count = 0usize;
+    let mut truncated_by_byte_budget = false;
+    let mut has_more = false;
+    let mut hit_eof = false;
+    let end_exclusive = range.offset.saturating_add(range.limit);
+
+    use std::fmt::Write;
+    let mut line_scratch = String::new();
+
+    loop {
+        if lines_seen >= end_exclusive {
+            break;
+        }
+        if lines_seen < range.offset {
+            if !skip_line(&mut reader).await? {
+                hit_eof = true;
+                break;
+            }
+            lines_seen += 1;
+            continue;
+        }
+        let truncated_at_cap = match read_line_bounded(&mut reader, &mut buf).await? {
+            BoundedLine::Eof => {
+                hit_eof = true;
+                break;
+            }
+            BoundedLine::Line { truncated_at_cap } => truncated_at_cap,
+        };
+        let line_index = lines_seen;
+        lines_seen += 1;
+
+        let raw_line = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(err) if truncated_at_cap && err.error_len().is_none() => {
+                // Capture cap split a trailing multi-byte UTF-8 sequence;
+                // `LINE_CAPTURE_LIMIT = MAX_LINE_LEN + 4` ensures `valid_up_to`
+                // still exceeds `MAX_LINE_LEN`.
+                std::str::from_utf8(&buf[..err.valid_up_to()]).map_err(|inner| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("stream did not contain valid UTF-8: {inner}"),
+                    )
+                })?
+            }
+            Err(err) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("stream did not contain valid UTF-8: {err}"),
+                )
+                .into());
+            }
+        };
+        let line = if truncated_at_cap {
+            raw_line
+        } else {
+            raw_line
+                .strip_suffix("\r\n")
+                .or_else(|| raw_line.strip_suffix('\n'))
+                .unwrap_or(raw_line)
+        };
+        let line_num = line_index + 1;
+
+        line_scratch.clear();
+        let line_was_truncated = if truncated_at_cap || line.len() > MAX_LINE_LEN {
+            let _ = writeln!(
+                line_scratch,
+                "{:>5}\t{}...",
+                line_num,
+                crate::util::truncate_str(line, MAX_LINE_LEN)
+            );
+            true
+        } else {
+            let _ = writeln!(line_scratch, "{:>5}\t{}", line_num, line);
+            false
+        };
+
+        if let Some(budget) = soft_byte_budget
+            && delivered_start.is_some()
+            && output.len().saturating_add(line_scratch.len()) > budget
+        {
+            truncated_by_byte_budget = true;
+            has_more = true;
+            break;
+        }
+
+        if line_was_truncated {
+            truncated_line_count += 1;
+        }
+        output.push_str(&line_scratch);
+        if delivered_start.is_none() {
+            delivered_start = Some(line_num);
+        }
+        delivered_end = Some(line_num);
+    }
+
+    // Bounded O(1)-memory lookahead to detect whether unread bytes remain
+    // without allocating or scanning the next (potentially huge) line.
+    if !hit_eof && !has_more && !reader.fill_buf().await?.is_empty() {
+        has_more = true;
+    }
+
+    Ok(BoundedTextRead {
+        output,
+        delivered_start,
+        delivered_end,
+        lines_seen,
+        has_more,
+        truncated_line_count,
+        truncated_by_byte_budget,
     })
 }
 
@@ -122,7 +411,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file directly (text, images, PDFs, or Jupyter notebooks). Text output uses 1-based `line\\tcontent` prefixes (never include line numbers in `edit`). Defaults to 5000 lines; use `start_line` and `limit` for targeted slices of large files. Prefer `read` over `bash` `cat`/`head`/`tail`, and do not re-read a file immediately after `edit` or `write`."
+        "Read a file directly (text, images, PDFs, or Jupyter notebooks). Text output uses 1-based `line\\tcontent` prefixes (omit line numbers in `edit`). Defaults to 500 lines; use targeted `start_line`/`limit` slices (60-120 lines near a known line/symbol, or `agentgrep` `outline` first on large files) and set explicit `limit` when needed. Prefer `read` over `bash` `cat`/`head`/`tail`."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -141,14 +430,16 @@ impl Tool for ReadTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max text lines to read. Default 5000."
+                    "description": "Max text lines to read. Default 500."
                 }
             }
         })
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
+        let accept_large_output = super::accepts_large_output(&input);
         let params: ReadInput = serde_json::from_value(input)?;
+        let explicit_range_size = params.limit.is_some() || params.end_line.is_some();
         let range = normalize_read_range(&params)?;
 
         let path = ctx.resolve_path(Path::new(&params.file_path));
@@ -256,41 +547,27 @@ impl Tool for ReadTool {
             )));
         }
 
-        // Read file
-        let content = tokio::fs::read_to_string(&path).await?;
+        // Read file using a bounded streaming reader (stop after range + O(1)
+        // lookahead, with bounded per-line buffering).
+        let soft_byte_budget = (!explicit_range_size && !accept_large_output)
+            .then_some(READ_DEFAULT_MAX_BYTES);
+        let read_result = read_text_file_bounded(&path, range, soft_byte_budget).await?;
+        let mut output = read_result.output;
+        let delivered_start = read_result
+            .delivered_start
+            .unwrap_or_else(|| range.start_line_1based());
+        let delivered_end = read_result.delivered_end.unwrap_or(0);
 
-        // Single-pass: count lines while building output
-        let mut output = String::with_capacity(range.limit.min(2000) * 80);
-        let mut total_lines = 0usize;
-        let mut truncated_line_count = 0usize;
-        let end_exclusive = range.offset + range.limit;
-        {
-            use std::fmt::Write;
-            for (i, line) in content.lines().enumerate() {
-                total_lines = i + 1;
-                if i < range.offset {
-                    continue;
-                }
-                if i >= end_exclusive {
-                    // Still need to count remaining lines
-                    continue;
-                }
-                let line_num = i + 1;
-                if line.len() > MAX_LINE_LEN {
-                    truncated_line_count += 1;
-                    let _ = writeln!(
-                        output,
-                        "{:>5}\t{}...",
-                        line_num,
-                        crate::util::truncate_str(line, MAX_LINE_LEN)
-                    );
-                } else {
-                    let _ = writeln!(output, "{:>5}\t{}", line_num, line);
-                }
-            }
-        }
-
-        let end = end_exclusive.min(total_lines);
+        let touch_summary = if read_result.delivered_start.is_none() {
+            format!("read empty range (file has {} lines)", read_result.lines_seen)
+        } else if read_result.has_more {
+            format!("read lines {delivered_start}-{delivered_end}+")
+        } else {
+            format!(
+                "read lines {delivered_start}-{delivered_end} of {}",
+                read_result.lines_seen
+            )
+        };
 
         // Publish file touch event for swarm coordination
         Bus::global().publish(BusEvent::FileTouch(FileTouch {
@@ -298,50 +575,82 @@ impl Tool for ReadTool {
             path: path.to_path_buf(),
             op: FileOp::Read,
             intent: None,
-            summary: Some(format!(
-                "read lines {}-{} of {}",
-                range.offset + 1,
-                end,
-                total_lines
-            )),
+            summary: Some(touch_summary),
             detail: None,
         }));
 
-        if truncated_line_count > 0 || end < total_lines {
+        if read_result.truncated_line_count > 0 || read_result.has_more {
             crate::logging::warn(&format!(
-                "[tool:read] returned truncated output for {} in session {} (tool_call={} range={}..{} total_lines={} truncated_lines={})",
+                "[tool:read] returned truncated output for {} in session {} (tool_call={} range={}..{} has_more={} byte_budget_hit={} truncated_lines={})",
                 params.file_path,
                 ctx.session_id,
                 ctx.tool_call_id,
-                range.offset + 1,
-                end,
-                total_lines,
-                truncated_line_count
+                delivered_start,
+                delivered_end,
+                read_result.has_more,
+                read_result.truncated_by_byte_budget,
+                read_result.truncated_line_count
             ));
         }
 
-        // Add metadata
-        if end < total_lines {
-            let continuation_hint = match range.style {
-                ReadRangeStyle::OffsetLimit => format!("offset={}", range.next_offset()),
-                ReadRangeStyle::StartEnd => format!("start_line={}", range.next_start_line()),
-            };
-            output.push_str(&format!(
-                "\n... {} more lines (use {} to continue)\n",
-                total_lines - end,
-                continuation_hint
-            ));
+        // Add continuation metadata based on the actually delivered range
+        if read_result.has_more {
+            let continuation_anchor = read_result.delivered_end.unwrap_or(range.offset);
+            let continuation_hint =
+                continuation_hint_for_delivered_end(range.style, continuation_anchor);
+            if read_result.truncated_by_byte_budget {
+                output.push_str(&format!(
+                    "\n... more lines available (default byte budget reached; showing lines {delivered_start}-{delivered_end}; use {continuation_hint} to continue, or pass an explicit limit)\n",
+                ));
+            } else if read_result.delivered_start.is_some() {
+                output.push_str(&format!(
+                    "\n... more lines available (showing lines {delivered_start}-{delivered_end}; use {continuation_hint} to continue)\n",
+                ));
+            } else {
+                output.push_str(&format!(
+                    "\n... more lines available (use {continuation_hint} to continue)\n",
+                ));
+            }
         }
 
         if let Some(note) = notebook_parse_note {
             output.push_str(&note);
         }
 
-        if output.is_empty() {
-            Ok(ToolOutput::new("(empty file)"))
+        let range_metadata = read_result.delivered_start.zip(read_result.delivered_end).map(
+            |(start_line, end_line)| {
+                json!({
+                    "read_range": {
+                        "start_line": start_line,
+                        "end_line": end_line,
+                        "has_more": read_result.has_more,
+                        "truncated_by_budget": read_result.truncated_by_byte_budget,
+                        "style": match range.style {
+                            ReadRangeStyle::OffsetLimit => "offset",
+                            ReadRangeStyle::StartEnd => "start_line",
+                        },
+                    }
+                })
+            },
+        );
+
+        let tool_output = if output.is_empty() {
+            if read_result.lines_seen == 0 {
+                ToolOutput::new("(empty file)")
+            } else {
+                ToolOutput::new(format!(
+                    "(empty range: file has {} lines)",
+                    read_result.lines_seen
+                ))
+            }
         } else {
-            Ok(ToolOutput::new(output))
-        }
+            let mut out = ToolOutput::new(output);
+            if let Some(meta) = range_metadata {
+                out = out.with_metadata(meta);
+            }
+            out
+        };
+        Ok(tool_output)
     }
 }
 

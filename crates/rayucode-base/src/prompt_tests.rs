@@ -1017,6 +1017,7 @@ fn default_system_prompt_names_only_real_editing_tools() {
 #[test]
 fn default_system_prompt_covers_harness_verification_and_git_discipline() {
     assert!(DEFAULT_SYSTEM_PROMPT.contains("<system-reminder>"));
+    assert!(DEFAULT_SYSTEM_PROMPT.contains("Efficient Codebase Investigation"));
     assert!(DEFAULT_SYSTEM_PROMPT.contains("Verification and Finishing Work"));
     assert!(DEFAULT_SYSTEM_PROMPT.contains("Report outcomes faithfully"));
     assert!(DEFAULT_SYSTEM_PROMPT.contains("Only create git commits when requested"));

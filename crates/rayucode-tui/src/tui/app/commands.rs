@@ -721,11 +721,15 @@ fn launch_manual_subagent(app: &mut App, spec: ManualSubagentSpec) {
     let registry = app.registry.clone();
     let session_id = app.session.id.clone();
     let working_dir = app.session.working_dir.clone();
-    let resolved_model = spec
+    // Preserve user intent: only an explicit `--model` flag travels as a
+    // one-run override; omitted choice lets the shared resolver apply session
+    // override > global config > Rayu admin default > inherit.
+    let explicit_model = spec
         .model
-        .clone()
-        .or_else(|| app.session.subagent_model.clone())
-        .or_else(|| crate::config::config().agents.swarm_model.clone());
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
     let swarm_input = if let Some(target_sid) = spec
         .session_id
         .as_deref()
@@ -748,7 +752,7 @@ fn launch_manual_subagent(app: &mut App, spec: ManualSubagentSpec) {
             "action": "spawn",
             "label": label,
             "prompt": spec.prompt,
-            "model": resolved_model,
+            "model": explicit_model,
         })
     };
     let tool_call_for_task = tool_call.clone();

@@ -6,7 +6,7 @@ mod apply_patch;
 pub mod ask_user_question;
 mod bash;
 pub mod bash_progress;
-mod batch;
+pub(crate) mod batch;
 mod bg;
 #[cfg(unix)]
 pub(crate) mod bridge_reload;
@@ -413,7 +413,7 @@ pub(crate) fn accept_large_output_schema_property_for_test() -> Value {
     rayucode_tool_core::accept_large_output_schema_property()
 }
 
-fn accepts_large_output(input: &Value) -> bool {
+pub(crate) fn accepts_large_output(input: &Value) -> bool {
     // Same key the schema advertises, so the documented flag and the honored
     // flag cannot drift apart.
     match input.get(rayucode_tool_core::ACCEPT_LARGE_OUTPUT_KEY) {
