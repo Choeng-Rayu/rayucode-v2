@@ -26,7 +26,7 @@ fn ssh_runtime_command(input: &str) -> Option<(&'static str, Vec<String>)> {
         "/context" => "context",
         "/info" => "info",
         "/cache" => "cache",
-        "/agents" => "agents",
+        "/agent" | "/agents" => "agents",
         "/subagent-model" => "subagent_model",
         "/autoreview" => "autoreview",
         "/autojudge" => "autojudge",
@@ -69,6 +69,10 @@ mod ssh_runtime_routing_tests {
             ),
             ("/wrapped status", "productivity", vec!["status"]),
             ("/goals", "initiatives", vec![]),
+            ("/agent", "agents", vec![]),
+            ("/agent global swarm default", "agents", vec!["global", "swarm", "default"]),
+            ("/agents profile list", "agents", vec!["profile", "list"]),
+            ("/subagent-model global default", "subagent_model", vec!["global", "default"]),
             ("/model-status", "provider_test_coverage", vec![]),
             ("/z", "premium", vec!["normal"]),
             ("/zz", "premium", vec!["toggle-one"]),
@@ -533,61 +537,28 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
 
-        if trimmed.starts_with("/subagent-model") {
-            let rest = trimmed
-                .strip_prefix("/subagent-model")
-                .unwrap_or_default()
-                .trim();
-            if rest.is_empty() || matches!(rest, "show" | "status") {
-                let current_model = app
-                    .remote_provider_model
-                    .clone()
-                    .unwrap_or_else(|| app.provider.model());
-                let summary = match app.session.subagent_model.as_deref() {
-                    Some(model) => format!("fixed {}", model),
-                    None => format!("inherit current ({})", current_model),
-                };
-                app.push_display_message(DisplayMessage::system(format!(
-                            "Subagent model for this session: {}\n\nUse /subagent-model <name> to pin a model, or /subagent-model inherit to use the current model.",
-                            summary
-                        )));
+        if let Some(rest) = trimmed
+            .strip_prefix("/subagent-model")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let rest = rest.trim();
+            let (global, tail) = match rest.split_once(char::is_whitespace) {
+                Some((scope, tail)) if scope.eq_ignore_ascii_case("global") => (true, tail.trim()),
+                _ if rest.eq_ignore_ascii_case("global") => (true, ""),
+                _ => (false, rest),
+            };
+            if tail.is_empty() {
+                app.agent_models_global_scope = global;
+                app.open_agent_model_picker(crate::tui::AgentModelTarget::Swarm);
                 return Ok(());
             }
-            if matches!(rest, "inherit" | "reset" | "clear") {
-                if app.is_processing {
-                    app.push_display_message(DisplayMessage::error(
-                        "Cannot change subagent model while a turn is processing. Wait for the turn to finish or press Esc.".to_string(),
-                    ));
-                    app.set_status_notice("Turn in progress");
-                    return Ok(());
-                }
-                let current_model = app
-                    .remote_provider_model
-                    .clone()
-                    .unwrap_or_else(|| app.provider.model());
-                remote.set_subagent_model(None).await?;
-                app.session.subagent_model = None;
-                app.push_display_message(DisplayMessage::system(format!(
-                    "Subagent model reset to inherit the current model ({}).",
-                    current_model
-                )));
-                app.set_status_notice("Subagent model: inherit");
-                return Ok(());
-            }
-            if app.is_processing {
-                app.push_display_message(DisplayMessage::error(
-                    "Cannot change subagent model while a turn is processing. Wait for the turn to finish or press Esc.".to_string(),
-                ));
-                app.set_status_notice("Turn in progress");
-                return Ok(());
-            }
-            remote.set_subagent_model(Some(rest.to_string())).await?;
-            app.session.subagent_model = Some(rest.to_string());
-            app.push_display_message(DisplayMessage::system(format!(
-                "Subagent model pinned to {} for this session.",
-                rest
-            )));
-            app.set_status_notice(format!("Subagent model → {}", rest));
+            let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+            remote.runtime_command("subagent_model", args).await?;
+            app.set_status_notice(if tail.eq_ignore_ascii_case("show") || tail.eq_ignore_ascii_case("status") {
+                "Inspecting subagent model…"
+            } else {
+                "Updating subagent model…"
+            });
             return Ok(());
         }
 

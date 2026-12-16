@@ -514,10 +514,26 @@ fn test_subagent_model_large_catalog_uses_cached_searchable_picker() {
         .as_ref()
         .expect("subagent model picker should be open");
     assert!(picker.preview);
-    assert_eq!(picker.entries.len(), 401, "400 models plus inherit");
+    assert_eq!(
+        picker.entries.len(),
+        402,
+        "400 models plus Use default and Inherit main model"
+    );
+    assert_eq!(picker.entries[0].name, "Use default");
     assert!(matches!(
         picker.entries[0].action,
-        crate::tui::PickerAction::SubagentModelChoice { inherit: true }
+        crate::tui::PickerAction::AgentModelChoice {
+            target: crate::tui::AgentModelTarget::Swarm,
+            clear_override: true,
+        }
+    ));
+    assert_eq!(picker.entries[1].name, "Inherit main model");
+    assert!(matches!(
+        picker.entries[1].action,
+        crate::tui::PickerAction::AgentModelChoice {
+            target: crate::tui::AgentModelTarget::Swarm,
+            clear_override: false,
+        }
     ));
     let calls_after_load = calls.load(Ordering::SeqCst);
 
@@ -544,7 +560,17 @@ fn test_subagent_model_large_catalog_uses_cached_searchable_picker() {
         .unwrap();
     app.handle_key(KeyCode::Enter, KeyModifiers::empty())
         .unwrap();
-    assert!(app.session.subagent_model.is_some());
+    let saved = app
+        .session
+        .agent_model_overrides
+        .get("swarm")
+        .cloned()
+        .expect("selection must save to canonical agent_model_overrides[\"swarm\"]");
+    assert_eq!(
+        app.session.subagent_model.as_deref(),
+        Some(saved.as_str()),
+        "legacy session.subagent_model must stay synchronized with canonical write"
+    );
     assert_eq!(app.provider.model(), "counting-a");
 }
 
@@ -2241,19 +2267,57 @@ fn test_login_preview_enter_after_navigation_starts_selected_login() {
 
 #[test]
 fn test_subagent_model_command_sets_and_resets_session_preference() {
-    let mut app = create_test_app();
+    with_temp_rayu_home(|| {
+        let mut app = create_test_app();
 
-    assert!(super::commands::handle_session_command(
-        &mut app,
-        "/subagent-model gpt-5.4"
-    ));
-    assert_eq!(app.session.subagent_model.as_deref(), Some("gpt-5.4"));
+        // Pin writes canonical `agent_model_overrides["swarm"]` and synchronizes legacy `subagent_model`.
+        app.session.subagent_model = Some("stale-legacy".into());
+        assert!(super::commands::handle_session_command(
+            &mut app,
+            "/subagent-model gpt-5.4"
+        ));
+        assert_eq!(
+            app.session
+                .agent_model_overrides
+                .get("swarm")
+                .map(String::as_str),
+            Some("gpt-5.4")
+        );
+        assert_eq!(app.session.subagent_model.as_deref(), Some("gpt-5.4"));
 
-    assert!(super::commands::handle_session_command(
-        &mut app,
-        "/subagent-model inherit"
-    ));
-    assert_eq!(app.session.subagent_model, None);
+        // `inherit` is an explicit choice (distinct from clearing to default).
+        assert!(super::commands::handle_session_command(
+            &mut app,
+            "/subagent-model inherit"
+        ));
+        assert_eq!(
+            app.session
+                .agent_model_overrides
+                .get("swarm")
+                .map(String::as_str),
+            Some("inherit")
+        );
+        assert_eq!(app.session.subagent_model.as_deref(), Some("inherit"));
+
+        // `default` clears the session override completely.
+        assert!(super::commands::handle_session_command(
+            &mut app,
+            "/subagent-model default"
+        ));
+        assert_eq!(app.session.agent_model_overrides.get("swarm"), None);
+        assert_eq!(app.session.subagent_model, None);
+
+        // `show` displays the effective subagent model and its source.
+        assert!(super::commands::handle_session_command(
+            &mut app,
+            "/subagent-model show"
+        ));
+        let shown = &app.display_messages.last().unwrap().content;
+        assert!(
+            shown.contains("Effective subagent model [session]:"),
+            "{shown}"
+        );
+    });
 }
 
 #[test]

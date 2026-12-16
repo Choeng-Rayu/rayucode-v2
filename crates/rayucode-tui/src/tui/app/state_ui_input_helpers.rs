@@ -56,7 +56,8 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     ),
     RegisteredCommand::hidden("/model-status", "Alias for /provider-test-coverage"),
     RegisteredCommand::public("/refresh-model-list", "Refresh provider model catalogs"),
-    RegisteredCommand::public("/agents", "Configure models for agent roles"),
+    RegisteredCommand::public("/agent", "Configure agent models, profiles, and delegation"),
+    RegisteredCommand::public("/agents", "Alias for /agent — configure agent models and profiles"),
     RegisteredCommand::public(
         "/swarm-prompt",
         "Open the active swarm routing prompt in your editor",
@@ -637,27 +638,39 @@ impl App {
             return self.rank_suggestions(input, suggestions);
         }
 
-        if prefix.starts_with("/agents ") {
+        if prefix.starts_with("/agents ") || prefix.starts_with("/agent ") {
+            let base = if prefix.starts_with("/agents ") {
+                "/agents"
+            } else {
+                "/agent"
+            };
             return self.rank_suggestions(
                 input,
                 vec![
-                    ("/agents swarm".into(), "Configure swarm/subagent model"),
-                    ("/agents review".into(), "Configure code review model"),
-                    ("/agents judge".into(), "Configure judge model"),
                     (
-                        "/agents memory".into(),
+                        format!("{base} swarm"),
+                        "Configure subagent model (shared with /subagent-model)",
+                    ),
+                    (format!("{base} review"), "Configure code review model"),
+                    (format!("{base} judge"), "Configure judge model"),
+                    (
+                        format!("{base} memory"),
                         "Configure optional memory extraction model",
                     ),
                     (
-                        "/agents ambient".into(),
+                        format!("{base} ambient"),
                         "Configure ambient model [session]",
                     ),
                     (
-                        "/agents default".into(),
+                        format!("{base} profile"),
+                        "Manage optional agent profiles",
+                    ),
+                    (
+                        format!("{base} default"),
                         "Configure saved global agent defaults",
                     ),
                     (
-                        "/agents global".into(),
+                        format!("{base} global"),
                         "Configure saved global agent defaults",
                     ),
                 ],
@@ -669,12 +682,20 @@ impl App {
                 input,
                 vec![
                     (
+                        "/subagent-model default".into(),
+                        "Clear override and use global or Rayu default",
+                    ),
+                    (
                         "/subagent-model inherit".into(),
-                        "Use the current active model",
+                        "Always inherit the current main model",
+                    ),
+                    (
+                        "/subagent-model global".into(),
+                        "Configure global default subagent model",
                     ),
                     (
                         "/subagent-model show".into(),
-                        "Show the current subagent model policy",
+                        "Show the effective subagent model and source",
                     ),
                 ],
             );
@@ -753,12 +774,24 @@ impl App {
         if prefix_trimmed == "/subagent-model" {
             return vec![
                 (
-                    "/subagent-model show".into(),
-                    "Show the current subagent model policy",
+                    "/subagent-model".into(),
+                    "Open subagent model picker (shows effective model & source)",
+                ),
+                (
+                    "/subagent-model default".into(),
+                    "Clear override and use global or Rayu default",
                 ),
                 (
                     "/subagent-model inherit".into(),
-                    "Use the current active model",
+                    "Always inherit the current main model",
+                ),
+                (
+                    "/subagent-model global".into(),
+                    "Edit global default subagent model",
+                ),
+                (
+                    "/subagent-model show".into(),
+                    "Show the effective subagent model and source",
                 ),
             ];
         }
@@ -792,8 +825,11 @@ impl App {
             return vec![("/model".into(), "Open model picker or type `/model <name>`")];
         }
 
-        if prefix_trimmed == "/agents" {
-            return vec![("/agents".into(), "Open agent model config picker")];
+        if prefix_trimmed == "/agent" || prefix_trimmed == "/agents" {
+            return vec![(
+                prefix_trimmed.to_string(),
+                "Open agent settings (subagent model, roles, profiles)",
+            )];
         }
 
         if prefix.starts_with("/help ") || prefix.starts_with("/? ") {
@@ -1946,7 +1982,9 @@ impl App {
                 | "/splitview"
                 | "/split-view"
                 | "/model"
+                | "/agent"
                 | "/agents"
+                | "/subagent-model"
                 | "/effort"
                 | "/fast"
                 | "/transport"

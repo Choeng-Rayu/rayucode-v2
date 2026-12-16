@@ -664,3 +664,85 @@ fn hosted_model_picker_filters_display_names_without_replacing_ids() {
     assert!(picker_entry_display_name(row).starts_with("モデル 5"));
     assert_eq!(row.name, "opaque-model-583");
 }
+
+#[test]
+fn shared_subagent_model_picker_fits_narrow_terminal_widths_without_wrapping() {
+    let mut picker = sample_picker();
+    picker.entries = vec![
+        crate::tui::PickerEntry {
+            name: "Use default".to_string(),
+            options: vec![crate::tui::PickerOption {
+                provider: "default".to_string(),
+                api_method: "agents.swarm_model".to_string(),
+                available: true,
+                presentation: None,
+                detail: "[session] clear session choice → rayu-worker-future-9 (Rayu default)"
+                    .to_string(),
+                estimated_reference_cost_micros: None,
+                access: None,
+            }],
+            action: crate::tui::PickerAction::AgentModelChoice {
+                target: crate::tui::AgentModelTarget::Swarm,
+                clear_override: true,
+            },
+            selected_option: 0,
+            is_current: true,
+            is_default: false,
+            is_favorite: false,
+            recommended: false,
+            recommendation_rank: usize::MAX,
+            usage_score: 0,
+            old: false,
+            created_date: None,
+            effort: None,
+        },
+        crate::tui::PickerEntry {
+            name: "Inherit main model".to_string(),
+            options: vec![crate::tui::PickerOption {
+                provider: "inherit".to_string(),
+                api_method: "agents.swarm_model".to_string(),
+                available: true,
+                presentation: None,
+                detail: "[session] always inherit main model (モデル-メイン-9)".to_string(),
+                estimated_reference_cost_micros: None,
+                access: None,
+            }],
+            action: crate::tui::PickerAction::AgentModelChoice {
+                target: crate::tui::AgentModelTarget::Swarm,
+                clear_override: false,
+            },
+            selected_option: 0,
+            is_current: false,
+            is_default: false,
+            is_favorite: false,
+            recommended: false,
+            recommendation_rank: usize::MAX,
+            usage_score: 0,
+            old: false,
+            created_date: None,
+            effort: None,
+        },
+    ];
+    picker.filtered = vec![0, 1];
+    picker.selected = 0;
+
+    for width in [20usize, 28, 40, 60] {
+        assert!(picker_render_width(&picker, width) <= width, "width={width}");
+        let lines = model_suggestion_lines(&picker, 6);
+        assert!(!lines.is_empty());
+        for line in lines {
+            let truncated =
+                rayucode_tui_render::truncate_line_with_ellipsis_to_width(&line, width);
+            let cell_width: usize = truncated
+                .spans
+                .iter()
+                .map(|span| display_width(span.content.as_ref()))
+                .sum();
+            assert!(
+                cell_width <= width,
+                "picker line exceeded narrow terminal width {width}: cell_width={cell_width}, text={}",
+                truncated
+            );
+        }
+    }
+}

@@ -104,7 +104,7 @@ pub(super) fn catchup_queue_position(
 
 pub(super) fn agent_model_target_label(target: AgentModelTarget) -> &'static str {
     match target {
-        AgentModelTarget::Swarm => "Swarm / subagent",
+        AgentModelTarget::Swarm => "Subagent Model",
         AgentModelTarget::Review => "Code review",
         AgentModelTarget::Judge => "Judge",
         AgentModelTarget::Memory => "Memory extraction",
@@ -255,11 +255,17 @@ pub(super) fn openai_compatible_profile_id_for_route(route: &PickerOption) -> Op
 }
 
 pub(super) fn model_entry_saved_spec(entry: &PickerEntry) -> String {
-    if entry.name == "inherit coordinator" {
+    let route = entry.options.get(entry.selected_option);
+    if entry.name == "inherit coordinator"
+        || entry.name == "Inherit main model"
+        || route.is_some_and(|option| option.provider == "inherit")
+    {
         return "inherit".to_string();
     }
+    if route.is_some_and(|option| option.api_method == "agent_profile") {
+        return entry.name.clone();
+    }
     let bare_name = model_entry_base_name(entry);
-    let route = entry.options.get(entry.selected_option);
     if let Some(route) = route {
         picker_route_model_spec(entry, route)
     } else {
@@ -299,11 +305,171 @@ pub(super) fn normalize_agent_model_summary(
     }
 }
 
+pub(in crate::tui::app) fn tui_coordinator_identity(
+    app: &App,
+) -> crate::server::CoordinatorSpawnIdentity {
+    let provider_name = app
+        .remote_provider_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| app.provider.name());
+    let model = app
+        .remote_provider_model
+        .clone()
+        .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("unknown"))
+        .or_else(|| {
+            app.session
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("unknown"))
+        })
+        .or_else(|| {
+            let live = app.provider.model();
+            (!live.trim().is_empty() && !live.eq_ignore_ascii_case("unknown")).then_some(live)
+        });
+    let provider_key = app.session.provider_key.clone();
+    let route_api_method = app.session.route_api_method.clone();
+    let is_rayu_hosted = provider_name.eq_ignore_ascii_case("rayu")
+        || provider_key
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case("rayu"))
+        || route_api_method
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("rayu"));
+    crate::server::CoordinatorSpawnIdentity {
+        model,
+        provider_key,
+        route_api_method,
+        is_canary: false,
+        client_product: crate::product::Product::current(),
+        is_rayu_hosted,
+    }
+}
+
+pub(in crate::tui::app) fn resolve_tui_subagent_model_decision(
+    app: &App,
+    clear_session: bool,
+    clear_global: bool,
+) -> (
+    anyhow::Result<crate::server::SubagentModelDecision>,
+    Option<crate::server::LegacySubagentModelConflict>,
+) {
+    let coordinator = tui_coordinator_identity(app);
+    let config = crate::config::Config::load();
+    let session_id = app.agent_models_session_id();
+    let profiles = if clear_session && !clear_global {
+        config.agents.profiles.clone()
+    } else {
+        crate::session::effective_agent_profiles_for(&session_id)
+    };
+    let session_override = if clear_session {
+        None
+    } else {
+        app.session
+            .effective_agent_model_for(&session_id, "swarm", None)
+    };
+    let legacy_session = if clear_session {
+        None
+    } else {
+        app.session
+            .subagent_model
+            .clone()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+    };
+    let conflict = match (session_override.as_deref(), legacy_session.as_deref()) {
+        (Some(canonical), Some(legacy)) if canonical != legacy => {
+            Some(crate::server::LegacySubagentModelConflict {
+                canonical: canonical.to_string(),
+                legacy: legacy.to_string(),
+            })
+        }
+        _ => None,
+    };
+    let global_swarm_model = if clear_global {
+        None
+    } else {
+        config.agents.swarm_model.clone()
+    };
+    let rayu_admin_default = crate::server::hosted_default_subagent_model_for_provider(
+        app.provider.as_ref(),
+        coordinator.client_product,
+    );
+    let decision = crate::server::resolve_subagent_model_decision(
+        &crate::server::SubagentModelResolutionInput {
+            explicit_human_model: None,
+            explicit_effort: None,
+            session_swarm_override: session_override.as_deref(),
+            legacy_session_subagent_model: legacy_session.as_deref(),
+            global_swarm_model: global_swarm_model.as_deref(),
+            configured_swarm_effort: config.agents.swarm_effort.as_deref(),
+            profiles: &profiles,
+            coordinator: &coordinator,
+            rayu_admin_default,
+        },
+    );
+    (decision, conflict)
+}
+
+pub(in crate::tui::app) fn format_subagent_decision_short(
+    decision: &crate::server::SubagentModelDecision,
+) -> String {
+    let Some(model) = decision.model.as_deref().filter(|m| !m.trim().is_empty()) else {
+        return "provider default".to_string();
+    };
+    let source = decision.source.label();
+    match (decision.profile_name.as_deref(), decision.fallback_reason) {
+        (Some(profile), _) => format!("{model} (profile:{profile}, {source})"),
+        (None, Some(reason)) => format!("{model} ({source}; {})", reason.summary()),
+        (None, None) => format!("{model} ({source})"),
+    }
+}
+
+pub(in crate::tui::app) fn format_subagent_decision_status(app: &App, global_scope: bool) -> String {
+    let (result, conflict) = resolve_tui_subagent_model_decision(app, global_scope, false);
+    let scope_label = if global_scope { "global" } else { "session" };
+    let mut lines = Vec::new();
+    match result {
+        Ok(decision) => {
+            let effective = format_subagent_decision_short(&decision);
+            lines.push(format!(
+                "Effective subagent model [{scope_label}]: {effective}"
+            ));
+            if let Some(effort) = decision.effort.as_deref() {
+                lines.push(format!("Reasoning effort: {effort}"));
+            }
+            if let Some(reason) = decision.fallback_reason {
+                lines.push(format!("Fallback: {}", reason.summary()));
+            }
+        }
+        Err(error) => {
+            lines.push(format!(
+                "Subagent model [{scope_label}] is invalid or inaccessible: {error}"
+            ));
+        }
+    }
+    if let Some(conflict) = conflict {
+        lines.push(format!(
+            "Conflict detected: session swarm override `{}` overrides legacy subagent_model `{}` (saving or clearing will unify both).",
+            conflict.canonical, conflict.legacy
+        ));
+    }
+    lines.push(
+        "Use /subagent-model to open the picker, /subagent-model default to clear, /subagent-model inherit to inherit main model, or /subagent-model global to edit global default.".to_string(),
+    );
+    lines.join("\n")
+}
+
 pub(super) fn agent_model_default_summary(target: AgentModelTarget, app: &App) -> String {
+    if target == AgentModelTarget::Swarm {
+        let (result, _) = resolve_tui_subagent_model_decision(app, true, app.agent_models_global_scope);
+        return match result {
+            Ok(decision) => format_subagent_decision_short(&decision),
+            Err(error) => format!("invalid ({error})"),
+        };
+    }
     let summary = match target {
-        AgentModelTarget::Swarm => load_agent_model_override(target)
-            .or_else(|| app.session.subagent_model.clone())
-            .or_else(|| Some(app.provider.model())),
+        AgentModelTarget::Swarm => unreachable!(),
         AgentModelTarget::Review => load_agent_model_override(target)
             .or_else(|| super::commands::preferred_one_shot_review_override().map(|(m, _)| m))
             .or_else(|| app.session.model.clone())

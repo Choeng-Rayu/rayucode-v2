@@ -209,6 +209,46 @@ fn agents_runtime_result_syncs_daemon_overrides_into_client_mirror() {
         &mut remote,
     ));
     assert_eq!(app.session.agent_model_overrides.len(), 1);
+
+    // `/subagent-model` runtime results sync both canonical `swarm` and legacy `subagent_model`.
+    assert!(handle_server_event(
+        &mut app,
+        ServerEvent::RuntimeCommandResult {
+            id: 9,
+            command: "subagent_model".into(),
+            data: serde_json::json!({
+                "scope": "session",
+                "overrides": {"review": "coder", "swarm": "rayu:worker-b"}
+            }),
+            message: "Subagent model [session] → rayu:worker-b".into(),
+        },
+        &mut remote,
+    ));
+    assert_eq!(
+        app.session
+            .agent_model_overrides
+            .get("swarm")
+            .map(String::as_str),
+        Some("rayu:worker-b")
+    );
+    assert_eq!(app.session.subagent_model.as_deref(), Some("rayu:worker-b"));
+
+    // Clearing via `/subagent-model default` clears both in the client mirror.
+    assert!(handle_server_event(
+        &mut app,
+        ServerEvent::RuntimeCommandResult {
+            id: 10,
+            command: "subagent_model".into(),
+            data: serde_json::json!({
+                "scope": "session",
+                "overrides": {"review": "coder"}
+            }),
+            message: "Subagent model [session] cleared.".into(),
+        },
+        &mut remote,
+    ));
+    assert_eq!(app.session.agent_model_overrides.get("swarm"), None);
+    assert_eq!(app.session.subagent_model, None);
 }
 
 #[test]

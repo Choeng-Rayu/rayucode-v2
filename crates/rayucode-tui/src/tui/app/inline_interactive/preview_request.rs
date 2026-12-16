@@ -60,13 +60,27 @@ impl InlinePickerPreviewRequest {
             return false;
         }
 
-        if self.kind() != PickerKind::Account {
-            return true;
+        match self {
+            Self::Model { .. } => picker
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.action, PickerAction::Model)),
+            Self::SubagentModel { .. } => picker.entries.iter().any(|entry| {
+                matches!(
+                    entry.action,
+                    PickerAction::AgentModelChoice {
+                        target: crate::tui::AgentModelTarget::Swarm,
+                        ..
+                    }
+                )
+            }),
+            Self::Login { .. } => true,
+            Self::Account { .. } => {
+                let desired_provider =
+                    app.inline_account_picker_provider_id(self.account_provider_filter());
+                desired_provider.as_deref() == picker_account_provider_scope(picker)
+            }
         }
-
-        let desired_provider =
-            app.inline_account_picker_provider_id(self.account_provider_filter());
-        desired_provider.as_deref() == picker_account_provider_scope(picker)
     }
 }
 

@@ -10,7 +10,23 @@ impl App {
     }
 
     pub(crate) fn subagent_model_picker_preview_filter(input: &str) -> Option<String> {
-        slash_command_preview_filter(input, &["/subagent-model"])
+        let filter = slash_command_preview_filter(input, &["/subagent-model"])?;
+        let first_word = filter.split_whitespace().next().unwrap_or_default();
+        if matches!(
+            first_word.to_ascii_lowercase().as_str(),
+            "show"
+                | "status"
+                | "global"
+                | "default"
+                | "reset"
+                | "clear"
+                | "none"
+                | "inherit"
+                | "coordinator"
+        ) {
+            return None;
+        }
+        Some(filter)
     }
 
     pub(crate) fn login_picker_preview_filter(input: &str) -> Option<String> {
@@ -169,6 +185,9 @@ impl App {
                 saved_input.trim_start(),
                 "/model" | "/models" | "/subagent-model"
             ) && saved_cursor == saved_input.len();
+            if matches!(request, InlinePickerPreviewRequest::SubagentModel { .. }) {
+                self.agent_models_global_scope = false;
+            }
             request.open(self);
             let mut preview_opened = false;
             if let Some(ref mut picker) = self.inline_interactive_state {
@@ -186,17 +205,15 @@ impl App {
             }
         }
 
-        if let Some(ref mut picker) = self.inline_interactive_state
-            && picker.preview
-        {
-            if matches!(request, InlinePickerPreviewRequest::SubagentModel { .. }) {
-                Self::configure_subagent_model_picker(
-                    picker,
-                    self.session.subagent_model.as_deref(),
-                );
+        if let Some(mut picker) = self.inline_interactive_state.take() {
+            if picker.preview {
+                if matches!(request, InlinePickerPreviewRequest::SubagentModel { .. }) {
+                    self.configure_agent_model_picker(&mut picker, crate::tui::AgentModelTarget::Swarm);
+                }
+                picker.filter = request.filter().to_string();
+                Self::apply_inline_interactive_filter(&mut picker);
             }
-            picker.filter = request.filter().to_string();
-            Self::apply_inline_interactive_filter(picker);
+            self.inline_interactive_state = Some(picker);
         }
     }
 

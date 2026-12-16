@@ -1563,16 +1563,103 @@ fn test_agent_model_picker_inherit_row_uses_provider_default_when_inherited_mode
             .inline_interactive_state
             .as_ref()
             .expect("agent model picker should open");
-        let inherit_entry = picker.entries.first().expect("inherit row should exist");
+        let default_entry = picker.entries.first().expect("use default row should exist");
+        let inherit_entry = picker
+            .entries
+            .get(1)
+            .expect("inherit main model row should exist");
 
-        assert_eq!(inherit_entry.name, "use global default [session]");
+        assert_eq!(default_entry.name, "Use default");
+        assert!(default_entry.options[0].detail.contains("provider default"));
         assert!(matches!(
-            inherit_entry.action,
+            default_entry.action,
             crate::tui::PickerAction::AgentModelChoice {
                 target: crate::tui::AgentModelTarget::Swarm,
                 clear_override: true,
             }
         ));
+        assert_eq!(inherit_entry.name, "Inherit main model");
+        assert!(matches!(
+            inherit_entry.action,
+            crate::tui::PickerAction::AgentModelChoice {
+                target: crate::tui::AgentModelTarget::Swarm,
+                clear_override: false,
+            }
+        ));
+    });
+}
+
+#[test]
+fn test_agent_singular_alias_and_subagent_model_share_one_picker_and_scope_toggle() {
+    with_temp_rayu_home(|| {
+        let mut app = create_test_app();
+        configure_test_remote_models(&mut app);
+
+        // `/agent` opens the role picker with the Subagent Model row first.
+        app.input = "/agent".to_string();
+        app.submit_input();
+        let role_picker = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("/agent should open role picker");
+        assert_eq!(role_picker.entries[0].name, "Subagent Model [session]");
+        assert!(matches!(
+            role_picker.entries[0].action,
+            crate::tui::PickerAction::AgentTarget(crate::tui::AgentModelTarget::Swarm)
+        ));
+
+        // Selecting Subagent Model opens the shared picker (Use default + Inherit main model + routes).
+        app.handle_inline_interactive_key(KeyCode::Enter, KeyModifiers::NONE)
+            .unwrap();
+        let from_agent_names: Vec<String> = app
+            .inline_interactive_state
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .take(2)
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(from_agent_names, vec!["Use default", "Inherit main model"]);
+
+        // `/subagent-model` opens the exact same shared picker via `open_agent_model_picker`.
+        app.inline_interactive_state = None;
+        app.agent_models_global_scope = false;
+        app.open_agent_model_picker(crate::tui::AgentModelTarget::Swarm);
+        let from_subagent_model = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("/subagent-model should open shared picker");
+        assert_eq!(from_subagent_model.entries[0].name, "Use default");
+        assert_eq!(from_subagent_model.entries[1].name, "Inherit main model");
+        assert!(!app.agent_models_global_scope);
+
+        // Ctrl+G switches the shared picker to global scope and selects Inherit main model.
+        app.handle_inline_interactive_key(KeyCode::Char('g'), KeyModifiers::CONTROL)
+            .unwrap();
+        assert!(app.agent_models_global_scope);
+        app.is_remote = false;
+        {
+            let picker = app.inline_interactive_state.as_mut().unwrap();
+            assert!(picker.entries[0].options[0].detail.starts_with("[global]"));
+            picker.selected = 1; // Inherit main model
+        }
+        app.handle_inline_interactive_key(KeyCode::Enter, KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(
+            crate::config::Config::load().agents.swarm_model.as_deref(),
+            Some("inherit")
+        );
+
+        // Reopen in global scope and choose Use default -> clears global pin.
+        configure_test_remote_models(&mut app);
+        app.agent_models_global_scope = true;
+        app.open_agent_model_picker(crate::tui::AgentModelTarget::Swarm);
+        app.is_remote = false;
+        app.inline_interactive_state.as_mut().unwrap().selected = 0; // Use default
+        app.handle_inline_interactive_key(KeyCode::Enter, KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(crate::config::Config::load().agents.swarm_model, None);
     });
 }
 
