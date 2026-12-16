@@ -419,6 +419,8 @@ fn pending_ts_sdk_v1_16_mirror(sdk: &str, variant: &str, field: Option<&str>) ->
         || sdk.contains("API_VERSION_MINOR = 18")
         || sdk.contains("API_VERSION_MINOR = 19")
         || sdk.contains("API_VERSION_MINOR = 20")
+        || sdk.contains("API_VERSION_MINOR = 21")
+        || sdk.contains("API_VERSION_MINOR = 22")
     {
         return false;
     }
@@ -1767,4 +1769,32 @@ fn shared_engine_v1_21_wire_shapes_and_legacy_compat() {
         serde_json::from_value::<SessionInfo>(pop_wire).unwrap(),
         populated_info
     );
+}
+
+#[test]
+fn subagent_default_v1_22_capability_and_mixed_version_compat() {
+    assert!(API_VERSION_MINOR >= 22);
+    assert_eq!(SUBAGENT_DEFAULT_CAPABILITY, "subagent_default_v1");
+    // Existing RuntimeCommand variants are reused for /agent, /agents, and /subagent-model.
+    assert_eq!(
+        serde_json::to_value(RuntimeCommand::Agents).unwrap(),
+        serde_json::json!("agents")
+    );
+    assert_eq!(
+        serde_json::to_value(RuntimeCommand::SubagentModel).unwrap(),
+        serde_json::json!("subagent_model")
+    );
+    // Older daemon RuntimeCommandResult without `decision` or `source` deserializes cleanly.
+    let older_daemon_frame: ServerFrame = serde_json::from_str(
+        r#"{"v":1,"id":7,"ev":"runtime_command_result","session_id":"sess-1","command":"subagent_model","data":{"subagent_model":"legacy-pin"},"message":"Subagent model: legacy-pin"}"#,
+    )
+    .unwrap();
+    match older_daemon_frame.event {
+        ApiEvent::RuntimeCommandResult { command, data, .. } => {
+            assert_eq!(command, RuntimeCommand::SubagentModel);
+            assert_eq!(data["subagent_model"], "legacy-pin");
+            assert!(data.get("decision").is_none());
+        }
+        other => panic!("expected RuntimeCommandResult, got {other:?}"),
+    }
 }

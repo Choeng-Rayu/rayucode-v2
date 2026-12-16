@@ -8,7 +8,7 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 21;
+export const API_VERSION_MINOR = 22;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
@@ -20,6 +20,7 @@ export const HISTORY_PAGINATION_CAPABILITY = "history_pagination";
 export const SHARED_DAEMON_CAPABILITY = "shared_daemon_v1";
 export const MULTI_PRODUCT_SESSIONS_CAPABILITY = "multi_product_sessions";
 export const UPGRADE_RUNTIME_CAPABILITY = "upgrade_runtime_v1";
+export const SUBAGENT_DEFAULT_CAPABILITY = "subagent_default_v1";
 /**
  * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
  * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
@@ -1182,3 +1183,121 @@ export function isKnownEvent(frame: AnyApiEvent): frame is ApiEvent {
 
 /** Natural completion has no stop reason. Transport loss is not proof of a crash. */
 export type TurnStopReason = "interrupted" | "failure" | "crash" | "provider_guardrail" | "limit_reached" | "unknown";
+
+/** Decision source reported by v1.22+ daemons (`subagent_default_v1`). */
+export type SubagentModelSource =
+  | "explicit_human_one_run"
+  | "session_override"
+  | "legacy_session_fallback"
+  | "global_config"
+  | "rayu_admin_default"
+  | "inherit_parent"
+  | string;
+
+export type SubagentModelFallbackReason =
+  | "explicit_inherit"
+  | "rayu_catalog_cold"
+  | "rayu_default_unavailable"
+  | "external_provider_coordinator"
+  | string;
+
+export interface LegacySubagentModelConflict {
+  canonical: string;
+  legacy: string;
+}
+
+export interface SubagentModelDecision {
+  model: string | null;
+  provider_key: string | null;
+  route_api_method: string | null;
+  effort: string | null;
+  profile_name: string | null;
+  source: SubagentModelSource;
+  source_label: string;
+  fallback_reason: SubagentModelFallbackReason | null;
+  fallback_summary: string | null;
+}
+
+export interface ParsedSubagentModelSnapshot {
+  /** Authoritative decision when the daemon supports `subagent_default_v1`; synthesized or null on older daemons. */
+  decision: SubagentModelDecision | null;
+  legacy_conflict: LegacySubagentModelConflict | null;
+  /** Session-scoped saved choice (`agent_model_overrides.swarm` or legacy `subagent_model`). */
+  session_choice: string | null;
+  /** Global saved choice (`config.agents.swarm_model`). */
+  global_choice: string | null;
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Parse a typed `SubagentModelDecision` and legacy-compatible fields from an
+ * `agents` or `subagent_model` `RuntimeCommandOutput.data` payload.
+ *
+ * Tolerates older (< v1.22) daemons where `decision`, `subagent_decision`,
+ * `source`, or `legacy_conflict` are omitted.
+ */
+export function parseSubagentModelSnapshot(data: unknown): ParsedSubagentModelSnapshot {
+  const root = asRecord(data);
+  if (!root) {
+    return {
+      decision: null,
+      legacy_conflict: null,
+      session_choice: null,
+      global_choice: null,
+    };
+  }
+
+  const overrides = asRecord(root.overrides);
+  const globalMap = asRecord(root.global);
+  const session_choice =
+    asNonEmptyString(overrides?.swarm) ??
+    asNonEmptyString(root.session_subagent_model) ??
+    asNonEmptyString(root.subagent_model);
+  const global_choice =
+    asNonEmptyString(globalMap?.swarm) ??
+    asNonEmptyString(root.global_subagent_model);
+
+  const rawDecision = asRecord(root.decision) ?? asRecord(root.subagent_decision);
+  let decision: SubagentModelDecision | null = null;
+  if (rawDecision) {
+    const source = asNonEmptyString(rawDecision.source) ?? "unknown";
+    const source_label = asNonEmptyString(rawDecision.source_label) ?? source;
+    decision = {
+      model: asNonEmptyString(rawDecision.model),
+      provider_key: asNonEmptyString(rawDecision.provider_key),
+      route_api_method: asNonEmptyString(rawDecision.route_api_method),
+      effort: asNonEmptyString(rawDecision.effort),
+      profile_name: asNonEmptyString(rawDecision.profile_name),
+      source,
+      source_label,
+      fallback_reason: asNonEmptyString(rawDecision.fallback_reason),
+      fallback_summary: asNonEmptyString(rawDecision.fallback_summary),
+    };
+  }
+
+  const rawConflict = asRecord(root.legacy_conflict) ?? asRecord(root.subagent_legacy_conflict);
+  let legacy_conflict: LegacySubagentModelConflict | null = null;
+  if (rawConflict) {
+    const canonical = asNonEmptyString(rawConflict.canonical);
+    const legacy = asNonEmptyString(rawConflict.legacy);
+    if (canonical && legacy) {
+      legacy_conflict = { canonical, legacy };
+    }
+  }
+
+  return {
+    decision,
+    legacy_conflict,
+    session_choice,
+    global_choice,
+  };
+}
