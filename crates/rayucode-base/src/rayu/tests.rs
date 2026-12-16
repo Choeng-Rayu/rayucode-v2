@@ -633,6 +633,7 @@ async fn fetch_me_and_entitlements_use_the_session_jwt() {
             {"code": "rayu-future-model-9"},
             {"code": "rayu-basic-1", "creditMultiplier": 1.0}
         ],
+        "defaultSubagentModel": "rayu-future-model-9",
         "subagentTiers": {"fast": "rayu-basic-1"}
     });
     let (base, requests) = mock_server(vec![
@@ -660,6 +661,10 @@ async fn fetch_me_and_entitlements_use_the_session_jwt() {
     assert_eq!(model.supports_reasoning, Some(true));
     assert_eq!(model.credit_multiplier, Some(2.5));
     assert_eq!(entitlements.hosted_models.as_ref().unwrap().len(), 2);
+    assert_eq!(
+        entitlements.default_subagent_model.as_deref(),
+        Some("rayu-future-model-9")
+    );
     assert!(entitlements.subagent_tiers.is_some());
     let request = requests.recv().unwrap();
     assert!(request.starts_with("GET /me/entitlements "));

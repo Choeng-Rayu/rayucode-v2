@@ -61,10 +61,10 @@ pub use rayucode_provider_core::cli_provider_arg_for_session_key;
 pub use rayucode_provider_core::{
     ALL_CLAUDE_MODELS, ALL_OPENAI_MODELS, CHATGPT_WEB_MODEL, CHEAPNESS_REFERENCE_INPUT_TOKENS,
     CHEAPNESS_REFERENCE_OUTPUT_TOKENS, CredentialMode, DEFAULT_CONTEXT_LIMIT, EventStream,
-    ModelCapabilities, ModelCatalogRefreshSummary, ModelRoute, ModelRouteApiMethod,
-    NativeCompactionResult, NativeToolResult, NativeToolResultSender, PremiumMode, Provider,
-    RAYU_USER_AGENT, RouteBillingKind, RouteCheapnessEstimate, RouteCostConfidence,
-    RouteCostSource, RouteSelection, RuntimeKey, dedupe_model_routes,
+    HostedDefaultSubagentModel, ModelCapabilities, ModelCatalogRefreshSummary, ModelRoute,
+    ModelRouteApiMethod, NativeCompactionResult, NativeToolResult, NativeToolResultSender,
+    PremiumMode, Provider, RAYU_USER_AGENT, RouteBillingKind, RouteCheapnessEstimate,
+    RouteCostConfidence, RouteCostSource, RouteSelection, RuntimeKey, dedupe_model_routes,
     explicit_model_provider_prefix, fresh_transport_client, grok_build_model_spec,
     inferred_reasoning_efforts, model_name_for_provider, normalize_copilot_model_name,
     oauth_account_label, provider_from_model_key, shared_http_client,
@@ -2624,6 +2624,13 @@ impl Provider for MultiProvider {
         )
     }
 
+    fn hosted_default_subagent_model(&self) -> rayucode_provider_core::HostedDefaultSubagentModel {
+        ProviderRegistry::new(self)
+            .compatible_profile(RAYU_PROFILE_ID)
+            .map(|rayu| rayu.hosted_default_subagent_model())
+            .unwrap_or(rayucode_provider_core::HostedDefaultSubagentModel::NotApplicable)
+    }
+
     fn model_routes(&self) -> Vec<ModelRoute> {
         self.fresh_routes_memo_entry().routes.clone()
     }
@@ -2691,6 +2698,9 @@ impl Provider for MultiProvider {
         }
         if let Some(openai) = self.openai_provider() {
             openai.invalidate_credentials().await;
+        }
+        if let Some(rayu) = ProviderRegistry::new(self).compatible_profile(RAYU_PROFILE_ID) {
+            rayu.invalidate_credentials().await;
         }
     }
 

@@ -171,6 +171,10 @@ pub struct RayuEntitlements {
     pub allowed_models: Vec<RayuModelEntry>,
     /// Full enabled hosted catalog; falls back to allowed_models when absent.
     pub hosted_models: Option<Vec<RayuModelEntry>>,
+    /// Eligible admin-assigned default subagent model code, if configured and
+    /// usable for this caller.
+    #[serde(default)]
+    pub default_subagent_model: Option<String>,
     pub subagent_tiers: Option<serde_json::Value>,
 }
 

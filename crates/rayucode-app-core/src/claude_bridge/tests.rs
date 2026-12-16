@@ -881,6 +881,7 @@ fn make_catalog(
             .map(|(id, usable)| catalog_model(id, *usable))
             .collect(),
         default_model: default_model.map(str::to_string),
+        default_subagent_model: None,
         tiers: Default::default(),
     }
 }

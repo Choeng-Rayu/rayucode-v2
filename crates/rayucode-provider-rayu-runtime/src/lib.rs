@@ -25,7 +25,7 @@ mod sse;
 
 pub use catalog::{
     BridgeCatalog, BridgeTiers, CatalogRoute, RayuCatalogModel, bridge_catalog,
-    small_fast_model_for,
+    default_subagent_model_for, small_fast_model_for,
 };
 
 use anyhow::{Context, Result, bail};
@@ -1010,6 +1010,11 @@ impl Provider for RayuProvider {
             .collect()
     }
 
+    fn hosted_default_subagent_model(&self) -> rayucode_provider_core::HostedDefaultSubagentModel {
+        self.catalog
+            .default_subagent_model_for(self.resolved_client_product())
+    }
+
     async fn prefetch_models(&self) -> Result<()> {
         let product = self.resolved_client_product();
         self.catalog.prefetch_for(product).await?;
@@ -1035,15 +1040,16 @@ impl Provider for RayuProvider {
     }
 
     fn on_auth_changed(&self) {
-        // Drop this product's memory catalog so the next prefetch re-fetches
-        // with the new credential/endpoint without evicting other products.
+        // Drop this product's memory and disk catalog so the next prefetch
+        // re-fetches with the new credential/endpoint without reusing a
+        // revoked selection or evicting other products.
         self.catalog
-            .clear_memory_for(self.resolved_client_product());
+            .clear_cache_for(self.resolved_client_product());
     }
 
     async fn invalidate_credentials(&self) {
         self.catalog
-            .clear_memory_for(self.resolved_client_product());
+            .clear_cache_for(self.resolved_client_product());
     }
 
     fn active_auth_method_label(&self) -> Option<&'static str> {
