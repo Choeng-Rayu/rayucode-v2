@@ -81,32 +81,34 @@ pub(crate) fn continuation_hint_for_delivered_end(
     }
 }
 
-/// Parse the 1-based `(first_line, last_line)` actually delivered in a `read`
-/// tool output (lines formatted as `{:>5}\t...`). Returns `None` if no numbered
-/// lines are present.
+/// Parse the contiguous 1-based `(first_line, last_line)` actually delivered
+/// from the start of a `read` tool output (lines formatted as `{:>5}\t...`).
+///
+/// Stops at the first non-numbered or non-contiguous line so continuation
+/// footers, `[post_tool_feedback]`, or `[pre_tool context]` cannot spoof the
+/// delivered range.
 pub(crate) fn delivered_read_range_from_output(output: &str) -> Option<(usize, usize)> {
     let mut first: Option<usize> = None;
     let mut last: Option<usize> = None;
     for line in output.lines() {
         let Some((prefix, _)) = line.split_once('\t') else {
-            continue;
+            break;
         };
         let trimmed = prefix.trim();
         if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
+            break;
         }
         let Ok(num) = trimmed.parse::<usize>() else {
-            continue;
+            break;
         };
         if num == 0 {
-            continue;
+            break;
         }
-        if let Some(prev) = last
-            && num <= prev
-        {
-            continue;
-        }
-        if first.is_none() {
+        if let Some(prev) = last {
+            if num != prev.saturating_add(1) {
+                break;
+            }
+        } else {
             first = Some(num);
         }
         last = Some(num);
@@ -269,10 +271,9 @@ async fn read_text_file_bounded(
             )
         })?;
         let line = raw_line
-            .strip_suffix('\n')
-            .unwrap_or(raw_line)
-            .strip_suffix('\r')
-            .unwrap_or_else(|| raw_line.strip_suffix('\n').unwrap_or(raw_line));
+            .strip_suffix("\r\n")
+            .or_else(|| raw_line.strip_suffix('\n'))
+            .unwrap_or(raw_line);
         let line_num = line_index + 1;
 
         line_scratch.clear();
@@ -308,13 +309,10 @@ async fn read_text_file_bounded(
         delivered_end = Some(line_num);
     }
 
-    // Single-line lookahead to detect whether more lines follow without
-    // scanning the rest of a huge file.
-    if !hit_eof && !has_more {
-        buf.clear();
-        if reader.read_until(b'\n', &mut buf).await? > 0 {
-            has_more = true;
-        }
+    // Bounded O(1)-memory lookahead to detect whether unread bytes remain
+    // without allocating or scanning the next (potentially huge) line.
+    if !hit_eof && !has_more && !reader.fill_buf().await?.is_empty() {
+        has_more = true;
     }
 
     Ok(BoundedTextRead {

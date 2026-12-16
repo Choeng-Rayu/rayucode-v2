@@ -731,3 +731,32 @@ fn shared_normalize_read_range_from_value_matches_default_limit() {
     assert_eq!(offset_range.end_line_1based(), 100 + DEFAULT_LIMIT);
     assert_eq!(offset_range.style, ReadRangeStyle::OffsetLimit);
 }
+
+#[test]
+fn delivered_read_range_stops_at_footer_and_ignores_hook_feedback_numbers() {
+    let output = "    1\tfirst\n    2\tsecond\n\n[post_tool_feedback]\n  9999\tlinter line\n";
+    assert_eq!(delivered_read_range_from_output(output), Some((1, 2)));
+
+    // Non-numbered output (such as a PDF or notebook header followed by TSV rows) must return None.
+    let pdf_like = "PDF: report.pdf (12 KB)\n--- Page 1 ---\n1\tcol_a\n2\tcol_b\n";
+    assert_eq!(delivered_read_range_from_output(pdf_like), None);
+}
+
+#[tokio::test]
+async fn read_tool_handles_crlf_and_preserves_bare_cr_at_eof() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("endings.txt");
+    std::fs::write(&path, b"alpha\r\nbeta\r").expect("write endings");
+
+    let output = ReadTool::new()
+        .execute(
+            json!({"file_path": "endings.txt"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("read should succeed");
+
+    assert!(output.output.contains("    1\talpha\n"));
+    assert!(!output.output.contains("alpha\r"));
+    assert!(output.output.contains("    2\tbeta\r\n"));
+}

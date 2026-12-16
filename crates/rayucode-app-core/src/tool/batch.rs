@@ -79,17 +79,23 @@ pub(crate) fn truncate_output_to_budget(
         return false;
     }
 
-    let is_read = tool_name == "read"
-        || output
-            .metadata
-            .as_ref()
-            .and_then(|meta| meta.get("read_range"))
-            .is_some();
-
-    let style = match output
+    let orig_read_range = output
         .metadata
         .as_ref()
-        .and_then(|meta| meta.get("read_range"))
+        .and_then(|meta| meta.get("read_range"));
+    let is_numbered_text_read = orig_read_range.is_some()
+        || (tool_name == "read"
+            && super::read::delivered_read_range_from_output(&output.output).is_some());
+    let orig_end_line = orig_read_range
+        .and_then(|range| range.get("end_line"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    let orig_has_more = orig_read_range
+        .and_then(|range| range.get("has_more"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let style = match orig_read_range
         .and_then(|range| range.get("style"))
         .and_then(Value::as_str)
     {
@@ -100,37 +106,42 @@ pub(crate) fn truncate_output_to_budget(
     const FOOTER_RESERVE_BYTES: usize = 200;
     let body_budget = max_bytes.saturating_sub(FOOTER_RESERVE_BYTES).max(1);
     let safe_cut = output.output.floor_char_boundary(body_budget.min(orig_bytes));
-    let kept = match output.output[..safe_cut].rfind('\n') {
-        Some(nl) => &output.output[..=nl],
-        None => &output.output[..safe_cut],
+    let (kept, cut_at_line_boundary) = match output.output[..safe_cut].rfind('\n') {
+        Some(nl) => (&output.output[..=nl], true),
+        None => (&output.output[..safe_cut], false),
     };
 
-    if is_read && let Some((first_line, last_line)) = super::read::delivered_read_range_from_output(kept)
+    if is_numbered_text_read
+        && cut_at_line_boundary
+        && let Some((first_line, last_line)) = super::read::delivered_read_range_from_output(kept)
     {
-        let continuation_hint =
-            super::read::continuation_hint_for_delivered_end(style, last_line);
-        let truncated = format!(
-            "{}\n... more lines available (truncated to fit parallel output budget; showing lines {first_line}-{last_line}; use {continuation_hint} to continue)\n",
-            kept.trim_end_matches('\n'),
-        );
-        output.output = truncated;
-        let meta = output.metadata.get_or_insert_with(|| json!({}));
-        if let Some(obj) = meta.as_object_mut() {
-            obj.insert(
-                "read_range".to_string(),
-                json!({
-                    "start_line": first_line,
-                    "end_line": last_line,
-                    "has_more": true,
-                    "truncated_by_budget": true,
-                    "style": match style {
-                        super::read::ReadRangeStyle::OffsetLimit => "offset",
-                        super::read::ReadRangeStyle::StartEnd => "start_line",
-                    },
-                }),
+        let lines_remaining = orig_has_more || orig_end_line.is_none_or(|orig_end| last_line < orig_end);
+        if lines_remaining {
+            let continuation_hint =
+                super::read::continuation_hint_for_delivered_end(style, last_line);
+            let truncated = format!(
+                "{}\n... more lines available (truncated to fit parallel output budget; showing lines {first_line}-{last_line}; use {continuation_hint} to continue)\n",
+                kept.trim_end_matches('\n'),
             );
+            output.output = truncated;
+            let meta = output.metadata.get_or_insert_with(|| json!({}));
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert(
+                    "read_range".to_string(),
+                    json!({
+                        "start_line": first_line,
+                        "end_line": last_line,
+                        "has_more": true,
+                        "truncated_by_budget": true,
+                        "style": match style {
+                            super::read::ReadRangeStyle::OffsetLimit => "offset",
+                            super::read::ReadRangeStyle::StartEnd => "start_line",
+                        },
+                    }),
+                );
+            }
+            return true;
         }
-        return true;
     }
 
     let kept_bytes = kept.len();
@@ -376,6 +387,7 @@ impl Tool for BatchTool {
             .registry
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("Batch tool registry is no longer available"))?;
+        let batch_accepts_large = super::accepts_large_output(&input);
         let input = normalize_batch_input(input);
         let params: BatchInput = serde_json::from_value(input)?;
 
@@ -503,27 +515,29 @@ impl Tool for BatchTool {
         // Allocate aggregate output budget via water-filling so unused bytes
         // from smaller subcalls flow to larger sibling results, truncating at
         // complete line boundaries with preserved continuation hints.
-        let mut eligible_indices = Vec::new();
-        let mut eligible_lengths = Vec::new();
-        for (pos, (i, _, result, _)) in results.iter().enumerate() {
-            let subcall_accepts_large = subcalls
-                .get(*i)
-                .is_some_and(|(_, _, params)| super::accepts_large_output(params));
-            if !subcall_accepts_large
-                && let Ok(out) = result
-            {
-                eligible_indices.push(pos);
-                eligible_lengths.push(out.output.len());
+        if !batch_accepts_large {
+            let mut eligible_indices = Vec::new();
+            let mut eligible_lengths = Vec::new();
+            for (pos, (i, _, result, _)) in results.iter().enumerate() {
+                let subcall_accepts_large = subcalls
+                    .get(*i)
+                    .is_some_and(|(_, _, params)| super::accepts_large_output(params));
+                if !subcall_accepts_large
+                    && let Ok(out) = result
+                {
+                    eligible_indices.push(pos);
+                    eligible_lengths.push(out.output.len());
+                }
             }
-        }
-        let allocated_budgets =
-            allocate_output_budgets(&eligible_lengths, PARALLEL_OUTPUT_TOTAL_BUDGET_BYTES);
-        for (pos, budget) in eligible_indices.into_iter().zip(allocated_budgets) {
-            let (_, ref tool_name, ref mut result, ref mut metrics) = results[pos];
-            if let Ok(out) = result
-                && truncate_output_to_budget(tool_name, out, budget)
-            {
-                metrics.output_bytes = Some(out.output.len() as u64);
+            let allocated_budgets =
+                allocate_output_budgets(&eligible_lengths, PARALLEL_OUTPUT_TOTAL_BUDGET_BYTES);
+            for (pos, budget) in eligible_indices.into_iter().zip(allocated_budgets) {
+                let (_, ref tool_name, ref mut result, ref mut metrics) = results[pos];
+                if let Ok(out) = result
+                    && truncate_output_to_budget(tool_name, out, budget)
+                {
+                    metrics.output_bytes = Some(out.output.len() as u64);
+                }
             }
         }
 

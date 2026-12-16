@@ -568,3 +568,103 @@ fn apply_parallel_wave_budget_respects_accept_large_output_and_truncates_at_line
         Some((1, 400))
     );
 }
+
+#[test]
+fn truncate_output_to_budget_avoids_false_continuations_on_midline_eof_or_pdf() {
+    // 1. Mid-line cut on a huge single line must NOT falsely claim start_line=2.
+    let huge_line = format!("    1\t{}\n", "a".repeat(1500));
+    let mut midline = ToolOutput::new(huge_line).with_metadata(json!({
+        "read_range": {
+            "start_line": 1,
+            "end_line": 1,
+            "has_more": true,
+            "truncated_by_budget": false,
+            "style": "start_line",
+        }
+    }));
+    assert!(truncate_output_to_budget("read", &mut midline, 600));
+    assert!(
+        !midline.output.contains("use start_line=2 to continue"),
+        "mid-line truncation of line 1 must not skip to line 2: {}",
+        midline.output
+    );
+    assert!(midline.output.contains("truncated to fit parallel output budget"));
+
+    // 2. Complete file (has_more=false) whose appended hook feedback caused truncation
+    // must NOT falsely tell the model to read past EOF.
+    let eof_with_feedback = format!(
+        "    1\tone\n    2\ttwo\n    3\tthree\n\n[post_tool_feedback]\n{}\n",
+        "w".repeat(1200)
+    );
+    let mut eof_out = ToolOutput::new(eof_with_feedback).with_metadata(json!({
+        "read_range": {
+            "start_line": 1,
+            "end_line": 3,
+            "has_more": false,
+            "truncated_by_budget": false,
+            "style": "start_line",
+        }
+    }));
+    assert!(truncate_output_to_budget("read", &mut eof_out, 500));
+    assert!(
+        !eof_out.output.contains("use start_line=4 to continue"),
+        "must not suggest reading past EOF when only hook feedback was truncated: {}",
+        eof_out.output
+    );
+
+    // 3. Non-numbered `read` output (e.g. PDF with TSV table) must use generic truncation.
+    let pdf_out_text = format!("PDF: doc.pdf\n--- Page 1 ---\n1\trow\n{}\n", "p".repeat(1000));
+    let mut pdf_out = ToolOutput::new(pdf_out_text);
+    assert!(truncate_output_to_budget("read", &mut pdf_out, 500));
+    assert!(!pdf_out.output.contains("use start_line="));
+    assert!(pdf_out.metadata.is_none());
+}
+
+#[tokio::test]
+async fn batch_parent_accept_large_output_skips_aggregate_truncation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let big_content: String = (1..=600)
+        .map(|i| format!("let item_{i:03} = \"long_payload_for_budget_check_{i:03}\";\n"))
+        .collect();
+    for idx in 1..=4 {
+        std::fs::write(temp.path().join(format!("big_{idx}.rs")), &big_content).unwrap();
+    }
+
+    let registry = Registry::empty();
+    {
+        let mut tools = registry.tools.write().await;
+        tools.insert(
+            "read".to_string(),
+            Arc::new(super::super::read::ReadTool::new()),
+        );
+        tools.insert(
+            "batch".to_string(),
+            Arc::new(BatchTool::new(registry.downgrade())),
+        );
+    }
+
+    let mut ctx = test_context();
+    ctx.working_dir = Some(temp.path().to_path_buf());
+
+    let out = registry
+        .execute(
+            "batch",
+            json!({
+                "accept_large_output": true,
+                "tool_calls": (1..=4).map(|idx| json!({
+                    "tool": "read",
+                    "intent": format!("Read big_{idx}"),
+                    "parameters": {"file_path": format!("big_{idx}.rs"), "start_line": 1, "limit": 600}
+                })).collect::<Vec<_>>()
+            }),
+            ctx,
+        )
+        .await
+        .expect("batch with top-level accept_large_output should succeed");
+
+    assert!(
+        !out.output.contains("truncated to fit parallel output budget"),
+        "top-level accept_large_output: true should bypass batch truncation"
+    );
+    assert!(out.output.contains("  600\tlet item_600"));
+}
