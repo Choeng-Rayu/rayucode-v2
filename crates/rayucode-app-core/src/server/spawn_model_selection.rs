@@ -1074,6 +1074,7 @@ pub fn resolve_global_subagent_model_decision(
     })
 }
 
+#[cfg(test)]
 pub(in crate::server) fn resolve_swarm_spawn_selection(
     requested_model: Option<String>,
     configured_swarm_model: Option<String>,

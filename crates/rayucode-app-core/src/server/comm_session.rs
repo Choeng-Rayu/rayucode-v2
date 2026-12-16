@@ -191,13 +191,11 @@ pub use spawn_model_selection::{
     resolve_requested_profile, resolve_session_subagent_model_decision,
     resolve_subagent_model_decision,
 };
+#[cfg(test)]
+use spawn_model_selection::resolve_swarm_spawn_selection;
 use spawn_model_selection::{
     SwarmSpawnSelection, provider_key_for_spawn_model, resolve_coordinator_routing_context,
-    resolve_coordinator_spawn_identity, resolve_swarm_spawn_selection, session_swarm_model,
-};
-pub(super) use spawn_model_selection::{
-    CoordinatorSpawnIdentity as TaskCoordinatorIdentity,
-    resolve_swarm_spawn_selection as resolve_task_spawn_selection,
+    resolve_coordinator_spawn_identity, session_swarm_model,
 };
 
 fn persist_headed_startup_message(session_id: &str, message: &str) {
@@ -1100,6 +1098,115 @@ pub(super) async fn handle_comm_spawn(
         client_connections,
     )
     .await;
+}
+
+/// Outcome of a direct server-side human worker launch (`/subagent`, `/review`,
+/// `/judge`, `Request::RunSubagent`).
+pub(super) struct HumanSubagentSpawnOutcome {
+    pub(super) session_id: String,
+}
+
+/// Authenticated human worker spawn invoked directly from server-owned UI /
+/// runtime-command handlers (`Request::RunSubagent`, `RuntimeCommand::Subagent`,
+/// `RuntimeCommand::Review`, `RuntimeCommand::Judge`).
+///
+/// Passing `explicit_human_model = None` delegates cleanly to the shared
+/// resolver (`session override > legacy pin > global > Rayu admin default >
+/// inherit parent`) without turning defaults into one-run overrides. Passing
+/// `Some(model)` honors the human's explicit one-run override (or role model for
+/// `/review` / `/judge`), including profile effort, without going through the
+/// agent-facing `Request::CommSpawn` boundary.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn spawn_human_subagent_direct(
+    req_session_id: &str,
+    label: &str,
+    prompt: &str,
+    working_dir: Option<String>,
+    explicit_human_model: Option<String>,
+    permission_mode_override: Option<crate::protocol::PermissionMode>,
+    sessions: &SessionAgents,
+    global_session_id: &Arc<RwLock<String>>,
+    provider_template: &Arc<dyn Provider>,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    channel_subscriptions: &ChannelSubscriptions,
+    channel_subscriptions_by_session: &ChannelSubscriptions,
+    event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
+    event_counter: &Arc<std::sync::atomic::AtomicU64>,
+    swarm_event_tx: &broadcast::Sender<SwarmEvent>,
+    mcp_pool: &Arc<crate::mcp::SharedMcpPool>,
+    soft_interrupt_queues: &SessionInterruptQueues,
+    swarm_mutation_runtime: &SwarmMutationRuntime,
+    client_connections: &ClientConnections,
+) -> anyhow::Result<HumanSubagentSpawnOutcome> {
+    let label = label.trim();
+    let label = if label.is_empty() { "subagent" } else { label };
+    let prompt_opt = (!prompt.trim().is_empty()).then(|| prompt.to_string());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let nonce = Some(crate::id::new_id("human_subagent"));
+    let explicit_human_model = explicit_human_model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+
+    handle_comm_spawn_with_policy(
+        0,
+        req_session_id.to_string(),
+        None,
+        false,
+        working_dir,
+        prompt_opt,
+        nonce,
+        None,
+        explicit_human_model,
+        None,
+        Some(label.to_string()),
+        None,
+        permission_mode_override,
+        false,
+        &tx,
+        sessions,
+        global_session_id,
+        provider_template,
+        swarm_members,
+        swarms_by_id,
+        swarm_coordinators,
+        swarm_plans,
+        channel_subscriptions,
+        channel_subscriptions_by_session,
+        event_history,
+        event_counter,
+        swarm_event_tx,
+        mcp_pool,
+        soft_interrupt_queues,
+        swarm_mutation_runtime,
+        client_connections,
+    )
+    .await;
+
+    let mut spawned_id: Option<String> = None;
+    let mut spawn_error: Option<String> = None;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            ServerEvent::CommSpawnResponse { new_session_id, .. }
+                if !new_session_id.is_empty() =>
+            {
+                spawned_id = Some(new_session_id);
+            }
+            ServerEvent::Error { message, .. } => {
+                spawn_error = Some(message);
+            }
+            _ => {}
+        }
+    }
+    if let Some(error) = spawn_error {
+        anyhow::bail!(error);
+    }
+    let session_id = spawned_id
+        .ok_or_else(|| anyhow::anyhow!("Spawn succeeded but new session ID was not returned."))?;
+    Ok(HumanSubagentSpawnOutcome { session_id })
 }
 
 /// User-initiated `/swarm spawn` from Desktop/VS Code/TUI bypasses the

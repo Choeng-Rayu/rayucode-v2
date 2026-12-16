@@ -1,8 +1,9 @@
 use super::client_actions::{
-    AgentTaskContext, NotifySessionContext, handle_agent_task, handle_compact, handle_input_shell,
-    handle_notify_session, handle_rename_session, handle_run_subagent, handle_set_feature,
-    handle_set_session_saved, handle_set_subagent_model, handle_split_with_boundary,
-    handle_stdin_response, handle_transfer, handle_trigger_memory_extraction,
+    AgentTaskContext, NotifySessionContext, OwnedSwarmControlContext, handle_agent_task,
+    handle_compact, handle_input_shell, handle_notify_session, handle_rename_session,
+    handle_run_subagent_with_swarm_context, handle_set_feature, handle_set_session_saved,
+    handle_set_subagent_model, handle_split_with_boundary, handle_stdin_response, handle_transfer,
+    handle_trigger_memory_extraction,
 };
 use super::client_comm::{
     handle_comm_channel_members, handle_comm_list, handle_comm_list_channels, handle_comm_message,
@@ -3859,7 +3860,25 @@ pub(super) async fn handle_client(
                     &swarm_plans,
                 )
                 .await;
-                handle_run_subagent(
+                let owned_swarm_ctx = OwnedSwarmControlContext {
+                    sessions: Arc::clone(&sessions),
+                    global_session_id: Arc::clone(&global_session_id),
+                    provider_template: Arc::clone(&provider_template),
+                    mcp_pool: Arc::clone(&mcp_pool),
+                    swarm_members: Arc::clone(&swarm_members),
+                    swarms_by_id: Arc::clone(&swarms_by_id),
+                    swarm_coordinators: Arc::clone(&swarm_coordinators),
+                    swarm_plans: Arc::clone(&swarm_plans),
+                    channel_subscriptions: Arc::clone(&channel_subscriptions),
+                    channel_subscriptions_by_session: Arc::clone(&channel_subscriptions_by_session),
+                    event_history: Arc::clone(&event_history),
+                    event_counter: Arc::clone(&event_counter),
+                    swarm_event_tx: swarm_event_tx.clone(),
+                    soft_interrupt_queues: Arc::clone(&soft_interrupt_queues),
+                    client_connections: Arc::clone(&client_connections),
+                    swarm_mutation_runtime: swarm_mutation_runtime.clone(),
+                };
+                handle_run_subagent_with_swarm_context(
                     id,
                     prompt,
                     subagent_type,
@@ -3867,6 +3886,7 @@ pub(super) async fn handle_client(
                     session_id,
                     &agent,
                     &swarm_members,
+                    Some(owned_swarm_ctx),
                     &client_event_tx,
                 );
             }
@@ -4548,6 +4568,37 @@ pub(super) async fn handle_client(
                             &swarms_by_id,
                             &swarm_coordinators,
                             &swarm_plans,
+                        )
+                        .await;
+                        let working_dir = agent
+                            .try_lock()
+                            .ok()
+                            .and_then(|g| g.working_dir().map(str::to_string));
+                        let swarm_ctx = super::runtime_commands::SwarmControlContext {
+                            sessions: &sessions,
+                            global_session_id: &global_session_id,
+                            provider_template: &provider_template,
+                            mcp_pool: &mcp_pool,
+                            swarm_members: &swarm_members,
+                            swarms_by_id: &swarms_by_id,
+                            swarm_coordinators: &swarm_coordinators,
+                            swarm_plans: &swarm_plans,
+                            shared_context: &shared_context,
+                            channel_subscriptions: &channel_subscriptions,
+                            channel_subscriptions_by_session: &channel_subscriptions_by_session,
+                            event_history: &event_history,
+                            event_counter: &event_counter,
+                            swarm_event_tx: &swarm_event_tx,
+                            soft_interrupt_queues: &soft_interrupt_queues,
+                            client_connections: &client_connections,
+                            swarm_mutation_runtime: &swarm_mutation_runtime,
+                        };
+                        return super::runtime_commands::execute_role_launch_with_swarm_context(
+                            &swarm_ctx,
+                            &client_session_id,
+                            working_dir,
+                            parsed,
+                            &args,
                         )
                         .await;
                     }

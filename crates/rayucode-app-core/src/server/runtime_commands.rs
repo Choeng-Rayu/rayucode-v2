@@ -138,26 +138,8 @@ pub(super) async fn execute_for_product(
                 _ => "swarm",
             };
             let (explicit_model, label, requested) = role_args(args, role)?;
-            let prompt = match command {
-                RuntimeCommand::Review => format!(
-                    "Independently review the current working tree changes. Inspect the diff, correctness, regressions, security and tests. Report concrete findings with file references. Do not edit files. User focus: {requested}"
-                ),
-                RuntimeCommand::Judge => format!(
-                    "Independently judge the current implementation against the user request. Inspect actual changes and verification evidence, identify unmet acceptance criteria and missing tests. Do not edit files. User focus: {requested}"
-                ),
-                _ if requested.trim().is_empty() => bail!("Usage: /subagent <task>"),
-                _ => requested,
-            };
-            let global = match command {
-                RuntimeCommand::Review => config.autoreview.model.clone(),
-                RuntimeCommand::Judge => config.autojudge.model.clone(),
-                _ => agent.subagent_model().or(config.agents.swarm_model.clone()),
-            };
-            let model = explicit_model.or_else(|| {
-                agent
-                    .session_for_split()
-                    .effective_agent_model(role, global)
-            });
+            let prompt = role_launch_prompt(command, requested)?;
+            let raw_model = role_launch_model_intent(agent.session_for_split(), command, explicit_model, &config);
             let permission_mode = match command {
                 RuntimeCommand::Review | RuntimeCommand::Judge => {
                     Some(crate::protocol::PermissionMode::Plan)
@@ -172,7 +154,7 @@ pub(super) async fn execute_for_product(
                         "action": "spawn",
                         "label": label,
                         "prompt": prompt,
-                        "model": model,
+                        "model": raw_model,
                         "permission_mode": permission_mode,
                     }),
                     crate::tool::ToolContext {
@@ -190,7 +172,7 @@ pub(super) async fn execute_for_product(
                 .metadata
                 .ok_or_else(|| anyhow::anyhow!("Spawn returned no structured session metadata"))?;
             return Ok((
-                json!({"spawned_session_id": metadata["session_id"], "role": role, "model": model}),
+                json!({"spawned_session_id": metadata["session_id"], "role": role, "model": raw_model}),
                 output.output,
             ));
         }
@@ -602,6 +584,120 @@ pub(super) async fn execute_for_product(
     };
     let message = serde_json::to_string_pretty(&data)?;
     Ok((data, message))
+}
+
+fn role_launch_prompt(command: RuntimeCommand, requested: String) -> Result<String> {
+    match command {
+        RuntimeCommand::Review => Ok(format!(
+            "Independently review the current working tree changes. Inspect the diff, correctness, regressions, security and tests. Report concrete findings with file references. Do not edit files. User focus: {requested}"
+        )),
+        RuntimeCommand::Judge => Ok(format!(
+            "Independently judge the current implementation against the user request. Inspect actual changes and verification evidence, identify unmet acceptance criteria and missing tests. Do not edit files. User focus: {requested}"
+        )),
+        _ if requested.trim().is_empty() => bail!("Usage: /subagent <task>"),
+        _ => Ok(requested),
+    }
+}
+
+/// Preserve user intent without pre-resolving profiles or turning defaults into
+/// one-run overrides:
+/// - `/subagent`: only an explicit human `--model` travels as a one-run choice;
+///   omitted choice stays `None` so the shared resolver applies session > global
+///   > Rayu admin default > inherit.
+/// - `/review` and `/judge`: honor explicit `--model`, else pass the raw role
+///   override (session > global) without pre-stripping profile names so the
+///   shared resolver resolves the profile once and preserves its effort.
+fn role_launch_model_intent(
+    session: &crate::session::Session,
+    command: RuntimeCommand,
+    explicit_model: Option<String>,
+    config: &crate::config::Config,
+) -> Option<String> {
+    let explicit = explicit_model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    if explicit.is_some() {
+        return explicit;
+    }
+    let (role, global_role_model) = match command {
+        RuntimeCommand::Review => ("review", config.autoreview.model.as_deref()),
+        RuntimeCommand::Judge => ("judge", config.autojudge.model.as_deref()),
+        _ => return None,
+    };
+    let overrides = session.current_agent_model_overrides();
+    overrides
+        .get(role)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            global_role_model
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+}
+
+/// Server-side handler for authenticated human `/subagent`, `/review`, and
+/// `/judge` runtime commands. Spawns directly through
+/// `spawn_human_subagent_direct` so explicit human overrides apply to one run
+/// only, defaults are never turned into one-run overrides, profile effort is
+/// preserved, and agent-side model restrictions never block human commands.
+pub(super) async fn execute_role_launch_with_swarm_context(
+    ctx: &SwarmControlContext<'_>,
+    session_id: &str,
+    working_dir: Option<String>,
+    command: RuntimeCommand,
+    args: &[String],
+) -> Result<(Value, String)> {
+    let config = crate::config::Config::load();
+    let role = match command {
+        RuntimeCommand::Review => "review",
+        RuntimeCommand::Judge => "judge",
+        _ => "swarm",
+    };
+    let (explicit_model, label, requested) = role_args(args, role)?;
+    let prompt = role_launch_prompt(command, requested)?;
+    let session_stub = load_lock_free_session(session_id);
+    let model_intent = role_launch_model_intent(&session_stub, command, explicit_model, &config);
+    let permission_mode = match command {
+        RuntimeCommand::Review | RuntimeCommand::Judge => {
+            Some(crate::protocol::PermissionMode::Plan)
+        }
+        _ => None,
+    };
+    let outcome = super::comm_session::spawn_human_subagent_direct(
+        session_id,
+        &label,
+        &prompt,
+        working_dir,
+        model_intent.clone(),
+        permission_mode,
+        ctx.sessions,
+        ctx.global_session_id,
+        ctx.provider_template,
+        ctx.swarm_members,
+        ctx.swarms_by_id,
+        ctx.swarm_coordinators,
+        ctx.swarm_plans,
+        ctx.channel_subscriptions,
+        ctx.channel_subscriptions_by_session,
+        ctx.event_history,
+        ctx.event_counter,
+        ctx.swarm_event_tx,
+        ctx.mcp_pool,
+        ctx.soft_interrupt_queues,
+        ctx.swarm_mutation_runtime,
+        ctx.client_connections,
+    )
+    .await?;
+    let message = format!("Spawned new agent: {}", outcome.session_id);
+    Ok((
+        json!({
+            "spawned_session_id": outcome.session_id,
+            "role": role,
+            "model": model_intent,
+        }),
+        message,
+    ))
 }
 
 pub(super) struct SwarmControlContext<'a> {
@@ -3438,6 +3534,7 @@ fn role_args(args: &[String], default_label: &str) -> Result<(Option<String>, St
         && (matches!(
             provider,
             "rayu"
+                | "profile"
                 | "openai"
                 | "openai-api"
                 | "claude"

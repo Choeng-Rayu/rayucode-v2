@@ -345,6 +345,30 @@ pub(super) async fn handle_set_subagent_model(
     }
 }
 
+/// Owned server swarm handles allowing detached human `/subagent` tasks to
+/// invoke `spawn_human_subagent_direct` directly on the server without routing
+/// back through the agent-facing `Request::CommSpawn` socket path.
+#[derive(Clone)]
+pub(super) struct OwnedSwarmControlContext {
+    pub(super) sessions: super::SessionAgents,
+    pub(super) global_session_id: Arc<RwLock<String>>,
+    pub(super) provider_template: Arc<dyn crate::provider::Provider>,
+    pub(super) mcp_pool: Arc<crate::mcp::SharedMcpPool>,
+    pub(super) swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
+    pub(super) swarms_by_id: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    pub(super) swarm_coordinators: Arc<RwLock<HashMap<String, String>>>,
+    pub(super) swarm_plans: Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    pub(super) channel_subscriptions: super::ChannelSubscriptions,
+    pub(super) channel_subscriptions_by_session: super::ChannelSubscriptions,
+    pub(super) event_history: Arc<RwLock<std::collections::VecDeque<super::SwarmEvent>>>,
+    pub(super) event_counter: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) swarm_event_tx: tokio::sync::broadcast::Sender<super::SwarmEvent>,
+    pub(super) soft_interrupt_queues: super::SessionInterruptQueues,
+    pub(super) client_connections: Arc<RwLock<HashMap<String, super::ClientConnectionInfo>>>,
+    pub(super) swarm_mutation_runtime: super::SwarmMutationRuntime,
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_run_subagent(
     id: u64,
@@ -354,6 +378,31 @@ pub(super) fn handle_run_subagent(
     session_id: Option<String>,
     agent: &Arc<Mutex<Agent>>,
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+) {
+    handle_run_subagent_with_swarm_context(
+        id,
+        prompt,
+        subagent_type,
+        model,
+        session_id,
+        agent,
+        swarm_members,
+        None,
+        client_event_tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_run_subagent_with_swarm_context(
+    id: u64,
+    prompt: String,
+    subagent_type: String,
+    model: Option<String>,
+    session_id: Option<String>,
+    agent: &Arc<Mutex<Agent>>,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarm_ctx: Option<OwnedSwarmControlContext>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
     let agent_weak = Arc::downgrade(agent);
@@ -372,11 +421,18 @@ pub(super) fn handle_run_subagent(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        // Preserve user intent: only an explicit human `--model` travels as a
+        // one-run override. Never prefill session/global defaults into `model`.
+        let explicit_human_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
         let tool_input = serde_json::json!({
             "description": description,
             "prompt": prompt,
             "subagent_type": subagent_type,
-            "model": model,
+            "model": explicit_human_model,
             "session_id": continue_session_id,
             "command": "/subagent",
         });
@@ -388,7 +444,6 @@ pub(super) fn handle_run_subagent(
             session_id,
             working_dir,
             shutdown_signal,
-            resolved_model,
         ) = {
             let mut agent_guard =
                 match tokio::time::timeout(std::time::Duration::from_millis(250), agent.lock())
@@ -433,10 +488,6 @@ pub(super) fn handle_run_subagent(
                     return;
                 }
             };
-            let resolved_model = model
-                .clone()
-                .or_else(|| agent_guard.subagent_model())
-                .or_else(|| crate::config::config().agents.swarm_model.clone());
             (
                 turn_lease,
                 message_id,
@@ -444,32 +495,16 @@ pub(super) fn handle_run_subagent(
                 agent_guard.session_id().to_string(),
                 agent_guard.working_dir().map(std::path::PathBuf::from),
                 agent_guard.graceful_shutdown_signal(),
-                resolved_model,
             )
         };
         // Drop the strong reference before executing the potentially long-running
         // subagent so disconnecting during execution does not pin the retired Agent.
         drop(agent);
 
-        let swarm_input = if let Some(target_sid) = continue_session_id {
-            serde_json::json!({
-                "action": "message",
-                "to_session": target_sid,
-                "message": prompt,
-                "wake": true,
-            })
+        let label = if subagent_type.trim().is_empty() {
+            "subagent".to_string()
         } else {
-            let label = if subagent_type.trim().is_empty() {
-                "subagent"
-            } else {
-                subagent_type.trim()
-            };
-            serde_json::json!({
-                "action": "spawn",
-                "label": label,
-                "prompt": prompt,
-                "model": resolved_model,
-            })
+            subagent_type.trim().to_string()
         };
 
         shutdown_signal.reset_user_cancel();
@@ -496,35 +531,149 @@ pub(super) fn handle_run_subagent(
             name: tool_name.clone(),
         });
 
-        let ctx = crate::tool::ToolContext {
-            session_id: session_id.clone(),
-            message_id,
-            tool_call_id: tool_call_id.clone(),
-            working_dir,
-            stdin_request_tx: None,
-            graceful_shutdown_signal: Some(shutdown_signal),
-            execution_mode: crate::tool::ToolExecutionMode::Direct,
-        };
-
         let subagent_guard = super::subagent_registry::register(
             tool_call_id.clone(),
-            session_id,
+            session_id.clone(),
             "subagent",
             description,
             subagent_type,
         );
 
         let started = Instant::now();
-        let result = match crate::runtime_activity::spawn(async move {
-            registry.execute("swarm", swarm_input, ctx).await
-        }) {
-            Some(handle) => match handle.await {
-                Ok(result) => result,
-                Err(error) => Err(anyhow::anyhow!("Tool task panicked: {}", error)),
-            },
-            None => Err(anyhow::anyhow!(
-                "Tool task was not admitted because the runtime is shutting down"
-            )),
+        let result = if let Some(swarm_ctx) = swarm_ctx {
+            if let Some(target_sid) = continue_session_id {
+                // Resume targets the existing worker directly without reselecting its model.
+                let session_id_clone = session_id.clone();
+                let prompt_clone = prompt.clone();
+                match crate::runtime_activity::spawn(async move {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    super::client_comm_message::handle_comm_message(
+                        0,
+                        session_id_clone,
+                        prompt_clone.clone(),
+                        Some(target_sid.clone()),
+                        None,
+                        None,
+                        Some(true),
+                        None,
+                        None,
+                        false,
+                        &tx,
+                        &swarm_ctx.sessions,
+                        &swarm_ctx.soft_interrupt_queues,
+                        &swarm_ctx.swarm_members,
+                        &swarm_ctx.swarms_by_id,
+                        &swarm_ctx.channel_subscriptions,
+                        &swarm_ctx.event_history,
+                        &swarm_ctx.event_counter,
+                        &swarm_ctx.swarm_event_tx,
+                        &swarm_ctx.client_connections,
+                    )
+                    .await;
+                    while let Ok(event) = rx.try_recv() {
+                        if let ServerEvent::Error { message, .. } = event {
+                            anyhow::bail!(message);
+                        }
+                    }
+                    Ok(crate::tool::ToolOutput::new(format!(
+                        "Direct message sent to {target_sid}: {prompt_clone}"
+                    ))
+                    .with_metadata(serde_json::json!({
+                        "session_id": target_sid,
+                        "resumed": true,
+                    })))
+                }) {
+                    Some(handle) => match handle.await {
+                        Ok(result) => result,
+                        Err(error) => Err(anyhow::anyhow!("Tool task panicked: {}", error)),
+                    },
+                    None => Err(anyhow::anyhow!(
+                        "Tool task was not admitted because the runtime is shutting down"
+                    )),
+                }
+            } else {
+                let working_dir_str = working_dir.as_ref().map(|d| d.display().to_string());
+                let session_id_clone = session_id.clone();
+                match crate::runtime_activity::spawn(async move {
+                    let outcome = super::comm_session::spawn_human_subagent_direct(
+                        &session_id_clone,
+                        &label,
+                        &prompt,
+                        working_dir_str,
+                        explicit_human_model,
+                        None,
+                        &swarm_ctx.sessions,
+                        &swarm_ctx.global_session_id,
+                        &swarm_ctx.provider_template,
+                        &swarm_ctx.swarm_members,
+                        &swarm_ctx.swarms_by_id,
+                        &swarm_ctx.swarm_coordinators,
+                        &swarm_ctx.swarm_plans,
+                        &swarm_ctx.channel_subscriptions,
+                        &swarm_ctx.channel_subscriptions_by_session,
+                        &swarm_ctx.event_history,
+                        &swarm_ctx.event_counter,
+                        &swarm_ctx.swarm_event_tx,
+                        &swarm_ctx.mcp_pool,
+                        &swarm_ctx.soft_interrupt_queues,
+                        &swarm_ctx.swarm_mutation_runtime,
+                        &swarm_ctx.client_connections,
+                    )
+                    .await?;
+                    Ok(crate::tool::ToolOutput::new(format!(
+                        "Spawned new agent: {}",
+                        outcome.session_id
+                    ))
+                    .with_metadata(serde_json::json!({
+                        "session_id": outcome.session_id,
+                    })))
+                }) {
+                    Some(handle) => match handle.await {
+                        Ok(result) => result,
+                        Err(error) => Err(anyhow::anyhow!("Tool task panicked: {}", error)),
+                    },
+                    None => Err(anyhow::anyhow!(
+                        "Tool task was not admitted because the runtime is shutting down"
+                    )),
+                }
+            }
+        } else {
+            let swarm_input = if let Some(target_sid) = continue_session_id {
+                // Resume targets the existing worker directly without reselecting its model.
+                serde_json::json!({
+                    "action": "message",
+                    "to_session": target_sid,
+                    "message": prompt,
+                    "wake": true,
+                })
+            } else {
+                serde_json::json!({
+                    "action": "spawn",
+                    "label": label,
+                    "prompt": prompt,
+                    "model": explicit_human_model,
+                })
+            };
+            let ctx = crate::tool::ToolContext {
+                session_id: session_id.clone(),
+                message_id,
+                tool_call_id: tool_call_id.clone(),
+                working_dir,
+                stdin_request_tx: None,
+                graceful_shutdown_signal: Some(shutdown_signal),
+                execution_mode: crate::tool::ToolExecutionMode::Direct,
+            };
+            match crate::runtime_activity::spawn(async move {
+                registry.execute("swarm", swarm_input, ctx).await
+            }) {
+                Some(handle) => match handle.await {
+                    Ok(result) => result,
+                    Err(error) => Err(anyhow::anyhow!("Tool task panicked: {}", error)),
+                },
+                None => Err(anyhow::anyhow!(
+                    "Tool task was not admitted because the runtime is shutting down"
+                )),
+            }
         };
         let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
