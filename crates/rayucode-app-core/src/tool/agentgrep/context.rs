@@ -59,6 +59,7 @@ fn build_harness_context(
         match observation.tool.name.as_str() {
             "read" => collect_read_exposure(
                 &observation.tool,
+                &observation.content,
                 &search_root,
                 ctx,
                 &mut context,
@@ -155,8 +156,40 @@ fn collect_tool_exposures(session: &Session) -> Vec<ToolExposureObservation> {
     observations
 }
 
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test hook forwarding to collect_read_exposure"
+)]
+pub(super) fn collect_read_exposure_for_test(
+    tool: &ToolCall,
+    content: &str,
+    search_root: &Path,
+    ctx: &ToolContext,
+    context: &mut AgentGrepHarnessContext,
+    focus: &mut HashSet<String>,
+    exposure: ExposureDescriptor,
+    file_mtime_cache: &mut HashMap<String, Option<DateTime<Utc>>>,
+) {
+    collect_read_exposure(
+        tool,
+        content,
+        search_root,
+        ctx,
+        context,
+        focus,
+        exposure,
+        file_mtime_cache,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "read exposure collection needs tool payload, delivered output, search root, context, focus set, exposure metadata, and mtime cache"
+)]
 fn collect_read_exposure(
     tool: &ToolCall,
+    content: &str,
     search_root: &Path,
     ctx: &ToolContext,
     context: &mut AgentGrepHarnessContext,
@@ -170,7 +203,15 @@ fn collect_read_exposure(
     let Some(path) = normalize_context_path(file_path, search_root, ctx) else {
         return;
     };
-    let (start_line, end_line) = normalize_read_range_from_tool_input(&tool.input);
+    // Prefer the actually delivered range from the tool output (which reflects
+    // EOF, byte budgets, and parallel-batch truncation); fall back to the
+    // shared ReadTool range normalizer so defaults never drift apart.
+    let (start_line, end_line) = crate::tool::read::delivered_read_range_from_output(content)
+        .unwrap_or_else(|| {
+            crate::tool::read::normalize_read_range_from_value(&tool.input)
+                .map(|range| (range.start_line_1based(), range.end_line_1based()))
+                .unwrap_or((1, crate::tool::read::DEFAULT_LIMIT))
+        });
     focus.insert(path.clone());
     let region = tune_known_region(
         AgentGrepKnownRegion {
@@ -376,38 +417,6 @@ fn normalize_context_path(path: &str, search_root: &Path, ctx: &ToolContext) -> 
         return Some(path.to_string());
     }
     None
-}
-
-fn normalize_read_range_from_tool_input(input: &Value) -> (usize, usize) {
-    if let Some(start_line) = input.get("start_line").and_then(|value| value.as_u64()) {
-        let start_line = start_line as usize;
-        let end_line = input
-            .get("end_line")
-            .and_then(|value| value.as_u64())
-            .map(|value| value as usize)
-            .unwrap_or(
-                start_line
-                    .saturating_add(
-                        input
-                            .get("limit")
-                            .and_then(|value| value.as_u64())
-                            .unwrap_or(200) as usize,
-                    )
-                    .saturating_sub(1),
-            );
-        return (start_line.max(1), end_line.max(start_line.max(1)));
-    }
-    let offset = input
-        .get("offset")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0) as usize;
-    let limit = input
-        .get("limit")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(200) as usize;
-    let start_line = offset + 1;
-    let end_line = start_line + limit.saturating_sub(1);
-    (start_line, end_line)
 }
 
 fn collect_outline_symbols(

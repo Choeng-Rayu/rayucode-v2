@@ -603,3 +603,131 @@ async fn read_tool_slices_notebook_images_by_line_range_and_handles_binary_ipynb
         binary.output
     );
 }
+
+#[tokio::test]
+async fn read_tool_defaults_to_500_lines_and_continues_cleanly() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("six_hundred.rs");
+    let content: String = (1..=600).map(|i| format!("let line_{i} = {i};\n")).collect();
+    std::fs::write(&path, content).expect("write fixture");
+
+    let tool = ReadTool::new();
+    let first = tool
+        .execute(
+            json!({"file_path": "six_hundred.rs"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("default read should succeed");
+
+    assert_eq!(DEFAULT_LIMIT, 500);
+    assert_eq!(
+        delivered_read_range_from_output(&first.output),
+        Some((1, 500))
+    );
+    assert!(
+        first.output.contains("use start_line=501 to continue"),
+        "expected start_line=501 continuation hint, got:\n{}",
+        &first.output[first.output.len().saturating_sub(240)..]
+    );
+    let meta = first.metadata.as_ref().expect("read_range metadata");
+    assert_eq!(meta["read_range"]["start_line"], 1);
+    assert_eq!(meta["read_range"]["end_line"], 500);
+    assert_eq!(meta["read_range"]["has_more"], true);
+    assert_eq!(meta["read_range"]["truncated_by_budget"], false);
+
+    // Follow-up slice reads remaining lines to EOF cleanly with no continuation notice.
+    let second = tool
+        .execute(
+            json!({"file_path": "six_hundred.rs", "start_line": 501}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("continuation read should succeed");
+    assert_eq!(
+        delivered_read_range_from_output(&second.output),
+        Some((501, 600))
+    );
+    assert!(!second.output.contains("to continue"));
+    assert_eq!(
+        second.metadata.as_ref().unwrap()["read_range"]["has_more"],
+        false
+    );
+
+    // Explicit limit larger than default and explicit unchanged re-reads must be preserved.
+    let explicit_full = tool
+        .execute(
+            json!({"file_path": "six_hundred.rs", "start_line": 1, "limit": 650}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("explicit full read should succeed");
+    assert_eq!(
+        delivered_read_range_from_output(&explicit_full.output),
+        Some((1, 600))
+    );
+    let reread = tool
+        .execute(
+            json!({"file_path": "six_hundred.rs", "start_line": 1, "limit": 650}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("explicit re-read must return content");
+    assert_eq!(reread.output, explicit_full.output);
+}
+
+#[tokio::test]
+async fn read_tool_implicit_byte_budget_breaks_at_line_boundary_with_continuation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("wide.txt");
+    // 250 lines x ~300 bytes = ~75 KiB, exceeding READ_DEFAULT_MAX_BYTES (32 KiB)
+    // while under the 500-line default cap.
+    let filler = "x".repeat(280);
+    let content: String = (1..=250).map(|i| format!("row_{i:03}_{filler}\n")).collect();
+    std::fs::write(&path, content).expect("write wide fixture");
+
+    let output = ReadTool::new()
+        .execute(
+            json!({"file_path": "wide.txt"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("wide file read should succeed");
+
+    let (start_line, end_line) =
+        delivered_read_range_from_output(&output.output).expect("delivered range");
+    assert_eq!(start_line, 1);
+    assert!(
+        end_line > 10 && end_line < 250,
+        "expected soft byte cap to stop before line 250, got end_line={end_line}"
+    );
+    let expected_hint = format!("use start_line={} to continue", end_line + 1);
+    assert!(
+        output.output.contains(&expected_hint),
+        "expected {expected_hint} in output tail:\n{}",
+        &output.output[output.output.len().saturating_sub(240)..]
+    );
+    // Confirm the last delivered content line was not sliced mid-line.
+    let expected_last_line = format!("{:>5}\trow_{:03}_{}", end_line, end_line, filler);
+    assert!(output.output.contains(&expected_last_line));
+    let meta = output.metadata.as_ref().expect("metadata");
+    assert_eq!(meta["read_range"]["end_line"], end_line);
+    assert_eq!(meta["read_range"]["truncated_by_budget"], true);
+}
+
+#[test]
+fn shared_normalize_read_range_from_value_matches_default_limit() {
+    let default_range = normalize_read_range_from_value(&json!({"file_path": "a.rs"})).unwrap();
+    assert_eq!(default_range.start_line_1based(), 1);
+    assert_eq!(default_range.end_line_1based(), DEFAULT_LIMIT);
+    assert_eq!(default_range.style, ReadRangeStyle::StartEnd);
+
+    let offset_range = normalize_read_range_from_value(&json!({
+        "file_path": "a.rs",
+        "offset": 100
+    }))
+    .unwrap();
+    assert_eq!(offset_range.start_line_1based(), 101);
+    assert_eq!(offset_range.end_line_1based(), 100 + DEFAULT_LIMIT);
+    assert_eq!(offset_range.style, ReadRangeStyle::OffsetLimit);
+}

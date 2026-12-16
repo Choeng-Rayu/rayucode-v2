@@ -137,11 +137,11 @@ struct AgentGrepInput {
 
 /// Default cap on rendered grep matches.
 ///
-/// Generous enough that ordinary code searches are unaffected (most return far
-/// fewer), while bounding the pathological case of a common string inside large
-/// data files. The match header always reports the true total, so a caller who
-/// needs more can raise `max_regions` knowing what they are asking for.
-const DEFAULT_GREP_MAX_REGIONS: usize = 200;
+/// Limits rendered output size (not the underlying search scan) so broad
+/// queries stay concise while preserving the true total in the match header.
+/// Callers that need more matches can pass `paths_only: true`, narrow scope
+/// with `path`/`glob`/`type`, or raise `max_regions` explicitly.
+const DEFAULT_GREP_MAX_REGIONS: usize = 50;
 
 fn default_agentgrep_mode() -> String {
     "grep".to_string()

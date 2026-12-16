@@ -1184,3 +1184,68 @@ async fn trace_file_bytes_limit_names_oversized_file_and_narrowing_hint() {
         "expected narrowing hint in error: {text}"
     );
 }
+
+#[test]
+fn read_exposure_uses_delivered_lines_and_shared_default_limit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file = temp.path().join("sample.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let ctx = test_ctx(temp.path());
+
+    // 1. Delivered output lines take precedence over requested input range (e.g. truncated read).
+    let truncated_content = "    1\tline one\n    2\tline two\n    3\tline three\n\n... more lines available (use start_line=4 to continue)\n";
+    let tool = ToolCall {
+        id: "read-1".into(),
+        name: "read".into(),
+        input: json!({"file_path": "sample.rs"}),
+        intent: None,
+        thought_signature: None,
+    };
+    let mut harness_ctx = AgentGrepHarnessContext {
+        version: 1,
+        ..Default::default()
+    };
+    let mut focus = HashSet::new();
+    let mut mtime_cache = HashMap::new();
+    let exposure = ExposureDescriptor {
+        timestamp: None,
+        message_index: 0,
+        total_messages: 1,
+        compaction_cutoff: None,
+    };
+    super::context::collect_read_exposure_for_test(
+        &tool,
+        truncated_content,
+        temp.path(),
+        &ctx,
+        &mut harness_ctx,
+        &mut focus,
+        exposure,
+        &mut mtime_cache,
+    );
+    assert_eq!(harness_ctx.known_regions.len(), 1);
+    assert_eq!(harness_ctx.known_regions[0].start_line, 1);
+    assert_eq!(harness_ctx.known_regions[0].end_line, 3);
+
+    // 2. When output has no numbered lines, fallback matches ReadTool::DEFAULT_LIMIT (500, not stale 200).
+    let mut fallback_ctx = AgentGrepHarnessContext {
+        version: 1,
+        ..Default::default()
+    };
+    super::context::collect_read_exposure_for_test(
+        &tool,
+        "",
+        temp.path(),
+        &ctx,
+        &mut fallback_ctx,
+        &mut focus,
+        exposure,
+        &mut mtime_cache,
+    );
+    assert_eq!(fallback_ctx.known_regions.len(), 1);
+    assert_eq!(fallback_ctx.known_regions[0].start_line, 1);
+    assert_eq!(
+        fallback_ctx.known_regions[0].end_line,
+        crate::tool::read::DEFAULT_LIMIT
+    );
+}
