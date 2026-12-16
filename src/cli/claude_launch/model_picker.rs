@@ -326,6 +326,7 @@ mod tests {
                 ),
             ],
             rayu_default_model: Some("rayu-haiku-5".to_string()),
+            rayu_default_subagent_model: None,
             rayu_tiers: BridgeTiers::default(),
         }
     }

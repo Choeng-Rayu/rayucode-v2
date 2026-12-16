@@ -58,12 +58,15 @@ pub(crate) async fn run(opts: &LaunchOptions) -> Result<()> {
     save_model(&state_path, &choice.id)?;
 
     let limits = limits_for(&choice.id, &opts.extra_args, &models.data);
+    let configured_subagent_model = crate::config::Config::load().agents.swarm_model;
     let mut env = claude_env(
         &base_url,
         &token,
         &choice.id,
         limits,
         &models.rayu_tiers,
+        models.rayu_default_subagent_model.as_deref(),
+        configured_subagent_model.as_deref(),
         &models.data,
         |key| std::env::var(key).ok(),
     );
@@ -382,18 +385,34 @@ fn passthrough_model(args: &[String]) -> Option<String> {
 /// Environment variables that bind one Claude Code session to the Rayu bridge.
 ///
 /// `model` is the id Claude Code starts on; `limits` is the catalog row whose
-/// numeric limits apply (see [`limits_for`]). `current_env` reads the user's
-/// existing environment so an explicit choice is never overwritten.
+/// numeric limits apply (see [`limits_for`]). `default_subagent_model` is the
+/// bridge's eligible admin worker default, and `configured_subagent_model` is
+/// the user's saved RayuCode global worker preference (`agents.swarm_model`).
+/// `current_env` reads the user's existing environment so an explicit choice is
+/// never overwritten.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn claude_env(
     base_url: &str,
     token: &str,
     model: &str,
     limits: Option<&BridgeModel>,
     tiers: &BridgeTiers,
+    default_subagent_model: Option<&str>,
+    configured_subagent_model: Option<&str>,
     rows: &[BridgeModel],
     current_env: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
     let is_set = |key: &str| current_env(key).is_some_and(|value| !value.trim().is_empty());
+
+    // Keep external Anthropic family aliases separate from Rayu's single worker
+    // default: if an older bridge echoed the worker default into all three
+    // legacy tier keys, fall back to the selected main model instead of mapping
+    // opus/sonnet/haiku onto the worker default.
+    let effective_tiers = if tiers_collapsed_to_worker_default(tiers, default_subagent_model) {
+        BridgeTiers::default()
+    } else {
+        tiers.clone()
+    };
 
     let mut env: Vec<(String, String)> = vec![
         ("ANTHROPIC_BASE_URL".to_string(), base_url.to_string()),
@@ -417,17 +436,16 @@ pub(crate) fn claude_env(
         ("CLAUDE_CODE_USE_GATEWAY".to_string(), String::new()),
         (
             "ANTHROPIC_DEFAULT_OPUS_MODEL".to_string(),
-            tier_model(&tiers.opus, rows, model),
+            tier_model(&effective_tiers.opus, rows, model),
         ),
         (
             "ANTHROPIC_DEFAULT_SONNET_MODEL".to_string(),
-            tier_model(&tiers.sonnet, rows, model),
+            tier_model(&effective_tiers.sonnet, rows, model),
         ),
         (
             "ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(),
-            tier_model(&tiers.haiku, rows, model),
+            tier_model(&effective_tiers.haiku, rows, model),
         ),
-        ("CLAUDE_CODE_SUBAGENT_MODEL".to_string(), model.to_string()),
         // The bridge is not Anthropic; its own reporting and feedback flows
         // would either fail or disclose a session that never left this host.
         (
@@ -449,6 +467,19 @@ pub(crate) fn claude_env(
             "off".to_string(),
         ),
     ];
+
+    // Respect an explicit user `CLAUDE_CODE_SUBAGENT_MODEL` env var. Otherwise
+    // apply explicit user RayuCode worker config (including `inherit`), then
+    // the eligible Rayu admin worker default, falling back to the main model.
+    if !is_set("CLAUDE_CODE_SUBAGENT_MODEL") {
+        let subagent = subagent_model_for_claude_code(
+            configured_subagent_model,
+            default_subagent_model,
+            rows,
+            model,
+        );
+        env.push(("CLAUDE_CODE_SUBAGENT_MODEL".to_string(), subagent));
+    }
 
     // The bridge performs no server-side auto-mode checks, so Claude Code's
     // client classifier has to decide. Preserve an explicit user setting.
@@ -490,6 +521,64 @@ fn tier_model(tier: &Option<String>, rows: &[BridgeModel], selected: &str) -> St
         .filter(|id| rows.iter().any(|row| row.id == *id))
         .unwrap_or(selected)
         .to_string()
+}
+
+fn tiers_collapsed_to_worker_default(
+    tiers: &BridgeTiers,
+    default_subagent_model: Option<&str>,
+) -> bool {
+    let Some(worker_default) = default_subagent_model
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    let non_empty: Vec<&str> = [
+        tiers.opus.as_deref(),
+        tiers.sonnet.as_deref(),
+        tiers.haiku.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|id| !id.is_empty())
+    .collect();
+    !non_empty.is_empty() && non_empty.iter().all(|id| *id == worker_default)
+}
+
+/// Resolve `CLAUDE_CODE_SUBAGENT_MODEL`: explicit RayuCode user worker choice
+/// (`inherit`/`coordinator` or an eligible Rayu bridge model id) > eligible
+/// admin `default_subagent_model` > selected main `model`.
+fn subagent_model_for_claude_code(
+    configured_subagent_model: Option<&str>,
+    default_subagent_model: Option<&str>,
+    rows: &[BridgeModel],
+    selected: &str,
+) -> String {
+    if let Some(raw) = configured_subagent_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if raw.eq_ignore_ascii_case("inherit") || raw.eq_ignore_ascii_case("coordinator") {
+            return selected.to_string();
+        }
+        let candidate = raw
+            .strip_prefix("rayu:")
+            .or_else(|| raw.strip_prefix("RAYU:"))
+            .unwrap_or(raw)
+            .trim();
+        if rows.iter().any(|row| row.id == candidate) {
+            return candidate.to_string();
+        }
+    }
+    if let Some(worker_default) = default_subagent_model
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        && rows.iter().any(|row| row.id == worker_default)
+    {
+        return worker_default.to_string();
+    }
+    selected.to_string()
 }
 
 // ---------------------------------------------------------------------------
