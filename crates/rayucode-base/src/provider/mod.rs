@@ -450,6 +450,11 @@ impl MultiProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_rayu_provider_for_tests(&self, provider: Arc<dyn Provider>) {
+        ProviderRegistry::new(self).install_compatible_profile(RAYU_PROFILE_ID, provider);
+    }
+
     pub(super) fn resolved_client_product(&self) -> rayucode_core::product::Product {
         self.explicit_client_product()
             .unwrap_or_else(rayucode_core::product::Product::current)

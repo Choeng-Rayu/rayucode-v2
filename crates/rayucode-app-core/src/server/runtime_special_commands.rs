@@ -320,8 +320,17 @@ fn logout(
 ) -> Result<(Value, String)> {
     use crate::provider_catalog::{LoginProviderTarget, resolve_login_provider};
     let (name, confirmed) = match args {
-        [] => return Ok((json!({"confirmation_required": true, "scope": "runtime host"}),
-            "Logout requires an explicit provider and confirmation. Use `/auth` to inspect runtime-host credentials, then `/logout <provider> confirm`. For `claude` and `openai`, this removes all Rayu-managed OAuth accounts plus the saved API key for that provider. API-specific ids remove only that saved API key. No credential was removed.".into())),
+        [] => {
+            let usage = if !crate::rayu::other_providers_enabled() {
+                "Logout requires an explicit provider and confirmation. Use `/logout rayu confirm` to sign out of your Rayu account, or `/logout rayu-api confirm` to clear the saved RAYU_API_KEY. No credential was removed."
+            } else {
+                "Logout requires an explicit provider and confirmation. Use `/auth` to inspect runtime-host credentials, then `/logout <provider> confirm`. For `claude` and `openai`, this removes all Rayu-managed OAuth accounts plus the saved API key for that provider. API-specific ids remove only that saved API key. No credential was removed."
+            };
+            return Ok((
+                json!({"confirmation_required": true, "scope": "runtime host"}),
+                usage.into(),
+            ));
+        }
         [name] => (name.as_str(), false),
         [name, confirmation] if confirmation == "confirm" => (name.as_str(), true),
         _ => bail!("Usage: `/logout <provider> confirm`. Nothing was removed."),
@@ -367,6 +376,11 @@ fn logout(
     }
     let provider = resolve_login_provider(name)
         .with_context(|| format!("Unknown provider `{name}`. Nothing was removed."))?;
+    if !crate::rayu::other_providers_enabled()
+        && !matches!(provider.target, LoginProviderTarget::Rayu)
+    {
+        bail!("{}", crate::rayu::other_providers_disabled_message());
+    }
     let supported = matches!(
         provider.target,
         LoginProviderTarget::Rayu
@@ -387,12 +401,22 @@ fn logout(
         );
     }
     if !confirmed {
-        return Ok((
-            json!({"confirmation_required": true, "provider": provider.id, "scope": "runtime host"}),
+        let guidance = if matches!(provider.target, LoginProviderTarget::Rayu)
+            && !crate::rayu::other_providers_enabled()
+        {
+            format!(
+                "To remove {} credentials stored by Rayu on the attached runtime host, run `/logout {} confirm`. Other apps' credentials and externally supplied environment keys are not revoked. No credential was removed.",
+                provider.display_name, provider.id
+            )
+        } else {
             format!(
                 "To remove {} credentials stored by Rayu on the attached runtime host, run `/logout {} confirm`. For Rayu/Claude/OpenAI this removes every Rayu-managed OAuth account and the saved API key for that provider. Other apps' credentials and externally supplied environment keys are not revoked. No credential was removed.",
                 provider.display_name, provider.id
-            ),
+            )
+        };
+        return Ok((
+            json!({"confirmation_required": true, "provider": provider.id, "scope": "runtime host"}),
+            guidance,
         ));
     }
     let mut removed_oauth_accounts = 0;

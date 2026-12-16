@@ -235,17 +235,26 @@ pub fn logout_api_key() -> anyhow::Result<()> {
 
 /// Synchronize Rayu session/cache state after an external writer (such as the
 /// Harness API bridge's owner-only credential writer) updates or clears
-/// `RAYU_API_KEY` in `rayu.env`.
+/// `RAYU_API_KEY` in `rayu.env` for the current process product.
 pub fn sync_after_api_key_file_update(configured: bool) {
+    sync_after_api_key_file_update_for(rayucode_core::product::Product::current(), configured);
+}
+
+/// Synchronize Rayu session/cache state for a specific product on a shared
+/// daemon/bridge after `RAYU_API_KEY` is updated or cleared in `rayu.env`.
+pub fn sync_after_api_key_file_update_for(
+    product: rayucode_core::product::Product,
+    configured: bool,
+) {
     reset_validated_cache();
-    let product = rayucode_core::product::Product::current();
     if configured {
         super::session::clear_session_and_caches_for(product);
     } else {
         clear_apikey_state();
-        super::session::clear_account_caches();
+        let uid = super::session::read_session_for(product).map(|s| s.user.id);
+        super::session::clear_account_caches_for(product, uid);
     }
-    crate::auth::AuthStatus::invalidate_cache();
+    crate::auth::AuthStatus::invalidate_cache_for(product);
 }
 
 /// Capture the saved `rayu.env` key fingerprint at daemon startup so a
@@ -305,6 +314,15 @@ pub enum ApiKeyVerdict {
 /// 200 (spendable) → Valid, 200 (0 remaining & 0 topup) → NoCredit, 401 → Invalid,
 /// anything else (offline, 403, 5xx, …) → Unavailable (fail open).
 pub async fn validate_api_key(key: &str) -> ApiKeyVerdict {
+    validate_api_key_for(rayucode_core::product::Product::current(), key).await
+}
+
+/// Validate a key against `GET {gateway}/v1/credits` on behalf of `product`
+/// (setting `x-rayu-client` accordingly on a shared daemon/bridge).
+pub async fn validate_api_key_for(
+    product: rayucode_core::product::Product,
+    key: &str,
+) -> ApiKeyVerdict {
     let key = key.trim();
     if key.is_empty() {
         return ApiKeyVerdict::Invalid;
@@ -312,7 +330,7 @@ pub async fn validate_api_key(key: &str) -> ApiKeyVerdict {
     let response = super::http_client()
         .get(format!("{}/v1/credits", gateway_base()))
         .bearer_auth(key)
-        .header("x-rayu-client", super::client_product())
+        .header("x-rayu-client", super::client_product_for(product))
         .send()
         .await;
     let Ok(response) = response else {

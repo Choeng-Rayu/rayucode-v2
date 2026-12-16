@@ -2828,6 +2828,127 @@ fn owner_only_writes_refuse_symlink_targets_and_directories() {
     assert!(!outside_dir.join("rayu.env").exists());
 }
 
+#[test]
+fn rayu_only_bridge_rejects_third_party_credentials_and_scopes_rayu_key_to_product() {
+    let _rayu_only = rayucode_build_meta::scoped_other_providers_enabled_for_tests(false);
+    let home = ScopedRayuHome::new("rayu-only-creds");
+    let config = home.path.join("config/rayucode");
+    std::fs::create_dir_all(&config).unwrap();
+
+    let cli_session = home.path.join("rayu-auth.json");
+    let vscode_session = home.path.join("auth").join("vscode.json");
+    std::fs::create_dir_all(vscode_session.parent().unwrap()).unwrap();
+    let session_json = r#"{"accessToken":"jwt","refreshToken":"rt","expiresAt":9999999999999,"user":{"id":1,"email":"a@b.test","displayName":"A","avatarUrl":null,"role":"user"}}"#;
+    std::fs::write(&cli_session, session_json).unwrap();
+    std::fs::write(&vscode_session, session_json).unwrap();
+
+    let mut state = BridgeState::default();
+    state.client_product = Some(rayucode_base::product::Product::Vscode);
+
+    for forbidden in [
+        "openai",
+        "openai-api",
+        "anthropic",
+        "claude",
+        "claude-api",
+        "gemini",
+        "openrouter",
+        "cursor",
+    ] {
+        let set_event = only_reply_event(state.api_request_to_legacy(&json!({
+            "req": "set_api_key",
+            "id": 100,
+            "provider": forbidden,
+            "api_key": "sk-forbidden"
+        })));
+        assert!(
+            matches!(
+                set_event,
+                ApiEvent::Error {
+                    code: ErrorCode::InvalidRequest,
+                    ..
+                }
+            ),
+            "expected InvalidRequest for third-party set_api_key({forbidden}), got {set_event:?}"
+        );
+
+        let clear_event = only_reply_event(state.api_request_to_legacy(&json!({
+            "req": "clear_api_key",
+            "id": 101,
+            "provider": forbidden
+        })));
+        assert!(
+            matches!(
+                clear_event,
+                ApiEvent::Error {
+                    code: ErrorCode::InvalidRequest,
+                    ..
+                }
+            ),
+            "expected InvalidRequest for third-party clear_api_key({forbidden}), got {clear_event:?}"
+        );
+
+        let notify_event = only_reply_event(state.api_request_to_legacy(&json!({
+            "req": "notify_auth_changed",
+            "id": 102,
+            "provider": forbidden
+        })));
+        assert!(
+            matches!(
+                notify_event,
+                ApiEvent::Error {
+                    code: ErrorCode::InvalidRequest,
+                    ..
+                }
+            ),
+            "expected InvalidRequest for third-party notify_auth_changed({forbidden}), got {notify_event:?}"
+        );
+    }
+    assert!(!config.join("openai.env").exists());
+    assert!(!config.join("anthropic.env").exists());
+    assert!(!config.join("gemini.env").exists());
+    assert!(!config.join("openrouter.env").exists());
+    assert!(!config.join("cursor.env").exists());
+
+    // invalidate_usage accepts rayu cleanly and rejects third-party providers
+    let rayu_usage_event = only_reply_event(state.api_request_to_legacy(&json!({
+        "req": "invalidate_usage",
+        "id": 103,
+        "provider": "rayu"
+    })));
+    assert!(matches!(rayu_usage_event, ApiEvent::Ok));
+    let openai_usage_event = only_reply_event(state.api_request_to_legacy(&json!({
+        "req": "invalidate_usage",
+        "id": 104,
+        "provider": "openai"
+    })));
+    assert!(matches!(
+        openai_usage_event,
+        ApiEvent::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+
+    // Setting Rayu API key from VS Code clears auth/vscode.json while preserving CLI rayu-auth.json
+    let outbound = state.api_request_to_legacy(&json!({
+        "req": "set_api_key",
+        "id": 105,
+        "provider": "rayu",
+        "api_key": "rayu_sk_live_vscode_only"
+    }));
+    let [Outbound::Legacy(notify)] = outbound.as_slice() else {
+        panic!("rayu set_api_key should notify daemon: {outbound:?}");
+    };
+    assert_eq!(notify["provider"], "rayu");
+    assert_eq!(notify["client_product"], "vscode");
+    assert!(!vscode_session.exists());
+    assert!(
+        cli_session.exists(),
+        "VS Code set_api_key must not wipe CLI rayu-auth.json"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn rooted_file_operations_reject_traversal_and_symlink_escapes_and_bound_results() {

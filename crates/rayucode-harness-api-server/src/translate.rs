@@ -1302,6 +1302,16 @@ impl BridgeState {
                         "invalid auth provider identifier",
                     );
                 }
+                if !rayucode_base::rayu::other_providers_enabled()
+                    && !provider.eq_ignore_ascii_case("all")
+                    && Self::credential_binding(provider).is_none()
+                {
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "Only Rayu authentication and RAYU_API_KEY are supported. Third-party providers are disabled.",
+                    );
+                }
                 let id = self.legacy_id();
                 self.pending_simple.push((id, api_id, SimpleKind::Ok));
                 let mut legacy = json!({
@@ -1311,14 +1321,27 @@ impl BridgeState {
                 vec![Outbound::Legacy(legacy)]
             }
             "invalidate_usage" => {
-                let legacy_type = match request["provider"].as_str().unwrap_or("") {
+                let raw_provider = request["provider"].as_str().unwrap_or("");
+                if Self::credential_binding(raw_provider)
+                    .is_some_and(|(canonical, _, _)| canonical == "rayu")
+                {
+                    return vec![Outbound::Reply(ServerFrame::reply(api_id, ApiEvent::Ok))];
+                }
+                if !rayucode_base::rayu::other_providers_enabled() {
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "Only Rayu is supported; third-party usage providers are disabled.",
+                    );
+                }
+                let legacy_type = match raw_provider {
                     "claude" | "anthropic" => "invalidate_anthropic_usage",
                     "openai" => "invalidate_openai_usage",
                     _ => {
                         return Self::error_reply(
                             api_id,
                             ErrorCode::InvalidRequest,
-                            "unsupported usage provider; supported: claude, openai",
+                            "unsupported usage provider; supported: claude, openai, rayu",
                         );
                     }
                 };
@@ -1342,11 +1365,12 @@ impl BridgeState {
                 let provider = request["provider"].as_str().unwrap_or("");
                 let Some((provider, env_keys, file_name)) = Self::credential_binding(provider)
                 else {
-                    return Self::error_reply(
-                        api_id,
-                        ErrorCode::InvalidRequest,
-                        "unsupported API-key provider; supported: claude-api, openai-api, openrouter, cursor, gemini, rayu",
-                    );
+                    let message = if !rayucode_base::rayu::other_providers_enabled() {
+                        "Only Rayu authentication and RAYU_API_KEY are supported. Third-party provider API keys are disabled."
+                    } else {
+                        "unsupported API-key provider; supported: claude-api, openai-api, openrouter, cursor, gemini, rayu"
+                    };
+                    return Self::error_reply(api_id, ErrorCode::InvalidRequest, message);
                 };
                 let configured = req == "set_api_key";
                 let key = request["api_key"].as_str().unwrap_or("");
@@ -1367,7 +1391,13 @@ impl BridgeState {
                     return Self::error_reply(api_id, ErrorCode::Internal, &message);
                 }
                 if provider == "rayu" {
-                    rayucode_base::rayu::sync_after_api_key_file_update(configured);
+                    let effective_product = self
+                        .client_product
+                        .unwrap_or_else(rayucode_base::product::Product::current);
+                    rayucode_base::rayu::sync_after_api_key_file_update_for(
+                        effective_product,
+                        configured,
+                    );
                 }
                 let id = self.legacy_id();
                 self.pending_simple.push((
