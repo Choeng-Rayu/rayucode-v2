@@ -283,7 +283,8 @@ impl RayuGatewayError {
         retry_after_secs: Option<i64>,
         ctx: RayuErrorContext<'_>,
     ) -> Self {
-        let parsed = ParsedRayuError::parse(Some(status), body, limit_header, retry_after_secs);
+        let mut parsed = ParsedRayuError::parse(Some(status), body, limit_header, retry_after_secs);
+        fill_parsed_model_code(&mut parsed, ctx.model);
         let (kind, message) = classify_and_format_http(status, &parsed, ctx);
         Self {
             status: Some(status),
@@ -317,7 +318,8 @@ impl RayuGatewayError {
 
     /// Parse and format a mid-stream SSE `event: error` payload from the Rayu gateway.
     pub fn from_sse_error_data(data: &str, model: Option<&str>) -> Self {
-        let parsed = ParsedRayuError::parse(None, data, None, None);
+        let mut parsed = ParsedRayuError::parse(None, data, None, None);
+        fill_parsed_model_code(&mut parsed, model);
         let (kind, message) = classify_and_format_sse(&parsed, data, model);
         Self {
             status: None,
@@ -721,10 +723,10 @@ impl RayuGatewayError {
                     custom
                 };
                 base(
-                    TurnNoticeSeverity::Error,
+                    TurnNoticeSeverity::Limit,
                     "custom_model_notice",
                     Some("custom_model_notice".to_string()),
-                    "Model notice".to_string(),
+                    custom_model_notice_title(self.parsed.model_code.as_deref()),
                     body,
                 )
             }
@@ -961,6 +963,22 @@ fn extract_request_id_from_text(text: &str) -> Option<String> {
     None
 }
 
+fn fill_parsed_model_code(parsed: &mut ParsedRayuError, model: Option<&str>) {
+    if parsed.model_code.is_none() {
+        parsed.model_code = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+}
+
+fn custom_model_notice_title(model_code: Option<&str>) -> String {
+    match model_code.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(model) => format!("Notice · {model}"),
+        None => "Model notice".to_string(),
+    }
+}
+
 fn strip_trailing_http_status_suffix(text: &str) -> String {
     let trimmed = text.trim();
     if let Some(open) = trimmed.rfind("(HTTP ")
@@ -1065,6 +1083,42 @@ pub fn extract_turn_notice_from_text(text: &str) -> Option<TurnNotice> {
         .to_string();
     let reset_seconds = extract_reset_seconds_from_text(&body_only);
     let lower = body_only.to_ascii_lowercase();
+
+    // Admin-authored per-model custom notice (`rayu_custom: true`) always wins
+    // over generic 5xx / 429 text so the admin's message reaches the user verbatim.
+    if lower.contains("\"rayu_custom\":true") || lower.contains("\"rayu_custom\": true") {
+        let json_slice = body_only
+            .find('{')
+            .map(|idx| &body_only[idx..])
+            .unwrap_or(&body_only);
+        let parsed = ParsedRayuError::parse(None, json_slice, None, None);
+        if parsed.rayu_custom {
+            let custom = parsed
+                .message
+                .as_deref()
+                .map(sanitize_custom_error_message)
+                .unwrap_or_default();
+            if !custom.is_empty() {
+                return Some(TurnNotice {
+                    severity: TurnNoticeSeverity::Limit,
+                    category: "custom_model_notice".to_string(),
+                    reason: Some("custom_model_notice".to_string()),
+                    title: custom_model_notice_title(parsed.model_code.as_deref()),
+                    message: custom,
+                    scope: Some("personal".to_string()),
+                    reset_seconds,
+                    transient: false,
+                    http_status: parsed.status,
+                    request_id,
+                    action_url: None,
+                    secondary_url: None,
+                    model_code: parsed.model_code,
+                    credit_limit: None,
+                    can_enable_use_all_credits: false,
+                });
+            }
+        }
+    }
 
     if let Some(info) = extract_model_access_error_from_text(&body_only) {
         let title = if info
@@ -1546,6 +1600,9 @@ pub fn is_rayu_account_wide_failure(error: &str) -> bool {
         || lower.contains("model_no_thinking_support")
         || lower.contains("cannot read images")
         || lower.contains("does not support extended thinking")
+        || lower.contains("switch to a different model with /model")
+        || lower.contains("\"rayu_custom\":true")
+        || lower.contains("\"rayu_custom\": true")
     {
         return false;
     }
@@ -2887,6 +2944,19 @@ mod tests {
         assert!(!err.message.contains('\x1b'));
         assert!(!err.message.contains('\x07'));
         assert!(err.message.contains("/model"));
+        let custom_notice = err.to_turn_notice();
+        assert_eq!(custom_notice.severity, TurnNoticeSeverity::Limit);
+        assert_eq!(custom_notice.category, "custom_model_notice");
+        assert_eq!(custom_notice.title, "Notice · deepseek-v4.1");
+        assert_eq!(
+            custom_notice.message,
+            "Scheduled maintenance until 18:00 UTC."
+        );
+        assert_eq!(
+            custom_notice.model_code.as_deref(),
+            Some("deepseek-v4.1")
+        );
+        assert!(!is_rayu_account_wide_failure(&err.message));
 
         // Capability codes
         let img = RayuGatewayError::from_http_response(
@@ -2955,6 +3025,22 @@ mod tests {
         );
         assert_eq!(sse_custom.kind, RayuErrorKind::CustomModelNotice);
         assert!(sse_custom.message.contains("Upstream rebooting"));
+        let sse_custom_notice = sse_custom.to_turn_notice();
+        assert_eq!(sse_custom_notice.severity, TurnNoticeSeverity::Limit);
+        assert_eq!(sse_custom_notice.category, "custom_model_notice");
+        assert_eq!(sse_custom_notice.title, "Notice · deepseek-v4.1");
+        assert_eq!(sse_custom_notice.message, "Upstream rebooting");
+
+        let from_custom_json = extract_turn_notice_from_text(
+            r#"HTTP 503: {"error":{"type":"provider_unavailable","message":"Claude is paused — see https://status.rayucode.com","rayu_custom":true}}"#,
+        )
+        .expect("fallback custom model notice");
+        assert_eq!(from_custom_json.severity, TurnNoticeSeverity::Limit);
+        assert_eq!(from_custom_json.category, "custom_model_notice");
+        assert_eq!(
+            from_custom_json.message,
+            "Claude is paused — see https://status.rayucode.com"
+        );
 
         let sse_drop = RayuGatewayError::from_sse_error_data(
             r#"{"type":"error","error":{"type":"api_error","message":"The model provider ended the response unexpectedly."}}"#,
