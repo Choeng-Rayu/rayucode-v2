@@ -805,9 +805,16 @@ pub(super) async fn handle_lightweight_control_request(
             id,
             session_id: req_session_id,
         } => {
-            handle_comm_list_models(id, &req_session_id, sessions, provider_template, |event| {
-                let _ = client_event_tx.send(event);
-            })
+            handle_comm_list_models(
+                id,
+                &req_session_id,
+                sessions,
+                provider_template,
+                client_connections,
+                |event| {
+                    let _ = client_event_tx.send(event);
+                },
+            )
             .await;
         }
         Request::CommStop {
