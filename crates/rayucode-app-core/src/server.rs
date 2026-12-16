@@ -49,6 +49,14 @@ mod debug_testers;
 mod durable_state;
 mod group_transfer;
 mod headless;
+pub use comm_session::{
+    CoordinatorSpawnIdentity, LegacySubagentModelConflict, SubagentModelDecision,
+    SubagentModelFallbackReason, SubagentModelResolutionInput, SubagentModelSource,
+    hosted_default_subagent_model_for_provider, is_clear_default_sentinel, is_inherit_sentinel,
+    is_rayu_hosted_route, provider_is_rayu_hosted, resolve_agent_subagent_model_decision,
+    resolve_global_subagent_model_decision, resolve_requested_profile,
+    resolve_session_subagent_model_decision, resolve_subagent_model_decision,
+};
 pub use group_transfer::{GroupTransferBundle, GroupTransferSelection, GroupTransferSession};
 pub use swarm_persistence::{PersistedSwarmMember, PersistedSwarmState, PersistedVersionedPlan};
 mod idle_hibernation;

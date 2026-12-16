@@ -183,9 +183,16 @@ fn spawn_visible_session_window_with_context(
 
 #[path = "spawn_model_selection.rs"]
 mod spawn_model_selection;
-pub(super) use spawn_model_selection::resolve_requested_profile;
+pub use spawn_model_selection::{
+    CoordinatorSpawnIdentity, LegacySubagentModelConflict, SubagentModelDecision,
+    SubagentModelFallbackReason, SubagentModelResolutionInput, SubagentModelSource,
+    hosted_default_subagent_model_for_provider, is_rayu_hosted_route, provider_is_rayu_hosted,
+    resolve_agent_subagent_model_decision, resolve_global_subagent_model_decision,
+    resolve_requested_profile, resolve_session_subagent_model_decision,
+    resolve_subagent_model_decision,
+};
 use spawn_model_selection::{
-    CoordinatorSpawnIdentity, SwarmSpawnSelection, provider_key_for_spawn_model,
+    SwarmSpawnSelection, provider_key_for_spawn_model, resolve_coordinator_routing_context,
     resolve_coordinator_spawn_identity, resolve_swarm_spawn_selection, session_swarm_model,
 };
 pub(super) use spawn_model_selection::{
@@ -433,9 +440,8 @@ async fn register_visible_spawned_member(
 #[path = "spawn_policy.rs"]
 mod spawn_policy;
 use spawn_policy::inherit_coordinator_selection;
-pub(super) use spawn_policy::{
-    is_inherit_sentinel, resolve_swarm_spawn_effort, resolve_swarm_spawn_mode,
-};
+pub use spawn_policy::{is_clear_default_sentinel, is_inherit_sentinel};
+pub(super) use spawn_policy::{resolve_swarm_spawn_effort, resolve_swarm_spawn_mode};
 #[expect(
     clippy::too_many_arguments,
     reason = "server-side swarm spawning needs session, swarm state, provider, and event sinks together"
@@ -634,19 +640,16 @@ async fn spawn_swarm_agent_with_policy(
     client_connections: &ClientConnections,
 ) -> anyhow::Result<String> {
     let agents_config = &crate::config::config().agents;
-    // A profile reference (`profile:<name>` or a bare profile name) is a
-    // user-approved choice: map it to the profile's model and effort before
-    // the raw-model policy check, which only governs agent-invented models.
-    // Explicit human UI `/swarm spawn` requests set `enforce_agent_model_policy = false`.
     let profiles = crate::session::effective_agent_profiles_for(req_session_id);
-    let (requested_model, profile_effort, profile_name) =
-        resolve_requested_profile(requested_model, &profiles)?;
-    if enforce_agent_model_policy && profile_name.is_none() {
-        agents_config
-            .validate_swarm_model_request(requested_model.as_deref())
-            .map_err(anyhow::Error::msg)?;
+    if enforce_agent_model_policy {
+        let (_, _, profile_name) =
+            resolve_requested_profile(requested_model.clone(), &profiles)?;
+        if profile_name.is_none() {
+            agents_config
+                .validate_swarm_model_request(requested_model.as_deref())
+                .map_err(anyhow::Error::msg)?;
+        }
     }
-    let requested_effort = requested_effort.or(profile_effort);
     let explicit_working_dir = working_dir
         .as_deref()
         .map(str::trim)
@@ -669,53 +672,55 @@ async fn spawn_swarm_agent_with_policy(
     } else {
         coordinator_working_dir
     };
-    let coordinator = resolve_coordinator_spawn_identity(req_session_id, sessions).await;
+    let routing_ctx = resolve_coordinator_routing_context(
+        req_session_id,
+        sessions,
+        provider_template,
+        client_connections,
+    )
+    .await;
+    let coordinator = routing_ctx.coordinator;
     let coordinator_is_canary = coordinator.is_canary;
     // Capture the requesting client's terminal env so spawn hooks place the new
     // window in the terminal the user is attached to, not the server's stale
     // startup env (#405).
     let client_terminal_env =
         client_terminal_env_for_session(req_session_id, client_connections).await;
-    let configured_swarm_model =
-        session_swarm_model(req_session_id, sessions, agents_config.swarm_model.clone()).await;
-    // A configured swarm default naming a profile also carries its effort,
-    // unless this spawn picked its own model or profile.
-    let requested_effort = requested_effort.or_else(|| {
-        if requested_model.is_some() {
-            return None;
-        }
-        let raw = crate::session::Session::read_agent_model_overrides(req_session_id)
-            .get("swarm")
-            .cloned()
-            .or_else(|| agents_config.swarm_model.clone())?;
-        crate::config::find_agent_profile(&profiles, &raw).and_then(|p| p.effort.clone())
-    });
     let resolved_spawn_mode = resolve_swarm_spawn_mode(spawn_mode, agents_config.swarm_spawn_mode);
-    let selection = resolve_swarm_spawn_selection(
-        requested_model.clone(),
-        configured_swarm_model.clone(),
-        &coordinator,
-    );
-    let spawn_model = selection.model.clone();
-    let spawn_provider_key = selection.provider_key.clone();
-    let spawn_route_api_method = selection.route_api_method.clone();
-    let spawn_effort = resolve_swarm_spawn_effort(
-        requested_effort.as_deref(),
-        agents_config.swarm_effort.as_deref(),
-    );
+    let decision = resolve_subagent_model_decision(&SubagentModelResolutionInput {
+        explicit_human_model: requested_model.as_deref(),
+        explicit_effort: requested_effort.as_deref(),
+        session_swarm_override: routing_ctx.session_swarm_override.as_deref(),
+        legacy_session_subagent_model: routing_ctx.legacy_session_subagent_model.as_deref(),
+        global_swarm_model: agents_config.swarm_model.as_deref(),
+        configured_swarm_effort: agents_config.swarm_effort.as_deref(),
+        profiles: &profiles,
+        coordinator: &coordinator,
+        rayu_admin_default: routing_ctx.rayu_admin_default,
+    })?;
+    let spawn_model = decision.model.clone();
+    let spawn_provider_key = decision.provider_key.clone();
+    let spawn_route_api_method = decision.route_api_method.clone();
+    let spawn_effort = decision.effort.clone();
+    let allow_stale_credential_fallback =
+        !decision.is_explicit_user_pin() && !decision.is_rayu_route();
     crate::logging::info(&format!(
-        "Swarm spawn model resolution: profile={:?} requested_model={:?} requested_effort={:?} configured_swarm_effort={:?} configured_swarm_model={:?} coordinator_model={:?} coordinator_provider_key={:?} coordinator_route={:?} -> spawn_model={:?} spawn_provider_key={:?} spawn_route={:?}",
-        profile_name,
+        "Swarm spawn model resolution: source={:?} fallback={:?} profile={:?} requested_model={:?} requested_effort={:?} configured_swarm_effort={:?} coordinator_model={:?} coordinator_provider_key={:?} coordinator_route={:?} product={} rayu={} -> spawn_model={:?} spawn_provider_key={:?} spawn_route={:?} spawn_effort={:?}",
+        decision.source,
+        decision.fallback_reason,
+        decision.profile_name,
         requested_model,
         requested_effort,
         agents_config.swarm_effort,
-        configured_swarm_model,
         coordinator.model,
         coordinator.provider_key,
         coordinator.route_api_method,
+        coordinator.client_product.as_str(),
+        coordinator.is_rayu_hosted,
         spawn_model,
         spawn_provider_key,
         spawn_route_api_method,
+        spawn_effort,
     ));
 
     // Validate the explicit lane (open tasks, no blockers, and no conflicting
@@ -812,6 +817,8 @@ async fn spawn_swarm_agent_with_policy(
                 Some(req_session_id.to_string()),
                 super::headless::HeadlessMemoryScope::RealProject,
                 Some(resolved_spawn_mode),
+                Some(coordinator.client_product),
+                allow_stale_credential_fallback,
             )
             .await
             .and_then(|result_json| {

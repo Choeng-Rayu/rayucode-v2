@@ -2111,12 +2111,7 @@ pub(super) async fn run_swarm_task(
             agent.registry(),
             agent.session_id().to_string(),
             agent.working_dir().map(PathBuf::from),
-            super::comm_session::TaskCoordinatorIdentity {
-                model: Some(agent.provider_model()),
-                provider_key: agent.session_provider_key(),
-                route_api_method: agent.session_route_api_method(),
-                is_canary: agent.is_canary(),
-            },
+            super::comm_session::TaskCoordinatorIdentity::from_agent(&agent),
             configured_model,
         )
     };

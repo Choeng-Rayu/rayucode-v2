@@ -2631,6 +2631,16 @@ impl Provider for MultiProvider {
             .unwrap_or(rayucode_provider_core::HostedDefaultSubagentModel::NotApplicable)
     }
 
+    fn hosted_default_subagent_model_for(
+        &self,
+        product: rayucode_core::product::Product,
+    ) -> rayucode_provider_core::HostedDefaultSubagentModel {
+        ProviderRegistry::new(self)
+            .compatible_profile(RAYU_PROFILE_ID)
+            .map(|rayu| rayu.hosted_default_subagent_model_for(product))
+            .unwrap_or(rayucode_provider_core::HostedDefaultSubagentModel::NotApplicable)
+    }
+
     fn model_routes(&self) -> Vec<ModelRoute> {
         self.fresh_routes_memo_entry().routes.clone()
     }
@@ -2673,7 +2683,7 @@ impl Provider for MultiProvider {
     }
 
     fn turn_readiness_error(&self) -> Option<String> {
-        if crate::rayu::auth_gate_active() {
+        if crate::rayu::auth_gate_active_for(self.resolved_client_product()) {
             return Some(crate::rayu::auth_gate_error_message().to_string());
         }
         if self.has_any_initialized_provider() {
@@ -2684,6 +2694,8 @@ impl Provider for MultiProvider {
         }
         if self.has_any_initialized_provider() {
             None
+        } else if !crate::rayu::other_providers_enabled() {
+            Some(crate::rayu::auth_gate_error_message().to_string())
         } else {
             Some(
                 "No configured AI provider is ready. Sign in or configure a provider API key before sending messages."

@@ -1177,6 +1177,8 @@ async fn ensure_coordinator_for_swarm_spawn(
         None,
         super::headless::HeadlessMemoryScope::RealProject,
         None,
+        None,
+        true,
     )
     .await?;
     let coord_id = serde_json::from_str::<Value>(&result_json)

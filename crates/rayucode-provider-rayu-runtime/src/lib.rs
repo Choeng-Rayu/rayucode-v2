@@ -1011,8 +1011,14 @@ impl Provider for RayuProvider {
     }
 
     fn hosted_default_subagent_model(&self) -> rayucode_provider_core::HostedDefaultSubagentModel {
-        self.catalog
-            .default_subagent_model_for(self.resolved_client_product())
+        self.hosted_default_subagent_model_for(self.resolved_client_product())
+    }
+
+    fn hosted_default_subagent_model_for(
+        &self,
+        product: rayucode_core::product::Product,
+    ) -> rayucode_provider_core::HostedDefaultSubagentModel {
+        self.catalog.default_subagent_model_for(product)
     }
 
     async fn prefetch_models(&self) -> Result<()> {

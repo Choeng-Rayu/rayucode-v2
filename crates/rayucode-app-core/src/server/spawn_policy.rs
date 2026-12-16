@@ -35,9 +35,21 @@ pub(in crate::server) fn resolve_swarm_spawn_mode(
     }
 }
 
-pub(in crate::server) fn is_inherit_sentinel(model: &str) -> bool {
+pub fn is_inherit_sentinel(model: &str) -> bool {
     let trimmed = model.trim();
     trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("coordinator")
+}
+
+/// True when a saved or command value explicitly asks to clear a saved pin
+/// (returning to the next precedence layer: global config or Rayu default).
+/// Note: `"inherit"` is intentionally NOT a clear sentinel — it is an explicit
+/// choice to inherit the parent/coordinator model even when a global pin or
+/// Rayu admin default exists.
+pub fn is_clear_default_sentinel(model: &str) -> bool {
+    matches!(
+        model.trim().to_ascii_lowercase().as_str(),
+        "default" | "reset" | "clear" | "none"
+    )
 }
 
 /// Selection that inherits the coordinator's model, provider key, and route.

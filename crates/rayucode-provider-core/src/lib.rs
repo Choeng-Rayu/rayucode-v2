@@ -347,6 +347,17 @@ pub trait Provider: Send + Sync {
         HostedDefaultSubagentModel::NotApplicable
     }
 
+    /// Cached provider-managed (admin) default subagent model status for an
+    /// explicit initiating product (CLI, Desktop, VS Code) without mutating
+    /// this provider handle or taking session locks. Never blocks on network I/O.
+    fn hosted_default_subagent_model_for(
+        &self,
+        product: rayucode_core::product::Product,
+    ) -> HostedDefaultSubagentModel {
+        let _ = product;
+        self.hosted_default_subagent_model()
+    }
+
     /// Prefetch any dynamic model lists (default: no-op).
     async fn prefetch_models(&self) -> Result<()> {
         Ok(())
