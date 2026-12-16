@@ -10,6 +10,171 @@ use std::time::Instant;
 
 const MAX_PARALLEL: usize = 10;
 
+/// Aggregate byte budget shared across a `batch` invocation or a native
+/// parallel read-only wave using water-filling (unused space from smaller
+/// results flows to larger results before any result is truncated).
+pub(crate) const PARALLEL_OUTPUT_TOTAL_BUDGET_BYTES: usize = 80_000;
+
+/// Water-filling (max-min fair) byte budget allocator.
+///
+/// Entries that fit within the current fair share keep their full length and
+/// return their unused bytes to the remaining pool, so small tool results never
+/// starve larger sibling reads in the same batch or parallel wave.
+pub(crate) fn allocate_output_budgets(lengths: &[usize], total_budget: usize) -> Vec<usize> {
+    let n = lengths.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let total_len: usize = lengths.iter().copied().sum();
+    if total_len <= total_budget {
+        return lengths.to_vec();
+    }
+
+    let mut budgets = vec![0usize; n];
+    let mut active: Vec<usize> = (0..n).collect();
+    let mut remaining = total_budget;
+
+    while !active.is_empty() {
+        let fair_share = remaining / active.len();
+        let mut shrunk = false;
+        let mut next_active = Vec::with_capacity(active.len());
+        for idx in active {
+            if lengths[idx] <= fair_share {
+                budgets[idx] = lengths[idx];
+                remaining = remaining.saturating_sub(lengths[idx]);
+                shrunk = true;
+            } else {
+                next_active.push(idx);
+            }
+        }
+        active = next_active;
+        if !shrunk {
+            let count = active.len();
+            if count > 0 {
+                let base = remaining / count;
+                let extra = remaining % count;
+                for (pos, idx) in active.into_iter().enumerate() {
+                    budgets[idx] = base + usize::from(pos < extra);
+                }
+            }
+            break;
+        }
+    }
+
+    budgets
+}
+
+/// Truncate a single tool output cleanly to `max_bytes` at a complete line
+/// boundary, preserving actionable continuation instructions and updating
+/// `read_range` metadata when a `read` result is shortened.
+///
+/// Returns `true` when truncation occurred.
+pub(crate) fn truncate_output_to_budget(
+    tool_name: &str,
+    output: &mut ToolOutput,
+    max_bytes: usize,
+) -> bool {
+    let orig_bytes = output.output.len();
+    if orig_bytes <= max_bytes {
+        return false;
+    }
+
+    let is_read = tool_name == "read"
+        || output
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("read_range"))
+            .is_some();
+
+    let style = match output
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("read_range"))
+        .and_then(|range| range.get("style"))
+        .and_then(Value::as_str)
+    {
+        Some("offset") => super::read::ReadRangeStyle::OffsetLimit,
+        _ => super::read::ReadRangeStyle::StartEnd,
+    };
+
+    const FOOTER_RESERVE_BYTES: usize = 200;
+    let body_budget = max_bytes.saturating_sub(FOOTER_RESERVE_BYTES).max(1);
+    let safe_cut = output.output.floor_char_boundary(body_budget.min(orig_bytes));
+    let kept = match output.output[..safe_cut].rfind('\n') {
+        Some(nl) => &output.output[..=nl],
+        None => &output.output[..safe_cut],
+    };
+
+    if is_read && let Some((first_line, last_line)) = super::read::delivered_read_range_from_output(kept)
+    {
+        let continuation_hint =
+            super::read::continuation_hint_for_delivered_end(style, last_line);
+        let truncated = format!(
+            "{}\n... more lines available (truncated to fit parallel output budget; showing lines {first_line}-{last_line}; use {continuation_hint} to continue)\n",
+            kept.trim_end_matches('\n'),
+        );
+        output.output = truncated;
+        let meta = output.metadata.get_or_insert_with(|| json!({}));
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert(
+                "read_range".to_string(),
+                json!({
+                    "start_line": first_line,
+                    "end_line": last_line,
+                    "has_more": true,
+                    "truncated_by_budget": true,
+                    "style": match style {
+                        super::read::ReadRangeStyle::OffsetLimit => "offset",
+                        super::read::ReadRangeStyle::StartEnd => "start_line",
+                    },
+                }),
+            );
+        }
+        return true;
+    }
+
+    let kept_bytes = kept.len();
+    let truncated = format!(
+        "{}\n... [truncated to fit parallel output budget ({kept_bytes} of {orig_bytes} bytes shown); narrow the query or re-run standalone with accept_large_output: true if needed]\n",
+        kept.trim_end_matches('\n'),
+    );
+    output.output = truncated;
+    true
+}
+
+/// Apply the shared water-filling aggregate output budget across a native
+/// parallel read-only tool wave (`MAX_PARALLEL_READ_WAVE`). Calls that
+/// explicitly set `accept_large_output: true` are excluded from wave shrinking.
+pub(crate) fn apply_parallel_wave_budget(
+    wave_calls: &[ToolCall],
+    wave_results: &mut [(Result<ToolOutput>, std::time::Duration, bool)],
+    total_budget: usize,
+) {
+    let mut eligible_indices = Vec::new();
+    let mut lengths = Vec::new();
+    for (idx, (tc, (result, _, interrupted))) in
+        wave_calls.iter().zip(wave_results.iter()).enumerate()
+    {
+        if *interrupted || super::accepts_large_output(&tc.input) {
+            continue;
+        }
+        if let Ok(out) = result {
+            eligible_indices.push(idx);
+            lengths.push(out.output.len());
+        }
+    }
+    if eligible_indices.len() < 2 {
+        return;
+    }
+    let budgets = allocate_output_budgets(&lengths, total_budget);
+    for (idx, budget) in eligible_indices.into_iter().zip(budgets) {
+        let canonical = Registry::resolve_tool_name(&wave_calls[idx].name);
+        if let Ok(out) = &mut wave_results[idx].0 {
+            truncate_output_to_budget(canonical, out, budget);
+        }
+    }
+}
+
 const BATCH_DESCRIPTION: &str = "Run independent tool calls in parallel (1-10). Each tool_calls entry contains tool, intent, and the tool's normal arguments as sibling fields. Do not batch dependent calls or nest batch.";
 
 pub(crate) fn generic_batch_schema() -> Value {
@@ -335,9 +500,37 @@ impl Tool for BatchTool {
         // Restore original order
         results.sort_by_key(|(i, _, _, _)| *i);
 
+        // Allocate aggregate output budget via water-filling so unused bytes
+        // from smaller subcalls flow to larger sibling results, truncating at
+        // complete line boundaries with preserved continuation hints.
+        let mut eligible_indices = Vec::new();
+        let mut eligible_lengths = Vec::new();
+        for (pos, (i, _, result, _)) in results.iter().enumerate() {
+            let subcall_accepts_large = subcalls
+                .get(*i)
+                .is_some_and(|(_, _, params)| super::accepts_large_output(params));
+            if !subcall_accepts_large
+                && let Ok(out) = result
+            {
+                eligible_indices.push(pos);
+                eligible_lengths.push(out.output.len());
+            }
+        }
+        let allocated_budgets =
+            allocate_output_budgets(&eligible_lengths, PARALLEL_OUTPUT_TOTAL_BUDGET_BYTES);
+        for (pos, budget) in eligible_indices.into_iter().zip(allocated_budgets) {
+            let (_, ref tool_name, ref mut result, ref mut metrics) = results[pos];
+            if let Ok(out) = result
+                && truncate_output_to_budget(tool_name, out, budget)
+            {
+                metrics.output_bytes = Some(out.output.len() as u64);
+            }
+        }
+
         // Format results
         let mut output = String::new();
         let mut images = Vec::new();
+        let mut delivered_reads = Vec::new();
         let mut success_count = 0;
         let mut error_count = 0;
         let mut failed_tools = Vec::new();
@@ -352,13 +545,22 @@ impl Tool for BatchTool {
                     // The agent emits them against the visible parent batch call
                     // and persists them with its aggregate tool result.
                     images.extend(out.images);
-                    let max_per_tool = 50_000 / num_tools.max(1);
-                    if out.output.len() > max_per_tool {
-                        output.push_str(crate::util::truncate_str(&out.output, max_per_tool));
-                        output.push_str("...\n(truncated)");
-                    } else {
-                        output.push_str(&out.output);
+                    if let Some(read_range) = out
+                        .metadata
+                        .as_ref()
+                        .and_then(|meta| meta.get("read_range"))
+                    {
+                        let file_path = subcalls
+                            .get(i)
+                            .and_then(|(_, _, params)| params.get("file_path"))
+                            .and_then(Value::as_str);
+                        delivered_reads.push(json!({
+                            "index": i + 1,
+                            "file_path": file_path,
+                            "read_range": read_range,
+                        }));
                     }
+                    output.push_str(&out.output);
                 }
                 Err(e) => {
                     error_count += 1;
@@ -387,6 +589,9 @@ impl Tool for BatchTool {
 
         let mut result = ToolOutput::new(output);
         result.images = images;
+        if !delivered_reads.is_empty() {
+            result = result.with_metadata(json!({ "delivered_reads": delivered_reads }));
+        }
         Ok(result)
     }
 }

@@ -392,3 +392,179 @@ async fn batch_preserves_images_in_input_order_across_failures() {
     assert_eq!(output.images[1].media_type, "image/png");
     assert!(output.output.contains("Completed: 2 succeeded, 1 failed"));
 }
+
+#[test]
+fn allocate_output_budgets_redistributes_unused_space_fairly() {
+    // 3 tiny results + 1 large result fit cleanly under total budget without truncating the large one.
+    let small_plus_large = allocate_output_budgets(&[200, 300, 400, 22_000], 50_000);
+    assert_eq!(small_plus_large, vec![200, 300, 400, 22_000]);
+
+    // When over total budget, small results keep their full size and surplus flows evenly to large ones.
+    let over = allocate_output_budgets(&[100, 200, 50_000, 50_000], 50_000);
+    assert_eq!(over, vec![100, 200, 24_850, 24_850]);
+    assert_eq!(over.iter().sum::<usize>(), 50_000);
+}
+
+#[tokio::test]
+async fn batch_reallocates_unused_budget_and_truncates_reads_at_line_boundaries() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    // Create a ~22 KiB file (500 lines x ~45 bytes): under old equal-split 50k/4 = 12.5k,
+    // a 4-tool batch always truncated it mid-line.
+    let content: String = (1..=500)
+        .map(|i| format!("let entry_{i:03} = \"value_padding_{i:03}\";\n"))
+        .collect();
+    std::fs::write(temp.path().join("medium.rs"), &content).expect("write medium");
+
+    let registry = Registry::empty();
+    {
+        let mut tools = registry.tools.write().await;
+        tools.insert("echo".to_string(), Arc::new(EchoTool));
+        tools.insert("read".to_string(), Arc::new(super::super::read::ReadTool::new()));
+        tools.insert(
+            "batch".to_string(),
+            Arc::new(BatchTool::new(registry.downgrade())),
+        );
+    }
+
+    let mut ctx = test_context();
+    ctx.working_dir = Some(temp.path().to_path_buf());
+
+    // 3 small echo calls + 1 22 KiB read call: water-filling must keep all 500 lines intact.
+    let mixed = registry
+        .execute(
+            "batch",
+            json!({
+                "tool_calls": [
+                    {"tool": "echo", "intent": "Small 1", "parameters": {"text": "ok1"}},
+                    {"tool": "echo", "intent": "Small 2", "parameters": {"text": "ok2"}},
+                    {"tool": "echo", "intent": "Small 3", "parameters": {"text": "ok3"}},
+                    {"tool": "read", "intent": "Read medium", "parameters": {"file_path": "medium.rs"}}
+                ]
+            }),
+            ctx.clone(),
+        )
+        .await
+        .expect("mixed batch should succeed");
+    assert!(mixed.output.contains("  500\tlet entry_500"));
+    assert!(
+        !mixed.output.contains("truncated to fit parallel output budget"),
+        "unused space from small siblings should prevent truncating medium.rs"
+    );
+
+    // Now exceed PARALLEL_OUTPUT_TOTAL_BUDGET_BYTES with 5 large explicit reads (~25 KiB each = ~125 KiB)
+    // and verify clean line-boundary truncation + preserved continuation hint + delivered_reads metadata.
+    let big_content: String = (1..=600)
+        .map(|i| format!("let item_{i:03} = \"long_payload_for_budget_check_{i:03}\";\n"))
+        .collect();
+    for idx in 1..=5 {
+        std::fs::write(temp.path().join(format!("big_{idx}.rs")), &big_content).unwrap();
+    }
+    let big_batch = registry
+        .execute(
+            "batch",
+            json!({
+                "tool_calls": (1..=5).map(|idx| json!({
+                    "tool": "read",
+                    "intent": format!("Read big_{idx}"),
+                    "parameters": {"file_path": format!("big_{idx}.rs"), "start_line": 1, "limit": 600}
+                })).collect::<Vec<_>>()
+            }),
+            ctx,
+        )
+        .await
+        .expect("big batch should succeed");
+
+    assert!(
+        big_batch
+            .output
+            .contains("truncated to fit parallel output budget")
+    );
+    let delivered = big_batch
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("delivered_reads"))
+        .and_then(Value::as_array)
+        .expect("delivered_reads metadata must record actual ranges");
+    assert_eq!(delivered.len(), 5);
+    for entry in delivered {
+        let end_line = entry["read_range"]["end_line"].as_u64().unwrap() as usize;
+        assert!(end_line > 10 && end_line < 600, "end_line={end_line}");
+        assert_eq!(entry["read_range"]["truncated_by_budget"], true);
+        let expected_hint = format!("use start_line={} to continue", end_line + 1);
+        assert!(
+            big_batch.output.contains(&expected_hint),
+            "missing continuation hint {expected_hint}"
+        );
+    }
+}
+
+#[test]
+fn apply_parallel_wave_budget_respects_accept_large_output_and_truncates_at_lines() {
+    let make_read_output = |lines: usize| {
+        let text: String = (1..=lines)
+            .map(|i| format!("{:>5}\tlet row_{i:03} = \"payload_{i:03}\";\n", i))
+            .collect();
+        ToolOutput::new(text).with_metadata(json!({
+            "read_range": {
+                "start_line": 1,
+                "end_line": lines,
+                "has_more": false,
+                "truncated_by_budget": false,
+                "style": "start_line",
+            }
+        }))
+    };
+
+    let wave_calls = vec![
+        ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            input: json!({"file_path": "a.rs"}),
+            intent: None,
+            thought_signature: None,
+        },
+        ToolCall {
+            id: "c2".into(),
+            name: "read".into(),
+            input: json!({"file_path": "b.rs"}),
+            intent: None,
+            thought_signature: None,
+        },
+        ToolCall {
+            id: "c3".into(),
+            name: "read".into(),
+            input: json!({"file_path": "c.rs", "accept_large_output": true}),
+            intent: None,
+            thought_signature: None,
+        },
+    ];
+    let mut wave_results = vec![
+        (Ok(make_read_output(400)), std::time::Duration::from_millis(5), false),
+        (Ok(make_read_output(400)), std::time::Duration::from_millis(5), false),
+        (Ok(make_read_output(400)), std::time::Duration::from_millis(5), false),
+    ];
+
+    apply_parallel_wave_budget(&wave_calls, &mut wave_results, 6_000);
+
+    // c1 and c2 are truncated cleanly at line boundaries with updated metadata.
+    for idx in [0usize, 1usize] {
+        let out = wave_results[idx].0.as_ref().unwrap();
+        let (_, end_line) = super::super::read::delivered_read_range_from_output(&out.output)
+            .expect("delivered lines");
+        assert!(end_line < 400);
+        assert!(
+            out.output
+                .contains(&format!("use start_line={} to continue", end_line + 1))
+        );
+        assert_eq!(
+            out.metadata.as_ref().unwrap()["read_range"]["end_line"],
+            end_line
+        );
+    }
+    // c3 opted into accept_large_output: true and stays intact.
+    let opted_in = wave_results[2].0.as_ref().unwrap();
+    assert_eq!(
+        super::super::read::delivered_read_range_from_output(&opted_in.output),
+        Some((1, 400))
+    );
+}

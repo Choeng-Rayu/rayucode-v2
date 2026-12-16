@@ -1645,7 +1645,6 @@ impl Agent {
             // Execute tools and add results (running contiguous read-only waves
             // concurrently while keeping mutating/command calls strictly sequential)
             let tool_count = tool_calls.len();
-            turn_tool_calls += tool_count;
             let mut malformed_calls: Vec<MalformedToolCallInfo> = Vec::new();
             let mut executed_valid_call = false;
             let mut tool_results_dirty = false;
@@ -1802,7 +1801,12 @@ impl Agent {
                                 }
                             });
                         }
-                        let wave_results = futures::future::join_all(wave_futs).await;
+                        let mut wave_results = futures::future::join_all(wave_futs).await;
+                        crate::tool::batch::apply_parallel_wave_budget(
+                            wave_slice,
+                            &mut wave_results,
+                            crate::tool::batch::PARALLEL_OUTPUT_TOTAL_BUDGET_BYTES,
+                        );
                         let mut wave_interrupted = false;
                         for (wtc, (result, elapsed, interrupted)) in
                             wave_slice.iter().zip(wave_results)
