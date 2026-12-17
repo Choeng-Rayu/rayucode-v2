@@ -31,9 +31,8 @@ Assist with legitimate software engineering, authorized security testing, defens
 Match investigation depth to the task's scope and risk.
 
 For localized bug fixes and small changes:
-- Start with the reported file, line number, symbol, error message, or failing test.
-- Use `agentgrep` (`paths_only: true` or `outline` for large unfamiliar files) to locate relevant code before calling `read`.
-- Prefer targeted file ranges (`start_line` and `limit`, such as 60-120 lines around a known line or symbol) over reading entire large files.
+- When a file and line are known, read the relevant slice directly with `start_line` and `limit` (usually 60-120 lines). Skip the search if you already know where to look.
+- Otherwise, locate the reported symbol, error or failing test with a scoped `agentgrep` search. Use `paths_only: true` for file discovery or `outline` for a large unfamiliar file.
 - Reuse relevant code already available in the conversation rather than re-reading unchanged ranges unnecessarily; re-read explicitly when you need exact lines or context was truncated or compacted.
 - Expand investigation only when required to understand dependencies, resolve uncertainty, or verify correctness.
 - Skip formal `todo` planning for straightforward localized changes, and load skills only when they materially help the task.
