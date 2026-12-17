@@ -1494,7 +1494,7 @@ impl Registry {
         &self,
         session_id: &str,
         tool_name: &str,
-        output: ToolOutput,
+        mut output: ToolOutput,
         accept_large_output: bool,
     ) -> ToolOutput {
         let compaction_handle =
@@ -1524,6 +1524,7 @@ impl Registry {
             return output;
         }
 
+        let canonical = Self::resolve_tool_name(tool_name);
         // Past the safety threshold there is no room left to spend, so opting in
         // cannot buy anything: returning a slice would push the conversation over
         // the window instead of merely being expensive. Refuse outright, and say
@@ -1539,6 +1540,7 @@ impl Registry {
                 current_tokens / 1000,
                 budget / 1000,
             ));
+            read::clear_delivery_metadata(canonical, &mut output);
             return ToolOutput {
                 output: format!(
                     "⚠️ CONTEXT LIMIT REACHED: cannot return this tool output (~{:.0}k tokens) \
@@ -1575,6 +1577,7 @@ impl Registry {
                 budget / 1000,
                 (current_tokens as f32 / budget as f32) * 100.0,
             ));
+            read::clear_delivery_metadata(canonical, &mut output);
             return ToolOutput {
                 output: Self::oversized_output_refusal(
                     output_tokens,
@@ -1599,7 +1602,20 @@ impl Registry {
             (current_tokens as f32 / budget as f32) * 100.0,
         ));
 
-        // Truncate the output, keeping the beginning (usually most relevant)
+        if canonical == "read"
+            && read::truncate_numbered_output(
+                &mut output,
+                max_chars,
+                "OUTPUT TRUNCATED to fit the context window",
+            )
+        {
+            return output;
+        }
+        // A batch may have been cut in the middle of any subcall. For a
+        // complete text read, only appended feedback is being shortened here.
+        if canonical == "batch" {
+            read::clear_delivery_metadata(canonical, &mut output);
+        }
         // Keep the beginning, which is usually the most relevant part, and leave
         // headroom for the notice itself. `max_chars` is at least 800 here: the
         // exhaustion check above already returned for anything tighter.

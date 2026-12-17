@@ -116,6 +116,76 @@ pub(crate) fn delivered_read_range_from_output(output: &str) -> Option<(usize, u
     first.zip(last)
 }
 
+/// Shrink a text read at a complete line boundary, using the same continuation
+/// and metadata for the parallel budget and the session-wide output guard.
+pub(super) fn truncate_numbered_output(
+    output: &mut ToolOutput,
+    max_bytes: usize,
+    reason: &str,
+) -> bool {
+    let Some(range) = output
+        .metadata
+        .as_mut()
+        .and_then(|meta| meta.get_mut("read_range"))
+        .filter(|range| range.is_object())
+    else {
+        return false;
+    };
+    let style = if range["style"] == "offset" {
+        ReadRangeStyle::OffsetLimit
+    } else {
+        ReadRangeStyle::StartEnd
+    };
+    const FOOTER_RESERVE_BYTES: usize = 200;
+    let cut = max_bytes
+        .saturating_sub(FOOTER_RESERVE_BYTES)
+        .min(output.output.len());
+    let cut = output.output.floor_char_boundary(cut);
+    let kept = &output.output[..cut];
+    let complete = kept.rfind('\n').map_or("", |nl| &kept[..=nl]);
+    let Some((first, last)) = delivered_read_range_from_output(complete) else {
+        // A partial first line must never look like a successful numbered read.
+        let start = range["start_line"].as_u64().unwrap_or(1) as usize;
+        let hint = continuation_hint_for_delivered_end(style, start.saturating_sub(1));
+        output.output = format!(
+            "... [{reason}. No complete lines fit. Retry with {hint} in a separate read.]\n"
+        );
+        clear_delivery_metadata("read", output);
+        return true;
+    };
+    if range["has_more"] == false && range["end_line"] == last {
+        // Only appended feedback was shortened. Keep the original EOF state.
+        return false;
+    }
+    // Even blank source lines carry a number. A blank separator marks the
+    // beginning of the old continuation notice or appended hook feedback.
+    let body = complete
+        .split_once("\n\n")
+        .map_or(complete, |(body, _)| body);
+    let hint = continuation_hint_for_delivered_end(style, last);
+    output.output = format!(
+        "{}\n... more lines available ({reason}; showing lines {first}-{last}; use {hint} to continue)\n",
+        body.trim_end_matches('\n'),
+    );
+    range["end_line"] = json!(last);
+    range["has_more"] = json!(true);
+    range["truncated_by_budget"] = json!(true);
+    true
+}
+
+/// Refused or arbitrarily sliced output can no longer attest to its original
+/// ranges. Leave unrelated metadata (e.g. references) untouched.
+pub(super) fn clear_delivery_metadata(tool_name: &str, output: &mut ToolOutput) {
+    let key = match tool_name {
+        "read" => "read_range",
+        "batch" => "delivered_reads",
+        _ => return,
+    };
+    if let Some(Value::Object(meta)) = &mut output.metadata {
+        meta.remove(key);
+    }
+}
+
 fn normalize_read_range(params: &ReadInput) -> Result<NormalizedReadRange> {
     normalize_read_range_fields(
         params.start_line,

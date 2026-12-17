@@ -1101,6 +1101,81 @@ async fn test_context_guard_returns_truncated_output_when_caller_accepts() {
 }
 
 #[tokio::test]
+async fn context_guard_tracks_only_the_read_lines_that_reach_the_model() {
+    let registry = Registry::empty();
+    *registry.compaction.write().await = CompactionManager::new().with_budget(1_000);
+    let text: String = (11..=310).map(|i| format!("{i:>5}\trow-{i}\n")).collect();
+    let output = ToolOutput::new(text).with_metadata(serde_json::json!({
+        "read_range": {"start_line":11, "end_line":310, "has_more":false, "style":"offset"},
+        "other": true,
+    }));
+    let refused = registry
+        .guard_context_overflow("read", output.clone(), false)
+        .await;
+    assert!(refused.output.contains("OUTPUT WITHHELD"));
+    let meta = refused.metadata.unwrap();
+    assert!(meta.get("read_range").is_none());
+    assert_eq!(meta["other"], true);
+
+    let shorter = registry.guard_context_overflow("read", output, true).await;
+    let (start, end) = read::delivered_read_range_from_output(&shorter.output).unwrap();
+    assert_eq!(start, 11);
+    assert!(end < 310);
+    assert!(shorter.output.contains(&format!("row-{end}\n")));
+    assert!(
+        shorter
+            .output
+            .contains(&format!("use offset={end} to continue"))
+    );
+    let meta = shorter.metadata.unwrap();
+    assert_eq!(meta["read_range"]["end_line"], end);
+    assert_eq!(meta["read_range"]["has_more"], true);
+    assert!(shorter.output.len() <= 1_200);
+}
+
+#[tokio::test]
+async fn context_guard_distinguishes_a_partial_first_line_from_clipped_hook_feedback() {
+    let registry = Registry::empty();
+    *registry.compaction.write().await = CompactionManager::new().with_budget(1_000);
+    let meta = serde_json::json!({
+        "read_range": {"start_line":41, "end_line":41, "has_more":false, "style":"offset"}
+    });
+    let long = "x".repeat(1_500);
+    let first = ToolOutput::new(format!("   41\t{long}\n")).with_metadata(meta.clone());
+    let clipped = registry.guard_context_overflow("read", first, true).await;
+    assert!(clipped.output.contains("offset=40"));
+    assert!(clipped.metadata.unwrap().get("read_range").is_none());
+    assert!(read::delivered_read_range_from_output(&clipped.output).is_none());
+
+    let feedback = ToolOutput::new(format!("   41\tlast\n\n[post_tool_feedback]\n{long}"))
+        .with_metadata(meta.clone());
+    let clipped = registry
+        .guard_context_overflow("read", feedback, true)
+        .await;
+    assert_eq!(clipped.metadata.unwrap(), meta);
+    assert!(clipped.output.starts_with("   41\tlast\n"));
+    assert!(!clipped.output.contains("offset=41"));
+}
+
+#[tokio::test]
+async fn context_guard_drops_unverifiable_batch_ranges_after_clipping() {
+    let registry = Registry::empty();
+    *registry.compaction.write().await = CompactionManager::new().with_budget(1_000);
+    let output = ToolOutput::new("x".repeat(8_000)).with_metadata(serde_json::json!({
+        "delivered_reads": [{"index": 1, "read_range": {"start_line": 1, "end_line": 100}}],
+        "unrelated": 7
+    }));
+    for accept in [false, true] {
+        let guarded = registry
+            .guard_context_overflow("batch", output.clone(), accept)
+            .await;
+        let meta = guarded.metadata.unwrap();
+        assert!(meta.get("delivered_reads").is_none());
+        assert_eq!(meta["unrelated"], 7);
+    }
+}
+
+#[tokio::test]
 async fn test_context_guard_reports_the_real_cost_and_affordable_size() {
     // 200k budget, 40k already used. A 90k-token result is over the 30%
     // single-output ceiling (60k), so it is withheld. The quoted numbers must

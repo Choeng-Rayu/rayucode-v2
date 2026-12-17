@@ -588,7 +588,21 @@ fn truncate_output_to_budget_avoids_false_continuations_on_midline_eof_or_pdf() 
         "mid-line truncation of line 1 must not skip to line 2: {}",
         midline.output
     );
-    assert!(midline.output.contains("truncated to fit parallel output budget"));
+    assert!(
+        midline
+            .output
+            .contains("truncated to fit parallel output budget")
+    );
+    assert!(
+        midline
+            .metadata
+            .as_ref()
+            .unwrap()
+            .get("read_range")
+            .is_none()
+    );
+    assert!(super::super::read::delivered_read_range_from_output(&midline.output).is_none());
+    assert!(midline.output.contains("start_line=1"));
 
     // 2. Complete file (has_more=false) whose appended hook feedback caused truncation
     // must NOT falsely tell the model to read past EOF.
