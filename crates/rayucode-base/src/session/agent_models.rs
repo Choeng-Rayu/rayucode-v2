@@ -166,6 +166,24 @@ impl Session {
         ))
     }
 
+    /// Read the raw saved override for `target` in `session_id` without
+    /// pre-resolving `profile:<name>` references. Prefers the sidecar file
+    /// (including an explicit empty `{}` clear) over `self.agent_model_overrides`.
+    pub fn raw_agent_model_override_for(&self, session_id: &str, target: &str) -> Option<String> {
+        let saved = if session_id == self.id {
+            path(&self.id).ok().and_then(|path| read_saved(&path))
+        } else {
+            path(session_id).ok().and_then(|path| read_saved(&path))
+        };
+        saved
+            .as_ref()
+            .unwrap_or(&self.agent_model_overrides)
+            .get(target)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+
     /// Resolve for a client that mirrors another process's session (the
     /// remote TUI). Overrides come from the daemon's metadata for
     /// `session_id`, falling back to this mirror's synced copy, and profiles
@@ -179,12 +197,8 @@ impl Session {
         if session_id == self.id {
             return self.effective_agent_model(target, global);
         }
-        let saved = path(session_id).ok().and_then(|path| read_saved(&path));
-        let raw = saved
-            .as_ref()
-            .unwrap_or(&self.agent_model_overrides)
-            .get(target)
-            .cloned()
+        let raw = self
+            .raw_agent_model_override_for(session_id, target)
             .or(global)?;
         Some(resolve_profile_reference(
             &effective_agent_profiles_for(session_id),

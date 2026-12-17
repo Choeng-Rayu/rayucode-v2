@@ -136,6 +136,7 @@ pub(super) async fn connection_presence_pong(
         "history_pagination".into(),
         "shared_daemon_v1".into(),
         "multi_product_sessions".into(),
+        "subagent_default_v1".into(),
     ];
     if super::telegram_bridge::is_polling_active_or_spawned() {
         capabilities.push(crate::telegram_remote::DAEMON_CAPABILITY.into());

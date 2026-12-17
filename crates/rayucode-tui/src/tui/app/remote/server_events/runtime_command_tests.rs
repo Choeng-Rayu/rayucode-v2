@@ -209,6 +209,46 @@ fn agents_runtime_result_syncs_daemon_overrides_into_client_mirror() {
         &mut remote,
     ));
     assert_eq!(app.session.agent_model_overrides.len(), 1);
+
+    // `/subagent-model` runtime results sync both canonical `swarm` and legacy `subagent_model`.
+    assert!(handle_server_event(
+        &mut app,
+        ServerEvent::RuntimeCommandResult {
+            id: 9,
+            command: "subagent_model".into(),
+            data: serde_json::json!({
+                "scope": "session",
+                "overrides": {"review": "coder", "swarm": "rayu:worker-b"}
+            }),
+            message: "Subagent model [session] → rayu:worker-b".into(),
+        },
+        &mut remote,
+    ));
+    assert_eq!(
+        app.session
+            .agent_model_overrides
+            .get("swarm")
+            .map(String::as_str),
+        Some("rayu:worker-b")
+    );
+    assert_eq!(app.session.subagent_model.as_deref(), Some("rayu:worker-b"));
+
+    // Clearing via `/subagent-model default` clears both in the client mirror.
+    assert!(handle_server_event(
+        &mut app,
+        ServerEvent::RuntimeCommandResult {
+            id: 10,
+            command: "subagent_model".into(),
+            data: serde_json::json!({
+                "scope": "session",
+                "overrides": {"review": "coder"}
+            }),
+            message: "Subagent model [session] cleared.".into(),
+        },
+        &mut remote,
+    ));
+    assert_eq!(app.session.agent_model_overrides.get("swarm"), None);
+    assert_eq!(app.session.subagent_model, None);
 }
 
 #[test]
@@ -579,4 +619,33 @@ fn transfer_and_subagent_errors_reset_launch_and_status_state() {
     let mut run_state = super::super::RemoteRunState::default();
     super::super::handle_disconnect(&mut app, &mut run_state, None);
     assert!(!app.pending_transfer_request);
+}
+
+#[test]
+fn read_only_subagent_model_result_preserves_legacy_subagent_model_pin() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.session.subagent_model = Some("legacy-pin".into());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let mut remote = RemoteConnection::dummy();
+
+    // A read-only `/subagent-model show` snapshot on a legacy-only session has
+    // empty `overrides: {}` and `model: "legacy-pin"`. The client must keep
+    // `app.session.subagent_model` instead of wiping it to None.
+    assert!(handle_server_event(
+        &mut app,
+        ServerEvent::RuntimeCommandResult {
+            id: 55,
+            command: "subagent_model".into(),
+            data: serde_json::json!({
+                "scope": "session",
+                "model": "legacy-pin",
+                "overrides": {},
+            }),
+            message: "Subagent model: legacy-pin (session pin (legacy))".into(),
+        },
+        &mut remote,
+    ));
+    assert_eq!(app.session.subagent_model.as_deref(), Some("legacy-pin"));
 }

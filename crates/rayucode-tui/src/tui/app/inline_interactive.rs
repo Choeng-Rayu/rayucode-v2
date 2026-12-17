@@ -19,9 +19,15 @@ mod preview;
 mod preview_request;
 use helpers::{
     agent_model_default_summary, agent_model_target_label, agent_model_target_slug,
-    catchup_candidates, catchup_queue_position, model_entry_base_name, model_entry_saved_spec,
-    openrouter_route_model_id, picker_route_model_spec, picker_route_selection,
+    catchup_candidates, catchup_queue_position, format_subagent_decision_short,
+    model_entry_base_name, model_entry_saved_spec, openrouter_route_model_id,
+    picker_route_model_spec, picker_route_selection, resolve_tui_subagent_model_decision,
     save_agent_model_override,
+};
+pub(in crate::tui::app) use helpers::{
+    format_subagent_decision_short as format_tui_subagent_decision_short,
+    format_subagent_decision_status as format_tui_subagent_decision_status,
+    resolve_tui_subagent_model_decision as resolve_tui_subagent_decision,
 };
 
 pub(super) fn subagent_picker_model_spec(entry: &PickerEntry) -> String {
@@ -682,58 +688,6 @@ fn model_picker_route_is_default(
 }
 
 impl App {
-    fn configure_subagent_model_picker(
-        picker: &mut InlineInteractiveState,
-        configured: Option<&str>,
-    ) {
-        picker.entries.retain(|entry| {
-            !matches!(
-                entry.action,
-                PickerAction::SubagentModelChoice { inherit: true }
-            )
-        });
-        for entry in &mut picker.entries {
-            let spec = model_entry_saved_spec(entry);
-            entry.action = PickerAction::SubagentModelChoice { inherit: false };
-            entry.is_current = configured
-                .is_some_and(|saved| saved == spec || saved == model_entry_base_name(entry));
-            entry.is_default = false;
-        }
-        picker.entries.insert(
-            0,
-            PickerEntry {
-                name: "inherit (current active model)".to_string(),
-                options: vec![PickerOption {
-                    provider: "session".to_string(),
-                    api_method: "subagent_model".to_string(),
-                    available: true,
-                    presentation: None,
-                    detail: "use the current active model".to_string(),
-                    estimated_reference_cost_micros: None,
-                    access: None,
-                }],
-                action: PickerAction::SubagentModelChoice { inherit: true },
-                selected_option: 0,
-                is_current: configured.is_none(),
-                is_default: false,
-                is_favorite: false,
-                recommended: false,
-                recommendation_rank: usize::MAX,
-                usage_score: 0,
-                old: false,
-                created_date: None,
-                effort: None,
-            },
-        );
-        picker.filtered = (0..picker.entries.len()).collect();
-        picker.selected = picker
-            .entries
-            .iter()
-            .position(|entry| entry.is_current)
-            .unwrap_or(0);
-        picker.column = 0;
-    }
-
     pub(super) fn remote_model_catalog_snapshot(
         &self,
     ) -> rayucode_provider_core::ModelCatalogSnapshot {
@@ -2238,17 +2192,16 @@ impl App {
         });
 
         if let Some(previous) = previous_picker
-            && let Some(ref mut picker) = self.inline_interactive_state
+            && let Some(mut picker) = self.inline_interactive_state.take()
         {
-            if previous
-                .entries
-                .iter()
-                .any(|entry| matches!(entry.action, PickerAction::SubagentModelChoice { .. }))
-            {
-                Self::configure_subagent_model_picker(
-                    picker,
-                    self.session.subagent_model.as_deref(),
-                );
+            if let Some(target) = previous.entries.iter().find_map(|entry| match entry.action {
+                PickerAction::AgentModelChoice { target, .. } => Some(target),
+                PickerAction::SubagentModelChoice { .. } => {
+                    Some(crate::tui::AgentModelTarget::Swarm)
+                }
+                _ => None,
+            }) {
+                self.configure_agent_model_picker(&mut picker, target);
             }
             // Catalog order can change while the picker is open. Restore the
             // original model and route before filtering on the active option.
@@ -2277,12 +2230,13 @@ impl App {
             picker.filter = previous.filter;
             picker.selected = previous.selected;
             picker.column = previous.column.min(picker.max_navigable_column());
-            Self::apply_inline_interactive_filter(picker);
+            Self::apply_inline_interactive_filter(&mut picker);
             if let Some(index) = selected_entry_index
                 && let Some(row) = picker.filtered.iter().position(|&entry| entry == index)
             {
                 picker.selected = row;
             }
+            self.inline_interactive_state = Some(picker);
         }
 
         if !preserve_input {
@@ -2490,6 +2444,17 @@ impl App {
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> Result<bool> {
+        let is_agent_preview = self
+            .inline_interactive_state
+            .as_ref()
+            .is_some_and(|picker| picker.preview && agent_models_picker_view(picker).is_some());
+        if is_agent_preview
+            && modifiers.contains(KeyModifiers::CONTROL)
+            && key_char_eq_ignore_ascii_case(code, 'g')
+        {
+            self.handle_inline_interactive_key(code, modifiers)?;
+            return Ok(true);
+        }
         let active = self
             .inline_interactive_state
             .as_ref()
@@ -3941,19 +3906,45 @@ impl App {
                                     }
                                 );
                                 if clear_override {
-                                    self.push_display_message(DisplayMessage::system(format!(
-                                        "{} model override cleared. Using default `{}`.",
-                                        label,
+                                    let effective = if target == crate::tui::AgentModelTarget::Swarm {
+                                        resolve_tui_subagent_model_decision(
+                                            self,
+                                            self.agent_models_global_scope,
+                                            false,
+                                        )
+                                        .0
+                                        .map(|d| format_subagent_decision_short(&d))
+                                        .unwrap_or_else(|e| format!("invalid ({e})"))
+                                    } else {
                                         agent_model_default_summary(target, self)
+                                    };
+                                    self.push_display_message(DisplayMessage::system(format!(
+                                        "{} override cleared. Using `{}`.",
+                                        label, effective
                                     )));
-                                    self.set_status_notice(format!("{} model: inherit", label));
+                                    self.set_status_notice(format!("{} → default", label));
                                 } else {
                                     let spec = model_entry_saved_spec(&entry);
-                                    self.push_display_message(DisplayMessage::system(format!(
-                                        "Saved {} model override: `{}`.",
-                                        label, spec
-                                    )));
-                                    self.set_status_notice(format!("{} model → {}", label, spec));
+                                    if target == crate::tui::AgentModelTarget::Swarm {
+                                        let effective = resolve_tui_subagent_model_decision(
+                                            self,
+                                            self.agent_models_global_scope,
+                                            false,
+                                        )
+                                        .0
+                                        .map(|d| format_subagent_decision_short(&d))
+                                        .unwrap_or_else(|e| format!("invalid ({e})"));
+                                        self.push_display_message(DisplayMessage::system(format!(
+                                            "Saved {} choice `{}` → {}.",
+                                            label, spec, effective
+                                        )));
+                                    } else {
+                                        self.push_display_message(DisplayMessage::system(format!(
+                                            "Saved {} model override: `{}`.",
+                                            label, spec
+                                        )));
+                                    }
+                                    self.set_status_notice(format!("{} → {}", label, spec));
                                 }
                             }
                             Err(error) => {

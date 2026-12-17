@@ -1013,6 +1013,7 @@ async fn send_history_with_guard(
         provider_name,
         provider_model,
         subagent_model,
+        agent_model_overrides,
         autoreview_enabled,
         autojudge_enabled,
         available_model_routes,
@@ -1074,6 +1075,7 @@ async fn send_history_with_guard(
             agent_guard.provider_name(),
             agent_guard.provider_model(),
             agent_guard.subagent_model(),
+            agent_guard.session_for_split().current_agent_model_overrides(),
             agent_guard.autoreview_enabled(),
             agent_guard.autojudge_enabled(),
             available_model_routes,
@@ -1178,16 +1180,12 @@ async fn send_history_with_guard(
 
     let build_start = Instant::now();
     let (
-        agent_model_overrides,
         server_has_update,
         reload_recovery,
         applets,
         file_changes,
         build_parts,
     ) = super::run_blocking_io(|| {
-        let t = Instant::now();
-        let overrides = crate::session::Session::read_agent_model_overrides(session_id);
-        let overrides_ms = t.elapsed().as_millis();
         let t = Instant::now();
         let has_update = server_has_newer_binary();
         let update_ms = t.elapsed().as_millis();
@@ -1206,13 +1204,12 @@ async fn send_history_with_guard(
         };
         let file_changes_ms = t.elapsed().as_millis();
         (
-            overrides,
             has_update,
             recovery,
             applets,
             file_changes,
             format!(
-                "overrides={overrides_ms}ms, update_check={update_ms}ms, recovery={recovery_ms}ms, applets={applets_ms}ms, file_changes={file_changes_ms}ms"
+                "update_check={update_ms}ms, recovery={recovery_ms}ms, applets={applets_ms}ms, file_changes={file_changes_ms}ms"
             ),
         )
     });

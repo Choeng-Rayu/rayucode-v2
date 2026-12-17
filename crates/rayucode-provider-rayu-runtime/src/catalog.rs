@@ -474,7 +474,7 @@ pub(crate) struct DiskCatalog {
 }
 
 impl DiskCatalog {
-    fn into_cached(self) -> CachedCatalog {
+    fn into_cached(self, disk_modified_at: Option<SystemTime>) -> CachedCatalog {
         let default_subagent_model =
             parse_default_subagent_model(self.default_subagent_model.as_deref(), &self.models);
         CachedCatalog {
@@ -483,6 +483,7 @@ impl DiskCatalog {
             endpoint: self.source_endpoint,
             credential_scope: self.credential_scope,
             fetched_at: self.cached_at,
+            disk_modified_at,
             default_subagent_model,
             subagent_tiers: self.subagent_tiers,
         }
@@ -496,14 +497,14 @@ fn disk_memo() -> &'static DiskMemo {
     MEMO.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Load the persistent catalog for EXACTLY this endpoint + route + credential
-/// scope, regardless of age (freshness is decided by the caller; stale entries
-/// are still the last-good catalog on failure).
-pub(crate) fn load_disk(
+/// Load the persistent catalog and filesystem mtime for EXACTLY this endpoint
+/// + route + credential scope, regardless of age (freshness is decided by the
+/// caller; stale entries are still the last-good catalog on failure).
+fn load_disk_with_mtime(
     endpoint: &str,
     route: CatalogRoute,
     credential_scope: &str,
-) -> Option<DiskCatalog> {
+) -> Option<(Option<SystemTime>, DiskCatalog)> {
     let path = cache_path(endpoint, route, credential_scope);
     let endpoint = endpoint.trim_end_matches('/');
     let modified_at = std::fs::metadata(&path).ok()?.modified().ok();
@@ -511,7 +512,7 @@ pub(crate) fn load_disk(
         && let Some((memo_modified, cache)) = memo.get(&path)
         && *memo_modified == modified_at
     {
-        return cache.clone();
+        return cache.clone().map(|disk| (modified_at, disk));
     }
     let loaded = std::fs::read_to_string(&path)
         .ok()
@@ -525,7 +526,7 @@ pub(crate) fn load_disk(
     if let Ok(mut memo) = disk_memo().lock() {
         memo.insert(path, (modified_at, loaded.clone()));
     }
-    loaded
+    loaded.map(|disk| (modified_at, disk))
 }
 
 pub(crate) fn save_disk(
@@ -535,7 +536,7 @@ pub(crate) fn save_disk(
     models: &[RayuCatalogModel],
     default_subagent_model: Option<&str>,
     subagent_tiers: &HashMap<String, String>,
-) {
+) -> Option<SystemTime> {
     let path = cache_path(endpoint, route, credential_scope);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -555,12 +556,13 @@ pub(crate) fn save_disk(
         // Owner-only even though the cache holds no credentials.
         let _ = rayucode_base::platform::set_permissions_owner_only(&path);
     }
+    let modified_at = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok());
     if let Ok(mut memo) = disk_memo().lock() {
-        let modified_at = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok());
         memo.insert(path, (modified_at, Some(cache)));
     }
+    modified_at
 }
 
 pub(crate) fn remove_disk(endpoint: &str, route: CatalogRoute, credential_scope: &str) {
@@ -581,6 +583,10 @@ pub(crate) struct CachedCatalog {
     pub endpoint: String,
     pub credential_scope: String,
     pub fetched_at: u64,
+    /// Filesystem modification time of the disk cache snapshot that populated
+    /// this memory entry (when backed by disk). Allows long-lived client
+    /// processes to detect cross-process daemon refreshes with a single `stat()`.
+    pub disk_modified_at: Option<SystemTime>,
     /// Admin-configured `defaultSubagentModel` validated against this catalog
     /// (enabled, tool-capable, usable). `None` when unset, restricted, or on
     /// legacy endpoints.
@@ -727,17 +733,29 @@ impl CatalogCache {
     }
 
     /// Synchronous best-known catalog for `product`: matching memory
-    /// (any age) → disk for the current endpoint+credential (any age) → empty
-    /// list (never hardcoded fake models). Never performs a network fetch.
+    /// (reloaded whenever another process writes a newer disk snapshot for the
+    /// same endpoint+credential) → disk → empty list (never hardcoded fake
+    /// models). Never performs a network fetch.
     pub(crate) fn best_known_for(&self, product: Product) -> CachedCatalog {
         if let Some((route, endpoint, scope)) = current_route_for(product) {
+            let disk = load_disk_with_mtime(&endpoint, route, &scope);
             if let Some(memory) = self.memory_entry(route, &endpoint, &scope)
                 && memory.matches(route, &endpoint, &scope)
             {
+                if let Some((disk_mtime, disk_catalog)) = disk
+                    && (disk_catalog.cached_at > memory.fetched_at
+                        || (disk_catalog.cached_at >= memory.fetched_at
+                            && disk_mtime.is_some()
+                            && disk_mtime != memory.disk_modified_at))
+                {
+                    let cached = disk_catalog.into_cached(disk_mtime);
+                    self.store_memory(cached.clone());
+                    return cached;
+                }
                 return memory;
             }
-            if let Some(disk) = load_disk(&endpoint, route, &scope) {
-                let cached = disk.into_cached();
+            if let Some((disk_mtime, disk_catalog)) = disk {
+                let cached = disk_catalog.into_cached(disk_mtime);
                 self.store_memory(cached.clone());
                 return cached;
             }
@@ -747,6 +765,7 @@ impl CatalogCache {
                 endpoint: endpoint.trim_end_matches('/').to_string(),
                 credential_scope: scope,
                 fetched_at: 0,
+                disk_modified_at: None,
                 default_subagent_model: None,
                 subagent_tiers: HashMap::new(),
             };
@@ -757,6 +776,7 @@ impl CatalogCache {
             endpoint: String::new(),
             credential_scope: String::new(),
             fetched_at: 0,
+            disk_modified_at: None,
             default_subagent_model: None,
             subagent_tiers: HashMap::new(),
         }
@@ -794,10 +814,10 @@ impl CatalogCache {
         {
             return Ok(());
         }
-        if let Some(disk) = load_disk(&endpoint, route, &scope)
+        if let Some((disk_mtime, disk)) = load_disk_with_mtime(&endpoint, route, &scope)
             && now_secs().saturating_sub(disk.cached_at) < CATALOG_TTL_SECS
         {
-            self.store_memory(disk.into_cached());
+            self.store_memory(disk.into_cached(disk_mtime));
             return Ok(());
         }
         self.fetch_and_store(product, route, &endpoint, &scope)
@@ -831,7 +851,7 @@ impl CatalogCache {
         .and_then(|res| res);
         match fetched {
             Ok((models, default_subagent_model, subagent_tiers)) => {
-                save_disk(
+                let disk_modified_at = save_disk(
                     endpoint,
                     route,
                     credential_scope,
@@ -845,6 +865,7 @@ impl CatalogCache {
                     endpoint: endpoint.trim_end_matches('/').to_string(),
                     credential_scope: credential_scope.to_string(),
                     fetched_at: now_secs(),
+                    disk_modified_at,
                     default_subagent_model,
                     subagent_tiers,
                 });

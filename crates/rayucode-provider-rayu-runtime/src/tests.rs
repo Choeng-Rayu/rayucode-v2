@@ -2082,3 +2082,55 @@ async fn default_subagent_model_is_isolated_across_endpoints_auth_changes_and_re
     assert_eq!(server_a.join().unwrap().len(), 1);
     assert_eq!(server_b.join().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn cross_process_disk_refresh_updates_warm_memory_default_subagent_model() {
+    use rayucode_provider_core::HostedDefaultSubagentModel;
+
+    let test = test_env();
+    let (address, server) = spawn_mock(vec![(
+        "200 OK",
+        r#"{"object":"list","data":[{"id":"rayu-worker-b","supportsTools":true},{"id":"rayu-worker-e","supportsTools":true}],"defaultSubagentModel":"rayu-worker-b"}"#
+            .to_string(),
+    )]);
+    test.env.set("RAYU_API_KEY", "rayu_sk_live_cross_proc_key");
+    test.env
+        .set("RAYU_GATEWAY_URL", format!("http://{address}"));
+
+    let provider = RayuProvider::new();
+    provider.prefetch_models().await.unwrap();
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-worker-b".into())
+    );
+
+    // Simulate another process (the shared daemon) refreshing the disk cache
+    // after an admin changes the default from B -> E, with a newer timestamp.
+    let (route, endpoint, scope) =
+        crate::catalog::current_route_for(rayucode_core::product::Product::current())
+            .expect("route");
+    let updated_models = crate::catalog::parse_gateway_models(
+        r#"{"object":"list","data":[{"id":"rayu-worker-b","supportsTools":true},{"id":"rayu-worker-e","supportsTools":true}],"defaultSubagentModel":"rayu-worker-e"}"#,
+    )
+    .unwrap()
+    .models;
+    // Sleep briefly so the filesystem mtime advances even within the same second.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    crate::catalog::save_disk(
+        &endpoint,
+        route,
+        &scope,
+        &updated_models,
+        Some("rayu-worker-e"),
+        &std::collections::HashMap::new(),
+    );
+
+    // A long-lived TUI client reading `hosted_default_subagent_model()` must
+    // immediately see the refreshed disk snapshot without restarting.
+    assert_eq!(
+        provider.hosted_default_subagent_model(),
+        HostedDefaultSubagentModel::Configured("rayu-worker-e".into())
+    );
+
+    assert_eq!(server.join().unwrap().len(), 1);
+}

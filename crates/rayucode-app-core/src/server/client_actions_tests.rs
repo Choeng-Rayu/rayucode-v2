@@ -484,6 +484,53 @@ fn clone_split_session_with_boundary_truncates_by_index_and_id() {
     assert!(clone_split_session_with_boundary(&parent.id, None, None, Some("missing")).is_err());
 }
 
+#[test]
+fn split_and_transfer_copy_current_overrides_and_never_resurrect_cleared_legacy_pin() {
+    let _guard = crate::storage::lock_test_env();
+    let _home = SplitTestHome::new();
+
+    let mut parent = crate::session::Session::create(None, Some("fork-overrides".into()));
+    parent.subagent_model = Some("stale-legacy-pin".into());
+    parent.save().unwrap();
+
+    // Update canonical overrides out-of-band (clearing swarm and setting review),
+    // while keeping an unrefreshed `parent` copy simulating a live turn.
+    let mut editor = crate::session::Session::load(&parent.id).unwrap();
+    editor
+        .set_agent_model_override("review", Some("claude:opus".into()))
+        .unwrap();
+    editor.set_agent_model_override("swarm", None).unwrap();
+
+    // Split from disk reloads current overrides and does not resurrect stale-legacy-pin.
+    let (split_id, _) = clone_split_session_with_boundary(&parent.id, None, None, None).unwrap();
+    let split_child = crate::session::Session::load(&split_id).unwrap();
+    assert_eq!(
+        split_child
+            .agent_model_overrides
+            .get("review")
+            .map(String::as_str),
+        Some("claude:opus")
+    );
+    assert_eq!(split_child.agent_model_overrides.get("swarm"), None);
+    assert_eq!(split_child.subagent_model, None);
+    assert_eq!(split_child.effective_subagent_model(), None);
+
+    // Transfer from the stale in-memory `parent` must STILL consult sidecar/sync
+    // state via `current_agent_model_overrides` + `effective_subagent_model`.
+    let (transfer_id, _) = create_transfer_child_session(&parent.id, &parent, None).unwrap();
+    let transfer_child = crate::session::Session::load(&transfer_id).unwrap();
+    assert_eq!(
+        transfer_child
+            .agent_model_overrides
+            .get("review")
+            .map(String::as_str),
+        Some("claude:opus")
+    );
+    assert_eq!(transfer_child.agent_model_overrides.get("swarm"), None);
+    assert_eq!(transfer_child.subagent_model, None);
+    assert_eq!(transfer_child.effective_subagent_model(), None);
+}
+
 #[tokio::test]
 async fn enabling_swarm_does_not_auto_elect_coordinator() {
     let provider: Arc<dyn Provider> = Arc::new(MockProvider);

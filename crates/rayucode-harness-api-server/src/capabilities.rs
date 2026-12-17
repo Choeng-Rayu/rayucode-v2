@@ -206,6 +206,16 @@ fn curated_commands() -> Vec<CommandDescriptor> {
             },
         },
         CommandDescriptor {
+            name: "agent".into(),
+            description: "Configure agent models, optional profiles, and worker defaults".into(),
+            category: CommandCategory::Runtime,
+            arg_hint: Some("[global] [role|profile ...]".into()),
+            requires_session: false,
+            dispatch: CommandDispatch::RuntimeCommand {
+                command: "agents".into(),
+            },
+        },
+        CommandDescriptor {
             name: "agents".into(),
             description: "Inspect or configure agent profiles and worker defaults".into(),
             category: CommandCategory::Runtime,
@@ -237,7 +247,7 @@ fn curated_commands() -> Vec<CommandDescriptor> {
         },
         CommandDescriptor {
             name: "subagent-model".into(),
-            description: "Inspect or set the default subagent/swarm model".into(),
+            description: "Pick, inspect, or set the subagent worker model".into(),
             category: CommandCategory::Model,
             arg_hint: Some("[global] [show|inherit|default|<model>]".into()),
             requires_session: false,

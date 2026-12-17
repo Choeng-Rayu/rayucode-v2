@@ -2158,46 +2158,16 @@ pub(super) async fn run_swarm_task(
         .apply_to_allowed_set(&mut allowed);
 
     let mut worker = Agent::new_with_session(provider, registry, session, Some(allowed));
-    if let Some(model) = decision.model.as_deref()
-        && let Some(model_request) = decision.switch_request()
-    {
-        let switch_error = worker.set_model(&model_request).err();
-        let resolved = worker.provider_model();
-        let allow_fallback = !decision.is_explicit_user_pin() && !decision.is_rayu_route();
-        let matches_model = {
-            let norm = |s: &str| {
-                let s = s.trim().to_ascii_lowercase();
-                let bare = s.rsplit('/').next().unwrap_or(&s);
-                let bare = bare.split(':').next_back().unwrap_or(bare);
-                bare.split('[').next().unwrap_or(bare).trim().to_string()
-            };
-            let r = norm(&resolved);
-            let m = norm(model);
-            r.is_empty() || m.is_empty() || r.starts_with(&m) || m.starts_with(&r)
-        };
-        let route_violated = !allow_fallback
-            && switch_error.is_some()
-            && ((decision.is_rayu_route()
-                && !super::comm_session::provider_is_rayu_hosted(
-                    worker.provider_handle().as_ref(),
-                ))
-                || crate::provider::explicit_model_provider_prefix(&model_request).is_some_and(
-                    |(_, prefix, _)| {
-                        rayucode_provider_core::AuthRoute::parse_explicit_credential_prefix(prefix)
-                            .is_some()
-                    },
-                ));
-        if !matches_model || route_violated {
-            let detail = switch_error
-                .map(|e| format!(": {e}"))
-                .unwrap_or_else(|| " (the switch reported success)".to_string());
-            anyhow::bail!(
-                "Cannot run swarm task on model '{model}' (request '{model_request}'){detail}. \
-                 Refusing to silently switch models, providers, or billing routes (active route would run '{resolved}' on '{}'). \
-                 Update `/subagent-model` or `/agent` to choose an accessible route.",
-                worker.provider_handle().display_name(),
-            );
-        }
+    if let Some(model) = decision.model.as_deref() {
+        let allow_stale_credential_fallback = !decision.is_explicit_user_pin()
+            && decision.source != super::comm_session::SubagentModelSource::RayuAdminDefault;
+        super::headless::apply_and_verify_worker_model_switch(
+            &mut worker,
+            model,
+            decision.provider_key.as_deref(),
+            decision.route_api_method.as_deref(),
+            allow_stale_credential_fallback,
+        )?;
     }
     if let Some(effort) = decision
         .effort

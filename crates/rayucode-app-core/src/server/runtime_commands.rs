@@ -2455,7 +2455,10 @@ pub(super) async fn execute_global_for(
                 && matches!(first.as_str(), "profile" | "profiles")
             {
                 let message = crate::agent_profiles::run_global(rest)?;
-                return Ok((global_agents_snapshot_json(provider_template), message));
+                return Ok((
+                    global_agents_snapshot_json(provider_template, client_product),
+                    message,
+                ));
             }
             match effective_args {
                 [] => {}
@@ -2467,7 +2470,7 @@ pub(super) async fn execute_global_for(
                 [target, model] => {
                     let next = normalize_agent_model_arg(model);
                     crate::config::Config::set_agent_model_default(target, next.as_deref())?;
-                    let snapshot = global_agents_snapshot_json(provider_template);
+                    let snapshot = global_agents_snapshot_json(provider_template, client_product);
                     let message = format!(
                         "{target} agent model [global] → {}",
                         next.as_deref().unwrap_or("default")
@@ -2478,7 +2481,7 @@ pub(super) async fn execute_global_for(
                     "Usage: /agents [global] [swarm|review|judge|memory|ambient] [model|inherit|default]."
                 ),
             }
-            let data = global_agents_snapshot_json(provider_template);
+            let data = global_agents_snapshot_json(provider_template, client_product);
             let message = serde_json::to_string_pretty(&data)?;
             Ok((data, message))
         }
@@ -2496,7 +2499,7 @@ pub(super) async fn execute_global_for(
                 }
                 _ => bail!("Usage: /subagent-model [global] [show|inherit|default|model]"),
             }
-            let data = global_subagent_model_snapshot_json(provider_template);
+            let data = global_subagent_model_snapshot_json(provider_template, client_product);
             let message = format_subagent_model_snapshot_message(&data);
             Ok((data, message))
         }
@@ -3183,6 +3186,43 @@ pub(super) fn execute_subagent_model_lock_free(
     Ok((data, message))
 }
 
+/// Whether an `Agents` or `SubagentModel` runtime command invocation mutates
+/// saved overrides or profiles (as opposed to read-only inspection).
+///
+/// Read-only commands must not broadcast `AgentModelsChanged` with an empty
+/// sidecar map, which would clear legacy-only `Session.subagent_model` on
+/// attached clients.
+pub(super) fn command_mutates_agent_models(command: RuntimeCommand, args: &[String]) -> bool {
+    match command {
+        RuntimeCommand::Agents => {
+            let effective_args = match args.split_first() {
+                Some((scope, rest)) if matches!(scope.as_str(), "global" | "default") => rest,
+                _ => args,
+            };
+            if let Some((first, rest)) = effective_args.split_first()
+                && matches!(first.as_str(), "profile" | "profiles")
+            {
+                return !matches!(
+                    rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+                    None | Some("list" | "ls" | "show" | "status")
+                );
+            }
+            effective_args.len() == 2
+        }
+        RuntimeCommand::SubagentModel => {
+            let effective_args = match args.split_first() {
+                Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => rest,
+                _ => args,
+            };
+            matches!(
+                effective_args,
+                [model] if !matches!(model.to_ascii_lowercase().as_str(), "status" | "show")
+            )
+        }
+        _ => false,
+    }
+}
+
 fn format_subagent_model_snapshot_message(data: &Value) -> String {
     let effective = data["effective_model"]
         .as_str()
@@ -3191,7 +3231,21 @@ fn format_subagent_model_snapshot_message(data: &Value) -> String {
     let source = data["source_label"]
         .as_str()
         .unwrap_or("inherit main model");
-    let mut msg = format!("Subagent model: {effective} ({source})");
+    let mut msg = if data["scope"].as_str() == Some("global")
+        && matches!(
+            data["source"].as_str(),
+            Some("session_override" | "legacy_session_pin")
+        ) {
+        let global_saved = data["configured_default"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("default");
+        format!(
+            "Global subagent model: {global_saved}. Active in this session: {effective} ({source})."
+        )
+    } else {
+        format!("Subagent model: {effective} ({source})")
+    };
     if let Some(conflict) = data.get("legacy_conflict").filter(|v| !v.is_null())
         && let (Some(canonical), Some(legacy)) = (
             conflict["canonical"].as_str(),
@@ -3399,37 +3453,54 @@ fn session_agents_snapshot_lock_free(
     })
 }
 
+fn provider_for_product(
+    provider_template: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
+) -> Arc<dyn crate::provider::Provider> {
+    if provider_template.client_product() == client_product {
+        Arc::clone(provider_template)
+    } else {
+        let forked = provider_template.fork();
+        forked.set_client_product(client_product);
+        forked
+    }
+}
+
 fn global_subagent_model_snapshot_json(
     provider_template: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
 ) -> Value {
     let config = crate::config::Config::load();
-    let client_product = provider_template.client_product();
+    let provider = provider_for_product(provider_template, client_product);
     let global_profiles = config.agents.profiles.clone();
     let decision = super::comm_session::resolve_global_subagent_model_decision(
-        provider_template.as_ref(),
+        provider.as_ref(),
         client_product,
     );
     let rayu_default = super::comm_session::hosted_default_subagent_model_for_provider(
-        provider_template.as_ref(),
+        provider.as_ref(),
         client_product,
     );
     build_subagent_model_payload(
         config.agents.swarm_model.clone(),
         config.agents.swarm_model,
-        provider_template.model(),
+        provider.model(),
         json!({}),
         annotated_profiles_json(&global_profiles, &[]),
-        provider_template.available_models_for_switching(),
-        provider_template.model_routes(),
+        provider.available_models_for_switching(),
+        provider.model_routes(),
         true,
         decision,
         rayu_default,
     )
 }
 
-fn global_agents_snapshot_json(provider_template: &Arc<dyn crate::provider::Provider>) -> Value {
+fn global_agents_snapshot_json(
+    provider_template: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
+) -> Value {
     let config = crate::config::Config::load();
-    let client_product = provider_template.client_product();
+    let provider = provider_for_product(provider_template, client_product);
     let global_profiles = config.agents.profiles.clone();
     let annotated_profiles = annotated_profiles_json(&global_profiles, &[]);
     let defaults = json!({
@@ -3444,11 +3515,11 @@ fn global_agents_snapshot_json(provider_template: &Arc<dyn crate::provider::Prov
             .map(|value| crate::session::resolve_profile_reference(&global_profiles, value))
     };
     let decision = super::comm_session::resolve_global_subagent_model_decision(
-        provider_template.as_ref(),
+        provider.as_ref(),
         client_product,
     );
     let rayu_default = super::comm_session::hosted_default_subagent_model_for_provider(
-        provider_template.as_ref(),
+        provider.as_ref(),
         client_product,
     );
     let effective_swarm = decision
@@ -3476,13 +3547,13 @@ fn global_agents_snapshot_json(provider_template: &Arc<dyn crate::provider::Prov
         "subagent_decision": subagent_decision,
         "rayu_default_subagent_model": rayu_default.configured_model(),
         "legacy_conflict": Value::Null,
-        "inherit_model": provider_template.model(),
+        "inherit_model": provider.model(),
         "profiles": annotated_profiles,
         "global_profiles": global_profiles,
         "session_profiles": Vec::<Value>::new(),
         "swarm_allowlist": config.agents.swarm_model_allowlist,
-        "models": provider_template.available_models_for_switching(),
-        "routes": provider_template.model_routes(),
+        "models": provider.available_models_for_switching(),
+        "routes": provider.model_routes(),
         "config_path": crate::config::Config::path().map(|p| p.display().to_string()),
     })
 }
@@ -4407,7 +4478,10 @@ mod tests {
 
         // Regression: global agents snapshot resolves profile references in `effective` and includes `routes`.
         let _ = crate::config::Config::set_agent_model_default("review", Some("architect"));
-        let global_snap = global_agents_snapshot_json(&agent.provider_handle());
+        let global_snap = global_agents_snapshot_json(
+            &agent.provider_handle(),
+            rayucode_core::product::Product::Cli,
+        );
         assert_eq!(global_snap["effective"]["review"], "rayu:claude-opus-4-5");
         assert!(global_snap.get("routes").is_some());
 
@@ -4761,6 +4835,180 @@ mod tests {
         assert_eq!(reloaded.subagent_model, None);
         assert_eq!(reloaded.agent_model_overrides.get("swarm"), None);
         assert_eq!(reloaded.effective_subagent_model(), None);
+
+        if let Some(previous) = previous {
+            crate::env::set_var("RAYU_HOME", previous);
+        } else {
+            crate::env::remove_var("RAYU_HOME");
+        }
+        crate::config::Config::invalidate_cache();
+    }
+
+    #[test]
+    fn command_mutates_agent_models_distinguishes_reads_from_writes() {
+        assert!(!command_mutates_agent_models(RuntimeCommand::Agents, &[]));
+        assert!(!command_mutates_agent_models(
+            RuntimeCommand::Agents,
+            &["show".into()]
+        ));
+        assert!(!command_mutates_agent_models(
+            RuntimeCommand::Agents,
+            &["global".into(), "status".into()]
+        ));
+        assert!(!command_mutates_agent_models(
+            RuntimeCommand::Agents,
+            &["profile".into(), "list".into()]
+        ));
+        assert!(command_mutates_agent_models(
+            RuntimeCommand::Agents,
+            &["swarm".into(), "rayu:worker-b".into()]
+        ));
+        assert!(command_mutates_agent_models(
+            RuntimeCommand::Agents,
+            &["global".into(), "swarm".into(), "default".into()]
+        ));
+        assert!(command_mutates_agent_models(
+            RuntimeCommand::Agents,
+            &[
+                "profile".into(),
+                "add".into(),
+                "coder".into(),
+                "rayu:worker-b".into()
+            ]
+        ));
+
+        assert!(!command_mutates_agent_models(
+            RuntimeCommand::SubagentModel,
+            &[]
+        ));
+        assert!(!command_mutates_agent_models(
+            RuntimeCommand::SubagentModel,
+            &["show".into()]
+        ));
+        assert!(!command_mutates_agent_models(
+            RuntimeCommand::SubagentModel,
+            &["global".into(), "status".into()]
+        ));
+        assert!(command_mutates_agent_models(
+            RuntimeCommand::SubagentModel,
+            &["rayu:worker-b".into()]
+        ));
+        assert!(command_mutates_agent_models(
+            RuntimeCommand::SubagentModel,
+            &["global".into(), "default".into()]
+        ));
+    }
+
+    struct ProductScopedRayuTestProvider {
+        product: std::sync::Mutex<rayucode_core::product::Product>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for ProductScopedRayuTestProvider {
+        async fn complete(
+            &self,
+            _messages: &[crate::message::Message],
+            _tools: &[crate::message::ToolDefinition],
+            _system: &str,
+            _resume_session_id: Option<&str>,
+        ) -> anyhow::Result<crate::provider::EventStream> {
+            anyhow::bail!("unused")
+        }
+        fn name(&self) -> &str {
+            "rayu"
+        }
+        fn display_name(&self) -> String {
+            "Rayu".to_string()
+        }
+        fn model(&self) -> String {
+            "main-a".to_string()
+        }
+        fn client_product(&self) -> rayucode_core::product::Product {
+            *self.product.lock().unwrap()
+        }
+        fn set_client_product(&self, product: rayucode_core::product::Product) {
+            *self.product.lock().unwrap() = product;
+        }
+        fn hosted_default_subagent_model_for(
+            &self,
+            product: rayucode_core::product::Product,
+        ) -> rayucode_provider_core::HostedDefaultSubagentModel {
+            match product {
+                rayucode_core::product::Product::Cli => {
+                    rayucode_provider_core::HostedDefaultSubagentModel::Configured(
+                        "cli-worker".into(),
+                    )
+                }
+                rayucode_core::product::Product::Desktop => {
+                    rayucode_provider_core::HostedDefaultSubagentModel::Configured(
+                        "desktop-worker".into(),
+                    )
+                }
+                rayucode_core::product::Product::Vscode => {
+                    rayucode_provider_core::HostedDefaultSubagentModel::Unset
+                }
+            }
+        }
+        fn fork(&self) -> Arc<dyn crate::provider::Provider> {
+            Arc::new(Self {
+                product: std::sync::Mutex::new(self.client_product()),
+            })
+        }
+    }
+
+    #[test]
+    fn global_snapshots_respect_calling_client_product_and_format_global_with_session_override() {
+        let _guard = crate::storage::lock_test_env();
+        let home = tempfile::TempDir::new().unwrap();
+        let previous = std::env::var_os("RAYU_HOME");
+        crate::env::set_var("RAYU_HOME", home.path());
+        crate::config::Config::invalidate_cache();
+
+        let cli_template: Arc<dyn crate::provider::Provider> =
+            Arc::new(ProductScopedRayuTestProvider {
+                product: std::sync::Mutex::new(rayucode_core::product::Product::Cli),
+            });
+
+        // Desktop calling sessionless `/subagent-model` or `/agents` on a CLI-initialized
+        // shared daemon must observe Desktop's Rayu default, not CLI's.
+        let desktop_sub = global_subagent_model_snapshot_json(
+            &cli_template,
+            rayucode_core::product::Product::Desktop,
+        );
+        assert_eq!(desktop_sub["rayu_default_subagent_model"], "desktop-worker");
+        assert_eq!(desktop_sub["decision"]["model"], "desktop-worker");
+
+        let desktop_agents = global_agents_snapshot_json(
+            &cli_template,
+            rayucode_core::product::Product::Desktop,
+        );
+        assert_eq!(
+            desktop_agents["rayu_default_subagent_model"],
+            "desktop-worker"
+        );
+        assert_eq!(
+            desktop_agents["subagent_decision"]["model"],
+            "desktop-worker"
+        );
+
+        let vscode_sub = global_subagent_model_snapshot_json(
+            &cli_template,
+            rayucode_core::product::Product::Vscode,
+        );
+        assert!(vscode_sub["rayu_default_subagent_model"].is_null());
+        assert_eq!(vscode_sub["decision"]["source"], "inherit_parent");
+
+        // When updating global scope while a session override exists, the summary
+        // reports both the global save and the active session override.
+        let msg = format_subagent_model_snapshot_message(&json!({
+            "scope": "global",
+            "configured_default": "rayu:global-c",
+            "effective_model": "rayu:session-d",
+            "source": "session_override",
+            "source_label": "session override",
+        }));
+        assert!(msg.contains("Global subagent model: rayu:global-c"), "{msg}");
+        assert!(msg.contains("Active in this session: rayu:session-d"), "{msg}");
 
         if let Some(previous) = previous {
             crate::env::set_var("RAYU_HOME", previous);

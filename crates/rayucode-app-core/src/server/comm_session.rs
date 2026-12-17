@@ -716,7 +716,7 @@ async fn spawn_swarm_agent_with_policy(
     let spawn_route_api_method = decision.route_api_method.clone();
     let spawn_effort = decision.effort.clone();
     let allow_stale_credential_fallback =
-        !decision.is_explicit_user_pin() && !decision.is_rayu_route();
+        !decision.is_explicit_user_pin() && decision.source != SubagentModelSource::RayuAdminDefault;
     crate::logging::info(&format!(
         "Swarm spawn model resolution: source={:?} fallback={:?} profile={:?} requested_model={:?} requested_effort={:?} configured_swarm_effort={:?} coordinator_model={:?} coordinator_provider_key={:?} coordinator_route={:?} product={} rayu={} -> spawn_model={:?} spawn_provider_key={:?} spawn_route={:?} spawn_effort={:?}",
         decision.source,
@@ -1509,7 +1509,8 @@ pub(super) async fn handle_comm_list_models(
         } else {
             decision
                 .model
-                .map(|model| format!("{model} ({})", decision.source.label()))
+                .as_deref()
+                .map(|model| format!("{model} ({})", decision.source_summary()))
         }
     });
 

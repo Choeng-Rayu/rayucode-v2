@@ -608,13 +608,6 @@ pub(super) fn poke_status_message(app: &App) -> String {
     message
 }
 
-pub(super) fn current_subagent_model_summary(app: &App) -> String {
-    match app.session.subagent_model.as_deref() {
-        Some(model) => format!("fixed {}", model),
-        None => format!("inherit current ({})", app.provider.model()),
-    }
-}
-
 fn derive_subagent_description(prompt: &str) -> String {
     let words: Vec<&str> = prompt.split_whitespace().take(4).collect();
     if words.is_empty() {
@@ -814,7 +807,10 @@ fn launch_manual_subagent(app: &mut App, spec: ManualSubagentSpec) {
 }
 
 fn handle_subagent_model_command(app: &mut App, trimmed: &str) -> bool {
-    if !trimmed.starts_with("/subagent-model") {
+    let Some(rest) = trimmed.strip_prefix("/subagent-model") else {
+        return false;
+    };
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return false;
     }
 
@@ -825,37 +821,79 @@ fn handle_subagent_model_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
-    let rest = trimmed
-        .strip_prefix("/subagent-model")
-        .unwrap_or_default()
-        .trim();
+    let rest = rest.trim();
+    let (global, rest) = match rest.split_once(char::is_whitespace) {
+        Some((scope, tail)) if scope.eq_ignore_ascii_case("global") => (true, tail.trim()),
+        _ if rest.eq_ignore_ascii_case("global") => (true, ""),
+        _ => (false, rest),
+    };
 
-    if rest.is_empty() || matches!(rest, "show" | "status") {
-        app.push_display_message(DisplayMessage::system(format!(
-            "Subagent model for this session: {}\n\nUse /subagent-model <name> to pin a model, or /subagent-model inherit to use the current model.",
-            current_subagent_model_summary(app)
-        )));
+    if rest.is_empty() {
+        app.agent_models_global_scope = global;
+        app.open_agent_model_picker(crate::tui::AgentModelTarget::Swarm);
         return true;
     }
 
-    if matches!(rest, "inherit" | "reset" | "clear") {
-        app.session.subagent_model = None;
-        let _ = app.session.save();
-        app.push_display_message(DisplayMessage::system(format!(
-            "Subagent model reset to inherit the current model ({}).",
-            app.provider.model()
-        )));
-        app.set_status_notice("Subagent model: inherit");
+    if rest.eq_ignore_ascii_case("show") || rest.eq_ignore_ascii_case("status") {
+        app.push_display_message(DisplayMessage::system(
+            super::inline_interactive::format_tui_subagent_decision_status(app, global),
+        ));
         return true;
     }
 
-    app.session.subagent_model = Some(rest.to_string());
-    let _ = app.session.save();
-    app.push_display_message(DisplayMessage::system(format!(
-        "Subagent model pinned to {} for this session.",
-        rest
-    )));
-    app.set_status_notice(format!("Subagent model → {}", rest));
+    let next = if crate::server::is_clear_default_sentinel(rest) {
+        None
+    } else if crate::server::is_inherit_sentinel(rest) {
+        Some("inherit".to_string())
+    } else {
+        Some(rest.to_string())
+    };
+
+    let result = if global {
+        crate::config::Config::set_agent_model_default("swarm", next.as_deref())
+    } else {
+        app.session
+            .set_agent_model_override("swarm", next.clone())
+            .and_then(|()| app.session.save_prepared())
+    };
+
+    let scope_label = if global { "global" } else { "session" };
+    match result {
+        Ok(()) => {
+            let effective = super::inline_interactive::resolve_tui_subagent_decision(
+                app, global, false,
+            )
+            .0
+            .map(|d| super::inline_interactive::format_tui_subagent_decision_short(&d))
+            .unwrap_or_else(|e| format!("invalid ({e})"));
+            match next.as_deref() {
+                None => {
+                    app.push_display_message(DisplayMessage::system(format!(
+                        "Subagent model [{scope_label}] cleared. Now using `{effective}`."
+                    )));
+                    app.set_status_notice("Subagent model → default");
+                }
+                Some("inherit") => {
+                    app.push_display_message(DisplayMessage::system(format!(
+                        "Subagent model [{scope_label}] set to inherit main model (`{effective}`)."
+                    )));
+                    app.set_status_notice("Subagent model → inherit");
+                }
+                Some(model) => {
+                    app.push_display_message(DisplayMessage::system(format!(
+                        "Subagent model [{scope_label}] pinned to `{model}` → {effective}."
+                    )));
+                    app.set_status_notice(format!("Subagent model → {model}"));
+                }
+            }
+        }
+        Err(error) => {
+            app.push_display_message(DisplayMessage::error(format!(
+                "Failed to update subagent model [{scope_label}]: {error}"
+            )));
+            app.set_status_notice("Subagent model save failed");
+        }
+    }
     true
 }
 
@@ -3087,9 +3125,8 @@ pub(super) fn handle_latex_command(app: &mut App, trimmed: &str) -> bool {
 
 fn parse_agents_target(raw: &str) -> Option<crate::tui::AgentModelTarget> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "swarm" | "agent" | "agents" | "subagent" | "subagents" => {
-            Some(crate::tui::AgentModelTarget::Swarm)
-        }
+        "swarm" | "agent" | "agents" | "subagent" | "subagents" | "subagent-model"
+        | "subagent_model" | "worker" | "workers" => Some(crate::tui::AgentModelTarget::Swarm),
         "review" | "reviewer" | "code-review" | "codereview" => {
             Some(crate::tui::AgentModelTarget::Review)
         }
@@ -3369,14 +3406,24 @@ fn resume_terminal_after_editor() {
 #[path = "commands/interactive_editor_tests.rs"]
 mod interactive_editor_tests;
 
-/// `/agents [global] profile ...` and `/agents [global] <target> <model>` need
-/// the daemon's real session in remote mode. Returns runtime-command args for
-/// those forms; the picker forms stay local.
-pub(super) fn agents_runtime_args(trimmed: &str) -> Option<Vec<String>> {
-    let rest = trimmed.strip_prefix("/agents")?;
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
+/// Strip `/agents` or its singular alias `/agent`, requiring end-of-input or
+/// whitespace immediately after the command token.
+fn strip_agents_command_prefix(trimmed: &str) -> Option<&str> {
+    for prefix in ["/agents", "/agent"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return Some(rest);
+        }
     }
+    None
+}
+
+/// `/agent [global] profile ...` and `/agent [global] <target> <model>` (plus
+/// `/agents` alias) need the daemon's real session in remote mode. Returns
+/// runtime-command args for those forms; the picker forms stay local.
+pub(super) fn agents_runtime_args(trimmed: &str) -> Option<Vec<String>> {
+    let rest = strip_agents_command_prefix(trimmed)?;
     let words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
     let body = match words.first().map(String::as_str) {
         Some("global" | "default") => &words[1..],
@@ -3414,11 +3461,11 @@ fn agent_target_slug(target: crate::tui::AgentModelTarget) -> &'static str {
 }
 
 pub(super) fn handle_agents_command(app: &mut App, trimmed: &str) -> bool {
-    if !trimmed.starts_with("/agents") {
+    let Some(rest) = strip_agents_command_prefix(trimmed) else {
         return false;
-    }
+    };
 
-    let rest = trimmed.strip_prefix("/agents").unwrap_or_default().trim();
+    let rest = rest.trim();
     let (global, rest) = match rest.split_once(' ') {
         Some(("global" | "default", tail)) => (true, tail.trim()),
         _ if matches!(rest, "global" | "default") => (true, ""),
@@ -3441,12 +3488,18 @@ pub(super) fn handle_agents_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
-    // `/agents [global] <target> <model|profile|inherit|default>` sets directly.
+    // `/agent [global] <target> <model|profile|inherit|default>` sets directly.
     if let [target, model] = words.as_slice()
         && let Some(target) = parse_agents_target(target)
     {
         let slug = agent_target_slug(target);
-        let value = (model != "default").then(|| model.clone());
+        let value = (!crate::server::is_clear_default_sentinel(model)).then(|| {
+            if crate::server::is_inherit_sentinel(model) {
+                "inherit".to_string()
+            } else {
+                model.clone()
+            }
+        });
         let result = if global {
             crate::config::Config::set_agent_model_default(slug, value.as_deref())
         } else {
@@ -3467,7 +3520,7 @@ pub(super) fn handle_agents_command(app: &mut App, trimmed: &str) -> bool {
 
     let Some(target) = parse_agents_target(rest) else {
         app.push_display_message(DisplayMessage::error(
-            "Usage: /agents [default|global] [swarm|review|judge|memory|ambient] [model|profile|inherit|default] | /agents [global] profile ...".to_string(),
+            "Usage: /agent [default|global] [swarm|review|judge|memory|ambient] [model|profile|inherit|default] | /agent [global] profile ...".to_string(),
         ));
         return true;
     };

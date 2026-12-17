@@ -1,5 +1,5 @@
 use crate::tui::app::App;
-use crate::tui::{InlineInteractiveState, PickerKind};
+use crate::tui::{InlineInteractiveState, PickerAction, PickerKind};
 
 pub(super) enum InlinePickerPreviewRequest {
     Model { filter: String },
@@ -31,6 +31,25 @@ impl InlinePickerPreviewRequest {
     }
 
     pub(super) fn matches_picker(&self, _app: &App, picker: &InlineInteractiveState) -> bool {
-        picker.preview && picker.kind == self.kind()
+        if !picker.preview || picker.kind != self.kind() {
+            return false;
+        }
+
+        match self {
+            Self::Model { .. } => picker
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.action, PickerAction::Model)),
+            Self::SubagentModel { .. } => picker.entries.iter().any(|entry| {
+                matches!(
+                    entry.action,
+                    PickerAction::AgentModelChoice {
+                        target: crate::tui::AgentModelTarget::Swarm,
+                        ..
+                    }
+                )
+            }),
+            Self::Login { .. } => true,
+        }
     }
 }

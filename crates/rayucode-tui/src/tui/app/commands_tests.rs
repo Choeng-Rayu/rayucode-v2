@@ -22,7 +22,23 @@ fn agents_profile_and_target_set_route_to_daemon_but_picker_stays_local() {
         args("/agents global swarm coder").as_deref(),
         Some("global swarm coder")
     );
+    assert_eq!(
+        args("/agent profile add coder claude:x Code edits").as_deref(),
+        Some("profile add coder claude:x Code edits")
+    );
+    assert_eq!(
+        args("/agent global swarm default").as_deref(),
+        Some("global swarm default")
+    );
+    assert_eq!(
+        args("/agent subagent-model inherit").as_deref(),
+        Some("swarm inherit")
+    );
     for local in [
+        "/agent",
+        "/agent global",
+        "/agent swarm",
+        "/agentx profile",
         "/agents",
         "/agents global",
         "/agents review",

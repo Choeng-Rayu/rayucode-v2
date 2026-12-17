@@ -82,7 +82,10 @@ pub const API_VERSION_MAJOR: u32 = 1;
 ///   capabilities; optional `Hello.product`, `SessionInfo.active_products`,
 ///   `ApiEvent::PeerUserMessage`, `ApiRequest::UpgradeRuntime`, and
 ///   `ApiEvent::UpgradeRuntimeResult`.
-pub const API_VERSION_MINOR: u32 = 21;
+/// - 22: `subagent_default_v1` capability; unified single subagent default
+///   decision metadata (`decision`/`subagent_decision`/`legacy_conflict`) on
+///   existing `agents`/`subagent_model` runtime commands and `/agent` alias.
+pub const API_VERSION_MINOR: u32 = 22;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

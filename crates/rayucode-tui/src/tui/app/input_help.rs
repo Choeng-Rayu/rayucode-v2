@@ -42,8 +42,8 @@ impl App {
             "refresh-model-list" => {
                 "/refresh-model-list\nForce-refresh provider model catalogs, update /model, and persist the refreshed cache."
             }
-            "agents" => {
-                "/agents\nConfigure agent models for this session only, preserved on resume.\n\n/agents <swarm|review|judge|memory|ambient>\nChoose a session override. Use global default clears it, while inherit bypasses a global pin.\n\n/agents default [role] (or /agents global [role])\nEdit saved global defaults for all sessions without a session override. Ambient session choices apply to scheduled workers spawned from this session, not the daemon's independent ambient loop."
+            "agent" | "agents" => {
+                "/agent (alias: /agents)\nConfigure agent models, optional profiles, and delegation settings for this session, preserved on resume.\n\n/agent <swarm|review|judge|memory|ambient>\nChoose a session override. Subagent Model opens the same picker as /subagent-model. Use default clears the override, while inherit always inherits the main model.\n\n/agent global [role] (or /agent default [role])\nEdit saved global defaults for all sessions without a session override. Ambient session choices apply to scheduled workers spawned from this session, not the daemon's independent ambient loop."
             }
             "swarm-prompt" => {
                 "/swarm-prompt\nOpen the active swarm routing prompt in $VISUAL or $EDITOR.\n\nRayu uses a nonblank project override at ./.rayu/swarm-prompt.md when present, then ~/.rayu/swarm-prompt.md, then the built-in default. If no editable override exists, this command creates the global file from the built-in default. Restart or reload Rayu after editing because running agent tool registries cache the prompt."
@@ -115,7 +115,7 @@ impl App {
                 "/back\nReturn to the previous session (also Alt+B).\n\nWorks after switching sessions from the Project Activity Dashboard (Enter / a) or via Catch Up (/catchup next or the Catch Up picker)."
             }
             "subagent-model" => {
-                "/subagent-model\nShow the current subagent model policy for this session.\n\n/subagent-model <name>\nPin a fixed model for future subagents in this session.\n\n/subagent-model inherit\nReset to using the current active model."
+                "/subagent-model\nOpen the quick subagent model picker showing the effective model and its source (shared with /agent → Subagent Model).\n\n/subagent-model [global] show\nShow the effective subagent model, source, and any fallback or conflict.\n\n/subagent-model [global] <name|profile:NAME>\nPin a fixed model or profile for future subagents.\n\n/subagent-model [global] default\nClear the override at this scope and use the global or Rayu default.\n\n/subagent-model [global] inherit\nAlways inherit the current main model, even if a global or Rayu default is set."
             }
             "autoreview" => {
                 "/autoreview\nShow autoreview status for this session.\n\n/autoreview on\nEnable end-of-turn autoreview for this session.\n\n/autoreview off\nDisable autoreview for this session.\n\n/autoreview now\nLaunch a headed reviewer immediately in a new window."
