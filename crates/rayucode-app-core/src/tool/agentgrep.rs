@@ -1,5 +1,5 @@
 use super::{Tool, ToolContext, ToolOutput};
-use crate::message::{ContentBlock, ToolCall};
+use crate::message::ContentBlock;
 use crate::session::Session;
 use crate::storage;
 use crate::{logging, util};
@@ -211,15 +211,6 @@ struct PendingTraceRegion {
     kind: Option<&'static str>,
     start_line: usize,
     end_line: usize,
-}
-
-#[derive(Debug, Clone)]
-struct ToolExposureObservation {
-    tool: ToolCall,
-    content: String,
-    is_error: bool,
-    timestamp: Option<DateTime<Utc>>,
-    message_index: usize,
 }
 
 #[derive(Debug, Clone, Copy)]

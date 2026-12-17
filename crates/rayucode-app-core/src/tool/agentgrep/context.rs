@@ -44,12 +44,12 @@ pub(super) fn build_harness_context_from_session(
     params: &AgentGrepInput,
     ctx: &ToolContext,
 ) -> Option<AgentGrepHarnessContext> {
-    let observations = collect_tool_exposures(session);
     let search_root = params
         .path
         .as_deref()
         .map(|path| resolve_path_arg(ctx, path))
         .or_else(|| ctx.working_dir.clone())?;
+    let search_root = search_root.as_path();
     let total_messages = session.messages.len().max(1);
     let compaction_cutoff = session
         .compaction
@@ -63,48 +63,52 @@ pub(super) fn build_harness_context_from_session(
     };
     let mut focus = HashSet::new();
 
-    for observation in observations {
-        if observation.is_error || is_context_guard_withheld(&observation.content) {
-            continue;
-        }
-        let exposure = ExposureDescriptor {
-            timestamp: observation.timestamp,
-            message_index: observation.message_index,
-            total_messages,
-            compaction_cutoff,
-        };
-        match observation.tool.name.as_str() {
-            "read" => collect_read_exposure(
-                &observation.tool,
-                &observation.content,
-                &search_root,
-                ctx,
-                &mut context,
-                &mut focus,
-                exposure,
-                &mut file_mtime_cache,
-            ),
-            "agentgrep" => collect_agentgrep_exposure(
-                &observation.tool,
-                &observation.content,
-                &search_root,
-                ctx,
-                &mut context,
-                &mut focus,
-                exposure,
-                &mut file_mtime_cache,
-            ),
-            "bash" => collect_bash_exposure(
-                &observation.tool,
-                &observation.content,
-                &search_root,
-                ctx,
-                &mut context,
-                &mut focus,
-                exposure,
-                &mut file_mtime_cache,
-            ),
-            _ => {}
+    // Borrow tool inputs and results from the transcript. A long session can
+    // contain megabytes of unrelated results, including diffs and build logs.
+    let mut calls = HashMap::new();
+    for (message_index, message) in session.messages.iter().enumerate() {
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
+                    calls.insert(id, (name.as_str(), input));
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => {
+                    let Some((name, input)) = calls.remove(tool_use_id) else {
+                        continue;
+                    };
+                    if *is_error == Some(true) || is_context_guard_withheld(content) {
+                        continue;
+                    }
+                    let collect = match name {
+                        "read" => collect_read_exposure,
+                        "agentgrep" => collect_agentgrep_exposure,
+                        "bash" => collect_bash_exposure,
+                        _ => continue,
+                    };
+                    collect(
+                        input,
+                        content,
+                        search_root,
+                        ctx,
+                        &mut context,
+                        &mut focus,
+                        ExposureDescriptor {
+                            timestamp: message.timestamp,
+                            message_index,
+                            total_messages,
+                            compaction_cutoff,
+                        },
+                        &mut file_mtime_cache,
+                    );
+                }
+                _ => {}
+            }
         }
     }
 
@@ -122,91 +126,12 @@ pub(super) fn build_harness_context_from_session(
     }
 }
 
-fn collect_tool_exposures(session: &Session) -> Vec<ToolExposureObservation> {
-    let mut observations = Vec::new();
-    let mut tool_map: HashMap<String, ToolCall> = HashMap::new();
-
-    for (message_index, msg) in session.messages.iter().enumerate() {
-        for block in &msg.content {
-            match block {
-                ContentBlock::ToolUse {
-                    id, name, input, ..
-                } => {
-                    tool_map.insert(
-                        id.clone(),
-                        ToolCall {
-                            id: id.clone(),
-                            name: name.clone(),
-                            input: input.clone(),
-                            intent: None,
-                            thought_signature: None,
-                        },
-                    );
-                }
-                ContentBlock::ToolResult {
-                    tool_use_id,
-                    content,
-                    is_error,
-                } => {
-                    let tool = tool_map
-                        .get(tool_use_id)
-                        .cloned()
-                        .unwrap_or_else(|| ToolCall {
-                            id: tool_use_id.clone(),
-                            name: "tool".to_string(),
-                            input: Value::Null,
-                            intent: None,
-                            thought_signature: None,
-                        });
-                    observations.push(ToolExposureObservation {
-                        tool,
-                        content: content.clone(),
-                        is_error: *is_error == Some(true),
-                        timestamp: msg.timestamp,
-                        message_index,
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-
-    observations
-}
-
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test hook forwarding to collect_read_exposure"
-)]
-pub(super) fn collect_read_exposure_for_test(
-    tool: &ToolCall,
-    content: &str,
-    search_root: &Path,
-    ctx: &ToolContext,
-    context: &mut AgentGrepHarnessContext,
-    focus: &mut HashSet<String>,
-    exposure: ExposureDescriptor,
-    file_mtime_cache: &mut HashMap<String, Option<DateTime<Utc>>>,
-) {
-    collect_read_exposure(
-        tool,
-        content,
-        search_root,
-        ctx,
-        context,
-        focus,
-        exposure,
-        file_mtime_cache,
-    );
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "read exposure collection needs tool payload, delivered output, search root, context, focus set, exposure metadata, and mtime cache"
 )]
-fn collect_read_exposure(
-    tool: &ToolCall,
+pub(super) fn collect_read_exposure(
+    input: &Value,
     content: &str,
     search_root: &Path,
     ctx: &ToolContext,
@@ -215,7 +140,7 @@ fn collect_read_exposure(
     exposure: ExposureDescriptor,
     file_mtime_cache: &mut HashMap<String, Option<DateTime<Utc>>>,
 ) {
-    let Some(file_path) = tool.input.get("file_path").and_then(|value| value.as_str()) else {
+    let Some(file_path) = input.get("file_path").and_then(|value| value.as_str()) else {
         return;
     };
     let Some(path) = normalize_context_path(file_path, search_root, ctx) else {
@@ -270,7 +195,7 @@ fn collect_read_exposure(
     reason = "agentgrep exposure collection needs tool payload, content, search root, context, focus set, exposure metadata, and mtime cache"
 )]
 fn collect_agentgrep_exposure(
-    tool: &ToolCall,
+    input: &Value,
     content: &str,
     search_root: &Path,
     ctx: &ToolContext,
@@ -279,16 +204,15 @@ fn collect_agentgrep_exposure(
     exposure: ExposureDescriptor,
     file_mtime_cache: &mut HashMap<String, Option<DateTime<Utc>>>,
 ) {
-    let Some(mode) = tool.input.get("mode").and_then(|value| value.as_str()) else {
+    let Some(mode) = input.get("mode").and_then(|value| value.as_str()) else {
         return;
     };
     match mode {
         "outline" => {
-            let file = tool
-                .input
+            let file = input
                 .get("file")
                 .and_then(|value| value.as_str())
-                .or_else(|| tool.input.get("query").and_then(|value| value.as_str()));
+                .or_else(|| input.get("query").and_then(|value| value.as_str()));
             let Some(file) = file else {
                 return;
             };
@@ -323,7 +247,7 @@ fn collect_agentgrep_exposure(
             );
         }
         "trace" | "smart" => {
-            if let Some(path_hint) = tool.input.get("path").and_then(|value| value.as_str())
+            if let Some(path_hint) = input.get("path").and_then(|value| value.as_str())
                 && let Some(path) = normalize_context_path(path_hint, search_root, ctx)
             {
                 focus.insert(path);
@@ -347,7 +271,7 @@ fn collect_agentgrep_exposure(
     reason = "bash exposure collection needs tool payload, output content, search root, context, focus set, exposure metadata, and mtime cache"
 )]
 pub(super) fn collect_bash_exposure(
-    tool: &ToolCall,
+    input: &Value,
     content: &str,
     search_root: &Path,
     ctx: &ToolContext,
@@ -356,7 +280,7 @@ pub(super) fn collect_bash_exposure(
     exposure: ExposureDescriptor,
     file_mtime_cache: &mut HashMap<String, Option<DateTime<Utc>>>,
 ) {
-    let Some(command) = tool.input.get("command").and_then(|value| value.as_str()) else {
+    let Some(command) = input.get("command").and_then(|value| value.as_str()) else {
         return;
     };
 

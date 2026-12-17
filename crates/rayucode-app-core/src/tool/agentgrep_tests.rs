@@ -984,19 +984,11 @@ fn bash_exposure_collects_file_and_line_hits() {
     };
     let mut focus = HashSet::new();
     let mut file_mtime_cache = HashMap::new();
-    let tool = ToolCall {
-        id: "tool-1".to_string(),
-        name: "bash".to_string(),
-        input: json!({
-            "command": "cat src/tool/lsp.rs && rg -n auth_status src/tool/lsp.rs"
-        }),
-        intent: None,
-        thought_signature: None,
-    };
+    let input = json!({"command": "cat src/tool/lsp.rs && rg -n auth_status src/tool/lsp.rs"});
     let content = "src/tool/lsp.rs:42:let status = auth_status();\n";
 
     collect_bash_exposure(
-        &tool,
+        &input,
         content,
         Path::new("/repo"),
         &ctx,
@@ -1194,13 +1186,7 @@ fn read_exposure_tracks_only_delivered_numbered_lines() {
 
     // 1. Delivered output lines take precedence over requested input range (e.g. truncated read).
     let truncated_content = "    1\tline one\n    2\tline two\n    3\tline three\n\n... more lines available (use start_line=4 to continue)\n";
-    let tool = ToolCall {
-        id: "read-1".into(),
-        name: "read".into(),
-        input: json!({"file_path": "sample.rs"}),
-        intent: None,
-        thought_signature: None,
-    };
+    let input = json!({"file_path": "sample.rs"});
     let mut harness_ctx = AgentGrepHarnessContext {
         version: 1,
         ..Default::default()
@@ -1213,8 +1199,8 @@ fn read_exposure_tracks_only_delivered_numbered_lines() {
         total_messages: 1,
         compaction_cutoff: None,
     };
-    super::context::collect_read_exposure_for_test(
-        &tool,
+    super::context::collect_read_exposure(
+        &input,
         truncated_content,
         temp.path(),
         &ctx,
@@ -1245,8 +1231,8 @@ fn read_exposure_tracks_only_delivered_numbered_lines() {
             ..Default::default()
         };
         let mut no_focus = HashSet::new();
-        super::context::collect_read_exposure_for_test(
-            &tool,
+        super::context::collect_read_exposure(
+            &input,
             content,
             temp.path(),
             &ctx,
