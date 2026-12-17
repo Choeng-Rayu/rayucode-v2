@@ -613,20 +613,6 @@ async fn login_rayu_flow(options: &LoginOptions) -> Result<()> {
     super::startup::run_rayu_login_cli(options).await
 }
 
-pub(crate) async fn run_rayu_login(
-    no_browser: bool,
-    print_auth_url: bool,
-    callback_url: Option<String>,
-) -> Result<()> {
-    let options = LoginOptions {
-        no_browser,
-        print_auth_url,
-        callback_url,
-        ..LoginOptions::default()
-    };
-    login_rayu_flow(&options).await
-}
-
 fn login_openai_api_key_flow() -> Result<()> {
     eprintln!("Setting up OpenAI API key...");
     eprintln!("Get your API key from: https://platform.openai.com/api-keys\n");

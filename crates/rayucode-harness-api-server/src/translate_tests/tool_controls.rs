@@ -179,6 +179,8 @@ fn session_tool_controls_require_attachment_and_negotiated_support() {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 }
             )]
         );

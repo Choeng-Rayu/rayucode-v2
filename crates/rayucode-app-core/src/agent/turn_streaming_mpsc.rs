@@ -334,6 +334,7 @@ impl Agent {
                                                 reason: crate::protocol::TurnStopReason::LimitReached,
                                                 message: format!("Context limit exceeded after {} compaction retries", Self::MAX_CONTEXT_LIMIT_RETRIES),
                                                 provider_stop_reason: None,
+                                                notice: None,
                                             });
                                             return Err(anyhow::anyhow!(
                                                 "Context limit exceeded after {} compaction retries",
@@ -509,6 +510,7 @@ impl Agent {
                                         Self::MAX_CONTEXT_LIMIT_RETRIES
                                     ),
                                     provider_stop_reason: None,
+                                    notice: None,
                                 });
                                 return Err(anyhow::anyhow!(
                                     "Context limit exceeded after {} compaction retries",
@@ -1139,6 +1141,7 @@ impl Agent {
                     StreamEvent::Error {
                         message,
                         retry_after_secs,
+                        notice,
                     } => {
                         usage_recorder.finish();
                         if self.try_auto_compact_after_context_limit(&message) {
@@ -1168,6 +1171,7 @@ impl Agent {
                                         Self::MAX_CONTEXT_LIMIT_RETRIES
                                     ),
                                     provider_stop_reason: None,
+                                    notice: None,
                                 });
                                 return Err(anyhow::anyhow!(
                                     "Context limit exceeded after {} compaction retries",
@@ -1194,7 +1198,7 @@ impl Agent {
                                 ),
                             ],
                         );
-                        return Err(StreamError::new(message, retry_after_secs).into());
+                        return Err(StreamError::with_notice(message, retry_after_secs, notice).into());
                     }
                 }
             }

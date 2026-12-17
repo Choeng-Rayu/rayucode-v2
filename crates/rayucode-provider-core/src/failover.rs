@@ -89,6 +89,23 @@ pub fn is_definitive_usage_exhaustion(message: &str) -> bool {
         "weekly limit reached",
         "weekly limit has been reached",
         "weekly usage limit reached",
+        // Canonical RayuCode gateway/client exhaustion & pacing limit phrases
+        "credit limit for this billing period",
+        "monthly credit limit reached",
+        "credit limit reached",
+        "daily turn limit",
+        "weekly credit allowance",
+        "week's credit allowance",
+        "session credit allowance",
+        "this session's credit allowance",
+        "5-hour session's credit allowance",
+        "5-hour credit pacing allowance",
+        "team's credit allowance",
+        "team's credit pool is exhausted",
+        "team credit pool is exhausted",
+        "team has no active credit plan",
+        "team doesn't have an active credit plan",
+        "api key credit limit",
     ]
     .iter()
     .any(|needle| lower.contains(needle))

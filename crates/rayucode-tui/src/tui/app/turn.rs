@@ -978,7 +978,11 @@ impl App {
                                             break;
                                         }
                                     }
-                                    StreamEvent::Error { message, .. } => {
+                                    StreamEvent::Error {
+                                        message,
+                                        retry_after_secs,
+                                        notice,
+                                    } => {
                                         let no_partial_output = text_content.is_empty()
                                             && tool_calls.is_empty()
                                             && pending_tools.is_empty()
@@ -1002,7 +1006,14 @@ impl App {
                                             ));
                                             continue 'turn_loop;
                                         }
-                                        return Err(anyhow::anyhow!("Stream error: {}", message));
+                                        return Err(
+                                            crate::agent::StreamError::with_notice(
+                                                message,
+                                                retry_after_secs,
+                                                notice,
+                                            )
+                                            .into(),
+                                        );
                                     }
                                     StreamEvent::ThinkingStart => {
                                         let start = Instant::now();

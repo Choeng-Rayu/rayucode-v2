@@ -84,17 +84,28 @@ fn decide_pre_ui_action(ctx: LaunchContext) -> PreUiAction {
     }
 }
 
-fn relaunch_notice_for_verdict(verdict: ApiKeyVerdict) -> Option<(AuthPromptReason, String)> {
+fn relaunch_notice_for_verdict(
+    verdict: ApiKeyVerdict,
+    from_env: bool,
+) -> Option<(AuthPromptReason, String)> {
     match verdict {
         ApiKeyVerdict::Invalid => Some((
             AuthPromptReason::RelaunchInvalidKey,
-            "Your saved Rayu API key was rejected — it may have been revoked, expired, or regenerated."
-                .to_string(),
+            if from_env {
+                "Your $RAYU_API_KEY environment variable was rejected — it may be revoked, expired, or mistyped."
+            } else {
+                "Your saved Rayu API key was rejected — it may have been revoked, expired, or regenerated."
+            }
+            .to_string(),
         )),
         ApiKeyVerdict::NoCredit => Some((
             AuthPromptReason::RelaunchNoCredit,
-            "Your Rayu account has no credits left, so the saved API key cannot be used right now."
-                .to_string(),
+            if from_env {
+                "Your Rayu account has no credits left, so $RAYU_API_KEY cannot be used right now."
+            } else {
+                "Your Rayu account has no credits left, so the saved API key cannot be used right now."
+            }
+            .to_string(),
         )),
         ApiKeyVerdict::Valid | ApiKeyVerdict::Unavailable => None,
     }
@@ -159,54 +170,53 @@ pub(crate) async fn ensure_ready_for_interactive_launch(args: &Args) -> Result<b
             Ok(true)
         }
         PreUiAction::RunAuthOnly { reason, notice } => {
-            let detected_theme = crate::tui::theme_detect::init_theme_mode();
-            let initial_theme =
-                ThemeChoice::from_config_str(&crate::config::config().display.theme);
-            let outcome = run_pre_ui_setup(PreUiSetupConfig {
-                include_theme: false,
-                include_auth: true,
-                include_security: false,
-                reason,
-                notice,
-                initial_theme,
-                detected_theme,
-            })
-            .await?;
-            if outcome == PreUiSetupOutcome::Cancelled {
-                return Ok(false);
-            }
-            crate::auth::AuthStatus::invalidate_cache();
-            super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
-            Ok(true)
+            run_auth_only_screen(reason, notice).await
         }
         PreUiAction::ValidateApiKeyThenMaybePrompt => {
             if let Some(verdict) = rayu::ensure_api_key_validated_once().await
-                && let Some((reason, notice)) = relaunch_notice_for_verdict(verdict)
+                && let Some((reason, notice)) =
+                    relaunch_notice_for_verdict(verdict, rayu::has_env_api_key())
             {
-                let detected_theme = crate::tui::theme_detect::init_theme_mode();
-                let initial_theme =
-                    ThemeChoice::from_config_str(&crate::config::config().display.theme);
-                let outcome = run_pre_ui_setup(PreUiSetupConfig {
-                    include_theme: false,
-                    include_auth: true,
-                    include_security: false,
-                    reason,
-                    notice: Some(notice),
-                    initial_theme,
-                    detected_theme,
-                })
-                .await?;
-                if outcome == PreUiSetupOutcome::Cancelled {
-                    return Ok(false);
-                }
-                crate::auth::AuthStatus::invalidate_cache();
-                super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
-                return Ok(true);
+                return run_auth_only_screen(reason, Some(notice)).await;
             }
             crate::tui::theme_detect::prewarm_theme_mode();
             Ok(true)
         }
     }
+}
+
+/// Run the standalone auth-only pre-UI screen (used both for missing/invalid
+/// credentials on launch and when returning from `/logout` inside the TUI).
+///
+/// Returns `Ok(true)` once the user has signed in with either RayuCode Auth or
+/// a Rayu API key, or `Ok(false)` when they exited via double `Ctrl+C`.
+pub(crate) async fn run_auth_only_screen(
+    reason: AuthPromptReason,
+    notice: Option<String>,
+) -> Result<bool> {
+    let detected_theme = crate::tui::theme_detect::init_theme_mode();
+    let initial_theme = ThemeChoice::from_config_str(&crate::config::config().display.theme);
+    let outcome = run_pre_ui_setup(PreUiSetupConfig {
+        include_theme: false,
+        include_auth: true,
+        include_security: false,
+        reason,
+        notice,
+        initial_theme,
+        detected_theme,
+    })
+    .await?;
+    if outcome == PreUiSetupOutcome::Cancelled {
+        return Ok(false);
+    }
+    crate::auth::AuthStatus::invalidate_cache();
+    super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
+    Ok(true)
+}
+
+/// Return directly to the first-launch auth screen after `/logout` inside the TUI.
+pub(crate) async fn run_logout_reauth_screen(notice: Option<String>) -> Result<bool> {
+    run_auth_only_screen(AuthPromptReason::LoggedOut, notice).await
 }
 
 #[cfg(test)]
@@ -316,14 +326,22 @@ mod tests {
     #[test]
     fn relaunch_verdict_only_interrupts_on_invalid_or_no_credit() {
         assert!(matches!(
-            relaunch_notice_for_verdict(ApiKeyVerdict::Invalid),
-            Some((AuthPromptReason::RelaunchInvalidKey, _))
+            relaunch_notice_for_verdict(ApiKeyVerdict::Invalid, false),
+            Some((AuthPromptReason::RelaunchInvalidKey, ref msg)) if msg.contains("saved Rayu API key")
         ));
         assert!(matches!(
-            relaunch_notice_for_verdict(ApiKeyVerdict::NoCredit),
-            Some((AuthPromptReason::RelaunchNoCredit, _))
+            relaunch_notice_for_verdict(ApiKeyVerdict::Invalid, true),
+            Some((AuthPromptReason::RelaunchInvalidKey, ref msg)) if msg.contains("$RAYU_API_KEY")
         ));
-        assert!(relaunch_notice_for_verdict(ApiKeyVerdict::Valid).is_none());
-        assert!(relaunch_notice_for_verdict(ApiKeyVerdict::Unavailable).is_none());
+        assert!(matches!(
+            relaunch_notice_for_verdict(ApiKeyVerdict::NoCredit, false),
+            Some((AuthPromptReason::RelaunchNoCredit, ref msg)) if msg.contains("saved API key")
+        ));
+        assert!(matches!(
+            relaunch_notice_for_verdict(ApiKeyVerdict::NoCredit, true),
+            Some((AuthPromptReason::RelaunchNoCredit, ref msg)) if msg.contains("$RAYU_API_KEY")
+        ));
+        assert!(relaunch_notice_for_verdict(ApiKeyVerdict::Valid, false).is_none());
+        assert!(relaunch_notice_for_verdict(ApiKeyVerdict::Unavailable, false).is_none());
     }
 }

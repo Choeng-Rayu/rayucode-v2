@@ -56,9 +56,8 @@ pub(in crate::tui::app) fn no_models_available_message(is_remote: bool) -> Strin
         "No models are available right now.".to_string(),
         String::new(),
         "Next steps:".to_string(),
-        "  - Run /login to connect or refresh a provider".to_string(),
-        "  - Run /account to inspect or switch credentials".to_string(),
-        "  - If you just logged in, wait a moment and try /model again".to_string(),
+        "  - Run /auth to inspect credentials or /logout to sign in again".to_string(),
+        "  - If you just signed in, wait a moment and try /model again".to_string(),
     ];
 
     if is_remote {
@@ -77,8 +76,7 @@ pub(in crate::tui::app) fn model_switch_failure_message(error: &str, is_remote: 
         String::new(),
         "Next steps:".to_string(),
         "  - Use /model to choose another available route".to_string(),
-        "  - Run /login to add or refresh credentials".to_string(),
-        "  - Run /account to inspect or switch accounts".to_string(),
+        "  - Run /auth to inspect credentials or /logout to sign in again".to_string(),
     ];
 
     if is_remote {
@@ -110,8 +108,7 @@ pub(in crate::tui::app) fn unavailable_model_route_message(
         String::new(),
         "Next steps:".to_string(),
         "  - Pick another available row in /model".to_string(),
-        "  - Run /login to add or refresh credentials".to_string(),
-        "  - Run /account to inspect or switch accounts".to_string(),
+        "  - Run /auth to inspect credentials or /logout to sign in again".to_string(),
     ];
 
     if is_remote {

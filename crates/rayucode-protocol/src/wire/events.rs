@@ -489,6 +489,8 @@ pub enum ServerEvent {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<Box<rayucode_session_types::TurnNotice>>,
     },
 
     /// Current turn was interrupted by explicit user cancel.

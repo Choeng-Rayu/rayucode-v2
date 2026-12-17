@@ -31,8 +31,8 @@ fn first_run_config() -> PreUiSetupConfig {
     }
 }
 
-fn render_to_string(state: &PreUiSetupState) -> String {
-    let backend = TestBackend::new(90, 32);
+fn render_to_string_sized(state: &PreUiSetupState, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| render::render(frame, state)).unwrap();
     let buf = terminal.backend().buffer();
@@ -44,6 +44,10 @@ fn render_to_string(state: &PreUiSetupState) -> String {
         out.push('\n');
     }
     out
+}
+
+fn render_to_string(state: &PreUiSetupState) -> String {
+    render_to_string_sized(state, 90, 32)
 }
 
 #[test]
@@ -116,7 +120,7 @@ fn first_run_wizard_runs_theme_then_auth_then_security_and_freezes_steps() {
     state.on_oauth_prepared(url.clone(), false);
     let screen = render_to_string(&state);
     assert!(screen.contains(&url));
-    assert!(screen.contains("Sign in to Rayu"));
+    assert!(screen.contains("Sign in with RayuCode Auth"));
 
     // Completing OAuth advances to Security (frozen step list keeps index valid!).
     let effects = state.on_oauth_succeeded();
@@ -197,7 +201,7 @@ fn api_key_input_masks_secret_validates_prefix_and_handles_all_verdicts() {
 
     let choose_screen = render_to_string(&state);
     assert!(choose_screen.contains("Your saved Rayu API key was rejected."));
-    assert!(choose_screen.contains("Sign in to Rayu"));
+    assert!(choose_screen.contains("Sign in with RayuCode Auth"));
     assert!(choose_screen.contains("Use a Rayu API key"));
 
     // Choose option 2 (API key).
@@ -386,4 +390,57 @@ fn windows_raw_key_paste_burst_populates_api_key_without_premature_submit() {
             secret.to_string()
         ))]
     );
+}
+
+#[test]
+fn logged_out_reason_shows_reauth_prompt_and_blocks_esc_bypass() {
+    let mut state = PreUiSetupState::new(PreUiSetupConfig {
+        include_theme: false,
+        include_auth: true,
+        include_security: false,
+        reason: AuthPromptReason::LoggedOut,
+        notice: Some("Note: RAYU_API_KEY is exported in your shell.".to_string()),
+        initial_theme: ThemeChoice::Dark,
+        detected_theme: ThemeMode::Dark,
+    });
+    let screen = render_to_string(&state);
+    assert!(screen.contains("Signed out of Rayu"));
+    assert!(screen.contains("RAYU_API_KEY is exported in your shell"));
+    assert!(screen.contains("Sign in with RayuCode Auth"));
+    assert!(screen.contains("Use a Rayu API key"));
+
+    // Esc must never bypass re-authentication after /logout.
+    assert!(state.handle_key(press(KeyCode::Esc), Instant::now()).is_empty());
+    let after_esc = render_to_string(&state);
+    assert!(after_esc.contains("Rayu sign-in is required before entering the CLI"));
+}
+
+#[test]
+fn standard_80x24_terminal_keeps_oauth_error_and_footer_visible() {
+    let mut state = PreUiSetupState::new(PreUiSetupConfig {
+        include_theme: false,
+        include_auth: true,
+        include_security: false,
+        reason: AuthPromptReason::LoggedOut,
+        notice: None,
+        initial_theme: ThemeChoice::Dark,
+        detected_theme: ThemeMode::Dark,
+    });
+    let now = Instant::now();
+    assert_eq!(
+        state.handle_key(press(KeyCode::Char('1')), now),
+        vec![SetupEffect::Auth(RayuAuthEffect::StartOAuthLogin)]
+    );
+    state.on_oauth_prepared(
+        "https://rayucode.com/cli-login?port=41234&state=0123456789abcdef0123456789abcdef".into(),
+        true,
+    );
+    state.handle_paste("http://127.0.0.1:41234/callback?bad=1");
+    state.on_oauth_failed("The callback URL contains no authorization code.".into());
+
+    let compact = render_to_string_sized(&state, 80, 24);
+    assert!(compact.contains("Welcome to Rayu-CLI"), "{compact}");
+    assert!(compact.contains("The callback URL contains no authorization code."), "{compact}");
+    assert!(compact.contains("Ctrl+U"), "{compact}");
+    assert!(compact.contains("Esc to go back"), "{compact}");
 }

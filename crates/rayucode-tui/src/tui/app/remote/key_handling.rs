@@ -803,7 +803,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
 
-        if crate::tui::app::auth::handle_account_command_remote(app, trimmed, remote).await? {
+        if crate::tui::app::auth::handle_ssh_auth_doctor_remote(trimmed, remote).await? {
             return Ok(());
         }
 
@@ -1267,6 +1267,22 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
         }
 
         if app_mod::commands::handle_disabled_mission_command(app, trimmed) {
+            return Ok(());
+        }
+
+        if app_mod::auth::handle_removed_account_command(app, trimmed) {
+            return Ok(());
+        }
+
+        if app_mod::auth::is_rayu_logout_reauth_command(trimmed) {
+            if app.is_processing
+                && let Err(err) = remote.cancel_with_reason("logout").await
+            {
+                crate::logging::warn(&format!(
+                    "Could not cancel active remote turn before /logout: {err}"
+                ));
+            }
+            app.trigger_rayu_logout_reauth();
             return Ok(());
         }
 

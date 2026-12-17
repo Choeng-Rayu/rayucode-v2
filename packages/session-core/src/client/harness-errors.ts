@@ -10,6 +10,12 @@ export interface ErrorSettlementTrackerLike {
 
 export interface SettledErrorEvents {
   message: string;
+  code?: string;
+  detailCode?: string;
+  modelCode?: string;
+  requestUrl?: string;
+  retryAfterSecs?: number;
+  notice?: Record<string, unknown>;
   elapsedSec: number;
   workedDuration: string;
   credits: string;
@@ -63,6 +69,16 @@ export function settleHarnessErrorFrame(
 
   return {
     message,
+    code: typeof frame.code === "string" ? frame.code : undefined,
+    detailCode: typeof frame.detail_code === "string" ? frame.detail_code : undefined,
+    modelCode: typeof frame.model_code === "string" ? frame.model_code : undefined,
+    requestUrl: typeof frame.request_url === "string" ? frame.request_url : undefined,
+    retryAfterSecs:
+      typeof frame.retry_after_secs === "number" ? frame.retry_after_secs : undefined,
+    notice:
+      frame.notice && typeof frame.notice === "object" && !Array.isArray(frame.notice)
+        ? (frame.notice as Record<string, unknown>)
+        : undefined,
     elapsedSec,
     workedDuration: formatElapsedDuration(elapsedSec),
     credits: tracker.lastCredits,

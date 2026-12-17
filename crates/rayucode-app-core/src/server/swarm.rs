@@ -131,6 +131,7 @@ pub(super) async fn cancel_spawned_descendant_turns(
                 reason: crate::protocol::TurnStopReason::Interrupted,
                 message: format!("Stopped because its coordinator {session_id} was interrupted."),
                 provider_stop_reason: None,
+                notice: None,
             },
         )
         .await;

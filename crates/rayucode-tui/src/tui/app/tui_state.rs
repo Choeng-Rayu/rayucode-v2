@@ -749,8 +749,6 @@ impl crate::tui::TuiState for App {
             dialog.height(width, budget)
         } else if let Some(dialog) = &self.model_access_dialog {
             dialog.height(width, budget)
-        } else if let Some(panel) = &self.rayu_auth_panel {
-            panel.height(width, budget)
         } else {
             0
         }
@@ -763,8 +761,6 @@ impl crate::tui::TuiState for App {
             dialog.draw(frame, area);
         } else if let Some(dialog) = &self.model_access_dialog {
             dialog.draw(frame, area);
-        } else if let Some(panel) = &self.rayu_auth_panel {
-            panel.draw(frame, area);
         }
     }
 
@@ -888,11 +884,11 @@ impl crate::tui::TuiState for App {
     fn login_input_hint(&self) -> Option<&'static str> {
         self.pending_login
             .as_ref()
-            .map(super::rayu_auth_panel::pending_login_input_hint)
+            .map(super::auth::pending_login_input_hint)
     }
 
     fn mask_composer_input(&self) -> bool {
-        super::rayu_auth_panel::pending_login_masks_composer(self.pending_login.as_ref())
+        super::auth::pending_login_masks_composer(self.pending_login.as_ref())
     }
 
     fn input(&self) -> &str {
@@ -2374,12 +2370,6 @@ impl crate::tui::TuiState for App {
 
     fn login_picker_overlay(&self) -> Option<&RefCell<crate::tui::login_picker::LoginPicker>> {
         self.login_picker_overlay.as_ref()
-    }
-
-    fn account_picker_overlay(
-        &self,
-    ) -> Option<&RefCell<crate::tui::account_picker::AccountPicker>> {
-        self.account_picker_overlay.as_ref()
     }
 
     fn usage_overlay(&self) -> Option<&RefCell<crate::tui::usage_overlay::UsageOverlay>> {

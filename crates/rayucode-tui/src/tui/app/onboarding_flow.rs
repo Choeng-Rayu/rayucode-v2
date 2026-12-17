@@ -870,10 +870,6 @@ impl super::App {
     }
 
     pub(super) fn start_rayu_api_key_login(&mut self) {
-        if !crate::rayu::other_providers_enabled() && !crate::tui::is_ssh_remote() {
-            self.open_rayu_auth_panel(crate::rayu_auth_ui::RayuAuthInitialView::ApiKeyInput);
-            return;
-        }
         self.start_rayu_api_key_composer_login();
     }
 
@@ -984,7 +980,7 @@ impl super::App {
         self.push_display_message(super::DisplayMessage::error(
             crate::rayu::auth_gate_error_message().to_string(),
         ));
-        self.set_status_notice("Rayu authentication required first (/login rayu)");
+        self.set_status_notice("Rayu sign-in required first");
         true
     }
 
@@ -999,10 +995,10 @@ impl super::App {
             self.onboarding_flow = Some(OnboardingFlow::begin_at_login(None));
         }
         self.push_display_message(super::DisplayMessage::system(
-            "Rayu sign-in required first: choose 1 (Sign in with Rayu account) or 2 (Enter Rayu API key), or run /login rayu or /login rayu-api."
+            "Rayu sign-in required first: choose 1 (Sign in with RayuCode Auth) or 2 (Use a Rayu API key)."
                 .to_string(),
         ));
-        self.set_status_notice("Rayu authentication required first (/login rayu)");
+        self.set_status_notice("Rayu sign-in required first");
         true
     }
 
@@ -1020,15 +1016,15 @@ impl super::App {
                 (
                     true,
                     format!(
-                        "Rayu Account Ready\n\nSigned in as {identity}. Rayu hosted models are being refreshed automatically.\n\nStatus: /account rayu status\nManage: /account rayu manage\nLogout: /account rayu logout"
+                        "Rayu Auth Ready\n\nSigned in as {identity}. Rayu hosted models are being refreshed automatically.\n\nStatus: /auth\nLogout: /logout"
                     ),
                 )
             }
             Err(error) => {
                 let retry = if callback_mode {
-                    "Paste the full callback URL again, or retry /login rayu."
+                    "Paste the full callback URL again, or run /logout to restart Rayu sign-in."
                 } else {
-                    "Retry /login rayu. No credential was saved."
+                    "Run /logout to retry Rayu sign-in. No credential was saved."
                 };
                 (false, format!("Rayu Account Login\n\n{error}\n\n{retry}"))
             }
@@ -1089,7 +1085,7 @@ impl super::App {
         self.push_display_message(super::DisplayMessage::error(
             crate::rayu::auth_gate_error_message().to_string(),
         ));
-        self.set_status_notice("Rayu authentication required (/login rayu)");
+        self.set_status_notice("Rayu sign-in required");
         true
     }
 }

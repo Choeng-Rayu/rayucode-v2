@@ -756,6 +756,8 @@ export type ApiEvent =
       detail_code?: string;
       model_code?: string;
       request_url?: string;
+      retry_after_secs?: number;
+      notice?: TurnNotice;
     }
   | { ev: "sessions"; sessions: SessionInfo[] }
   | { ev: "external_projects"; projects: ExternalProjectInfo[] }
@@ -858,7 +860,14 @@ export type ApiEvent =
       documented_cause?: string;
       message: string;
     }
-  | { ev: "turn_stopped"; session_id: string; reason: TurnStopReason; message: string; provider_stop_reason?: string }
+  | {
+      ev: "turn_stopped";
+      session_id: string;
+      reason: TurnStopReason;
+      message: string;
+      provider_stop_reason?: string;
+      notice?: TurnNotice;
+    }
   /** `pending_soft_interrupts`: queued messages this turn never saw (only when nonzero). */
   | { ev: "turn_done"; session_id: string; pending_soft_interrupts?: number }
   /**
@@ -1183,6 +1192,26 @@ export function isKnownEvent(frame: AnyApiEvent): frame is ApiEvent {
 
 /** Natural completion has no stop reason. Transport loss is not proof of a crash. */
 export type TurnStopReason = "interrupted" | "failure" | "crash" | "provider_guardrail" | "limit_reached" | "unknown";
+
+export type TurnNoticeSeverity = "limit" | "error";
+
+export interface TurnNotice {
+  severity: TurnNoticeSeverity;
+  category: string;
+  reason?: string;
+  title: string;
+  message: string;
+  scope?: string;
+  reset_seconds?: number;
+  transient?: boolean;
+  http_status?: number;
+  request_id?: string;
+  action_url?: string;
+  secondary_url?: string;
+  model_code?: string;
+  credit_limit?: number;
+  can_enable_use_all_credits?: boolean;
+}
 
 /** Decision source reported by v1.22+ daemons (`subagent_default_v1`). */
 export type SubagentModelSource =

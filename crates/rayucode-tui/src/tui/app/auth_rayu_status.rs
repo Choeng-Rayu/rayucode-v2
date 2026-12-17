@@ -1,27 +1,21 @@
 use super::*;
 
 impl App {
-    /// `/account rayu status`: local credential snapshot plus a live credits
-    /// card fetched from the gateway in the background. No tier or billing
-    /// copy — Rayu accounts are plan + credits.
+    /// `/auth` (Rayu-only): local single-auth credential snapshot plus a live
+    /// credits card fetched from the gateway in the background.
     pub(in crate::tui::app) fn show_rayu_status(&mut self) {
         let snapshot = crate::rayu::RayuAuthSnapshot::load();
         let has_credentials = snapshot.is_signed_in();
 
-        let mut message = String::from("Rayu Account Status\n\n");
+        let mut message = String::from("Rayu Auth Status\n\n");
         message.push_str(&format!(
             "  - {}\n",
             rayu_snapshot_identity_line(&snapshot)
         ));
         if snapshot.oauth_shadows_api_key {
-            let key_desc = snapshot
-                .env_api_key_masked
-                .as_deref()
-                .or(snapshot.saved_api_key_masked.as_deref())
-                .unwrap_or("API key");
-            message.push_str(&format!(
-                "  - Note: browser session takes priority over {key_desc}\n"
-            ));
+            message.push_str(
+                "  - Note: a separate RAYU_API_KEY is also present and ignored while RayuCode Auth is active (run /logout to clear local credentials)\n",
+            );
         } else if snapshot.env_overrides_saved_key {
             message.push_str(
                 "  - Warning: shell $RAYU_API_KEY overrides the saved key in rayu.env\n",
@@ -30,27 +24,20 @@ impl App {
         message.push_str(&format!("  - Gateway: {}\n", crate::rayu::gateway_base()));
         message.push_str(&format!("  - Account: {}\n", crate::rayu::account_url()));
 
-        // The picker's Rayu rows come from the runtime's live catalog cache;
-        // counting them reports what this client can actually route to.
-        let catalog_count = self
-            .provider
-            .model_routes()
-            .iter()
-            .filter(|route| {
-                route
-                    .api_method
-                    .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
-            })
-            .count();
+        // The picker's Rayu rows come from the daemon's synced route catalog in
+        // remote mode and from the in-process provider in local mode.
+        let catalog_count = self.rayu_live_catalog_route_count();
         message.push_str(&format!(
             "  - Catalog: {} hosted model(s) in the live catalog\n",
             catalog_count
         ));
 
         if has_credentials {
-            message.push_str("\nFetching live credits...");
+            message.push_str(
+                "\nFetching live credits… (Use /logout to sign out or switch between RayuCode Auth and a Rayu API key.)",
+            );
         } else {
-            message.push_str("\nLog in with /login rayu (or /login rayu-api) to connect Rayu hosted models.");
+            message.push_str("\nSigned out. Run /logout to open the Rayu sign-in screen.");
         }
 
         self.push_display_message(DisplayMessage::system(message));
@@ -58,7 +45,10 @@ impl App {
         if !has_credentials {
             return;
         }
-        let session_id = self.session.id.clone();
+        let session_id = self
+            .active_client_session_id()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.session.id.clone());
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -70,9 +60,9 @@ impl App {
             };
             let Some(credential) = crate::rayu::gateway_credential().await else {
                 publish(
-                    "Rayu Account Status\n\nNo usable credential. Use /login rayu to sign in."
+                    "Rayu Auth Status\n\nNo usable credential. Run /logout to sign in again."
                         .to_string(),
-                    "Rayu account status unavailable",
+                    "Rayu auth status unavailable",
                 );
                 return;
             };
@@ -86,12 +76,30 @@ impl App {
                 }
                 Err(error) => publish(
                     format!(
-                        "Rayu Account Status\n\nCould not load live credits: {error}\n\nThe local credential was retained. Retry /account rayu status, open /account rayu manage, or use /account rayu logout."
+                        "Rayu Auth Status\n\nCould not load live credits: {error}\n\nThe local credential was retained. Retry /auth, run /auth doctor, or use /logout."
                     ),
-                    "Rayu account status unavailable",
+                    "Rayu auth status unavailable",
                 ),
             }
         });
+    }
+
+    pub(super) fn rayu_live_catalog_route_count(&self) -> usize {
+        let count_rayu = |routes: &[crate::provider::ModelRoute]| {
+            routes
+                .iter()
+                .filter(|route| {
+                    route
+                        .api_method
+                        .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+                })
+                .count()
+        };
+        if self.is_remote {
+            count_rayu(&self.remote_model_options)
+        } else {
+            count_rayu(&self.provider.model_routes())
+        }
     }
 }
 
@@ -120,9 +128,7 @@ fn rayu_snapshot_identity_line(snapshot: &crate::rayu::RayuAuthSnapshot) -> Stri
             crate::rayu::RAYU_API_KEY_ENV,
             source.label()
         ),
-        crate::rayu::ActiveRayuCredential::SignedOut => {
-            "Credentials: not configured (/login)".to_string()
-        }
+        crate::rayu::ActiveRayuCredential::SignedOut => "Credentials: signed out".to_string(),
     }
 }
 
@@ -153,7 +159,7 @@ pub(super) fn rayu_identity_line(
     if has_api_key {
         return format!("Credential: {} API key", crate::rayu::RAYU_API_KEY_ENV);
     }
-    "Credentials: not configured (/login rayu)".to_string()
+    "Credentials: not configured".to_string()
 }
 
 /// Pure render of the gateway credits payload so the wording is unit-testable

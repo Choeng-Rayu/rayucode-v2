@@ -63,6 +63,9 @@ impl PreparedRayuLogin {
 
     /// Synchronously bind an ephemeral loopback listener for `product`.
     pub fn prepare_sync_for(product: Product) -> Result<Self> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            anyhow::bail!("Rayu login requires an active Tokio runtime");
+        }
         let state = new_state();
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
             .context("Could not start the Rayu login callback server on 127.0.0.1")?;
@@ -303,7 +306,7 @@ pub(super) async fn wait_for_callback(
             let _ = writer
                 .write_all(http_response("400 Bad Request", "Invalid state parameter.").as_bytes())
                 .await;
-            bail!("OAuth state mismatch (possible CSRF). Start /login again.");
+            bail!("OAuth state mismatch (possible CSRF). Please try signing in again.");
         }
         let body = format!(
             "<html><body style=\"font-family:sans-serif\"><h3>Signed in to Rayu.</h3><p>You can close this tab and return to your terminal.</p><p>View your dashboard: <a href=\"{}\" target=\"_blank\">here</a></p></body></html>",
@@ -358,9 +361,9 @@ pub(super) async fn exchange_code_for(
             .map(|s| s.trim_end_matches('.').trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            bail!("Token exchange failed (HTTP {code}): {detail}. Please try /login rayu again.");
+            bail!("Token exchange failed (HTTP {code}): {detail}. Please try signing in again.");
         }
-        bail!("Token exchange failed (HTTP {code}). Please try /login rayu again.");
+        bail!("Token exchange failed (HTTP {code}). Please try signing in again.");
     }
     let session: RayuSession = response
         .json()
@@ -371,10 +374,23 @@ pub(super) async fn exchange_code_for(
     }
     let previous_user_id = super::session::read_session_for(product).map(|s| s.user.id);
     write_session_for(product, &session).context("Could not save the Rayu session")?;
-    // Rayu Auth and Rayu API key are either-or credentials: a fresh account
-    // login invalidates any recorded API-key verdict and cached catalogs for
-    // this product/account without disturbing other products.
-    super::apikey::clear_apikey_state();
+    // RayuCode Auth and Rayu API key are strictly mutually exclusive for the
+    // CLI: a browser sign-in clears any saved RAYU_API_KEY in rayu.env AND any
+    // in-process RAYU_API_KEY env copy so the CLI process never holds two
+    // credentials (even when recovering from an invalid shell-exported key).
+    // Desktop and VS Code keep their own sessions isolated from shared rayu.env.
+    if product == Product::Cli {
+        if let Err(err) = super::apikey::clear_saved_api_key() {
+            crate::logging::warn(&format!(
+                "Could not clear saved Rayu API key during CLI login: {err}"
+            ));
+        }
+        if std::env::var_os(super::RAYU_API_KEY_ENV).is_some() {
+            crate::env::remove_var(super::RAYU_API_KEY_ENV);
+        }
+    } else {
+        super::apikey::clear_apikey_state();
+    }
     super::session::clear_account_caches_for(product, previous_user_id.or(Some(session.user.id)));
     crate::auth::AuthStatus::invalidate_cache_for(product);
     Ok(session.user)
@@ -446,5 +462,100 @@ mod tests {
         let state = pairs.get("state").unwrap();
         assert_eq!(state.len(), 32);
         assert!(state.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    fn spawn_token_mock_server() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expires_at = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let body = serde_json::json!({
+            "accessToken": "access-fresh",
+            "refreshToken": "refresh-1",
+            "expiresAt": expires_at,
+            "user": { "id": 7, "email": "seven@rayu.dev", "displayName": "Seven", "role": "user" }
+        })
+        .to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn cli_oauth_login_clears_saved_api_key_enforcing_single_auth() {
+        let _env = crate::rayu::test_support::RayuTestEnv::new();
+        let base = spawn_token_mock_server();
+        crate::env::set_var("RAYU_API_URL", &base);
+
+        let key = "rayu_sk_live_prior_cli_key_1234";
+        crate::rayu::activate_api_key(key).unwrap();
+        // Even an independent shell-exported key must be cleared in-process on CLI OAuth sign-in.
+        crate::env::set_var(crate::rayu::RAYU_API_KEY_ENV, "rayu_sk_live_shell_env_9999");
+        assert!(crate::rayu::has_saved_api_key());
+        assert!(!crate::rayu::has_usable_session());
+
+        login(RayuLoginOptions {
+            no_browser: true,
+            print_auth_url: false,
+            callback_url: Some(
+                "http://127.0.0.1:43210/callback?code=cli-exclusive&state=state-1".into(),
+            ),
+        })
+        .await
+        .unwrap();
+
+        assert!(crate::rayu::has_usable_session());
+        assert!(
+            !crate::rayu::has_saved_api_key(),
+            "CLI OAuth login must clear any saved RAYU_API_KEY in rayu.env"
+        );
+        assert!(
+            !crate::rayu::has_env_api_key(),
+            "CLI OAuth login must clear matching in-process RAYU_API_KEY"
+        );
+        assert_eq!(
+            crate::rayu::gateway_credential().await.as_deref(),
+            Some("access-fresh")
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_oauth_login_preserves_shared_saved_api_key() {
+        let _env = crate::rayu::test_support::RayuTestEnv::new();
+        let base = spawn_token_mock_server();
+        crate::env::set_var("RAYU_API_URL", &base);
+
+        let key = "rayu_sk_live_shared_cli_key_5678";
+        crate::rayu::save_api_key(key).unwrap();
+        assert!(crate::rayu::has_saved_api_key());
+
+        login_for(
+            Product::Desktop,
+            RayuLoginOptions {
+                no_browser: true,
+                print_auth_url: false,
+                callback_url: Some(
+                    "http://127.0.0.1:43210/callback?code=desktop-isolated&state=state-2".into(),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(crate::rayu::has_usable_session_for(Product::Desktop));
+        assert!(
+            crate::rayu::has_saved_api_key(),
+            "Desktop OAuth login must not clear shared rayu.env used by other products"
+        );
     }
 }

@@ -1,8 +1,7 @@
-//! Single async executor for Rayu OAuth login, API-key validation, and logout.
+//! Single async executor for Rayu OAuth login and API-key validation.
 //!
-//! Shared by both `pre_ui_setup` and the in-TUI `RayuAuthPanel` so task
-//! cancellation, generation fencing, and main-thread credential persistence are
-//! implemented in one place only.
+//! Ensures task cancellation, generation fencing, and main-thread credential
+//! persistence live in one place only for the pre-UI auth screen.
 
 use crate::rayu::{
     self, ApiKeyVerdict, PreparedRayuLogin, RayuAuthSnapshot, mask_api_key_preview,
@@ -10,7 +9,7 @@ use crate::rayu::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::state::{LogoutScope, RayuAuthEffect, RayuAuthState};
+use super::state::{RayuAuthEffect, RayuAuthState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RayuAuthOutcome {
@@ -21,12 +20,6 @@ pub enum RayuAuthOutcome {
         masked_preview: String,
         offline_unverified: bool,
     },
-    SignedOut {
-        summary: String,
-        env_key_still_set: bool,
-    },
-    RunDiagnostics,
-    Closed,
 }
 
 #[derive(Debug)]
@@ -102,26 +95,25 @@ impl RayuAuthRunner {
                     self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 }
                 RayuAuthEffect::ValidateApiKey(key) => self.validate_api_key(state, key),
-                RayuAuthEffect::SaveApiKeyOffline(key) => {
-                    match rayu::activate_api_key(&key) {
-                        Ok(_) => {
-                            let masked = mask_api_key_preview(&key);
-                            state.refresh_snapshot(RayuAuthSnapshot::load(), None);
-                            outcomes.push(RayuAuthOutcome::SignedInApiKey {
-                                masked_preview: masked,
-                                offline_unverified: true,
-                            });
-                        }
-                        Err(err) => {
-                            let followups = state.on_api_key_result(
-                                ApiKeyVerdict::Unavailable,
-                                Some(format!("Could not save Rayu API key: {err}")),
-                                Some(key),
-                            );
-                            debug_assert!(followups.is_empty());
-                        }
+                RayuAuthEffect::SaveApiKeyOffline(key) => match rayu::activate_api_key(&key) {
+                    Ok(_) => {
+                        crate::tui::invalidate_account_header_cache();
+                        let masked = mask_api_key_preview(&key);
+                        state.refresh_snapshot(RayuAuthSnapshot::load());
+                        outcomes.push(RayuAuthOutcome::SignedInApiKey {
+                            masked_preview: masked,
+                            offline_unverified: true,
+                        });
                     }
-                }
+                    Err(err) => {
+                        let followups = state.on_api_key_result(
+                            ApiKeyVerdict::Unavailable,
+                            Some(format!("Could not save Rayu API key: {err}")),
+                            Some(key),
+                        );
+                        debug_assert!(followups.is_empty());
+                    }
+                },
                 RayuAuthEffect::CancelApiKeyValidation => {
                     abort_task(&mut self.apikey_task);
                     self.apikey_generation = self.apikey_generation.wrapping_add(1);
@@ -134,27 +126,7 @@ impl RayuAuthRunner {
                         debug_assert!(paste_effects.is_empty());
                     }
                 }
-                RayuAuthEffect::PerformLogout(scope) => {
-                    if let Some(outcome) = perform_logout(state, scope) {
-                        outcomes.push(outcome);
-                    }
-                }
-                RayuAuthEffect::RunDiagnostics => {
-                    self.cancel_all();
-                    outcomes.push(RayuAuthOutcome::RunDiagnostics);
-                }
-                RayuAuthEffect::RefreshSnapshot => {
-                    crate::auth::AuthStatus::invalidate_cache();
-                    state.refresh_snapshot(
-                        RayuAuthSnapshot::load(),
-                        Some("Account status refreshed.".to_string()),
-                    );
-                }
                 RayuAuthEffect::AuthSucceeded => {}
-                RayuAuthEffect::Closed => {
-                    self.cancel_all();
-                    outcomes.push(RayuAuthOutcome::Closed);
-                }
             }
         }
         outcomes
@@ -176,7 +148,8 @@ impl RayuAuthRunner {
                 {
                     self.oauth_task = None;
                     crate::auth::AuthStatus::invalidate_cache();
-                    state.refresh_snapshot(RayuAuthSnapshot::load(), None);
+                    crate::tui::invalidate_account_header_cache();
+                    state.refresh_snapshot(RayuAuthSnapshot::load());
                     let effects = state.on_oauth_succeeded();
                     debug_assert!(!effects.is_empty());
                     outcomes.push(RayuAuthOutcome::SignedInOAuth { label });
@@ -208,7 +181,8 @@ impl RayuAuthRunner {
                     let masked = mask_api_key_preview(&key);
                     let effects = state.on_api_key_result(verdict, save_error, Some(key));
                     if effects.contains(&RayuAuthEffect::AuthSucceeded) {
-                        state.refresh_snapshot(RayuAuthSnapshot::load(), None);
+                        crate::tui::invalidate_account_header_cache();
+                        state.refresh_snapshot(RayuAuthSnapshot::load());
                         outcomes.push(RayuAuthOutcome::SignedInApiKey {
                             masked_preview: masked,
                             offline_unverified: false,
@@ -335,62 +309,6 @@ impl Drop for RayuAuthRunner {
     fn drop(&mut self) {
         self.cancel_all();
     }
-}
-
-fn perform_logout(state: &mut RayuAuthState, scope: LogoutScope) -> Option<RayuAuthOutcome> {
-    let result = match scope {
-        LogoutScope::All => rayu::logout(),
-        LogoutScope::SessionOnly => rayu::logout_session_only(),
-        LogoutScope::ApiKeyOnly => rayu::logout_api_key(),
-    };
-    if let Err(err) = result {
-        state.on_logout_failed(format!("Sign-out failed: {err}"));
-        return None;
-    }
-    let after = RayuAuthSnapshot::load();
-    let env_key_still_set = after.has_env_api_key();
-    let summary = match scope {
-        LogoutScope::All => {
-            if env_key_still_set {
-                "Signed out of Rayu. Note: RAYU_API_KEY is still set in your shell environment — run `unset RAYU_API_KEY` to clear it."
-                    .to_string()
-            } else {
-                "Signed out of Rayu. Run /login whenever you're ready to sign back in.".to_string()
-            }
-        }
-        LogoutScope::SessionOnly => {
-            if let Some(masked) = after.saved_api_key_masked.as_deref() {
-                format!("Signed out browser account. Saved API key ({masked}) remains active.")
-            } else if env_key_still_set {
-                "Signed out browser account. Shell $RAYU_API_KEY remains active.".to_string()
-            } else {
-                "Signed out browser account.".to_string()
-            }
-        }
-        LogoutScope::ApiKeyOnly => {
-            if let Some(who) = after.oauth_label() {
-                format!(
-                    "Cleared the saved RAYU_API_KEY from {}. Browser account ({who}) remains signed in.",
-                    after.env_file_display
-                )
-            } else if env_key_still_set {
-                format!(
-                    "Cleared the saved RAYU_API_KEY from {}. Note: RAYU_API_KEY is still set in your shell environment.",
-                    after.env_file_display
-                )
-            } else {
-                format!(
-                    "Cleared the saved RAYU_API_KEY from {}.",
-                    after.env_file_display
-                )
-            }
-        }
-    };
-    state.refresh_snapshot(after, None);
-    Some(RayuAuthOutcome::SignedOut {
-        summary,
-        env_key_still_set,
-    })
 }
 
 fn send_event(tx: &mpsc::UnboundedSender<AsyncAuthEvent>, event: AsyncAuthEvent) {

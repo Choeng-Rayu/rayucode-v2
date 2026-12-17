@@ -1976,6 +1976,70 @@ fn render_message_into(
                 acc.push_auto(align_if_unset(line, align));
             }
         }
+        "notice" => {
+            let notice_color = Color::Rgb(255, 193, 7);
+            let prefix = if centered { "◷ " } else { "  ◷ " };
+            let continuation = if centered { "  " } else { "    " };
+            let prefix_width = unicode_width::UnicodeWidthStr::width(prefix);
+            let mut rendered_header = false;
+            if let Some(title) = msg.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                rendered_header = true;
+                let raw_line = acc.raw_plain_lines.len();
+                acc.raw_plain_lines.push(title.to_string());
+                let raw_width = unicode_width::UnicodeWidthStr::width(title);
+                acc.lines.push(
+                    Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(notice_color).bold()),
+                        Span::styled(title.to_string(), Style::default().fg(notice_color).bold()),
+                    ])
+                    .alignment(align),
+                );
+                acc.line_raw_overrides.push(Some(WrappedLineMap {
+                    raw_line,
+                    start_col: 0,
+                    end_col: raw_width,
+                }));
+                acc.line_copy_offsets.push(prefix_width);
+            }
+            for (index, text) in msg.content.lines().enumerate() {
+                let raw_line = acc.raw_plain_lines.len();
+                acc.raw_plain_lines.push(text.to_string());
+                let raw_width = unicode_width::UnicodeWidthStr::width(text);
+                let is_first_without_title = !rendered_header && index == 0;
+                let is_hint = text.trim_start().starts_with("Run ")
+                    || text.trim_start().starts_with("Upgrade ")
+                    || text.trim_start().starts_with("Ask ")
+                    || text.trim_start().starts_with("Update ")
+                    || text.trim_start().starts_with("Purchase ")
+                    || text.trim_start().starts_with("Wait ")
+                    || text.trim_start().starts_with("https://");
+                let text_style = if is_hint {
+                    Style::default().fg(dim_color())
+                } else {
+                    Style::default()
+                };
+                acc.lines.push(
+                    Line::from(vec![
+                        Span::styled(
+                            if is_first_without_title {
+                                prefix
+                            } else {
+                                continuation
+                            },
+                            Style::default().fg(notice_color),
+                        ),
+                        Span::styled(text.to_string(), text_style),
+                    ])
+                    .alignment(align),
+                );
+                acc.line_raw_overrides.push(Some(WrappedLineMap {
+                    raw_line,
+                    start_col: 0,
+                    end_col: raw_width,
+                }));
+                acc.line_copy_offsets.push(prefix_width);
+            }
+        }
         "error" => {
             let error_start_line = acc.lines.len();
             if let Some(target) = error_copy_target(&msg.content, 1) {
@@ -1991,13 +2055,22 @@ fn render_message_into(
                 let raw_line = acc.raw_plain_lines.len();
                 acc.raw_plain_lines.push(text.to_string());
                 let raw_width = unicode_width::UnicodeWidthStr::width(text);
+                let is_diagnostic_meta = text
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("request_id:");
+                let text_style = if is_diagnostic_meta {
+                    Style::default().fg(dim_color())
+                } else {
+                    Style::default().fg(Color::Red)
+                };
                 acc.lines.push(
                     Line::from(vec![
                         Span::styled(
                             if index == 0 { prefix } else { continuation },
                             Style::default().fg(Color::Red),
                         ),
-                        Span::styled(text.to_string(), Style::default().fg(Color::Red)),
+                        Span::styled(text.to_string(), text_style),
                     ])
                     .alignment(align),
                 );

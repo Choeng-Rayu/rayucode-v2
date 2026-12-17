@@ -59,6 +59,8 @@ fn session_mutations_correlate_interleaved_terminals_after_receipt() {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         }
                     }
                 )],
@@ -193,6 +195,8 @@ fn fallible_controls_wait_for_terminal_reply_without_settling_concurrent_turn() 
                                 detail_code: None,
                                 model_code: None,
                                 request_url: None,
+                                retry_after_secs: None,
+                                notice: None,
                             }
                         }
                     )],
@@ -5392,6 +5396,8 @@ fn file_change_errors_correlate_without_disrupting_active_turn() {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     }
                 )],
                 "scoped={scoped}, req={req}"
@@ -5854,4 +5860,69 @@ fn history_marks_decayed_tool_screenshot_placeholders_internal_and_hidden() {
         }
         other => panic!("expected History event, got {other:?}"),
     }
+}
+
+#[test]
+fn set_and_clear_api_key_reject_non_rayu_providers_in_rayu_only_mode() {
+    let _guard = rayucode_build_meta::scoped_other_providers_enabled_for_tests(false);
+    let home = ScopedRayuHome::new("rayu-only-cred");
+    let mut state = BridgeState::default();
+
+    for req in ["set_api_key", "clear_api_key"] {
+        let event = only_reply_event(state.api_request_to_legacy(&json!({
+            "req": req,
+            "id": 91,
+            "provider": "openai-api",
+            "api_key": "sk-test-blocked"
+        })));
+        match event {
+            ApiEvent::Error { code, message, .. } => {
+                assert_eq!(code, ErrorCode::InvalidRequest);
+                assert!(
+                    message.contains(rayucode_base::rayu::other_providers_disabled_message()),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("expected InvalidRequest for {req}, got {other:?}"),
+        }
+    }
+    assert!(
+        !home.path.join(".config").join("rayucode").join("openai.env").exists(),
+        "blocked provider must not write credential files"
+    );
+
+    let outbound = state.api_request_to_legacy(&json!({
+        "req": "set_api_key",
+        "id": 92,
+        "provider": "rayu-api",
+        "api_key": "rayu_sk_live_allowed"
+    }));
+    let [Outbound::Legacy(notify)] = outbound.as_slice() else {
+        panic!("rayu-api must remain allowed in Rayu-only mode: {outbound:?}");
+    };
+    assert_eq!(notify["provider"], "rayu");
+}
+
+#[test]
+fn pending_turn_notice_clears_on_done() {
+    let mut state = BridgeState::default();
+    state.session_id = Some("sess-notice".into());
+    state.observed_turn_active = true;
+
+    let frames = state.legacy_event_to_api(&json!({
+        "type": "turn_stopped",
+        "reason": "limit_reached",
+        "message": "You've used this week's credit allowance."
+    }));
+    assert!(!frames.is_empty());
+    assert!(state.pending_turn_notice.is_some());
+
+    let _done_frames = state.legacy_event_to_api(&json!({
+        "type": "done",
+        "id": 0
+    }));
+    assert!(
+        state.pending_turn_notice.is_none(),
+        "done must clear pending_turn_notice so it cannot leak to a later turn"
+    );
 }

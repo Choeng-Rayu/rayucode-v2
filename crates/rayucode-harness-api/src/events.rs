@@ -33,16 +33,21 @@ pub enum ApiEvent {
         code: ErrorCode,
         message: String,
         /// Optional domain-specific refusal code (e.g. `model_access_request_required`,
-        /// `model_access_request_pending`, `model_policy_acceptance_required`,
-        /// `model_permission_required`). Omitted for ordinary errors.
+        /// `weekly_limit`, `period_limit`, `daily_turn_limit`). Omitted for ordinary errors.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail_code: Option<String>,
-        /// Optional model code associated with a model-access refusal.
+        /// Optional model code associated with a model-access or plan refusal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_code: Option<String>,
-        /// Optional actionable HTTPS URL associated with a model-access refusal.
+        /// Optional actionable HTTPS URL associated with a refusal or limit notice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_url: Option<String>,
+        /// Optional retry-after seconds for short transient rate/capacity limits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_secs: Option<u64>,
+        /// Optional structured usage-limit or error notice carried end-to-end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<Box<crate::TurnNotice>>,
     },
 
     /// Reply to `ListSessions`.
@@ -316,6 +321,8 @@ pub enum ApiEvent {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<Box<crate::TurnNotice>>,
     },
 
     /// The turn finished; the agent is idle.
@@ -656,6 +663,21 @@ pub enum ApiEvent {
     /// Forward-compatibility catch-all: clients must skip this silently.
     #[serde(other)]
     Unknown,
+}
+
+impl ApiEvent {
+    /// Construct a plain [`ApiEvent::Error`] without domain-specific metadata.
+    pub fn plain_error(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+            detail_code: None,
+            model_code: None,
+            request_url: None,
+            retry_after_secs: None,
+            notice: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

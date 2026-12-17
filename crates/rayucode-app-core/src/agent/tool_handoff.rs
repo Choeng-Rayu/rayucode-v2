@@ -194,6 +194,7 @@ pub(super) fn incomplete_turn_stop(stop_reason: Option<&str>) -> Option<ServerEv
                 "The provider stopped with {reason} after automatic continuation attempts were exhausted. Output may be incomplete."
             ),
             provider_stop_reason: Some(reason.to_string()),
+            notice: None,
         })
     } else {
         None

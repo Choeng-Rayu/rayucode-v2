@@ -2151,6 +2151,7 @@ struct NdjsonRunState {
     served_service_tier: Option<String>,
     usage: crate::agent::TokenUsage,
     rayu_credits: Option<f64>,
+    pending_turn_notice: Option<crate::protocol::TurnNotice>,
 }
 
 impl NdjsonRunState {
@@ -3354,13 +3355,18 @@ async fn run_single_message_command_ndjson(
             Ok(())
         }
         Err(err) => {
-            write_stdout_json_line(&serde_json::json!({
+            let notice = crate::rayu::extract_turn_notice_from_anyhow(&err);
+            let mut payload = serde_json::json!({
                 "type": "error",
                 "session_id": session_id,
                 "provider": provider_name,
                 "model": provider.model(),
                 "message": format!("{err:#}"),
-            }))?;
+            });
+            if let Some(notice) = notice {
+                payload["notice"] = serde_json::to_value(notice).unwrap_or(serde_json::Value::Null);
+            }
+            write_stdout_json_line(&payload)?;
             Err(err)
         }
     }
@@ -3628,19 +3634,48 @@ fn emit_ndjson_event(
             stdout,
             &serde_json::json!({ "type": "batch_progress", "progress": progress }),
         ),
+        ServerEvent::TurnStopped {
+            reason,
+            message,
+            provider_stop_reason,
+            notice,
+        } => {
+            state.pending_turn_notice = notice.as_deref().cloned();
+            let mut payload = serde_json::json!({
+                "type": "turn_stopped",
+                "reason": reason,
+                "message": message,
+                "provider_stop_reason": provider_stop_reason,
+            });
+            if let Some(notice) = notice {
+                payload["notice"] = serde_json::to_value(notice).unwrap_or(serde_json::Value::Null);
+            }
+            write_json_line(stdout, &payload)
+        }
         ServerEvent::Error {
             message,
             retry_after_secs,
             ..
-        } => write_json_line(
-            stdout,
-            &serde_json::json!({
+        } => {
+            let notice = state
+                .pending_turn_notice
+                .take()
+                .or_else(|| crate::rayu::extract_turn_notice_from_text(&message));
+            let mut payload = serde_json::json!({
                 "type": "error",
                 "message": message,
                 "retry_after_secs": retry_after_secs,
-            }),
-        ),
-        ServerEvent::Ack { .. } | ServerEvent::Done { .. } | ServerEvent::Pong { .. } => Ok(()),
+            });
+            if let Some(notice) = notice {
+                payload["notice"] = serde_json::to_value(notice).unwrap_or(serde_json::Value::Null);
+            }
+            write_json_line(stdout, &payload)
+        }
+        ServerEvent::Done { .. } => {
+            state.pending_turn_notice = None;
+            Ok(())
+        }
+        ServerEvent::Ack { .. } | ServerEvent::Pong { .. } => Ok(()),
         _ => Ok(()),
     }
 }

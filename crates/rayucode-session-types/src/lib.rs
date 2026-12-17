@@ -1180,6 +1180,8 @@ mod session_search_tests {
     }
 }
 
+pub use rayucode_message_types::{TurnNotice, TurnNoticeSeverity};
+
 /// Why a turn stopped abnormally. Natural completion has no stop reason.
 /// Unknown future reasons remain decodable by older clients.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

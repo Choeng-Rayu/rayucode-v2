@@ -867,6 +867,8 @@ pub enum StreamEvent {
         message: String,
         /// Seconds until rate limit resets (if this is a rate limit error)
         retry_after_secs: Option<u64>,
+        /// Optional structured usage-limit or error notice carried end-to-end.
+        notice: Option<Box<TurnNotice>>,
     },
     /// Provider session ID (for conversation resume)
     SessionId(String),
@@ -893,6 +895,74 @@ pub enum StreamEvent {
         provider: String,
         item: serde_json::Value,
     },
+}
+
+/// Severity of a structured turn notice.
+///
+/// Usage, pacing, quota, plan, and temporary rate limits use [`Self::Limit`]
+/// so clients render a calm amber/info notice card instead of a red "Error".
+/// Genuine auth, network, invalid-request, and server failures use [`Self::Error`].
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnNoticeSeverity {
+    Limit,
+    Error,
+}
+
+/// Structured user-facing notice for a stopped or failed turn.
+///
+/// Carried additively from `rayucode-base` (`RayuGatewayError`) through
+/// `StreamEvent::Error`, `ServerEvent::TurnStopped`/`Error`, and
+/// `ApiEvent::TurnStopped`/`Error` so CLI/TUI, Desktop, VS Code, and Telegram
+/// render identical, calm, action-oriented notices without regex scraping.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct TurnNotice {
+    pub severity: TurnNoticeSeverity,
+    /// Machine-readable category: `pacing_limit`, `credit_limit`, `daily_limit`,
+    /// `team_limit`, `api_key_limit`, `rate_limit`, `provider_limit`, `plan_access`,
+    /// `model_access`, `auth_required`, `account_inactive`, `service_unavailable`,
+    /// `custom_model_notice`, `invalid_request`, `network`, or `internal`.
+    pub category: String,
+    /// Gateway/provider machine reason (e.g. `session_window_limit`, `weekly_limit`,
+    /// `period_limit`, `daily_turn_limit`, `pool_limit`, `team_plan_required`,
+    /// `api_key_credit_limit`, `api_key_rpm_limit`, `concurrency`, `requests`,
+    /// `provider_rate_limited`, or a `model_access_*` code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Calm human-readable headline (never includes raw `(HTTP 429)`).
+    pub title: String,
+    /// Calm human-readable explanation (never appends raw `request_id:` lines).
+    pub message: String,
+    /// Limit scope: `"personal"`, `"team"`, or `"api_key"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Authoritative reset/retry duration in seconds (unclamped for quota resets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_seconds: Option<u64>,
+    /// True ONLY for short transient rate/capacity limits safe to retry soon.
+    #[serde(default)]
+    pub transient: bool,
+    /// Original HTTP status code (surfaced only inside collapsible Details).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Support correlation ID (surfaced inside collapsible Details / muted line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Primary actionable web URL (e.g. `/dashboard/plan`, `/dashboard/team`, `/dashboard/api-keys`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_url: Option<String>,
+    /// Optional secondary actionable web URL (e.g. `/dashboard/credits`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_url: Option<String>,
+    /// Associated model code for per-model limits/access refusals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_code: Option<String>,
+    /// API key credit spending cap when `reason == "api_key_credit_limit"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_limit: Option<f64>,
+    /// True when the user can self-serve unlock via "Use all credits" (personal pacing limit).
+    #[serde(default)]
+    pub can_enable_use_all_credits: bool,
 }
 
 /// Apply a provider's late text correction only to an exact trailing match.

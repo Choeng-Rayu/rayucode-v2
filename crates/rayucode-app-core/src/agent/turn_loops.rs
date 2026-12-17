@@ -889,6 +889,7 @@ impl Agent {
                     StreamEvent::Error {
                         message,
                         retry_after_secs,
+                        notice,
                     } => {
                         if trace {
                             eprintln!("[trace] stream_error {}", message);
@@ -938,7 +939,7 @@ impl Agent {
                                 ),
                             ],
                         );
-                        return Err(StreamError::new(message, retry_after_secs).into());
+                        return Err(StreamError::with_notice(message, retry_after_secs, notice).into());
                     }
                 }
             }

@@ -51,6 +51,31 @@ pub fn account_url() -> String {
     format!("{}/dashboard", web_base())
 }
 
+/// The signed-in plan & pacing management page on rayu-web.
+pub fn plan_url() -> String {
+    format!("{}/dashboard/plan", web_base())
+}
+
+/// The pay-as-you-go credit top-up page on rayu-web.
+pub fn credits_url() -> String {
+    format!("{}/dashboard/credits", web_base())
+}
+
+/// The usage analytics page on rayu-web.
+pub fn usage_url() -> String {
+    format!("{}/dashboard/usage", web_base())
+}
+
+/// The team workspace & pool management page on rayu-web.
+pub fn team_url() -> String {
+    format!("{}/dashboard/team", web_base())
+}
+
+/// The account settings page on rayu-web.
+pub fn settings_url() -> String {
+    format!("{}/dashboard/settings", web_base())
+}
+
 /// The API key management page on rayu-web.
 pub fn api_keys_url() -> String {
     format!("{}/dashboard/api-keys", web_base())

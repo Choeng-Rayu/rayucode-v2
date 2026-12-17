@@ -924,6 +924,7 @@ fn turn_footer_line(
             rayucode_tui_style::theme::success_color(),
         ),
         Interrupted => ("◼", "Rayu interrupted".into(), "Ra stop", rgb(225, 165, 90)),
+        LimitReached => ("◷", "Usage limit reached".into(), "Ra limit", rgb(255, 193, 7)),
         Failed => (
             "✗",
             "Rayu failed".into(),

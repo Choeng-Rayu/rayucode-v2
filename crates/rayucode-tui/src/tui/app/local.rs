@@ -31,23 +31,25 @@ pub(super) async fn process_turn_with_input(
     {
         Ok(()) => {
             app.last_stream_error = None;
+            app.last_turn_was_limit = false;
             app.last_submitted_input = None;
         }
         Err(error) => {
+            let notice = crate::rayu::extract_turn_notice_from_anyhow(&error);
             let err_str = crate::util::format_error_chain(&error);
             if super::is_request_payload_too_large_error(&err_str) {
                 if !app
                     .try_recover_payload_too_large_and_retry(terminal, event_stream)
                     .await
                 {
-                    app.handle_turn_error(err_str);
+                    app.handle_turn_error_with_notice(err_str, notice);
                 }
             } else if is_context_limit_error(&err_str) {
                 if !app.try_auto_compact_and_retry(terminal, event_stream).await {
-                    app.handle_turn_error(err_str);
+                    app.handle_turn_error_with_notice(err_str, notice);
                 }
             } else {
-                app.handle_turn_error(err_str);
+                app.handle_turn_error_with_notice(err_str, notice);
             }
         }
     }
@@ -136,7 +138,6 @@ pub(super) fn handle_tick(app: &mut App) -> bool {
     needs_redraw |= app.refresh_side_panel_linked_content_if_due();
     needs_redraw |= app.poll_model_picker_load();
     needs_redraw |= app.poll_model_access_dialog_local();
-    needs_redraw |= app.poll_rayu_auth_panel();
     needs_redraw |= app.poll_pop_messages();
     needs_redraw |= app.poll_session_picker_load();
     needs_redraw |= app.poll_session_picker_presence();
@@ -666,7 +667,9 @@ fn handle_input_shell_completed(app: &mut App, shell: InputShellCompleted) {
 }
 
 pub(super) fn finish_turn(app: &mut App) {
-    let outcome = if app.last_stream_error.is_some() {
+    let outcome = if app.last_turn_was_limit {
+        crate::tui::TurnFooterOutcome::LimitReached
+    } else if app.last_stream_error.is_some() {
         crate::tui::TurnFooterOutcome::Failed
     } else {
         crate::tui::TurnFooterOutcome::Completed

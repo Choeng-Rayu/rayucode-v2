@@ -287,9 +287,15 @@ impl SseParser {
                     data,
                     self.model.as_deref(),
                 );
+                let notice = err.to_turn_notice();
+                let retry_after_secs = notice
+                    .transient
+                    .then_some(notice.reset_seconds)
+                    .flatten();
                 self.queue.push_back(Ok(StreamEvent::Error {
                     message: err.message,
-                    retry_after_secs: None,
+                    retry_after_secs,
+                    notice: Some(Box::new(notice)),
                 }));
             }
             _ => {
@@ -773,7 +779,8 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(
             events[0].as_ref().unwrap(),
-            StreamEvent::Error { message, retry_after_secs: None } if message.contains("Overloaded")
+            StreamEvent::Error { message, retry_after_secs: None, notice: Some(n) }
+                if message.contains("Overloaded") && n.category == "service_unavailable"
         ));
     }
 

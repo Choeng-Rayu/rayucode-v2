@@ -245,8 +245,6 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/auth", "Show authentication status"),
     RegisteredCommand::public("/login", "Login to a provider"),
     RegisteredCommand::public("/logout", "Log out of a provider"),
-    RegisteredCommand::public("/account", "Open the combined account picker"),
-    RegisteredCommand::public("/accounts", "Alias for /account"),
     RegisteredCommand::public("/cache", "Show cache stats; extend/5m saves Anthropic TTL"),
     RegisteredCommand::public("/debug-visual", "Toggle visual debug overlay"),
     RegisteredCommand::public("/screenshot-mode", "Toggle screenshot capture mode"),
@@ -272,9 +270,19 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
 /// never be invisible to users.
 pub(crate) fn registered_command_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
     let other = crate::rayu::other_providers_enabled();
-    REGISTERED_COMMANDS.iter().filter(move |c| !c.hidden && (other || c.name != "/reset")).map(move |c| {
-        (c.name, if other { c.help } else { super::rayu_auth_panel::rayu_only_command_help(c.name, c.help) })
-    })
+    REGISTERED_COMMANDS
+        .iter()
+        .filter(move |c| !c.hidden && (other || !matches!(c.name, "/reset" | "/login")))
+        .map(move |c| {
+            (
+                c.name,
+                if other {
+                    c.help
+                } else {
+                    super::auth::rayu_only_command_help(c.name, c.help)
+                },
+            )
+        })
 }
 
 pub(crate) fn registered_command_names() -> impl Iterator<Item = &'static str> {
@@ -980,163 +988,50 @@ impl App {
             return self.rank_suggestions(input, suggestions);
         }
 
-        if prefix.starts_with("/login ") || prefix.starts_with("/auth ") {
-            let base = if prefix.starts_with("/auth ") {
-                "/auth"
-            } else {
-                "/login"
-            };
-            let mut suggestions: Vec<(String, &'static str)> = Vec::new();
-            if base == "/auth" {
-                suggestions.push(("/auth doctor".into(), "Diagnose provider auth issues"));
+        if prefix.starts_with("/auth ") {
+            let mut suggestions: Vec<(String, &'static str)> = vec![
+                ("/auth status".into(), "Show active authentication status"),
+                ("/auth doctor".into(), "Diagnose authentication status"),
+            ];
+            if crate::rayu::other_providers_enabled() {
+                suggestions.extend(
+                    crate::provider_catalog::tui_login_providers()
+                        .iter()
+                        .map(|provider| (format!("/auth {}", provider.id), provider.menu_detail)),
+                );
             }
-            suggestions.extend(
+            return self.rank_suggestions(input, suggestions);
+        }
+
+        if prefix.starts_with("/login ") {
+            if !crate::rayu::other_providers_enabled() {
+                return Vec::new();
+            }
+            let suggestions: Vec<(String, &'static str)> =
                 crate::provider_catalog::tui_login_providers()
                     .iter()
-                    .map(|provider| (format!("{} {}", base, provider.id), provider.menu_detail)),
-            );
-            if !crate::rayu::other_providers_enabled() {
-                suggestions.push((
-                    format!("{} rayu-api", base),
-                    "Authenticate with a Rayu API key (RAYU_API_KEY)",
-                ));
-            }
+                    .map(|provider| (format!("/login {}", provider.id), provider.menu_detail))
+                    .collect();
             return self.rank_suggestions(input, suggestions);
         }
 
         if prefix.starts_with("/logout ") {
+            if !crate::rayu::other_providers_enabled() {
+                return Vec::new();
+            }
             let mut suggestions: Vec<(String, &'static str)> = Vec::new();
-            if !crate::rayu::other_providers_enabled() {
-                suggestions.push((
-                    "/logout rayu".into(),
-                    "Clear Rayu account session, saved API key, and caches",
-                ));
-                suggestions.push((
-                    "/logout rayu-api".into(),
-                    "Clear saved RAYU_API_KEY from rayu.env",
-                ));
-            } else {
-                suggestions.push(("/logout all".into(), "Log out of all configured providers"));
-                suggestions.extend(
-                    crate::provider_catalog::tui_login_providers()
-                        .iter()
-                        .filter(|provider| {
-                            !matches!(
-                                provider.target,
-                                crate::provider_catalog::LoginProviderTarget::AutoImport
-                            )
-                        })
-                        .map(|provider| (format!("/logout {}", provider.id), provider.menu_detail)),
-                );
-                suggestions.push((
-                    "/logout rayu-api".into(),
-                    "Clear saved RAYU_API_KEY from rayu.env",
-                ));
-            }
-            return self.rank_suggestions(input, suggestions);
-        }
-
-        if prefix.starts_with("/account ") || prefix.starts_with("/accounts ") {
-            if !crate::rayu::other_providers_enabled() {
-                let suggestions = vec![
-                    ("/account list".into(), "Open Rayu account actions"),
-                    ("/account rayu".into(), "Open Rayu account actions"),
-                    (
-                        "/account rayu status".into(),
-                        "Inspect Rayu account profile, plan, and remaining credits",
-                    ),
-                    (
-                        "/account rayu login".into(),
-                        "Sign in or refresh Rayu account login",
-                    ),
-                    (
-                        "/account rayu api-key".into(),
-                        "Configure or replace RAYU_API_KEY",
-                    ),
-                    (
-                        "/account rayu manage".into(),
-                        "Open Rayu account dashboard in browser",
-                    ),
-                    ("/account rayu logout".into(), "Log out of Rayu"),
-                    (
-                        "/account rayu settings".into(),
-                        "Show Rayu account commands and defaults",
-                    ),
-                    (
-                        "/account rayu doctor".into(),
-                        "Diagnose Rayu authentication status",
-                    ),
-                    (
-                        "/account default-provider".into(),
-                        "Set preferred default provider (rayu or auto)",
-                    ),
-                    (
-                        "/account default-model".into(),
-                        "Set preferred default model",
-                    ),
-                ];
-                return self.rank_suggestions(input, suggestions);
-            }
-            let mut suggestions = vec![
-                ("/account list".into(), "Open all provider/account actions"),
-                ("/account switch".into(), "Switch active account by label"),
-                (
-                    "/account default-provider".into(),
-                    "Set preferred default provider",
-                ),
-                (
-                    "/account default-model".into(),
-                    "Set preferred default model",
-                ),
-                (
-                    "/account openai-compatible settings".into(),
-                    "Inspect custom OpenAI-compatible settings",
-                ),
-                (
-                    "/account openai-compatible api-base".into(),
-                    "Set custom OpenAI-compatible API base",
-                ),
-            ];
-            for provider in crate::provider_catalog::login_providers() {
-                suggestions.push((
-                    format!("/account {}", provider.id),
-                    "Open this provider's account/settings actions",
-                ));
-                suggestions.push((
-                    format!("/account {} settings", provider.id),
-                    "Show provider-specific settings",
-                ));
-                suggestions.push((
-                    format!("/account {} login", provider.id),
-                    "Start or refresh login for this provider",
-                ));
-            }
-            suggestions.push(("/account claude add".into(), "Add a new Claude account"));
-            suggestions.push(("/account openai add".into(), "Add a new OpenAI account"));
-            suggestions.push((
-                "/account openai transport".into(),
-                "Set OpenAI transport preference",
-            ));
-            suggestions.push((
-                "/account openai effort".into(),
-                "Set OpenAI reasoning effort preference",
-            ));
-            if let Ok(accounts) = crate::auth::claude::list_accounts() {
-                for account in accounts {
-                    suggestions.push((
-                        format!("/account claude switch {}", account.label),
-                        "Switch to this Claude account",
-                    ));
-                }
-            }
-            if let Ok(accounts) = crate::auth::codex::list_accounts() {
-                for account in accounts {
-                    suggestions.push((
-                        format!("/account openai switch {}", account.label),
-                        "Switch to this OpenAI account",
-                    ));
-                }
-            }
+            suggestions.push(("/logout all".into(), "Log out of all configured providers"));
+            suggestions.extend(
+                crate::provider_catalog::tui_login_providers()
+                    .iter()
+                    .filter(|provider| {
+                        !matches!(
+                            provider.target,
+                            crate::provider_catalog::LoginProviderTarget::AutoImport
+                        )
+                    })
+                    .map(|provider| (format!("/logout {}", provider.id), provider.menu_detail)),
+            );
             return self.rank_suggestions(input, suggestions);
         }
 
@@ -1417,7 +1312,6 @@ impl App {
     pub(super) fn command_suggestions_signature(&self) -> CommandSuggestionsSignature {
         CommandSuggestionsSignature {
             pending_login: self.pending_login.is_some(),
-            pending_account_input: self.pending_account_input.is_some(),
             pending_ssh_remote_name: self.pending_ssh_remote_name.is_some(),
             inline_preview_kind: self
                 .inline_interactive_state
@@ -1440,10 +1334,7 @@ impl App {
         // answer box, not a command line. Rendering the full command palette
         // there is misleading (issue #496): the only command those prompts
         // advertise is /cancel, so suggest exactly that and nothing else.
-        if signature.pending_login
-            || signature.pending_account_input
-            || signature.pending_ssh_remote_name
-        {
+        if signature.pending_login || signature.pending_ssh_remote_name {
             let input = self.input.trim_start();
             let typed = input.trim_end();
             if !typed.is_empty() && typed.starts_with('/') && "/cancel".starts_with(typed) {
@@ -1764,26 +1655,9 @@ impl App {
     }
 
     /// Get suggestion prompts for new users on the initial empty screen.
-    /// Returns (label, prompt_text) pairs. Empty once user is experienced or not authenticated.
+    /// Returns (label, prompt_text) pairs. Empty — auth is handled by the
+    /// standalone first-launch / post-logout screen rather than a `/login` button.
     pub fn suggestion_prompts(&self) -> Vec<(String, String)> {
-        if crate::tui::is_ssh_remote() {
-            return Vec::new();
-        }
-        let preview_mode = self.onboarding_preview_mode;
-        let is_canary = if self.is_remote {
-            self.remote_is_canary.unwrap_or(self.session.is_canary)
-        } else {
-            self.session.is_canary
-        };
-        if is_canary && !preview_mode {
-            return Vec::new();
-        }
-
-        let auth = crate::auth::AuthStatus::check_fast();
-        if !auth.has_any_available() {
-            return vec![("Log in to get started".to_string(), "/login".to_string())];
-        }
-
         Vec::new()
     }
 
@@ -1990,17 +1864,6 @@ impl App {
                 | "/transport"
                 | "/login"
                 | "/auth"
-                | "/account"
-                | "/account claude"
-                | "/account switch"
-                | "/account openai"
-                | "/account openai-compatible"
-                | "/account default-provider"
-                | "/account default-model"
-                | "/account claude switch"
-                | "/account claude remove"
-                | "/account openai switch"
-                | "/account openai remove"
                 | "/usage"
                 | "/reset"
                 | "/poke"

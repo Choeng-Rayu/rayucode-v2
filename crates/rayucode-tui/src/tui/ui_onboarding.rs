@@ -40,13 +40,14 @@ fn welcome_accent() -> Color {
 /// run user is never visibly trapped. Kept dim and on its own line so it never
 /// competes with the primary action.
 fn push_esc_skip_hint(lines: &mut Vec<Line<'static>>, align: Alignment) {
+    let hint = if crate::rayu::other_providers_enabled() {
+        "Esc to skip onboarding (log in later with /login)."
+    } else {
+        "Esc to skip onboarding."
+    };
     lines.push(Line::from(""));
     lines.push(
-        Line::from(Span::styled(
-            "Esc to skip onboarding (log in later with /login).",
-            Style::default().fg(dim_color()),
-        ))
-        .alignment(align),
+        Line::from(Span::styled(hint, Style::default().fg(dim_color()))).alignment(align),
     );
 }
 

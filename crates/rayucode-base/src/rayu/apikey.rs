@@ -279,7 +279,8 @@ pub fn record_daemon_startup_saved_api_key() {
 
 /// Synchronize the daemon's in-process `RAYU_API_KEY` env var and cached
 /// validation state whenever `rayu.env` changes after startup (added, rotated,
-/// or cleared).
+/// or cleared), clearing an adopted or matching in-process copy when `rayu.env`
+/// is removed by logout or OAuth sign-in.
 ///
 /// Returns `true` if `rayu.env` changed since the last observed fingerprint.
 pub fn sync_daemon_env_key_from_saved_file() -> bool {
@@ -297,13 +298,17 @@ pub fn sync_daemon_env_key_from_saved_file() -> bool {
         }
         Some(state) if state.fingerprint == current_fp => false,
         Some(state) => {
+            let previous_fp = state.fingerprint.clone();
             state.fingerprint = current_fp;
             let update_env = match saved {
                 Some(new_key) if std::env::var_os(RAYU_API_KEY_ENV).is_some() => {
                     state.adopted_into_env = true;
                     Some(Some(new_key))
                 }
-                None if state.adopted_into_env => {
+                None if state.adopted_into_env
+                    || (previous_fp.is_some()
+                        && read_env_api_key().as_deref().map(fingerprint) == previous_fp) =>
+                {
                     state.adopted_into_env = false;
                     Some(None)
                 }

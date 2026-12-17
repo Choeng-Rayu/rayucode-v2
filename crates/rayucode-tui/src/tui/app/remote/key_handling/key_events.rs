@@ -147,14 +147,6 @@ pub(super) async fn handle_remote_key_internal(
         return app.handle_login_picker_key(code, modifiers);
     }
 
-    if app.account_picker_overlay.is_some() {
-        if let Some(command) = app.next_account_picker_action(code, modifiers)? {
-            app.handle_account_picker_command_remote(remote, command)
-                .await?;
-        }
-        return Ok(());
-    }
-
     // Copy-selection mode owns the keyboard, mirroring the local path in
     // `input::handle_modal_key`. Without this, Enter/Y fell through to the
     // composer in client mode: Enter submitted the draft and letters were
@@ -548,10 +540,6 @@ pub(super) async fn handle_remote_key_internal(
     }
 
     if app.handle_command_suggestion_key(code, modifiers) {
-        return Ok(());
-    }
-
-    if input::handle_account_shortcut(app, code, modifiers) {
         return Ok(());
     }
 

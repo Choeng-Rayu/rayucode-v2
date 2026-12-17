@@ -75,6 +75,8 @@ fn context_cap_returns_budget_clears_and_preserves_errors() {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             ),
         )

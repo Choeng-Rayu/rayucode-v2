@@ -1158,12 +1158,6 @@ impl TuiState for BenchState {
         None
     }
 
-    fn account_picker_overlay(
-        &self,
-    ) -> Option<&std::cell::RefCell<rayucode::tui::account_picker::AccountPicker>> {
-        None
-    }
-
     fn usage_overlay(
         &self,
     ) -> Option<&std::cell::RefCell<rayucode::tui::usage_overlay::UsageOverlay>> {

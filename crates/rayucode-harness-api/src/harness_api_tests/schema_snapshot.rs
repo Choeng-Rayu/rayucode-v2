@@ -1417,6 +1417,8 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
         detail_code: None,
         model_code: None,
         request_url: None,
+        retry_after_secs: None,
+        notice: None,
     };
     assert!(
         serde_json::to_string(&busy)
@@ -1429,6 +1431,8 @@ fn v1_16_capabilities_config_and_frame_fidelity_round_trip() {
         detail_code: None,
         model_code: None,
         request_url: None,
+        retry_after_secs: None,
+        notice: None,
     };
     assert!(
         serde_json::to_string(&unsupported)
@@ -1469,6 +1473,8 @@ fn v1_18_model_access_governance_contract_is_stable() {
             detail_code: None,
             model_code: None,
             request_url: None,
+            retry_after_secs: None,
+            notice: None,
         }
     );
     let legacy_json = serde_json::to_string(&legacy_err).unwrap();
@@ -1482,6 +1488,8 @@ fn v1_18_model_access_governance_contract_is_stable() {
         request_url: Some(
             "https://rayucode.com/dashboard/models/request/deepseek-4.1-flash-1017-special".into(),
         ),
+        retry_after_secs: None,
+        notice: None,
     };
     let governed_json = serde_json::to_string(&governed_err).unwrap();
     assert!(governed_json.contains(r#""detail_code":"model_access_request_required""#));

@@ -65,6 +65,18 @@ impl DisplayMessage {
         }
     }
 
+    /// Create a calm usage/pacing/rate-limit notice (never styled as a red error).
+    pub fn notice(title: Option<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "notice".to_string(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            duration_secs: None,
+            title,
+            tool_data: None,
+        }
+    }
+
     /// Create a system message.
     pub fn system(content: impl Into<String>) -> Self {
         Self {
