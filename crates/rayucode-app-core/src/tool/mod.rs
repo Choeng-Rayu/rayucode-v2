@@ -2383,9 +2383,16 @@ mod permission_mode_registry_tests {
         })
         .await;
 
-        // Orchestrator mode blocks write/bash and permits swarm/read.
+        // Orchestrator mode blocks write and permits swarm/read/bash.
         conn.set_mode(PermissionMode::Orchestrator);
         permission_gate::scope("s-orch", Some(conn.clone()), async {
+            let defs = registry.definitions_for_session("s-orch").await;
+            let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+            assert!(names.contains(&"read"));
+            assert!(names.contains(&"swarm"));
+            assert!(names.contains(&"bash"));
+            assert!(!names.contains(&"write"));
+
             let ctx = ToolContext {
                 session_id: "s-orch".into(),
                 message_id: "m1".into(),
@@ -2395,6 +2402,16 @@ mod permission_mode_registry_tests {
                 graceful_shutdown_signal: None,
                 execution_mode: ToolExecutionMode::AgentTurn,
             };
+            let bash_out = registry
+                .execute(
+                    "bash",
+                    json!({"command": "echo orchestrator-ok", "intent": "verify bash"}),
+                    ctx.clone(),
+                )
+                .await
+                .expect("bash must be allowed in Orchestrator mode");
+            assert!(bash_out.output.contains("orchestrator-ok"));
+
             let err = registry
                 .execute(
                     "write",

@@ -125,6 +125,12 @@ fn is_plan_blocked_delegation_tool(name: &str) -> bool {
         || matches!(resolved, "swarm" | "communicate" | "subagent" | "task")
 }
 
+fn is_orchestrator_allowed_bash_tool(name: &str) -> bool {
+    let unqualified = name.strip_prefix("functions.").unwrap_or(name);
+    let resolved = super::Registry::resolve_tool_name(unqualified);
+    matches!(resolved, "bash" | "shell" | "run_command")
+}
+
 /// Whether `name` should be hidden from the model's tool definitions under `mode`.
 pub(crate) fn is_tool_hidden_for_mode(mode: PermissionMode, name: &str) -> bool {
     match mode {
@@ -134,10 +140,12 @@ pub(crate) fn is_tool_hidden_for_mode(mode: PermissionMode, name: &str) -> bool 
                 ToolPermissionClass::Edit | ToolPermissionClass::Command
             ) || is_plan_blocked_delegation_tool(name)
         }
-        PermissionMode::Orchestrator => matches!(
-            classify_tool(name),
-            ToolPermissionClass::Edit | ToolPermissionClass::Command
-        ),
+        PermissionMode::Orchestrator => {
+            matches!(
+                classify_tool(name),
+                ToolPermissionClass::Edit | ToolPermissionClass::Command
+            ) && !is_orchestrator_allowed_bash_tool(name)
+        }
         PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::FullManage => false,
     }
 }
@@ -289,13 +297,15 @@ pub(crate) fn apply_mode_change(
 }
 
 const ORCHESTRATOR_SWARM_TOOL_OVERRIDE: &str = "\
-Orchestrator Mode is active: you are strictly a Swarm Orchestrator and direct file edit and \
-shell/command tools are disabled on this session. You MUST use this `swarm` tool \
-(`action: \"spawn\"`, with a clear `label` and self-contained brief) to delegate ALL actionable \
-work — workspace edits, file creation/deletion, shell commands, builds, tests, git operations, \
-active skill execution, debugging, refactoring, and multi-file investigations — to swarm workers \
-(which run with Full Manage access). Ignore any inline-edit, single-file-shortcut, or \
-avoid-verifiers guidance below while Orchestrator Mode is active.\n\n";
+Orchestrator Mode is active: you are a Swarm Orchestrator and direct file-edit tools are \
+disabled on this session (while `bash` remains enabled on the main agent for direct shell \
+commands, inspections, and verification). You MUST use this `swarm` tool \
+(`action: \"spawn\"`, with a clear `label` and self-contained brief) to delegate workspace \
+edits, file creation/deletion, active skill execution, refactoring, and multi-file \
+investigations/implementations to swarm workers (which run with Full Manage access). Do not \
+use `bash` to bypass disabled file-edit tools for editing workspace files. Ignore any \
+inline-edit, single-file-shortcut, or avoid-verifiers guidance below while Orchestrator Mode \
+is active.\n\n";
 
 /// Async hook invoked after a tool (such as `exit_plan_mode`) transitions the
 /// active session's permission mode mid-turn, allowing the server to auto-enroll
@@ -441,9 +451,9 @@ fn check_mode_policy(mode: PermissionMode, tool_name: &str) -> Result<()> {
         (
             PermissionMode::Orchestrator,
             ToolPermissionClass::Edit | ToolPermissionClass::Command,
-        ) => {
+        ) if !is_orchestrator_allowed_bash_tool(tool_name) => {
             bail!(
-                "Blocked by Orchestrator mode: delegate workspace changes and commands to a swarm worker using the `swarm` tool (action: \"spawn\") (tool '{tool_name}' is blocked)"
+                "Blocked by Orchestrator mode: delegate workspace edits and restricted tools to a swarm worker using the `swarm` tool (action: \"spawn\") (tool '{tool_name}' is blocked)"
             )
         }
         _ => Ok(()),
@@ -1106,45 +1116,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orchestrator_mode_hides_direct_edits_and_allows_coordination() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+    async fn orchestrator_mode_hides_direct_edits_and_allows_coordination_and_bash() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let conn = Arc::new(PermissionConnection::new(tx));
         conn.set_mode(PermissionMode::Orchestrator);
 
-        assert!(!is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "read"
-        ));
-        assert!(!is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "swarm"
-        ));
-        assert!(!is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "subagent"
-        ));
-        assert!(!is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "task"
-        ));
-        assert!(is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "edit"
-        ));
-        assert!(is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "write"
-        ));
-        assert!(is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "bash"
-        ));
+        for visible in [
+            "read",
+            "swarm",
+            "subagent",
+            "task",
+            "bash",
+            "shell",
+            "shell_exec",
+            "run_command",
+            "Bash",
+            "functions.bash",
+            "functions.shell_exec",
+        ] {
+            assert!(
+                !is_tool_hidden_for_mode(PermissionMode::Orchestrator, visible),
+                "expected {visible} to be visible in Orchestrator mode"
+            );
+        }
+        for hidden in [
+            "edit",
+            "write",
+            "apply_patch",
+            "notebook_edit",
+            "browser",
+            "browser_click",
+            "open",
+            "mcp",
+            "mcp__github__create_issue",
+        ] {
+            assert!(
+                is_tool_hidden_for_mode(PermissionMode::Orchestrator, hidden),
+                "expected {hidden} to remain hidden in Orchestrator mode"
+            );
+        }
 
         scope("s1", Some(conn.clone()), async {
             assert!(authorize("s1", "read", &json!({})).await.is_ok());
             assert!(authorize("s1", "swarm", &json!({})).await.is_ok());
             assert!(authorize("s1", "subagent", &json!({})).await.is_ok());
-            for blocked in ["edit", "write", "bash", "browser_click"] {
+            for allowed_shell in [
+                "bash",
+                "shell",
+                "shell_exec",
+                "run_command",
+                "Bash",
+                "functions.bash",
+            ] {
+                assert!(
+                    authorize("s1", allowed_shell, &json!({"command": "echo ok"}))
+                        .await
+                        .is_ok(),
+                    "expected {allowed_shell} to be allowed in Orchestrator mode"
+                );
+            }
+            for blocked in ["edit", "write", "apply_patch", "browser_click", "mcp"] {
                 let err = authorize("s1", blocked, &json!({})).await.unwrap_err();
                 assert!(
                     err.to_string().contains("Blocked by Orchestrator mode"),
@@ -1153,6 +1184,27 @@ mod tests {
             }
         })
         .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "Orchestrator mode must not emit interactive prompts for allowed bash calls"
+        );
+
+        let mut local_tools = vec![
+            ToolDefinition::new("read", "read", json!({})),
+            ToolDefinition::new("edit", "edit", json!({})),
+            ToolDefinition::new("write", "write", json!({})),
+            ToolDefinition::new("bash", "bash", json!({})),
+            ToolDefinition::new("browser", "browser", json!({})),
+            ToolDefinition::new("swarm", "swarm", json!({})),
+        ];
+        prepare_local_tools_for_mode(PermissionMode::Orchestrator, &mut local_tools);
+        let local_names: Vec<&str> = local_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(local_names.contains(&"read"));
+        assert!(local_names.contains(&"bash"));
+        assert!(local_names.contains(&"swarm"));
+        assert!(!local_names.contains(&"edit"));
+        assert!(!local_names.contains(&"write"));
+        assert!(!local_names.contains(&"browser"));
     }
 
     #[tokio::test]

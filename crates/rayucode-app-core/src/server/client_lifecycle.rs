@@ -1824,7 +1824,7 @@ pub(super) async fn handle_client(
                         mode,
                     );
                     if mode == crate::protocol::PermissionMode::Orchestrator {
-                        // Orchestrator mode blocks direct edits and commands on the
+                        // Orchestrator mode blocks direct file edits and restricted tools on the
                         // coordinator, so ensure this session is enrolled in a swarm
                         // and cannot deadlock with "Not in a swarm." when spawning.
                         swarm_enabled = true;

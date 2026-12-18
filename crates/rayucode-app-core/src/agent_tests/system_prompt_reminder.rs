@@ -321,9 +321,9 @@ async fn orchestrator_mode_guidance_is_in_system_field_and_rewrites_swarm_tool_d
         assert!(request.system.contains("active skill"));
         assert!(request.tools.iter().any(|name| name == "swarm"));
         assert!(request.tools.iter().any(|name| name == "read"));
+        assert!(request.tools.iter().any(|name| name == "bash"));
         assert!(!request.tools.iter().any(|name| name == "edit"));
         assert!(!request.tools.iter().any(|name| name == "write"));
-        assert!(!request.tools.iter().any(|name| name == "bash"));
         let swarm_desc = request
             .swarm_description
             .as_deref()

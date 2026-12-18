@@ -7,7 +7,7 @@ use crate::tool::permission_gate;
 
 const PLAN_MODE_PROMPT: &str = include_str!("plan_mode_prompt.md");
 const ORCHESTRATOR_MODE_PROMPT: &str = include_str!("orchestrator_mode_prompt.md");
-const ORCHESTRATOR_TURN_REINFORCEMENT: &str = "<system-reminder>\nOrchestrator Mode is active: you MUST delegate all edits, commands, tests, skills, and multi-file investigations to swarm workers via `swarm` (`action: \"spawn\"`). Do not return manual DIY steps to the user.\n</system-reminder>";
+const ORCHESTRATOR_TURN_REINFORCEMENT: &str = "<system-reminder>\nOrchestrator Mode is active: delegate workspace edits, active skills, and multi-file work to swarm workers via `swarm` (`action: \"spawn\"`). `bash` is enabled on the main agent for direct shell commands and verification, not for bypassing file-edit delegation. Do not return manual DIY steps to the user.\n</system-reminder>";
 
 /// Apply permission-mode instructions (Plan / Orchestrator / Ask / Auto-edit /
 /// Full Manage) to a `SplitSystemPrompt`, keeping static and dynamic segments

@@ -116,7 +116,7 @@ fn curated_commands() -> Vec<CommandDescriptor> {
         },
         CommandDescriptor {
             name: "orchestrator".into(),
-            description: "Enter Orchestrator mode so the main agent delegates edits and commands to swarm workers".into(),
+            description: "Enter Orchestrator mode so the main agent delegates workspace edits to swarm workers".into(),
             category: CommandCategory::Tools,
             arg_hint: Some("[task]".into()),
             requires_session: false,
@@ -438,7 +438,7 @@ fn curated_permission_modes() -> Vec<PermissionModeDescriptor> {
                 ),
                 PermissionMode::Orchestrator => (
                     "Orchestrator",
-                    "The main agent only reads and coordinates. Swarm workers it spawns make the changes with full access.",
+                    "The main agent reads, runs bash commands, and coordinates. Swarm workers it spawns make file edits with full access.",
                     false,
                 ),
             };
