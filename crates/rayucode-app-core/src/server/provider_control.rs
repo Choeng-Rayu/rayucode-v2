@@ -16,6 +16,68 @@ use tokio::sync::{Mutex, mpsc};
 use super::SessionAgents;
 static AUTH_REFRESH_GENERATIONS: OnceLock<StdMutex<HashMap<String, u64>>> = OnceLock::new();
 static NEXT_AUTH_REFRESH_GENERATION: AtomicU64 = AtomicU64::new(1);
+static RECENT_RAYU_AUTH_NOTIFICATIONS: OnceLock<
+    StdMutex<HashMap<(rayucode_core::product::Product, String), (u64, Instant)>>,
+> = OnceLock::new();
+const RAYU_AUTH_NOTIFY_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Secret-free fingerprint of `product`'s current Rayu auth state (session token
+/// + user id + configured API key). Used strictly to coalesce duplicate
+/// unsolicited `notify_auth_changed("rayu")` storms within a short window when
+/// credentials did not actually change.
+fn rayu_auth_state_fingerprint(product: rayucode_core::product::Product) -> u64 {
+    let mut parts = String::new();
+    if let Some(session) = crate::rayu::read_session_for(product) {
+        parts.push_str("session:");
+        parts.push_str(&session.user.id.to_string());
+        parts.push('|');
+        parts.push_str(&session.expires_at.to_string());
+        parts.push('|');
+        parts.push_str(&session.access_token);
+        parts.push('|');
+        parts.push_str(&session.refresh_token);
+    } else {
+        parts.push_str("session:none");
+    }
+    parts.push('|');
+    if let Some(key) = crate::rayu::configured_api_key() {
+        parts.push_str("key:");
+        parts.push_str(&key);
+    } else {
+        parts.push_str("key:none");
+    }
+    rayucode_provider_core::stable_hash_str(&parts)
+}
+
+/// Returns `true` when an unsolicited product-scoped Rayu `notify_auth_changed`
+/// repeats the exact same credential state for `(product, scope_key)` within
+/// [`RAYU_AUTH_NOTIFY_COALESCE_WINDOW`], so the daemon can coalesce storm
+/// duplicates without delaying genuine logins, logouts, or token rotations.
+fn should_coalesce_duplicate_rayu_auth_notify(
+    product: rayucode_core::product::Product,
+    scope_key: &str,
+) -> bool {
+    let fingerprint = rayu_auth_state_fingerprint(product);
+    let now = Instant::now();
+    let mut map = RECENT_RAYU_AUTH_NOTIFICATIONS
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (product, scope_key.to_string());
+    if let Some(&(prev_fp, prev_at)) = map.get(&key)
+        && prev_fp == fingerprint
+        && now.saturating_duration_since(prev_at) < RAYU_AUTH_NOTIFY_COALESCE_WINDOW
+    {
+        return true;
+    }
+    if map.len() >= 256 {
+        map.retain(|_, (_, at)| {
+            now.saturating_duration_since(*at) < RAYU_AUTH_NOTIFY_COALESCE_WINDOW
+        });
+    }
+    map.insert(key, (fingerprint, now));
+    false
+}
 
 struct AuthRefreshTargets {
     providers: Vec<Arc<dyn Provider>>,
@@ -965,6 +1027,19 @@ pub(super) async fn handle_notify_auth_changed(
         });
     let effective_product_scoped = product_scoped && !shared_api_key_change;
     let product_filter = effective_product_scoped.then_some(client_product);
+    if effective_product_scoped
+        && auth.is_none()
+        && !prefer_strongest
+        && should_coalesce_duplicate_rayu_auth_notify(client_product, client_session_id)
+    {
+        crate::logging::debug(&format!(
+            "Coalesced duplicate Rayu notify_auth_changed (product={}, session_id={})",
+            client_product.as_str(),
+            client_session_id
+        ));
+        let _ = client_event_tx.send(ServerEvent::Done { id });
+        return;
+    }
     if effective_product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);
     } else {
@@ -1013,7 +1088,8 @@ pub(super) async fn handle_notify_auth_changed(
         if !auth_refresh_is_current(&session_id, auth_refresh_generation) {
             return;
         }
-        let activation = crate::auth::lifecycle::activate_auth_change(&activation_request);
+        let activation =
+            crate::auth::lifecycle::activate_auth_change_for(&activation_request, product_filter);
         super::account_usage::request_after_auth_change(id, client_event_tx_clone.clone());
         if let Some(provider_id) = activation.provider_id.as_deref() {
             // A renewed login must get a real request instead of inheriting the
@@ -1267,15 +1343,26 @@ pub(super) async fn handle_unbound_notify_auth_changed(
         });
     let effective_product_scoped = product_scoped && !shared_api_key_change;
     let product_filter = effective_product_scoped.then_some(client_product);
+    if effective_product_scoped
+        && auth.is_none()
+        && should_coalesce_duplicate_rayu_auth_notify(client_product, "__unbound__")
+    {
+        crate::logging::debug(&format!(
+            "Coalesced duplicate unbound Rayu notify_auth_changed (product={})",
+            client_product.as_str()
+        ));
+        let _ = client_event_tx.send(ServerEvent::Done { id });
+        return;
+    }
     if effective_product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);
     } else {
         crate::auth::AuthStatus::invalidate_cache();
     }
-    let activation = crate::auth::lifecycle::activate_auth_change(&AuthActivationRequest::new(
-        provider_hint,
-        auth,
-    ));
+    let activation = crate::auth::lifecycle::activate_auth_change_for(
+        &AuthActivationRequest::new(provider_hint, auth),
+        product_filter,
+    );
     super::account_usage::request_after_auth_change(id, client_event_tx.clone());
     if let Some(provider_id) = activation.provider_id.as_deref() {
         crate::provider::clear_provider_unavailable_for_account(provider_id);

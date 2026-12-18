@@ -163,12 +163,48 @@ pub(super) async fn auth_refresh_targets(
     }
 }
 
+static PENDING_DEFERRED_AUTH_REFRESHES: OnceLock<
+    StdMutex<std::collections::HashSet<(usize, Option<rayucode_core::product::Product>)>>,
+> = OnceLock::new();
+
+struct DeferredAuthRefreshGuard {
+    key: (usize, Option<rayucode_core::product::Product>),
+}
+
+impl Drop for DeferredAuthRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(pending) = PENDING_DEFERRED_AUTH_REFRESHES.get() {
+            pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.key);
+        }
+    }
+}
+
 pub(super) fn spawn_deferred_auth_refreshes(
     agents: Vec<Weak<Mutex<Agent>>>,
     product_filter: Option<rayucode_core::product::Product>,
 ) {
+    let pending = PENDING_DEFERRED_AUTH_REFRESHES
+        .get_or_init(|| StdMutex::new(std::collections::HashSet::new()));
     for weak_agent in agents {
+        let agent_key = weak_agent.as_ptr() as usize;
+        let guard = {
+            let mut set = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // If an unrestricted refresh or an identical product-scoped refresh
+            // is already waiting on this busy Agent, skip spawning a duplicate.
+            if set.contains(&(agent_key, None)) || set.contains(&(agent_key, product_filter)) {
+                continue;
+            }
+            let key = (agent_key, product_filter);
+            set.insert(key);
+            DeferredAuthRefreshGuard { key }
+        };
         crate::runtime_activity::spawn(async move {
+            let _guard = guard;
             let Some(agent) = weak_agent.upgrade() else {
                 return;
             };

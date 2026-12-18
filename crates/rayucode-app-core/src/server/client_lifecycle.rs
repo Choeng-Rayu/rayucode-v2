@@ -31,7 +31,7 @@ use super::client_state::{
     handle_get_compacted_history, handle_get_history, handle_get_history_page,
     handle_get_model_catalog, handle_get_state,
 };
-use super::client_writer::write_direct_event;
+use super::client_writer::{write_bytes_bounded, write_direct_event};
 use super::comm_await::{CommAwaitMembersContext, handle_comm_await_members};
 use super::comm_control::{
     handle_client_debug_command, handle_client_debug_response, handle_comm_assign_next,
@@ -1203,6 +1203,8 @@ pub(super) async fn handle_client(
     let client_connection_id_for_events = client_connection_id.clone();
     let client_connections_for_events = Arc::clone(&client_connections);
     let permission_events_for_writer = Arc::clone(&permission_events_enabled);
+    let writer_stalled = Arc::new(tokio::sync::Notify::new());
+    let writer_stalled_for_events = Arc::clone(&writer_stalled);
     let event_handle = tokio::spawn(async move {
         let mut active_turn_identity: Option<crate::protocol::TurnIdentity> = None;
         while let Some(event) = client_event_rx.recv().await {
@@ -1239,16 +1241,16 @@ pub(super) async fn handle_client(
                 continue;
             };
             let json = encode_event(&event);
-            let mut w = writer_clone.lock().await;
-            if let Err(error) = w.write_all(json.as_bytes()).await {
-                // A broken pipe here is routine (client reload/disconnect mid
-                // broadcast), so keep the line short: a full Debug dump of e.g.
-                // a SwarmStatus event prints every member and floods the log.
+            if let Err(error) = write_bytes_bounded(&writer_clone, json.as_bytes()).await {
+                // A broken pipe or write timeout means this client disconnected
+                // or stopped draining its socket. Wake the reader loop so only
+                // this stalled connection tears down while healthy clients run.
                 let event_desc = crate::logging::truncate_for_log(&format!("{:?}", event), 200);
                 crate::logging::warn(&format!(
                     "event_forwarder write failed for connection {} while sending {}: {}",
                     client_connection_id_for_events, event_desc, error
                 ));
+                writer_stalled_for_events.notify_one();
                 break;
             }
         }
@@ -1396,6 +1398,13 @@ pub(super) async fn handle_client(
             }
             tokio::select! {
             biased;
+            _ = writer_stalled.notified() => {
+                crate::logging::warn(&format!(
+                    "Closing stalled client connection {} after outbound write failure",
+                    client_connection_id
+                ));
+                break;
+            }
             // Prioritize direct client I/O so subscribe/ping/message requests do not get
             // starved behind noisy background bus traffic.
             n = read_client_frame_bytes(&mut reader, &mut read_buf, MAX_CLIENT_FRAME_BYTES) => {
@@ -1410,8 +1419,7 @@ pub(super) async fn handle_client(
                                 retry_after_secs: None,
                             };
                             let json = encode_event(&event);
-                            let mut w = writer.lock().await;
-                            let _ = w.write_all(json.as_bytes()).await;
+                            let _ = write_bytes_bounded(&writer, json.as_bytes()).await;
                         }
                         break;
                     }
@@ -1579,8 +1587,7 @@ pub(super) async fn handle_client(
                         retry_after_secs: None,
                     };
                     let json = encode_event(&event);
-                    let mut w = writer.lock().await;
-                    if w.write_all(json.as_bytes()).await.is_err() {
+                    if write_bytes_bounded(&writer, json.as_bytes()).await.is_err() {
                         break;
                     }
                     continue;
@@ -1595,8 +1602,7 @@ pub(super) async fn handle_client(
                         retry_after_secs: None,
                     };
                     let json = encode_event(&event);
-                    let mut w = writer.lock().await;
-                    if w.write_all(json.as_bytes()).await.is_err() {
+                    if write_bytes_bounded(&writer, json.as_bytes()).await.is_err() {
                         break;
                     }
                     continue;
@@ -1969,8 +1975,7 @@ pub(super) async fn handle_client(
         let json = encode_event(&ack);
         {
             let ack_start = Instant::now();
-            let mut w = writer.lock().await;
-            if w.write_all(json.as_bytes()).await.is_err() {
+            if write_bytes_bounded(&writer, json.as_bytes()).await.is_err() {
                 if request_lifecycle_logged {
                     let mut fields =
                         server_request_lifecycle_fields(ServerRequestLifecycleFields {

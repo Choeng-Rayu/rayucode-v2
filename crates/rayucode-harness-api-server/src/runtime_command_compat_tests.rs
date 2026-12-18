@@ -204,3 +204,142 @@ async fn runtime_commands_keep_older_daemons_connected_and_explain_safe_upgrade(
 async fn runtime_commands_distinguish_probe_failure_from_unsupported_runtime() {
     runtime_capability_case(false, None).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bidirectional_burst_between_client_and_daemon_never_deadlocks_bridge() {
+    let root = std::env::temp_dir().join(format!(
+        "rayu-bridge-deadlock-repro-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let socket = root.join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let (client, bridge) = tokio::io::duplex(64 * 1024);
+    let (bridge_read, bridge_write) = tokio::io::split(bridge);
+    let bridge_task = tokio::spawn(run_bridge_stream(bridge_read, bridge_write, socket));
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut client_replies = BufReader::new(client_read);
+
+    write_json_line(
+        &mut client_write,
+        &json!({"v":1,"id":1,"req":"hello","min_version":1,"max_version":1,"client":"rayucode-vscode-burst"}),
+    )
+    .await
+    .unwrap();
+    let (daemon, _) = listener.accept().await.unwrap();
+    let (initial_probe, _) = listener.accept().await.unwrap();
+    let mut initial_probe = BufReader::new(initial_probe);
+    let _ = next_json(&mut initial_probe).await;
+    write_json_line(
+        initial_probe.get_mut(),
+        &json!({"type":"pong","id":0,"capabilities":["persistent_control_stream","shared_daemon"]}),
+    )
+    .await
+    .unwrap();
+    drop(initial_probe);
+    assert_eq!(reply_to(&mut client_replies, 1).await["ev"], "hello_ok");
+
+    // Attach a session so subsequent client requests forward over the persistent
+    // legacy Unix socket to the daemon rather than being answered locally.
+    let (daemon_read, mut daemon_write) = daemon.into_split();
+    let mut daemon_reader = BufReader::new(daemon_read);
+    write_json_line(
+        &mut client_write,
+        &json!({"v":1,"id":2,"req":"attach_session","session_id":"burst-session"}),
+    )
+    .await
+    .unwrap();
+    let mut state_id = Value::Null;
+    for expected in ["subscribe", "state", "get_model_catalog"] {
+        let request = next_json(&mut daemon_reader).await;
+        assert_eq!(request["type"], expected);
+        if expected == "state" {
+            state_id = request["id"].clone();
+        }
+    }
+    write_json_line(
+        &mut daemon_write,
+        &json!({"type":"state","id":state_id,"session_id":"burst-session"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply_to(&mut client_replies, 2).await["ev"], "attached");
+
+    // Simulate a single-loop daemon that synchronously writes a large event
+    // reply per request on the Unix socket before reading the next request.
+    // Sending 300 x 2 KiB requests (~600 KiB > 213 KiB Unix SendQ) while the
+    // daemon replies with 300 x 4 KiB events (~1.2 MiB > 213 KiB Unix SendQ)
+    // saturates BOTH socket buffers simultaneously.
+    let burst_count: u64 = 300;
+    let pad = "x".repeat(4096);
+    let daemon_task = tokio::spawn(async move {
+        let mut handled = 0u64;
+        while handled < burst_count {
+            let mut line = String::new();
+            let n = read_frame(&mut daemon_reader, &mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let req_id = req["id"].as_u64().unwrap_or(0);
+            write_json_line(
+                &mut daemon_write,
+                &json!({"type":"text_delta","text":pad}),
+            )
+            .await
+            .unwrap();
+            write_json_line(&mut daemon_write, &json!({"type":"ack","id":req_id}))
+                .await
+                .unwrap();
+            handled += 1;
+        }
+        // Keep `daemon_write` alive until caller finishes reading replies.
+        (handled, daemon_write)
+    });
+
+    let sender = tokio::spawn(async move {
+        let req_pad = "r".repeat(2048);
+        for i in 0..burst_count {
+            write_json_line(
+                &mut client_write,
+                &json!({"v":1,"id":100 + i,"req":"send_message","session_id":"burst-session","content":req_pad}),
+            )
+            .await
+            .unwrap();
+        }
+        client_write
+    });
+
+    let receiver = tokio::spawn(async move {
+        let mut received_deltas = 0u64;
+        while received_deltas < burst_count {
+            let frame = next_json(&mut client_replies).await;
+            if frame["ev"] == "text_delta" {
+                received_deltas += 1;
+            }
+        }
+        received_deltas
+    });
+
+    let (client_write, received_deltas, (handled, daemon_write)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let w = sender.await.unwrap();
+            let r = receiver.await.unwrap();
+            let h = daemon_task.await.unwrap();
+            (w, r, h)
+        })
+        .await
+        .expect("bidirectional burst deadlocked the api-bridge socket!");
+
+    assert_eq!(received_deltas, burst_count);
+    assert_eq!(handled, burst_count);
+    drop(client_write);
+    drop(daemon_write);
+    let _ = bridge_task.await;
+    let _ = std::fs::remove_dir_all(root);
+}

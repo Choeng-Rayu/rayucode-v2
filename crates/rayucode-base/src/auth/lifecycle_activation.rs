@@ -1,12 +1,25 @@
 use super::*;
 
 pub fn activate_auth_change(request: &AuthActivationRequest) -> AuthActivationResult {
+    activate_auth_change_for(request, None)
+}
+
+/// Activate an auth change, invalidating only `product_scope`'s auth status
+/// cache when scoped to a single product on a shared multi-product daemon.
+pub fn activate_auth_change_for(
+    request: &AuthActivationRequest,
+    product_scope: Option<rayucode_core::product::Product>,
+) -> AuthActivationResult {
     let provider_id = request.provider_id();
     sync_process_env_from_saved_credentials(request, provider_id.as_deref());
     // The notification handler may have probed auth while the newly saved
     // credential was not yet reflected in the process environment. Discard
-    // that snapshot after activation so catalog rebuilding sees the new auth.
-    crate::auth::AuthStatus::invalidate_cache();
+    // that snapshot after activation so catalog rebuilding sees the new auth,
+    // without disturbing unrelated products' auth caches on a shared daemon.
+    match product_scope {
+        Some(product) => crate::auth::AuthStatus::invalidate_cache_for(product),
+        None => crate::auth::AuthStatus::invalidate_cache(),
+    }
     let provider_label = provider_display_label(provider_id.as_deref());
     let activated_model = apply_auth_provider_runtime(provider_id.as_deref());
     AuthActivationResult {

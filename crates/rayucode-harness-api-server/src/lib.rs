@@ -1583,9 +1583,47 @@ where
     );
     write_json_line(&mut write_half, &hello_ok).await?;
 
-    // 2. Dial the legacy daemon for this client.
+    // 2. Dial the legacy daemon for this client and decouple both socket write
+    //    halves onto dedicated bounded queues so bidirectional traffic can
+    //    never deadlock on full Unix socket buffers.
+    const BRIDGE_OUTBOUND_QUEUE_CAPACITY: usize = 256;
+    const BRIDGE_SOCKET_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
     let (legacy_read, mut legacy_write) = legacy.into_split();
     let mut legacy_reader = BufReader::new(legacy_read);
+    let (legacy_tx, mut legacy_rx) =
+        tokio::sync::mpsc::channel::<Vec<u8>>(BRIDGE_OUTBOUND_QUEUE_CAPACITY);
+    let (client_tx, mut client_rx) =
+        tokio::sync::mpsc::channel::<Vec<u8>>(BRIDGE_OUTBOUND_QUEUE_CAPACITY);
+
+    let legacy_writer_handle = tokio::spawn(async move {
+        let mut legacy_writer = BufWriter::new(&mut legacy_write);
+        while let Some(chunk) = legacy_rx.recv().await {
+            let mut batch = chunk;
+            while let Ok(more) = legacy_rx.try_recv() {
+                batch.extend_from_slice(&more);
+                if batch.len() >= 256 * 1024 {
+                    break;
+                }
+            }
+            let write_res = tokio::time::timeout(BRIDGE_SOCKET_WRITE_TIMEOUT, async {
+                legacy_writer.write_all(&batch).await?;
+                legacy_writer.flush().await
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(anyhow::Error::from(err)),
+                Err(_) => {
+                    return Err(anyhow::anyhow!(
+                        "legacy daemon socket write timed out after {}s",
+                        BRIDGE_SOCKET_WRITE_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    });
 
     let mut state = translate::BridgeState::with_crash_on_disconnect(
         client_name.starts_with("rayucode-desktop-"),
@@ -1603,271 +1641,78 @@ where
     state.soft_interrupt_ids_supported = soft_interrupt_ids_supported;
     state.history_pagination_supported = history_pagination_supported;
 
-    // 3. Pump both directions in one select loop so translation state stays
-    //    single-threaded.
-    let mut api_frame = Vec::new();
-    let mut legacy_frame = Vec::new();
-    loop {
-        tokio::select! {
-            // A busy daemon can keep the legacy socket continuously readable.
-            // Prefer client requests so locally answered operations such as
-            // list_sessions cannot sit behind an unbounded event broadcast.
-            biased;
-            n = read_frame_bytes(&mut reader, &mut api_frame) => {
-                let n = match n {
-                    Ok(n) => n,
-                    // An oversized frame is unrecoverable: the stream is now
-                    // mid-frame with no way to resynchronise. Report and close.
-                    Err(error) => {
-                        let frame = ServerFrame::event(ApiEvent::Error {
-                            code: ErrorCode::InvalidRequest,
-                            message: error.to_string(),
-                            detail_code: None,
-                            model_code: None,
-                            request_url: None,
-                            retry_after_secs: None,
-                            notice: None,
-                        });
-                        write_json_line(&mut write_half, &frame).await?;
-                        return Ok(());
-                    }
-                };
-                if n == 0 { return Ok(()); }
-                if api_frame.iter().all(u8::is_ascii_whitespace) {
-                    api_frame.clear();
-                    continue;
-                }
-                let parsed = serde_json::from_slice(&api_frame);
-                api_frame.clear();
-                release_large_frame(&mut api_frame);
-                let received = std::time::Instant::now();
-                let request: Value = match parsed {
-                    Ok(value) => value,
-                    Err(error) => {
-                        // No `reply_to`: the id lived in the frame that failed
-                        // to parse, so there is nothing to correlate against.
-                        let frame = ServerFrame::event(ApiEvent::Error {
-                            code: ErrorCode::InvalidRequest,
-                            message: error.to_string(),
-                            detail_code: None,
-                            model_code: None,
-                            request_url: None,
-                            retry_after_secs: None,
-                            notice: None,
-                        });
-                        write_json_line(&mut write_half, &frame).await?;
-                        continue;
-                    }
-                };
-                // The initial bounded probe may have timed out while the daemon
-                // was busy. A missing advertised capability is only a snapshot,
-                // not a permanent rejection. Recheck on a disposable connection
-                // before dispatch, without reattaching or replaying anything on
-                // the live session stream.
-                if (request["req"] == "runtime_command" && !state.runtime_commands_supported)
-                    || (request["req"] == "global_runtime_command"
-                        && !state.global_runtime_commands_supported)
-                {
-                    match daemon_capabilities(&legacy_socket).await {
-                        Some(capabilities) => {
-                            state.runtime_commands_supported =
-                                capabilities.iter().any(|cap| cap == "runtime_commands");
-                            state.global_runtime_commands_supported = capabilities
-                                .iter()
-                                .any(|cap| cap == "global_runtime_commands");
-                        }
-                        None => {
-                            write_json_line(&mut write_half, &ServerFrame::reply(
-                                request["id"].as_u64().unwrap_or(0),
-                                ApiEvent::Error {
-                                    code: ErrorCode::Internal,
-                                    message: "Could not verify runtime command support because the daemon capability probe failed. Retry the command once the runtime is responsive. The command was not executed.".into(),
-                                    detail_code: None,
-                                    model_code: None,
-                                    request_url: None,
-                                    retry_after_secs: None,
-                                    notice: None,
-                                },
-                            )).await?;
-                            continue;
-                        }
-                    }
-                }
-                if matches!(
-                    request["req"].as_str(),
-                    Some("list_external_projects" | "import_external_sessions")
-                ) {
-                    let api_id = request["id"].as_u64().unwrap_or(0);
-                    let req_name = request["req"].as_str().unwrap_or("?").to_string();
-                    let req_clone = request.clone();
-                    let translate_started = std::time::Instant::now();
-                    let reply_frame = tokio::task::spawn_blocking(move || {
-                        if req_clone["req"] == "list_external_projects" {
-                            translate::list_external_projects_reply(api_id, &req_clone)
-                        } else {
-                            let reply =
-                                translate::import_external_sessions_reply(api_id, &req_clone);
-                            invalidate_external_sessions_cache();
-                            reply
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|err| {
-                        ServerFrame::reply(
-                            api_id,
-                            ApiEvent::Error {
-                                code: ErrorCode::Internal,
-                                message: format!("external session task failed: {err}"),
-                                detail_code: None,
-                                model_code: None,
-                                request_url: None,
-                                retry_after_secs: None,
-                                notice: None,
-                            },
-                        )
-                    });
-                    if let Some(id) = request["id"].as_u64() {
-                        pending.begin(id, &req_name, received, translate_started.elapsed());
-                    }
-                    drop(request);
-                    write_frame_timed(&mut write_half, &reply_frame, &mut pending, "bridge")
-                        .await?;
-                    allocator::trim();
-                    continue;
-                }
-                if request["req"] == "upgrade_runtime" {
-                    let api_id = request["id"].as_u64().unwrap_or(0);
-                    let (reply_frame, trigger_self_upgrade) = handle_upgrade_runtime_request(
-                        api_id,
-                        &request,
-                        &legacy_socket,
-                        upgrade_controller.as_ref(),
-                        shared_daemon_supported,
-                    )
-                    .await;
-                    write_frame_timed(&mut write_half, &reply_frame, &mut pending, "bridge")
-                        .await?;
-                    if let (Some(verified), Some(controller)) =
-                        (trigger_self_upgrade, upgrade_controller.as_ref())
-                    {
-                        let _ = controller.upgrade_tx.try_send(verified);
-                    }
-                    continue;
-                }
-                if request["req"] == "list_sessions" {
-                    let force_refresh = request["force_refresh"].as_bool().unwrap_or(false);
-                    let presence = if user_connections_supported {
-                        daemon_user_connections_cached(&legacy_socket, force_refresh).await
-                    } else {
-                        DaemonPresenceSnapshot::default()
-                    };
-                    state.user_connected_sessions = presence.ids;
-                    state.session_active_products = presence.active_products;
-                    if request["include_external"].as_bool().unwrap_or(false) {
-                        let scan_limit = request["limit"]
-                            .as_u64()
-                            .map(|limit| limit as usize)
-                            .unwrap_or(rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT);
-                        let sources: Option<Vec<String>> = request
-                            .get("sources")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        let sources = rayucode_base::import::discovery::api_default_source_filter(
-                            sources.as_deref(),
-                        );
-                        let scanned =
-                            list_external_sessions_cached(scan_limit, sources, force_refresh).await;
-                        state.prefetched_external_sessions = Some(scanned);
-                    } else {
-                        state.prefetched_external_sessions = None;
-                    }
-                }
-                let unattached_lightweight_control = !state.is_attached()
-                    && !persistent_control_stream_supported
-                    && matches!(
-                        request["req"].as_str(),
-                        Some(
-                            "global_runtime_command"
-                                | "notify_auth_changed"
-                                | "invalidate_usage"
-                                | "set_api_key"
-                                | "clear_api_key"
-                                | "applet_action"
-                                | "close_applet"
-                        )
-                    );
-                // Translation may inspect persisted session/archive files. Tell
-                // Tokio before entering that synchronous region so it can keep
-                // the accept loop and fresh-client handshakes scheduled.
-                let translate_started = std::time::Instant::now();
-                let outbound = tokio::task::block_in_place(|| {
-                    state.api_request_to_legacy(&request)
-                });
-                let api_req_id = request["id"].as_u64();
-                if let Some(id) = api_req_id {
-                    pending.begin(
-                        id,
-                        request["req"].as_str().unwrap_or("?"),
-                        received,
-                        translate_started.elapsed(),
-                    );
-                }
-                let heavy = allocator::request_is_heavy(&request);
-                drop(request);
-                for out in outbound {
-                    match out {
-                        translate::Outbound::Legacy(value) if unattached_lightweight_control => {
-                            // Unattached legacy sockets execute one-shot lightweight control
-                            // requests and immediately close (EOF). Send them on a disposable
-                            // socket so the persistent control connection never drops with
-                            // "daemon connection closed".
-                            let frames = send_unattached_lightweight_control(
-                                &legacy_socket,
-                                &value,
-                                &mut state,
-                                api_req_id,
-                            )
-                            .await;
-                            write_frames_timed(&mut write_half, &frames, &mut pending, "bridge")
-                                .await?;
-                        }
-                        translate::Outbound::Legacy(value) => {
-                            write_json_line(&mut legacy_write, &value).await?;
-                        }
-                        translate::Outbound::Reply(frame) => {
-                            write_frame_timed(&mut write_half, &frame, &mut pending, "bridge").await?;
-                        }
-                        translate::Outbound::Broadcast(frame) => {
-                            let _ = config_tx.send(frame);
-                        }
-                    }
-                }
-                if heavy {
-                    allocator::trim();
+    let client_writer = async move {
+        while let Some(chunk) = client_rx.recv().await {
+            let mut batch = chunk;
+            while let Ok(more) = client_rx.try_recv() {
+                batch.extend_from_slice(&more);
+                if batch.len() >= 256 * 1024 {
+                    break;
                 }
             }
-            broadcast = config_rx.recv() => {
-                if let Ok(frame) = broadcast {
-                    write_frame_timed(&mut write_half, &frame, &mut pending, "bridge").await?;
+            let write_res = tokio::time::timeout(BRIDGE_SOCKET_WRITE_TIMEOUT, async {
+                write_half.write_all(&batch).await?;
+                write_half.flush().await
+            })
+            .await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(anyhow::Error::from(err)),
+                Err(_) => {
+                    timing::log(&format!(
+                        "disconnecting stalled api-bridge client after {}s write timeout",
+                        BRIDGE_SOCKET_WRITE_TIMEOUT.as_secs()
+                    ));
+                    return Err(anyhow::anyhow!(
+                        "api-bridge client socket write timed out after {}s",
+                        BRIDGE_SOCKET_WRITE_TIMEOUT.as_secs()
+                    ));
                 }
             }
-            n = read_frame_bytes(&mut legacy_reader, &mut legacy_frame) => {
-                let n = match n {
-                    Ok(n) => n,
-                    Err(error) => {
-                        let frame = ServerFrame::event(ApiEvent::Error {
-                            code: ErrorCode::Internal,
-                            message: format!("daemon stream read error: {error}"),
-                            detail_code: None,
-                            model_code: None,
-                            request_url: None,
-                            retry_after_secs: None,
-                            notice: None,
-                        });
-                        let _ = write_json_line(&mut write_half, &frame).await;
-                        return Err(error.into());
-                    }
-                };
-                if n == 0 {
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+
+    // 3. Pump both directions fairly while writer tasks drain sockets
+    //    concurrently so neither direction can starve or deadlock the other.
+    let pump = async move {
+        let mut api_frame = Vec::new();
+        let mut legacy_frame = Vec::new();
+        let enqueue_client = |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, bytes: Vec<u8>| -> Result<bool> {
+            if bytes.is_empty() {
+                return Ok(true);
+            }
+            match tx.try_send(bytes) {
+                Ok(()) => Ok(true),
+                // Client writer exited (peer closed or write timed out): treat as clean disconnect.
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Ok(false),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    Err(anyhow::anyhow!("api-bridge client outbound queue full"))
+                }
+            }
+        };
+        let enqueue_legacy = |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, bytes: Vec<u8>| -> Result<()> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            match tx.try_send(bytes) {
+                Ok(()) => Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    Err(anyhow::anyhow!("legacy daemon writer closed"))
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    Err(anyhow::anyhow!("legacy daemon outbound queue full"))
+                }
+            }
+        };
+        loop {
+            let can_read_legacy = client_tx.capacity() > 0;
+            let can_read_api = can_read_legacy && legacy_tx.capacity() > 0;
+            tokio::select! {
+                _ = client_tx.closed() => {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                _ = legacy_tx.closed() => {
                     let frame = ServerFrame::event(ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: "daemon connection closed".into(),
@@ -1877,50 +1722,409 @@ where
                         retry_after_secs: None,
                         notice: None,
                     });
-                    write_json_line(&mut write_half, &frame).await?;
+                    if let Ok(bytes) = encode_json_line(&frame) {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            client_tx.send(bytes),
+                        )
+                        .await;
+                    }
                     return Ok(());
                 }
-                if legacy_frame.iter().all(u8::is_ascii_whitespace) {
-                    legacy_frame.clear();
+                res = tokio::time::timeout(BRIDGE_SOCKET_WRITE_TIMEOUT, client_tx.reserve()), if !can_read_legacy => {
+                    match res {
+                        Ok(Ok(_permit)) => continue,
+                        Ok(Err(_)) => return Ok(()),
+                        Err(_) => {
+                            timing::log(&format!(
+                                "disconnecting stalled api-bridge client: outbound queue stayed full for {}s",
+                                BRIDGE_SOCKET_WRITE_TIMEOUT.as_secs()
+                            ));
+                            return Ok(());
+                        }
+                    }
+                }
+                res = legacy_tx.reserve(), if !can_read_api && can_read_legacy => {
+                    if res.is_err() {
+                        return Ok(());
+                    }
                     continue;
                 }
-                let parsed = serde_json::from_slice(&legacy_frame);
-                let large = legacy_frame.capacity() > LARGE_FRAME_BYTES;
-                legacy_frame.clear();
-                let mut event: Value = match parsed {
-                    Ok(value) => value,
-                    Err(_) => {
-                        release_large_frame(&mut legacy_frame);
+                n = read_frame_bytes(&mut reader, &mut api_frame), if can_read_api => {
+                    let n = match n {
+                        Ok(n) => n,
+                        // An oversized frame is unrecoverable: the stream is now
+                        // mid-frame with no way to resynchronise. Report and close.
+                        Err(error) => {
+                            let frame = ServerFrame::event(ApiEvent::Error {
+                                code: ErrorCode::InvalidRequest,
+                                message: error.to_string(),
+                                detail_code: None,
+                                model_code: None,
+                                request_url: None,
+                                retry_after_secs: None,
+                                notice: None,
+                            });
+                            let bytes = encode_json_line(&frame)?;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                client_tx.send(bytes),
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                    };
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    if api_frame.iter().all(u8::is_ascii_whitespace) {
+                        api_frame.clear();
                         continue;
                     }
-                };
-                // Only a few replies read persisted session files. Streaming
-                // deltas are pure translation, and routing each one through
-                // block_in_place handed the worker core to a fresh blocking
-                // thread per event: a busy session grew the bridge to 69 idle
-                // threads, each pinning its own allocator arena.
-                let translate_started = std::time::Instant::now();
-                let frames = if translate::legacy_event_may_block(&event) {
-                    tokio::task::block_in_place(|| state.legacy_event_to_api_mut(&mut event))
-                } else {
-                    state.legacy_event_to_api_mut(&mut event)
-                };
-                let translated = translate_started.elapsed();
-                if translated > timing::SLOW_TRANSLATE {
-                    timing::log(&format!(
-                        "slow_event {} translate={:.1}ms",
-                        event["type"].as_str().unwrap_or("?"),
-                        timing::ms(translated),
-                    ));
+                    let parsed = serde_json::from_slice(&api_frame);
+                    api_frame.clear();
+                    release_large_frame(&mut api_frame);
+                    let received = std::time::Instant::now();
+                    let request: Value = match parsed {
+                        Ok(value) => value,
+                        Err(error) => {
+                            // No `reply_to`: the id lived in the frame that failed
+                            // to parse, so there is nothing to correlate against.
+                            let frame = ServerFrame::event(ApiEvent::Error {
+                                code: ErrorCode::InvalidRequest,
+                                message: error.to_string(),
+                                detail_code: None,
+                                model_code: None,
+                                request_url: None,
+                                retry_after_secs: None,
+                                notice: None,
+                            });
+                            if !enqueue_client(&client_tx, encode_json_line(&frame)?)? {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                    };
+                    // The initial bounded probe may have timed out while the daemon
+                    // was busy. A missing advertised capability is only a snapshot,
+                    // not a permanent rejection. Recheck on a disposable connection
+                    // before dispatch, without reattaching or replaying anything on
+                    // the live session stream.
+                    if (request["req"] == "runtime_command" && !state.runtime_commands_supported)
+                        || (request["req"] == "global_runtime_command"
+                            && !state.global_runtime_commands_supported)
+                    {
+                        match daemon_capabilities(&legacy_socket).await {
+                            Some(capabilities) => {
+                                state.runtime_commands_supported =
+                                    capabilities.iter().any(|cap| cap == "runtime_commands");
+                                state.global_runtime_commands_supported = capabilities
+                                    .iter()
+                                    .any(|cap| cap == "global_runtime_commands");
+                            }
+                            None => {
+                                let frame = ServerFrame::reply(
+                                    request["id"].as_u64().unwrap_or(0),
+                                    ApiEvent::Error {
+                                        code: ErrorCode::Internal,
+                                        message: "Could not verify runtime command support because the daemon capability probe failed. Retry the command once the runtime is responsive. The command was not executed.".into(),
+                                        detail_code: None,
+                                        model_code: None,
+                                        request_url: None,
+                                        retry_after_secs: None,
+                                        notice: None,
+                                    },
+                                );
+                                if !enqueue_client(&client_tx, encode_json_line(&frame)?)? {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if matches!(
+                        request["req"].as_str(),
+                        Some("list_external_projects" | "import_external_sessions")
+                    ) {
+                        let api_id = request["id"].as_u64().unwrap_or(0);
+                        let req_name = request["req"].as_str().unwrap_or("?").to_string();
+                        let req_clone = request.clone();
+                        let translate_started = std::time::Instant::now();
+                        let reply_frame = tokio::task::spawn_blocking(move || {
+                            if req_clone["req"] == "list_external_projects" {
+                                translate::list_external_projects_reply(api_id, &req_clone)
+                            } else {
+                                let reply =
+                                    translate::import_external_sessions_reply(api_id, &req_clone);
+                                invalidate_external_sessions_cache();
+                                reply
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|err| {
+                            ServerFrame::reply(
+                                api_id,
+                                ApiEvent::Error {
+                                    code: ErrorCode::Internal,
+                                    message: format!("external session task failed: {err}"),
+                                    detail_code: None,
+                                    model_code: None,
+                                    request_url: None,
+                                    retry_after_secs: None,
+                                    notice: None,
+                                },
+                            )
+                        });
+                        if let Some(id) = request["id"].as_u64() {
+                            pending.begin(id, &req_name, received, translate_started.elapsed());
+                        }
+                        drop(request);
+                        let bytes = encode_frames_timed(&[reply_frame], &mut pending, "bridge")?;
+                        if !enqueue_client(&client_tx, bytes)? {
+                            return Ok(());
+                        }
+                        allocator::trim();
+                        continue;
+                    }
+                    if request["req"] == "upgrade_runtime" {
+                        let api_id = request["id"].as_u64().unwrap_or(0);
+                        let (reply_frame, trigger_self_upgrade) = handle_upgrade_runtime_request(
+                            api_id,
+                            &request,
+                            &legacy_socket,
+                            upgrade_controller.as_ref(),
+                            shared_daemon_supported,
+                        )
+                        .await;
+                        let bytes = encode_frames_timed(&[reply_frame], &mut pending, "bridge")?;
+                        if !enqueue_client(&client_tx, bytes)? {
+                            return Ok(());
+                        }
+                        if let (Some(verified), Some(controller)) =
+                            (trigger_self_upgrade, upgrade_controller.as_ref())
+                        {
+                            let _ = controller.upgrade_tx.try_send(verified);
+                        }
+                        continue;
+                    }
+                    if request["req"] == "list_sessions" {
+                        let force_refresh = request["force_refresh"].as_bool().unwrap_or(false);
+                        let presence = if user_connections_supported {
+                            daemon_user_connections_cached(&legacy_socket, force_refresh).await
+                        } else {
+                            DaemonPresenceSnapshot::default()
+                        };
+                        state.user_connected_sessions = presence.ids;
+                        state.session_active_products = presence.active_products;
+                        if request["include_external"].as_bool().unwrap_or(false) {
+                            let scan_limit = request["limit"]
+                                .as_u64()
+                                .map(|limit| limit as usize)
+                                .unwrap_or(rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT);
+                            let sources: Option<Vec<String>> = request
+                                .get("sources")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                            let sources = rayucode_base::import::discovery::api_default_source_filter(
+                                sources.as_deref(),
+                            );
+                            let scanned =
+                                list_external_sessions_cached(scan_limit, sources, force_refresh).await;
+                            state.prefetched_external_sessions = Some(scanned);
+                        } else {
+                            state.prefetched_external_sessions = None;
+                        }
+                    }
+                    let unattached_lightweight_control = !state.is_attached()
+                        && !persistent_control_stream_supported
+                        && matches!(
+                            request["req"].as_str(),
+                            Some(
+                                "global_runtime_command"
+                                    | "notify_auth_changed"
+                                    | "invalidate_usage"
+                                    | "set_api_key"
+                                    | "clear_api_key"
+                                    | "applet_action"
+                                    | "close_applet"
+                            )
+                        );
+                    // Translation may inspect persisted session/archive files. Tell
+                    // Tokio before entering that synchronous region so it can keep
+                    // the accept loop and fresh-client handshakes scheduled.
+                    let translate_started = std::time::Instant::now();
+                    let outbound = tokio::task::block_in_place(|| {
+                        state.api_request_to_legacy(&request)
+                    });
+                    let api_req_id = request["id"].as_u64();
+                    if let Some(id) = api_req_id {
+                        pending.begin(
+                            id,
+                            request["req"].as_str().unwrap_or("?"),
+                            received,
+                            translate_started.elapsed(),
+                        );
+                    }
+                    let heavy = allocator::request_is_heavy(&request);
+                    drop(request);
+                    let mut legacy_batch = Vec::new();
+                    let mut client_batch = Vec::new();
+                    for out in outbound {
+                        match out {
+                            translate::Outbound::Legacy(value) if unattached_lightweight_control => {
+                                // Unattached legacy sockets execute one-shot lightweight control
+                                // requests and immediately close (EOF). Send them on a disposable
+                                // socket so the persistent control connection never drops with
+                                // "daemon connection closed".
+                                let frames = send_unattached_lightweight_control(
+                                    &legacy_socket,
+                                    &value,
+                                    &mut state,
+                                    api_req_id,
+                                )
+                                .await;
+                                client_batch.extend_from_slice(&encode_frames_timed(
+                                    &frames,
+                                    &mut pending,
+                                    "bridge",
+                                )?);
+                            }
+                            translate::Outbound::Legacy(value) => {
+                                legacy_batch.extend_from_slice(&encode_json_line(&value)?);
+                            }
+                            translate::Outbound::Reply(frame) => {
+                                client_batch.extend_from_slice(&encode_frames_timed(
+                                    &[frame],
+                                    &mut pending,
+                                    "bridge",
+                                )?);
+                            }
+                            translate::Outbound::Broadcast(frame) => {
+                                let _ = config_tx.send(frame);
+                            }
+                        }
+                    }
+                    enqueue_legacy(&legacy_tx, legacy_batch)?;
+                    if !enqueue_client(&client_tx, client_batch)? {
+                        return Ok(());
+                    }
+                    if heavy {
+                        allocator::trim();
+                    }
                 }
-                drop(event);
-                write_frames_timed(&mut write_half, &frames, &mut pending, "daemon").await?;
-                if large {
-                    release_large_frame(&mut legacy_frame);
+                broadcast = config_rx.recv(), if can_read_legacy => {
+                    if let Ok(frame) = broadcast {
+                        let bytes = encode_frames_timed(&[frame], &mut pending, "bridge")?;
+                        if !enqueue_client(&client_tx, bytes)? {
+                            return Ok(());
+                        }
+                    }
+                }
+                n = read_frame_bytes(&mut legacy_reader, &mut legacy_frame), if can_read_legacy => {
+                    let n = match n {
+                        Ok(n) => n,
+                        Err(error) => {
+                            let frame = ServerFrame::event(ApiEvent::Error {
+                                code: ErrorCode::Internal,
+                                message: format!("daemon stream read error: {error}"),
+                                detail_code: None,
+                                model_code: None,
+                                request_url: None,
+                                retry_after_secs: None,
+                                notice: None,
+                            });
+                            if let Ok(bytes) = encode_json_line(&frame) {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    client_tx.send(bytes),
+                                )
+                                .await;
+                            }
+                            return Err(error.into());
+                        }
+                    };
+                    if n == 0 {
+                        let frame = ServerFrame::event(ApiEvent::Error {
+                            code: ErrorCode::Internal,
+                            message: "daemon connection closed".into(),
+                            detail_code: None,
+                            model_code: None,
+                            request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
+                        });
+                        let bytes = encode_json_line(&frame)?;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            client_tx.send(bytes),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    if legacy_frame.iter().all(u8::is_ascii_whitespace) {
+                        legacy_frame.clear();
+                        continue;
+                    }
+                    let parsed = serde_json::from_slice(&legacy_frame);
+                    let large = legacy_frame.capacity() > LARGE_FRAME_BYTES;
+                    legacy_frame.clear();
+                    let mut event: Value = match parsed {
+                        Ok(value) => value,
+                        Err(_) => {
+                            release_large_frame(&mut legacy_frame);
+                            continue;
+                        }
+                    };
+                    // Only a few replies read persisted session files. Streaming
+                    // deltas are pure translation, and routing each one through
+                    // block_in_place handed the worker core to a fresh blocking
+                    // thread per event: a busy session grew the bridge to 69 idle
+                    // threads, each pinning its own allocator arena.
+                    let translate_started = std::time::Instant::now();
+                    let frames = if translate::legacy_event_may_block(&event) {
+                        tokio::task::block_in_place(|| state.legacy_event_to_api_mut(&mut event))
+                    } else {
+                        state.legacy_event_to_api_mut(&mut event)
+                    };
+                    let translated = translate_started.elapsed();
+                    if translated > timing::SLOW_TRANSLATE {
+                        timing::log(&format!(
+                            "slow_event {} translate={:.1}ms",
+                            event["type"].as_str().unwrap_or("?"),
+                            timing::ms(translated),
+                        ));
+                    }
+                    drop(event);
+                    let bytes = encode_frames_timed(&frames, &mut pending, "daemon")?;
+                    if !enqueue_client(&client_tx, bytes)? {
+                        return Ok(());
+                    }
+                    if large {
+                        release_large_frame(&mut legacy_frame);
+                    }
                 }
             }
         }
+    };
+
+    let (pump_res, client_write_res) = tokio::join!(pump, client_writer);
+    legacy_writer_handle.abort();
+    pump_res?;
+    if let Err(err) = client_write_res {
+        // Ignore routine broken-pipe disconnects once the reader closed cleanly;
+        // surface write failures only when the error is unexpected.
+        let io_closed = err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        });
+        if !io_closed {
+            timing::log(&format!("client writer exited: {err:#}"));
+        }
     }
+    Ok(())
 }
 
 async fn send_unattached_lightweight_control(
@@ -2027,64 +2231,33 @@ async fn send_unattached_lightweight_control(
     )]
 }
 
-/// Write one frame into `writer` without flushing, recording timing metadata.
-async fn write_frame_timed_unflushed<W>(
-    writer: &mut W,
-    frame: &ServerFrame,
-    pending: &mut timing::Pending,
-    source: &str,
-) -> Result<()>
-where
-    W: AsyncWriteExt + Unpin,
-{
-    let mut line = serde_json::to_string(frame)?;
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
-    if let Some(reply_to) = frame.reply_to {
-        // Avoid a second serialization of large replies just for the name.
-        // Missing event names remain empty timing labels, not request failures.
-        let event = line
-            .split_once("\"ev\":\"")
-            .and_then(|(_, rest)| rest.split('"').next())
-            .unwrap_or("");
-        pending.finish(reply_to, event, line.len(), source);
-    }
-    Ok(())
+/// Serialize a JSON value as a single newline-delimited frame buffer.
+fn encode_json_line<T: ?Sized + serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
-/// Write a frame and, if it answers a timed request, log that request.
-async fn write_frame_timed<W>(
-    writer: &mut W,
-    frame: &ServerFrame,
-    pending: &mut timing::Pending,
-    source: &str,
-) -> Result<()>
-where
-    W: AsyncWriteExt + Unpin,
-{
-    write_frame_timed_unflushed(writer, frame, pending, source).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-/// Write a batch of frames into a buffered writer and issue a single flush.
-async fn write_frames_timed<W>(
-    writer: &mut W,
+/// Serialize a batch of frames into one byte buffer while recording request timings.
+fn encode_frames_timed(
     frames: &[ServerFrame],
     pending: &mut timing::Pending,
     source: &str,
-) -> Result<()>
-where
-    W: AsyncWriteExt + Unpin,
-{
-    if frames.is_empty() {
-        return Ok(());
-    }
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
     for frame in frames {
-        write_frame_timed_unflushed(writer, frame, pending, source).await?;
+        let mut line = serde_json::to_string(frame)?;
+        line.push('\n');
+        if let Some(reply_to) = frame.reply_to {
+            let event = line
+                .split_once("\"ev\":\"")
+                .and_then(|(_, rest)| rest.split('"').next())
+                .unwrap_or("");
+            pending.finish(reply_to, event, line.len(), source);
+        }
+        out.extend_from_slice(line.as_bytes());
     }
-    writer.flush().await?;
-    Ok(())
+    Ok(out)
 }
 
 async fn write_json_line<W, T>(writer: &mut W, value: &T) -> Result<()>

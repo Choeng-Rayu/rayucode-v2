@@ -1,8 +1,45 @@
 use crate::protocol::{ServerEvent, encode_event};
 use anyhow::Result;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+
+/// Maximum time a daemon connection waits for a stalled client socket to accept
+/// an ordinary event/ack frame before disconnecting that client cleanly.
+pub(super) const CLIENT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const LARGE_CLIENT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const LARGE_FRAME_THRESHOLD_BYTES: usize = 1024 * 1024;
+
+pub(super) async fn write_bytes_bounded(
+    writer: &Arc<Mutex<crate::transport::WriteHalf>>,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let timeout = if bytes.len() > LARGE_FRAME_THRESHOLD_BYTES {
+        LARGE_CLIENT_SOCKET_WRITE_TIMEOUT
+    } else {
+        CLIENT_SOCKET_WRITE_TIMEOUT
+    };
+    write_bytes_with_timeout(writer, bytes, timeout).await
+}
+
+pub(super) async fn write_bytes_with_timeout(
+    writer: &Arc<Mutex<crate::transport::WriteHalf>>,
+    bytes: &[u8],
+    timeout: Duration,
+) -> std::io::Result<()> {
+    tokio::time::timeout(timeout, async {
+        let mut w = writer.lock().await;
+        w.write_all(bytes).await
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("client socket write timed out after {}ms", timeout.as_millis()),
+        )
+    })?
+}
 
 /// Project wire copies only. Persisted state and opted-in API bridges retain
 /// PDF bytes, while old native clients can decode the complete History event.
@@ -29,8 +66,7 @@ pub(super) async fn write_direct_event(
     event: &ServerEvent,
 ) -> Result<()> {
     let json = encode_event(event);
-    let mut w = writer.lock().await;
-    w.write_all(json.as_bytes()).await?;
+    write_bytes_bounded(writer, json.as_bytes()).await?;
     Ok(())
 }
 
