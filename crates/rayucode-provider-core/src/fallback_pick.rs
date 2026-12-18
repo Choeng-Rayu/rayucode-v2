@@ -139,6 +139,12 @@ pub fn error_looks_like_credential_failure(error: &str) -> bool {
         "credentials have been revoked",
         "please log in again",
         "run /login",
+        "sign in with /login",
+        "sign in again with /login",
+        "no rayu credentials available",
+        "no rayu credentials",
+        "session has expired",
+        "rayu authentication required",
     ];
     markers.iter().any(|marker| lower.contains(marker))
 }
@@ -432,6 +438,15 @@ mod tests {
         ));
         assert!(error_looks_like_credential_failure(
             "provider returned Unauthorized"
+        ));
+        assert!(error_looks_like_credential_failure(
+            "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY"
+        ));
+        assert!(error_looks_like_credential_failure(
+            "Your Rayu session has expired (HTTP 401). Sign in again with /login rayu."
+        ));
+        assert!(!error_looks_like_credential_failure(
+            "Could not renew your Rayu session temporarily (HTTP 503). Your login is still saved — retrying shortly."
         ));
         assert!(!error_looks_like_credential_failure(
             "429 rate limit exceeded, retry after 30s"

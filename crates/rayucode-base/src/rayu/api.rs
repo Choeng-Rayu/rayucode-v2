@@ -271,9 +271,18 @@ pub struct RayuModelAccessDetail {
 }
 
 async fn bearer_jwt_for(product: Product) -> anyhow::Result<String> {
-    super::access_token_for(product).await.ok_or_else(|| {
-        anyhow::anyhow!("Not signed in to Rayu. Sign in with RayuCode Auth or a Rayu API key.")
-    })
+    match super::access_token_result_for(product).await {
+        Ok(token) => Ok(token),
+        Err(super::GatewayCredentialError::NotConfigured) => anyhow::bail!(
+            "Not signed in to Rayu. Sign in with RayuCode Auth or a Rayu API key."
+        ),
+        Err(super::GatewayCredentialError::SessionExpired { detail }) => {
+            Err(RayuGatewayError::session_expired(detail).into())
+        }
+        Err(err @ super::GatewayCredentialError::TransientRefreshFailed { .. }) => {
+            Err(anyhow::Error::new(err))
+        }
+    }
 }
 
 async fn http_response_error(
@@ -582,10 +591,40 @@ pub async fn gateway_credential() -> Option<String> {
 /// The Bearer value for `product`: `product`'s account JWT wins over the
 /// shared `RAYU_API_KEY`.
 pub async fn gateway_credential_for(product: Product) -> Option<String> {
-    if let Some(token) = super::access_token_for(product).await {
-        return Some(token);
+    match gateway_credential_result_for(product).await {
+        Ok(token) => Some(token),
+        Err(_) => super::configured_api_key(),
     }
-    super::configured_api_key()
+}
+
+/// The Bearer value for the running product with a typed error distinguishing
+/// missing credentials, definitive session expiry, and transient refresh faults.
+pub async fn gateway_credential_result() -> Result<String, super::GatewayCredentialError> {
+    gateway_credential_result_for(Product::current()).await
+}
+
+/// The Bearer value for `product` with a typed [`super::GatewayCredentialError`].
+///
+/// Unlike [`gateway_credential_for`], a transient JWT refresh failure returns
+/// `Err(GatewayCredentialError::TransientRefreshFailed { .. })` instead of
+/// collapsing to `None`, so callers can retry cleanly without falsely asking
+/// the user to run `/login`.
+pub async fn gateway_credential_result_for(
+    product: Product,
+) -> Result<String, super::GatewayCredentialError> {
+    match super::access_token_result_for(product).await {
+        Ok(token) => Ok(token),
+        Err(super::GatewayCredentialError::NotConfigured) => {
+            super::configured_api_key().ok_or(super::GatewayCredentialError::NotConfigured)
+        }
+        Err(super::GatewayCredentialError::SessionExpired { detail }) => {
+            if let Some(key) = super::configured_api_key() {
+                return Ok(key);
+            }
+            Err(super::GatewayCredentialError::SessionExpired { detail })
+        }
+        Err(err @ super::GatewayCredentialError::TransientRefreshFailed { .. }) => Err(err),
+    }
 }
 
 /// Whether any usable Rayu credential exists for the running product.

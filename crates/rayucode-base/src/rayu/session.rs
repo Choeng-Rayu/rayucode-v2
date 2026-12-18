@@ -210,23 +210,45 @@ pub fn write_session_for(product: Product, session: &RayuSession) -> anyhow::Res
     Ok(())
 }
 
-/// Write a secret file owner-only (0600), creating or truncating it.
+/// Atomically write a secret file owner-only (0600) via a same-directory temp
+/// file and rename so concurrent readers never observe a truncated/empty file.
 pub(super) fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("session path has no parent: {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("rayu-auth.json");
+    let pid = std::process::id();
+    let nonce: u64 = rand::random();
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nonce:016x}"));
+
+    let result = (|| -> anyhow::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        #[cfg(not(unix))]
+        crate::storage::harden_secret_file_permissions(&tmp_path);
+        file.write_all(bytes)?;
+        file.sync_all().ok();
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        // Re-harden even if the platform did not preserve permissions across rename.
+        crate::storage::harden_secret_file_permissions(path);
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all().ok();
-    drop(file);
-    // Re-harden even when the file pre-existed with looser permissions.
-    crate::storage::harden_secret_file_permissions(path);
-    Ok(())
+    result
 }
 
 pub fn clear_session() {
@@ -700,5 +722,44 @@ mod tests {
             crate::auth::AuthStatus::check_fast_for(Product::Vscode).rayu,
             crate::auth::AuthState::Available
         );
+    }
+
+    #[test]
+    fn write_session_is_atomic_for_concurrent_readers() {
+        let env = super::super::test_support::RayuTestEnv::new();
+        let initial = session();
+        write_session_for(Product::Cli, &initial).unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = std::sync::Arc::clone(&stop);
+        let path = session_path_for(Product::Cli);
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) || reads < 50 {
+                let text = std::fs::read_to_string(&path).expect("session file must never vanish");
+                let parsed: RayuSession =
+                    serde_json::from_str(&text).expect("concurrent reader must never see partial/empty JSON");
+                assert!(parsed.access_token.starts_with("access-token-"));
+                reads += 1;
+            }
+            reads
+        });
+
+        for i in 0..200 {
+            let mut next = session();
+            next.access_token = format!("access-token-{i}");
+            write_session_for(Product::Cli, &next).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let reads = reader.join().expect("reader thread must not see torn writes");
+        assert!(reads >= 50);
+
+        // No stray temp or backup files left behind in config dir.
+        let entries: Vec<String> = std::fs::read_dir(env.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["rayu-auth.json".to_string()]);
     }
 }

@@ -2009,17 +2009,21 @@ fn handle_server_event_inner(
                 // /login or /model manually.
                 app.offer_fallback_after_error_with_payload(&message, failed_fallback_payload);
                 // Do not immediately fire auto-poke back into a gateway/upstream
-                // 5xx or transport failure whose provider & remote retry budgets
-                // have already been exhausted.
+                // 5xx, rate-limit, credential, or transient-refresh failure whose
+                // provider & remote retry budgets have already been exhausted.
                 let lower_err = message.to_ascii_lowercase();
                 let exhausted_gateway_err = lower_err.contains("rayu gateway upstream error")
                     || lower_err.contains("failed to send rayu gateway request")
+                    || lower_err.contains("could not renew your rayu session")
+                    || lower_err.contains("http 429")
                     || lower_err.contains("http 502")
                     || lower_err.contains("http 503")
                     || lower_err.contains("http 504")
                     || lower_err.contains("http 520")
                     || lower_err.contains("http 522")
-                    || lower_err.contains("http 524");
+                    || lower_err.contains("http 524")
+                    || crate::provider::error_looks_like_credential_failure(&message)
+                    || crate::tui::app::commands::is_non_retryable_auto_poke_error(&message);
                 if !exhausted_gateway_err {
                     let _ = app.schedule_turn_end_followups();
                 }

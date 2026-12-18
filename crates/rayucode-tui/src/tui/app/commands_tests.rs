@@ -169,8 +169,17 @@ fn rejected_refresh_token_is_non_retryable_for_auto_poke() {
     assert!(super::is_non_retryable_auto_poke_error(
         "Claude OAuth refresh token was previously rejected by Anthropic and cannot be refreshed. Run `rayu login --provider claude` to mint a fresh token."
     ));
+    assert!(super::is_non_retryable_auto_poke_error(
+        "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY"
+    ));
+    assert!(super::is_non_retryable_auto_poke_error(
+        "Your Rayu session has expired (HTTP 401). Sign in again with /login rayu."
+    ));
     assert!(!super::is_non_retryable_auto_poke_error(
         "Claude token refresh failed: 503 Service Unavailable"
+    ));
+    assert!(!super::is_non_retryable_auto_poke_error(
+        "Could not renew your Rayu session temporarily (HTTP 503). Your login is still saved — retrying shortly."
     ));
 }
 

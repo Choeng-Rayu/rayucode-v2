@@ -1512,3 +1512,161 @@ fn sync_after_api_key_file_update_for_only_clears_calling_product_session() {
 
     drop(env);
 }
+
+#[tokio::test]
+async fn proactive_refresh_transient_failure_reuses_still_valid_access_token() {
+    let env = RayuTestEnv::new();
+    // Expires in 30s: inside the 60s proactive refresh skew, but still valid!
+    let expires_in_30s = chrono::Utc::now().timestamp_millis() + 30_000;
+    write_stored_session(&env, expires_in_30s);
+    let (base, _requests) = mock_server(vec![(
+        429,
+        r#"{"error":"too many requests"}"#.into(),
+        Duration::ZERO,
+    )]);
+    crate::env::set_var("RAYU_API_URL", &base);
+
+    assert_eq!(
+        access_token().await.as_deref(),
+        Some("access-fresh"),
+        "proactive refresh 429 must reuse the still-unexpired access token"
+    );
+    assert!(read_session().is_some(), "session must be preserved on 429");
+}
+
+#[tokio::test]
+async fn expired_session_transient_503_retries_and_succeeds() {
+    let env = RayuTestEnv::new();
+    write_stored_session(&env, past_ms());
+    let renewed = serde_json::json!({
+        "accessToken": "access-after-retry",
+        "refreshToken": "refresh-after-retry",
+        "expiresAt": future_ms(),
+    });
+    let (base, requests) = mock_server(vec![
+        (503, r#"{"error":"temporarily unavailable"}"#.into(), Duration::ZERO),
+        (200, renewed.to_string(), Duration::ZERO),
+    ]);
+    crate::env::set_var("RAYU_API_URL", &base);
+
+    assert_eq!(
+        access_token().await.as_deref(),
+        Some("access-after-retry"),
+        "transient 503 during refresh must retry and succeed"
+    );
+    assert_eq!(requests.iter().count(), 2);
+}
+
+#[tokio::test]
+async fn expired_session_429_and_401_return_distinct_typed_credential_errors() {
+    use rayucode_core::product::Product;
+
+    // 429 with Retry-After > 5s returns TransientRefreshFailed immediately with retry_after_secs.
+    let env = RayuTestEnv::new();
+    write_stored_session(&env, past_ms());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"error":"rate limited"}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 9\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    crate::env::set_var("RAYU_API_URL", &base);
+
+    let err = gateway_credential_result_for(Product::Cli)
+        .await
+        .expect_err("429 must return typed transient error");
+    assert_eq!(
+        err,
+        GatewayCredentialError::TransientRefreshFailed {
+            status: Some(429),
+            retry_after_secs: Some(9),
+            detail: "HTTP 429".into(),
+        }
+    );
+    assert!(!err.to_string().to_ascii_lowercase().contains("no rayu credentials"));
+    assert!(read_session().is_some(), "429 must preserve stored session");
+    server.join().unwrap();
+    drop(env);
+
+    // 401 returns SessionExpired and clears the session.
+    let env = RayuTestEnv::new();
+    write_stored_session(&env, past_ms());
+    let (base, _requests) = mock_server(vec![(
+        401,
+        r#"{"error":"revoked"}"#.into(),
+        Duration::ZERO,
+    )]);
+    crate::env::set_var("RAYU_API_URL", &base);
+
+    let err = gateway_credential_result_for(Product::Cli)
+        .await
+        .expect_err("401 must return SessionExpired");
+    assert!(
+        matches!(err, GatewayCredentialError::SessionExpired { .. }),
+        "expected SessionExpired, got {err:?}"
+    );
+    assert!(read_session().is_none(), "401 must clear stored session");
+    drop(env);
+
+    // No session and no API key returns NotConfigured.
+    let env = RayuTestEnv::new();
+    let err = gateway_credential_result_for(Product::Cli)
+        .await
+        .expect_err("missing auth must return NotConfigured");
+    assert_eq!(err, GatewayCredentialError::NotConfigured);
+    drop(env);
+}
+
+#[tokio::test]
+async fn cross_process_refresh_lock_waits_and_adopts_renewed_session_without_network() {
+    use rayucode_core::product::Product;
+
+    let env = RayuTestEnv::new();
+    write_stored_session(&env, past_ms());
+    // Dead port: any accidental network call would fail.
+    let dead_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    crate::env::set_var("RAYU_API_URL", format!("http://127.0.0.1:{dead_port}"));
+
+    // Simulate another process holding the refresh lock while renewing rayu-auth.json.
+    let lock_path = super::refresh::refresh_lock_path_for(Product::Cli);
+    let session_path = session_path_for(Product::Cli);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let renewed_json = serde_json::json!({
+        "accessToken": "access-from-other-process",
+        "refreshToken": "refresh-from-other-process",
+        "expiresAt": future_ms(),
+        "user": {"id": 7, "email": "seven@example.invalid", "displayName": "Seven", "avatarUrl": null, "role": "user"}
+    })
+    .to_string();
+
+    let peer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::write(&session_path, renewed_json).unwrap();
+        let _ = lock_file.unlock();
+    });
+
+    let token = access_token_result_for(Product::Cli)
+        .await
+        .expect("should adopt token renewed by peer process");
+    assert_eq!(token, "access-from-other-process");
+    peer.join().unwrap();
+    drop(env);
+}

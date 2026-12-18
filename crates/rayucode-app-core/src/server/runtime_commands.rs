@@ -52,9 +52,9 @@ pub(super) async fn rayu_credits_data_for(
             "message": "Log in to Rayu to fetch live credits and plan status."
         }));
     }
-    let credential = crate::rayu::gateway_credential_for(product)
+    let credential = crate::rayu::gateway_credential_result_for(product)
         .await
-        .ok_or_else(|| anyhow::anyhow!("No Rayu credential is available"))?;
+        .map_err(anyhow::Error::new)?;
     let auth_method = match crate::rayu::RayuAuthKind::from_credential(&credential) {
         crate::rayu::RayuAuthKind::AccountJwt => "oauth",
         crate::rayu::RayuAuthKind::ApiKey => "api_key",

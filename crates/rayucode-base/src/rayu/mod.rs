@@ -86,7 +86,8 @@ pub use api::{
     RayuModelPolicyDetail, RayuTeamCredits, accept_model_policy, accept_model_policy_for,
     cancel_model_access_request, cancel_model_access_request_for, fetch_credits, fetch_credits_for,
     fetch_entitlements, fetch_entitlements_for, fetch_me, fetch_me_for, fetch_model_access_detail,
-    fetch_model_access_detail_for, gateway_credential, gateway_credential_for, has_credentials,
+    fetch_model_access_detail_for, gateway_credential, gateway_credential_for,
+    gateway_credential_result, gateway_credential_result_for, has_credentials,
     has_credentials_for, model_request_url,
 };
 pub use apikey::{
@@ -126,7 +127,11 @@ pub use rayucode_build_meta::{
     scoped_default_fallback_model_for_tests, scoped_other_providers_enabled_for_tests,
 };
 pub(crate) use refresh::telegram_access_token;
-pub use refresh::{access_token, access_token_for, refresh_access_token, refresh_access_token_for};
+pub use refresh::{
+    GatewayCredentialError, access_token, access_token_for, access_token_result,
+    access_token_result_for, refresh_access_token, refresh_access_token_for,
+    refresh_access_token_result, refresh_access_token_result_for,
+};
 pub use session::{
     RayuSession, RayuSessionUser, clear_session, clear_session_for, find_session_for_account,
     has_usable_session, has_usable_session_for, logout, logout_for, logout_session_only,
