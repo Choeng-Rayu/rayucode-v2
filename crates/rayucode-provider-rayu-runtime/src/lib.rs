@@ -167,6 +167,7 @@ impl RayuProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_once(
         &self,
         credential: &str,
@@ -175,6 +176,7 @@ impl RayuProvider {
         system_static: &str,
         system_dynamic: &str,
         logical_request_id: &str,
+        transport_mode: retry::RetryTransportMode,
     ) -> Result<EventStream> {
         let model = self.model();
         let url = format!(
@@ -228,7 +230,7 @@ impl RayuProvider {
         let idle_timeout =
             rayucode_base::provider::stream_idle_timeout_for_effort(stored_effort.as_deref());
         let client_header = rayucode_base::rayu::client_product_for(self.resolved_client_product());
-        let mut req_builder = http_client()
+        let mut req_builder = chat_http_client_for_mode(transport_mode)
             .post(&url)
             .bearer_auth(credential)
             .header(
@@ -339,13 +341,30 @@ impl RayuProvider {
         system_static: Arc<String>,
         system_dynamic: Arc<String>,
         logical_request_id: Arc<String>,
+        transport_mode: retry::RetryTransportMode,
     ) -> Result<EventStream> {
         let product = self.resolved_client_product();
-        let credential = rayucode_base::rayu::gateway_credential_for(product)
-            .await
-            .context(
-                "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY",
-            )?;
+        let credential = match rayucode_base::rayu::gateway_credential_result_for(product).await {
+            Ok(credential) => credential,
+            Err(rayucode_base::rayu::GatewayCredentialError::NotConfigured) => {
+                bail!("No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY");
+            }
+            Err(rayucode_base::rayu::GatewayCredentialError::SessionExpired { detail }) => {
+                return Err(rayucode_base::rayu::RayuGatewayError::session_expired(detail).into());
+            }
+            Err(
+                err @ rayucode_base::rayu::GatewayCredentialError::TransientRefreshFailed {
+                    retry_after_secs,
+                    ..
+                },
+            ) => {
+                return Err(retry::TransientCredentialRefreshError::new(
+                    err.to_string(),
+                    retry_after_secs.map(Duration::from_secs),
+                )
+                .into());
+            }
+        };
         let auth_kind = rayucode_base::rayu::RayuAuthKind::from_credential(&credential);
         let first = self
             .complete_once(
@@ -355,6 +374,7 @@ impl RayuProvider {
                 &system_static,
                 &system_dynamic,
                 &logical_request_id,
+                transport_mode,
             )
             .await;
         // Only a JWT session can be refreshed; an API-key 401 surfaces as-is.
@@ -366,21 +386,33 @@ impl RayuProvider {
         let provider = self.clone();
         let retry = move || -> RetryFuture {
             Box::pin(async move {
-                let Some(fresh) =
-                    rayucode_base::rayu::refresh_access_token_for(product, Some(&credential)).await
-                else {
-                    if !rayucode_base::rayu::has_usable_session_for(product) {
-                        // Refresh token was definitively rejected (400/401) and cleared.
+                let fresh = match rayucode_base::rayu::refresh_access_token_result_for(
+                    product,
+                    Some(&credential),
+                )
+                .await
+                {
+                    Ok(fresh) => fresh,
+                    Err(rayucode_base::rayu::GatewayCredentialError::SessionExpired { detail }) => {
+                        return Err(
+                            rayucode_base::rayu::RayuGatewayError::session_expired(detail).into(),
+                        );
+                    }
+                    Err(rayucode_base::rayu::GatewayCredentialError::NotConfigured) => {
                         return Err(rayucode_base::rayu::RayuGatewayError::session_expired(
                             "Your Rayu session has expired (HTTP 401). Sign in again with /login rayu.",
                         )
                         .into());
                     }
-                    // Session file survived -> renewal failed due to a transient backend
-                    // or network error. Do not misreport it as an expired session.
-                    bail!(
-                        "Could not renew your Rayu session (account service temporarily unreachable). Check your connection and try again."
-                    );
+                    Err(
+                        err @ rayucode_base::rayu::GatewayCredentialError::TransientRefreshFailed { .. },
+                    ) => {
+                        // The gateway already rejected `credential` with 401 and
+                        // `refresh_access_token_result_for` already ran its bounded
+                        // retry. Surface the transient renewal error directly rather
+                        // than re-sending the rejected JWT to the gateway.
+                        return Err(anyhow::Error::new(err));
+                    }
                 };
                 match provider
                     .complete_once(
@@ -390,6 +422,7 @@ impl RayuProvider {
                         &system_static,
                         &system_dynamic,
                         &logical_request_id,
+                        retry::RetryTransportMode::Fresh,
                     )
                     .await
                 {
@@ -442,7 +475,8 @@ impl RayuProvider {
         let system_static = Arc::new(system_static.to_string());
         let system_dynamic = Arc::new(system_dynamic.to_string());
         let logical_request_id = Arc::new(new_request_id());
-        let open: retry::OpenFn = Arc::new(move || -> RetryFuture {
+        let session_id = self.lock_session_id().clone().filter(|s| !s.is_empty());
+        let open: retry::OpenFn = Arc::new(move |transport_mode| -> RetryFuture {
             let provider = provider.clone();
             let (messages, tools, system_static, system_dynamic, logical_request_id) = (
                 Arc::clone(&messages),
@@ -459,11 +493,12 @@ impl RayuProvider {
                         system_static,
                         system_dynamic,
                         logical_request_id,
+                        transport_mode,
                     )
                     .await
             })
         });
-        let (inner, attempt) = retry::open_with_retry(&open).await?;
+        let (inner, attempt) = retry::open_with_retry(&open, session_id.as_deref()).await?;
         Ok(retry::transport_retry_stream(inner, open, attempt))
     }
 }
@@ -713,10 +748,10 @@ fn normalize_model(model: &str) -> Option<&str> {
     (!model.is_empty()).then_some(model)
 }
 
-/// Shared HTTPS client for every Rayu request. Redirects are never followed
-/// (`Policy::none()` returns the 3xx response, which the status check turns
-/// into an error): following one could move the Bearer credential off the
-/// vetted gateway/api host.
+/// Shared pooled HTTPS client for initial Rayu chat requests. Redirects are
+/// never followed (`Policy::none()` returns the 3xx response, which the status
+/// check turns into an error): following one could move the Bearer credential
+/// off the vetted gateway/api host.
 pub(crate) fn http_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
@@ -726,7 +761,7 @@ pub(crate) fn http_client() -> reqwest::Client {
                 .connect_timeout(Duration::from_secs(15))
                 .tcp_keepalive(Some(Duration::from_secs(30)))
                 .http2_keep_alive_interval(Some(Duration::from_secs(30)))
-                .http2_keep_alive_timeout(Duration::from_secs(15))
+                .http2_keep_alive_timeout(Duration::from_secs(30))
                 .http2_keep_alive_while_idle(true)
                 .pool_idle_timeout(Duration::from_secs(90))
                 .redirect(reqwest::redirect::Policy::none())
@@ -734,6 +769,54 @@ pub(crate) fn http_client() -> reqwest::Client {
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
         .clone()
+}
+
+/// Dedicated HTTPS client for Rayu model catalog fetches (`GET /v1/models`).
+/// Isolated from [`http_client`] so catalog traffic never shares or poisons the
+/// HTTP/2 connection carrying large chat inference streams.
+pub(crate) fn catalog_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(rayucode_provider_core::RAYU_USER_AGENT)
+                .connect_timeout(Duration::from_secs(15))
+                .tcp_keepalive(Some(Duration::from_secs(30)))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+/// Select the HTTP client for a chat attempt based on [`retry::RetryTransportMode`].
+/// Retries bypass the shared idle pool (`pool_max_idle_per_host(0)`), and retries
+/// following an HTTP/2 stream/protocol/keep-alive error fall back to HTTP/1.1.
+pub(crate) fn chat_http_client_for_mode(mode: retry::RetryTransportMode) -> reqwest::Client {
+    match mode {
+        retry::RetryTransportMode::Pooled => http_client(),
+        retry::RetryTransportMode::Fresh => reqwest::Client::builder()
+            .user_agent(rayucode_provider_core::RAYU_USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(30))
+            .http2_keep_alive_while_idle(true)
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| http_client()),
+        retry::RetryTransportMode::FreshHttp1 => reqwest::Client::builder()
+            .user_agent(rayucode_provider_core::RAYU_USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| http_client()),
+    }
 }
 
 /// Defense in depth at the send boundary: `rayucode_base::rayu` already validates
@@ -1064,11 +1147,11 @@ impl Provider for RayuProvider {
     }
 
     fn on_auth_changed(&self) {
-        // Drop this product's memory and disk catalog so the next prefetch
-        // re-fetches with the new credential/endpoint without reusing a
-        // revoked selection or evicting other products.
+        // Mark this product's catalog stale so the next prefetch fetches live
+        // while preserving last-good models/disk cache on 429/outages; when
+        // signed out, evicts stale entries without touching other products.
         self.catalog
-            .clear_cache_for(self.resolved_client_product());
+            .mark_stale_for(self.resolved_client_product());
     }
 
     async fn invalidate_credentials(&self) {

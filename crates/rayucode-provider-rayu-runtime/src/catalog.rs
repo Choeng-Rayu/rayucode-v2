@@ -483,6 +483,7 @@ impl DiskCatalog {
             endpoint: self.source_endpoint,
             credential_scope: self.credential_scope,
             fetched_at: self.cached_at,
+            stale: false,
             disk_modified_at,
             default_subagent_model,
             subagent_tiers: self.subagent_tiers,
@@ -583,6 +584,10 @@ pub(crate) struct CachedCatalog {
     pub endpoint: String,
     pub credential_scope: String,
     pub fetched_at: u64,
+    /// Marked stale by an auth change notification while still signed in:
+    /// `best_known_for` continues serving the last-good models (e.g. if the
+    /// next refresh hits HTTP 429), while `prefetch_for` fetches live.
+    pub stale: bool,
     /// Filesystem modification time of the disk cache snapshot that populated
     /// this memory entry (when backed by disk). Allows long-lived client
     /// processes to detect cross-process daemon refreshes with a single `stat()`.
@@ -599,7 +604,7 @@ pub(crate) struct CachedCatalog {
 
 impl CachedCatalog {
     fn is_fresh(&self) -> bool {
-        now_secs().saturating_sub(self.fetched_at) < CATALOG_TTL_SECS
+        !self.stale && now_secs().saturating_sub(self.fetched_at) < CATALOG_TTL_SECS
     }
 
     fn matches(&self, route: CatalogRoute, endpoint: &str, credential_scope: &str) -> bool {
@@ -658,6 +663,10 @@ pub(crate) struct CatalogCache {
     memory: Mutex<HashMap<String, CachedCatalog>>,
     /// Serializes live fetches so concurrent prefetches don't storm the API.
     fetch_gate: tokio::sync::Mutex<()>,
+    /// Monotonic completion instant of the most recent successful live fetch
+    /// per `(route, endpoint, credential_scope)` key, used to coalesce
+    /// concurrent queued `force_refresh_for` callers into one live request.
+    last_fetch_completed: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 /// The process-wide catalog cache.
@@ -705,6 +714,26 @@ impl CatalogCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&key)
             .cloned()
+    }
+
+    /// Mark `product`'s catalog stale on an auth-change notification without
+    /// deleting last-good memory/disk entries while `product` remains signed
+    /// in. When `product` has signed out (`current_route_for` is `None`),
+    /// evicts entries not belonging to any other active product.
+    pub(crate) fn mark_stale_for(&self, product: Product) {
+        if let Some((route, endpoint, scope)) = current_route_for(product) {
+            let key = memory_key(route, &endpoint, &scope);
+            if let Some(entry) = self
+                .memory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_mut(&key)
+            {
+                entry.stale = true;
+            }
+        } else {
+            self.clear_cache_for(product);
+        }
     }
 
     pub(crate) fn clear_cache_for(&self, product: Product) {
@@ -765,6 +794,7 @@ impl CatalogCache {
                 endpoint: endpoint.trim_end_matches('/').to_string(),
                 credential_scope: scope,
                 fetched_at: 0,
+                stale: false,
                 disk_modified_at: None,
                 default_subagent_model: None,
                 subagent_tiers: HashMap::new(),
@@ -776,6 +806,7 @@ impl CatalogCache {
             endpoint: String::new(),
             credential_scope: String::new(),
             fetched_at: 0,
+            stale: false,
             disk_modified_at: None,
             default_subagent_model: None,
             subagent_tiers: HashMap::new(),
@@ -808,13 +839,16 @@ impl CatalogCache {
             let _ = self.best_known_for(product);
             return Ok(());
         };
-        if self
-            .memory_entry(route, &endpoint, &scope)
+        let memory_entry = self.memory_entry(route, &endpoint, &scope);
+        if memory_entry
+            .as_ref()
             .is_some_and(|cache| cache.matches(route, &endpoint, &scope) && cache.is_fresh())
         {
             return Ok(());
         }
-        if let Some((disk_mtime, disk)) = load_disk_with_mtime(&endpoint, route, &scope)
+        let memory_marked_stale = memory_entry.as_ref().is_some_and(|cache| cache.stale);
+        if !memory_marked_stale
+            && let Some((disk_mtime, disk)) = load_disk_with_mtime(&endpoint, route, &scope)
             && now_secs().saturating_sub(disk.cached_at) < CATALOG_TTL_SECS
         {
             self.store_memory(disk.into_cached(disk_mtime));
@@ -824,9 +858,10 @@ impl CatalogCache {
             .await
     }
 
-    /// Explicit refresh for `product`: ALWAYS fetches live, bypassing fresh
-    /// memory and disk caches. On failure the last good catalog is preserved
-    /// and the error is surfaced to the caller.
+    /// Explicit refresh for `product`: fetches live, bypassing fresh memory
+    /// and disk caches, while coalescing concurrent queued callers behind the
+    /// fetch gate into a single live request. On failure the last good catalog
+    /// is preserved and the error is surfaced to the caller.
     pub(crate) async fn force_refresh_for(&self, product: Product) -> Result<()> {
         let (route, endpoint, scope) = current_route_for(product)
             .context("No Rayu credentials: sign in with /login or set RAYU_API_KEY")?;
@@ -841,7 +876,18 @@ impl CatalogCache {
         endpoint: &str,
         credential_scope: &str,
     ) -> Result<()> {
+        let requested_at = std::time::Instant::now();
+        let key = memory_key(route, endpoint, credential_scope);
         let _gate = self.fetch_gate.lock().await;
+        if self
+            .last_fetch_completed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .is_some_and(|completed| *completed >= requested_at)
+        {
+            return Ok(());
+        }
         let fetched = tokio::time::timeout(
             Duration::from_secs(25),
             fetch_live(product, route, endpoint),
@@ -865,10 +911,15 @@ impl CatalogCache {
                     endpoint: endpoint.trim_end_matches('/').to_string(),
                     credential_scope: credential_scope.to_string(),
                     fetched_at: now_secs(),
+                    stale: false,
                     disk_modified_at,
                     default_subagent_model,
                     subagent_tiers,
                 });
+                self.last_fetch_completed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(key, std::time::Instant::now());
                 Ok(())
             }
             Err(error) => {
@@ -984,7 +1035,7 @@ async fn fetch_gateway_models_with_bearer(
     crate::ensure_safe_bearer_endpoint(&url)?;
     let auth_kind = rayucode_base::rayu::RayuAuthKind::from_credential(bearer);
     let client_header = rayucode_base::rayu::client_product_for(product);
-    let mut response = crate::http_client()
+    let mut response = crate::catalog_http_client()
         .get(&url)
         .bearer_auth(bearer)
         .header("x-rayu-client", client_header)
@@ -998,7 +1049,7 @@ async fn fetch_gateway_models_with_bearer(
         && let Some(fresh) =
             rayucode_base::rayu::refresh_access_token_for(product, Some(bearer)).await
     {
-        response = crate::http_client()
+        response = crate::catalog_http_client()
             .get(&url)
             .bearer_auth(&fresh)
             .header("x-rayu-client", client_header)
