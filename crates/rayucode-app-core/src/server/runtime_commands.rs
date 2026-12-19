@@ -269,6 +269,18 @@ pub(super) async fn execute_for_product(
             status_only(args)?;
             agent.runtime_context_snapshot().await
         }
+        RuntimeCommand::Init => {
+            let opts = crate::project_init::parse_init_args(args)?;
+            let working_dir = agent
+                .working_dir()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .ok_or_else(|| anyhow::anyhow!("No active working directory for /init"))?;
+            let outcome = crate::project_init::run_init(&working_dir, opts)?;
+            let message = outcome.summary_message();
+            let data = serde_json::to_value(&outcome)?;
+            return Ok((data, message));
+        }
         RuntimeCommand::Info => {
             status_only(args)?;
             json!({"session_id": agent.session_id(), "working_dir": agent.working_dir(),

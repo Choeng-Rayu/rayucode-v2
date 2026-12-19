@@ -8,7 +8,7 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 22;
+export const API_VERSION_MINOR = 23;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
@@ -21,6 +21,7 @@ export const SHARED_DAEMON_CAPABILITY = "shared_daemon_v1";
 export const MULTI_PRODUCT_SESSIONS_CAPABILITY = "multi_product_sessions";
 export const UPGRADE_RUNTIME_CAPABILITY = "upgrade_runtime_v1";
 export const SUBAGENT_DEFAULT_CAPABILITY = "subagent_default_v1";
+export const PROJECT_INIT_CAPABILITY = "project_init_v1";
 /**
  * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
  * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
@@ -160,6 +161,7 @@ export const KNOWN_RUNTIME_COMMANDS = [
   "session_search",
   "schedules",
   "ambient",
+  "init",
 ] as const;
 
 export type RuntimeCommand =
@@ -199,7 +201,8 @@ export type RuntimeCommand =
   | "doctor"
   | "session_search"
   | "schedules"
-  | "ambient";
+  | "ambient"
+  | "init";
 
 export interface RuntimeCommandOutput {
   session_id: string;

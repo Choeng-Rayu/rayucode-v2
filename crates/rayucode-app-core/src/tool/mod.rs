@@ -1163,6 +1163,95 @@ impl Registry {
         }
     }
 
+    /// Extract an edited workspace path from a successful file-edit tool input
+    /// so automatic `RAYU.md` initialization runs only on eligible source edits.
+    fn extract_edited_path_for_auto_init(
+        resolved_name: &str,
+        input: &Value,
+    ) -> Option<std::path::PathBuf> {
+        for key in ["file_path", "path", "notebook_path"] {
+            if let Some(raw) = input.get(key).and_then(Value::as_str)
+                && !raw.trim().is_empty()
+            {
+                return Some(std::path::PathBuf::from(raw.trim()));
+            }
+        }
+        if resolved_name == "apply_patch"
+            && let Some(patch_text) = input.get("patch").and_then(Value::as_str)
+        {
+            for line in patch_text.lines() {
+                let trimmed = line.trim();
+                for prefix in ["*** Update File: ", "*** Add File: "] {
+                    if let Some(path) = trimmed.strip_prefix(prefix)
+                        && !path.trim().is_empty()
+                    {
+                        return Some(std::path::PathBuf::from(path.trim()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Auto-create a complementary `RAYU.md` on the first eligible authorized
+    /// workspace source edit when no Rayu instruction file exists yet.
+    fn maybe_auto_init_rayu_md_after_edit(
+        resolved_name: &str,
+        input: &Value,
+        ctx: &ToolContext,
+        output: &mut ToolOutput,
+    ) {
+        if !crate::project_init::auto_init_rayu_md_enabled() {
+            return;
+        }
+        if permission_gate::classify_tool(resolved_name) != permission_gate::ToolPermissionClass::Edit
+        {
+            return;
+        }
+        if matches!(
+            permission_modes::effective_mode(&ctx.session_id)
+                .or_else(|| permission_gate::current_mode(&ctx.session_id)),
+            Some(
+                crate::protocol::PermissionMode::Plan
+                    | crate::protocol::PermissionMode::Orchestrator
+            )
+        ) {
+            return;
+        }
+        if permission_modes::is_worker(&ctx.session_id)
+            || crate::telegram_remote::is_remote(&ctx.session_id)
+        {
+            return;
+        }
+        let Some(project_root) = ctx.working_dir.as_deref() else {
+            return;
+        };
+        let Some(edited_rel_or_abs) = Self::extract_edited_path_for_auto_init(resolved_name, input)
+        else {
+            return;
+        };
+        let resolved_target = ctx.resolve_path(&edited_rel_or_abs);
+        // Check eligibility BEFORE consuming the one-shot per-session claim so
+        // an earlier edit to `AGENTS.md` or an out-of-workspace file does not
+        // prevent initialization on the first real source edit.
+        if !crate::project_init::is_eligible_source_edit(project_root, &resolved_target) {
+            return;
+        }
+        if !exposure_store::claim_auto_init_check(&ctx.session_id) {
+            return;
+        }
+        if crate::project_init::maybe_auto_init_rayu_md_on_edit(project_root, &resolved_target)
+            .is_some()
+        {
+            if !output.output.is_empty() && !output.output.ends_with('\n') {
+                output.output.push('\n');
+            }
+            output
+                .output
+                .push_str("\n[rayu] Auto-initialized RAYU.md for future sessions.\n");
+        }
+    }
+
     /// Maximum fraction of context budget a single tool output may occupy.
     /// Even if we have room, a single output shouldn't dominate the context.
     const SINGLE_OUTPUT_MAX_FRACTION: f32 = 0.30;
@@ -1447,6 +1536,7 @@ impl Registry {
             output.output.push_str(context);
         }
         Self::apply_post_tool_feedback(resolved_name, &input, &ctx, latency_ms, &mut output).await;
+        Self::maybe_auto_init_rayu_md_after_edit(resolved_name, &input, &ctx, &mut output);
 
         // Context overflow guard: check if this output would push us over the limit
         output = self

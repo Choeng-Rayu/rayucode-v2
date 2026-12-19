@@ -2071,6 +2071,38 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
+    if trimmed == "/init" || trimmed.starts_with("/init ") {
+        let arg_tokens: Vec<String> = trimmed
+            .strip_prefix("/init")
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let working_dir = app
+            .session
+            .working_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        let reply = match (working_dir, crate::project_init::parse_init_args(&arg_tokens)) {
+            (Some(dir), Ok(opts)) => match crate::project_init::run_init(&dir, opts) {
+                Ok(outcome) => outcome.summary_message(),
+                Err(err) => format!("`/init` failed: {err}"),
+            },
+            (None, _) => "`/init` failed: could not determine active working directory.".to_string(),
+            (_, Err(err)) => format!("`/init`: {err}"),
+        };
+        app.push_display_message(DisplayMessage {
+            role: "system".to_string(),
+            content: reply,
+            tool_calls: vec![],
+            duration_secs: None,
+            title: Some("Project Init".to_string()),
+            tool_data: None,
+        });
+        return true;
+    }
+
     if trimmed == "/context" {
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())

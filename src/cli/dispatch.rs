@@ -198,6 +198,48 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         };
         return super::skills::run(action).await;
     }
+    if matches!(args.command, Some(Command::Init { .. })) {
+        let Some(Command::Init {
+            deep,
+            refresh,
+            force,
+            dry_run,
+            status,
+            json,
+            path,
+        }) = args.command
+        else {
+            unreachable!("Init command checked above");
+        };
+        let mut init_args = Vec::new();
+        if deep {
+            init_args.push("--deep".to_string());
+        }
+        if refresh {
+            init_args.push("--refresh".to_string());
+        }
+        if force {
+            init_args.push("--force".to_string());
+        }
+        if dry_run {
+            init_args.push("--dry-run".to_string());
+        }
+        if status {
+            init_args.push("--status".to_string());
+        }
+        let opts = crate::project_init::parse_init_args(&init_args)?;
+        let root = match path {
+            Some(dir) => dir,
+            None => std::env::current_dir()?,
+        };
+        let outcome = crate::project_init::run_init(&root, opts)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        } else {
+            println!("{}", outcome.summary_message());
+        }
+        return Ok(());
+    }
     // The standalone picker is the entire command, not a resume ID lookup.
     // In particular, cancelling it must not continue into provider/agent startup
     // with an empty session ID.
@@ -262,6 +304,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         }
         Some(Command::Mcp { action }) => super::mcp::run(action).await?,
         Some(Command::Skills { action }) => super::skills::run(action).await?,
+        Some(Command::Init { .. }) => unreachable!("Init command handled before provider startup"),
         Some(Command::Serve {
             temporary_server,
             owner_pid,

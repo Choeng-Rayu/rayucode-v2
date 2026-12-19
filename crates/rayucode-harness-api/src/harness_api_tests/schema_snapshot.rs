@@ -421,6 +421,7 @@ fn pending_ts_sdk_v1_16_mirror(sdk: &str, variant: &str, field: Option<&str>) ->
         || sdk.contains("API_VERSION_MINOR = 20")
         || sdk.contains("API_VERSION_MINOR = 21")
         || sdk.contains("API_VERSION_MINOR = 22")
+        || sdk.contains("API_VERSION_MINOR = 23")
     {
         return false;
     }
@@ -1802,6 +1803,32 @@ fn subagent_default_v1_22_capability_and_mixed_version_compat() {
             assert_eq!(command, RuntimeCommand::SubagentModel);
             assert_eq!(data["subagent_model"], "legacy-pin");
             assert!(data.get("decision").is_none());
+        }
+        other => panic!("expected RuntimeCommandResult, got {other:?}"),
+    }
+}
+
+#[test]
+fn project_init_v1_23_capability_and_mixed_version_compat() {
+    assert!(API_VERSION_MINOR >= 23);
+    assert_eq!(PROJECT_INIT_CAPABILITY, "project_init_v1");
+    assert_eq!(
+        serde_json::to_value(RuntimeCommand::Init).unwrap(),
+        serde_json::json!("init")
+    );
+    assert_eq!(
+        "init".parse::<RuntimeCommand>().unwrap(),
+        RuntimeCommand::Init
+    );
+    let result_frame: ServerFrame = serde_json::from_str(
+        r#"{"v":1,"id":23,"ev":"runtime_command_result","session_id":"ses_init","command":"init","data":{"action":"created","deep":true,"path":"RAYU.md"},"message":"Created RAYU.md (deep)"}"#,
+    )
+    .unwrap();
+    match result_frame.event {
+        ApiEvent::RuntimeCommandResult { command, data, .. } => {
+            assert_eq!(command, RuntimeCommand::Init);
+            assert_eq!(data["action"], "created");
+            assert_eq!(data["deep"], true);
         }
         other => panic!("expected RuntimeCommandResult, got {other:?}"),
     }

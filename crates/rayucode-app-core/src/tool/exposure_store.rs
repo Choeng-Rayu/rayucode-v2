@@ -79,6 +79,7 @@ struct SessionExposureState {
     compaction_cutoff: Option<usize>,
     compaction_generation: usize,
     delivered_nested_instructions: HashSet<PathBuf>,
+    auto_init_checked: bool,
     #[cfg(test)]
     disk_seed_loads: usize,
 }
@@ -230,6 +231,7 @@ pub(crate) fn mark_fresh_session(session_id: &str) {
     state.compaction_cutoff = None;
     state.compaction_generation = 0;
     state.delivered_nested_instructions.clear();
+    state.auto_init_checked = false;
 }
 
 /// Record a delivered tool result strictly after context-guard and wave-budget
@@ -357,6 +359,24 @@ pub(crate) fn next_message_index(session_id: &str) -> usize {
         .ok()
         .and_then(|map| map.get(session_id).map(|s| s.total_messages))
         .unwrap_or(0)
+}
+
+/// Claim the once-per-session automatic `RAYU.md` initialization check after
+/// verifying an eligible workspace source edit. Returns `true` the first time.
+pub(crate) fn claim_auto_init_check(session_id: &str) -> bool {
+    if session_id.trim().is_empty() {
+        return false;
+    }
+    let Ok(mut map) = registry().lock() else {
+        return false;
+    };
+    trim_registry_if_needed(&mut map, session_id);
+    let state = map.entry(session_id.to_string()).or_default();
+    if state.auto_init_checked {
+        return false;
+    }
+    state.auto_init_checked = true;
+    true
 }
 
 /// Whether a nested instruction file (canonical path) was already delivered

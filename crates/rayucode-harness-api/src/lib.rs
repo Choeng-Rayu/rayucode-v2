@@ -85,7 +85,10 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// - 22: `subagent_default_v1` capability; unified single subagent default
 ///   decision metadata (`decision`/`subagent_decision`/`legacy_conflict`) on
 ///   existing `agents`/`subagent_model` runtime commands and `/agent` alias.
-pub const API_VERSION_MINOR: u32 = 22;
+/// - 23: `project_init_v1` capability; additive `RuntimeCommand::Init` (`"init"`)
+///   and curated `/init` command descriptor supporting `--deep`, `--refresh`,
+///   `--force`, `--dry-run`, and `--status`.
+pub const API_VERSION_MINOR: u32 = 23;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

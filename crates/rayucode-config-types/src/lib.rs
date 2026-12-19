@@ -640,6 +640,12 @@ pub struct AgentsConfig {
     /// memory recall before returning empty and warming cache in background.
     #[serde(default = "default_local_auto_recall_budget_ms")]
     pub local_auto_recall_budget_ms: u64,
+    /// Automatically initialize a complementary `RAYU.md` on the first
+    /// eligible authorized source edit in a project that has no Rayu
+    /// instruction file (`RAYU.md`, `.rayu/RAYU.md`, `RAYU.local.md`).
+    /// Env override: `RAYU_AUTO_INIT_RAYU_MD`.
+    #[serde(default = "default_true")]
+    pub auto_init_rayu_md: bool,
 }
 
 /// Trust policy for repository-controlled prompt overrides under `<repo>/.rayu/`
@@ -836,6 +842,7 @@ impl Default for AgentsConfig {
             local_auto_recall_max_tokens: default_local_auto_recall_max_tokens(),
             local_auto_recall_max_entries: default_local_auto_recall_max_entries(),
             local_auto_recall_budget_ms: default_local_auto_recall_budget_ms(),
+            auto_init_rayu_md: true,
         }
     }
 }

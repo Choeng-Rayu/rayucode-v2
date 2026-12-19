@@ -2154,3 +2154,104 @@ async fn post_tool_feedback_hook_appends_stdout_to_tool_result() {
     );
     assert!(output.contains("stdin-ok"), "{output}");
 }
+
+#[tokio::test]
+async fn first_authorized_edit_auto_creates_rayu_md_and_respects_plan_mode() {
+    let _guard = crate::storage::lock_test_env();
+    let prev = std::env::var_os("RAYU_AUTO_INIT_RAYU_MD");
+    crate::env::remove_var("RAYU_AUTO_INIT_RAYU_MD");
+
+    let registry = Registry::new(Arc::new(MockProvider) as Arc<dyn Provider>).await;
+
+    // 1. Plan mode denies write and MUST NOT auto-create RAYU.md.
+    let plan_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(plan_dir.path().join(".git")).unwrap();
+    std::fs::create_dir_all(plan_dir.path().join("src")).unwrap();
+    std::fs::write(
+        plan_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"plan_demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let mut plan_ctx = mcp_test_context(plan_dir.path());
+    plan_ctx.session_id = format!("test-auto-init-plan-{}", uuid::Uuid::new_v4());
+    permission_modes::set_mode(&plan_ctx.session_id, crate::protocol::PermissionMode::Plan);
+    let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let plan_conn = std::sync::Arc::new(
+        permission_gate::PermissionConnection::new_interactive_with_mode(
+            ev_tx,
+            crate::protocol::PermissionMode::Plan,
+        ),
+    );
+    let plan_res = permission_gate::scope(
+        &plan_ctx.session_id,
+        Some(plan_conn),
+        registry.execute(
+            "write",
+            serde_json::json!({"file_path": "src/a.rs", "content": "pub fn a() {}\n"}),
+            plan_ctx.clone(),
+        ),
+    )
+    .await;
+    assert!(plan_res.is_err(), "Plan mode must block write");
+    assert!(
+        !plan_dir.path().join("RAYU.md").exists(),
+        "Denied edit in Plan mode must not create RAYU.md"
+    );
+    permission_modes::forget(&plan_ctx.session_id);
+
+    // 2. Authorized edit succeeds and creates complementary RAYU.md even when AGENTS.md exists.
+    let ok_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ok_dir.path().join(".git")).unwrap();
+    std::fs::create_dir_all(ok_dir.path().join("src")).unwrap();
+    std::fs::write(
+        ok_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"ok_demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ok_dir.path().join("AGENTS.md"),
+        "# Agents\nNever duplicate this policy text.\n",
+    )
+    .unwrap();
+    let mut ok_ctx = mcp_test_context(ok_dir.path());
+    ok_ctx.session_id = format!("test-auto-init-ok-{}", uuid::Uuid::new_v4());
+    permission_modes::set_mode(
+        &ok_ctx.session_id,
+        crate::protocol::PermissionMode::FullManage,
+    );
+
+    // Editing AGENTS.md first must not create RAYU.md nor consume the one-shot trigger.
+    let agents_edit = registry
+        .execute(
+            "write",
+            serde_json::json!({"file_path": "AGENTS.md", "content": "# Agents\nUpdated.\n"}),
+            ok_ctx.clone(),
+        )
+        .await
+        .expect("AGENTS.md write succeeds");
+    assert!(!ok_dir.path().join("RAYU.md").exists());
+    assert!(!agents_edit.output.contains("Auto-initialized RAYU.md"));
+
+    // First real source edit creates complementary RAYU.md.
+    let src_edit = registry
+        .execute(
+            "write",
+            serde_json::json!({"file_path": "src/lib.rs", "content": "pub fn ok() {}\n"}),
+            ok_ctx.clone(),
+        )
+        .await
+        .expect("source write succeeds");
+    assert!(ok_dir.path().join("RAYU.md").is_file());
+    assert!(src_edit.output.contains("Auto-initialized RAYU.md"));
+    let rayu_body = std::fs::read_to_string(ok_dir.path().join("RAYU.md")).unwrap();
+    assert!(rayu_body.contains("ok_demo"));
+    assert!(rayu_body.contains("Complementary scope"));
+
+    permission_modes::forget(&ok_ctx.session_id);
+    exposure_store::evict_session(&ok_ctx.session_id);
+    exposure_store::evict_session(&plan_ctx.session_id);
+    match prev {
+        Some(v) => crate::env::set_var("RAYU_AUTO_INIT_RAYU_MD", v),
+        None => crate::env::remove_var("RAYU_AUTO_INIT_RAYU_MD"),
+    }
+}

@@ -81,6 +81,7 @@ pub mod platform;
 pub mod power_inhibit;
 pub mod process_memory;
 pub mod process_title;
+pub mod project_init;
 pub mod project_map;
 pub mod prompt;
 pub mod protocol;

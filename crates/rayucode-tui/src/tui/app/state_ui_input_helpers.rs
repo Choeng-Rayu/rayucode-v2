@@ -167,6 +167,10 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/overnight", "Run a supervised overnight coordinator"),
     RegisteredCommand::public("/context", "Show the full session context snapshot"),
     RegisteredCommand::public(
+        "/init",
+        "Initialize or refresh RAYU.md (--deep, --refresh, --force, --dry-run, --status)",
+    ),
+    RegisteredCommand::public(
         "/skills",
         "Show loaded skills and rayu-endorsed recommendations",
     ),

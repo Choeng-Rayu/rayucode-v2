@@ -23,6 +23,7 @@ fn ssh_runtime_command(input: &str) -> Option<(&'static str, Vec<String>)> {
         "/fix" => "fix",
         "/skills" => "skills",
         "/refresh-model-list" => "refresh_model_list",
+        "/init" => "init",
         "/context" => "context",
         "/info" => "info",
         "/cache" => "cache",

@@ -226,6 +226,31 @@ pub(crate) enum Command {
         action: SkillsCommand,
     },
 
+    /// Initialize or refresh RAYU.md project context from repository manifests
+    Init {
+        /// Include deeper crate/package entry points and README summary
+        #[arg(long)]
+        deep: bool,
+        /// Refresh only the managed section inside an existing RAYU.md
+        #[arg(long)]
+        refresh: bool,
+        /// Overwrite an existing RAYU.md explicitly
+        #[arg(long)]
+        force: bool,
+        /// Preview the generated RAYU.md without writing to disk
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Show existing instruction files and managed-section freshness
+        #[arg(long)]
+        status: bool,
+        /// Print machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Target project directory (defaults to current working directory)
+        #[arg(long)]
+        path: Option<std::path::PathBuf>,
+    },
+
     /// Start the agent server (background daemon)
     Serve {
         /// Internal: mark this server as temporary so it can self-clean when its owner exits.

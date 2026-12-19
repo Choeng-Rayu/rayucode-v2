@@ -42,6 +42,7 @@ pub enum RuntimeCommand {
     SessionSearch,
     Schedules,
     Ambient,
+    Init,
 }
 
 impl RuntimeCommand {
@@ -83,6 +84,7 @@ impl RuntimeCommand {
         Self::SessionSearch,
         Self::Schedules,
         Self::Ambient,
+        Self::Init,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -124,6 +126,7 @@ impl RuntimeCommand {
             Self::SessionSearch => "session_search",
             Self::Schedules => "schedules",
             Self::Ambient => "ambient",
+            Self::Init => "init",
         }
     }
 

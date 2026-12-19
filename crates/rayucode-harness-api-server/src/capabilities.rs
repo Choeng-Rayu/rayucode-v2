@@ -186,6 +186,16 @@ fn curated_commands() -> Vec<CommandDescriptor> {
             },
         },
         CommandDescriptor {
+            name: "init".into(),
+            description: "Initialize or refresh RAYU.md project context from repository manifests".into(),
+            category: CommandCategory::Session,
+            arg_hint: Some("[--deep|--refresh|--force|--dry-run|--status]".into()),
+            requires_session: true,
+            dispatch: CommandDispatch::RuntimeCommand {
+                command: "init".into(),
+            },
+        },
+        CommandDescriptor {
             name: "memory".into(),
             description: "Inspect or manage semantic session memory".into(),
             category: CommandCategory::Tools,
