@@ -798,6 +798,13 @@ pub fn build_session_context(working_dir: Option<&Path>) -> String {
         } else {
             lines.push("Is git repository: false".to_string());
         }
+        let supplied = supplied_instruction_filenames(Some(cwd));
+        if !supplied.is_empty() {
+            lines.push(format!(
+                "Supplied instruction files (already in prompt, do not re-read unless edited): {}",
+                supplied.join(", ")
+            ));
+        }
     }
 
     lines.join("\n")
@@ -1081,91 +1088,166 @@ fn load_agents_md_files_from_dirs(
     load_instruction_files_from_dirs(project_dir, global_agents_md, None)
 }
 
-fn load_instruction_files_from_dirs(
+struct LoadedInstructionFiles {
+    contents: Vec<String>,
+    info: ContextInfo,
+    supplied_names: Vec<String>,
+    loaded_paths: Vec<PathBuf>,
+    project_trimmed_texts: std::collections::HashSet<String>,
+}
+
+fn collect_instruction_files_from_dirs(
     project_dir: &Path,
     global_agents_md: Option<&Path>,
     global_rayu_md: Option<&Path>,
-) -> (Option<String>, ContextInfo) {
+) -> LoadedInstructionFiles {
     let mut contents = vec![];
     let mut info = ContextInfo::default();
+    let mut supplied_names = Vec::new();
+    let mut loaded_paths: Vec<PathBuf> = Vec::new();
+    let mut project_trimmed_texts: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
-    // Helper to load a file if it exists, returns (formatted_content, raw_size)
-    let load_file = |path: &Path, label: &str| -> Option<(String, usize)> {
+    // Helper to load a non-empty file if it exists, returning (formatted_content, trimmed, raw_size)
+    let load_file = |path: &Path, label: &str| -> Option<(String, String, usize)> {
         if path.exists() {
-            std::fs::read_to_string(path).ok().map(|content| {
+            std::fs::read_to_string(path).ok().and_then(|content| {
+                let trimmed = content.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
                 let raw_size = content.len();
-                let formatted = format!("# {}\n\n{}", label, content.trim());
-                (formatted, raw_size)
+                let formatted = format!("# {}\n\n{}", label, trimmed);
+                Some((formatted, trimmed.to_string(), raw_size))
             })
         } else {
             None
         }
     };
 
-    let mut loaded_paths: Vec<PathBuf> = Vec::new();
-    let is_duplicate = |candidate: &Path, seen: &[PathBuf]| -> bool {
+    let is_duplicate_path = |candidate: &Path, seen: &[PathBuf]| -> bool {
         seen.iter()
             .any(|existing| same_canonical_path(existing, candidate))
     };
 
-    let project_agents_md = project_dir.join("AGENTS.md");
-    if let Some((content, size)) = load_file(&project_agents_md, "Project Instructions (AGENTS.md)")
-    {
-        info.has_project_agents_md = true;
-        info.project_agents_md_chars += size;
-        loaded_paths.push(project_agents_md);
-        contents.push(content);
-    }
-
     for (rel, label) in [
+        ("AGENTS.md", "Project Instructions (AGENTS.md)"),
         ("CLAUDE.md", "Project Instructions (CLAUDE.md)"),
         ("RAYU.md", "Project Instructions (RAYU.md)"),
         (".rayu/RAYU.md", "Project Instructions (.rayu/RAYU.md)"),
         ("RAYU.local.md", "Project Instructions (RAYU.local.md)"),
     ] {
         let candidate = project_dir.join(rel);
-        if !is_duplicate(&candidate, &loaded_paths)
-            && let Some((content, size)) = load_file(&candidate, label)
-        {
-            info.has_project_agents_md = true;
-            info.project_agents_md_chars += size;
-            loaded_paths.push(candidate);
-            contents.push(content);
+        if is_duplicate_path(&candidate, &loaded_paths) {
+            continue;
         }
+        let Some((content, trimmed, size)) = load_file(&candidate, label) else {
+            continue;
+        };
+        // Content-level dedup matches Claude Code's `unseen-files.ts`: if a
+        // project file duplicates an already-loaded project instruction file's
+        // trimmed text (for example a copied CLAUDE.md/AGENTS.md pair), keep
+        // only the first occurrence.
+        if !project_trimmed_texts.insert(trimmed) {
+            loaded_paths.push(candidate);
+            continue;
+        }
+        info.has_project_agents_md = true;
+        info.project_agents_md_chars += size;
+        loaded_paths.push(candidate);
+        supplied_names.push(rel.to_string());
+        contents.push(content);
     }
 
     if let Some(global_agents_md) = global_agents_md
-        && !is_duplicate(global_agents_md, &loaded_paths)
-        && let Some((content, size)) =
+        && !is_duplicate_path(global_agents_md, &loaded_paths)
+        && let Some((content, _trimmed, size)) =
             load_file(global_agents_md, "Global Instructions (~/AGENTS.md)")
     {
         info.has_global_agents_md = true;
         info.global_agents_md_chars += size;
         loaded_paths.push(global_agents_md.to_path_buf());
+        supplied_names.push("~/AGENTS.md".to_string());
         contents.push(content);
     }
 
     if let Some(global_rayu_md) = global_rayu_md
-        && !is_duplicate(global_rayu_md, &loaded_paths)
-        && let Some((content, size)) =
+        && !is_duplicate_path(global_rayu_md, &loaded_paths)
+        && let Some((content, _trimmed, size)) =
             load_file(global_rayu_md, "Global Instructions (~/.rayu/RAYU.md)")
     {
         info.has_global_agents_md = true;
         info.global_agents_md_chars += size;
+        loaded_paths.push(global_rayu_md.to_path_buf());
+        supplied_names.push("~/.rayu/RAYU.md".to_string());
         contents.push(content);
     }
 
-    if contents.is_empty() {
-        (None, info)
-    } else if contents.len() == 1 {
-        (Some(contents.remove(0)), info)
+    LoadedInstructionFiles {
+        contents,
+        info,
+        supplied_names,
+        loaded_paths,
+        project_trimmed_texts,
+    }
+}
+
+fn load_instruction_files_from_dirs(
+    project_dir: &Path,
+    global_agents_md: Option<&Path>,
+    global_rayu_md: Option<&Path>,
+) -> (Option<String>, ContextInfo) {
+    let mut loaded =
+        collect_instruction_files_from_dirs(project_dir, global_agents_md, global_rayu_md);
+
+    if loaded.contents.is_empty() {
+        (None, loaded.info)
+    } else if loaded.contents.len() == 1 {
+        (Some(loaded.contents.remove(0)), loaded.info)
     } else {
         // Several files loaded: state how they combine so conflicts resolve
         // predictably. Load order is unchanged (project before global, and
-        // within a scope AGENTS.md, RAYU.md, .rayu/RAYU.md, RAYU.local.md).
-        contents.insert(0, INSTRUCTION_PRECEDENCE_NOTE.to_string());
-        (Some(contents.join("\n\n")), info)
+        // within a scope AGENTS.md, CLAUDE.md, RAYU.md, .rayu/RAYU.md, RAYU.local.md).
+        loaded
+            .contents
+            .insert(0, INSTRUCTION_PRECEDENCE_NOTE.to_string());
+        (Some(loaded.contents.join("\n\n")), loaded.info)
     }
+}
+
+/// Short display names of root/global instruction files actually loaded into
+/// the prompt for `working_dir` (post canonical-path and content dedup).
+pub fn supplied_instruction_filenames(working_dir: Option<&Path>) -> Vec<String> {
+    let project_dir = working_dir.unwrap_or(Path::new("."));
+    let global_agents_md = crate::storage::user_home_path("AGENTS.md").ok();
+    let global_rayu_md = crate::storage::rayu_dir().ok().map(|d| d.join("RAYU.md"));
+    collect_instruction_files_from_dirs(
+        project_dir,
+        global_agents_md.as_deref(),
+        global_rayu_md.as_deref(),
+    )
+    .supplied_names
+}
+
+/// Canonical paths and trimmed project instruction texts already loaded at the
+/// session root, used by lazy nested instruction loading to avoid duplicates.
+pub fn loaded_root_instruction_signatures(
+    working_dir: Option<&Path>,
+) -> (Vec<PathBuf>, std::collections::HashSet<String>) {
+    let project_dir = working_dir.unwrap_or(Path::new("."));
+    let global_agents_md = crate::storage::user_home_path("AGENTS.md").ok();
+    let global_rayu_md = crate::storage::rayu_dir().ok().map(|d| d.join("RAYU.md"));
+    let loaded = collect_instruction_files_from_dirs(
+        project_dir,
+        global_agents_md.as_deref(),
+        global_rayu_md.as_deref(),
+    );
+    let canonical_paths = loaded
+        .loaded_paths
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+    (canonical_paths, loaded.project_trimmed_texts)
 }
 
 /// Precedence rule prepended when more than one instruction file loads.

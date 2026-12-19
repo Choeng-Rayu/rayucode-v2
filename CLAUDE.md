@@ -1,6 +1,7 @@
 # Repository Instructions
 
-@DESIGN.md
-@AGENTS.md
+Follow `AGENTS.md` and `CONTRIBUTING.md` for repository scope, the multi-product engine contract (`docs/ECOSYSTEM.md`), testing, and Git workflow.
 
-Follow `DESIGN.md` for all RayuCode Desktop UI tokens, layout geometry, and zero-AI-slop rules, and follow `AGENTS.md` + `CONTRIBUTING.md` for engineering workflow, pre-flight `check-shadcn.mjs`, `pnpm verify`, and autonomous screen verification. Preserve unrelated work and obtain user authorization before merging.
+When working on shared UI tokens or components under `packages/ui/`, read `DESIGN.md` and the matching `prototype/*.html` reference first and run per-package checks (`pnpm --dir <pkg> run check`). RayuCode Desktop and RayuCode for VS Code live in `Choeng-Rayu/rayucode-app` rather than this repository.
+
+Preserve unrelated working-tree changes and obtain user authorization before merging.

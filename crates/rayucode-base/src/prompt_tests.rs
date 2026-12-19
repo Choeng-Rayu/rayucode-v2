@@ -1183,3 +1183,50 @@ fn load_instruction_files_includes_claude_md_in_precedence_order() {
     let rayu = content.find("rayu rule").unwrap();
     assert!(agents < claude && claude < rayu);
 }
+
+#[test]
+fn load_instruction_files_deduplicates_identical_project_content_and_skips_empty() {
+    let project_dir = tempfile::tempdir().unwrap();
+    std::fs::write(project_dir.path().join("AGENTS.md"), "  shared rules\n").unwrap();
+    std::fs::write(project_dir.path().join("CLAUDE.md"), "shared rules").unwrap();
+    std::fs::write(project_dir.path().join("RAYU.md"), "   \n\t ").unwrap();
+
+    let (content, info) = load_instruction_files_from_dirs(project_dir.path(), None, None);
+    let content = content.expect("instruction files");
+    assert!(info.has_project_agents_md);
+    assert_eq!(
+        content,
+        "# Project Instructions (AGENTS.md)\n\nshared rules",
+        "duplicate content and empty files must not trigger multi-file precedence or duplicate blocks"
+    );
+}
+
+#[test]
+fn session_context_lists_supplied_instruction_filenames_without_bodies() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("HOME");
+    let prev_rayu = std::env::var_os("RAYU_HOME");
+    let fake_home = tempfile::tempdir().unwrap();
+    crate::env::set_var("HOME", fake_home.path());
+    crate::env::set_var("RAYU_HOME", fake_home.path().join(".rayu"));
+
+    let project_dir = tempfile::tempdir().unwrap();
+    std::fs::write(project_dir.path().join("AGENTS.md"), "secret-body-marker-1").unwrap();
+    std::fs::write(project_dir.path().join("CLAUDE.md"), "distinct-claude-body").unwrap();
+
+    let ctx = build_session_context(Some(project_dir.path()));
+    assert!(ctx.contains(
+        "Supplied instruction files (already in prompt, do not re-read unless edited): AGENTS.md, CLAUDE.md"
+    ));
+    assert!(!ctx.contains("secret-body-marker-1"));
+    assert!(!ctx.contains("distinct-claude-body"));
+
+    match prev_home {
+        Some(v) => crate::env::set_var("HOME", v),
+        None => crate::env::remove_var("HOME"),
+    }
+    match prev_rayu {
+        Some(v) => crate::env::set_var("RAYU_HOME", v),
+        None => crate::env::remove_var("RAYU_HOME"),
+    }
+}
