@@ -138,14 +138,28 @@ fn is_identifier_like(raw_token: &str) -> bool {
             && trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase()))
 }
 
-fn extract_adaptive_query_terms(query_text: &str) -> (Vec<String>, std::collections::HashSet<String>) {
-    let mut identifier_terms = std::collections::HashSet::new();
+/// Extract normalized meaningful query terms plus compound identifier groups.
+///
+/// Because `normalize_search_text` splits `_`, `/`, `.`, `:`, and `-` into
+/// spaces, an identifier like `format_header` becomes `["format", "header"]`.
+/// Keeping each compound identifier as a required group ensures generic single
+/// words like `"format"` alone cannot falsely satisfy the identifier fast-path.
+fn extract_adaptive_query_terms(query_text: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut identifier_groups: Vec<Vec<String>> = Vec::new();
     for raw in query_text.split_whitespace() {
         if is_identifier_like(raw) {
-            for norm in normalize_search_text(raw).split_whitespace() {
-                if norm.len() >= 3 && !LOCAL_RECALL_STOPWORDS.contains(&norm) {
-                    identifier_terms.insert(norm.to_string());
-                }
+            let parts: Vec<String> = normalize_search_text(raw)
+                .split_whitespace()
+                .filter(|norm| norm.len() >= 3 && !LOCAL_RECALL_STOPWORDS.contains(norm))
+                .map(str::to_string)
+                .collect();
+            let valid_group = match parts.as_slice() {
+                [] => false,
+                [single] => single.len() >= 7,
+                _ => true,
+            };
+            if valid_group && !identifier_groups.contains(&parts) {
+                identifier_groups.push(parts);
             }
         }
     }
@@ -160,7 +174,7 @@ fn extract_adaptive_query_terms(query_text: &str) -> (Vec<String>, std::collecti
             terms.push(tok.to_string());
         }
     }
-    (terms, identifier_terms)
+    (terms, identifier_groups)
 }
 
 fn category_weight(cat: &MemoryCategory) -> f32 {
@@ -188,7 +202,7 @@ pub(super) fn rank_project_local_adaptive(
         return Vec::new();
     }
 
-    let (q_terms, identifier_terms) = extract_adaptive_query_terms(query_text);
+    let (q_terms, identifier_groups) = extract_adaptive_query_terms(query_text);
     if q_terms.is_empty() {
         return Vec::new();
     }
@@ -246,7 +260,6 @@ pub(super) fn rank_project_local_adaptive(
 
         let mut raw_score = 0.0f32;
         let mut matched_terms = 0usize;
-        let mut matched_identifier = false;
         for term in &q_terms {
             let Some(&f) = tf.get(term.as_str()) else {
                 continue;
@@ -256,13 +269,16 @@ pub(super) fn rank_project_local_adaptive(
                 continue;
             }
             matched_terms += 1;
-            if identifier_terms.contains(term) {
-                matched_identifier = true;
-            }
             let idf = (((n_eff - n_q + 0.5) / (n_q + 0.5)) + 1.0).ln();
             let denom = f + K1 * (1.0 - B + B * dl / avgdl);
             raw_score += idf * (f * (K1 + 1.0)) / denom;
         }
+
+        // Only treat an identifier as matched when EVERY constituent part of
+        // that identifier appears in the candidate memory.
+        let matched_identifier = identifier_groups
+            .iter()
+            .any(|group| group.iter().all(|part| tf.contains_key(part.as_str())));
 
         let weighted = raw_score * category_weight(&entries[idx].category);
         let coverage = matched_terms as f32 / (effective_q_len.max(1) as f32);

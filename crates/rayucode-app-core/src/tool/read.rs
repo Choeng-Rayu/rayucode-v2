@@ -174,15 +174,20 @@ pub(super) fn truncate_numbered_output(
 }
 
 /// Refused or arbitrarily sliced output can no longer attest to its original
-/// ranges. Leave unrelated metadata (e.g. references) untouched.
-pub(super) fn clear_delivery_metadata(tool_name: &str, output: &mut ToolOutput) {
-    let key = match tool_name {
-        "read" => "read_range",
-        "batch" => "delivered_reads",
-        _ => return,
-    };
+/// ranges. Leave unrelated metadata (e.g. references and pending nested
+/// instructions that still need claim settlement) untouched.
+pub(crate) fn clear_delivery_metadata(tool_name: &str, output: &mut ToolOutput) {
     if let Some(Value::Object(meta)) = &mut output.metadata {
-        meta.remove(key);
+        match tool_name {
+            "read" => {
+                meta.remove("read_range");
+            }
+            "batch" => {
+                meta.remove("delivered_reads");
+                meta.remove("batch_subcall_exposures");
+            }
+            _ => {}
+        }
     }
 }
 

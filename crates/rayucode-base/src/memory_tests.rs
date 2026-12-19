@@ -1121,6 +1121,24 @@ async fn local_project_bm25_recall_is_project_only_adaptive_and_zero_on_miss() {
         "project-only recall must not inject global memories"
     );
 
+    // 2b. Single generic half of a compound identifier (`format` from `format_header`)
+    // must NOT falsely trigger the identifier fast-path against an unrelated memory.
+    manager
+        .remember_project(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "Always run rustfmt to format markdown tables cleanly",
+        ))
+        .unwrap();
+    let generic_sid = format!("test-local-bm25-compound-{}", uuid::Uuid::new_v4());
+    assert!(
+        manager
+            .recall_project_local_bounded(&generic_sid, "Check format_quota handling")
+            .await
+            .is_none(),
+        "partial compound identifier ('format' without 'quota') must not trigger false positive recall"
+    );
+    clear_injected_memories(&generic_sid);
+
     // 3. Matching identifier/multi-term query recalls immediately on turn 1.
     let hit = manager
         .recall_project_local_bounded(&sid, "Fix format_header in src/headers.rs")

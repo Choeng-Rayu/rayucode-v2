@@ -15,6 +15,7 @@ pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutpu
         "{}\n\n[Tool output truncated by rayu: tool `{}` produced {} chars; kept first {} chars to protect the remote protocol, session history, and prompt cache. Redirect large logs to a file and read targeted sections.]",
         kept, tool_name, original_chars, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
     );
+    crate::tool::clear_delivery_metadata(tool_name, &mut output);
     output
 }
 

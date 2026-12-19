@@ -893,4 +893,25 @@ post_tool_feedback = [
     ));
     // Legacy scalar entry still matches everything.
     assert!(entry_matches_tool_call(&entries[0], "read", &[]));
+
+    // apply_patch and unified patch inputs extract touched file paths cleanly,
+    // and repeated `**` patterns finish instantaneously in polynomial time.
+    let ap_paths = extract_paths_from_tool_input(
+        &serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: crates/rayucode-harness-api/src/lib.rs\n*** End Patch\n"
+        }),
+        None,
+    );
+    assert!(entry_matches_tool_call(&entries[1], "edit", &ap_paths));
+    let unified_paths = extract_paths_from_tool_input(
+        &serde_json::json!({
+            "patch_text": "--- a/sdk/typescript/src/protocol.ts\n+++ b/sdk/typescript/src/protocol.ts\n"
+        }),
+        None,
+    );
+    assert!(entry_matches_tool_call(&entries[1], "write", &unified_paths));
+    assert!(!hook_glob_matches(
+        "**/**/**/**/**/**/nonexistent.rs",
+        "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/file.rs"
+    ));
 }

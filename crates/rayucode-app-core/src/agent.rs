@@ -855,6 +855,24 @@ impl Agent {
             .as_deref()
             .map(std::path::Path::new);
         let compaction_gen = self.compaction_generation();
+        if tool_name == "batch" {
+            if !is_error {
+                crate::tool::exposure_store::record_delivered_batch_exposures(
+                    &self.session.id,
+                    output,
+                    working_dir,
+                    self.session.messages.len(),
+                    compaction_gen,
+                );
+            }
+            crate::tool::nested_instructions::confirm_delivered_nested_instructions(
+                &self.session.id,
+                output,
+                is_error,
+                compaction_gen,
+            );
+            return;
+        }
         crate::tool::exposure_store::record_delivered_tool_output(
             &self.session.id,
             tool_name,
@@ -865,13 +883,18 @@ impl Agent {
             self.session.messages.len(),
             compaction_gen,
         );
-        if !is_error && tool_name == "read" {
+        if tool_name == "read" {
             crate::tool::nested_instructions::confirm_delivered_nested_instructions(
                 &self.session.id,
                 output,
+                is_error,
                 compaction_gen,
             );
         }
+    }
+
+    pub(super) fn release_in_flight_nested_instructions(&self) {
+        crate::tool::exposure_store::release_in_flight_nested_instructions(&self.session.id);
     }
 
     fn reset_runtime_state_for_session_change(&mut self) {
@@ -1520,6 +1543,12 @@ impl Agent {
             self.sync_session_tool_policy();
             self.unlock_tools();
             self.session.refresh_initial_session_context_message();
+            if self.memory_enabled
+                && crate::memory::local_auto_recall_enabled()
+                && let Some(ref wd) = self.session.working_dir
+            {
+                crate::memory::warm_project_graph_async(wd);
+            }
         }
     }
 

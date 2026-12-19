@@ -284,63 +284,56 @@ fn normalize_match_path(path: &str, working_dir: Option<&str>) -> String {
         .to_string()
 }
 
-/// Glob matcher supporting `*` (within segment), `**` (across segments), and `?`.
+/// Glob matcher supporting `*` (within segment), `**` (across segments), and `?`
+/// in deterministic $O(|pat| \times |txt|)$ time (safe against repeated `**`).
 pub fn hook_glob_matches(pattern: &str, candidate: &str) -> bool {
     let pat: Vec<char> = pattern.trim().replace('\\', "/").chars().collect();
     let txt: Vec<char> = candidate.trim().replace('\\', "/").chars().collect();
-    glob_match_slice(&pat, &txt)
-}
+    let plen = pat.len();
+    let tlen = txt.len();
+    let mut dp = vec![vec![false; tlen + 1]; plen + 1];
+    dp[plen][tlen] = true;
 
-fn glob_match_slice(pat: &[char], txt: &[char]) -> bool {
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    while pi < pat.len() {
-        if pat[pi] == '*' {
-            let is_double = pi + 1 < pat.len() && pat[pi + 1] == '*';
-            if is_double {
-                // Collapse consecutive `*` and optional following `/`.
-                while pi < pat.len() && pat[pi] == '*' {
-                    pi += 1;
-                }
-                if pi < pat.len() && pat[pi] == '/' {
-                    pi += 1;
-                }
-                if pi == pat.len() {
-                    return true;
-                }
-                for next_ti in ti..=txt.len() {
-                    if glob_match_slice(&pat[pi..], &txt[next_ti..]) {
-                        return true;
-                    }
-                }
-                return false;
+    let mut pi = plen;
+    while pi > 0 {
+        pi -= 1;
+        let is_double = pat[pi] == '*' && pi + 1 < plen && pat[pi + 1] == '*';
+        if is_double {
+            // Skip past consecutive `*` and optional trailing `/`.
+            let mut next_pi = pi;
+            while next_pi < plen && pat[next_pi] == '*' {
+                next_pi += 1;
+            }
+            let after_slash = if next_pi < plen && pat[next_pi] == '/' {
+                next_pi + 1
             } else {
-                pi += 1;
-                for next_ti in ti..=txt.len() {
-                    if next_ti > ti && txt[next_ti - 1] == '/' {
-                        break;
-                    }
-                    if glob_match_slice(&pat[pi..], &txt[next_ti..]) {
-                        return true;
-                    }
-                }
-                return false;
+                next_pi
+            };
+            for ti in (0..=tlen).rev() {
+                dp[pi][ti] = dp[after_slash][ti]
+                    || dp[next_pi][ti]
+                    || (ti < tlen && dp[pi][ti + 1]);
+            }
+        } else if pat[pi] == '*' {
+            for ti in (0..=tlen).rev() {
+                dp[pi][ti] = dp[pi + 1][ti]
+                    || (ti < tlen && txt[ti] != '/' && dp[pi][ti + 1]);
             }
         } else if pat[pi] == '?' {
-            if ti >= txt.len() || txt[ti] == '/' {
-                return false;
+            for ti in 0..tlen {
+                if txt[ti] != '/' {
+                    dp[pi][ti] = dp[pi + 1][ti + 1];
+                }
             }
-            pi += 1;
-            ti += 1;
         } else {
-            if ti >= txt.len() || pat[pi] != txt[ti] {
-                return false;
+            for ti in 0..tlen {
+                if pat[pi] == txt[ti] {
+                    dp[pi][ti] = dp[pi + 1][ti + 1];
+                }
             }
-            pi += 1;
-            ti += 1;
         }
     }
-    ti == txt.len()
+    dp[0][0]
 }
 
 fn extract_paths_from_tool_input(value: &Value, working_dir: Option<&str>) -> Vec<String> {
@@ -361,6 +354,32 @@ fn extract_paths_from_tool_input(value: &Value, working_dir: Option<&str>) -> Ve
             for item in arr {
                 if let Some(s) = item.as_str() {
                     push(s);
+                }
+            }
+        }
+        if let Some(patch_str) = obj.get("patch").and_then(Value::as_str) {
+            for line in patch_str.lines() {
+                let trimmed = line.trim();
+                for prefix in [
+                    "*** Update File: ",
+                    "*** Add File: ",
+                    "*** Delete File: ",
+                    "*** Move to: ",
+                ] {
+                    if let Some(p) = trimmed.strip_prefix(prefix) {
+                        push(p);
+                    }
+                }
+            }
+        }
+        if let Some(patch_text) = obj.get("patch_text").and_then(Value::as_str) {
+            for line in patch_text.lines() {
+                if let Some(rest) = line.strip_prefix("+++ ") {
+                    let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                    let candidate = raw.strip_prefix("b/").unwrap_or(raw);
+                    if candidate != "/dev/null" {
+                        push(candidate);
+                    }
                 }
             }
         }

@@ -92,10 +92,127 @@ fn registry() -> &'static ExposureRegistry {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn is_context_guard_withheld(content: &str) -> bool {
+pub(crate) fn is_withheld_output(content: &str) -> bool {
     let trimmed = content.trim_start();
     trimmed.starts_with("⚠️ OUTPUT WITHHELD:")
         || trimmed.starts_with("⚠️ CONTEXT LIMIT REACHED:")
+}
+
+fn is_context_guard_withheld(content: &str) -> bool {
+    is_withheld_output(content)
+}
+
+/// Serialize a compact exposure payload for a `batch` subcall so the parent
+/// agent records it ONLY after the outer batch passes context-overflow checks.
+pub(crate) fn build_batch_subcall_exposure_meta(
+    tool_name: &str,
+    input: &Value,
+    delivered_output: &str,
+) -> Option<Value> {
+    if is_withheld_output(delivered_output)
+        || !matches!(tool_name, "read" | "agentgrep" | "bash")
+    {
+        return None;
+    }
+    if tool_name == "read" {
+        let (start_line, end_line) =
+            crate::tool::read::delivered_read_range_from_output(delivered_output)?;
+        return Some(json!({
+            "tool_name": "read",
+            "input": compact_input_for_tool("read", input),
+            "delivered_range": [start_line, end_line],
+        }));
+    }
+    Some(json!({
+        "tool_name": tool_name,
+        "input": compact_input_for_tool(tool_name, input),
+        "compact_output": crate::util::truncate_str(delivered_output, MAX_STORED_OUTPUT_BYTES),
+    }))
+}
+
+/// Record deferred subcall exposures from a delivered (non-withheld) `batch`
+/// tool output.
+pub(crate) fn record_delivered_batch_exposures(
+    session_id: &str,
+    batch_output: &crate::tool::ToolOutput,
+    working_dir: Option<&Path>,
+    message_index: usize,
+    compaction_generation: usize,
+) {
+    if session_id.trim().is_empty() || is_withheld_output(&batch_output.output) {
+        return;
+    }
+    let Some(entries) = batch_output
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("batch_subcall_exposures"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let Ok(mut map) = registry().lock() else {
+        return;
+    };
+    trim_registry_if_needed(&mut map, session_id);
+    let state = map.entry(session_id.to_string()).or_default();
+    if state.compaction_generation != compaction_generation {
+        state.compaction_generation = compaction_generation;
+        state.delivered_nested_instructions.clear();
+        state.in_flight_nested_instructions.clear();
+    }
+    let now = Some(Utc::now());
+    for item in entries {
+        let Some(tool_name) = item.get("tool_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let input = item.get("input").cloned().unwrap_or(Value::Null);
+        let entry = if tool_name == "read" {
+            let Some(arr) = item.get("delivered_range").and_then(Value::as_array) else {
+                continue;
+            };
+            let (Some(start), Some(end)) = (
+                arr.first().and_then(Value::as_u64).map(|v| v as usize),
+                arr.get(1).and_then(Value::as_u64).map(|v| v as usize),
+            ) else {
+                continue;
+            };
+            let Some(file_path) = input.get("file_path").and_then(Value::as_str) else {
+                continue;
+            };
+            let canonical = canonical_or_resolved(file_path, working_dir);
+            let fingerprint = FileFingerprint::capture(&canonical);
+            RecordedExposure {
+                tool_name: "read".to_string(),
+                input,
+                delivered_range: Some((start, end)),
+                compact_output: String::new(),
+                canonical_path: Some(canonical),
+                fingerprint,
+                invalidated: false,
+                message_index,
+                timestamp: now,
+            }
+        } else {
+            let compact_output = item
+                .get("compact_output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            RecordedExposure {
+                tool_name: tool_name.to_string(),
+                input,
+                delivered_range: None,
+                compact_output,
+                canonical_path: None,
+                fingerprint: None,
+                invalidated: false,
+                message_index,
+                timestamp: now,
+            }
+        };
+        state.total_messages = state.total_messages.max(message_index.saturating_add(1));
+        push_bounded(&mut state.entries, entry);
+    }
 }
 
 fn canonical_or_resolved(raw_path: &str, working_dir: Option<&Path>) -> PathBuf {
@@ -358,14 +475,6 @@ pub(crate) fn current_compaction_generation(session_id: &str) -> usize {
         .unwrap_or(0)
 }
 
-pub(crate) fn next_message_index(session_id: &str) -> usize {
-    registry()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(session_id).map(|s| s.total_messages))
-        .unwrap_or(0)
-}
-
 /// Claim the once-per-session automatic `RAYU.md` initialization check after
 /// verifying an eligible workspace source edit. Returns `true` the first time.
 pub(crate) fn claim_auto_init_check(session_id: &str) -> bool {
@@ -452,6 +561,20 @@ pub(crate) fn settle_nested_instructions(
     for path in delivered {
         state.in_flight_nested_instructions.remove(path);
         state.delivered_nested_instructions.insert(path.clone());
+    }
+}
+
+/// Release any unsettled in-flight nested-instruction claims for `session_id`
+/// (called after a parallel wave finishes or when a read/batch errors or is
+/// interrupted so no claim lingers for the TTL window).
+pub(crate) fn release_in_flight_nested_instructions(session_id: &str) {
+    if session_id.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut map) = registry().lock()
+        && let Some(state) = map.get_mut(session_id)
+    {
+        state.in_flight_nested_instructions.clear();
     }
 }
 

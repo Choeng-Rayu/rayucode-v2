@@ -1945,6 +1945,10 @@ impl Agent {
                         if inline_output_tap {
                             self.publish_inline_tail();
                         }
+                        // All wave subcalls have finished and settled any
+                        // delivered claims; release anything still in-flight
+                        // from errored or interrupted reads in this wave.
+                        self.release_in_flight_nested_instructions();
                         if wave_interrupted || self.is_user_cancel() || self.is_graceful_shutdown()
                         {
                             let user_cancelled = self.is_user_cancel();
@@ -2280,6 +2284,9 @@ impl Agent {
                             tool_results_dirty = true;
                         }
                         Err(e) => {
+                            if matches!(tc.name.as_str(), "read" | "batch") {
+                                self.release_in_flight_nested_instructions();
+                            }
                             if repeated_failures.record_failure(&tc.name, &tc.input) {
                                 stuck_loop_nudge_pending = true;
                             }
@@ -2315,6 +2322,9 @@ impl Agent {
                     ));
                     if let Some(handle) = background_handle {
                         handle.abort();
+                    }
+                    if matches!(tc.name.as_str(), "read" | "batch") {
+                        self.release_in_flight_nested_instructions();
                     }
 
                     let interrupted_msg = format!(
@@ -2370,6 +2380,9 @@ impl Agent {
                     ));
                     if let Some(handle) = background_handle {
                         handle.abort();
+                    }
+                    if matches!(tc.name.as_str(), "read" | "batch") {
+                        self.release_in_flight_nested_instructions();
                     }
 
                     // For selfdev reload and wait-like tools, the interruption is expected:

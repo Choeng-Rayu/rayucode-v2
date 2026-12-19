@@ -410,15 +410,15 @@ impl SkillRegistry {
                 for entry in read_dir.flatten() {
                     let path = entry.path();
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let mtime = if path.is_dir() {
+                    let meta = if path.is_dir() {
                         std::fs::metadata(path.join("SKILL.md"))
                             .or_else(|_| std::fs::metadata(&path))
-                            .and_then(|m| m.modified())
                             .ok()
                     } else {
-                        std::fs::metadata(&path).and_then(|m| m.modified()).ok()
+                        std::fs::metadata(&path).ok()
                     };
-                    children.push((name, mtime));
+                    let stamp = meta.map(|m| (m.modified().ok(), m.len()));
+                    children.push((name, stamp));
                 }
                 children.sort_by(|a, b| a.0.cmp(&b.0));
             }
@@ -1430,7 +1430,7 @@ fn normalize_skill_search_text(text: &str) -> String {
 struct ProjectOverlayStamp {
     entries: Vec<(
         Option<std::time::SystemTime>,
-        Vec<(String, Option<std::time::SystemTime>)>,
+        Vec<(String, Option<(Option<std::time::SystemTime>, u64)>)>,
     )>,
     disabled: Vec<String>,
 }

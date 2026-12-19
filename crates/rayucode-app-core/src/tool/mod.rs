@@ -50,6 +50,7 @@ mod open;
 mod panel;
 mod patch;
 mod read;
+pub(crate) use read::clear_delivery_metadata;
 pub(crate) mod sdk;
 pub mod selfdev;
 pub(crate) mod serde_coerce;
@@ -1164,17 +1165,19 @@ impl Registry {
         }
     }
 
-    /// Extract an edited workspace path from a successful file-edit tool input
-    /// so automatic `RAYU.md` initialization runs only on eligible source edits.
-    fn extract_edited_path_for_auto_init(
+    /// Extract all edited workspace paths from a successful file-edit tool input
+    /// so automatic `RAYU.md` initialization handles multi-file `apply_patch`
+    /// and unified `patch` calls without stopping on an ineligible first path.
+    fn extract_edited_paths_for_auto_init(
         resolved_name: &str,
         input: &Value,
-    ) -> Option<std::path::PathBuf> {
+    ) -> Vec<std::path::PathBuf> {
+        let mut paths = Vec::new();
         for key in ["file_path", "path", "notebook_path"] {
             if let Some(raw) = input.get(key).and_then(Value::as_str)
                 && !raw.trim().is_empty()
             {
-                return Some(std::path::PathBuf::from(raw.trim()));
+                paths.push(std::path::PathBuf::from(raw.trim()));
             }
         }
         if resolved_name == "apply_patch"
@@ -1182,16 +1185,29 @@ impl Registry {
         {
             for line in patch_text.lines() {
                 let trimmed = line.trim();
-                for prefix in ["*** Update File: ", "*** Add File: "] {
+                for prefix in ["*** Update File: ", "*** Add File: ", "*** Move to: "] {
                     if let Some(path) = trimmed.strip_prefix(prefix)
                         && !path.trim().is_empty()
                     {
-                        return Some(std::path::PathBuf::from(path.trim()));
+                        paths.push(std::path::PathBuf::from(path.trim()));
                     }
                 }
             }
         }
-        None
+        if resolved_name == "patch"
+            && let Some(patch_text) = input.get("patch_text").and_then(Value::as_str)
+        {
+            for line in patch_text.lines() {
+                if let Some(rest) = line.strip_prefix("+++ ") {
+                    let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                    let candidate = raw.strip_prefix("b/").unwrap_or(raw);
+                    if !candidate.is_empty() && candidate != "/dev/null" {
+                        paths.push(std::path::PathBuf::from(candidate));
+                    }
+                }
+            }
+        }
+        paths
     }
 
     /// Auto-create a complementary `RAYU.md` on the first eligible authorized
@@ -1227,17 +1243,18 @@ impl Registry {
         let Some(project_root) = ctx.working_dir.as_deref() else {
             return;
         };
-        let Some(edited_rel_or_abs) = Self::extract_edited_path_for_auto_init(resolved_name, input)
+        // Check eligibility across ALL edited paths BEFORE consuming the
+        // one-shot per-session claim so an earlier or sibling edit to
+        // `AGENTS.md` never masks an eligible source edit.
+        let Some(resolved_target) = Self::extract_edited_paths_for_auto_init(resolved_name, input)
+            .into_iter()
+            .map(|p| ctx.resolve_path(&p))
+            .find(|resolved| {
+                crate::project_init::is_eligible_source_edit(project_root, resolved)
+            })
         else {
             return;
         };
-        let resolved_target = ctx.resolve_path(&edited_rel_or_abs);
-        // Check eligibility BEFORE consuming the one-shot per-session claim so
-        // an earlier edit to `AGENTS.md` or an out-of-workspace file does not
-        // prevent initialization on the first real source edit.
-        if !crate::project_init::is_eligible_source_edit(project_root, &resolved_target) {
-            return;
-        }
         if !exposure_store::claim_auto_init_check(&ctx.session_id) {
             return;
         }

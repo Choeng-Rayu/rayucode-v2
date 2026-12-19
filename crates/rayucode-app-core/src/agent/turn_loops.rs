@@ -1410,6 +1410,9 @@ impl Agent {
                                 tool_results_dirty = true;
                             }
                             Err(e) => {
+                                if matches!(tc.name.as_str(), "read" | "batch") {
+                                    self.release_in_flight_nested_instructions();
+                                }
                                 crate::telemetry::record_tool_failure();
                                 if repeated_failures.record_failure(&tc.name, &tc.input) {
                                     stuck_loop_nudge_pending = true;
@@ -1696,6 +1699,9 @@ impl Agent {
                         tool_results_dirty = true;
                     }
                     Err(e) => {
+                        if matches!(tc.name.as_str(), "read" | "batch") {
+                            self.release_in_flight_nested_instructions();
+                        }
                         crate::telemetry::record_tool_failure();
                         if repeated_failures.record_failure(&tc.name, &tc.input) {
                             stuck_loop_nudge_pending = true;

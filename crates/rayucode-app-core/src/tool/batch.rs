@@ -499,6 +499,8 @@ impl Tool for BatchTool {
         let mut output = String::new();
         let mut images = Vec::new();
         let mut delivered_reads = Vec::new();
+        let mut batch_subcall_exposures = Vec::new();
+        let mut batch_pending_nested = Vec::new();
         let mut success_count = 0;
         let mut error_count = 0;
         let mut failed_tools = Vec::new();
@@ -509,26 +511,50 @@ impl Tool for BatchTool {
             match result {
                 Ok(out) => {
                     success_count += 1;
-                    if let Some((_, _, params)) = subcalls.get(i) {
-                        let current_gen = super::exposure_store::current_compaction_generation(
-                            &ctx.session_id,
-                        );
-                        super::exposure_store::record_delivered_tool_output(
-                            &ctx.session_id,
-                            &tool_name,
-                            params,
-                            &out.output,
-                            false,
-                            ctx.working_dir.as_deref(),
-                            super::exposure_store::next_message_index(&ctx.session_id),
-                            current_gen,
-                        );
-                        if tool_name == "read" {
-                            super::nested_instructions::confirm_delivered_nested_instructions(
-                                &ctx.session_id,
-                                &out,
-                                current_gen,
-                            );
+                    // Defer exposure recording and nested-instruction delivery
+                    // confirmation until after the outer batch passes
+                    // `guard_context_overflow_for_session` and history capping
+                    // so a withheld batch never marks unread ranges or unseen
+                    // nested instructions as delivered.
+                    if let Some((_, _, params)) = subcalls.get(i)
+                        && let Some(meta_entry) =
+                            super::exposure_store::build_batch_subcall_exposure_meta(
+                                &tool_name,
+                                params,
+                                &out.output,
+                            )
+                    {
+                        batch_subcall_exposures.push(meta_entry);
+                    }
+                    if tool_name == "read"
+                        && let Some(nested) = out
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("pending_nested_instructions"))
+                            .and_then(Value::as_array)
+                    {
+                        let subcall_whole_read = out
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("read_range"))
+                            .and_then(|r| r.get("has_more"))
+                            .and_then(Value::as_bool)
+                            == Some(false)
+                            && super::read::delivered_read_range_from_output(&out.output).is_some();
+                        for entry in nested {
+                            let mut cloned = entry.clone();
+                            if cloned
+                                .get("self_read")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                                && let Some(obj) = cloned.as_object_mut()
+                            {
+                                obj.insert(
+                                    "self_read_complete".to_string(),
+                                    Value::Bool(subcall_whole_read),
+                                );
+                            }
+                            batch_pending_nested.push(cloned);
                         }
                     }
                     // Preserve attachments in subcall order, just like the text.
@@ -579,8 +605,24 @@ impl Tool for BatchTool {
 
         let mut result = ToolOutput::new(output);
         result.images = images;
+        let mut meta_obj = serde_json::Map::new();
         if !delivered_reads.is_empty() {
-            result = result.with_metadata(json!({ "delivered_reads": delivered_reads }));
+            meta_obj.insert("delivered_reads".to_string(), Value::Array(delivered_reads));
+        }
+        if !batch_subcall_exposures.is_empty() {
+            meta_obj.insert(
+                "batch_subcall_exposures".to_string(),
+                Value::Array(batch_subcall_exposures),
+            );
+        }
+        if !batch_pending_nested.is_empty() {
+            meta_obj.insert(
+                "pending_nested_instructions".to_string(),
+                Value::Array(batch_pending_nested),
+            );
+        }
+        if !meta_obj.is_empty() {
+            result = result.with_metadata(Value::Object(meta_obj));
         }
         Ok(result)
     }

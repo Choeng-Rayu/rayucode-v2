@@ -224,10 +224,11 @@ fn is_withheld(content: &str) -> bool {
 
 /// Confirm which pending nested instructions actually survived context-guard
 /// and parallel-wave truncation and mark ONLY those as delivered (releasing
-/// claims for any dropped/withheld attachments).
+/// claims for any dropped/withheld/errored attachments).
 pub(crate) fn confirm_delivered_nested_instructions(
     session_id: &str,
     output: &ToolOutput,
+    is_error: bool,
     compaction_generation: usize,
 ) {
     if session_id.trim().is_empty() {
@@ -242,13 +243,18 @@ pub(crate) fn confirm_delivered_nested_instructions(
         return;
     };
 
-    let withheld = is_withheld(&output.output);
+    let drop_all = is_error || is_withheld(&output.output);
     let read_has_more = output
         .metadata
         .as_ref()
         .and_then(|meta| meta.get("read_range"))
         .and_then(|r| r.get("has_more"))
         .and_then(Value::as_bool);
+    let batch_intact = output
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("delivered_reads"))
+        .is_some();
 
     let mut confirmed = Vec::new();
     let mut dropped = Vec::new();
@@ -257,7 +263,7 @@ pub(crate) fn confirm_delivered_nested_instructions(
             continue;
         };
         let canon_path = PathBuf::from(canon);
-        if withheld {
+        if drop_all {
             dropped.push(canon_path);
             continue;
         }
@@ -271,9 +277,15 @@ pub(crate) fn confirm_delivered_nested_instructions(
             .unwrap_or(false);
 
         if self_read {
-            if super::read::delivered_read_range_from_output(&output.output).is_some()
-                && read_has_more == Some(false)
-            {
+            let batch_self_complete = entry.get("self_read_complete").and_then(Value::as_bool);
+            let ok = match batch_self_complete {
+                Some(complete) => complete && batch_intact,
+                None => {
+                    super::read::delivered_read_range_from_output(&output.output).is_some()
+                        && read_has_more == Some(false)
+                }
+            };
+            if ok {
                 confirmed.push(canon_path);
             } else {
                 dropped.push(canon_path);
@@ -282,10 +294,17 @@ pub(crate) fn confirm_delivered_nested_instructions(
         }
 
         let open_tag = format!("<nested-instructions path=\"{rel_path}\">");
-        if let Some(start) = output.output.find(&open_tag)
-            && output.output[start..].contains("</nested-instructions>")
-        {
-            confirmed.push(canon_path);
+        if let Some(start) = output.output.rfind(&open_tag) {
+            let tail = &output.output[start + open_tag.len()..];
+            let next_open = tail.find("<nested-instructions path=");
+            let close_pos = tail.find("</nested-instructions>");
+            if let Some(close) = close_pos
+                && next_open.is_none_or(|next| close < next)
+            {
+                confirmed.push(canon_path);
+            } else {
+                dropped.push(canon_path);
+            }
         } else {
             dropped.push(canon_path);
         }
@@ -345,7 +364,7 @@ mod tests {
         assert!(pkg_pos < sub_pos, "parent nested instructions precede child");
         assert!(!out1.output.contains("root policy"));
 
-        confirm_delivered_nested_instructions(&sid, &out1, 0);
+        confirm_delivered_nested_instructions(&sid, &out1, false, 0);
 
         // Second read in the same directory does NOT re-attach already-delivered nested files.
         let mut out2 = ToolOutput::new("    1\tpub fn x() {}\n");
@@ -380,7 +399,7 @@ mod tests {
 
         // Simulate wave/context truncation dropping the attachment footer.
         out1.output = "    1\tpub fn a() {}\n... [truncated]\n".to_string();
-        confirm_delivered_nested_instructions(&sid, &out1, 0);
+        confirm_delivered_nested_instructions(&sid, &out1, false, 0);
 
         // Because the attachment was dropped, the next read MUST still attach it.
         let mut out2 = ToolOutput::new("    1\tpub fn a() {}\n");
@@ -409,7 +428,7 @@ mod tests {
             !self_out.output.contains("<nested-instructions"),
             "direct read of nested AGENTS.md must not echo itself"
         );
-        confirm_delivered_nested_instructions(&sid, &self_out, 0);
+        confirm_delivered_nested_instructions(&sid, &self_out, false, 0);
 
         let mut sibling_out = ToolOutput::new("    1\tpub fn a() {}\n");
         attach_pending_for_read(&json!({"file_path": "pkg/a.rs"}), &ctx, &mut sibling_out);
@@ -467,8 +486,121 @@ mod tests {
             "second concurrent read must not duplicate nested instructions"
         );
 
-        confirm_delivered_nested_instructions(&sid, &out_a, 0);
-        confirm_delivered_nested_instructions(&sid, &out_b, 0);
+        confirm_delivered_nested_instructions(&sid, &out_a, false, 0);
+        confirm_delivered_nested_instructions(&sid, &out_b, false, 0);
+        exposure_store::evict_session(&sid);
+    }
+
+    #[test]
+    fn withheld_batch_releases_nested_claims_and_skips_batch_exposures() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("subpkg")).unwrap();
+        std::fs::write(dir.path().join("subpkg/AGENTS.md"), "subpkg rule").unwrap();
+        std::fs::write(dir.path().join("subpkg/a.rs"), "pub fn a() {}\n").unwrap();
+
+        let sid = format!("test-batch-withheld-{}", uuid::Uuid::new_v4());
+        exposure_store::mark_fresh_session(&sid);
+        let ctx = test_ctx(&sid, dir.path());
+
+        let mut read_out = ToolOutput::new("    1\tpub fn a() {}\n");
+        let input = json!({"file_path": "subpkg/a.rs"});
+        attach_pending_for_read(&input, &ctx, &mut read_out);
+        let sub_meta = exposure_store::build_batch_subcall_exposure_meta("read", &input, &read_out.output)
+            .expect("subcall meta");
+        let pending_nested = read_out
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("pending_nested_instructions"))
+            .cloned()
+            .unwrap();
+
+        // Simulate outer batch withheld by context overflow guard.
+        let withheld_batch = ToolOutput::new("⚠️ OUTPUT WITHHELD: context limit reached")
+            .with_metadata(json!({
+                "batch_subcall_exposures": [sub_meta],
+                "pending_nested_instructions": pending_nested,
+            }));
+        exposure_store::record_delivered_batch_exposures(&sid, &withheld_batch, Some(dir.path()), 5, 0);
+        confirm_delivered_nested_instructions(&sid, &withheld_batch, false, 0);
+
+        let snap = exposure_store::snapshot_for_agentgrep(&sid, Some(dir.path()), || None);
+        assert!(snap.entries.is_empty(), "withheld batch must not record exposures");
+
+        // Next read MUST re-attach subpkg/AGENTS.md because the withheld batch released its claim.
+        let mut retry_out = ToolOutput::new("    1\tpub fn a() {}\n");
+        attach_pending_for_read(&input, &ctx, &mut retry_out);
+        assert!(retry_out.output.contains("subpkg rule"));
+
+        // Truncated (non-withheld) batch clears batch_subcall_exposures via clear_delivery_metadata.
+        let mut trunc_batch = ToolOutput::new("--- [1] read ---\n    1\tpub fn a() {}\n\n⚠️ OUTPUT TRUNCATED")
+            .with_metadata(json!({
+                "delivered_reads": [{"index": 1}],
+                "batch_subcall_exposures": [sub_meta],
+                "pending_nested_instructions": pending_nested,
+            }));
+        super::super::read::clear_delivery_metadata("batch", &mut trunc_batch);
+        exposure_store::record_delivered_batch_exposures(&sid, &trunc_batch, Some(dir.path()), 6, 0);
+        confirm_delivered_nested_instructions(&sid, &trunc_batch, false, 0);
+        let snap_trunc = exposure_store::snapshot_for_agentgrep(&sid, Some(dir.path()), || None);
+        assert!(
+            snap_trunc.entries.is_empty(),
+            "truncated batch whose delivery metadata was cleared must not record exposures"
+        );
+
+        // Error delivery releases in-flight claims immediately too.
+        let mut err_out = ToolOutput::new("    1\tpub fn a() {}\n");
+        attach_pending_for_read(&input, &ctx, &mut err_out);
+        assert!(err_out.output.contains("subpkg rule"));
+        confirm_delivered_nested_instructions(&sid, &err_out, true, 0);
+        let mut after_err = ToolOutput::new("    1\tpub fn a() {}\n");
+        attach_pending_for_read(&input, &ctx, &mut after_err);
+        assert!(
+            after_err.output.contains("subpkg rule"),
+            "errored read must release its nested-instruction claim immediately"
+        );
+
+        exposure_store::evict_session(&sid);
+    }
+
+    #[test]
+    fn batch_self_read_of_nested_agents_md_confirms_only_when_batch_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        std::fs::write(dir.path().join("pkg/AGENTS.md"), "pkg batch self rule\n").unwrap();
+        std::fs::write(dir.path().join("pkg/a.rs"), "pub fn a() {}\n").unwrap();
+
+        let sid = format!("test-batch-self-{}", uuid::Uuid::new_v4());
+        exposure_store::mark_fresh_session(&sid);
+        let ctx = test_ctx(&sid, dir.path());
+
+        let mut self_out = ToolOutput::new("    1\tpkg batch self rule\n")
+            .with_metadata(json!({"read_range": {"start_line": 1, "end_line": 1, "has_more": false}}));
+        attach_pending_for_read(&json!({"file_path": "pkg/AGENTS.md"}), &ctx, &mut self_out);
+        let mut pending = self_out
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("pending_nested_instructions"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap();
+        for entry in &mut pending {
+            entry.as_object_mut().unwrap().insert("self_read_complete".to_string(), json!(true));
+        }
+
+        let intact_batch = ToolOutput::new("--- [1] read ---\n    1\tpkg batch self rule\n")
+            .with_metadata(json!({
+                "delivered_reads": [{"index": 1}],
+                "pending_nested_instructions": pending,
+            }));
+        confirm_delivered_nested_instructions(&sid, &intact_batch, false, 0);
+
+        let mut sibling_out = ToolOutput::new("    1\tpub fn a() {}\n");
+        attach_pending_for_read(&json!({"file_path": "pkg/a.rs"}), &ctx, &mut sibling_out);
+        assert!(
+            !sibling_out.output.contains("<nested-instructions"),
+            "intact batch direct read of nested AGENTS.md must mark it delivered"
+        );
+
         exposure_store::evict_session(&sid);
     }
 }

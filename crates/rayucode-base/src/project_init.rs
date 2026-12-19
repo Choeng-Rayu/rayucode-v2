@@ -112,10 +112,20 @@ impl InitOutcome {
                     self.existing_peer_files.join(", ")
                 };
                 let state = match (self.has_managed_markers, self.up_to_date) {
-                    (Some(true), Some(true)) => "managed block up to date",
-                    (Some(true), Some(false)) => "managed block differs from current manifests (run /init --refresh)",
-                    (Some(false), _) => "custom RAYU.md without managed markers",
-                    _ => "not initialized (run /init or /init --deep)",
+                    (Some(true), Some(true)) => "managed block up to date".to_string(),
+                    (Some(true), Some(false)) => {
+                        "managed block differs from current manifests (run /init --refresh)"
+                            .to_string()
+                    }
+                    (Some(false), _) => format!(
+                        "custom {} without managed markers",
+                        self.path.as_deref().unwrap_or("RAYU.md")
+                    ),
+                    _ if !self.existing_rayu_files.is_empty() => format!(
+                        "initialized via {} (root RAYU.md not created)",
+                        self.existing_rayu_files.join(", ")
+                    ),
+                    _ => "not initialized (run /init or /init --deep)".to_string(),
                 };
                 format!(
                     "Project init status:\n- Rayu instruction files: {rayu}\n- Peer instruction files: {peers}\n- State: {state}"
@@ -235,7 +245,17 @@ pub fn is_eligible_source_edit(project_root: &Path, edited_path: &Path) -> bool 
     } else {
         project_root.join(edited_path)
     };
-    let target_canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let target_canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| {
+        // Handle deleted/not-yet-materialized targets (e.g. symlinked workspace
+        // root + deleted file in apply_patch) by canonicalizing the parent dir.
+        if let (Some(parent), Some(file_name)) = (resolved.parent(), resolved.file_name())
+            && let Ok(parent_canon) = std::fs::canonicalize(parent)
+        {
+            parent_canon.join(file_name)
+        } else {
+            resolved
+        }
+    });
     let Ok(rel) = target_canon.strip_prefix(&root_canon) else {
         return false;
     };
@@ -395,8 +415,15 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
 
     match opts.mode {
         InitMode::Status => {
-            let (has_markers, up_to_date) = if rayu_path.is_file() {
-                let raw = std::fs::read_to_string(&rayu_path).unwrap_or_default();
+            let inspect_rel = if rayu_path.is_file() {
+                Some("RAYU.md")
+            } else if project_root.join(".rayu/RAYU.md").is_file() {
+                Some(".rayu/RAYU.md")
+            } else {
+                None
+            };
+            let (has_markers, up_to_date) = if let Some(rel) = inspect_rel {
+                let raw = std::fs::read_to_string(project_root.join(rel)).unwrap_or_default();
                 match extract_managed_section(&raw) {
                     Some(current) => (Some(true), Some(current.trim() == expected_managed.trim())),
                     None => (Some(false), None),
@@ -406,7 +433,9 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
             };
             Ok(InitOutcome {
                 action: "status".to_string(),
-                path: rayu_path.is_file().then(|| "RAYU.md".to_string()),
+                path: inspect_rel
+                    .map(str::to_string)
+                    .or_else(|| existing_rayu.first().cloned()),
                 deep: opts.deep,
                 existing_rayu_files: existing_rayu,
                 existing_peer_files: existing_peers,
@@ -780,5 +809,45 @@ mod tests {
         assert!(parsed.deep);
         assert!(parse_init_args(&["--refresh".into(), "--force".into()]).is_err());
         assert!(parse_init_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn status_reports_non_root_rayu_instruction_files_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        make_rust_repo(dir.path());
+        std::fs::create_dir_all(dir.path().join(".rayu")).unwrap();
+        std::fs::write(dir.path().join(".rayu/RAYU.md"), "# Custom nested rayu\n").unwrap();
+
+        let status = run_init(
+            dir.path(),
+            InitOptions {
+                mode: InitMode::Status,
+                deep: false,
+            },
+        )
+        .unwrap();
+        let summary = status.summary_message();
+        assert!(
+            !summary.contains("not initialized"),
+            "status must not claim not initialized when .rayu/RAYU.md exists: {summary}"
+        );
+        assert!(summary.contains(".rayu/RAYU.md"));
+
+        // Also test RAYU.local.md alone.
+        std::fs::remove_file(dir.path().join(".rayu/RAYU.md")).unwrap();
+        std::fs::write(dir.path().join("RAYU.local.md"), "# Local notes\n").unwrap();
+        let local_status = run_init(
+            dir.path(),
+            InitOptions {
+                mode: InitMode::Status,
+                deep: false,
+            },
+        )
+        .unwrap();
+        let local_summary = local_status.summary_message();
+        assert!(
+            local_summary.contains("initialized via RAYU.local.md"),
+            "unexpected summary: {local_summary}"
+        );
     }
 }

@@ -495,6 +495,9 @@ impl Agent {
         self.sync_session_tool_policy();
         self.refresh_agents_md_snapshot();
         self.session.refresh_initial_session_context_message();
+        if self.memory_enabled && crate::memory::local_auto_recall_enabled() {
+            crate::memory::warm_project_graph_async(dir);
+        }
         self.log_env_snapshot("working_dir");
     }
 
