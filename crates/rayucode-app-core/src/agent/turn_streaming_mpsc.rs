@@ -154,16 +154,18 @@ impl Agent {
             }
 
             let messages: std::sync::Arc<[Message]> = messages.into();
-            // Non-blocking memory: uses pending result from last turn, spawns check for next turn
-            let memory_pending = self.build_memory_prompt_nonblocking_shared(
-                std::sync::Arc::clone(&messages),
-                Some(std::sync::Arc::new({
-                    let event_tx = event_tx.clone();
-                    move |event| {
-                        let _ = event_tx.send(event);
-                    }
-                })),
-            );
+            // Bounded non-blocking turn-1 local project BM25 memory recall + extraction hook
+            let memory_pending = self
+                .build_memory_prompt_for_turn_shared(
+                    std::sync::Arc::clone(&messages),
+                    Some(std::sync::Arc::new({
+                        let event_tx = event_tx.clone();
+                        move |event| {
+                            let _ = event_tx.send(event);
+                        }
+                    })),
+                )
+                .await;
             // Use split prompt for better caching - static content cached, dynamic not
             self.log_prompt_prefix_accounting(&split_prompt, &tools);
 

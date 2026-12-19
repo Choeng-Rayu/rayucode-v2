@@ -208,8 +208,8 @@ impl App {
                 self.permission_mode,
                 &mut tools,
             );
-            // Non-blocking memory: uses pending result from last turn, spawns check for next turn
-            let memory_pending = self.build_memory_prompt_nonblocking(&provider_messages);
+            // Bounded non-blocking turn-1 local project BM25 memory recall + extraction hook
+            let memory_pending = self.build_memory_prompt_for_turn(&provider_messages).await;
             // Use split prompt for better caching - static content cached, dynamic not.
             // Memory rides as an ephemeral tail message, never in the system
             // prompt, so recalled memories cannot invalidate the cached history.

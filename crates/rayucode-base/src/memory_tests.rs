@@ -1064,3 +1064,99 @@ fn jev_recall_prefilter_leaves_small_stores_untouched() {
         10
     );
 }
+
+#[tokio::test]
+async fn local_project_bm25_recall_is_project_only_adaptive_and_zero_on_miss() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_rayu = std::env::var_os("RAYU_HOME");
+    let prev_opt = std::env::var_os("RAYU_LOCAL_AUTO_RECALL");
+    let fake_home = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    crate::env::set_var("RAYU_HOME", fake_home.path());
+    crate::env::remove_var("RAYU_LOCAL_AUTO_RECALL");
+
+    let manager = MemoryManager::new().with_project_dir(project_dir.path());
+    // Seed a project memory AND an unrelated global memory that matches another query.
+    manager
+        .remember_project(MemoryEntry::new(
+            MemoryCategory::Correction,
+            "Always set X-Rayu-Alpha header in format_header inside src/headers.rs",
+        ))
+        .unwrap();
+    manager
+        .remember_project(MemoryEntry::new(
+            MemoryCategory::Preference,
+            "Prefer cargo test -p rayucode-base --lib over full workspace test runs",
+        ))
+        .unwrap();
+    manager
+        .remember_global(MemoryEntry::new(
+            MemoryCategory::Fact,
+            "Global secret note about zebra_quantum_reactor_protocol",
+        ))
+        .unwrap();
+
+    let sid = format!("test-local-bm25-{}", uuid::Uuid::new_v4());
+
+    // 1. Unrelated or generic prompt injects 0 tokens.
+    assert!(
+        manager
+            .recall_project_local_bounded(&sid, "please fix the bug in this file")
+            .await
+            .is_none()
+    );
+    assert!(
+        manager
+            .recall_project_local_bounded(&sid, "update CSS margin spacing for sidebar button")
+            .await
+            .is_none()
+    );
+
+    // 2. Global memory must NEVER leak through project-only recall.
+    assert!(
+        manager
+            .recall_project_local_bounded(&sid, "fix zebra_quantum_reactor_protocol failure")
+            .await
+            .is_none(),
+        "project-only recall must not inject global memories"
+    );
+
+    // 3. Matching identifier/multi-term query recalls immediately on turn 1.
+    let hit = manager
+        .recall_project_local_bounded(&sid, "Fix format_header in src/headers.rs")
+        .await
+        .expect("should recall matching project memory on turn 1");
+    assert_eq!(hit.count, 1);
+    assert!(hit.prompt.contains("X-Rayu-Alpha"));
+    assert!(hit.prompt.contains("historical guidance"));
+
+    // 4. Dedup prevents immediate re-injection of the same memory in the same session.
+    assert!(
+        manager
+            .recall_project_local_bounded(&sid, "Fix format_header in src/headers.rs")
+            .await
+            .is_none(),
+        "already-injected memory must not be re-injected"
+    );
+
+    // 5. Env opt-out disables local recall cleanly.
+    crate::env::set_var("RAYU_LOCAL_AUTO_RECALL", "0");
+    let sid2 = format!("test-local-bm25-optout-{}", uuid::Uuid::new_v4());
+    assert!(
+        manager
+            .recall_project_local_bounded(&sid2, "Fix format_header in src/headers.rs")
+            .await
+            .is_none()
+    );
+
+    clear_injected_memories(&sid);
+    clear_injected_memories(&sid2);
+    match prev_opt {
+        Some(v) => crate::env::set_var("RAYU_LOCAL_AUTO_RECALL", v),
+        None => crate::env::remove_var("RAYU_LOCAL_AUTO_RECALL"),
+    }
+    match prev_rayu {
+        Some(v) => crate::env::set_var("RAYU_HOME", v),
+        None => crate::env::remove_var("RAYU_HOME"),
+    }
+}

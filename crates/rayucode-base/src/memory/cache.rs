@@ -1,24 +1,26 @@
 use crate::memory_graph::MemoryGraph;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 // === Graph Cache ===
 
 struct GraphCacheEntry {
-    graph: MemoryGraph,
+    graph: Arc<MemoryGraph>,
     modified: Option<SystemTime>,
 }
 
 struct GraphCache {
     entries: HashMap<PathBuf, GraphCacheEntry>,
+    in_flight_warm: HashSet<PathBuf>,
 }
 
 impl GraphCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            in_flight_warm: HashSet::new(),
         }
     }
 }
@@ -33,26 +35,53 @@ fn graph_mtime(path: &PathBuf) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-pub(super) fn cached_graph(path: &PathBuf) -> Option<MemoryGraph> {
+/// Zero-copy Arc lookup for read-only recall paths (avoids cloning 1+ MB
+/// project memory graphs on every turn).
+pub(super) fn cached_graph_arc(path: &PathBuf) -> Option<Arc<MemoryGraph>> {
     let modified = graph_mtime(path);
     let cache = graph_cache().lock().ok()?;
     let entry = cache.entries.get(path)?;
     if entry.modified == modified {
-        Some(entry.graph.clone())
+        Some(Arc::clone(&entry.graph))
     } else {
         None
     }
 }
 
-pub(super) fn cache_graph(path: PathBuf, graph: &MemoryGraph) {
+pub(super) fn cached_graph(path: &PathBuf) -> Option<MemoryGraph> {
+    cached_graph_arc(path).map(|arc| (*arc).clone())
+}
+
+pub(super) fn cache_graph_arc(path: PathBuf, graph: Arc<MemoryGraph>) {
     let modified = graph_mtime(&path);
     if let Ok(mut cache) = graph_cache().lock() {
-        cache.entries.insert(
-            path,
-            GraphCacheEntry {
-                graph: graph.clone(),
-                modified,
-            },
-        );
+        cache
+            .entries
+            .insert(path, GraphCacheEntry { graph, modified });
+    }
+}
+
+pub(super) fn cache_graph(path: PathBuf, graph: &MemoryGraph) {
+    cache_graph_arc(path, Arc::new(graph.clone()));
+}
+
+/// Claim a deduplicated background warm-up slot for `path`. Returns `false` if
+/// the cache already holds a fresh graph or another warm task is in flight.
+pub(super) fn try_begin_warm(path: &PathBuf) -> bool {
+    let modified = graph_mtime(path);
+    let Ok(mut cache) = graph_cache().lock() else {
+        return false;
+    };
+    if let Some(entry) = cache.entries.get(path)
+        && entry.modified == modified
+    {
+        return false;
+    }
+    cache.in_flight_warm.insert(path.clone())
+}
+
+pub(super) fn finish_warm(path: &PathBuf) {
+    if let Ok(mut cache) = graph_cache().lock() {
+        cache.in_flight_warm.remove(path);
     }
 }

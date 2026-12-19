@@ -530,6 +530,12 @@ impl Agent {
         };
         let t = Instant::now();
         agent.refresh_prompt_skills_snapshot();
+        if agent.memory_enabled
+            && crate::memory::local_auto_recall_enabled()
+            && let Some(ref wd) = agent.session.working_dir
+        {
+            crate::memory::warm_project_graph_async(wd);
+        }
         if !agent.session.messages.iter().any(|m| {
             m.content
                 .iter()

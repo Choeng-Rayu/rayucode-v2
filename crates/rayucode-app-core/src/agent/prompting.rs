@@ -206,6 +206,52 @@ impl Agent {
         ));
     }
 
+    pub(super) async fn build_memory_prompt_for_turn_shared(
+        &self,
+        messages: std::sync::Arc<[Message]>,
+        _memory_event_tx: Option<crate::memory::MemoryEventSink>,
+    ) -> Option<crate::memory::PendingMemory> {
+        if !self.memory_enabled {
+            return None;
+        }
+
+        let session_id = &self.session.id;
+        let fresh_user_turn = crate::message::ends_with_fresh_user_turn(&messages);
+        let mut pending = if fresh_user_turn {
+            crate::memory::take_pending_memory_for_project(
+                session_id,
+                self.session.working_dir.as_deref(),
+            )
+        } else {
+            None
+        };
+
+        // Zero-network, project-only local BM25 recall on fresh user turns
+        // (including turn 1) under a strict non-blocking latency budget.
+        if pending.is_none()
+            && fresh_user_turn
+            && crate::memory::local_auto_recall_enabled()
+            && let Some(ref working_dir) = self.session.working_dir
+            && let Some(query) = crate::memory::latest_fresh_user_query(&messages)
+        {
+            let manager = crate::memory::MemoryManager::new().with_project_dir(working_dir);
+            pending = manager
+                .recall_project_local_bounded(session_id, &query)
+                .await;
+        }
+
+        if fresh_user_turn {
+            crate::memory_agent::update_context_sync_with_dir(
+                session_id,
+                messages,
+                self.session.working_dir.clone(),
+            );
+        }
+
+        pending
+    }
+
+    #[cfg(test)]
     pub(super) fn build_memory_prompt_nonblocking_shared(
         &self,
         messages: std::sync::Arc<[Message]>,
@@ -218,7 +264,7 @@ impl Agent {
         let session_id = &self.session.id;
 
         let fresh_user_turn = crate::message::ends_with_fresh_user_turn(&messages);
-        let pending = if fresh_user_turn {
+        let mut pending = if fresh_user_turn {
             crate::memory::take_pending_memory_for_project(
                 session_id,
                 self.session.working_dir.as_deref(),
@@ -226,6 +272,16 @@ impl Agent {
         } else {
             None
         };
+
+        if pending.is_none()
+            && fresh_user_turn
+            && crate::memory::local_auto_recall_enabled()
+            && let Some(ref working_dir) = self.session.working_dir
+            && let Some(query) = crate::memory::latest_fresh_user_query(&messages)
+        {
+            let manager = crate::memory::MemoryManager::new().with_project_dir(working_dir);
+            pending = manager.recall_project_local_cached_only(session_id, &query);
+        }
 
         // Use the persistent memory-agent pipeline as the single source of truth.
         // Running both this and the legacy MemoryManager background retrieval path

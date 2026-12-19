@@ -42,7 +42,7 @@ pub use activity::{
     activity_snapshot, add_event, apply_remote_activity_snapshot, check_staleness, clear_activity,
     get_activity, pipeline_start, pipeline_update, record_injected_prompt, set_state,
 };
-use cache::{cache_graph, cached_graph};
+use cache::{cache_graph, cache_graph_arc, cached_graph, cached_graph_arc, finish_warm, try_begin_warm};
 pub(crate) use pending::set_pending_memory_for_project_with_selection;
 pub use pending::{
     PendingMemory, clear_all_injected_memories, clear_all_pending_memory, clear_injected_memories,
@@ -132,12 +132,79 @@ pub fn memory_runtime_active() -> bool {
     crate::jev::JevClient::available()
 }
 
-/// Whether background automatic memory recall is enabled on turns.
+/// Whether background automatic remote (Jev) memory recall is enabled on turns.
 ///
-/// Automatic recall is currently disabled globally; explicit recall via the
-/// `memory` tool remains available through `memory_jev::recall`.
+/// Remote Jev automatic recall remains disabled globally; explicit recall via
+/// the `memory` tool remains available through `memory_jev::recall`.
 pub const fn automatic_recall_enabled() -> bool {
     false
+}
+
+/// Whether zero-network, project-only local BM25 recall is enabled on fresh
+/// user turns (default: true; opt-out via `[agents] local_auto_recall = false`
+/// or `RAYU_LOCAL_AUTO_RECALL=0`).
+pub fn local_auto_recall_enabled() -> bool {
+    if let Ok(raw) = std::env::var("RAYU_LOCAL_AUTO_RECALL") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+        if matches!(lower.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+    }
+    crate::config::config().agents.local_auto_recall
+}
+
+/// Extract the latest fresh user message text (ignoring `<system-reminder>`
+/// blocks) for local turn-1 project memory recall.
+pub fn latest_fresh_user_query(messages: &[crate::message::Message]) -> Option<String> {
+    if !crate::message::ends_with_fresh_user_turn(messages) {
+        return None;
+    }
+    for msg in messages.iter().rev() {
+        if msg.role != crate::message::Role::User {
+            break;
+        }
+        let mut parts = Vec::new();
+        for block in &msg.content {
+            if let crate::message::ContentBlock::Text { text, .. } = block {
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed.starts_with("<system-reminder>") {
+                    continue;
+                }
+                parts.push(trimmed);
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+/// Proactively load and cache the project's `MemoryGraph` on a blocking worker
+/// thread so turn-1 local BM25 recall hits the warm zero-copy `Arc` cache.
+pub fn warm_project_graph_async(project_dir: impl Into<PathBuf>) {
+    if !local_auto_recall_enabled() {
+        return;
+    }
+    let project_dir = project_dir.into();
+    let Ok(path) = project_memory_file(&project_dir) else {
+        return;
+    };
+    if !path.exists() || !try_begin_warm(&path) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        finish_warm(&path);
+        return;
+    };
+    handle.spawn_blocking(move || {
+        let manager = MemoryManager::new().with_project_dir(&project_dir);
+        let _ = manager.load_project_graph_arc_readonly();
+        finish_warm(&path);
+    });
 }
 
 fn emit_memory_activity(event_tx: Option<&MemoryEventSink>) {
@@ -1230,6 +1297,214 @@ impl MemoryManager {
         })
     }
 
+    /// Zero-copy read-only load of the project `MemoryGraph` for local BM25
+    /// recall. Populates the process-wide `Arc<MemoryGraph>` cache without
+    /// writing back to disk on the hot path.
+    pub fn load_project_graph_arc_readonly(&self) -> Result<Arc<MemoryGraph>> {
+        let Some(path) = self.project_memory_path()? else {
+            return Ok(Arc::new(MemoryGraph::new()));
+        };
+
+        if !self.test_mode
+            && let Some(arc) = cached_graph_arc(&path)
+        {
+            return Ok(arc);
+        }
+
+        if !path.exists() {
+            let empty = Arc::new(MemoryGraph::new());
+            if !self.test_mode {
+                cache_graph_arc(path, Arc::clone(&empty));
+            }
+            return Ok(empty);
+        }
+
+        let mut graph = if let Ok(graph) = storage::read_json::<MemoryGraph>(&path)
+            && graph.graph_version == GRAPH_VERSION
+        {
+            graph
+        } else if let Ok(store) = storage::read_json::<MemoryStore>(&path) {
+            MemoryGraph::from_legacy_store(store)
+        } else {
+            return Ok(Arc::new(MemoryGraph::new()));
+        };
+
+        let _ = Self::normalize_graph_search_text(&mut graph);
+        let arc = Arc::new(graph);
+        if !self.test_mode {
+            cache_graph_arc(path, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    /// Rank active project-only memories from an already-loaded `MemoryGraph`
+    /// using adaptive local BM25 thresholds and pack within token/entry caps.
+    /// Returns `None` (`0` tokens injected) when nothing clears the gate.
+    fn recall_project_local_from_graph(
+        &self,
+        session_id: &str,
+        query: &str,
+        graph: &MemoryGraph,
+        started_at: Instant,
+    ) -> Option<PendingMemory> {
+        let cfg = &crate::config::config().agents;
+        let max_entries = cfg.local_auto_recall_max_entries.clamp(1, 10);
+        let max_chars = cfg.local_auto_recall_max_tokens.clamp(100, 2_000) * 4;
+
+        let candidates: Vec<&MemoryEntry> = graph
+            .all_memories()
+            .filter(|e| {
+                e.active
+                    && e.superseded_by.is_none()
+                    && !e.content.trim().is_empty()
+                    && !is_memory_injected(session_id, &e.id)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let ranked = rank_project_local_adaptive(&candidates, query, max_entries);
+        if ranked.is_empty() {
+            return None;
+        }
+
+        let mut selected: Vec<MemoryEntry> = Vec::new();
+        let mut char_budget_used = 0usize;
+        for (idx, _score) in ranked {
+            let entry = candidates[idx];
+            let entry_len = entry.content.trim().len() + 24;
+            if !selected.is_empty() && char_budget_used + entry_len > max_chars {
+                break;
+            }
+            char_budget_used += entry_len;
+            selected.push(entry.clone());
+            if selected.len() >= max_entries {
+                break;
+            }
+        }
+        if selected.is_empty() {
+            return None;
+        }
+
+        let raw_prompt = format_relevant_prompt(&selected, selected.len())?;
+        let prompt = format!(
+            "Recalled project memory (historical guidance, verify against current workspace before acting):\n\n{raw_prompt}"
+        );
+        let display_prompt = format_relevant_display_prompt(&selected, selected.len());
+        let memory_ids: Vec<String> = selected.iter().map(|e| e.id.clone()).collect();
+        let count = selected.len();
+
+        crate::logging::info(&format!(
+            "Local project BM25 recall matched {} entries ({} chars) in {}ms for session={}",
+            count,
+            prompt.len(),
+            started_at.elapsed().as_millis(),
+            session_id
+        ));
+
+        Some(PendingMemory {
+            prompt,
+            display_prompt,
+            computed_at: Instant::now(),
+            count,
+            memory_ids,
+        })
+    }
+
+    /// Non-blocking warm-cache-only local project BM25 recall for synchronous
+    /// callers. On a cold cache miss, triggers background warming and returns
+    /// `None` immediately so UI/sync paths never block.
+    pub fn recall_project_local_cached_only(
+        &self,
+        session_id: &str,
+        query: &str,
+    ) -> Option<PendingMemory> {
+        if !local_auto_recall_enabled() || query.trim().is_empty() {
+            return None;
+        }
+        let project_dir = self.project_dir.as_ref()?;
+        let path = self.project_memory_path().ok()??;
+        let started_at = Instant::now();
+        let recalled = if self.test_mode {
+            let graph = self.load_project_graph_arc_readonly().ok()?;
+            self.recall_project_local_from_graph(session_id, query, &graph, started_at)
+        } else if let Some(graph) = cached_graph_arc(&path) {
+            self.recall_project_local_from_graph(session_id, query, &graph, started_at)
+        } else {
+            warm_project_graph_async(project_dir.clone());
+            None
+        };
+        if let Some(ref pending) = recalled {
+            mark_memories_injected(session_id, &pending.memory_ids);
+        }
+        recalled
+    }
+
+    /// Bounded non-blocking project-only local BM25 recall for turn 1 and
+    /// subsequent fresh user turns.
+    ///
+    /// - Warm cache hit: zero-copy `Arc<MemoryGraph>` lookup + BM25 (< 5 ms).
+    /// - Cold miss: runs load + rank on `spawn_blocking` under
+    ///   `local_auto_recall_budget_ms` (default 20 ms). If a multi-MB cold file
+    ///   exceeds the budget, returns `None` immediately (without marking
+    ///   memories injected) while the background load finishes warming the
+    ///   cache for the next turn.
+    pub async fn recall_project_local_bounded(
+        &self,
+        session_id: &str,
+        query: &str,
+    ) -> Option<PendingMemory> {
+        if !local_auto_recall_enabled() || query.trim().is_empty() {
+            return None;
+        }
+        let _project_dir = self.project_dir.as_ref()?;
+        let path = self.project_memory_path().ok()??;
+        if !path.exists() {
+            return None;
+        }
+        let started_at = Instant::now();
+
+        if !self.test_mode
+            && let Some(graph) = cached_graph_arc(&path)
+        {
+            let recalled =
+                self.recall_project_local_from_graph(session_id, query, &graph, started_at);
+            if let Some(ref pending) = recalled {
+                mark_memories_injected(session_id, &pending.memory_ids);
+            }
+            return recalled;
+        }
+
+        let budget_ms = crate::config::config()
+            .agents
+            .local_auto_recall_budget_ms
+            .clamp(5, 250);
+        let manager = self.clone();
+        let sid = session_id.to_string();
+        let q = query.to_string();
+
+        let join = tokio::task::spawn_blocking(move || {
+            let graph = manager.load_project_graph_arc_readonly().ok()?;
+            manager.recall_project_local_from_graph(&sid, &q, &graph, started_at)
+        });
+
+        match tokio::time::timeout(std::time::Duration::from_millis(budget_ms), join).await {
+            Ok(Ok(Some(pending))) => {
+                mark_memories_injected(session_id, &pending.memory_ids);
+                Some(pending)
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => None,
+            Err(_) => {
+                crate::logging::info(&format!(
+                    "Local project BM25 cold load exceeded {}ms budget; continuing without blocking while cache warms (session={})",
+                    budget_ms, session_id
+                ));
+                None
+            }
+        }
+    }
+
     /// Load the existing project graph without generating embeddings.
     pub fn load_project_graph(&self) -> Result<MemoryGraph> {
         let Some(path) = self.project_memory_path()? else {
@@ -1568,7 +1843,7 @@ pub(crate) const MAX_JEV_RECALL_CANDIDATES: usize = 72;
 
 #[path = "memory/ranking.rs"]
 mod ranking;
-use ranking::{bm25_rank, prefilter_for_jev};
+use ranking::{bm25_rank, prefilter_for_jev, rank_project_local_adaptive};
 impl Default for MemoryManager {
     fn default() -> Self {
         Self::new()

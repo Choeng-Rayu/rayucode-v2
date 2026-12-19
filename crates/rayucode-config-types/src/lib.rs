@@ -625,6 +625,21 @@ pub struct AgentsConfig {
     /// Env override: `RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE`.
     #[serde(default)]
     pub swarm_allow_cross_swarm_wake: bool,
+    /// Enable zero-network, project-only local BM25 memory recall on fresh
+    /// user turns (including turn 1). Default: true; set false to opt out.
+    /// Env override: `RAYU_LOCAL_AUTO_RECALL`.
+    #[serde(default = "default_true")]
+    pub local_auto_recall: bool,
+    /// Maximum estimated tokens injected by local project BM25 recall per turn.
+    #[serde(default = "default_local_auto_recall_max_tokens")]
+    pub local_auto_recall_max_tokens: usize,
+    /// Maximum memory entries injected by local project BM25 recall per turn.
+    #[serde(default = "default_local_auto_recall_max_entries")]
+    pub local_auto_recall_max_entries: usize,
+    /// Non-blocking latency budget in milliseconds for cold local project
+    /// memory recall before returning empty and warming cache in background.
+    #[serde(default = "default_local_auto_recall_budget_ms")]
+    pub local_auto_recall_budget_ms: u64,
 }
 
 /// Trust policy for repository-controlled prompt overrides under `<repo>/.rayu/`
@@ -817,8 +832,24 @@ impl Default for AgentsConfig {
             swarm_stall_after_secs: default_swarm_stall_after_secs(),
             swarm_stall_nudge: false,
             swarm_allow_cross_swarm_wake: false,
+            local_auto_recall: true,
+            local_auto_recall_max_tokens: default_local_auto_recall_max_tokens(),
+            local_auto_recall_max_entries: default_local_auto_recall_max_entries(),
+            local_auto_recall_budget_ms: default_local_auto_recall_budget_ms(),
         }
     }
+}
+
+fn default_local_auto_recall_max_tokens() -> usize {
+    500
+}
+
+fn default_local_auto_recall_max_entries() -> usize {
+    5
+}
+
+fn default_local_auto_recall_budget_ms() -> u64 {
+    20
 }
 
 impl AgentsConfig {
