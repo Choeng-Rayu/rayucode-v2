@@ -249,11 +249,7 @@ where
     }
 }
 
-/// The configured commands for `event`, in declaration order.
-pub fn hook_commands(event: &str) -> Vec<String> {
-    if hooks_suppressed() {
-        return Vec::new();
-    }
+fn raw_hook_entries(event: &str) -> Option<&'static [crate::config::HookEntry]> {
     let hooks = &crate::config::config().hooks;
     let raw = match event {
         "turn_start" => hooks.turn_start.as_ref(),
@@ -261,15 +257,195 @@ pub fn hook_commands(event: &str) -> Vec<String> {
         "session_start" => hooks.session_start.as_ref(),
         "session_end" => hooks.session_end.as_ref(),
         "pre_tool" => hooks.pre_tool.as_ref(),
+        "pre_tool_transform" => hooks.pre_tool_transform.as_ref(),
         "post_tool" => hooks.post_tool.as_ref(),
         "post_tool_feedback" => hooks.post_tool_feedback.as_ref(),
         "session_start_context" => hooks.session_start_context.as_ref(),
         "turn_start_context" => hooks.turn_start_context.as_ref(),
         _ => None,
     };
-    raw.into_iter()
-        .flat_map(|commands| commands.iter())
-        .map(str::trim)
+    raw.map(crate::config::HookCommands::entries)
+}
+
+fn normalize_match_path(path: &str, working_dir: Option<&str>) -> String {
+    let normalized = path.trim().replace('\\', "/");
+    if let Some(wd) = working_dir {
+        let wd_norm = wd.trim().replace('\\', "/");
+        let wd_prefix = wd_norm.trim_end_matches('/');
+        if let Some(rest) = normalized.strip_prefix(wd_prefix)
+            && let Some(stripped) = rest.strip_prefix('/')
+        {
+            return stripped.to_string();
+        }
+    }
+    normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .to_string()
+}
+
+/// Glob matcher supporting `*` (within segment), `**` (across segments), and `?`.
+pub fn hook_glob_matches(pattern: &str, candidate: &str) -> bool {
+    let pat: Vec<char> = pattern.trim().replace('\\', "/").chars().collect();
+    let txt: Vec<char> = candidate.trim().replace('\\', "/").chars().collect();
+    glob_match_slice(&pat, &txt)
+}
+
+fn glob_match_slice(pat: &[char], txt: &[char]) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    while pi < pat.len() {
+        if pat[pi] == '*' {
+            let is_double = pi + 1 < pat.len() && pat[pi + 1] == '*';
+            if is_double {
+                // Collapse consecutive `*` and optional following `/`.
+                while pi < pat.len() && pat[pi] == '*' {
+                    pi += 1;
+                }
+                if pi < pat.len() && pat[pi] == '/' {
+                    pi += 1;
+                }
+                if pi == pat.len() {
+                    return true;
+                }
+                for next_ti in ti..=txt.len() {
+                    if glob_match_slice(&pat[pi..], &txt[next_ti..]) {
+                        return true;
+                    }
+                }
+                return false;
+            } else {
+                pi += 1;
+                for next_ti in ti..=txt.len() {
+                    if next_ti > ti && txt[next_ti - 1] == '/' {
+                        break;
+                    }
+                    if glob_match_slice(&pat[pi..], &txt[next_ti..]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        } else if pat[pi] == '?' {
+            if ti >= txt.len() || txt[ti] == '/' {
+                return false;
+            }
+            pi += 1;
+            ti += 1;
+        } else {
+            if ti >= txt.len() || pat[pi] != txt[ti] {
+                return false;
+            }
+            pi += 1;
+            ti += 1;
+        }
+    }
+    ti == txt.len()
+}
+
+fn extract_paths_from_tool_input(value: &Value, working_dir: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        let norm = normalize_match_path(raw, working_dir);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    };
+    if let Some(obj) = value.as_object() {
+        for key in ["file_path", "path", "old_path", "new_path", "target_path", "file"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                push(s);
+            }
+        }
+        if let Some(arr) = obj.get("files").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_paths_from_event(event: &HookEvent) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in &event.fields {
+        if *k == "TOUCHED_PATHS" {
+            for part in v.split([',', '\n']) {
+                let norm = normalize_match_path(part, event.cwd.as_deref());
+                if !norm.is_empty() && !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn entry_matches_tool_call(
+    entry: &crate::config::HookEntry,
+    tool_name: &str,
+    touched_paths: &[String],
+) -> bool {
+    let tools = entry.tools();
+    if !tools.is_empty()
+        && !tools
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(tool_name.trim()) || t.trim() == "*")
+    {
+        return false;
+    }
+    let paths = entry.paths();
+    if !paths.is_empty() {
+        if touched_paths.is_empty() {
+            return false;
+        }
+        let matched = touched_paths.iter().any(|candidate| {
+            paths.iter().any(|pattern| {
+                hook_glob_matches(pattern, candidate)
+                    || candidate
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|base| hook_glob_matches(pattern, base))
+            })
+        });
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// Configured commands for `event` filtered by optional `tools`/`paths`
+/// matchers. Plain string entries always match.
+pub fn hook_commands_for_tool(
+    event: &str,
+    tool_name: &str,
+    touched_paths: &[String],
+) -> Vec<String> {
+    if hooks_suppressed() {
+        return Vec::new();
+    }
+    raw_hook_entries(event)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry_matches_tool_call(entry, tool_name, touched_paths))
+        .map(|entry| entry.command().trim())
+        .filter(|command| !command.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The configured commands for `event`, in declaration order.
+pub fn hook_commands(event: &str) -> Vec<String> {
+    if hooks_suppressed() {
+        return Vec::new();
+    }
+    raw_hook_entries(event)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.command().trim())
         .filter(|command| !command.is_empty())
         .map(str::to_owned)
         .collect()
@@ -299,16 +475,8 @@ pub async fn transform_tool_input(
     if hooks_suppressed() {
         return input;
     }
-    let commands: Vec<String> = crate::config::config()
-        .hooks
-        .pre_tool_transform
-        .as_ref()
-        .into_iter()
-        .flat_map(|commands| commands.iter())
-        .map(str::trim)
-        .filter(|command| !command.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let touched = extract_paths_from_tool_input(&input, working_dir);
+    let commands = hook_commands_for_tool("pre_tool_transform", tool_name, &touched);
     if commands.is_empty() {
         return input;
     }
@@ -488,7 +656,31 @@ fn build_hook_process(
 /// Detached and fire-and-forget: failures are logged, never propagated, and
 /// the hook process cannot block the agent.
 pub fn dispatch_observer(event: HookEvent) {
-    let command_lines = hook_commands(event.event);
+    let command_lines = if event.event == "post_tool"
+        && let Some(tool_name) = event
+            .fields
+            .iter()
+            .find(|(k, _)| *k == "TOOL_NAME")
+            .map(|(_, v)| v.as_str())
+    {
+        let mut paths = extract_paths_from_event(&event);
+        if let Some(input_raw) = event
+            .fields
+            .iter()
+            .find(|(k, _)| *k == "TOOL_INPUT")
+            .map(|(_, v)| v.as_str())
+            && let Ok(val) = serde_json::from_str::<Value>(input_raw)
+        {
+            for p in extract_paths_from_tool_input(&val, event.cwd.as_deref()) {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        hook_commands_for_tool("post_tool", tool_name, &paths)
+    } else {
+        hook_commands(event.event)
+    };
     if command_lines.is_empty() {
         return;
     }
@@ -534,7 +726,10 @@ pub async fn run_pre_tool_gate(
     tool_name: &str,
     tool_input_json: &str,
 ) -> GateOutcome {
-    let command_lines = hook_commands("pre_tool");
+    let touched = serde_json::from_str::<Value>(tool_input_json)
+        .map(|val| extract_paths_from_tool_input(&val, working_dir))
+        .unwrap_or_default();
+    let command_lines = hook_commands_for_tool("pre_tool", tool_name, &touched);
     let mut outcome = GateOutcome::allow();
     if command_lines.is_empty() {
         return outcome;
@@ -713,7 +908,25 @@ async fn run_pre_tool_command(
 /// exit code, because linters conventionally exit non-zero when they report
 /// findings. Timeouts, spawn failures, and empty stdout contribute nothing.
 pub async fn run_post_tool_feedback(event: &HookEvent, tool_input_json: &str) -> Option<String> {
-    let command_lines = hook_commands("post_tool_feedback");
+    let tool_name = event
+        .fields
+        .iter()
+        .find(|(k, _)| *k == "TOOL_NAME")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let mut touched = extract_paths_from_event(event);
+    if let Ok(val) = serde_json::from_str::<Value>(tool_input_json) {
+        for p in extract_paths_from_tool_input(&val, event.cwd.as_deref()) {
+            if !touched.contains(&p) {
+                touched.push(p);
+            }
+        }
+    }
+    let command_lines = if tool_name.is_empty() {
+        hook_commands("post_tool_feedback")
+    } else {
+        hook_commands_for_tool("post_tool_feedback", tool_name, &touched)
+    };
     if command_lines.is_empty() {
         return None;
     }

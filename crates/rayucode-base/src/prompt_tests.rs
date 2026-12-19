@@ -108,6 +108,7 @@ fn full_and_split_prompt_builders_use_the_same_one_line_skill_descriptions() {
     let skills = vec![SkillInfo {
         name: "example".to_string(),
         description: format!("First line\n\t{}", "д".repeat(SKILL_DESC_MAX_CHARS + 20)),
+        is_project_local: false,
     }];
     let expected = build_available_skills_section(&skills).expect("skills section");
 
@@ -1253,4 +1254,36 @@ fn session_context_includes_manifest_project_map_and_sanitized_readme() {
     assert!(ctx.contains("README excerpts (untrusted reference data"));
     assert!(ctx.contains("Deterministic CLI runner"));
     assert!(ctx.contains("cargo test --lib"));
+}
+
+#[test]
+fn available_skills_section_enforces_combined_budget_and_prioritizes_project_skills() {
+    let mut skills: Vec<SkillInfo> = (0..100)
+        .map(|i| SkillInfo {
+            name: format!("global-skill-{i:03}"),
+            description: format!("Detailed global workflow skill number {i} for routine coding operations"),
+            is_project_local: false,
+        })
+        .collect();
+    skills.push(SkillInfo {
+        name: "z-project-only".to_string(),
+        description: "Workspace-specific deployment verification skill".to_string(),
+        is_project_local: true,
+    });
+
+    let section = build_available_skills_section(&skills).expect("skills section");
+    assert!(
+        section.len() <= SKILLS_SECTION_MAX_CHARS,
+        "section exceeded combined budget: {} > {}",
+        section.len(),
+        SKILLS_SECTION_MAX_CHARS
+    );
+    assert!(
+        section.contains("`/z-project-only `"),
+        "project-local skill must be prioritized ahead of 100 global skills"
+    );
+    assert!(
+        section.contains("more skills (use `skill_manage` action `list` to view all)"),
+        "truncated listing must tell the model how to inspect omitted skills"
+    );
 }

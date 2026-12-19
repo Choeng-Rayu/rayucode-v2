@@ -21,6 +21,9 @@ pub struct Skill {
     pub allowed_tools: Option<Vec<String>>,
     pub content: String,
     pub path: PathBuf,
+    /// True when loaded from workspace-local skill dirs (`.rayu/skills`,
+    /// `.rayu/commands`, `.agents/skills`, `.claude/skills`).
+    pub is_project_local: bool,
     /// Optional auto-activation metadata from frontmatter. Absent fields keep
     /// today's behavior (skill is eligible, no extra trigger words).
     pub activation: SkillActivation,
@@ -366,15 +369,62 @@ impl SkillRegistry {
     /// Load only the project-local skill overlay for a workspace root:
     /// `./.rayu/skills/`, `./.agents/skills/`, and `./.claude/skills/`.
     ///
-    /// Loaded fresh from disk on access so edits are visible without daemon
-    /// restarts and two sessions in different repositories never see each
-    /// other's project skills. `working_dir = None` resolves against the
-    /// process cwd (single-process CLI mode).
+    /// Cached by workspace root and directory/file mtime stamps (+ disabled
+    /// config list) so repeated calls within a turn avoid redundant disk reads
+    /// while edits, additions, or removals apply immediately without daemon
+    /// restarts. `working_dir = None` resolves against the process cwd.
     pub fn load_project_overlay(working_dir: Option<&Path>) -> Result<Self> {
+        let root_key = working_dir
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stamp = Self::compute_project_overlay_stamp(working_dir);
+        if let Some(cached) = cached_project_overlay(&root_key, &stamp) {
+            return Ok(cached);
+        }
+
         let mut overlay = Self::default();
         overlay.load_project_local_dirs(working_dir)?;
+        for skill in overlay.skills.values_mut() {
+            skill.is_project_local = true;
+        }
         overlay.apply_disabled_filter();
+        store_project_overlay(root_key, stamp, overlay.clone());
         Ok(overlay)
+    }
+
+    fn compute_project_overlay_stamp(working_dir: Option<&Path>) -> ProjectOverlayStamp {
+        let disabled = crate::config::config().skills.disabled.clone();
+        let dirs = [
+            Self::project_local_path(working_dir, ".claude", "skills"),
+            Self::project_local_path(working_dir, ".agents", "skills"),
+            Self::project_local_path(working_dir, ".rayu", "commands"),
+            Self::project_local_path(working_dir, ".rayu", "skills"),
+        ];
+        let mut entries = Vec::new();
+        for dir in dirs {
+            let dir_mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+            let mut children = Vec::new();
+            if let Ok(read_dir) = std::fs::read_dir(&dir) {
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let mtime = if path.is_dir() {
+                        std::fs::metadata(path.join("SKILL.md"))
+                            .or_else(|_| std::fs::metadata(&path))
+                            .and_then(|m| m.modified())
+                            .ok()
+                    } else {
+                        std::fs::metadata(&path).and_then(|m| m.modified()).ok()
+                    };
+                    children.push((name, mtime));
+                }
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            entries.push((dir_mtime, children));
+        }
+        ProjectOverlayStamp { entries, disabled }
     }
 
     /// Load ALL global + optional project-local skills including those disabled
@@ -684,6 +734,7 @@ impl SkillRegistry {
             allowed_tools,
             content: body,
             path: path.to_path_buf(),
+            is_project_local: false,
             activation: SkillActivation {
                 disable_model_invocation,
                 auto_activate,
@@ -764,6 +815,7 @@ impl SkillRegistry {
             allowed_tools: Self::convert_allowed_tools(fm.allowed_tools),
             content: body,
             path: path.to_path_buf(),
+            is_project_local: false,
             // Legacy commands are user-invoked slash commands by nature.
             activation: SkillActivation {
                 disable_model_invocation: true,
@@ -1372,6 +1424,50 @@ fn normalize_skill_search_text(text: &str) -> String {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectOverlayStamp {
+    entries: Vec<(
+        Option<std::time::SystemTime>,
+        Vec<(String, Option<std::time::SystemTime>)>,
+    )>,
+    disabled: Vec<String>,
+}
+
+struct CachedProjectOverlay {
+    stamp: ProjectOverlayStamp,
+    registry: SkillRegistry,
+}
+
+static PROJECT_SKILL_OVERLAY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, CachedProjectOverlay>>,
+> = std::sync::OnceLock::new();
+
+fn project_overlay_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, CachedProjectOverlay>> {
+    PROJECT_SKILL_OVERLAY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn cached_project_overlay(
+    root: &Path,
+    stamp: &ProjectOverlayStamp,
+) -> Option<SkillRegistry> {
+    let cache = project_overlay_cache().lock().ok()?;
+    let entry = cache.get(root)?;
+    if &entry.stamp == stamp {
+        Some(entry.registry.clone())
+    } else {
+        None
+    }
+}
+
+fn store_project_overlay(root: PathBuf, stamp: ProjectOverlayStamp, registry: SkillRegistry) {
+    if let Ok(mut cache) = project_overlay_cache().lock() {
+        if cache.len() >= 64 && !cache.contains_key(&root) {
+            cache.clear();
+        }
+        cache.insert(root, CachedProjectOverlay { stamp, registry });
+    }
 }
 
 #[cfg(test)]

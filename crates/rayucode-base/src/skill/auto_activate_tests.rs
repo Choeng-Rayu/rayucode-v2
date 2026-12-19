@@ -13,6 +13,7 @@ fn skill_with(name: &str, description: &str, activation: SkillActivation) -> Ski
         allowed_tools: None,
         content: String::new(),
         path: PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+        is_project_local: false,
         activation,
         search_text: std::sync::OnceLock::new(),
     }
@@ -228,4 +229,36 @@ fn stem_and_prefix_matching_join_word_forms() {
     assert_eq!(stem("failures"), "fail");
     assert!(token_matches("debug", "debugg"));
     assert!(!token_matches("cat", "catalog"));
+}
+
+#[test]
+fn scope_gating_suppresses_workflow_skills_on_micro_edits_without_blocking_real_debugging() {
+    let skills = corpus();
+    assert!(
+        select_skill(
+            "Fix typo in README.md:12",
+            &skills,
+            AutoActivateThresholds::default(),
+        )
+        .is_none(),
+        "trivial typo micro-edit should not auto-activate a heavy workflow skill"
+    );
+    assert!(
+        select_skill(
+            "Fix off-by-one bug in src/window.rs:42",
+            &skills,
+            AutoActivateThresholds::default(),
+        )
+        .is_none(),
+        "localized file:line fix should go straight to targeted read/edit"
+    );
+    let debug_pick = select_skill(
+        "Investigate intermittent test failures and unexpected crashes in auth",
+        &skills,
+        AutoActivateThresholds::default(),
+    );
+    assert_eq!(
+        debug_pick.map(|m| m.name).as_deref(),
+        Some("systematic-debugging")
+    );
 }

@@ -432,6 +432,7 @@ impl Agent {
             .map(|skill| crate::prompt::SkillInfo {
                 name: skill.name.clone(),
                 description: skill.description.clone(),
+                is_project_local: skill.is_project_local,
             })
             .collect()
     }

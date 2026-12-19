@@ -847,3 +847,50 @@ fn detect_plugin_hooks_scans_roots_without_executing() {
     assert!(!found[0].enabled);
     assert!(!marker.exists(), "detection must never run hook scripts");
 }
+
+#[test]
+fn hook_entry_matchers_deserialize_compatibly_and_filter_tools_and_paths() {
+    let cfg: crate::config::HooksConfig = toml::from_str(
+        r#"
+post_tool_feedback = [
+  "always-hook.sh",
+  { command = "contract-hook.sh", tools = ["edit", "write"], paths = ["crates/rayucode-harness-api/**", "sdk/typescript/**"] }
+]
+"#,
+    )
+    .expect("parse mixed legacy and matched hook entries");
+
+    let entries = cfg.post_tool_feedback.as_ref().expect("entries").entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].command(), "always-hook.sh");
+    assert!(entries[0].tools().is_empty());
+    assert_eq!(entries[1].command(), "contract-hook.sh");
+    assert_eq!(entries[1].tools(), &["edit", "write"]);
+
+    // Verify glob matcher and entry filtering without spawning subprocesses.
+    assert!(hook_glob_matches(
+        "crates/rayucode-harness-api/**",
+        "crates/rayucode-harness-api/src/lib.rs"
+    ));
+    assert!(!hook_glob_matches(
+        "crates/rayucode-harness-api/**",
+        "crates/rayucode-base/src/prompt.rs"
+    ));
+    assert!(entry_matches_tool_call(
+        &entries[1],
+        "edit",
+        &["crates/rayucode-harness-api/src/lib.rs".to_string()]
+    ));
+    assert!(!entry_matches_tool_call(
+        &entries[1],
+        "read",
+        &["crates/rayucode-harness-api/src/lib.rs".to_string()]
+    ));
+    assert!(!entry_matches_tool_call(
+        &entries[1],
+        "edit",
+        &["crates/rayucode-base/src/prompt.rs".to_string()]
+    ));
+    // Legacy scalar entry still matches everything.
+    assert!(entry_matches_tool_call(&entries[0], "read", &[]));
+}

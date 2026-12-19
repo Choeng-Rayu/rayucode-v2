@@ -24,6 +24,7 @@ impl App {
             .map(|s| crate::prompt::SkillInfo {
                 name: s.name.clone(),
                 description: s.description.clone(),
+                is_project_local: s.is_project_local,
             })
             .collect();
         let (split, context_info) = crate::prompt::build_system_prompt_split(

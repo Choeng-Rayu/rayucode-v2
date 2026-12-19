@@ -1030,24 +1030,71 @@ pub struct TerminalConfig {
 /// failures only logged. `pre_tool` is a gate: rayu waits for it and exit
 /// code 2 blocks the tool call (stderr becomes the error shown to the model);
 /// exit 0 allows; anything else fails open.
+/// One configured lifecycle hook entry: either a plain command string (runs
+/// for all tools/paths) or a matched entry scoped to specific tools and/or
+/// file path globs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HookEntry {
+    Command(String),
+    Matched {
+        command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
+    },
+}
+
+impl HookEntry {
+    pub fn command(&self) -> &str {
+        match self {
+            Self::Command(cmd) => cmd.as_str(),
+            Self::Matched { command, .. } => command.as_str(),
+        }
+    }
+
+    pub fn tools(&self) -> &[String] {
+        match self {
+            Self::Command(_) => &[],
+            Self::Matched { tools, .. } => tools.as_slice(),
+        }
+    }
+
+    pub fn paths(&self) -> &[String] {
+        match self {
+            Self::Command(_) => &[],
+            Self::Matched { paths, .. } => paths.as_slice(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HookCommands(Vec<String>);
+pub struct HookCommands(Vec<HookEntry>);
 
 impl HookCommands {
     pub fn one(command: impl Into<String>) -> Self {
-        Self(vec![command.into()])
+        Self(vec![HookEntry::Command(command.into())])
     }
 
     pub fn many(commands: Vec<String>) -> Self {
-        Self(commands)
+        Self(commands.into_iter().map(HookEntry::Command).collect())
+    }
+
+    pub fn from_entries(entries: Vec<HookEntry>) -> Self {
+        Self(entries)
+    }
+
+    pub fn entries(&self) -> &[HookEntry] {
+        self.0.as_slice()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
+        self.0.iter().map(HookEntry::command)
     }
 
     pub fn first(&self) -> Option<&str> {
-        self.0.first().map(String::as_str)
+        self.0.first().map(HookEntry::command)
     }
 }
 
@@ -1056,7 +1103,7 @@ impl Serialize for HookCommands {
     where
         S: serde::Serializer,
     {
-        if let [command] = self.0.as_slice() {
+        if let [HookEntry::Command(command)] = self.0.as_slice() {
             command.serialize(serializer)
         } else {
             self.0.serialize(serializer)
@@ -1072,13 +1119,13 @@ impl<'de> Deserialize<'de> for HookCommands {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum OneOrMany {
-            One(String),
-            Many(Vec<String>),
+            One(HookEntry),
+            Many(Vec<HookEntry>),
         }
 
         Ok(match OneOrMany::deserialize(deserializer)? {
-            OneOrMany::One(command) => Self::one(command),
-            OneOrMany::Many(commands) => Self::many(commands),
+            OneOrMany::One(entry) => Self(vec![entry]),
+            OneOrMany::Many(entries) => Self(entries),
         })
     }
 }

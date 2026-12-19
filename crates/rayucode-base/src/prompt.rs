@@ -231,13 +231,17 @@ impl SplitSystemPrompt {
 }
 
 /// Skill info for system prompt
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
+    pub is_project_local: bool,
 }
 
 const SKILL_DESC_MAX_CHARS: usize = 120;
+/// Combined character budget (~1,500 tokens) for the `# Available Skills`
+/// listing in the session-frozen static prefix.
+pub const SKILLS_SECTION_MAX_CHARS: usize = 6_000;
 
 fn clip_skill_description(description: &str) -> String {
     let one_line = description.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -258,17 +262,50 @@ fn build_available_skills_section(available_skills: &[SkillInfo]) -> Option<Stri
         return None;
     }
 
-    let mut section = "# Available Skills\n\nYou have access to the following skills that the user can invoke with `/skillname`:\n".to_string();
-    for skill in available_skills {
-        section.push_str(&format!(
+    let header = "# Available Skills\n\nYou have access to the following skills that the user can invoke with `/skillname`:\n";
+    let footer = "\n\nWhen a user asks about available skills or capabilities, mention these skills.";
+    const OMISSION_RESERVE: usize = 96;
+
+    // Deterministic order for KV-cache stability: project-local skills first
+    // (alphabetical), then global skills (alphabetical).
+    let mut ordered: Vec<&SkillInfo> = available_skills.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.is_project_local
+            .cmp(&a.is_project_local)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let mut section = header.to_string();
+    let max_body = SKILLS_SECTION_MAX_CHARS.saturating_sub(footer.len());
+    let mut included = 0usize;
+    let total = ordered.len();
+
+    for (idx, skill) in ordered.iter().enumerate() {
+        let line = format!(
             "\n- `/{} ` - {}",
             skill.name,
             clip_skill_description(&skill.description)
+        );
+        let remaining_after = total.saturating_sub(idx + 1);
+        let reserve = if remaining_after > 0 {
+            OMISSION_RESERVE
+        } else {
+            0
+        };
+        if included > 0 && section.len() + line.len() + reserve > max_body {
+            break;
+        }
+        section.push_str(&line);
+        included += 1;
+    }
+
+    let omitted = total.saturating_sub(included);
+    if omitted > 0 {
+        section.push_str(&format!(
+            "\n- ... and {omitted} more skills (use `skill_manage` action `list` to view all)"
         ));
     }
-    section.push_str(
-        "\n\nWhen a user asks about available skills or capabilities, mention these skills.",
-    );
+    section.push_str(footer);
     Some(section)
 }
 

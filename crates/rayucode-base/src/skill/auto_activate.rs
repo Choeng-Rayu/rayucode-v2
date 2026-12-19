@@ -353,6 +353,73 @@ pub fn message_is_matchable(message: &str) -> bool {
     true
 }
 
+/// Detect short localized micro-edit requests (for example typo fixes, renames,
+/// or explicit `file:line` one-liners) that do not ask for a heavier workflow
+/// skill (debugging, architecture, review, refactoring). Explicit `/skill`
+/// invocations bypass `select_skill` completely.
+fn is_localized_micro_edit(message: &str) -> bool {
+    let words: Vec<&str> = message.split_whitespace().collect();
+    if words.is_empty() || words.len() > 16 {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    const BROAD_INTENT: &[&str] = &[
+        "debug",
+        "investigate",
+        "crash",
+        "intermittent",
+        "flaky",
+        "design",
+        "architect",
+        "architecture",
+        "refactor",
+        "rewrite",
+        "migrate",
+        "migration",
+        "review",
+        "audit",
+        "plan",
+        "brainstorm",
+        "benchmark",
+        "accessibility",
+        "a11y",
+        "security",
+        "tdd",
+        "test-driven",
+        "skill",
+        "module",
+        "subsystem",
+    ];
+    if BROAD_INTENT.iter().any(|kw| lower.contains(kw)) {
+        return false;
+    }
+    let has_micro_cue = [
+        "typo",
+        "spelling",
+        "rename ",
+        "remove unused",
+        "unused import",
+        "off-by-one",
+        "one-line",
+        "around line",
+        "at line ",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue));
+    let has_file_line = words.iter().any(|w| {
+        let cleaned = w.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '.' | '(' | ')'));
+        if let Some((path_part, line_part)) = cleaned.rsplit_once(':') {
+            !path_part.is_empty()
+                && path_part.contains('.')
+                && !line_part.is_empty()
+                && line_part.bytes().all(|b| b.is_ascii_digit())
+        } else {
+            false
+        }
+    });
+    has_micro_cue || has_file_line
+}
+
 /// Pick the single skill `message` clearly asks for, or `None` when nothing
 /// clears the threshold or two skills are too close to call.
 pub fn select_skill<'a>(
@@ -363,8 +430,25 @@ pub fn select_skill<'a>(
     if !message_is_matchable(message) {
         return None;
     }
-    let ranked = rank_skills(message, skills);
+    let skill_vec: Vec<&'a Skill> = skills.into_iter().collect();
+    let ranked = rank_skills(message, skill_vec.iter().copied());
     let (name, score) = ranked.first()?.clone();
+
+    if is_localized_micro_edit(message) {
+        let lowered = message.to_ascii_lowercase();
+        let has_verbatim_phrase = skill_vec
+            .iter()
+            .find(|s| s.name == name)
+            .is_some_and(|s| {
+                s.activation.triggers.iter().any(|trigger| {
+                    trigger.split_whitespace().count() > 1 && lowered.contains(trigger.as_str())
+                })
+            });
+        if !has_verbatim_phrase {
+            return None;
+        }
+    }
+
     if score < thresholds.min_score {
         return None;
     }

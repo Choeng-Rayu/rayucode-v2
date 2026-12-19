@@ -1,4 +1,5 @@
 use super::{Tool, ToolContext, ToolOutput};
+#[cfg(test)]
 use crate::message::ContentBlock;
 use crate::session::Session;
 use crate::storage;
