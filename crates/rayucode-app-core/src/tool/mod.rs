@@ -1180,29 +1180,25 @@ impl Registry {
                 paths.push(std::path::PathBuf::from(raw.trim()));
             }
         }
-        if resolved_name == "apply_patch"
-            && let Some(patch_text) = input.get("patch").and_then(Value::as_str)
-        {
-            for line in patch_text.lines() {
-                let trimmed = line.trim();
-                for prefix in ["*** Update File: ", "*** Add File: ", "*** Move to: "] {
-                    if let Some(path) = trimmed.strip_prefix(prefix)
-                        && !path.trim().is_empty()
-                    {
-                        paths.push(std::path::PathBuf::from(path.trim()));
-                    }
-                }
-            }
-        }
-        if resolved_name == "patch"
-            && let Some(patch_text) = input.get("patch_text").and_then(Value::as_str)
-        {
-            for line in patch_text.lines() {
-                if let Some(rest) = line.strip_prefix("+++ ") {
-                    let raw = rest.split('\t').next().unwrap_or(rest).trim();
-                    let candidate = raw.strip_prefix("b/").unwrap_or(raw);
-                    if !candidate.is_empty() && candidate != "/dev/null" {
-                        paths.push(std::path::PathBuf::from(candidate));
+        if matches!(resolved_name, "apply_patch" | "patch") {
+            for key in ["patch_text", "patch"] {
+                if let Some(patch_text) = input.get(key).and_then(Value::as_str) {
+                    for line in patch_text.lines() {
+                        let trimmed = line.trim();
+                        for prefix in ["*** Update File: ", "*** Add File: ", "*** Move to: "] {
+                            if let Some(path) = trimmed.strip_prefix(prefix)
+                                && !path.trim().is_empty()
+                            {
+                                paths.push(std::path::PathBuf::from(path.trim()));
+                            }
+                        }
+                        if let Some(rest) = line.strip_prefix("+++ ") {
+                            let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                            let candidate = raw.strip_prefix("b/").unwrap_or(raw);
+                            if !candidate.is_empty() && candidate != "/dev/null" {
+                                paths.push(std::path::PathBuf::from(candidate));
+                            }
+                        }
                     }
                 }
             }

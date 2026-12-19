@@ -357,28 +357,26 @@ fn extract_paths_from_tool_input(value: &Value, working_dir: Option<&str>) -> Ve
                 }
             }
         }
-        if let Some(patch_str) = obj.get("patch").and_then(Value::as_str) {
-            for line in patch_str.lines() {
-                let trimmed = line.trim();
-                for prefix in [
-                    "*** Update File: ",
-                    "*** Add File: ",
-                    "*** Delete File: ",
-                    "*** Move to: ",
-                ] {
-                    if let Some(p) = trimmed.strip_prefix(prefix) {
-                        push(p);
+        for key in ["patch_text", "patch"] {
+            if let Some(patch_str) = obj.get(key).and_then(Value::as_str) {
+                for line in patch_str.lines() {
+                    let trimmed = line.trim();
+                    for prefix in [
+                        "*** Update File: ",
+                        "*** Add File: ",
+                        "*** Delete File: ",
+                        "*** Move to: ",
+                    ] {
+                        if let Some(p) = trimmed.strip_prefix(prefix) {
+                            push(p);
+                        }
                     }
-                }
-            }
-        }
-        if let Some(patch_text) = obj.get("patch_text").and_then(Value::as_str) {
-            for line in patch_text.lines() {
-                if let Some(rest) = line.strip_prefix("+++ ") {
-                    let raw = rest.split('\t').next().unwrap_or(rest).trim();
-                    let candidate = raw.strip_prefix("b/").unwrap_or(raw);
-                    if candidate != "/dev/null" {
-                        push(candidate);
+                    if let Some(rest) = line.strip_prefix("+++ ") {
+                        let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                        let candidate = raw.strip_prefix("b/").unwrap_or(raw);
+                        if candidate != "/dev/null" {
+                            push(candidate);
+                        }
                     }
                 }
             }

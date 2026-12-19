@@ -2247,6 +2247,42 @@ async fn first_authorized_edit_auto_creates_rayu_md_and_respects_plan_mode() {
     assert!(rayu_body.contains("ok_demo"));
     assert!(rayu_body.contains("Complementary scope"));
 
+    // 3. apply_patch with its real `patch_text` field (even when AGENTS.md is
+    // updated before the eligible source file in the same patch) creates RAYU.md.
+    let patch_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(patch_dir.path().join(".git")).unwrap();
+    std::fs::create_dir_all(patch_dir.path().join("src")).unwrap();
+    std::fs::write(
+        patch_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"patch_demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(patch_dir.path().join("AGENTS.md"), "# Agents\nold\n").unwrap();
+    std::fs::write(patch_dir.path().join("src/lib.rs"), "pub fn v() -> u8 { 1 }\n").unwrap();
+    let mut patch_ctx = mcp_test_context(patch_dir.path());
+    patch_ctx.session_id = format!("test-auto-init-patch-{}", uuid::Uuid::new_v4());
+    permission_modes::set_mode(
+        &patch_ctx.session_id,
+        crate::protocol::PermissionMode::FullManage,
+    );
+    let patch_res = registry
+        .execute(
+            "apply_patch",
+            serde_json::json!({
+                "patch_text": "*** Begin Patch\n*** Update File: AGENTS.md\n@@\n-old\n+new\n*** Update File: src/lib.rs\n@@\n-pub fn v() -> u8 { 1 }\n+pub fn v() -> u8 { 2 }\n*** End Patch\n"
+            }),
+            patch_ctx.clone(),
+        )
+        .await
+        .expect("apply_patch succeeds");
+    assert!(
+        patch_dir.path().join("RAYU.md").is_file(),
+        "apply_patch via patch_text must auto-create RAYU.md"
+    );
+    assert!(patch_res.output.contains("Auto-initialized RAYU.md"));
+
+    permission_modes::forget(&patch_ctx.session_id);
+    exposure_store::evict_session(&patch_ctx.session_id);
     permission_modes::forget(&ok_ctx.session_id);
     exposure_store::evict_session(&ok_ctx.session_id);
     exposure_store::evict_session(&plan_ctx.session_id);
