@@ -123,6 +123,12 @@ pub(super) fn truncate_numbered_output(
     max_bytes: usize,
     reason: &str,
 ) -> bool {
+    const FOOTER_RESERVE_BYTES: usize = 200;
+    let preserved_nested = super::nested_instructions::extract_trailing_attached_blocks(output)
+        .filter(|footer| footer.len() + 2 + FOOTER_RESERVE_BYTES + 256 <= max_bytes);
+    let nested_reserve = preserved_nested
+        .as_ref()
+        .map_or(0, |footer| footer.len() + 2);
     let Some(range) = output
         .metadata
         .as_mut()
@@ -136,9 +142,8 @@ pub(super) fn truncate_numbered_output(
     } else {
         ReadRangeStyle::StartEnd
     };
-    const FOOTER_RESERVE_BYTES: usize = 200;
     let cut = max_bytes
-        .saturating_sub(FOOTER_RESERVE_BYTES)
+        .saturating_sub(FOOTER_RESERVE_BYTES + nested_reserve)
         .min(output.output.len());
     let cut = output.output.floor_char_boundary(cut);
     let kept = &output.output[..cut];
@@ -163,10 +168,15 @@ pub(super) fn truncate_numbered_output(
         .split_once("\n\n")
         .map_or(complete, |(body, _)| body);
     let hint = continuation_hint_for_delivered_end(style, last);
-    output.output = format!(
+    let mut rendered = format!(
         "{}\n... more lines available ({reason}; showing lines {first}-{last}; use {hint} to continue)\n",
         body.trim_end_matches('\n'),
     );
+    if let Some(footer) = preserved_nested {
+        rendered.push('\n');
+        rendered.push_str(&footer);
+    }
+    output.output = rendered;
     range["end_line"] = json!(last);
     range["has_more"] = json!(true);
     range["truncated_by_budget"] = json!(true);

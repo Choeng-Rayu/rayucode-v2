@@ -612,6 +612,9 @@ fn collect_deep_entries(
         }
     }
     for member in &snap.workspace_members {
+        if member == "." {
+            continue;
+        }
         for sub in ["src/lib.rs", "src/main.rs", "src/index.ts"] {
             let rel = format!("{member}/{sub}");
             if working_dir.join(&rel).is_file() {

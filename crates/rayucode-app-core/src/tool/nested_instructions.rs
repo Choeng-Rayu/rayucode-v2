@@ -200,19 +200,50 @@ pub(crate) fn attach_pending_for_read(
     }
 
     let _ = rel_read;
+    let mut footer_bytes: Option<usize> = None;
     if !blocks.is_empty() {
+        let joined = blocks.join("\n\n");
+        footer_bytes = Some(joined.len());
         if !output.output.is_empty() && !output.output.ends_with('\n') {
             output.output.push('\n');
         }
         output.output.push('\n');
-        output.output.push_str(&blocks.join("\n\n"));
+        output.output.push_str(&joined);
     }
 
     if !pending_meta.is_empty() {
         let meta = output.metadata.get_or_insert_with(|| json!({}));
         if let Some(obj) = meta.as_object_mut() {
             obj.insert(PENDING_META_KEY.to_string(), Value::Array(pending_meta));
+            if let Some(bytes) = footer_bytes {
+                obj.insert("pending_nested_footer_bytes".to_string(), json!(bytes));
+            }
         }
+    }
+}
+
+/// Extract the exact trailing `<nested-instructions ...>...</nested-instructions>`
+/// footer appended by [`attach_pending_for_read`] so numbered-read budget
+/// truncation can preserve it within the allocated byte budget.
+pub(super) fn extract_trailing_attached_blocks(output: &ToolOutput) -> Option<String> {
+    let bytes = output
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("pending_nested_footer_bytes"))
+        .and_then(Value::as_u64)? as usize;
+    if bytes == 0 || bytes > output.output.len() {
+        return None;
+    }
+    let start = output.output.len() - bytes;
+    if !output.output.is_char_boundary(start) {
+        return None;
+    }
+    let tail = &output.output[start..];
+    if tail.starts_with("<nested-instructions path=\"") && tail.ends_with("</nested-instructions>")
+    {
+        Some(tail.to_string())
+    } else {
+        None
     }
 }
 
@@ -600,6 +631,70 @@ mod tests {
             !sibling_out.output.contains("<nested-instructions"),
             "intact batch direct read of nested AGENTS.md must mark it delivered"
         );
+
+        exposure_store::evict_session(&sid);
+    }
+
+    #[test]
+    fn parallel_wave_budget_truncation_preserves_nested_instructions_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("subpkg")).unwrap();
+        std::fs::write(
+            dir.path().join("subpkg/AGENTS.md"),
+            "# Subpackage Rule\nAll *_LIMIT constants must equal 64.\n",
+        )
+        .unwrap();
+
+        let sid = format!("test-wave-preserve-{}", uuid::Uuid::new_v4());
+        exposure_store::mark_fresh_session(&sid);
+        let ctx = test_ctx(&sid, dir.path());
+
+        let big_body: String = (1..=500)
+            .map(|i| format!("{i:>5}\t// padded line content number {i:04} for budget pressure\n"))
+            .collect();
+
+        let mut outs = Vec::new();
+        for name in ["alpha.rs", "beta.rs", "gamma.rs", "delta.rs"] {
+            let rel = format!("subpkg/{name}");
+            std::fs::write(dir.path().join(&rel), "pub const X: usize = 64;\n").unwrap();
+            let mut out = ToolOutput::new(big_body.clone()).with_metadata(json!({
+                "read_range": {
+                    "start_line": 1,
+                    "end_line": 500,
+                    "has_more": true,
+                    "style": "start_end",
+                }
+            }));
+            attach_pending_for_read(&json!({"file_path": rel}), &ctx, &mut out);
+            outs.push(out);
+        }
+
+        // Truncate each read to 20 KB just like apply_parallel_wave_budget(80 KB / 4).
+        for out in &mut outs {
+            let truncated = super::super::read::truncate_numbered_output(
+                out,
+                20_000,
+                "truncated to fit parallel output budget",
+            );
+            assert!(truncated);
+            assert!(
+                out.output.len() <= 20_000,
+                "truncated output must obey max_bytes: {}",
+                out.output.len()
+            );
+            confirm_delivered_nested_instructions(&sid, out, false, 0);
+        }
+
+        let attached_count = outs
+            .iter()
+            .filter(|o| o.output.contains("All *_LIMIT constants must equal 64."))
+            .count();
+        assert_eq!(
+            attached_count, 1,
+            "nested instruction must survive parallel-wave truncation and appear exactly once"
+        );
+        // Verify delivered_read_range_from_output still parses cleanly.
+        assert!(super::super::read::delivered_read_range_from_output(&outs[0].output).is_some());
 
         exposure_store::evict_session(&sid);
     }
