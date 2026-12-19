@@ -52,6 +52,13 @@ struct OwnedMutation {
 }
 
 async fn persist(mutation: OwnedMutation) {
+    // Synchronously invalidate cached read exposures before returning so the
+    // very next `agentgrep` search never treats edited lines as fresh.
+    super::exposure_store::invalidate_path(&mutation.session_id, &mutation.path);
+    if let Some(ref old_path) = mutation.old_path {
+        super::exposure_store::invalidate_path(&mutation.session_id, old_path);
+    }
+
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let after_mode = mutation.after_mode.or_else(|| {
             mutation

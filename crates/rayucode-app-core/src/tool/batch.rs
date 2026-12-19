@@ -513,6 +513,21 @@ impl Tool for BatchTool {
                     // The agent emits them against the visible parent batch call
                     // and persists them with its aggregate tool result.
                     images.extend(out.images);
+                    if let Some((_, _, params)) = subcalls.get(i) {
+                        let current_gen = super::exposure_store::current_compaction_generation(
+                            &ctx.session_id,
+                        );
+                        super::exposure_store::record_delivered_tool_output(
+                            &ctx.session_id,
+                            &tool_name,
+                            params,
+                            &out.output,
+                            false,
+                            ctx.working_dir.as_deref(),
+                            super::exposure_store::next_message_index(&ctx.session_id),
+                            current_gen,
+                        );
+                    }
                     if let Some(read_range) = out
                         .metadata
                         .as_ref()

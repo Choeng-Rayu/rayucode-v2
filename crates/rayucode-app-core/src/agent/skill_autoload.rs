@@ -96,7 +96,7 @@ impl Agent {
 
     /// Bumps each time the transcript is compacted, so the bootstrap can be
     /// re-injected after the summary replaced the message that carried it.
-    fn compaction_generation(&self) -> usize {
+    pub(super) fn compaction_generation(&self) -> usize {
         self.session
             .compaction
             .as_ref()

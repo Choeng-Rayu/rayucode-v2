@@ -530,6 +530,13 @@ impl Agent {
         };
         let t = Instant::now();
         agent.refresh_prompt_skills_snapshot();
+        if !agent.session.messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        }) {
+            crate::tool::exposure_store::mark_fresh_session(&agent.session.id);
+        }
         logging::info(&format!(
             "[TIMING] agent build_base: skills={skills_ms}ms, agents_md={agents_md_ms}ms, prompt_skills={}ms",
             t.elapsed().as_millis()
@@ -828,6 +835,30 @@ impl Agent {
         }
     }
 
+    pub(super) fn record_delivered_tool_exposure(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        delivered_output: &str,
+        is_error: bool,
+    ) {
+        let working_dir = self
+            .session
+            .working_dir
+            .as_deref()
+            .map(std::path::Path::new);
+        crate::tool::exposure_store::record_delivered_tool_output(
+            &self.session.id,
+            tool_name,
+            input,
+            delivered_output,
+            is_error,
+            working_dir,
+            self.session.messages.len(),
+            self.compaction_generation(),
+        );
+    }
+
     fn reset_runtime_state_for_session_change(&mut self) {
         self.active_skill = None;
         self.auto_activated_skills.clear();
@@ -838,6 +869,15 @@ impl Agent {
         self.last_status_detail = None;
         self.pending_alerts.clear();
         self.reset_tool_output_tracking();
+        if self.session.messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        }) {
+            crate::tool::exposure_store::reset_for_rewind(&self.session.id);
+        } else {
+            crate::tool::exposure_store::mark_fresh_session(&self.session.id);
+        }
         if let Ok(mut queue) = self.soft_interrupt_queue.lock() {
             queue.clear();
         }
@@ -966,6 +1006,11 @@ impl Agent {
         self.locked_mcp_revision = None;
         self.provider_session_id = None;
         self.session.provider_session_id = None;
+        crate::tool::exposure_store::advance_compaction(
+            &self.session.id,
+            compacted_count,
+            self.compaction_generation(),
+        );
         self.session.save()?;
         crate::runtime_memory_log::emit_event(
             crate::runtime_memory_log::RuntimeMemoryLogEvent::new(

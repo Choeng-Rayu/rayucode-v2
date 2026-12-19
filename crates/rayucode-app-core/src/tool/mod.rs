@@ -25,6 +25,7 @@ mod discover_secrets;
 mod edit;
 mod edit_stats;
 pub(crate) mod exit_plan_mode;
+pub(crate) mod exposure_store;
 mod feedback;
 mod file_changes;
 mod file_diff;

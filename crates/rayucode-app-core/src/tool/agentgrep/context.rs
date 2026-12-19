@@ -29,8 +29,114 @@ fn build_harness_context(
     params: &AgentGrepInput,
     ctx: &ToolContext,
 ) -> Option<AgentGrepHarnessContext> {
-    let session = Session::load(&ctx.session_id).ok()?;
-    build_harness_context_from_session(&session, params, ctx)
+    let snapshot = crate::tool::exposure_store::snapshot_for_agentgrep(
+        &ctx.session_id,
+        ctx.working_dir.as_deref(),
+        || Session::load(&ctx.session_id).ok(),
+    );
+    build_harness_context_from_snapshot(&snapshot, params, ctx)
+}
+
+fn build_harness_context_from_snapshot(
+    snapshot: &crate::tool::exposure_store::SessionExposureSnapshot,
+    params: &AgentGrepInput,
+    ctx: &ToolContext,
+) -> Option<AgentGrepHarnessContext> {
+    if snapshot.entries.is_empty() {
+        return None;
+    }
+    let search_root = params
+        .path
+        .as_deref()
+        .map(|path| resolve_path_arg(ctx, path))
+        .or_else(|| ctx.working_dir.clone())?;
+    let search_root = search_root.as_path();
+    let total_messages = snapshot.total_messages.max(1);
+    let compaction_cutoff = snapshot
+        .compaction_cutoff
+        .map(|cutoff| cutoff.min(total_messages));
+    let mut file_mtime_cache = HashMap::new();
+
+    let mut context = AgentGrepHarnessContext {
+        version: 1,
+        ..Default::default()
+    };
+    let mut focus = HashSet::new();
+
+    for entry in &snapshot.entries {
+        if entry.invalidated {
+            continue;
+        }
+        let exposure = ExposureDescriptor {
+            timestamp: entry.timestamp,
+            message_index: entry.message_index,
+            total_messages,
+            compaction_cutoff,
+        };
+        match entry.tool_name.as_str() {
+            "read" => {
+                // Skip if the file was modified externally (e.g. via bash or user editor)
+                // since this read was delivered.
+                if let (Some(canonical), Some(fp)) =
+                    (entry.canonical_path.as_deref(), entry.fingerprint.as_ref())
+                    && !fp.matches_disk(canonical)
+                {
+                    continue;
+                }
+                if let Some((start_line, end_line)) = entry.delivered_range {
+                    collect_read_exposure_range(
+                        &entry.input,
+                        start_line,
+                        end_line,
+                        search_root,
+                        ctx,
+                        &mut context,
+                        &mut focus,
+                        exposure,
+                        &mut file_mtime_cache,
+                    );
+                }
+            }
+            "agentgrep" => {
+                collect_agentgrep_exposure(
+                    &entry.input,
+                    &entry.compact_output,
+                    search_root,
+                    ctx,
+                    &mut context,
+                    &mut focus,
+                    exposure,
+                    &mut file_mtime_cache,
+                );
+            }
+            "bash" => {
+                collect_bash_exposure(
+                    &entry.input,
+                    &entry.compact_output,
+                    search_root,
+                    ctx,
+                    &mut context,
+                    &mut focus,
+                    exposure,
+                    &mut file_mtime_cache,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut focus_files = focus.into_iter().collect::<Vec<_>>();
+    focus_files.sort();
+    context.focus_files = focus_files;
+    if context.known_regions.is_empty()
+        && context.known_files.is_empty()
+        && context.known_symbols.is_empty()
+        && context.focus_files.is_empty()
+    {
+        None
+    } else {
+        Some(context)
+    }
 }
 
 fn is_context_guard_withheld(content: &str) -> bool {
@@ -140,18 +246,46 @@ pub(super) fn collect_read_exposure(
     exposure: ExposureDescriptor,
     file_mtime_cache: &mut HashMap<String, Option<DateTime<Utc>>>,
 ) {
-    let Some(file_path) = input.get("file_path").and_then(|value| value.as_str()) else {
-        return;
-    };
-    let Some(path) = normalize_context_path(file_path, search_root, ctx) else {
-        return;
-    };
     // Only record regions that were actually delivered as numbered source lines.
     // Failed reads, empty files/ranges, binary/image/PDF summaries, and
     // context-guard refusals (`OUTPUT WITHHELD` / `CONTEXT LIMIT REACHED`) have
     // no delivered numbered lines and must never mark unread lines as seen.
     let Some((start_line, end_line)) = crate::tool::read::delivered_read_range_from_output(content)
     else {
+        return;
+    };
+    collect_read_exposure_range(
+        input,
+        start_line,
+        end_line,
+        search_root,
+        ctx,
+        context,
+        focus,
+        exposure,
+        file_mtime_cache,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "read exposure range collection needs tool payload, delivered range, search root, context, focus set, exposure metadata, and mtime cache"
+)]
+fn collect_read_exposure_range(
+    input: &Value,
+    start_line: usize,
+    end_line: usize,
+    search_root: &Path,
+    ctx: &ToolContext,
+    context: &mut AgentGrepHarnessContext,
+    focus: &mut HashSet<String>,
+    exposure: ExposureDescriptor,
+    file_mtime_cache: &mut HashMap<String, Option<DateTime<Utc>>>,
+) {
+    let Some(file_path) = input.get("file_path").and_then(|value| value.as_str()) else {
+        return;
+    };
+    let Some(path) = normalize_context_path(file_path, search_root, ctx) else {
         return;
     };
     focus.insert(path.clone());
