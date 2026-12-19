@@ -805,6 +805,9 @@ pub fn build_session_context(working_dir: Option<&Path>) -> String {
                 supplied.join(", ")
             ));
         }
+        if let Some(project_context) = crate::project_map::render_session_project_context(cwd) {
+            lines.push(project_context);
+        }
     }
 
     lines.join("\n")

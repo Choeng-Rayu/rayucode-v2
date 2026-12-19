@@ -1230,3 +1230,27 @@ fn session_context_lists_supplied_instruction_filenames_without_bodies() {
         None => crate::env::remove_var("RAYU_HOME"),
     }
 }
+
+#[test]
+fn session_context_includes_manifest_project_map_and_sanitized_readme() {
+    let project_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project_dir.path().join("src")).unwrap();
+    std::fs::write(
+        project_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"sample-app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project_dir.path().join("README.md"),
+        "# SampleApp\n\nDeterministic CLI runner for sample projects.\n\n## Testing\n\n```bash\ncargo test --lib\n```\n",
+    )
+    .unwrap();
+
+    let ctx = build_session_context(Some(project_dir.path()));
+    assert!(ctx.contains("Project Map (manifest snapshot"));
+    assert!(ctx.contains("Project: sample-app"));
+    assert!(ctx.contains("Stack: Rust (Cargo)"));
+    assert!(ctx.contains("README excerpts (untrusted reference data"));
+    assert!(ctx.contains("Deterministic CLI runner"));
+    assert!(ctx.contains("cargo test --lib"));
+}
