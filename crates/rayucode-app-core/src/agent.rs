@@ -846,7 +846,7 @@ impl Agent {
         &self,
         tool_name: &str,
         input: &serde_json::Value,
-        delivered_output: &str,
+        output: &crate::tool::ToolOutput,
         is_error: bool,
     ) {
         let working_dir = self
@@ -854,16 +854,24 @@ impl Agent {
             .working_dir
             .as_deref()
             .map(std::path::Path::new);
+        let compaction_gen = self.compaction_generation();
         crate::tool::exposure_store::record_delivered_tool_output(
             &self.session.id,
             tool_name,
             input,
-            delivered_output,
+            &output.output,
             is_error,
             working_dir,
             self.session.messages.len(),
-            self.compaction_generation(),
+            compaction_gen,
         );
+        if !is_error && tool_name == "read" {
+            crate::tool::nested_instructions::confirm_delivered_nested_instructions(
+                &self.session.id,
+                output,
+                compaction_gen,
+            );
+        }
     }
 
     fn reset_runtime_state_for_session_change(&mut self) {

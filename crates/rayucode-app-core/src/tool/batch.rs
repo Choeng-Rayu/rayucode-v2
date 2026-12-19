@@ -509,10 +509,6 @@ impl Tool for BatchTool {
             match result {
                 Ok(out) => {
                     success_count += 1;
-                    // Preserve attachments in subcall order, just like the text.
-                    // The agent emits them against the visible parent batch call
-                    // and persists them with its aggregate tool result.
-                    images.extend(out.images);
                     if let Some((_, _, params)) = subcalls.get(i) {
                         let current_gen = super::exposure_store::current_compaction_generation(
                             &ctx.session_id,
@@ -527,7 +523,18 @@ impl Tool for BatchTool {
                             super::exposure_store::next_message_index(&ctx.session_id),
                             current_gen,
                         );
+                        if tool_name == "read" {
+                            super::nested_instructions::confirm_delivered_nested_instructions(
+                                &ctx.session_id,
+                                &out,
+                                current_gen,
+                            );
+                        }
                     }
+                    // Preserve attachments in subcall order, just like the text.
+                    // The agent emits them against the visible parent batch call
+                    // and persists them with its aggregate tool result.
+                    images.extend(out.images);
                     if let Some(read_range) = out
                         .metadata
                         .as_ref()

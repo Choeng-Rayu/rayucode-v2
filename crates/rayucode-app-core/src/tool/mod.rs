@@ -43,6 +43,7 @@ pub use rayu_docs::{BundledDocs, bundled_docs, register_bundled_docs};
 pub mod mcp;
 mod memory;
 mod name_suggestions;
+pub(crate) mod nested_instructions;
 mod notebook;
 mod notebook_edit;
 mod open;
@@ -1537,6 +1538,9 @@ impl Registry {
         }
         Self::apply_post_tool_feedback(resolved_name, &input, &ctx, latency_ms, &mut output).await;
         Self::maybe_auto_init_rayu_md_after_edit(resolved_name, &input, &ctx, &mut output);
+        if resolved_name == "read" {
+            nested_instructions::attach_pending_for_read(&input, &ctx, &mut output);
+        }
 
         // Context overflow guard: check if this output would push us over the limit
         output = self

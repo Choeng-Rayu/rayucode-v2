@@ -1369,7 +1369,7 @@ impl Agent {
                                 self.record_delivered_tool_exposure(
                                     &tc.name,
                                     &tc.input,
-                                    &output.output,
+                                    &output,
                                     false,
                                 );
                                 Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
@@ -1659,7 +1659,7 @@ impl Agent {
                         self.record_delivered_tool_exposure(
                             &tc.name,
                             &tc.input,
-                            &output.output,
+                            &output,
                             false,
                         );
                         Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {

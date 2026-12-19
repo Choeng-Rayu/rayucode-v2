@@ -79,6 +79,7 @@ struct SessionExposureState {
     compaction_cutoff: Option<usize>,
     compaction_generation: usize,
     delivered_nested_instructions: HashSet<PathBuf>,
+    in_flight_nested_instructions: HashMap<PathBuf, std::time::Instant>,
     auto_init_checked: bool,
     #[cfg(test)]
     disk_seed_loads: usize,
@@ -231,6 +232,7 @@ pub(crate) fn mark_fresh_session(session_id: &str) {
     state.compaction_cutoff = None;
     state.compaction_generation = 0;
     state.delivered_nested_instructions.clear();
+    state.in_flight_nested_instructions.clear();
     state.auto_init_checked = false;
 }
 
@@ -273,6 +275,7 @@ pub(crate) fn record_delivered_tool_output(
     if state.compaction_generation != compaction_generation {
         state.compaction_generation = compaction_generation;
         state.delivered_nested_instructions.clear();
+        state.in_flight_nested_instructions.clear();
     }
     state.total_messages = state.total_messages.max(message_index.saturating_add(1));
     push_bounded(&mut state.entries, entry);
@@ -318,6 +321,7 @@ pub(crate) fn advance_compaction(
     if state.compaction_generation != compaction_generation {
         state.compaction_generation = compaction_generation;
         state.delivered_nested_instructions.clear();
+        state.in_flight_nested_instructions.clear();
     }
 }
 
@@ -336,6 +340,7 @@ pub(crate) fn reset_for_rewind(session_id: &str) {
     state.total_messages = 0;
     state.compaction_cutoff = None;
     state.delivered_nested_instructions.clear();
+    state.in_flight_nested_instructions.clear();
 }
 
 /// Evict all cached exposure state for a closed/cleared session.
@@ -379,9 +384,80 @@ pub(crate) fn claim_auto_init_check(session_id: &str) -> bool {
     true
 }
 
+/// TTL for an unsettled in-flight nested-instruction claim (handles cancelled
+/// or errored reads that never reach `settle_nested_instructions`).
+const IN_FLIGHT_NESTED_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Atomically claim a nested instruction file for attachment during the
+/// current compaction generation. Returns `true` only for the first concurrent
+/// reader in a parallel wave/batch so sibling reads do not duplicate it.
+pub(crate) fn try_claim_nested_instruction(
+    session_id: &str,
+    canonical_path: &Path,
+    compaction_generation: usize,
+) -> bool {
+    if session_id.trim().is_empty() {
+        return true;
+    }
+    let Ok(mut map) = registry().lock() else {
+        return true;
+    };
+    trim_registry_if_needed(&mut map, session_id);
+    let state = map.entry(session_id.to_string()).or_default();
+    if state.compaction_generation != compaction_generation {
+        state.compaction_generation = compaction_generation;
+        state.delivered_nested_instructions.clear();
+        state.in_flight_nested_instructions.clear();
+    }
+    if state.delivered_nested_instructions.contains(canonical_path) {
+        return false;
+    }
+    state
+        .in_flight_nested_instructions
+        .retain(|_, claimed_at| claimed_at.elapsed() < IN_FLIGHT_NESTED_TTL);
+    if state.in_flight_nested_instructions.contains_key(canonical_path) {
+        return false;
+    }
+    state
+        .in_flight_nested_instructions
+        .insert(canonical_path.to_path_buf(), std::time::Instant::now());
+    true
+}
+
+/// Settle previously claimed nested instructions after truncation checks:
+/// promote confirmed blocks to `delivered`, and release dropped claims so the
+/// next read in that subdirectory can attach them cleanly.
+pub(crate) fn settle_nested_instructions(
+    session_id: &str,
+    delivered: &[PathBuf],
+    dropped: &[PathBuf],
+    compaction_generation: usize,
+) {
+    if session_id.trim().is_empty() || (delivered.is_empty() && dropped.is_empty()) {
+        return;
+    }
+    let Ok(mut map) = registry().lock() else {
+        return;
+    };
+    trim_registry_if_needed(&mut map, session_id);
+    let state = map.entry(session_id.to_string()).or_default();
+    if state.compaction_generation != compaction_generation {
+        state.compaction_generation = compaction_generation;
+        state.delivered_nested_instructions.clear();
+        state.in_flight_nested_instructions.clear();
+    }
+    for path in dropped {
+        state.in_flight_nested_instructions.remove(path);
+    }
+    for path in delivered {
+        state.in_flight_nested_instructions.remove(path);
+        state.delivered_nested_instructions.insert(path.clone());
+    }
+}
+
 /// Whether a nested instruction file (canonical path) was already delivered
 /// during the current compaction generation.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn is_nested_instruction_delivered(
     session_id: &str,
     canonical_path: &Path,
@@ -399,27 +475,13 @@ pub(crate) fn is_nested_instruction_delivered(
 
 /// Mark nested instruction files (canonical paths) as delivered only after
 /// verifying their blocks survived truncation.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn mark_nested_instructions_delivered(
     session_id: &str,
     canonical_paths: &[PathBuf],
     compaction_generation: usize,
 ) {
-    if session_id.trim().is_empty() || canonical_paths.is_empty() {
-        return;
-    }
-    let Ok(mut map) = registry().lock() else {
-        return;
-    };
-    trim_registry_if_needed(&mut map, session_id);
-    let state = map.entry(session_id.to_string()).or_default();
-    if state.compaction_generation != compaction_generation {
-        state.compaction_generation = compaction_generation;
-        state.delivered_nested_instructions.clear();
-    }
-    for path in canonical_paths {
-        state.delivered_nested_instructions.insert(path.clone());
-    }
+    settle_nested_instructions(session_id, canonical_paths, &[], compaction_generation);
 }
 
 /// Return current in-memory exposure snapshot for `agentgrep`.

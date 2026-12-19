@@ -1882,7 +1882,7 @@ impl Agent {
                                     self.record_delivered_tool_exposure(
                                         &wtc.name,
                                         &wtc.input,
-                                        &output.output,
+                                        &output,
                                         false,
                                     );
                                     let _ = event_tx.send(ServerEvent::ToolDone {
@@ -2245,7 +2245,7 @@ impl Agent {
                             self.record_delivered_tool_exposure(
                                 &tc.name,
                                 &tc.input,
-                                &output.output,
+                                &output,
                                 false,
                             );
                             let _ = event_tx.send(ServerEvent::ToolDone {
