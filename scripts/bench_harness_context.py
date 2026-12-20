@@ -49,6 +49,11 @@ from pathlib import Path
 from typing import Iterable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import bench_quality_eval as quality_eval  # noqa: E402
 
 # Exact Phase 4 model matrix (never silently substituted).
 DEFAULT_THREE_MODELS = [
@@ -79,6 +84,11 @@ NATURAL_LANGUAGE_SCENARIOS = [
     "nl_fix_failing_test",
     "nl_explain_auth_architecture",
     "nl_continue_with_conventions",
+]
+
+REAL_WORLD_EXTRA_SCENARIOS = [
+    "nl_refactor_extract_validator",
+    "nl_real_repo_batch_timing_parser",
 ]
 
 SMOKE_SCENARIOS = [
@@ -1599,6 +1609,159 @@ mod tests {
         spec["verify_cmd"] = ["cargo", "test", "--lib"]
         return spec
 
+    if name == "nl_refactor_extract_validator":
+        prepare_isolated_rayu_home(iso_home)
+        (sandbox / "Cargo.toml").write_text(
+            '[package]\nname = "nl_refactor"\nversion = "0.1.0"\nedition = "2021"\n',
+            encoding="utf-8",
+        )
+        (sandbox / "AGENTS.md").write_text(
+            "# Billing Validation Crate\n\n"
+            "- Keep public structs and functions (`OrderRequest`, `validate_order`, `RefundRequest`, `validate_refund`) backward-compatible.\n"
+            "- Verify with `cargo test --lib`.\n",
+            encoding="utf-8",
+        )
+        (sandbox / "README.md").write_text(
+            "# Billing Validation\n\n"
+            "Validates customer orders (`src/orders.rs`) and refunds (`src/refunds.rs`).\n",
+            encoding="utf-8",
+        )
+        (sandbox / "src").mkdir(exist_ok=True)
+        (sandbox / "src/orders.rs").write_text(
+            "#[derive(Debug, Clone, PartialEq, Eq)]\n"
+            "pub struct OrderRequest {\n"
+            "    pub customer_id: String,\n"
+            "    pub amount_cents: u64,\n"
+            "    pub currency: String,\n"
+            "}\n\n"
+            "pub fn validate_order(req: &OrderRequest) -> Result<(), String> {\n"
+            "    if req.customer_id.trim().is_empty() {\n"
+            '        return Err("customer_id must not be empty".to_string());\n'
+            "    }\n"
+            "    if req.amount_cents == 0 {\n"
+            '        return Err("amount_cents must be positive".to_string());\n'
+            "    }\n"
+            "    if req.currency.len() != 3 || !req.currency.bytes().all(|b| b.is_ascii_uppercase()) {\n"
+            '        return Err("currency must be a 3-letter uppercase ISO code".to_string());\n'
+            "    }\n"
+            "    Ok(())\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (sandbox / "src/refunds.rs").write_text(
+            "#[derive(Debug, Clone, PartialEq, Eq)]\n"
+            "pub struct RefundRequest {\n"
+            "    pub customer_id: String,\n"
+            "    pub amount_cents: u64,\n"
+            "    pub currency: String,\n"
+            "    pub reason: String,\n"
+            "}\n\n"
+            "pub fn validate_refund(req: &RefundRequest) -> Result<(), String> {\n"
+            "    if req.customer_id.trim().is_empty() {\n"
+            '        return Err("customer_id must not be empty".to_string());\n'
+            "    }\n"
+            "    if req.amount_cents == 0 {\n"
+            '        return Err("amount_cents must be positive".to_string());\n'
+            "    }\n"
+            "    if req.currency.len() != 3 || !req.currency.bytes().all(|b| b.is_ascii_uppercase()) {\n"
+            '        return Err("currency must be a 3-letter uppercase ISO code".to_string());\n'
+            "    }\n"
+            "    if req.reason.trim().is_empty() {\n"
+            '        return Err("reason must not be empty".to_string());\n'
+            "    }\n"
+            "    Ok(())\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (sandbox / "src/lib.rs").write_text(
+            "pub mod orders;\npub mod refunds;\n\n"
+            "#[cfg(test)]\nmod tests {\n"
+            "    use crate::orders::{OrderRequest, validate_order};\n"
+            "    use crate::refunds::{RefundRequest, validate_refund};\n\n"
+            "    #[test]\n"
+            "    fn validates_basic_order_and_refund() {\n"
+            '        assert!(validate_order(&OrderRequest { customer_id: "c1".into(), amount_cents: 100, currency: "USD".into() }).is_ok());\n'
+            '        assert!(validate_refund(&RefundRequest { customer_id: "c1".into(), amount_cents: 50, currency: "USD".into(), reason: "dup".into() }).is_ok());\n'
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        commit_git_repo(sandbox)
+        spec["suite"] = "realworld"
+        spec["prompt"] = (
+            "Refactor the duplicated customer/amount/currency validation logic shared by "
+            "orders and refunds into a single reusable helper without changing the public API."
+        )
+        spec["verify_cmd"] = ["cargo", "test", "--lib"]
+        return spec
+
+    if name == "nl_real_repo_batch_timing_parser":
+        prepare_isolated_rayu_home(iso_home)
+        (sandbox / "Cargo.toml").write_text(
+            '[package]\nname = "rayucode-batch-types"\nversion = "0.1.0"\nedition = "2021"\n',
+            encoding="utf-8",
+        )
+        (sandbox / "AGENTS.md").write_text(
+            "# rayucode-batch-types\n\n"
+            "- Standalone copy of the real RayuCode `BatchSubcallMetrics` parser.\n"
+            "- Keep `section_prefix` and `from_section_prefix` backward-compatible across both formats.\n"
+            "- Verify with `cargo test --lib`.\n",
+            encoding="utf-8",
+        )
+        (sandbox / "src").mkdir(exist_ok=True)
+        # Derived directly from `crates/rayucode-batch-types/src/lib.rs` with a realistic parser bug:
+        # `from_section_prefix` fails when `output_bytes=` is omitted because it splits unconditionally.
+        (sandbox / "src/lib.rs").write_text(
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n"
+            "pub struct BatchSubcallMetrics {\n"
+            "    pub duration_ms: u64,\n"
+            "    pub output_bytes: Option<u64>,\n"
+            "}\n\n"
+            "impl BatchSubcallMetrics {\n"
+            "    pub fn section_prefix(self) -> String {\n"
+            "        match self.output_bytes {\n"
+            "            Some(bytes) => format!(\n"
+            '                "[batch timing: duration_ms={} output_bytes={bytes}] ",\n'
+            "                self.duration_ms\n"
+            "            ),\n"
+            '            None => format!("[batch timing: duration_ms={}] ", self.duration_ms),\n'
+            "        }\n"
+            "    }\n\n"
+            "    pub fn from_section_prefix(prefix: &str) -> Option<Self> {\n"
+            '        let (_, timing) = prefix.rsplit_once("[batch timing: duration_ms=")?;\n'
+            '        let timing = timing.strip_suffix("] ")?;\n'
+            '        let (duration, bytes) = timing.split_once(" output_bytes=")?;\n'
+            "        Some(Self {\n"
+            "            duration_ms: duration.parse().ok()?,\n"
+            "            output_bytes: Some(bytes.parse().ok()?),\n"
+            "        })\n"
+            "    }\n"
+            "}\n\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    use super::*;\n\n"
+            "    #[test]\n"
+            "    fn parses_prefix_with_output_bytes() {\n"
+            "        let m = BatchSubcallMetrics { duration_ms: 12, output_bytes: Some(340) };\n"
+            "        assert_eq!(BatchSubcallMetrics::from_section_prefix(&m.section_prefix()), Some(m));\n"
+            "    }\n\n"
+            "    #[test]\n"
+            "    fn parses_prefix_without_output_bytes() {\n"
+            "        let m = BatchSubcallMetrics { duration_ms: 8, output_bytes: None };\n"
+            "        assert_eq!(BatchSubcallMetrics::from_section_prefix(&m.section_prefix()), Some(m));\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        commit_git_repo(sandbox)
+        spec["suite"] = "realworld"
+        spec["prompt"] = (
+            "Parsing batch timing headers fails whenever `output_bytes` is omitted. "
+            "Fix the parser so both header variants roundtrip cleanly."
+        )
+        spec["verify_cmd"] = ["cargo", "test", "--lib"]
+        return spec
+
     raise ValueError(f"Unknown scenario: {name}")
 
 
@@ -2821,6 +2984,8 @@ def run_single(
     model: str | None,
     rep: int,
     cache_mode: str = "cold",
+    artifacts_dir: Path | None = None,
+    label: str = "bench",
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"rayu-hbench-{scenario}-") as tmp:
         tmp_path = Path(tmp)
@@ -2828,6 +2993,7 @@ def run_single(
         iso_home = tmp_path / "rayu_home"
         sandbox.mkdir()
         spec = setup_scenario(scenario, binary, sandbox, iso_home)
+        pre_snapshot = quality_eval.snapshot_workspace_state(sandbox)
 
         sock = Path(f"/run/user/{os.getuid()}/rayu-hbench-{scenario}-{rep}-{os.getpid()}.sock")
         if sock.exists():
@@ -3240,10 +3406,28 @@ def run_single(
         )
         metrics["feature_passed"] = len(feature_failures) == 0
         metrics["feature_failures"] = feature_failures
+
+        answer_text = (nd.get("done_text") or tmetrics.get("last_assistant_text") or "").strip()
+        qual = quality_eval.evaluate_result_quality(
+            scenario=scenario,
+            sandbox=sandbox,
+            pre_snapshot=pre_snapshot,
+            expects_edit=bool(spec["expects_edit"]),
+            answer_text=answer_text,
+            artifacts_dir=artifacts_dir,
+            artifact_prefix=f"{label}__{eff_model or 'default'}__{scenario}__r{rep}",
+        )
+        metrics["quality_passed"] = qual["quality_passed"]
+        metrics["quality_score"] = qual["quality_score"]
+        metrics["quality_failures"] = qual["quality_failures"]
+        metrics["hidden_tests_applicable"] = qual["hidden_tests_applicable"]
+        metrics["hidden_tests_passed"] = qual["hidden_tests_passed"]
+        metrics["quality_eval"] = qual
         metrics["overall_passed"] = bool(
             metrics["infrastructure_passed"]
             and metrics["code_passed"]
             and metrics["feature_passed"]
+            and metrics["quality_passed"]
         )
         return metrics
 
@@ -3300,6 +3484,12 @@ def summarize_subset(results: list[dict], replicates: int = 1) -> dict:
     overall_passed = sum(1 for r in results if r.get("overall_passed"))
     code_passed = sum(1 for r in results if r.get("code_passed"))
     feature_passed = sum(1 for r in results if r.get("feature_passed"))
+    quality_passed = sum(1 for r in results if r.get("quality_passed", True))
+    hidden_applicable = [r for r in results if r.get("hidden_tests_applicable")]
+    hidden_passed = sum(1 for r in hidden_applicable if r.get("hidden_tests_passed"))
+    quality_scores = [
+        float(r["quality_score"]) for r in results if r.get("quality_score") is not None
+    ]
     infra_passed = sum(1 for r in results if r.get("infrastructure_passed"))
     valid_results = [r for r in results if r.get("infrastructure_passed")]
 
@@ -3412,6 +3602,10 @@ def summarize_subset(results: list[dict], replicates: int = 1) -> dict:
         "overall_passed": overall_passed,
         "code_passed": code_passed,
         "feature_passed": feature_passed,
+        "quality_passed": quality_passed,
+        "hidden_tests_applicable": len(hidden_applicable),
+        "hidden_tests_passed": hidden_passed,
+        "mean_quality_score": round(statistics.fmean(quality_scores), 3) if quality_scores else None,
         "infrastructure_passed": infra_passed,
         "median_wall_ms": int(round(statistics.median(wall))) if wall else None,
         "p95_wall_ms": int(round(p95_or_none(wall))) if p95_or_none(wall) is not None else None,
@@ -3611,6 +3805,12 @@ def resolve_scenarios(suite: str, mode: str, explicit_scenarios: list[str] | Non
     if suite == "natural":
         scens = NATURAL_LANGUAGE_SCENARIOS
         return [(m, s) for m in models for s in scens]
+    if suite == "realworld":
+        scens = NATURAL_LANGUAGE_SCENARIOS + REAL_WORLD_EXTRA_SCENARIOS
+        return [(m, s) for m in models for s in scens]
+    if suite == "expanded":
+        scens = ALL_SCENARIOS + NATURAL_LANGUAGE_SCENARIOS + REAL_WORLD_EXTRA_SCENARIOS
+        return [(m, s) for m in models for s in scens]
     if suite == "all":
         scens = ALL_SCENARIOS + NATURAL_LANGUAGE_SCENARIOS
         return [(m, s) for m in models for s in scens]
@@ -3634,8 +3834,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default=None)
     parser.add_argument(
         "--suite",
-        choices=["harness", "natural", "all"],
+        choices=["harness", "natural", "realworld", "all", "expanded"],
         default="harness",
+    )
+    parser.add_argument(
+        "--artifacts-dir",
+        default=None,
+        help="Optional directory to preserve generated patches and final answers for blinded review.",
     )
     parser.add_argument(
         "--mode",
@@ -3720,7 +3925,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{args.label}] model={model} scenario={scenario} rep={rep}/{args.replicates} ...",
                 flush=True,
             )
-            res = run_single(binary, scenario, model, rep, cache_mode=args.cache_mode)
+            res = run_single(
+                binary,
+                scenario,
+                model,
+                rep,
+                cache_mode=args.cache_mode,
+                artifacts_dir=Path(args.artifacts_dir) if args.artifacts_dir else None,
+                label=args.label,
+            )
             results.append(res)
             fail_parts = []
             if res["infrastructure_failures"]:
