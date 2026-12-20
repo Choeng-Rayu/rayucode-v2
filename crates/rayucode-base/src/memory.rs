@@ -43,8 +43,8 @@ pub use activity::{
     get_activity, pipeline_start, pipeline_update, record_injected_prompt, set_state,
 };
 use cache::{
-    WarmClaim, cache_graph, cache_graph_arc, cached_graph, cached_graph_arc,
-    claim_warm_or_subscribe, finish_warm, try_begin_warm,
+    WarmClaim, WarmGuard, cache_graph, cache_graph_arc, cached_graph, cached_graph_arc,
+    claim_warm_or_subscribe,
 };
 pub(crate) use pending::set_pending_memory_for_project_with_selection;
 pub use pending::{
@@ -196,17 +196,20 @@ pub fn warm_project_graph_async(project_dir: impl Into<PathBuf>) {
     let Ok(path) = project_memory_file(&project_dir) else {
         return;
     };
-    if !path.exists() || !try_begin_warm(&path) {
+    if !path.exists() {
         return;
     }
+    let WarmClaim::Claimed(guard) = claim_warm_or_subscribe(&path) else {
+        return;
+    };
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        finish_warm(&path);
+        drop(guard);
         return;
     };
     handle.spawn_blocking(move || {
+        let _guard = guard;
         let manager = MemoryManager::new().with_project_dir(&project_dir);
         let _ = manager.load_project_graph_arc_readonly();
-        finish_warm(&path);
     });
 }
 
@@ -1340,6 +1343,23 @@ impl MemoryManager {
         Ok(arc)
     }
 
+    fn log_local_recall_miss(
+        session_id: &str,
+        started_at: Instant,
+        cache_state: &'static str,
+        reason: &'static str,
+    ) {
+        let elapsed = started_at.elapsed();
+        crate::logging::info(&format!(
+            "Local project BM25 recall miss (0 entries, reason={}) in {}ms ({}us, cache={}) for session={}",
+            reason,
+            elapsed.as_millis(),
+            elapsed.as_micros(),
+            cache_state,
+            session_id
+        ));
+    }
+
     /// Rank active project-only memories from an already-loaded `MemoryGraph`
     /// using adaptive local BM25 thresholds, enforcing both `deadline` and the
     /// **final formatted** `<system-reminder>` token limit (`local_auto_recall_max_tokens`).
@@ -1352,6 +1372,7 @@ impl MemoryManager {
         graph: &MemoryGraph,
         started_at: Instant,
         deadline: Option<Instant>,
+        cache_state: &'static str,
     ) -> Option<PendingMemory> {
         const RECALL_PROMPT_HEADER: &str = "Recalled project memory (historical guidance, verify against current workspace before acting):\n\n";
         /// Overhead for `<system-reminder>\n...\n</system-reminder>` wrapper
@@ -1359,6 +1380,7 @@ impl MemoryManager {
         const SYSTEM_REMINDER_ENVELOPE_CHARS: usize = 40;
 
         if deadline.is_some_and(|d| Instant::now() >= d) {
+            Self::log_local_recall_miss(session_id, started_at, cache_state, "deadline_expired");
             return None;
         }
         let cfg = &crate::config::config().agents;
@@ -1378,11 +1400,17 @@ impl MemoryManager {
             })
             .collect();
         if candidates.is_empty() {
+            Self::log_local_recall_miss(session_id, started_at, cache_state, "no_candidates");
             return None;
         }
 
         let ranked = rank_project_local_adaptive(&candidates, query, max_entries, deadline);
-        if ranked.is_empty() || deadline.is_some_and(|d| Instant::now() >= d) {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            Self::log_local_recall_miss(session_id, started_at, cache_state, "deadline_expired");
+            return None;
+        }
+        if ranked.is_empty() {
+            Self::log_local_recall_miss(session_id, started_at, cache_state, "no_match");
             return None;
         }
 
@@ -1422,6 +1450,7 @@ impl MemoryManager {
             let overhead = rendered.len().saturating_sub(single.content.trim().len());
             let allowed_content = max_final_chars.saturating_sub(overhead + 3);
             if allowed_content < 24 {
+                Self::log_local_recall_miss(session_id, started_at, cache_state, "budget_too_small");
                 return None;
             }
             let trimmed_src = single.content.trim();
@@ -1441,20 +1470,27 @@ impl MemoryManager {
         }
 
         if deadline.is_some_and(|d| Instant::now() >= d) {
+            Self::log_local_recall_miss(session_id, started_at, cache_state, "deadline_expired");
             return None;
         }
-        let prompt = final_prompt?;
+        let Some(prompt) = final_prompt else {
+            Self::log_local_recall_miss(session_id, started_at, cache_state, "format_empty");
+            return None;
+        };
         debug_assert!(prompt.len() <= max_final_chars);
         let display_prompt = format_relevant_display_prompt(&selected, selected.len());
         let memory_ids: Vec<String> = selected.iter().map(|e| e.id.clone()).collect();
         let count = selected.len();
 
+        let elapsed = started_at.elapsed();
         crate::logging::info(&format!(
-            "Local project BM25 recall matched {} entries ({} chars / ~{} tokens) in {}ms for session={}",
+            "Local project BM25 recall matched {} entries ({} chars / ~{} tokens) in {}ms ({}us, cache={}) for session={}",
             count,
             prompt.len(),
             (prompt.len() + SYSTEM_REMINDER_ENVELOPE_CHARS).div_ceil(4),
-            started_at.elapsed().as_millis(),
+            elapsed.as_millis(),
+            elapsed.as_micros(),
+            cache_state,
             session_id
         ));
 
@@ -1498,6 +1534,7 @@ impl MemoryManager {
                 &graph,
                 started_at,
                 Some(warm_deadline),
+                "warm",
             )
         } else if let Some(graph) = cached_graph_arc(&path) {
             self.recall_project_local_from_graph(
@@ -1506,6 +1543,7 @@ impl MemoryManager {
                 &graph,
                 started_at,
                 Some(warm_deadline),
+                "warm",
             )
         } else {
             warm_project_graph_async(project_dir.clone());
@@ -1527,13 +1565,37 @@ impl MemoryManager {
     ///   to `spawn_blocking` under `tokio::time::timeout`).
     /// - Cold miss: deduplicated single disk parse shared across concurrent
     ///   sessions, strictly bounded by `cold_budget_ms` (default 20 ms) across
-    ///   both load and ranking. If exceeded, returns `None` immediately
+    ///   both load and ranking. Absolute deadlines flow through every stage so
+    ///   concurrent waiters never double-subtract elapsed wait time and never
+    ///   miss completion notifications. If exceeded, returns `None` immediately
     ///   without marking IDs injected while the background load finishes
     ///   warming `GRAPH_CACHE` for the next turn.
     pub async fn recall_project_local_bounded(
         &self,
         session_id: &str,
         query: &str,
+    ) -> Option<PendingMemory> {
+        let cfg = &crate::config::config().agents;
+        let cold_budget_ms = cfg.local_auto_recall_budget_ms.clamp(5, 250);
+        let warm_budget_ms = cfg
+            .local_auto_recall_warm_budget_ms
+            .clamp(1, 100)
+            .min(cold_budget_ms);
+        self.recall_project_local_bounded_with_budgets(
+            session_id,
+            query,
+            std::time::Duration::from_millis(warm_budget_ms),
+            std::time::Duration::from_millis(cold_budget_ms),
+        )
+        .await
+    }
+
+    async fn recall_project_local_bounded_with_budgets(
+        &self,
+        session_id: &str,
+        query: &str,
+        warm_budget: std::time::Duration,
+        cold_budget: std::time::Duration,
     ) -> Option<PendingMemory> {
         if !local_auto_recall_enabled() || query.trim().is_empty() {
             return None;
@@ -1544,14 +1606,11 @@ impl MemoryManager {
             return None;
         }
         let started_at = Instant::now();
-        let cfg = &crate::config::config().agents;
-        let cold_budget_ms = cfg.local_auto_recall_budget_ms.clamp(5, 250);
-        let warm_budget_ms = cfg
-            .local_auto_recall_warm_budget_ms
-            .clamp(1, 100)
-            .min(cold_budget_ms);
+        let warm_budget = warm_budget.min(cold_budget);
+        let warm_deadline = started_at + warm_budget;
+        let cold_deadline = started_at + cold_budget;
 
-        // Warm path (strict `warm_budget_ms` deadline).
+        // Warm path (strict `warm_budget` absolute deadline).
         if !self.test_mode
             && let Some(graph) = cached_graph_arc(&path)
         {
@@ -1561,15 +1620,14 @@ impl MemoryManager {
                     query,
                     graph,
                     started_at,
-                    std::time::Duration::from_millis(warm_budget_ms),
+                    warm_deadline,
+                    "warm",
                 )
                 .await;
         }
 
-        // Cold path (deduplicated disk load + strict `cold_budget_ms` deadline).
-        let cold_budget = std::time::Duration::from_millis(cold_budget_ms);
-        let cold_deadline = started_at + cold_budget;
-
+        // Cold path (deduplicated disk load + strict `cold_budget` absolute deadline).
+        let mut warm_guard: Option<WarmGuard> = None;
         if !self.test_mode {
             match claim_warm_or_subscribe(&path) {
                 WarmClaim::AlreadyWarm(graph) => {
@@ -1579,63 +1637,90 @@ impl MemoryManager {
                             query,
                             graph,
                             started_at,
-                            std::time::Duration::from_millis(warm_budget_ms),
+                            warm_deadline,
+                            "warm",
                         )
                         .await;
                 }
-                WarmClaim::InFlight(notify) => {
+                WarmClaim::InFlight(mut rx) => {
                     let remaining = cold_deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
+                        Self::log_local_recall_miss(
+                            session_id,
+                            started_at,
+                            "cold_wait",
+                            "deadline_expired",
+                        );
                         return None;
                     }
-                    if tokio::time::timeout(remaining, notify.notified())
-                        .await
-                        .is_err()
-                    {
-                        return None;
+                    match tokio::time::timeout(remaining, rx.wait_for(|&done| done)).await {
+                        Ok(Ok(_)) | Ok(Err(_)) => {}
+                        Err(_) => {
+                            Self::log_local_recall_miss(
+                                session_id,
+                                started_at,
+                                "cold_wait",
+                                "timeout",
+                            );
+                            return None;
+                        }
                     }
-                    let graph = cached_graph_arc(&path)?;
-                    let remaining = cold_deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    let Some(graph) = cached_graph_arc(&path) else {
+                        Self::log_local_recall_miss(
+                            session_id,
+                            started_at,
+                            "cold_wait",
+                            "load_unavailable",
+                        );
                         return None;
-                    }
+                    };
+                    // Pass the absolute `cold_deadline` directly (never `started_at + remaining`).
                     return self
                         .recall_warm_graph_with_deadline(
                             session_id,
                             query,
                             graph,
                             started_at,
-                            remaining,
+                            cold_deadline,
+                            "cold_wait",
                         )
                         .await;
                 }
-                WarmClaim::Claimed => {}
+                WarmClaim::Claimed(guard) => {
+                    warm_guard = Some(guard);
+                }
             }
         }
 
         let manager = self.clone();
         let sid = session_id.to_string();
         let q = query.to_string();
-        let warm_path = path.clone();
-        let release_warm = !self.test_mode;
 
         let join = tokio::task::spawn_blocking(move || {
             let loaded = manager.load_project_graph_arc_readonly();
-            if release_warm {
-                finish_warm(&warm_path);
+            if let Some(guard) = warm_guard {
+                guard.finish();
             }
-            let graph = loaded.ok()?;
+            let graph = match loaded {
+                Ok(graph) => graph,
+                Err(_) => {
+                    Self::log_local_recall_miss(&sid, started_at, "cold", "load_error");
+                    return None;
+                }
+            };
             manager.recall_project_local_from_graph(
                 &sid,
                 &q,
                 &graph,
                 started_at,
                 Some(cold_deadline),
+                "cold",
             )
         });
 
         let remaining = cold_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            Self::log_local_recall_miss(session_id, started_at, "cold", "deadline_expired");
             return None;
         }
         match tokio::time::timeout(remaining, join).await {
@@ -1643,12 +1728,13 @@ impl MemoryManager {
                 mark_memories_injected(session_id, &pending.memory_ids);
                 Some(pending)
             }
-            Ok(Ok(None)) | Ok(Err(_)) => None,
+            Ok(Ok(None)) => None,
+            Ok(Err(_)) => {
+                Self::log_local_recall_miss(session_id, started_at, "cold", "task_error");
+                None
+            }
             Err(_) => {
-                crate::logging::info(&format!(
-                    "Local project BM25 cold recall exceeded {}ms deadline; continuing without blocking while cache warms (session={})",
-                    cold_budget_ms, session_id
-                ));
+                Self::log_local_recall_miss(session_id, started_at, "cold", "timeout");
                 None
             }
         }
@@ -1660,33 +1746,54 @@ impl MemoryManager {
         query: &str,
         graph: Arc<MemoryGraph>,
         started_at: Instant,
-        budget: std::time::Duration,
+        deadline: Instant,
+        cache_state: &'static str,
     ) -> Option<PendingMemory> {
-        let deadline = started_at + budget;
         if Instant::now() >= deadline {
+            Self::log_local_recall_miss(session_id, started_at, cache_state, "deadline_expired");
             return None;
         }
         let recalled = if graph.node_count() <= 128 {
-            self.recall_project_local_from_graph(session_id, query, &graph, started_at, Some(deadline))
+            self.recall_project_local_from_graph(
+                session_id,
+                query,
+                &graph,
+                started_at,
+                Some(deadline),
+                cache_state,
+            )
         } else {
             let manager = self.clone();
             let sid = session_id.to_string();
             let q = query.to_string();
             let join = tokio::task::spawn_blocking(move || {
-                manager.recall_project_local_from_graph(&sid, &q, &graph, started_at, Some(deadline))
+                manager.recall_project_local_from_graph(
+                    &sid,
+                    &q,
+                    &graph,
+                    started_at,
+                    Some(deadline),
+                    cache_state,
+                )
             });
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                Self::log_local_recall_miss(
+                    session_id,
+                    started_at,
+                    cache_state,
+                    "deadline_expired",
+                );
                 return None;
             }
             match tokio::time::timeout(remaining, join).await {
                 Ok(Ok(res)) => res,
-                Ok(Err(_)) | Err(_) => {
-                    crate::logging::info(&format!(
-                        "Local project BM25 warm recall exceeded {}ms deadline (session={})",
-                        budget.as_millis(),
-                        session_id
-                    ));
+                Ok(Err(_)) => {
+                    Self::log_local_recall_miss(session_id, started_at, cache_state, "task_error");
+                    None
+                }
+                Err(_) => {
+                    Self::log_local_recall_miss(session_id, started_at, cache_state, "timeout");
                     None
                 }
             }

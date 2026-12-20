@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 // === Graph Cache ===
 
@@ -12,9 +12,15 @@ struct GraphCacheEntry {
     stamp: Option<(Option<SystemTime>, u64)>,
 }
 
+struct InFlightWarm {
+    generation: u64,
+    tx: watch::Sender<bool>,
+}
+
 struct GraphCache {
     entries: HashMap<PathBuf, GraphCacheEntry>,
-    in_flight_warm: HashMap<PathBuf, Arc<Notify>>,
+    in_flight_warm: HashMap<PathBuf, InFlightWarm>,
+    next_generation: u64,
 }
 
 impl GraphCache {
@@ -22,6 +28,41 @@ impl GraphCache {
         Self {
             entries: HashMap::new(),
             in_flight_warm: HashMap::new(),
+            next_generation: 1,
+        }
+    }
+}
+
+/// Panic-safe RAII owner for a deduplicated in-flight disk warm-up slot.
+/// Calling [`WarmGuard::finish`] or dropping the guard notifies all waiting
+/// subscribers via the watch channel so no waiter can ever hang or miss a
+/// wake-up.
+pub(super) struct WarmGuard {
+    path: PathBuf,
+    generation: u64,
+    finished: bool,
+}
+
+impl WarmGuard {
+    fn new(path: PathBuf, generation: u64) -> Self {
+        Self {
+            path,
+            generation,
+            finished: false,
+        }
+    }
+
+    pub(super) fn finish(mut self) {
+        self.finished = true;
+        finish_warm_generation(&self.path, self.generation);
+    }
+}
+
+impl Drop for WarmGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            finish_warm_generation(&self.path, self.generation);
         }
     }
 }
@@ -29,12 +70,14 @@ impl GraphCache {
 pub(super) enum WarmClaim {
     /// Cache already contains a fresh graph matching disk `(mtime, byte_len)`.
     AlreadyWarm(Arc<MemoryGraph>),
-    /// Caller owns the single in-flight disk load for `path` and must call
-    /// [`finish_warm`] when done.
-    Claimed,
-    /// Another task is already loading `path`; await this `Notify` up to the
-    /// remaining cold deadline instead of parsing the same file twice.
-    InFlight(Arc<Notify>),
+    /// Caller owns the single in-flight disk load for `path`; calling
+    /// [`WarmGuard::finish`] or dropping the guard wakes every subscriber.
+    Claimed(WarmGuard),
+    /// Another task is already loading `path`. Because the watch receiver is
+    /// subscribed while holding `GRAPH_CACHE`, `rx.wait_for(|&done| done)`
+    /// observes completion immediately even if `finish_warm` runs before the
+    /// caller reaches `.await`.
+    InFlight(watch::Receiver<bool>),
 }
 
 static GRAPH_CACHE: OnceLock<Mutex<GraphCache>> = OnceLock::new();
@@ -83,34 +126,45 @@ pub(super) fn cache_graph(path: PathBuf, graph: &MemoryGraph) {
 pub(super) fn claim_warm_or_subscribe(path: &PathBuf) -> WarmClaim {
     let stamp = graph_stamp(path);
     let Ok(mut cache) = graph_cache().lock() else {
-        return WarmClaim::Claimed;
+        return WarmClaim::Claimed(WarmGuard::new(path.clone(), 0));
     };
     if let Some(entry) = cache.entries.get(path)
         && entry.stamp == stamp
     {
         return WarmClaim::AlreadyWarm(Arc::clone(&entry.graph));
     }
-    if let Some(notify) = cache.in_flight_warm.get(path) {
-        return WarmClaim::InFlight(Arc::clone(notify));
+    if let Some(in_flight) = cache.in_flight_warm.get(path) {
+        return WarmClaim::InFlight(in_flight.tx.subscribe());
     }
+    let generation = cache.next_generation;
+    cache.next_generation = cache.next_generation.wrapping_add(1).max(1);
+    let (tx, _rx) = watch::channel(false);
     cache
         .in_flight_warm
-        .insert(path.clone(), Arc::new(Notify::new()));
-    WarmClaim::Claimed
+        .insert(path.clone(), InFlightWarm { generation, tx });
+    WarmClaim::Claimed(WarmGuard::new(path.clone(), generation))
 }
 
-/// Claim a deduplicated background warm-up slot for `path`. Returns `false` if
-/// the cache already holds a fresh graph or another warm task is in flight.
-pub(super) fn try_begin_warm(path: &PathBuf) -> bool {
-    matches!(claim_warm_or_subscribe(path), WarmClaim::Claimed)
+fn finish_warm_generation(path: &PathBuf, generation: u64) {
+    let tx = graph_cache().lock().ok().and_then(|mut cache| {
+        let matches = cache
+            .in_flight_warm
+            .get(path)
+            .is_some_and(|entry| entry.generation == generation);
+        if matches {
+            cache.in_flight_warm.remove(path).map(|entry| entry.tx)
+        } else {
+            None
+        }
+    });
+    if let Some(tx) = tx {
+        let _ = tx.send(true);
+    }
 }
 
-pub(super) fn finish_warm(path: &PathBuf) {
-    let notify = graph_cache()
-        .lock()
-        .ok()
-        .and_then(|mut cache| cache.in_flight_warm.remove(path));
-    if let Some(notify) = notify {
-        notify.notify_waiters();
+#[cfg(test)]
+pub(super) fn invalidate_cached_graph_for_test(path: &PathBuf) {
+    if let Ok(mut cache) = graph_cache().lock() {
+        cache.entries.remove(path);
     }
 }

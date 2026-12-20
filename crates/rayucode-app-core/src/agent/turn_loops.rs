@@ -181,7 +181,8 @@ impl Agent {
             // Start provider transport setup before deriving and potentially
             // compacting the request history. This is the first point where the
             // stable request settings are available.
-            let (mut tools, mut split_prompt, request_mode) = self.provider_request_context().await;
+            let (mut tools, mut split_prompt, request_mode, mut prompt_context_info) =
+                self.provider_request_context().await;
             self.provider
                 .prewarm(&tools, &split_prompt.static_part)
                 .await;
@@ -207,7 +208,8 @@ impl Agent {
             if compacted
                 || crate::tool::permission_gate::current_mode(&self.session.id) != request_mode
             {
-                (tools, split_prompt, _) = self.provider_request_context().await;
+                (tools, split_prompt, _, prompt_context_info) =
+                    self.provider_request_context().await;
             }
 
             let messages: std::sync::Arc<[Message]> = messages.into();
@@ -216,7 +218,7 @@ impl Agent {
                 .build_memory_prompt_for_turn_shared(std::sync::Arc::clone(&messages), None)
                 .await;
             // Use split prompt for better caching - static content cached, dynamic not
-            self.log_prompt_prefix_accounting(&split_prompt, &tools);
+            self.log_prompt_prefix_accounting(&split_prompt, &tools, &prompt_context_info);
 
             // Check for client-side cache violations before memory injection.
             // Memory is an ephemeral suffix that changes each turn; tracking it would cause

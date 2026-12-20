@@ -196,13 +196,29 @@ impl Agent {
         &self,
         split: &crate::prompt::SplitSystemPrompt,
         tools: &[ToolDefinition],
+        context_info: &crate::prompt::ContextInfo,
     ) {
         let system_tokens = split.estimated_tokens();
+        let instructions_chars =
+            context_info.project_agents_md_chars + context_info.global_agents_md_chars;
+        let instructions_tokens = instructions_chars / 4;
+        let skills_chars = context_info.skills_chars;
+        let skills_tokens = skills_chars / 4;
+        let base_tokens = system_tokens
+            .saturating_sub(instructions_tokens)
+            .saturating_sub(skills_tokens);
         let tool_tokens = ToolDefinition::aggregate_prompt_token_estimate(tools);
         let prefix_tokens = system_tokens + tool_tokens;
         logging::info(&format!(
-            "Prompt prefix estimate: total={} tokens (system={} tools={})",
-            prefix_tokens, system_tokens, tool_tokens
+            "Prompt prefix estimate: total={} tokens (system={} base={} instructions={} instructions_chars={} skills={} skills_chars={} tools={})",
+            prefix_tokens,
+            system_tokens,
+            base_tokens,
+            instructions_tokens,
+            instructions_chars,
+            skills_tokens,
+            skills_chars,
+            tool_tokens
         ));
     }
 
@@ -318,9 +334,10 @@ impl Agent {
         Vec<ToolDefinition>,
         SplitSystemPrompt,
         Option<PermissionMode>,
+        crate::prompt::ContextInfo,
     ) {
         let (tools, mode) = self.tool_definitions_with_mode().await;
-        let mut prompt = self.build_system_prompt_split(None);
+        let (mut prompt, info) = self.build_system_prompt_split_with_info(None);
         if let Some(mode) =
             mode.filter(|mode| permission_gate::should_report_mode(self.session_id(), *mode))
         {
@@ -328,7 +345,7 @@ impl Agent {
             // message. Keep permission guidance in the provider's system field.
             apply_permission_mode_to_split_prompt(mode, &mut prompt);
         }
-        (tools, prompt, mode)
+        (tools, prompt, mode, info)
     }
 
     /// Build split system prompt along with its component `ContextInfo` metrics.
