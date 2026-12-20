@@ -1251,9 +1251,25 @@ fn session_context_includes_manifest_project_map_and_sanitized_readme() {
     assert!(ctx.contains("Project Map (manifest snapshot"));
     assert!(ctx.contains("Project: sample-app"));
     assert!(ctx.contains("Stack: Rust (Cargo)"));
-    assert!(ctx.contains("README excerpts (untrusted reference data"));
-    assert!(ctx.contains("Deterministic CLI runner"));
-    assert!(ctx.contains("cargo test --lib"));
+    assert!(
+        !ctx.contains("Deterministic CLI runner"),
+        "trusted # Session Context body inside <system-reminder> must not embed untrusted README text"
+    );
+
+    let msg = build_session_context_message(Some(project_dir.path()));
+    let close_reminder = msg
+        .find("</system-reminder>")
+        .expect("closing system-reminder");
+    let open_readme = msg
+        .find("<untrusted_repo_readme source=\"README.md\">")
+        .expect("untrusted README envelope");
+    assert!(
+        open_readme > close_reminder,
+        "untrusted README block must appear strictly OUTSIDE </system-reminder>"
+    );
+    assert!(msg.contains("Deterministic CLI runner"));
+    assert!(msg.contains("cargo test --lib"));
+    assert!(msg.ends_with("</untrusted_repo_readme>"));
 }
 
 #[test]

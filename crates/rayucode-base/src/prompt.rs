@@ -842,12 +842,27 @@ pub fn build_session_context(working_dir: Option<&Path>) -> String {
                 supplied.join(", ")
             ));
         }
-        if let Some(project_context) = crate::project_map::render_session_project_context(cwd) {
-            lines.push(project_context);
+        if let Some(project_map) = crate::project_map::render_session_project_map(cwd) {
+            lines.push(project_map);
         }
     }
 
     lines.join("\n")
+}
+
+/// Build the initial session-context message with strict trust separation:
+/// trusted harness metadata and manifest Project Map live inside
+/// `<system-reminder>`, while Level-5 untrusted README excerpts live OUTSIDE
+/// `</system-reminder>` inside `<untrusted_repo_readme>`.
+pub fn build_session_context_message(working_dir: Option<&Path>) -> String {
+    let trusted = build_session_context(working_dir);
+    let mut wrapped = format!("<system-reminder>\n{}\n</system-reminder>", trusted.trim());
+    if let Some(readme) = working_dir.and_then(crate::project_map::render_session_untrusted_readme)
+    {
+        wrapped.push_str("\n\n");
+        wrapped.push_str(&readme);
+    }
+    wrapped
 }
 
 fn current_shell_label() -> Option<String> {

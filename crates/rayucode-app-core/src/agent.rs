@@ -1120,10 +1120,17 @@ impl Agent {
                 crate::util::truncate_str(&body, MAX_REINJECT_CHARS)
             );
         }
+        let mut text = format!("<system-reminder>\n{body}\n</system-reminder>");
+        if let Some(readme) =
+            working_dir.and_then(crate::project_map::render_session_untrusted_readme)
+        {
+            text.push_str("\n\n");
+            text.push_str(&readme);
+        }
         let msg = Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
-                text: format!("<system-reminder>\n{body}\n</system-reminder>"),
+                text,
                 cache_control: None,
             }],
             timestamp: None,

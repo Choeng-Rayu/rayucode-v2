@@ -1020,9 +1020,8 @@ impl Session {
             self.working_dir = current_working_dir_string();
         }
 
-        let context =
-            crate::prompt::build_session_context(self.working_dir.as_deref().map(Path::new));
-        let wrapped = format!("<system-reminder>\n{}\n</system-reminder>", context.trim());
+        let wrapped =
+            crate::prompt::build_session_context_message(self.working_dir.as_deref().map(Path::new));
         self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
@@ -1052,9 +1051,8 @@ impl Session {
             return false;
         };
 
-        let context =
-            crate::prompt::build_session_context(self.working_dir.as_deref().map(Path::new));
-        let wrapped = format!("<system-reminder>\n{}\n</system-reminder>", context.trim());
+        let wrapped =
+            crate::prompt::build_session_context_message(self.working_dir.as_deref().map(Path::new));
         for block in &mut message.content {
             if let ContentBlock::Text { text, .. } = block
                 && text.starts_with(SESSION_CONTEXT_PREFIX)
