@@ -1,5 +1,7 @@
 #![cfg_attr(test, allow(clippy::items_after_test_module))]
 
+mod outline;
+
 use super::{Tool, ToolContext, ToolOutput};
 use crate::bus::{Bus, BusEvent, FileOp, FileTouch};
 use anyhow::Result;
@@ -9,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 
-pub(crate) const DEFAULT_LIMIT: usize = 500;
+pub(crate) const DEFAULT_LIMIT: usize = 200;
 const MAX_LINE_LEN: usize = 2000;
 /// Cap per-line buffering in `read_text_file_bounded` so a single multi-MB
 /// minified line never causes unbounded allocation. `+ 4` guarantees that when
@@ -21,7 +23,7 @@ const LINE_CAPTURE_LIMIT: usize = MAX_LINE_LEN + 4;
 /// minified files break cleanly at a line boundary instead of flooding context.
 /// Explicit `limit` / `end_line` or `accept_large_output: true` requests bypass
 /// this soft cap (and remain bounded by the registry's context guard).
-pub(crate) const READ_DEFAULT_MAX_BYTES: usize = 32 * 1024;
+pub(crate) const READ_DEFAULT_MAX_BYTES: usize = 16 * 1024;
 
 pub struct ReadTool;
 
@@ -289,6 +291,7 @@ struct BoundedTextRead {
     has_more: bool,
     truncated_line_count: usize,
     truncated_by_byte_budget: bool,
+    remaining_outline: Option<outline::RemainingOutline>,
 }
 
 enum BoundedLine {
@@ -369,6 +372,7 @@ async fn read_text_file_bounded(
     path: &Path,
     range: NormalizedReadRange,
     soft_byte_budget: Option<usize>,
+    include_remainder_outline: bool,
 ) -> Result<BoundedTextRead> {
     let file = tokio::fs::File::open(path).await?;
     let mut reader = BufReader::with_capacity(16 * 1024, file);
@@ -478,6 +482,23 @@ async fn read_text_file_bounded(
         has_more = true;
     }
 
+    let remaining_outline = if has_more && include_remainder_outline {
+        let next_line_1based = lines_seen.saturating_add(1);
+        match outline::scan_remaining_symbols(&mut reader, path, next_line_1based).await {
+            Ok(scanned) => Some(scanned),
+            Err(err) => {
+                crate::logging::debug(&format!(
+                    "[tool:read] skipped remaining symbol outline for {}: {}",
+                    path.display(),
+                    err
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     Ok(BoundedTextRead {
         output,
         delivered_start,
@@ -486,6 +507,7 @@ async fn read_text_file_bounded(
         has_more,
         truncated_line_count,
         truncated_by_byte_budget,
+        remaining_outline,
     })
 }
 
@@ -496,7 +518,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file directly (text, images, PDFs, or Jupyter notebooks). Text output uses 1-based `line\\tcontent` prefixes (omit line numbers in `edit`). Defaults to 500 lines; use targeted `start_line`/`limit` slices (60-120 lines near a known line/symbol, or `agentgrep` `outline` first on large files) and set explicit `limit` when needed. Prefer `read` over `bash` `cat`/`head`/`tail`."
+        "Read a file directly (text, images, PDFs, or Jupyter notebooks). Text output uses 1-based `line\\tcontent` prefixes (omit line numbers in `edit`). Defaults to 200 lines (plus a compact symbol outline of later lines on large files); use targeted `start_line`/`limit` slices (60-120 lines near a known line/symbol, or jump directly to outlined lines) and pass explicit `limit` when you need more. Prefer `read` over `bash` `cat`/`head`/`tail`."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -515,7 +537,7 @@ impl Tool for ReadTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max text lines to read. Default 500."
+                    "description": "Max text lines to read. Default 200."
                 }
             }
         })
@@ -633,10 +655,14 @@ impl Tool for ReadTool {
         }
 
         // Read file using a bounded streaming reader (stop after range + O(1)
-        // lookahead, with bounded per-line buffering).
+        // lookahead, with bounded per-line buffering). For implicit default reads
+        // on large files, also scan a compact symbol index of unread tail lines.
         let soft_byte_budget =
             (!explicit_range_size && !accept_large_output).then_some(READ_DEFAULT_MAX_BYTES);
-        let read_result = read_text_file_bounded(&path, range, soft_byte_budget).await?;
+        let include_remainder_outline = !explicit_range_size && !accept_large_output;
+        let read_result =
+            read_text_file_bounded(&path, range, soft_byte_budget, include_remainder_outline)
+                .await?;
         let mut output = read_result.output;
         let delivered_start = read_result
             .delivered_start
@@ -698,6 +724,13 @@ impl Tool for ReadTool {
                 output.push_str(&format!(
                     "\n... more lines available (use {continuation_hint} to continue)\n",
                 ));
+            }
+            if let Some(outline_line) = read_result
+                .remaining_outline
+                .as_ref()
+                .and_then(outline::RemainingOutline::format_footer_line)
+            {
+                output.push_str(&outline_line);
             }
         }
 

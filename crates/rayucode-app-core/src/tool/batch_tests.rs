@@ -441,7 +441,7 @@ async fn batch_reallocates_unused_budget_and_truncates_reads_at_line_boundaries(
                     {"tool": "echo", "intent": "Small 1", "parameters": {"text": "ok1"}},
                     {"tool": "echo", "intent": "Small 2", "parameters": {"text": "ok2"}},
                     {"tool": "echo", "intent": "Small 3", "parameters": {"text": "ok3"}},
-                    {"tool": "read", "intent": "Read medium", "parameters": {"file_path": "medium.rs"}}
+                    {"tool": "read", "intent": "Read medium", "parameters": {"file_path": "medium.rs", "limit": 500}}
                 ]
             }),
             ctx.clone(),

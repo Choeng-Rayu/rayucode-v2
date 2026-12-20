@@ -605,7 +605,7 @@ async fn read_tool_slices_notebook_images_by_line_range_and_handles_binary_ipynb
 }
 
 #[tokio::test]
-async fn read_tool_defaults_to_500_lines_and_continues_cleanly() {
+async fn read_tool_defaults_to_200_lines_and_continues_cleanly() {
     let temp = tempfile::tempdir().expect("tempdir");
     let path = temp.path().join("six_hundred.rs");
     let content: String = (1..=600)
@@ -622,33 +622,33 @@ async fn read_tool_defaults_to_500_lines_and_continues_cleanly() {
         .await
         .expect("default read should succeed");
 
-    assert_eq!(DEFAULT_LIMIT, 500);
+    assert_eq!(DEFAULT_LIMIT, 200);
     assert_eq!(
         delivered_read_range_from_output(&first.output),
-        Some((1, 500))
+        Some((1, 200))
     );
     assert!(
-        first.output.contains("use start_line=501 to continue"),
-        "expected start_line=501 continuation hint, got:\n{}",
+        first.output.contains("use start_line=201 to continue"),
+        "expected start_line=201 continuation hint, got:\n{}",
         &first.output[first.output.len().saturating_sub(240)..]
     );
     let meta = first.metadata.as_ref().expect("read_range metadata");
     assert_eq!(meta["read_range"]["start_line"], 1);
-    assert_eq!(meta["read_range"]["end_line"], 500);
+    assert_eq!(meta["read_range"]["end_line"], 200);
     assert_eq!(meta["read_range"]["has_more"], true);
     assert_eq!(meta["read_range"]["truncated_by_budget"], false);
 
     // Follow-up slice reads remaining lines to EOF cleanly with no continuation notice.
     let second = tool
         .execute(
-            json!({"file_path": "six_hundred.rs", "start_line": 501}),
+            json!({"file_path": "six_hundred.rs", "start_line": 201, "limit": 400}),
             make_ctx(temp.path().to_path_buf()),
         )
         .await
         .expect("continuation read should succeed");
     assert_eq!(
         delivered_read_range_from_output(&second.output),
-        Some((501, 600))
+        Some((201, 600))
     );
     assert!(!second.output.contains("to continue"));
     assert_eq!(
@@ -682,8 +682,8 @@ async fn read_tool_defaults_to_500_lines_and_continues_cleanly() {
 async fn read_tool_implicit_byte_budget_breaks_at_line_boundary_with_continuation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let path = temp.path().join("wide.txt");
-    // 250 lines x ~300 bytes = ~75 KiB, exceeding READ_DEFAULT_MAX_BYTES (32 KiB)
-    // while under the 500-line default cap.
+    // 250 lines x ~300 bytes = ~75 KiB, exceeding READ_DEFAULT_MAX_BYTES (16 KiB)
+    // while under the 200-line default cap.
     let filler = "x".repeat(280);
     let content: String = (1..=250)
         .map(|i| format!("row_{i:03}_{filler}\n"))
@@ -702,8 +702,8 @@ async fn read_tool_implicit_byte_budget_breaks_at_line_boundary_with_continuatio
         delivered_read_range_from_output(&output.output).expect("delivered range");
     assert_eq!(start_line, 1);
     assert!(
-        end_line > 10 && end_line < 250,
-        "expected soft byte cap to stop before line 250, got end_line={end_line}"
+        end_line > 10 && end_line < 200,
+        "expected soft byte cap to stop before line 200, got end_line={end_line}"
     );
     let expected_hint = format!("use start_line={} to continue", end_line + 1);
     assert!(
@@ -899,4 +899,117 @@ async fn read_tool_skips_huge_line_and_handles_capture_cap_utf8_and_crlf_boundar
         .is_err(),
         "incomplete UTF-8 at EOF without trailing line bytes must fail"
     );
+}
+
+#[tokio::test]
+async fn default_read_appends_compact_symbol_outline_for_unread_tail_lines() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("pagination.rs");
+
+    let mut lines: Vec<String> = (1..=759).map(|i| format!("// filler line {i}")).collect();
+    lines.push("pub fn paginate_items<T>(items: &[T], page: usize) -> Vec<T> {".to_string()); // L760
+    lines.push("    Vec::new()".to_string()); // L761
+    lines.push("}".to_string()); // L762
+    lines.push("pub const MAX_PAGE_SIZE: usize = 64;".to_string()); // L763
+    lines.push("mod tests {".to_string()); // L764
+    lines.push("    fn helper_check() {}".to_string()); // L765
+    lines.push("}".to_string()); // L766
+    std::fs::write(&path, lines.join("\n") + "\n").expect("write pagination fixture");
+
+    let tool = ReadTool::new();
+    let default_out = tool
+        .execute(
+            json!({"file_path": "pagination.rs"}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("default read should succeed");
+
+    assert_eq!(
+        delivered_read_range_from_output(&default_out.output),
+        Some((1, 200))
+    );
+    assert!(
+        default_out.output.contains("Symbols later in file:"),
+        "expected remainder outline footer, got tail:\n{}",
+        &default_out.output[default_out.output.len().saturating_sub(320)..]
+    );
+    assert!(
+        default_out.output.contains("L760 pub fn paginate_items"),
+        "expected exact L760 symbol in outline footer, got tail:\n{}",
+        &default_out.output[default_out.output.len().saturating_sub(320)..]
+    );
+    assert!(
+        default_out.output.contains("L763 pub const MAX_PAGE_SIZE"),
+        "expected exact L763 const in outline footer"
+    );
+    assert!(
+        default_out.output.contains("L764 mod tests"),
+        "expected exact L764 mod tests in outline footer"
+    );
+
+    // Explicit limit reads must omit the remainder outline and preserve exact behavior.
+    let explicit_out = tool
+        .execute(
+            json!({"file_path": "pagination.rs", "start_line": 1, "limit": 50}),
+            make_ctx(temp.path().to_path_buf()),
+        )
+        .await
+        .expect("explicit read should succeed");
+    assert_eq!(
+        delivered_read_range_from_output(&explicit_out.output),
+        Some((1, 50))
+    );
+    assert!(!explicit_out.output.contains("Symbols later in file:"));
+}
+
+#[tokio::test]
+async fn remainder_outline_supports_ts_python_go_and_markdown() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let tool = ReadTool::new();
+
+    for (file_name, filler, target_decl, expected) in [
+        (
+            "service.ts",
+            "// filler",
+            "export async function fetchSession(id: string) {",
+            "L220 export function fetchSession",
+        ),
+        (
+            "worker.py",
+            "# filler",
+            "def run_pipeline(items):",
+            "L220 def run_pipeline",
+        ),
+        (
+            "router.go",
+            "// filler",
+            "func (s *Server) HandleHealth() {",
+            "L220 func HandleHealth",
+        ),
+        (
+            "GUIDE.md",
+            "plain text line",
+            "## Architecture Overview",
+            "L220 ## Architecture Overview",
+        ),
+    ] {
+        let mut lines: Vec<String> = (1..=219).map(|_| filler.to_string()).collect();
+        lines.push(target_decl.to_string()); // L220
+        lines.push(filler.to_string());
+        std::fs::write(temp.path().join(file_name), lines.join("\n") + "\n").unwrap();
+
+        let out = tool
+            .execute(
+                json!({"file_path": file_name}),
+                make_ctx(temp.path().to_path_buf()),
+            )
+            .await
+            .expect("read should succeed");
+        assert!(
+            out.output.contains(expected),
+            "expected `{expected}` in {file_name} outline footer, got:\n{}",
+            &out.output[out.output.len().saturating_sub(320)..]
+        );
+    }
 }
