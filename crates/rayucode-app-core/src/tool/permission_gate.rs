@@ -562,6 +562,25 @@ impl PermissionConnection {
         Self::new_with_options(events, PermissionMode::FullManage, false)
     }
 
+    /// Create a detached non-interactive gate pinned to an explicit mode (used
+    /// when `rayu run --permission-mode <mode>` is supplied). Modes that require
+    /// human approval (`Default` / Ask) fail closed because no interactive client
+    /// is attached, while `AcceptEdits` and `FullManage` explicitly authorize
+    /// workspace edits.
+    pub fn new_headless_with_mode(
+        events: mpsc::UnboundedSender<ServerEvent>,
+        mode: PermissionMode,
+    ) -> Self {
+        let conn = Self::new_with_options(events, mode, false);
+        {
+            let mut state = conn.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.detached = true;
+            state.session_scoped = false;
+            state.mode_explicitly_set = true;
+        }
+        conn
+    }
+
     fn new_with_options(
         events: mpsc::UnboundedSender<ServerEvent>,
         mode: PermissionMode,

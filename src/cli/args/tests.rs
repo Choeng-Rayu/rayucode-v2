@@ -933,10 +933,12 @@ fn run_json_subcommand_parses() {
         Some(Command::Run {
             json,
             ndjson,
+            permission_mode,
             message,
         }) => {
             assert!(json);
             assert!(!ndjson);
+            assert!(permission_mode.is_none());
             assert_eq!(message, "hello");
         }
         other => panic!("unexpected command: {:?}", other),
@@ -945,15 +947,25 @@ fn run_json_subcommand_parses() {
 
 #[test]
 fn run_ndjson_subcommand_parses() {
-    let args = Args::try_parse_from(["rayu", "run", "--ndjson", "hello"]).unwrap();
+    let args = Args::try_parse_from([
+        "rayu",
+        "run",
+        "--ndjson",
+        "--permission-mode",
+        "full_manage",
+        "hello",
+    ])
+    .unwrap();
     match args.command {
         Some(Command::Run {
             json,
             ndjson,
+            permission_mode,
             message,
         }) => {
             assert!(!json);
             assert!(ndjson);
+            assert_eq!(permission_mode.as_deref(), Some("full_manage"));
             assert_eq!(message, "hello");
         }
         other => panic!("unexpected command: {:?}", other),

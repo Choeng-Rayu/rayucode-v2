@@ -17,15 +17,235 @@
 use crate::project_map::{ProjectSnapshot, inspect_project};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 
 pub const MANAGED_START: &str = "<!-- rayu:managed-start -->";
 pub const MANAGED_END: &str = "<!-- rayu:managed-end -->";
 
 const SHALLOW_MAX_CHARS: usize = 2_400;
 const DEEP_MAX_CHARS: usize = 4_200;
+const MAX_PERSISTED_INIT_RECORDS: usize = 1_000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct ProjectInitRecord {
+    #[serde(default)]
+    initialized_at: u64,
+    #[serde(default)]
+    suppressed_by_deletion: bool,
+}
+
+#[derive(Default)]
+struct ProjectInitStateCache {
+    loaded_path: Option<PathBuf>,
+    records: HashMap<String, ProjectInitRecord>,
+}
+
+static PROJECT_INIT_STATE: LazyLock<Mutex<ProjectInitStateCache>> =
+    LazyLock::new(|| Mutex::new(ProjectInitStateCache::default()));
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn project_init_state_path() -> PathBuf {
+    crate::storage::durable_state_dir().join("project_init_state.json")
+}
+
+fn canonical_project_key(project_root: &Path) -> String {
+    std::fs::canonicalize(project_root)
+        .unwrap_or_else(|_| project_root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn prune_init_records(records: &mut HashMap<String, ProjectInitRecord>) {
+    if records.len() <= MAX_PERSISTED_INIT_RECORDS {
+        return;
+    }
+    let mut ages: Vec<u64> = records.values().map(|r| r.initialized_at).collect();
+    ages.sort_unstable_by(|a, b| b.cmp(a));
+    let cutoff = ages[MAX_PERSISTED_INIT_RECORDS - 1];
+    records.retain(|_, r| r.initialized_at >= cutoff);
+}
+
+fn with_init_state<T>(f: impl FnOnce(&mut HashMap<String, ProjectInitRecord>) -> (T, bool)) -> T {
+    let path = project_init_state_path();
+    let mut guard = PROJECT_INIT_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.loaded_path.as_ref() != Some(&path) {
+        guard.records = if path.is_file() {
+            crate::storage::read_json(&path).unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        guard.loaded_path = Some(path.clone());
+    }
+    let (result, dirty) = f(&mut guard.records);
+    if dirty {
+        prune_init_records(&mut guard.records);
+        if let Some(dir) = path.parent() {
+            let _ = crate::storage::ensure_dir(dir);
+        }
+        let _ = crate::storage::write_json(&path, &guard.records);
+    }
+    result
+}
+
+/// Record that `project_root` now has an initialized `RAYU.md` (clearing any
+/// prior deletion suppression when triggered by explicit `/init`).
+fn record_project_initialized(project_root: &Path) {
+    let key = canonical_project_key(project_root);
+    let ts = now_secs();
+    with_init_state(|records| {
+        records.insert(
+            key,
+            ProjectInitRecord {
+                initialized_at: ts,
+                suppressed_by_deletion: false,
+            },
+        );
+        ((), true)
+    });
+}
+
+/// Explicitly record that a Rayu instruction file in `project_root` was
+/// intentionally deleted so future edits do not automatically resurrect it.
+pub fn mark_rayu_md_intentionally_deleted(project_root: &Path) {
+    let key = canonical_project_key(project_root);
+    let ts = now_secs();
+    with_init_state(|records| {
+        let entry = records.entry(key).or_default();
+        if entry.initialized_at == 0 {
+            entry.initialized_at = ts;
+        }
+        entry.suppressed_by_deletion = true;
+        ((), true)
+    });
+}
+
+/// True if `path` resolves to one of the root Rayu instruction files
+/// (`RAYU.md`, `.rayu/RAYU.md`, `RAYU.local.md`) inside `project_root`.
+pub fn is_root_rayu_instruction_path(project_root: &Path, path: &Path) -> bool {
+    let root_canon =
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        project_root.join(path)
+    };
+    let target_canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| {
+        if let (Some(parent), Some(file_name)) = (resolved.parent(), resolved.file_name())
+            && let Ok(parent_canon) = std::fs::canonicalize(parent)
+        {
+            parent_canon.join(file_name)
+        } else {
+            resolved
+        }
+    });
+    let Ok(rel) = target_canon.strip_prefix(&root_canon) else {
+        return false;
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    matches!(
+        rel_str.as_str(),
+        "RAYU.md" | ".rayu/RAYU.md" | "RAYU.local.md"
+    )
+}
+
+/// Check git status and recent history to detect an intentional deletion of
+/// `RAYU.md` or `.rayu/RAYU.md` even on a fresh machine with no local state.
+fn was_rayu_md_deleted_in_git(project_root: &Path) -> bool {
+    if !project_root.join(".git").exists() {
+        return false;
+    }
+    // 1. Staged or unstaged deletion in the current working tree/index.
+    if let Ok(out) = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-C",
+            &project_root.to_string_lossy(),
+            "status",
+            "--porcelain",
+            "--",
+            "RAYU.md",
+            ".rayu/RAYU.md",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            let bytes = line.as_bytes();
+            if bytes.len() >= 2 && (bytes[0] == b'D' || bytes[1] == b'D') {
+                return true;
+            }
+        }
+    }
+    // 2. Most recent commit touching RAYU.md or .rayu/RAYU.md deleted it.
+    if let Ok(out) = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "-C",
+            &project_root.to_string_lossy(),
+            "log",
+            "-n",
+            "1",
+            "--name-status",
+            "--format=",
+            "--",
+            "RAYU.md",
+            ".rayu/RAYU.md",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.lines().any(|line| line.starts_with("D\t")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when automatic `RAYU.md` initialization should be suppressed for
+/// `project_root` because a previously created or tracked `RAYU.md` was
+/// intentionally deleted. Explicit `/init` bypasses this suppression.
+pub fn is_auto_init_suppressed_by_deletion(project_root: &Path) -> bool {
+    if !existing_rayu_instruction_files(project_root).is_empty() {
+        return false;
+    }
+    let key = canonical_project_key(project_root);
+    let suppressed_in_state = with_init_state(|records| {
+        if let Some(rec) = records.get_mut(&key) {
+            if rec.suppressed_by_deletion {
+                return (true, false);
+            }
+            if rec.initialized_at > 0 {
+                // RayuCode previously initialized RAYU.md here and it is now
+                // absent -> user intentionally deleted it.
+                rec.suppressed_by_deletion = true;
+                return (true, true);
+            }
+        }
+        (false, false)
+    });
+    if suppressed_in_state {
+        return true;
+    }
+    if was_rayu_md_deleted_in_git(project_root) {
+        mark_rayu_md_intentionally_deleted(project_root);
+        return true;
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InitMode {
@@ -125,6 +345,7 @@ impl InitOutcome {
                         "initialized via {} (root RAYU.md not created)",
                         self.existing_rayu_files.join(", ")
                     ),
+                    _ if self.reason.is_some() => self.reason.clone().unwrap_or_default(),
                     _ => "not initialized (run /init or /init --deep)".to_string(),
                 };
                 format!(
@@ -344,14 +565,9 @@ pub fn render_managed_block(
             lines.push(format!("  - `{hint}`"));
         }
     }
-    // Only include brief README overview when no peer instructions exist (or in
-    // explicit `--deep` mode) to avoid duplicating project prose.
-    if (peer_files.is_empty() || deep)
-        && let Some(ref readme) = snap.readme_summary
-        && let Some(ref overview) = readme.overview
-    {
-        lines.push(format!("- Summary (from README, verify against source): {overview}"));
-    }
+    // Trust boundary: never copy Level-5 untrusted README prose into Level-3
+    // trusted `RAYU.md` instructions. README excerpts stay isolated inside
+    // `<untrusted_repo_readme>` in session context only.
 
     lines.push(MANAGED_END.to_string());
 
@@ -431,6 +647,13 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
             } else {
                 (None, None)
             };
+            let reason = if existing_rayu.is_empty()
+                && is_auto_init_suppressed_by_deletion(project_root)
+            {
+                Some("auto-init suppressed after deletion (run /init to recreate)".to_string())
+            } else {
+                None
+            };
             Ok(InitOutcome {
                 action: "status".to_string(),
                 path: inspect_rel
@@ -441,7 +664,7 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
                 existing_peer_files: existing_peers,
                 has_managed_markers: has_markers,
                 up_to_date,
-                reason: None,
+                reason,
                 preview: None,
             })
         }
@@ -480,6 +703,7 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
             match OpenOptions::new().write(true).create_new(true).open(&rayu_path) {
                 Ok(mut file) => {
                     file.write_all(content.as_bytes())?;
+                    record_project_initialized(project_root);
                     Ok(InitOutcome {
                         action: "created".to_string(),
                         path: Some("RAYU.md".to_string()),
@@ -549,6 +773,7 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
         InitMode::ForceOverwrite => {
             let content = render_full_rayu_md(project_root, opts.deep);
             std::fs::write(&rayu_path, content)?;
+            record_project_initialized(project_root);
             Ok(InitOutcome {
                 action: "overwritten".to_string(),
                 path: Some("RAYU.md".to_string()),
@@ -589,6 +814,9 @@ pub fn maybe_auto_init_rayu_md_on_edit(
     if !existing_rayu_instruction_files(project_root).is_empty() {
         return None;
     }
+    if is_auto_init_suppressed_by_deletion(project_root) {
+        return None;
+    }
 
     let rayu_path = project_root.join("RAYU.md");
     let content = render_full_rayu_md(project_root, false);
@@ -601,6 +829,7 @@ pub fn maybe_auto_init_rayu_md_on_edit(
         let _ = std::fs::remove_file(&rayu_path);
         return None;
     }
+    record_project_initialized(project_root);
     crate::logging::info(&format!(
         "Auto-initialized complementary RAYU.md on first authorized edit at {}",
         rayu_path.display()
@@ -626,7 +855,10 @@ mod tests {
     #[test]
     fn auto_init_creates_complementary_rayu_md_even_with_agents_and_claude_md() {
         let _guard = crate::storage::lock_test_env();
+        let prev_home = std::env::var_os("RAYU_HOME");
         let prev = std::env::var_os("RAYU_AUTO_INIT_RAYU_MD");
+        let rayu_home = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", rayu_home.path());
         crate::env::remove_var("RAYU_AUTO_INIT_RAYU_MD");
 
         let dir = tempfile::tempdir().unwrap();
@@ -637,6 +869,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("CLAUDE.md"), "# Claude Rules\n").unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# Demo\n\nUntrusted README prose that must never enter trusted RAYU.md.\n",
+        )
+        .unwrap();
 
         let created =
             maybe_auto_init_rayu_md_on_edit(dir.path(), &dir.path().join("src/lib.rs"))
@@ -648,12 +885,20 @@ mod tests {
         assert!(body.contains("demo_proj"));
         assert!(body.contains("Complementary scope"));
         assert!(!body.contains("Unique policy text that must not be duplicated"));
+        assert!(
+            !body.contains("Untrusted README prose"),
+            "Level-5 README prose must never be copied into Level-3 trusted RAYU.md"
+        );
 
         // Second call skips because RAYU.md now exists.
         assert!(
             maybe_auto_init_rayu_md_on_edit(dir.path(), &dir.path().join("src/lib.rs")).is_none()
         );
 
+        match prev_home {
+            Some(v) => crate::env::set_var("RAYU_HOME", v),
+            None => crate::env::remove_var("RAYU_HOME"),
+        }
         match prev {
             Some(v) => crate::env::set_var("RAYU_AUTO_INIT_RAYU_MD", v),
             None => crate::env::remove_var("RAYU_AUTO_INIT_RAYU_MD"),
@@ -710,8 +955,18 @@ mod tests {
 
     #[test]
     fn explicit_init_deep_refresh_preserves_custom_notes_and_respects_force() {
+        let _guard = crate::storage::lock_test_env();
+        let prev_home = std::env::var_os("RAYU_HOME");
+        let rayu_home = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", rayu_home.path());
+
         let dir = tempfile::tempdir().unwrap();
         make_rust_repo(dir.path());
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# Demo\n\nUntrusted README body that must not appear in deep RAYU.md.\n",
+        )
+        .unwrap();
 
         let status0 = run_init(
             dir.path(),
@@ -734,6 +989,10 @@ mod tests {
         .unwrap();
         assert_eq!(dry.action, "dry_run");
         assert!(dry.preview.as_deref().unwrap().contains("src/lib.rs"));
+        assert!(
+            !dry.preview.as_deref().unwrap().contains("Untrusted README body"),
+            "explicit --deep RAYU.md must remain manifest/layout-only"
+        );
         assert!(!dir.path().join("RAYU.md").exists());
 
         let created = run_init(
@@ -800,6 +1059,10 @@ mod tests {
                 .unwrap()
                 .contains(MANAGED_START)
         );
+        match prev_home {
+            Some(v) => crate::env::set_var("RAYU_HOME", v),
+            None => crate::env::remove_var("RAYU_HOME"),
+        }
     }
 
     #[test]
@@ -849,5 +1112,88 @@ mod tests {
             local_summary.contains("initialized via RAYU.local.md"),
             "unexpected summary: {local_summary}"
         );
+    }
+
+    #[test]
+    fn intentional_deletion_suppresses_auto_init_until_explicit_init() {
+        let _guard = crate::storage::lock_test_env();
+        let prev_home = std::env::var_os("RAYU_HOME");
+        let prev_env = std::env::var_os("RAYU_AUTO_INIT_RAYU_MD");
+        let rayu_home = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", rayu_home.path());
+        crate::env::remove_var("RAYU_AUTO_INIT_RAYU_MD");
+
+        // 1. Persisted state tombstone: auto-create then remove -> must NOT resurrect.
+        let dir = tempfile::tempdir().unwrap();
+        make_rust_repo(dir.path());
+        let created = maybe_auto_init_rayu_md_on_edit(dir.path(), &dir.path().join("src/lib.rs"));
+        assert!(created.is_some(), "initial auto-init should succeed");
+        std::fs::remove_file(dir.path().join("RAYU.md")).unwrap();
+
+        assert!(
+            maybe_auto_init_rayu_md_on_edit(dir.path(), &dir.path().join("src/lib.rs")).is_none(),
+            "deleted auto-initialized RAYU.md must not be resurrected on later edits"
+        );
+        let status = run_init(
+            dir.path(),
+            InitOptions {
+                mode: InitMode::Status,
+                deep: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            status.summary_message().contains("suppressed after deletion"),
+            "status should explain deletion suppression: {}",
+            status.summary_message()
+        );
+
+        // Explicit /init still works and clears deletion suppression.
+        let recreated = run_init(dir.path(), InitOptions::default()).unwrap();
+        assert_eq!(recreated.action, "created");
+        assert!(dir.path().join("RAYU.md").is_file());
+
+        // 2. Git-history intentional deletion even with a fresh RAYU_HOME.
+        let fresh_home = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", fresh_home.path());
+        let git_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(git_dir.path().join("src")).unwrap();
+        std::fs::write(
+            git_dir.path().join("Cargo.toml"),
+            "[package]\nname = \"git_del_demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(git_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(git_dir.path().join("RAYU.md"), "# Old Rayu\n").unwrap();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(git_dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "add rayu"]);
+        git(&["rm", "-q", "RAYU.md"]);
+        git(&["commit", "-q", "-m", "intentionally delete RAYU.md"]);
+
+        assert!(
+            maybe_auto_init_rayu_md_on_edit(git_dir.path(), &git_dir.path().join("src/lib.rs"))
+                .is_none(),
+            "git-deleted RAYU.md must not be auto-resurrected even on a fresh machine"
+        );
+
+        match prev_home {
+            Some(v) => crate::env::set_var("RAYU_HOME", v),
+            None => crate::env::remove_var("RAYU_HOME"),
+        }
+        match prev_env {
+            Some(v) => crate::env::set_var("RAYU_AUTO_INIT_RAYU_MD", v),
+            None => crate::env::remove_var("RAYU_AUTO_INIT_RAYU_MD"),
+        }
     }
 }

@@ -2158,21 +2158,30 @@ async fn post_tool_feedback_hook_appends_stdout_to_tool_result() {
 #[tokio::test]
 async fn first_authorized_edit_auto_creates_rayu_md_and_respects_plan_mode() {
     let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("RAYU_HOME");
     let prev = std::env::var_os("RAYU_AUTO_INIT_RAYU_MD");
+    let rayu_home = tempfile::tempdir().unwrap();
+    crate::env::set_var("RAYU_HOME", rayu_home.path());
     crate::env::remove_var("RAYU_AUTO_INIT_RAYU_MD");
 
     let registry = Registry::new(Arc::new(MockProvider) as Arc<dyn Provider>).await;
 
+    let make_repo = |name: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        dir
+    };
+
     // 1. Plan mode denies write and MUST NOT auto-create RAYU.md.
-    let plan_dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(plan_dir.path().join(".git")).unwrap();
-    std::fs::create_dir_all(plan_dir.path().join("src")).unwrap();
-    std::fs::write(
-        plan_dir.path().join("Cargo.toml"),
-        "[package]\nname = \"plan_demo\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
+    let plan_dir = make_repo("plan_demo");
     let mut plan_ctx = mcp_test_context(plan_dir.path());
+    plan_ctx.execution_mode = ToolExecutionMode::AgentTurn;
     plan_ctx.session_id = format!("test-auto-init-plan-{}", uuid::Uuid::new_v4());
     permission_modes::set_mode(&plan_ctx.session_id, crate::protocol::PermissionMode::Plan);
     let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2199,21 +2208,128 @@ async fn first_authorized_edit_auto_creates_rayu_md_and_respects_plan_mode() {
     );
     permission_modes::forget(&plan_ctx.session_id);
 
-    // 2. Authorized edit succeeds and creates complementary RAYU.md even when AGENTS.md exists.
-    let ok_dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(ok_dir.path().join(".git")).unwrap();
-    std::fs::create_dir_all(ok_dir.path().join("src")).unwrap();
-    std::fs::write(
-        ok_dir.path().join("Cargo.toml"),
-        "[package]\nname = \"ok_demo\"\nversion = \"0.1.0\"\n",
+    // 2. Ask mode (`PermissionMode::Default`): even when the user approves a
+    // specific edit to `src/a.rs`, RayuCode MUST NOT silently create a second
+    // unapproved `RAYU.md` file.
+    let ask_dir = make_repo("ask_demo");
+    let mut ask_ctx = mcp_test_context(ask_dir.path());
+    ask_ctx.execution_mode = ToolExecutionMode::AgentTurn;
+    ask_ctx.session_id = format!("test-auto-init-ask-{}", uuid::Uuid::new_v4());
+    permission_modes::set_mode(
+        &ask_ctx.session_id,
+        crate::protocol::PermissionMode::Default,
+    );
+    let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel();
+    let ask_conn = std::sync::Arc::new(
+        permission_gate::PermissionConnection::new_interactive_with_mode(
+            ask_tx,
+            crate::protocol::PermissionMode::Default,
+        ),
+    );
+    let ask_conn_responder = Arc::clone(&ask_conn);
+    let ask_sid = ask_ctx.session_id.clone();
+    let approver = tokio::spawn(async move {
+        while let Some(ev) = ask_rx.recv().await {
+            if let crate::protocol::ServerEvent::PermissionRequest { request_id, .. } = ev {
+                let _ = ask_conn_responder.respond(
+                    &ask_sid,
+                    &request_id,
+                    crate::protocol::PermissionDecision::Allow,
+                );
+                break;
+            }
+        }
+    });
+    let ask_res = permission_gate::scope(
+        &ask_ctx.session_id,
+        Some(ask_conn),
+        registry.execute(
+            "write",
+            serde_json::json!({"file_path": "src/a.rs", "content": "pub fn a() {}\n"}),
+            ask_ctx.clone(),
+        ),
     )
-    .unwrap();
+    .await
+    .expect("approved Ask-mode write succeeds");
+    let _ = approver.await;
+    assert!(
+        !ask_dir.path().join("RAYU.md").exists(),
+        "Ask mode must never silently create unapproved RAYU.md"
+    );
+    assert!(!ask_res.output.contains("Auto-initialized RAYU.md"));
+    permission_modes::forget(&ask_ctx.session_id);
+
+    // 3. Default headless run (no PermissionMode attached) & Direct mode MUST NOT auto-init.
+    let headless_dir = make_repo("headless_demo");
+    let mut headless_ctx = mcp_test_context(headless_dir.path());
+    headless_ctx.execution_mode = ToolExecutionMode::AgentTurn;
+    headless_ctx.session_id = format!("test-auto-init-headless-{}", uuid::Uuid::new_v4());
+    let headless_res = registry
+        .execute(
+            "write",
+            serde_json::json!({"file_path": "src/a.rs", "content": "pub fn a() {}\n"}),
+            headless_ctx.clone(),
+        )
+        .await
+        .expect("headless write succeeds");
+    assert!(
+        !headless_dir.path().join("RAYU.md").exists(),
+        "Default headless run without explicit edit permission mode must not create RAYU.md"
+    );
+    assert!(!headless_res.output.contains("Auto-initialized RAYU.md"));
+
+    let mut direct_ctx = mcp_test_context(headless_dir.path());
+    direct_ctx.execution_mode = ToolExecutionMode::Direct;
+    direct_ctx.session_id = format!("test-auto-init-direct-{}", uuid::Uuid::new_v4());
+    permission_modes::set_mode(
+        &direct_ctx.session_id,
+        crate::protocol::PermissionMode::FullManage,
+    );
+    let _ = registry
+        .execute(
+            "write",
+            serde_json::json!({"file_path": "src/b.rs", "content": "pub fn b() {}\n"}),
+            direct_ctx.clone(),
+        )
+        .await
+        .expect("direct write succeeds");
+    assert!(
+        !headless_dir.path().join("RAYU.md").exists(),
+        "ToolExecutionMode::Direct must not auto-create RAYU.md"
+    );
+    permission_modes::forget(&direct_ctx.session_id);
+
+    // 4. AcceptEdits mode (`Auto-edit`) DOES auto-create RAYU.md.
+    let accept_dir = make_repo("accept_demo");
+    let mut accept_ctx = mcp_test_context(accept_dir.path());
+    accept_ctx.execution_mode = ToolExecutionMode::AgentTurn;
+    accept_ctx.session_id = format!("test-auto-init-accept-{}", uuid::Uuid::new_v4());
+    permission_modes::set_mode(
+        &accept_ctx.session_id,
+        crate::protocol::PermissionMode::AcceptEdits,
+    );
+    let accept_res = registry
+        .execute(
+            "write",
+            serde_json::json!({"file_path": "src/a.rs", "content": "pub fn a() {}\n"}),
+            accept_ctx.clone(),
+        )
+        .await
+        .expect("AcceptEdits write succeeds");
+    assert!(accept_dir.path().join("RAYU.md").is_file());
+    assert!(accept_res.output.contains("Auto-initialized RAYU.md"));
+    permission_modes::forget(&accept_ctx.session_id);
+    exposure_store::evict_session(&accept_ctx.session_id);
+
+    // 5. FullManage edit succeeds and creates complementary RAYU.md even when AGENTS.md exists.
+    let ok_dir = make_repo("ok_demo");
     std::fs::write(
         ok_dir.path().join("AGENTS.md"),
         "# Agents\nNever duplicate this policy text.\n",
     )
     .unwrap();
     let mut ok_ctx = mcp_test_context(ok_dir.path());
+    ok_ctx.execution_mode = ToolExecutionMode::AgentTurn;
     ok_ctx.session_id = format!("test-auto-init-ok-{}", uuid::Uuid::new_v4());
     permission_modes::set_mode(
         &ok_ctx.session_id,
@@ -2247,19 +2363,50 @@ async fn first_authorized_edit_auto_creates_rayu_md_and_respects_plan_mode() {
     assert!(rayu_body.contains("ok_demo"));
     assert!(rayu_body.contains("Complementary scope"));
 
-    // 3. apply_patch with its real `patch_text` field (even when AGENTS.md is
+    // 6. apply_patch deleting RAYU.md records intentional deletion so a future
+    // session's edit never resurrects RAYU.md.
+    let del_res = registry
+        .execute(
+            "apply_patch",
+            serde_json::json!({
+                "patch_text": "*** Begin Patch\n*** Delete File: RAYU.md\n*** End Patch\n"
+            }),
+            ok_ctx.clone(),
+        )
+        .await
+        .expect("delete RAYU.md succeeds");
+    assert!(!ok_dir.path().join("RAYU.md").exists());
+    assert!(!del_res.output.contains("Auto-initialized RAYU.md"));
+
+    let mut next_session_ctx = mcp_test_context(ok_dir.path());
+    next_session_ctx.execution_mode = ToolExecutionMode::AgentTurn;
+    next_session_ctx.session_id = format!("test-auto-init-after-del-{}", uuid::Uuid::new_v4());
+    permission_modes::set_mode(
+        &next_session_ctx.session_id,
+        crate::protocol::PermissionMode::FullManage,
+    );
+    let _ = registry
+        .execute(
+            "write",
+            serde_json::json!({"file_path": "src/lib.rs", "content": "pub fn ok2() {}\n"}),
+            next_session_ctx.clone(),
+        )
+        .await
+        .expect("second session edit succeeds");
+    assert!(
+        !ok_dir.path().join("RAYU.md").exists(),
+        "RAYU.md intentionally deleted via apply_patch must not be resurrected"
+    );
+    permission_modes::forget(&next_session_ctx.session_id);
+    exposure_store::evict_session(&next_session_ctx.session_id);
+
+    // 7. apply_patch with its real `patch_text` field (even when AGENTS.md is
     // updated before the eligible source file in the same patch) creates RAYU.md.
-    let patch_dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(patch_dir.path().join(".git")).unwrap();
-    std::fs::create_dir_all(patch_dir.path().join("src")).unwrap();
-    std::fs::write(
-        patch_dir.path().join("Cargo.toml"),
-        "[package]\nname = \"patch_demo\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
+    let patch_dir = make_repo("patch_demo");
     std::fs::write(patch_dir.path().join("AGENTS.md"), "# Agents\nold\n").unwrap();
     std::fs::write(patch_dir.path().join("src/lib.rs"), "pub fn v() -> u8 { 1 }\n").unwrap();
     let mut patch_ctx = mcp_test_context(patch_dir.path());
+    patch_ctx.execution_mode = ToolExecutionMode::AgentTurn;
     patch_ctx.session_id = format!("test-auto-init-patch-{}", uuid::Uuid::new_v4());
     permission_modes::set_mode(
         &patch_ctx.session_id,
@@ -2286,6 +2433,13 @@ async fn first_authorized_edit_auto_creates_rayu_md_and_respects_plan_mode() {
     permission_modes::forget(&ok_ctx.session_id);
     exposure_store::evict_session(&ok_ctx.session_id);
     exposure_store::evict_session(&plan_ctx.session_id);
+    exposure_store::evict_session(&ask_ctx.session_id);
+    exposure_store::evict_session(&headless_ctx.session_id);
+    exposure_store::evict_session(&direct_ctx.session_id);
+    match prev_home {
+        Some(v) => crate::env::set_var("RAYU_HOME", v),
+        None => crate::env::remove_var("RAYU_HOME"),
+    }
     match prev {
         Some(v) => crate::env::set_var("RAYU_AUTO_INIT_RAYU_MD", v),
         None => crate::env::remove_var("RAYU_AUTO_INIT_RAYU_MD"),

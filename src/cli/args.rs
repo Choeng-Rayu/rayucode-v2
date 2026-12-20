@@ -314,6 +314,12 @@ pub(crate) enum Command {
         #[arg(long, conflicts_with = "json")]
         ndjson: bool,
 
+        /// Optional explicit permission mode for this run
+        /// (`ask`/`default`, `accept_edits`, `plan`, `full_manage`, `orchestrator`).
+        /// Omit for standard headless mode (never auto-creates `RAYU.md`).
+        #[arg(long, value_name = "MODE")]
+        permission_mode: Option<String>,
+
         /// The message to send
         message: String,
     },

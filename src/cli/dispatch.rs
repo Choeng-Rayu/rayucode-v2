@@ -475,6 +475,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             message,
             json,
             ndjson,
+            permission_mode,
         }) => {
             // Headless `rayu run` defaults to the focused `coding` tool profile
             // unless the caller or config explicitly chose another profile/list.
@@ -520,6 +521,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 &message,
                 json,
                 ndjson,
+                permission_mode.as_deref(),
             )
             .await?;
         }

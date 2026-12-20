@@ -1206,27 +1206,106 @@ impl Registry {
         paths
     }
 
+    /// Extract deleted paths from `apply_patch` (`*** Delete File:`) or
+    /// unified `patch` (`--- a/<p>` followed by `+++ /dev/null`) so intentional
+    /// deletion of `RAYU.md` is tracked and never resurrected on later edits.
+    fn extract_deleted_paths_for_auto_init(
+        resolved_name: &str,
+        input: &Value,
+    ) -> Vec<std::path::PathBuf> {
+        let mut deleted = Vec::new();
+        if !matches!(resolved_name, "apply_patch" | "patch") {
+            return deleted;
+        }
+        for key in ["patch_text", "patch"] {
+            if let Some(patch_text) = input.get(key).and_then(Value::as_str) {
+                let mut prev_old_path: Option<String> = None;
+                for line in patch_text.lines() {
+                    let trimmed = line.trim();
+                    if let Some(path) = trimmed.strip_prefix("*** Delete File: ")
+                        && !path.trim().is_empty()
+                    {
+                        deleted.push(std::path::PathBuf::from(path.trim()));
+                        prev_old_path = None;
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("--- ") {
+                        let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                        let candidate = raw.strip_prefix("a/").unwrap_or(raw);
+                        prev_old_path = (!candidate.is_empty() && candidate != "/dev/null")
+                            .then(|| candidate.to_string());
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("+++ ") {
+                        let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                        if raw == "/dev/null"
+                            && let Some(old) = prev_old_path.take()
+                        {
+                            deleted.push(std::path::PathBuf::from(old));
+                        } else {
+                            prev_old_path = None;
+                        }
+                    }
+                }
+            }
+        }
+        deleted
+    }
+
     /// Auto-create a complementary `RAYU.md` on the first eligible authorized
     /// workspace source edit when no Rayu instruction file exists yet.
+    ///
+    /// Strictly gated to interactive/standing edit-authorized agent turns:
+    /// - Skips `ToolExecutionMode::Direct` (non-turn / internal tool calls).
+    /// - Skips `PermissionMode::Default` (Ask mode — never silently creates an
+    ///   unapproved second file), `Plan`, `Orchestrator`, AND `None` (default
+    ///   headless `rayu run` without an explicit edit-granting mode).
+    /// - Skips swarm workers and Telegram remote sessions.
+    /// - Detects in-session deletions of `RAYU.md` / `.rayu/RAYU.md` /
+    ///   `RAYU.local.md` and suppresses auto-resurrection.
     fn maybe_auto_init_rayu_md_after_edit(
         resolved_name: &str,
         input: &Value,
         ctx: &ToolContext,
         output: &mut ToolOutput,
     ) {
-        if !crate::project_init::auto_init_rayu_md_enabled() {
-            return;
-        }
         if permission_gate::classify_tool(resolved_name) != permission_gate::ToolPermissionClass::Edit
         {
             return;
         }
-        if matches!(
-            permission_modes::effective_mode(&ctx.session_id)
-                .or_else(|| permission_gate::current_mode(&ctx.session_id)),
+        let Some(project_root) = ctx.working_dir.as_deref() else {
+            return;
+        };
+
+        // Always record intentional deletion of any root Rayu instruction file
+        // regardless of mode/opt-in so a later edit never resurrects it.
+        let deleted_rayu = Self::extract_deleted_paths_for_auto_init(resolved_name, input)
+            .into_iter()
+            .map(|p| ctx.resolve_path(&p))
+            .any(|resolved| {
+                crate::project_init::is_root_rayu_instruction_path(project_root, &resolved)
+            });
+        if deleted_rayu {
+            crate::project_init::mark_rayu_md_intentionally_deleted(project_root);
+            return;
+        }
+
+        if !crate::project_init::auto_init_rayu_md_enabled() {
+            return;
+        }
+        if ctx.execution_mode != ToolExecutionMode::AgentTurn {
+            return;
+        }
+        // Strict allowlist: only standing edit-authorized modes (`AcceptEdits`
+        // or `FullManage`) may silently create a complementary `RAYU.md`.
+        // Ask (`Default`), `Plan`, `Orchestrator`, and `None` (headless) skip.
+        let active_mode = permission_modes::effective_mode(&ctx.session_id)
+            .or_else(|| permission_gate::current_mode(&ctx.session_id));
+        if !matches!(
+            active_mode,
             Some(
-                crate::protocol::PermissionMode::Plan
-                    | crate::protocol::PermissionMode::Orchestrator
+                crate::protocol::PermissionMode::AcceptEdits
+                    | crate::protocol::PermissionMode::FullManage
             )
         ) {
             return;
@@ -1236,9 +1315,6 @@ impl Registry {
         {
             return;
         }
-        let Some(project_root) = ctx.working_dir.as_deref() else {
-            return;
-        };
         // Check eligibility across ALL edited paths BEFORE consuming the
         // one-shot per-session claim so an earlier or sibling edit to
         // `AGENTS.md` never masks an eligible source edit.

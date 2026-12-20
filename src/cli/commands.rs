@@ -2628,6 +2628,25 @@ Re-run with `--force` if you really want to stop the server.";
     Ok(())
 }
 
+fn parse_cli_permission_mode(raw: &str) -> Result<crate::protocol::PermissionMode> {
+    let key: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect();
+    match key.as_str() {
+        "default" | "ask" => Ok(crate::protocol::PermissionMode::Default),
+        "acceptedits" | "autoedit" => Ok(crate::protocol::PermissionMode::AcceptEdits),
+        "plan" | "readonly" => Ok(crate::protocol::PermissionMode::Plan),
+        "fullmanage" | "fullaccess" | "auto" => Ok(crate::protocol::PermissionMode::FullManage),
+        "orchestrator" => Ok(crate::protocol::PermissionMode::Orchestrator),
+        other => anyhow::bail!(
+            "Unknown --permission-mode '{raw}' (normalized '{other}'). Supported: ask, accept_edits, plan, full_manage, orchestrator"
+        ),
+    }
+}
+
 pub async fn run_single_message_command(
     choice: &super::provider_init::ProviderChoice,
     model: Option<&str>,
@@ -2635,7 +2654,9 @@ pub async fn run_single_message_command(
     message: &str,
     emit_json: bool,
     emit_ndjson: bool,
+    permission_mode: Option<&str>,
 ) -> Result<()> {
+    let explicit_mode = permission_mode.map(parse_cli_permission_mode).transpose()?;
     super::startup::require_cli_auth_gate()?;
     let provider =
         super::provider_init::init_provider_for_run(choice, model, emit_json || emit_ndjson)
@@ -2675,7 +2696,21 @@ pub async fn run_single_message_command(
         agent.mark_closed();
         return Err(error);
     }
-    run_single_message_with_agent(&mut agent, provider, message, emit_json, emit_ndjson).await
+    if let Some(mode) = explicit_mode {
+        let session_id = agent.session_id().to_string();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn = std::sync::Arc::new(
+            crate::tool::permission_gate::PermissionConnection::new_headless_with_mode(tx, mode),
+        );
+        crate::tool::permission_gate::scope(
+            &session_id,
+            Some(conn),
+            run_single_message_with_agent(&mut agent, provider, message, emit_json, emit_ndjson),
+        )
+        .await
+    } else {
+        run_single_message_with_agent(&mut agent, provider, message, emit_json, emit_ndjson).await
+    }
 }
 
 /// Provider id for `rayu run --json`/`--ndjson` output (#804).
