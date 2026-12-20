@@ -612,6 +612,10 @@ fn redraw_interval_focused_policy(
         return REDRAW_REMOTE_STARTUP;
     }
 
+    if state.telegram_pairing_active() {
+        return REDRAW_IDLE;
+    }
+
     if deep_idle {
         REDRAW_DEEP_IDLE
     } else {

@@ -407,7 +407,12 @@ impl Transport {
         let retry_header = header_retry_after(&response);
         let parsed = match Self::read_json::<ErrorBody>(response).await {
             Ok(body) => Some(body),
-            Err(_) => None,
+            Err(error) => {
+                crate::logging::debug(&format!(
+                    "Could not decode Telegram error response (HTTP {status}): {error}"
+                ));
+                None
+            }
         };
         let retry_after = retry_header.or_else(|| {
             parsed.as_ref().and_then(|body| {

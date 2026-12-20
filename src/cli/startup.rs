@@ -80,6 +80,9 @@ pub async fn run() -> Result<()> {
         if let Some(socket) = args.socket.as_deref() {
             server::set_socket_path(socket);
         }
+        if matches!(args.command, Some(Command::Telegram { .. })) {
+            logging::init();
+        }
         return dispatch::run_main(args).await;
     }
     startup_profile::init();

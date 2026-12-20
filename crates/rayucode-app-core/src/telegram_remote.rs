@@ -308,7 +308,7 @@ impl Link {
                 .is_some_and(|until| until < chrono::Utc::now().timestamp())
     }
 
-    pub(crate) fn active_account(&self) -> bool {
+    pub fn active_account(&self) -> bool {
         match &self.mode {
             Mode::Hosted {
                 account,

@@ -1594,10 +1594,7 @@ async fn telegram(
             .await?;
             super::telegram_bridge::set_last_error(None);
             super::telegram_bridge::notify_bridge();
-            let auth_path = match crate::telegram_remote::settings_path() {
-                Ok(path) => Some(path.display().to_string()),
-                Err(_) => None,
-            };
+            let auth_path = telegram_auth_path_string();
             match outcome {
                 crate::telegram_remote::HostedPairingOutcome::AlreadyLinked(link) => {
                     let data = json!({
@@ -1760,6 +1757,18 @@ async fn telegram(
     }
 }
 
+fn telegram_auth_path_string() -> Option<String> {
+    match crate::telegram_remote::settings_path() {
+        Ok(path) => Some(path.display().to_string()),
+        Err(error) => {
+            crate::logging::debug(&format!(
+                "Could not resolve Telegram settings path: {error}"
+            ));
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TelegramStatusSync {
     Auto,
@@ -1847,10 +1856,7 @@ async fn build_telegram_status(
         let bridge_running = super::telegram_bridge::is_polling_active_or_spawned();
         let bridge_last_error = super::telegram_bridge::last_error();
         let last_error = sync_error.or(bridge_last_error);
-        let auth_path = match crate::telegram_remote::settings_path() {
-            Ok(path) => Some(path.display().to_string()),
-            Err(_) => None,
-        };
+        let auth_path = telegram_auth_path_string();
         let data = match link {
             Some(link) => {
                 let mode = match link.mode {
