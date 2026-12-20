@@ -97,6 +97,7 @@ fn classify_exact(name: &str) -> Option<ToolPermissionClass> {
         // in Ask mode and hide read-only batches in Plan/Orchestrator.
         | "batch"
         | "codemode"
+        | "tool_search"
         // Manages the agent's own background tasks; spawning them still
         // requires the gated `bash` tool.
         | "bg" => Some(ToolPermissionClass::Coordinate),

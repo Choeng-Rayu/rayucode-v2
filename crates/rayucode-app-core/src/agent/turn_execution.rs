@@ -599,17 +599,13 @@ impl Agent {
             self.registry.register_selfdev_tools().await;
         }
 
-        // Provider-native deferred MCP loading: MCP definitions live outside
-        // the cached prefix, so the eager snapshot never changes when servers
-        // connect, reconnect, or register late. Refresh the deferred subset
-        // every turn instead of unlocking.
-        let native = self.native_deferred_mcp();
+        // Provider-native deferred loading keeps deferred definitions outside
+        // the cached prefix and refreshes them every turn without unlocking.
+        let native = self.native_deferred_mcp()
+            || (self.deferred_builtins && self.provider.supports_deferred_tools());
         if self.locked_tools.is_some() && self.locked_tools_native_deferred != native {
-            // The active provider's deferred-loading capability changed (model
-            // or provider switch). The prefix changes with the provider anyway,
-            // so rebuilding costs nothing extra and keeps MCP usable.
             logging::info(&format!(
-                "Rebuilding tool snapshot: native deferred MCP loading {} after provider change",
+                "Rebuilding tool snapshot: native deferred loading {} after provider change",
                 if native { "enabled" } else { "disabled" }
             ));
             self.locked_tools = None;
@@ -747,6 +743,13 @@ impl Agent {
             .await;
         if apply_mcp_exposure {
             self.apply_mcp_tool_exposure(&mut tools, sdk.as_ref());
+            crate::tool::deferred_builtins::apply_deferred_builtin_exposure(
+                &mut tools,
+                self.deferred_builtins,
+                self.provider.supports_deferred_tools(),
+                self.allowed_tools.as_ref(),
+                sdk.as_ref(),
+            );
         }
         tools
     }
@@ -762,8 +765,6 @@ impl Agent {
                 && sdk.is_none_or(|config| !config.custom.iter().any(|tool| tool.name == name))
         };
         if self.native_deferred_mcp() {
-            // Keep the unified MCP tool eager for discovery and management.
-            // Search results load matching server definitions via references.
             for tool in tools.iter_mut() {
                 if is_mcp_proxy(&tool.name) {
                     tool.defer_loading = true;
@@ -771,12 +772,7 @@ impl Agent {
             }
             return;
         }
-        // Only explicit `eager` puts per-server definitions in the cached
-        // prefix. `auto` used to switch on a token threshold, but any MCP
-        // change (late connect, `mcp connect`, crossing the threshold) then
-        // rewrote the tool list and busted the whole prompt cache. On
-        // providers without native deferred loading, `auto` therefore always
-        // uses the fixed `mcp` search/call surface for live discovery.
+        // Only explicit `eager` puts per-server definitions in the cached prefix.
         let deferred = !matches!(self.mcp_tools_mode, crate::config::McpToolsMode::Eager);
 
         if deferred {

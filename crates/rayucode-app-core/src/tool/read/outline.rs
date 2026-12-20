@@ -321,10 +321,8 @@ fn extract_python_symbol(trimmed: &str) -> Option<String> {
         ("async def", after)
     } else if let Some(after) = trimmed.strip_prefix("def ") {
         ("def", after)
-    } else if let Some(after) = trimmed.strip_prefix("class ") {
-        ("class", after)
     } else {
-        return None;
+        ("class", trimmed.strip_prefix("class ")?)
     };
     let ident = take_ident(after)?;
     Some(clip_label(&format!("{kw} {ident}")))

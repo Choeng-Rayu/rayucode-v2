@@ -19,6 +19,7 @@ mod computer;
 mod config_edit_notice;
 mod conversation_search;
 mod debug_socket;
+pub(crate) mod deferred_builtins;
 mod desktop_selfdev;
 mod discover;
 mod discover_secrets;
@@ -743,6 +744,11 @@ impl Registry {
             &mut tools_map,
             "batch",
             batch::BatchTool::new(registry.downgrade()),
+        );
+        Self::insert_tool(
+            &mut tools_map,
+            deferred_builtins::TOOL_SEARCH_NAME,
+            deferred_builtins::ToolSearchTool::new(registry.downgrade()),
         );
         Self::insert_tool(
             &mut tools_map,

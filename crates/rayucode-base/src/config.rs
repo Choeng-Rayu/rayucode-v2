@@ -981,19 +981,17 @@ pub struct ToolConfig {
     pub disable_base_tools: bool,
     /// MCP tool exposure mode: auto (default), eager, or deferred.
     pub mcp_tools: McpToolsMode,
-    /// Ignored. `auto` used to switch MCP exposure at this token estimate,
-    /// which changed the cached tool list mid-session. Kept so existing
-    /// configs and the env override still parse.
+    /// Ignored legacy threshold kept for config/env parsing compatibility.
     #[serde(
         alias = "mcp_tools_threshold",
         alias = "mcp_tools_auto_threshold",
         alias = "mcp_tools_auto_threshold_tokens"
     )]
     pub mcp_tools_token_threshold: usize,
-    /// Codemode: expose a `codemode` tool that runs model-written
-    /// JavaScript in an embedded QuickJS sandbox able to call every other
-    /// tool (including MCP tools). Enabled by default.
+    /// Expose `codemode` JS sandbox tool (enabled by default).
     pub codemode: bool,
+    /// Defer specialized built-in tool schemas behind `tool_search`.
+    pub deferred_builtins: bool,
 }
 
 impl Default for ToolConfig {
@@ -1008,6 +1006,7 @@ impl Default for ToolConfig {
             mcp_tools: McpToolsMode::Auto,
             mcp_tools_token_threshold: 8_000,
             codemode: true,
+            deferred_builtins: false,
         }
     }
 }

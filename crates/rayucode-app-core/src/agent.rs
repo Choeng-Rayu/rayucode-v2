@@ -118,6 +118,8 @@ pub struct Agent {
     _tool_policy_registration: crate::tool::SessionToolPolicyRegistration,
     /// MCP top-level definition exposure policy captured when the session starts.
     mcp_tools_mode: crate::config::McpToolsMode,
+    /// Whether specialized built-in tool schemas are deferred behind `tool_search`.
+    deferred_builtins: bool,
     /// Provider-specific session ID for conversation resume (e.g., Claude Code CLI session)
     provider_session_id: Option<String>,
     /// Last upstream provider (OpenRouter) observed for this session
@@ -329,6 +331,7 @@ impl Agent {
             disabled_tools,
             _tool_policy_registration: tool_policy_registration,
             mcp_tools_mode: tool_config.mcp_tools,
+            deferred_builtins: tool_config.deferred_builtins,
             provider_session_id: None,
             last_upstream_provider: None,
             last_connection_type: None,
