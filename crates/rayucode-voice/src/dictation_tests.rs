@@ -90,6 +90,19 @@ fn parse_ppid_from_proc_status() {
     assert_eq!(parse_ppid(status), Some(1234));
 }
 
+#[cfg(windows)]
+#[test]
+fn type_output_is_rejected_clearly_on_windows_before_typing() {
+    let error = super::ensure_type_supported().unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("not supported on Windows"));
+    assert!(message.contains("rayu dictate"));
+    assert!(message.contains("--type"));
+
+    let error = super::type_text("hello").unwrap_err();
+    assert!(error.to_string().contains("not supported on Windows"));
+}
+
 #[tokio::test]
 async fn run_command_trims_trailing_newlines() {
     let text = run_command("printf 'hello from test\\n'", 5)

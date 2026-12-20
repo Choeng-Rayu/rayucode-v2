@@ -179,16 +179,21 @@ pub fn launch_instance(options: &LaunchOptions) -> Result<LaunchedInstance> {
     let ephemeral = options.rayu_home.is_none();
     let rayu_home = match &options.rayu_home {
         Some(path) => {
+            let existed = fs::symlink_metadata(path).is_ok();
             fs::create_dir_all(path).map_err(launch_io)?;
+            prepare_instance_root(path, existed)?;
             path.clone()
         }
-        None => tempfile::Builder::new()
-            .prefix("rayucode-sdk-instance-")
-            .tempdir()
-            .map_err(launch_io)?
-            .keep(),
+        None => {
+            let home = tempfile::Builder::new()
+                .prefix("rayucode-sdk-instance-")
+                .tempdir()
+                .map_err(launch_io)?
+                .keep();
+            prepare_instance_root(&home, false)?;
+            home
+        }
     };
-    set_owner_only_dir(&rayu_home)?;
 
     let runtime_dir = rayu_home.join("run");
     fs::create_dir_all(&runtime_dir).map_err(launch_io)?;
@@ -848,14 +853,57 @@ fn set_owner_only_file(path: &Path) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(launch_io)
 }
 
-#[cfg(not(unix))]
-fn set_owner_only_dir(_path: &Path) -> Result<()> {
-    // Windows access is controlled by inherited ACLs. std does not expose an
-    // owner-only ACL operation, and marking a path read-only is not equivalent.
+#[cfg(windows)]
+fn set_owner_only_dir(path: &Path) -> Result<()> {
+    reject_reparse_point(path)?;
+    rayucode_core::fs::set_directory_permissions_owner_only(path).map_err(launch_io)
+}
+
+#[cfg(windows)]
+fn prepare_instance_root(path: &Path, existed: bool) -> Result<()> {
+    // A caller-provided persistent home may be a user directory with its own
+    // ACL. Harden only directories this SDK created.
+    if existed {
+        reject_reparse_point(path)
+    } else {
+        set_owner_only_dir(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn prepare_instance_root(path: &Path, _existed: bool) -> Result<()> {
+    set_owner_only_dir(path)
+}
+
+#[cfg(windows)]
+fn set_owner_only_file(path: &Path) -> Result<()> {
+    reject_reparse_point(path)?;
+    rayucode_core::fs::set_permissions_owner_only(path).map_err(launch_io)
+}
+
+#[cfg(windows)]
+fn reject_reparse_point(path: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let metadata = fs::symlink_metadata(path).map_err(launch_io)?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(launch_io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to change the ACL of a reparse point: {}",
+                path.display()
+            ),
+        )));
+    }
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
+fn set_owner_only_dir(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn set_owner_only_file(_path: &Path) -> Result<()> {
     Ok(())
 }
@@ -1243,5 +1291,161 @@ mod tests {
             daemon.is_running(),
             "failed launch stopped a daemon it did not start"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_acl_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    fn powershell(script: &str) {
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    r#"
+$ErrorActionPreference='Stop'
+function Assert-PrivateAcl($Acl, [string]$ExpectedSid, [string]$Context) {{
+    $raw=[Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(),0)
+    if($null -eq $raw.DiscretionaryAcl -or $raw.DiscretionaryAcl.Count -eq 0) {{throw "$Context has null or empty DACL"}}
+    $rules=@($Acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    if($rules.Count -eq 0) {{throw "$Context has no access rules"}}
+    [int64]$effective=0
+    foreach($rule in $rules) {{
+        if($rule.IdentityReference.Value -ne $ExpectedSid) {{throw "$Context grants another SID"}}
+        if($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {{throw "$Context has non-Allow ACE"}}
+        if(($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0) {{
+            $effective=$effective -bor [int64]$rule.FileSystemRights
+        }}
+    }}
+    [int64]$full=[Security.AccessControl.FileSystemRights]::FullControl
+    if(($effective -band $full) -ne $full -and ($effective -band 0x10000000) -eq 0) {{throw "$Context lacks effective FullControl"}}
+}}
+{script}
+"#
+                ),
+            ])
+            .env_remove("PSModulePath")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run Windows ACL assertions");
+        assert!(
+            output.status.success(),
+            "ACL assertion failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    fn ps_path(path: &Path) -> String {
+        path.display().to_string().replace('\'', "''")
+    }
+
+    #[test]
+    fn sdk_owner_only_helpers_harden_targets_only_and_refuse_reparse_points() {
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let root = sandbox.path().join("private");
+        fs::create_dir(&root).unwrap();
+        powershell(&format!(
+            r#"
+$r='{}'
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$a=Get-Acl -LiteralPath $r
+$a.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$sid)(A;OICI;FR;;;WD)")
+Set-Acl -LiteralPath $r -AclObject $a
+[IO.File]::WriteAllText((Join-Path $r 'existing.txt'),'not a secret')
+if(-not (Get-Acl (Join-Path $r 'existing.txt')).Sddl.Contains(';;;WD)')) {{throw 'fixture did not inherit Everyone read'}}
+"#,
+            ps_path(&root)
+        ));
+
+        set_owner_only_dir(&root).unwrap();
+        powershell(&format!(
+            r#"
+$r='{}'
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$a=Get-Acl -LiteralPath $r
+if(-not $a.AreAccessRulesProtected) {{throw 'directory DACL not protected'}}
+Assert-PrivateAcl $a $sid 'directory'
+if(-not (Get-Acl (Join-Path $r 'existing.txt')).Sddl.Contains(';;;WD)')) {{throw 'hardening changed unrelated existing child access'}}
+[IO.File]::WriteAllText((Join-Path $r 'future.txt'),'new secret fixture')
+Assert-PrivateAcl (Get-Acl (Join-Path $r 'future.txt')) $sid 'future child'
+"#,
+            ps_path(&root)
+        ));
+
+        let copied_config = root.join("config.toml");
+        fs::write(&copied_config, "model = 'test'").unwrap();
+        set_owner_only_file(&copied_config).unwrap();
+        powershell(&format!(
+            r#"
+$p='{}'
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$a=Get-Acl -LiteralPath $p
+if(-not $a.AreAccessRulesProtected) {{throw 'secret file DACL not protected'}}
+Assert-PrivateAcl $a $sid 'secret file'
+"#,
+            ps_path(&copied_config)
+        ));
+
+        assert!(set_owner_only_file(&sandbox.path().join("missing.txt")).is_err());
+        assert!(set_owner_only_dir(&sandbox.path().join("missing-dir")).is_err());
+
+        let existing_root = sandbox.path().join("caller-root");
+        fs::create_dir(&existing_root).unwrap();
+        powershell(&format!(
+            r#"
+$r='{}'
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$a=Get-Acl -LiteralPath $r
+$a.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$sid)(A;OICI;FR;;;WD)")
+Set-Acl -LiteralPath $r -AclObject $a
+"#,
+            ps_path(&existing_root)
+        ));
+        prepare_instance_root(&existing_root, true).unwrap();
+        powershell(&format!(
+            r#"
+$r='{}'
+if(-not (Get-Acl -LiteralPath $r).Sddl.Contains(';;;WD)')) {{throw 'caller-provided root ACL was replaced'}}
+"#,
+            ps_path(&existing_root)
+        ));
+
+        let target = sandbox.path().join("junction-target");
+        let link = sandbox.path().join("junction-link");
+        fs::create_dir(&target).unwrap();
+        powershell(&format!(
+            r#"
+$r='{}'
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$a=Get-Acl -LiteralPath $r
+$a.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$sid)(A;OICI;FR;;;WD)")
+Set-Acl -LiteralPath $r -AclObject $a
+New-Item -ItemType Junction -Path '{}' -Target $r | Out-Null
+"#,
+            ps_path(&target),
+            ps_path(&link)
+        ));
+
+        assert!(
+            set_owner_only_dir(&link).is_err(),
+            "reparse point must be refused"
+        );
+        assert!(
+            prepare_instance_root(&link, true).is_err(),
+            "existing reparse point root must be refused"
+        );
+        powershell(&format!(
+            r#"
+$r='{}'
+if(-not (Get-Acl -LiteralPath $r).Sddl.Contains(';;;WD)')) {{throw 'reparse point hardening changed the target ACL'}}
+"#,
+            ps_path(&target)
+        ));
+        let _ = fs::remove_dir(&link);
     }
 }

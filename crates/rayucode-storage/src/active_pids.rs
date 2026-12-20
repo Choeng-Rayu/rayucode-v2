@@ -59,14 +59,27 @@ pub fn session_is_internal(session_id: &str) -> bool {
 /// Record that `session_id` is owned by process `pid`.
 pub fn register_active_pid(session_id: &str, pid: u32) {
     if let Some(dir) = active_pids_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(session_id), pid.to_string());
+        #[cfg(windows)]
+        {
+            let _ = write_marker_atomic(&dir, session_id, &pid.to_string());
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(session_id), pid.to_string());
+        }
     }
     register_active_product(session_id, pid);
 }
 
 /// Remove the active-PID record for `session_id`, if present.
 pub fn unregister_active_pid(session_id: &str) {
+    #[cfg(windows)]
+    {
+        if marker_is_owned_by_another_live_process(session_id) {
+            return;
+        }
+    }
     if let Some(dir) = active_pids_dir() {
         let _ = std::fs::remove_file(dir.join(session_id));
     }
@@ -91,29 +104,35 @@ pub fn active_products_dir() -> Option<PathBuf> {
     rayu_dir().ok().map(|d| d.join("active_products"))
 }
 
-fn write_active_product_atomic(dir: &std::path::Path, session_id: &str, content: &str) {
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
-        return;
-    };
+fn write_marker_atomic(
+    dir: &std::path::Path,
+    session_id: &str,
+    content: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let dir_meta = std::fs::symlink_metadata(dir)?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to write active-pids marker in a symlinked or non-directory path",
+        ));
     }
     let _ = rayucode_core::fs::set_directory_permissions_owner_only(dir);
     let target = dir.join(session_id);
     if let Ok(existing) = std::fs::symlink_metadata(&target)
         && existing.file_type().is_symlink()
     {
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to overwrite symlinked active-pids entry",
+        ));
     }
     let nonce: u64 = rand::random();
     let tmp = dir.join(format!(
         ".{session_id}.tmp.{}.{nonce:016x}",
         std::process::id()
     ));
-    let write_ok = (|| -> std::io::Result<()> {
+    let result = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -135,19 +154,20 @@ fn write_active_product_atomic(dir: &std::path::Path, session_id: &str, content:
             let _ = std::fs::remove_file(&tmp);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "refusing to overwrite symlinked active_products entry",
+                "refusing to overwrite symlinked active-pids entry",
             ));
         }
-        #[cfg(not(unix))]
-        {
-            let _ = std::fs::remove_file(&target);
-        }
-        std::fs::rename(&tmp, &target)?;
+        crate::rename_replace_with_retry(&tmp, &target)?;
         Ok(())
     })();
-    if write_ok.is_err() {
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    result
+}
+
+fn write_active_product_atomic(dir: &std::path::Path, session_id: &str, content: &str) {
+    let _ = write_marker_atomic(dir, session_id, content);
 }
 
 fn register_active_product(session_id: &str, pid: u32) {
@@ -230,11 +250,11 @@ fn read_active_product_record(
     {
         return None;
     }
-    let raw = std::fs::read_to_string(path).ok()?;
+    let (raw, modified) = read_marker_text(&path)?;
     let mut parts = raw.split_whitespace();
     let primary = rayucode_core::product::Product::parse(parts.next()?)?;
     let pid = parts.next()?.parse::<u32>().ok()?;
-    if !process_is_running(pid) {
+    if !process_record_is_live(pid, modified) {
         return None;
     }
     let mut products = vec![primary];
@@ -374,7 +394,36 @@ fn is_trusted_socket_path(socket_path: &std::path::Path) -> bool {
         }
         meta.file_type().is_socket()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        // Windows named pipes have no filesystem object, so trust is in the
+        // logical endpoint that derives the pipe name: a local absolute path,
+        // not a device namespace path (`\\.\pipe\...`), and not an existing
+        // symlink or regular file squatting on that path.
+        if !socket_path.is_absolute() {
+            return false;
+        }
+        let mut components = socket_path.components();
+        match components.next() {
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)) => {}
+            _ => return false,
+        }
+        if !components
+            .all(|component| matches!(component, Component::Normal(_) | Component::RootDir))
+        {
+            return false;
+        }
+        match std::fs::symlink_metadata(socket_path) {
+            Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         socket_path.exists()
     }
@@ -409,7 +458,15 @@ fn socket_accepts_connection(socket_path: &std::path::Path) -> bool {
     std::os::unix::net::UnixStream::connect(socket_path).is_ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn socket_accepts_connection(socket_path: &std::path::Path) -> bool {
+    // Probe the real named pipe derived from `socket_path` through the same
+    // transport the daemon listens on; a stale filesystem file or unrelated
+    // path must not look reachable.
+    rayucode_transport::is_socket_path(socket_path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn socket_accepts_connection(socket_path: &std::path::Path) -> bool {
     socket_path.exists()
 }
@@ -419,10 +476,11 @@ fn socket_accepts_connection(socket_path: &std::path::Path) -> bool {
 /// product exists and its canonical default socket accepts connections).
 pub fn product_socket_for(product: rayucode_core::product::Product) -> Option<PathBuf> {
     if let Some(dir) = product_sockets_dir()
-        && let Ok(raw) = std::fs::read_to_string(dir.join(format!("{}.json", product.as_str())))
+        && let record_path = dir.join(format!("{}.json", product.as_str()))
+        && let Some((raw, modified)) = read_marker_text(&record_path)
         && let Ok(record) = serde_json::from_str::<ProductSocketRecord>(&raw)
         && rayucode_core::product::Product::parse(&record.product) == Some(product)
-        && process_is_running(record.pid)
+        && process_record_is_live(record.pid, modified)
         && is_trusted_socket_path(&record.socket_path)
         && socket_accepts_connection(&record.socket_path)
     {
@@ -521,12 +579,7 @@ pub fn streaming_session_ids() -> Vec<String> {
     };
     entries
         .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            std::fs::read_to_string(entry.path())
-                .ok()
-                .and_then(|raw| raw.trim().parse::<u32>().ok())
-                .is_some_and(process_is_running)
-        })
+        .filter(|entry| pid_marker_owner_is_live(&entry.path()).is_some())
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .collect()
 }
@@ -585,8 +638,80 @@ pub fn active_session_ids() -> Vec<String> {
         .collect()
 }
 
+#[cfg(windows)]
+fn marker_is_owned_by_another_live_process(session_id: &str) -> bool {
+    active_pids_dir()
+        .map(|dir| dir.join(session_id))
+        .as_deref()
+        .and_then(pid_marker_owner_is_live)
+        .is_some_and(|pid| pid != std::process::id())
+        || active_products_dir()
+            .map(|dir| dir.join(session_id))
+            .as_deref()
+            .and_then(product_marker_owner_is_live)
+            .is_some_and(|pid| pid != std::process::id())
+}
+
+fn read_marker_text(path: &std::path::Path) -> Option<(String, Option<std::time::SystemTime>)> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let modified = file.metadata().ok().and_then(|meta| meta.modified().ok());
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).ok()?;
+    Some((raw, modified))
+}
+
+fn read_pid_marker(path: &std::path::Path) -> Option<(u32, Option<std::time::SystemTime>)> {
+    let (raw, modified) = read_marker_text(path)?;
+    let pid = raw.trim().parse::<u32>().ok()?;
+    Some((pid, modified))
+}
+
+fn pid_marker_owner_is_live(path: &std::path::Path) -> Option<u32> {
+    let (pid, modified) = read_pid_marker(path)?;
+    process_record_is_live(pid, modified).then_some(pid)
+}
+
+#[cfg(windows)]
+fn product_marker_owner_is_live(path: &std::path::Path) -> Option<u32> {
+    let (raw, modified) = read_marker_text(path)?;
+    let mut parts = raw.split_whitespace();
+    parts.next()?;
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    process_record_is_live(pid, modified).then_some(pid)
+}
+
+/// Whether a marker written for `pid` is still owned by a live process.
+///
+/// On Windows, when the marker's modified time is clearly older than the
+/// current process instance's creation time, the PID was reused after the
+/// original owner exited and the record is stale. A two-second safety margin
+/// accommodates coarse filesystem timestamps on FAT volumes. When the process
+/// cannot be inspected (access denied), the marker is kept conservatively.
+#[cfg(windows)]
+fn process_record_is_live(pid: u32, marker_modified: Option<std::time::SystemTime>) -> bool {
+    use rayucode_core::process::{ProcessLiveness, process_info};
+
+    const COARSE_TIMESTAMP_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+    let info = process_info(pid);
+    if !info.liveness.is_conservatively_running() {
+        return false;
+    }
+    if info.liveness == ProcessLiveness::Running
+        && let (Some(started), Some(modified)) = (info.start_time, marker_modified)
+        && modified
+            .checked_add(COARSE_TIMESTAMP_MARGIN)
+            .is_some_and(|modified| modified < started)
+    {
+        return false;
+    }
+    true
+}
+
 #[cfg(unix)]
-fn process_is_running(pid: u32) -> bool {
+fn process_record_is_live(pid: u32, _marker_modified: Option<std::time::SystemTime>) -> bool {
     if pid == 0 {
         return false;
     }
@@ -594,11 +719,8 @@ fn process_is_running(pid: u32) -> bool {
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
-fn process_is_running(pid: u32) -> bool {
-    // Best-effort fallback for platforms where this low-level storage crate does
-    // not have a process API. The active PID file is still useful, and stale
-    // entries are cleaned up by higher-level session lifecycle code.
+#[cfg(not(any(unix, windows)))]
+fn process_record_is_live(pid: u32, _marker_modified: Option<std::time::SystemTime>) -> bool {
     pid != 0
 }
 
@@ -652,23 +774,17 @@ pub fn session_presence() -> Vec<SessionPresence> {
     for entry in entries.filter_map(|entry| entry.ok()) {
         let path = entry.path();
         let session_id = entry.file_name().to_string_lossy().to_string();
-        let Some(pid) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u32>().ok())
-        else {
+        let Some((pid, modified)) = read_pid_marker(&path) else {
             continue;
         };
-        if !process_is_running(pid) {
+        if !process_record_is_live(pid, modified) {
             continue;
         }
 
         let marker_path = streaming_dir.as_ref().map(|dir| dir.join(&session_id));
-        let streaming = marker_path.as_ref().is_some_and(|marker| {
-            std::fs::read_to_string(marker)
-                .ok()
-                .and_then(|raw| raw.trim().parse::<u32>().ok())
-                .is_some_and(process_is_running)
-        });
+        let streaming = marker_path
+            .as_ref()
+            .is_some_and(|marker| pid_marker_owner_is_live(marker).is_some());
         let streaming_since = if streaming {
             marker_path
                 .as_ref()
@@ -727,6 +843,91 @@ mod tests {
     /// Serialize tests that mutate `RAYU_HOME`.
     fn lock_env() -> std::sync::MutexGuard<'static, ()> {
         crate::test_rayu_home_lock()
+    }
+
+    /// A real local listener for the current platform: a Unix domain socket on
+    /// Unix, or an owner-only named pipe on Windows.
+    struct TestListener {
+        #[cfg(unix)]
+        listener: Option<std::os::unix::net::UnixListener>,
+        #[cfg(windows)]
+        runtime: Option<tokio::runtime::Runtime>,
+        #[cfg(windows)]
+        listener: Option<rayucode_transport::Listener>,
+    }
+
+    impl TestListener {
+        fn bind(path: &std::path::Path) -> Self {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create socket dir");
+            }
+            #[cfg(unix)]
+            {
+                Self {
+                    listener: Some(
+                        std::os::unix::net::UnixListener::bind(path).expect("bind unix socket"),
+                    ),
+                }
+            }
+            #[cfg(windows)]
+            {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                let listener = runtime
+                    .block_on(async { rayucode_transport::Listener::bind(path) })
+                    .expect("bind named pipe");
+                Self {
+                    runtime: Some(runtime),
+                    listener: Some(listener),
+                }
+            }
+        }
+
+        fn close(&mut self) {
+            #[cfg(unix)]
+            {
+                self.listener.take();
+            }
+            #[cfg(windows)]
+            {
+                self.listener.take();
+                self.runtime.take();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn spawn_sleeping_child() -> std::process::Child {
+        use std::process::{Command, Stdio};
+        Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeping child")
+    }
+
+    #[cfg(unix)]
+    fn spawn_sleeping_child() -> std::process::Child {
+        use std::process::{Command, Stdio};
+        Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeping child")
+    }
+
+    fn spawn_exited_child() -> u32 {
+        let mut child = spawn_sleeping_child();
+        let pid = child.id();
+        let _ = child.kill();
+        let _ = child.wait();
+        pid
     }
 
     #[test]
@@ -1018,11 +1219,7 @@ mod tests {
         rayucode_core::env::set_var("RAYU_HOME", temp.path());
 
         let desktop_sock = temp.path().join("desktop with spaces").join("rayu.sock");
-        std::fs::create_dir_all(desktop_sock.parent().unwrap()).unwrap();
-        #[cfg(unix)]
-        let _listener = std::os::unix::net::UnixListener::bind(&desktop_sock).unwrap();
-        #[cfg(not(unix))]
-        std::fs::write(&desktop_sock, "").unwrap();
+        let mut listener = TestListener::bind(&desktop_sock);
 
         rayucode_core::env::set_var(RAYU_PRODUCT_ENV, "desktop");
         register_product_socket(&desktop_sock);
@@ -1042,47 +1239,149 @@ mod tests {
         unregister_product_socket(std::process::id());
         assert_eq!(product_socket_for(Product::Desktop), None);
 
-        // Regular files (non-sockets) are rejected on Unix.
-        #[cfg(unix)]
-        {
-            let fake_file = temp.path().join("fake.sock");
-            std::fs::write(&fake_file, "").unwrap();
-            register_product_socket(&fake_file);
-            assert_eq!(product_socket_for(Product::Desktop), None);
-            unregister_product_socket(std::process::id());
-        }
+        // A stale registry entry whose listener has gone away is not live.
+        listener.close();
+        register_product_socket(&desktop_sock);
+        assert_eq!(product_socket_for(Product::Desktop), None);
+        unregister_product_socket(std::process::id());
+
+        // A regular file is not a local socket or named pipe on any platform.
+        let fake_file = temp.path().join("fake.sock");
+        std::fs::write(&fake_file, "").unwrap();
+        register_product_socket(&fake_file);
+        assert_eq!(product_socket_for(Product::Desktop), None);
+        unregister_product_socket(std::process::id());
 
         // Canonical Desktop fallback under RAYU_HOME/desktop-instance/run/rayu.sock
         // resolves when a live Desktop session exists even without product_sockets/*.json,
         // or when the primary record points to an unresponsive/stale socket.
-        #[cfg(unix)]
-        {
-            let fallback_sock = temp
-                .path()
-                .join("desktop-instance")
-                .join("run")
-                .join("rayu.sock");
-            std::fs::create_dir_all(fallback_sock.parent().unwrap()).unwrap();
-            let _fallback_listener =
-                std::os::unix::net::UnixListener::bind(&fallback_sock).unwrap();
-            register_active_pid("session_desktop_fallback", std::process::id());
-            assert_eq!(
-                product_socket_for(Product::Desktop),
-                Some(fallback_sock.clone())
-            );
+        let fallback_sock = temp
+            .path()
+            .join("desktop-instance")
+            .join("run")
+            .join("rayu.sock");
+        let _fallback_listener = TestListener::bind(&fallback_sock);
+        register_active_pid("session_desktop_fallback", std::process::id());
+        assert_eq!(
+            product_socket_for(Product::Desktop),
+            Some(fallback_sock.clone())
+        );
 
-            // A dead primary socket (listener dropped) falls through to the live fallback.
-            let dead_primary = temp.path().join("dead-primary.sock");
-            {
-                let _dead_listener = std::os::unix::net::UnixListener::bind(&dead_primary).unwrap();
-            }
-            register_product_socket(&dead_primary);
-            assert_eq!(product_socket_for(Product::Desktop), Some(fallback_sock));
-            unregister_product_socket(std::process::id());
-            unregister_active_pid("session_desktop_fallback");
+        // A dead primary socket (listener gone) falls through to the live fallback.
+        let dead_primary = temp.path().join("dead-primary.sock");
+        {
+            let mut dead_listener = TestListener::bind(&dead_primary);
+            dead_listener.close();
         }
+        register_product_socket(&dead_primary);
+        assert_eq!(product_socket_for(Product::Desktop), Some(fallback_sock));
+        unregister_product_socket(std::process::id());
+        unregister_active_pid("session_desktop_fallback");
 
         rayucode_core::env::remove_var(RAYU_PRODUCT_ENV);
+        rayucode_core::env::remove_var("RAYU_HOME");
+    }
+
+    #[test]
+    fn exited_child_owner_is_stale_and_live_child_records_are_not_deleted() {
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        rayucode_core::env::set_var("RAYU_HOME", temp.path());
+
+        // A dead child's record is ignored by presence counts.
+        let dead_child = spawn_exited_child();
+        register_active_pid("session_exited_child", dead_child);
+        assert_eq!(session_counts().total, 0);
+        assert!(session_presence().is_empty());
+        unregister_active_pid("session_exited_child");
+
+        // Another live process's marker must survive our unregister call.
+        let mut live_child = spawn_sleeping_child();
+        let child_pid = live_child.id();
+        register_active_pid("session_live_child", child_pid);
+        assert_eq!(session_counts().total, 1);
+        unregister_active_pid("session_live_child");
+        #[cfg(windows)]
+        {
+            assert!(
+                active_session_ids().contains(&"session_live_child".to_string()),
+                "unregister must not delete a marker owned by another live process"
+            );
+            assert_eq!(session_counts().total, 1);
+        }
+        #[cfg(not(windows))]
+        assert_eq!(session_counts().total, 0);
+
+        // Once that process exits, the marker is stale and can be removed.
+        let _ = live_child.kill();
+        let _ = live_child.wait();
+        assert_eq!(session_counts().total, 0);
+        unregister_active_pid("session_live_child");
+        assert!(!active_session_ids().contains(&"session_live_child".to_string()));
+
+        rayucode_core::env::remove_var("RAYU_HOME");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn marker_older_than_process_creation_is_rejected_as_reused_pid() {
+        use std::time::UNIX_EPOCH;
+
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        rayucode_core::env::set_var("RAYU_HOME", temp.path());
+
+        let me = std::process::id();
+        register_active_pid("session_reused_pid", me);
+        let marker = active_pids_dir()
+            .expect("active_pids dir")
+            .join("session_reused_pid");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&marker)
+            .expect("open marker");
+        file.set_modified(UNIX_EPOCH).expect("age marker");
+        drop(file);
+
+        assert_eq!(
+            session_counts().total,
+            0,
+            "a marker written before this process instance started belongs to a reused PID"
+        );
+        unregister_active_pid("session_reused_pid");
+
+        rayucode_core::env::remove_var("RAYU_HOME");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exited_child_with_still_active_exit_code_is_stale() {
+        use std::process::{Command, Stdio};
+
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        rayucode_core::env::set_var("RAYU_HOME", temp.path());
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "exit", "259"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        assert_eq!(
+            child.wait().expect("wait for child").code(),
+            Some(259),
+            "retained Child keeps the exited process queryable"
+        );
+
+        register_active_pid("session_exit_259", pid);
+        assert_eq!(session_counts().total, 0);
+
+        unregister_active_pid("session_exit_259");
+        assert!(!active_session_ids().contains(&"session_exit_259".to_string()));
+
         rayucode_core::env::remove_var("RAYU_HOME");
     }
 }

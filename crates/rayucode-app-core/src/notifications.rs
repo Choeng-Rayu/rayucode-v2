@@ -827,7 +827,12 @@ pub fn send_desktop_notification_rich(
             reap_notification_child(child);
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        let _ = (subtitle, sound);
+        rayucode_setup_hints::send_windows_toast(title, body);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (title, subtitle, body, sound);
     }
@@ -844,7 +849,7 @@ fn send_desktop(title: &str, body: &str, urgency: &str) {
         let _ = urgency;
         send_desktop_notification(title, body);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let result = std::process::Command::new("notify-send")
             .arg("--app-name=rayu")
@@ -868,6 +873,11 @@ fn send_desktop(title: &str, body: &str, urgency: &str) {
                 logging::info(&format!("notify-send unavailable: {}", e));
             }
         }
+    }
+    #[cfg(windows)]
+    {
+        let _ = urgency;
+        rayucode_setup_hints::send_windows_toast(title, body);
     }
 }
 

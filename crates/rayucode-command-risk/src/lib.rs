@@ -35,6 +35,10 @@
 mod gate;
 mod paths;
 mod tokenize;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_paths;
 
 pub use gate::{GateOutcome, Justification, gate};
 pub use paths::{ProtectedPaths, is_catastrophic_target};
@@ -143,7 +147,7 @@ impl RiskContext {
 }
 
 fn dirs_home() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|h| !h.is_empty())
         .map(std::path::PathBuf::from)
 }
@@ -204,6 +208,8 @@ const CONDITIONALLY_DESTRUCTIVE: &[(&str, &[&str])] =
 /// including garbage, produces an assessment rather than an error.
 pub fn assess(command: &str, ctx: &RiskContext) -> RiskAssessment {
     let mut findings = Vec::new();
+    #[cfg(windows)]
+    windows::assess(command, ctx, &mut findings);
     // Keep the trusted context for literal protected paths, but never approve
     // commands whose own assignments can invalidate known-variable expansion.
     if command.contains("HOME=") || command.contains("RAYU_SCRATCH_DIR=") {

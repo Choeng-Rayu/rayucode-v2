@@ -1128,6 +1128,36 @@ fn test_update_lock_and_unsafe_version_rejection() {
     assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+#[cfg(windows)]
+#[test]
+fn exited_process_with_still_active_exit_code_does_not_hold_update_lock() {
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let builds_dir = temp.path().join("builds");
+    fs::create_dir_all(&builds_dir).unwrap();
+
+    let mut child = Command::new("cmd.exe")
+        .args(["/C", "exit", "259"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn child");
+    let pid = child.id();
+    assert_eq!(child.wait().expect("wait for child").code(), Some(259));
+
+    // `child` retains the process handle, so the dead process stays queryable.
+    fs::write(
+        builds_dir.join("install.lock"),
+        serde_json::json!({ "pid": pid, "createdAt": 0, "nonce": "stale" }).to_string(),
+    )
+    .unwrap();
+    let lock = update_delta::acquire_update_lock_in(&builds_dir)
+        .expect("a dead owner's lock must be reclaimed without waiting");
+    drop(lock);
+}
+
 #[test]
 fn test_delta_cli_generated_patch_roundtrips_through_rust_decoder() {
     if std::process::Command::new("zstd")

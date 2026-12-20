@@ -698,20 +698,25 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
                 let _ = std::fs::remove_file(&bak_path);
                 let _ = std::fs::hard_link(path, &bak_path);
             }
-            // On Windows, rename fails when the destination exists, so the
-            // primary must be moved away first; the brief missing window is
-            // unavoidable without platform-specific replace APIs.
+            // On Windows, Rust's `std::fs::rename` uses `MoveFileExW` with
+            // `MOVEFILE_REPLACE_EXISTING`, so we NEVER rename `path` away before
+            // replacing it (which used to open a missing-file window during
+            // synchronous `set_permissions_owner_only(&bak_path)`). Instead,
+            // create `.bak` via hard_link (or copy fallback) while `path` stays
+            // continuously present for concurrent readers.
             #[cfg(not(unix))]
             {
                 let _ = std::fs::remove_file(&bak_path);
-                let _ = std::fs::rename(path, &bak_path);
+                if std::fs::hard_link(path, &bak_path).is_err() {
+                    let _ = std::fs::copy(path, &bak_path);
+                }
             }
             if secret && bak_path.exists() {
                 rayucode_core::fs::set_permissions_owner_only(&bak_path)?;
             }
         }
 
-        std::fs::rename(&tmp_path, path)?;
+        rename_replace_with_retry(&tmp_path, path)?;
         if secret {
             rayucode_core::fs::set_permissions_owner_only(path)?;
         }
@@ -732,6 +737,51 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
     }
 
     result
+}
+
+/// Atomically replace `target` with `tmp` without removing `target` first.
+///
+/// Windows readers, indexers, and antivirus scanners can briefly hold the
+/// destination open, making the atomic rename fail with a sharing or lock
+/// violation even though the destination is replaceable. Retry transient
+/// errors while keeping the previous file visible to concurrent readers.
+pub(crate) fn rename_replace_with_retry(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ATTEMPTS: u32 = 6;
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(tmp, target) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt + 1 < ATTEMPTS && is_transient_windows_replace_error(&error) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(attempt)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, target)
+    }
+}
+
+#[cfg(windows)]
+fn is_transient_windows_replace_error(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == ERROR_ACCESS_DENIED as i32
+                || code == ERROR_SHARING_VIOLATION as i32
+                || code == ERROR_LOCK_VIOLATION as i32
+    )
 }
 
 pub enum StorageRecoveryEvent<'a> {

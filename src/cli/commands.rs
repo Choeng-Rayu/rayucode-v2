@@ -1501,6 +1501,12 @@ pub async fn run_companion_command(status: bool, flags: CompanionFlags) -> Resul
 }
 
 pub async fn run_dictate_command(type_output: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if type_output {
+            rayucode_voice::dictation::ensure_type_supported()?;
+        }
+    }
     let run = rayucode_voice::dictation::run_configured().await?;
 
     if type_output {

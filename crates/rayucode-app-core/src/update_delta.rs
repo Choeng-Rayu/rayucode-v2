@@ -51,21 +51,7 @@ fn pid_is_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return false;
-        }
-        let mut exit_code: u32 = 0;
-        let alive = unsafe { GetExitCodeProcess(handle, &mut exit_code) != 0 }
-            && exit_code == STILL_ACTIVE as u32;
-        unsafe {
-            CloseHandle(handle);
-        }
-        alive
+        crate::platform::is_process_running(pid)
     }
     #[cfg(not(any(unix, windows)))]
     {

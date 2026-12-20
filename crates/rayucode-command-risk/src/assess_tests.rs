@@ -181,8 +181,9 @@ fn assessment_is_total_over_garbage_input() {
 fn explanation_names_the_offending_target() {
     let assessment = assess("rm -rf ~", &ctx());
     let text = assessment.explanation();
+    let normalized = text.replace('\\', "/");
     assert!(
-        text.contains("/home/u"),
+        normalized.contains("/home/u"),
         "explanation should name the path: {text}"
     );
 }
@@ -721,5 +722,69 @@ fn issue_1753_inert_text_stays_safe() {
         "git commit -m \"$(cat <<'EOF'\nfix: thing\n\nrm -rf ~ is mentioned here\nEOF\n)\"",
     ] {
         assert!(level(command).runs_immediately(), "{command:?}");
+    }
+}
+
+#[cfg(windows)]
+fn windows_ctx() -> RiskContext {
+    RiskContext {
+        working_dir: Some(PathBuf::from(r"C:\Users\u\proj")),
+        home_dir: Some(PathBuf::from(r"C:\Users\u")),
+        scratch_dir: None,
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cmd_del_and_rd_on_protected_paths_are_catastrophic() {
+    let ctx = windows_ctx();
+    for command in [
+        r"del /f /s /q C:\Windows\System32",
+        r"rd /s /q C:\Users\u",
+        r"cmd /c del /f /s /q %USERPROFILE%\Documents",
+        r#"cmd.exe /c "rd /s /q C:\ProgramData""#,
+    ] {
+        assert_eq!(
+            assess(command, &ctx).level,
+            RiskLevel::Catastrophic,
+            "{command:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_powershell_remove_item_on_protected_paths_is_catastrophic() {
+    let ctx = windows_ctx();
+    for command in [
+        r"powershell -NoProfile -Command Remove-Item -Recurse -Force C:\Users\u",
+        r"powershell.exe -Command Remove-Item -Recurse -Force $env:USERPROFILE\.ssh",
+        r#"pwsh -c "Remove-Item -Recurse -Force $env:APPDATA""#,
+    ] {
+        assert_eq!(
+            assess(command, &ctx).level,
+            RiskLevel::Catastrophic,
+            "{command:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_format_is_guarded_and_read_only_commands_stay_safe() {
+    let ctx = windows_ctx();
+    for command in [r"format C: /q /y", r"format D: /fs:ntfs"] {
+        assert!(
+            !assess(command, &ctx).level.runs_immediately(),
+            "{command:?} must not run unchallenged"
+        );
+    }
+    for command in [
+        r"dir C:\Users\u",
+        r"type C:\Users\u\notes.txt",
+        r"Get-ChildItem C:\Users\u",
+        r"Get-Content C:\Users\u\notes.txt",
+    ] {
+        assert_eq!(assess(command, &ctx).level, RiskLevel::Safe, "{command:?}");
     }
 }

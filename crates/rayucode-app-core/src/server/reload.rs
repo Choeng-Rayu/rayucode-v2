@@ -28,6 +28,14 @@ fn prepare_server_exec(cmd: &mut std::process::Command, socket_path: &std::path:
         .stderr(Stdio::null());
 }
 
+#[cfg(windows)]
+fn configure_windows_reload_handoff(cmd: &mut std::process::Command, request_id: &str) {
+    let current_pid = std::process::id().to_string();
+    cmd.arg("--wait-for-pid").arg(&current_pid);
+    cmd.env("RAYU_RELOAD_PREDECESSOR_PID", &current_pid);
+    cmd.env("RAYU_RELOAD_REQUEST_ID", request_id);
+}
+
 /// Global flags the daemon was launched with that select its provider. The
 /// replacement must serve the same provider (managed cloud hosts start with
 /// `--provider rayu` when they have no model login of their own).
@@ -268,6 +276,8 @@ pub(super) async fn await_reload_signal(
                 {
                     cmd.env("RAYU_RELOAD_AUTH_STATUS", auth_status);
                 }
+                #[cfg(windows)]
+                configure_windows_reload_handoff(&mut cmd, &signal.request_id);
                 prepare_server_exec(&mut cmd, &socket);
                 let err = crate::platform::replace_process(&mut cmd);
                 crate::server::write_reload_state(

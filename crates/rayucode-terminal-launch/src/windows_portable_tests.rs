@@ -5,11 +5,13 @@
 //! the in-app spawn stub sit unnoticed off Unix (#715). Anything checkable
 //! without a Windows host belongs here instead.
 
+#[cfg(windows)]
+use super::parse_hook_command;
 use super::{
-    TerminalCommand, build_spawn_command, spawn_command_with_candidates, windows_command_line,
-    windows_resume_terminal_candidates_with,
+    TerminalCommand, build_spawn_command, expand_home_with_home, spawn_command_with_candidates,
+    windows_command_line, windows_resume_terminal_candidates_with,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// #715: the in-app resume spawn was a no-op off Unix, so the Windows
 /// command line it *would* build was never exercised anywhere that runs.
@@ -95,4 +97,76 @@ fn production_shared_launcher_honors_configured_terminal_before_cmd_fallback() {
         .unwrap();
     assert!(result);
     assert_eq!(attempted, expected_attempts);
+}
+
+#[test]
+fn windows_tilde_backslash_home_expands_only_on_windows() {
+    let home = Path::new(r"C:\Users\ExampleUser");
+    let mut expected = home.to_path_buf();
+    expected.push("bin");
+    expected.push("rayu-hook.exe");
+    assert_eq!(
+        expand_home_with_home(r"~\bin\rayu-hook.exe", Some(home), true),
+        expected
+    );
+
+    let mut mixed = home.to_path_buf();
+    mixed.push("bin");
+    mixed.push("rayu-hook.exe");
+    assert_eq!(
+        expand_home_with_home(r"~\bin/rayu-hook.exe", Some(home), true),
+        mixed
+    );
+
+    assert_eq!(
+        expand_home_with_home(r"~\bin\rayu-hook.exe", Some(home), false),
+        PathBuf::from(r"~\bin\rayu-hook.exe")
+    );
+    assert_eq!(
+        expand_home_with_home(r"~\bin\rayu-hook.exe", None, true),
+        PathBuf::from(r"~\bin\rayu-hook.exe")
+    );
+    assert_eq!(
+        expand_home_with_home("~/bin/rayu-hook", Some(Path::new("/home/cheng")), false),
+        Path::new("/home/cheng").join("bin/rayu-hook")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_hook_command_preserves_native_paths_quotes_and_unicode() {
+    assert_eq!(
+        parse_hook_command(r"C:\Users\ExampleUser\.rayu\hooks\router.exe --flag").unwrap(),
+        vec![r"C:\Users\ExampleUser\.rayu\hooks\router.exe", "--flag"]
+    );
+    assert_eq!(
+        parse_hook_command(
+            r#""C:\Program Files\Rayu\hook.exe" --label "two words" --path C:\Users\ExampleUser\"#
+        )
+        .unwrap(),
+        vec![
+            r"C:\Program Files\Rayu\hook.exe",
+            "--label",
+            "two words",
+            "--path",
+            r"C:\Users\ExampleUser\",
+        ]
+    );
+    assert_eq!(
+        parse_hook_command(r#"hook "a \"b\" c""#).unwrap(),
+        vec!["hook", r#"a "b" c"#]
+    );
+    assert_eq!(
+        parse_hook_command(r#"C:\工具\hook.exe "参数 🧪" 日本語"#).unwrap(),
+        vec![r"C:\工具\hook.exe", "参数 🧪", "日本語"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_hook_command_rejects_empty_nul_and_missing_program() {
+    assert!(parse_hook_command("").is_err());
+    assert!(parse_hook_command("   \t ").is_err());
+    assert!(parse_hook_command("hook\0arg").is_err());
+    assert!(parse_hook_command(r#""""#).is_err());
 }

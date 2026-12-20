@@ -247,7 +247,9 @@ pub fn raise_nofile_limit_best_effort(minimum_soft_limit: u64) {
 ///
 /// On Unix, uses `kill(pid, 0)` to check without sending a signal. Linux also
 /// excludes unreaped zombies, which still have a PID but cannot serve work.
-/// On Windows, uses OpenProcess to query the process.
+/// On Windows, uses OpenProcess to query the process; an access-denied query
+/// still reports false here, preserving existing lifecycle behavior. Ownership
+/// records in storage use the conservative shared liveness API instead.
 pub fn is_process_running(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -267,20 +269,7 @@ pub fn is_process_running(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return false;
-            }
-            let mut exit_code = 0u32;
-            let ok = GetExitCodeProcess(handle, &mut exit_code);
-            CloseHandle(handle);
-            ok != 0 && exit_code == STILL_ACTIVE as u32
-        }
+        rayucode_core::process::is_process_running(pid)
     }
 }
 
