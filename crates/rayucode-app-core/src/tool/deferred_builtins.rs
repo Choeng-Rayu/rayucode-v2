@@ -56,9 +56,24 @@ pub(crate) fn is_core_eager_builtin(name: &str) -> bool {
     CORE_EAGER_BUILTINS.contains(&name)
 }
 
+pub(crate) fn explicit_enabled_tools(raw_enabled: &[String]) -> Option<HashSet<String>> {
+    let mut set = HashSet::new();
+    for name in raw_enabled {
+        let trimmed = name.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "*" || trimmed.eq_ignore_ascii_case("all") {
+            return None;
+        }
+        set.insert(rayucode_tool_types::resolve_tool_name(trimmed).to_string());
+    }
+    (!set.is_empty()).then_some(set)
+}
+
 fn should_stay_eager(
     name: &str,
-    allowed_tools: Option<&HashSet<String>>,
+    explicit_enabled: Option<&HashSet<String>>,
     sdk: Option<&crate::protocol::SessionToolConfig>,
 ) -> bool {
     if is_core_eager_builtin(name) {
@@ -77,9 +92,9 @@ fn should_stay_eager(
     if sdk.is_some_and(|config| config.custom.iter().any(|tool| tool.name == name)) {
         return true;
     }
-    // If the user explicitly passed a narrow `tools.enabled` allow-list, honor
-    // every explicitly listed tool eagerly.
-    if let Some(allowed) = allowed_tools
+    // If the user explicitly passed a narrow `[tools] enabled = [...]` allow-list
+    // (NOT a broad profile like `coding`), honor every explicitly listed tool eagerly.
+    if let Some(allowed) = explicit_enabled
         && !allowed.contains("*")
         && !allowed.contains("all")
         && allowed.contains(name)
@@ -215,7 +230,8 @@ async fn visible_deferred_definitions(
         .session_inventory(session_id, allowed, disabled, selfdev_surface, sdk.as_ref())
         .await;
     super::permission_gate::filter_tool_definitions(session_id, &mut defs);
-    defs.retain(|def| !should_stay_eager(&def.name, allowed, sdk.as_ref()));
+    let explicit = explicit_enabled_tools(&crate::config::config().tools.enabled);
+    defs.retain(|def| !should_stay_eager(&def.name, explicit.as_ref(), sdk.as_ref()));
     defs
 }
 

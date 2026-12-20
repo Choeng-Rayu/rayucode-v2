@@ -743,11 +743,14 @@ impl Agent {
             .await;
         if apply_mcp_exposure {
             self.apply_mcp_tool_exposure(&mut tools, sdk.as_ref());
+            let explicit_enabled = crate::tool::deferred_builtins::explicit_enabled_tools(
+                &crate::config::config().tools.enabled,
+            );
             crate::tool::deferred_builtins::apply_deferred_builtin_exposure(
                 &mut tools,
                 self.deferred_builtins,
                 self.provider.supports_deferred_tools(),
-                self.allowed_tools.as_ref(),
+                explicit_enabled.as_ref(),
                 sdk.as_ref(),
             );
         }

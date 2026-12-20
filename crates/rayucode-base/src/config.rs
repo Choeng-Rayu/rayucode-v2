@@ -300,6 +300,7 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "RAYU_MCP_TOOLS",
     "RAYU_MCP_TOOLS_TOKEN_THRESHOLD",
     "RAYU_CODEMODE",
+    "RAYU_DEFERRED_BUILTINS",
     "RAYU_RETRY_BACKOFF_CAP_SECS",
     "RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE",
     "RAYU_SWARM_ENABLED",
@@ -981,16 +982,14 @@ pub struct ToolConfig {
     pub disable_base_tools: bool,
     /// MCP tool exposure mode: auto (default), eager, or deferred.
     pub mcp_tools: McpToolsMode,
-    /// Ignored legacy threshold kept for config/env parsing compatibility.
+    /// Ignored legacy threshold kept for config/env compatibility.
     #[serde(
         alias = "mcp_tools_threshold",
         alias = "mcp_tools_auto_threshold",
         alias = "mcp_tools_auto_threshold_tokens"
     )]
     pub mcp_tools_token_threshold: usize,
-    /// Expose `codemode` JS sandbox tool (enabled by default).
     pub codemode: bool,
-    /// Defer specialized built-in tool schemas behind `tool_search`.
     pub deferred_builtins: bool,
 }
 
@@ -1058,67 +1057,67 @@ impl ToolConfig {
 
         let profile = self.profile.trim().to_ascii_lowercase();
         if enables_all_tools {
-            None
+            return None;
         } else if !explicit.is_empty() {
-            Some(explicit)
+            return Some(explicit);
         } else if self.disable_base_tools || matches!(profile.as_str(), "none" | "off" | "disabled")
         {
-            Some(HashSet::new())
-        } else if matches!(profile.as_str(), "coding") {
-            Some(
-                [
-                    "bash",
-                    "read",
-                    "write",
-                    "edit",
-                    "apply_patch",
-                    "notebook_edit",
-                    "agentgrep",
-                    "todo",
-                    "batch",
-                    "bg",
-                    "codemode",
-                    "webfetch",
-                    "websearch",
-                    "skill_manage",
-                    "memory",
-                    "conversation_search",
-                    "session_search",
-                    "mcp",
-                    "swarm",
-                    "ask_user_question",
-                ]
-                .into_iter()
-                .map(|name| name.to_string())
-                .collect(),
-            )
-        } else if matches!(profile.as_str(), "acp") {
-            Some(
-                [
-                    "bash",
-                    "read",
-                    "write",
-                    "edit",
-                    "apply_patch",
-                    "notebook_edit",
-                    "agentgrep",
-                    "batch",
-                    "mcp",
-                ]
-                .into_iter()
-                .map(|name| name.to_string())
-                .collect(),
-            )
-        } else if matches!(profile.as_str(), "minimal" | "lite" | "small") {
-            Some(
-                ["bash", "read", "write", "edit", "apply_patch", "agentgrep"]
-                    .into_iter()
-                    .map(|name| name.to_string())
-                    .collect(),
-            )
-        } else {
-            None
+            return Some(HashSet::new());
         }
+        let mut set: HashSet<String> = match profile.as_str() {
+            "coding" => [
+                "bash",
+                "read",
+                "write",
+                "edit",
+                "apply_patch",
+                "notebook_edit",
+                "agentgrep",
+                "todo",
+                "batch",
+                "bg",
+                "codemode",
+                "webfetch",
+                "websearch",
+                "skill_manage",
+                "memory",
+                "conversation_search",
+                "session_search",
+                "mcp",
+                "swarm",
+                "ask_user_question",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            "acp" => [
+                "bash",
+                "read",
+                "write",
+                "edit",
+                "apply_patch",
+                "notebook_edit",
+                "agentgrep",
+                "batch",
+                "mcp",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            "minimal" | "lite" | "small" => {
+                return Some(
+                    ["bash", "read", "write", "edit", "apply_patch", "agentgrep"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                );
+            }
+            _ => return None,
+        };
+        if self.deferred_builtins {
+            set.insert("tool_search".to_string());
+        }
+        Some(set)
     }
 
     fn normalized_enabled_tools(&self) -> (HashSet<String>, bool) {

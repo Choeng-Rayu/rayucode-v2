@@ -278,3 +278,73 @@ async fn tool_search_discovers_inspects_calls_and_enforces_policies_and_permissi
         "unexpected plan denial error: {plan_err}"
     );
 }
+
+#[tokio::test]
+async fn coding_profile_with_deferred_builtins_allows_tool_search_and_slashes_tokens() {
+    let registry = Registry::new(Arc::new(DummyProvider)).await;
+    let coding_eager_cfg = crate::config::ToolConfig {
+        profile: "coding".to_string(),
+        deferred_builtins: false,
+        ..Default::default()
+    };
+    let coding_def_cfg = crate::config::ToolConfig {
+        profile: "coding".to_string(),
+        deferred_builtins: true,
+        ..Default::default()
+    };
+
+    let eager_allowed = coding_eager_cfg.allowed_tools();
+    assert!(
+        !eager_allowed
+            .as_ref()
+            .is_some_and(|s| s.contains(TOOL_SEARCH_NAME)),
+        "coding profile without deferred_builtins must not add tool_search"
+    );
+    let def_allowed = coding_def_cfg.allowed_tools();
+    assert!(
+        def_allowed
+            .as_ref()
+            .is_some_and(|s| s.contains(TOOL_SEARCH_NAME)),
+        "coding profile with deferred_builtins=true must allow tool_search"
+    );
+
+    let mut eager_defs = registry.definitions(eager_allowed.as_ref()).await;
+    apply_deferred_builtin_exposure(&mut eager_defs, false, false, None, None);
+
+    let mut deferred_defs = registry.definitions(def_allowed.as_ref()).await;
+    apply_deferred_builtin_exposure(&mut deferred_defs, true, false, None, None);
+
+    let eager_tok =
+        rayucode_message_types::ToolDefinition::aggregate_prompt_token_estimate(&eager_defs);
+    let deferred_tok =
+        rayucode_message_types::ToolDefinition::aggregate_prompt_token_estimate(&deferred_defs);
+    assert!(
+        deferred_tok < eager_tok / 2,
+        "expected coding+deferred ({deferred_tok} tok) to save >50% vs coding+eager ({eager_tok} tok)"
+    );
+    assert!(deferred_defs.iter().any(|d| d.name == TOOL_SEARCH_NAME));
+    assert!(!deferred_defs.iter().any(|d| d.name == "todo"));
+    assert!(!deferred_defs.iter().any(|d| d.name == "swarm"));
+
+    // Inside coding profile, tool_search finds allowed coding deferred tools (`todo`)
+    // while still refusing non-coding tools (`gmail`, `browser`).
+    let session_id = "test-coding-profile-deferred";
+    let _guard = crate::tool::register_session_tool_policy(session_id, def_allowed, HashSet::new());
+    let tool = ToolSearchTool::new(registry.downgrade());
+    let todo_out = tool
+        .execute(
+            json!({"action": "search", "query": "todo"}),
+            test_ctx(session_id),
+        )
+        .await
+        .expect("search todo under coding profile");
+    assert!(todo_out.output.contains("\"todo\""));
+    let browser_out = tool
+        .execute(
+            json!({"action": "search", "query": "browser"}),
+            test_ctx(session_id),
+        )
+        .await
+        .expect("search browser under coding profile");
+    assert!(!browser_out.output.contains("\"browser\""));
+}
