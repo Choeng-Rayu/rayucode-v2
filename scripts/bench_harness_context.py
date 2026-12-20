@@ -2494,9 +2494,9 @@ def evaluate_feature_assertions(
         skill_chars = metrics.get("skill_catalog_chars")
         if skill_chars is None:
             failures.append("missing actual injected skill catalog size measurement")
-        elif skill_chars > 4000:
+        elif skill_chars > 6000:
             failures.append(
-                f"injected skill catalog exceeded 4000-char cap: skill_catalog_chars={skill_chars}"
+                f"injected skill catalog exceeded 6000-char SKILLS_SECTION_MAX_CHARS cap: skill_catalog_chars={skill_chars}"
             )
 
     elif scenario == "hook_matcher_and_readme_trust":

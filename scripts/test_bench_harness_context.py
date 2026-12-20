@@ -131,6 +131,27 @@ class FalsePositivePreventionTests(unittest.TestCase):
         )
         self.assertTrue(feat_failures)
 
+        # When infrastructure succeeds, skill_catalog_chars obeys SKILLS_SECTION_MAX_CHARS (6000).
+        ok_metrics = {
+            "infrastructure_passed": True,
+            "infrastructure_failures": [],
+            "successful_edits": 1,
+            "auto_activated_skills": 0,
+            "skill_catalog_chars": 5972,
+        }
+        self.assertEqual(
+            bench.evaluate_feature_assertions(
+                "skill_budget_and_micro_edit_gating", Path("/tmp"), ok_metrics, []
+            ),
+            [],
+        )
+        over_metrics = dict(ok_metrics, skill_catalog_chars=6001)
+        self.assertTrue(
+            bench.evaluate_feature_assertions(
+                "skill_budget_and_micro_edit_gating", Path("/tmp"), over_metrics, []
+            )
+        )
+
     def test_ask_mode_unsupported_flag_exit2_never_passes(self) -> None:
         infra = bench.evaluate_infrastructure(
             requested_model="deepseek-v4.1-flash-1017-cloud",
