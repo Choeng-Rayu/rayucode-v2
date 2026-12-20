@@ -2184,6 +2184,10 @@ impl crate::tui::TuiState for App {
         App::has_session_return_target(self)
     }
 
+    fn footer_activity_focused(&self) -> bool {
+        self.is_footer_activity_focused()
+    }
+
     fn activity_dashboard_open(&self) -> bool {
         self.activity_dashboard.open
     }

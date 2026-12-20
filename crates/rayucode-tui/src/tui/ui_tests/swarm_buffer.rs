@@ -674,3 +674,73 @@ fn overscroll_activity_footer_badge_preserves_attention_and_never_wraps() {
     assert!(wide.contains("↩ Alt+B"), "expected return pill: {wide:?}");
     assert!(wide.contains("⚠1"), "expected attention badge: {wide:?}");
 }
+
+#[test]
+fn overscroll_activity_footer_badge_highlights_when_keyboard_focused() {
+    let mut state = overscroll_line_state();
+    state.project_activity_summary = crate::protocol::ProjectActivitySummary {
+        active_agents: 0,
+        total_agents: 3,
+        running_bg_tasks: 0,
+        active_watchers: 0,
+        active_runners: 0,
+        attention_count: 1,
+        primary_attention: Some(crate::protocol::AgentAttention {
+            kind: crate::protocol::AgentAttentionKind::Failed,
+            summary: "worker exited 1".to_string(),
+            request_id: None,
+            since_epoch_ms: None,
+        }),
+        active_runtime_note: None,
+    };
+
+    let render_row = |s: &TestState, width: u16| -> (String, usize) {
+        let _lock = viewport_snapshot_test_lock();
+        let backend = TestBackend::new(width, 1);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| input_ui::draw_overscroll_status(frame, s, frame.area(), false))
+            .expect("overscroll frame");
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        let mut x = 0u16;
+        let mut highlighted_cells = 0usize;
+        let expected_bg = rayucode_tui_style::theme::selection_bg_color();
+        while x < width {
+            let cell = &buf[(x, 0)];
+            if cell.bg == expected_bg {
+                highlighted_cells += 1;
+            }
+            let sym = cell.symbol();
+            let cw = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+            rendered.push_str(sym);
+            x = x.saturating_add(cw);
+        }
+        (rendered, highlighted_cells)
+    };
+
+    let (unfocused, unfocused_bg) = render_row(&state, 140);
+    assert!(unfocused.contains("🐝 3 idle"), "unfocused={unfocused:?}");
+    assert!(unfocused.contains("⚠1 fail"), "unfocused={unfocused:?}");
+    assert!(unfocused.contains("Alt+N"), "unfocused={unfocused:?}");
+    assert_eq!(unfocused_bg, 0, "unfocused footer should not highlight");
+
+    state.footer_activity_focused = true;
+    let (focused, highlighted_cells) = render_row(&state, 140);
+    assert!(
+        focused.contains("▸ 🐝 3 idle"),
+        "focused footer must show selection chevron: {focused:?}"
+    );
+    assert!(
+        focused.contains("⚠1 fail"),
+        "focused footer must keep failure indicator: {focused:?}"
+    );
+    assert!(
+        focused.contains("Enter"),
+        "focused footer must show Enter action hint: {focused:?}"
+    );
+    assert!(
+        highlighted_cells >= 10,
+        "focused footer badge must paint selection_bg_color across the badge"
+    );
+}

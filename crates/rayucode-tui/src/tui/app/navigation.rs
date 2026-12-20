@@ -1590,6 +1590,7 @@ impl App {
             && !on_diagram_border;
         if clicked_main_chat {
             self.set_diff_pane_focus(false);
+            self.clear_footer_activity_focus();
         }
 
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
@@ -1639,6 +1640,7 @@ impl App {
             None
         };
         if let Some(cursor_pos) = clicked_input_cursor {
+            self.clear_footer_activity_focus();
             self.cursor_pos = cursor_pos.min(self.input.len());
             self.reset_tab_completion();
         }
@@ -1869,6 +1871,7 @@ impl App {
     /// (e.g. the mouse-wheel queue) rely on this to avoid accumulating
     /// "phantom" scroll once the viewport is already pinned to the top.
     pub(super) fn scroll_up(&mut self, amount: usize) -> bool {
+        self.clear_footer_activity_focus();
         // A user scroll supersedes a pending resize anchor.
         self.pending_resize_anchor = None;
         // Leaving the collapsed terminal-clear screen: drop the trailing Ctrl+L

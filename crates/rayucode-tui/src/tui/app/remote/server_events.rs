@@ -3637,11 +3637,14 @@ fn handle_server_event_inner(
             true
         }
         ServerEvent::ProjectActivitySummary(summary) => {
-            app.activity_dashboard.apply_summary(summary)
+            let changed = app.activity_dashboard.apply_summary(summary);
+            app.sync_footer_activity_focus();
+            changed
         }
         ServerEvent::ProjectActivitySnapshot { snapshot, .. } => {
             app.activity_dashboard.apply_snapshot(snapshot);
             app.sync_activity_dashboard_after_snapshot();
+            app.sync_footer_activity_focus();
             true
         }
         ServerEvent::SessionPeek { payload } => app.activity_dashboard.apply_peek(payload),

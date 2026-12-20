@@ -92,6 +92,7 @@ pub(super) async fn handle_remote_key_internal(
         && !(app.activity_dashboard.open
             && app.question_dialog.is_none()
             && app.permission_dialog.is_none())
+        && !app.is_footer_activity_focused()
     {
         let input = app.input.clone();
         if app.handle_ssh_login_command(input.trim()) {
@@ -198,6 +199,9 @@ pub(super) async fn handle_remote_key_internal(
     }
 
     if app.handle_inline_interactive_preview_key(&code, modifiers)? {
+        return Ok(());
+    }
+    if app.handle_footer_activity_focus_key(code, modifiers) {
         return Ok(());
     }
     if input::handle_shortcut_help_key(app, code, modifiers) {
@@ -552,7 +556,7 @@ pub(super) async fn handle_remote_key_internal(
         if amount < 0 {
             app.scroll_up((-amount) as usize);
         } else {
-            app.scroll_down(amount as usize);
+            app.scroll_down_or_focus_footer_activity(amount as usize, code, modifiers);
         }
         return Ok(());
     }
@@ -885,7 +889,7 @@ pub(super) async fn handle_remote_key_internal(
         }
         KeyCode::Down | KeyCode::PageDown => {
             let dec = if code == KeyCode::PageDown { 10 } else { 1 };
-            app.scroll_down(dec);
+            app.scroll_down_or_focus_footer_activity(dec, code, modifiers);
         }
         KeyCode::Esc => {
             if app

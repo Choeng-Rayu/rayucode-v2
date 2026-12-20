@@ -2079,10 +2079,12 @@ pub(super) fn draw_overscroll_status(
     let mode = app.permission_mode();
     let activity_summary = app.project_activity_summary();
     let has_return_session = app.has_session_return_target();
+    let activity_focused = app.footer_activity_focused();
     let activity_badge_width: u16 =
-        rayucode_tui_render::agent_activity::render_activity_footer_badge_tiers(
+        rayucode_tui_render::agent_activity::render_activity_footer_badge_tiers_with_focus(
             &activity_summary,
             has_return_session,
+            activity_focused,
             usize::from(area.width),
         )
         .first()
@@ -2158,6 +2160,7 @@ pub(super) fn draw_overscroll_status(
                 &facts,
                 &activity_summary,
                 has_return_session,
+                activity_focused,
                 total.saturating_sub(pw + 3),
             );
             if !fitted.is_empty() {
@@ -2170,6 +2173,7 @@ pub(super) fn draw_overscroll_status(
                 &facts,
                 &activity_summary,
                 has_return_session,
+                activity_focused,
                 total,
             );
             let facts_width = span_width(&fitted);
@@ -2191,6 +2195,7 @@ pub(super) fn draw_overscroll_status(
             &facts,
             &activity_summary,
             has_return_session,
+            activity_focused,
             usize::from(facts_area.width),
         )
     };
@@ -2215,17 +2220,23 @@ fn overscroll_fit_facts_with_activity(
     facts: &OverscrollFacts,
     summary: &crate::protocol::ProjectActivitySummary,
     has_return_session: bool,
+    activity_focused: bool,
     max_width: usize,
 ) -> Vec<Span<'static>> {
     use rayucode_tui_render::agent_activity::{
-        render_activity_footer_badge, render_activity_footer_badge_tiers,
+        render_activity_footer_badge_tiers_with_focus, render_activity_footer_badge_with_focus,
     };
     use unicode_width::UnicodeWidthStr;
 
     if max_width == 0 {
         return Vec::new();
     }
-    let badge_tiers = render_activity_footer_badge_tiers(summary, has_return_session, max_width);
+    let badge_tiers = render_activity_footer_badge_tiers_with_focus(
+        summary,
+        has_return_session,
+        activity_focused,
+        max_width,
+    );
     if badge_tiers.is_empty() {
         return overscroll_fit_facts(facts, max_width).0;
     }
@@ -2309,7 +2320,12 @@ fn overscroll_fit_facts_with_activity(
     } else {
         (max_width / 2).max(16).min(max_width)
     };
-    let badge = render_activity_footer_badge(summary, has_return_session, badge_cap);
+    let badge = render_activity_footer_badge_with_focus(
+        summary,
+        has_return_session,
+        activity_focused,
+        badge_cap,
+    );
     let badge_w = span_width(&badge);
     if badge.is_empty() {
         return overscroll_fit_facts(facts, max_width).0;
@@ -3420,7 +3436,10 @@ pub(super) fn draw_input(
     if app.input_drag_scroll_offset().is_some() {
         return None;
     }
-    if !super::secondary_render_active() && app.theme_picker_selected().is_none() {
+    if !super::secondary_render_active()
+        && app.theme_picker_selected().is_none()
+        && !app.footer_activity_focused()
+    {
         frame.set_cursor_position(cursor);
     }
     Some(cursor)

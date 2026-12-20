@@ -1293,6 +1293,11 @@ pub trait TuiState {
     fn has_session_return_target(&self) -> bool {
         false
     }
+    /// Whether the overscroll footer activity badge is currently selected via
+    /// keyboard (`Down` / `PageDown` from the bottom of the composer/chat).
+    fn footer_activity_focused(&self) -> bool {
+        false
+    }
     /// Whether the full-screen Project Activity Dashboard is currently open.
     fn activity_dashboard_open(&self) -> bool {
         false

@@ -2425,7 +2425,7 @@ pub(super) fn handle_navigation_shortcuts(
         if amount < 0 {
             app.scroll_up((-amount) as usize);
         } else {
-            app.scroll_down(amount as usize);
+            app.scroll_down_or_focus_footer_activity(amount as usize, code, modifiers);
         }
         return true;
     }
@@ -3056,7 +3056,7 @@ pub(super) fn handle_enter(app: &mut App) -> bool {
     true
 }
 
-pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
+pub(super) fn handle_basic_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> bool {
     match code {
         KeyCode::Char(c) => handle_text_input(app, &c.to_string()),
         KeyCode::Backspace => {
@@ -3115,7 +3115,7 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
         }
         KeyCode::Down | KeyCode::PageDown => {
             let dec = if code == KeyCode::PageDown { 10 } else { 1 };
-            app.scroll_down(dec);
+            app.scroll_down_or_focus_footer_activity(dec, code, modifiers);
             true
         }
         KeyCode::Esc => {
@@ -3397,6 +3397,10 @@ impl App {
             return Ok(());
         }
 
+        if self.handle_footer_activity_focus_key(code, modifiers) {
+            return Ok(());
+        }
+
         // Inline hotkey feedback: when a known-but-rarely-used chord is pressed,
         // show "you just pressed X → does Y". Placed after the modal/overlay
         // handlers so overlay-local keys stay silent. Unknown chords are
@@ -3558,7 +3562,7 @@ impl App {
         // inserting a surprise character.
         self.note_unrecognized_hotkey(code, modifiers, false);
 
-        if handle_basic_key(self, code) {
+        if handle_basic_key(self, code, modifiers) {
             return Ok(());
         }
 
@@ -3791,6 +3795,7 @@ impl App {
             picker_cell.borrow_mut().handle_paste(&text);
             return;
         }
+        self.clear_footer_activity_focus();
         handle_paste(self, text);
     }
 

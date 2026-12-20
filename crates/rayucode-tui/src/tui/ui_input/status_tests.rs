@@ -1151,7 +1151,7 @@ fn overscroll_fit_facts_with_activity_compacts_badge_with_facts_across_widths() 
     };
 
     for width in [50usize, 60, 80, 100, 120] {
-        let spans = overscroll_fit_facts_with_activity(&facts, &summary, true, width);
+        let spans = overscroll_fit_facts_with_activity(&facts, &summary, true, false, width);
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         let w = text.width();
         assert!(w <= width, "width={width} overflowed ({w}): {text:?}");
@@ -1205,7 +1205,7 @@ fn overscroll_fit_facts_with_activity_omits_separator_when_facts_empty() {
     };
 
     for width in [12usize, 30, 50, 80, 120] {
-        let spans = overscroll_fit_facts_with_activity(&empty_facts, &summary, true, width);
+        let spans = overscroll_fit_facts_with_activity(&empty_facts, &summary, true, false, width);
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.width() <= width, "width={width}: {text:?}");
         assert!(
