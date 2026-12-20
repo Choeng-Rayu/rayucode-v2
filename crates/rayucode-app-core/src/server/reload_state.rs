@@ -55,14 +55,62 @@ impl ForeignMarkerPolicy {
 
 pub(super) fn clear_reload_marker_if_stale_for_pid(current_pid: u32, policy: ForeignMarkerPolicy) {
     if let Some(state) = ReloadState::load() {
-        if state.phase == ReloadPhase::Starting && state.pid == current_pid {
-            return;
+        if state.phase == ReloadPhase::Starting {
+            if state.pid == current_pid {
+                return;
+            }
+            #[cfg(windows)]
+            if adopt_windows_reload_marker(&state) {
+                return;
+            }
         }
         if policy.preserves(state.pid, current_pid) {
             return;
         }
         clear_reload_marker();
     }
+}
+
+/// Windows reload spawns a fresh process instead of exec'ing, so the child
+/// inherits a `Starting` marker whose `pid` is the predecessor that already
+/// exited. The predecessor passes its pid and reload request id to the child;
+/// when both match the on-disk marker, the child adopts the marker by
+/// republishing it under its own pid. Any mismatch is left untouched so an
+/// unrelated marker is never claimed.
+///
+/// Returns true when the marker was adopted.
+#[cfg(windows)]
+fn adopt_windows_reload_marker(state: &ReloadState) -> bool {
+    if state.phase != ReloadPhase::Starting {
+        return false;
+    }
+    let Ok(predecessor_pid) = std::env::var("RAYU_RELOAD_PREDECESSOR_PID") else {
+        return false;
+    };
+    let Ok(predecessor_pid) = predecessor_pid.trim().parse::<u32>() else {
+        return false;
+    };
+    let Ok(request_id) = std::env::var("RAYU_RELOAD_REQUEST_ID") else {
+        return false;
+    };
+    if state.pid != predecessor_pid || state.request_id != request_id {
+        return false;
+    }
+    let current_pid = std::process::id();
+    if state.pid == current_pid {
+        return false;
+    }
+    write_reload_state(
+        &state.request_id,
+        &state.hash,
+        ReloadPhase::Starting,
+        state.detail.clone(),
+    );
+    crate::logging::info(&format!(
+        "Adopted Windows reload marker request={} from predecessor pid {} to current pid {}",
+        state.request_id, predecessor_pid, current_pid
+    ));
+    true
 }
 
 pub fn reload_marker_exists() -> bool {
@@ -181,8 +229,7 @@ pub fn reload_process_alive(pid: u32) -> bool {
 
     #[cfg(not(unix))]
     {
-        let _ = pid;
-        true
+        crate::platform::is_process_running(pid)
     }
 }
 
@@ -205,6 +252,13 @@ pub async fn inspect_reload_wait_status(
             ReloadPhase::Failed => ReloadWaitStatus::Failed(state.detail),
             ReloadPhase::Starting => {
                 if reload_process_alive(state.pid) {
+                    ReloadWaitStatus::Waiting {
+                        pid: Some(state.pid),
+                    }
+                } else if cfg!(windows) {
+                    // Windows reload spawns a replacement rather than exec'ing;
+                    // the predecessor dying is expected while the successor is
+                    // still booting and has not yet adopted the Starting marker.
                     ReloadWaitStatus::Waiting {
                         pid: Some(state.pid),
                     }
@@ -267,7 +321,6 @@ pub async fn await_reload_handoff(
     socket_path: &std::path::Path,
     max_age: Duration,
 ) -> ReloadWaitStatus {
-    let mut last_known_pid = None;
     crate::logging::info(&format!(
         "await_reload_handoff: begin socket={} max_age_ms={} state={}",
         socket_path.display(),
@@ -275,27 +328,56 @@ pub async fn await_reload_handoff(
         reload_state_summary(max_age)
     ));
 
-    loop {
-        match inspect_reload_wait_status(socket_path, max_age, last_known_pid).await {
-            ReloadWaitStatus::Waiting { pid } => {
-                last_known_pid = pid;
-                crate::logging::info(&format!(
-                    "await_reload_handoff: waiting for reload event socket={} pid={:?}",
-                    socket_path.display(),
-                    pid
-                ));
-                wait_for_reload_handoff_event(pid, socket_path).await;
-            }
-            other => {
-                crate::logging::info(&format!(
-                    "await_reload_handoff: completed socket={} result={:?} state={}",
-                    socket_path.display(),
-                    other,
-                    reload_state_summary(max_age)
-                ));
-                return other;
+    let run = async {
+        let mut last_known_pid = None;
+        loop {
+            match inspect_reload_wait_status(socket_path, max_age, last_known_pid).await {
+                ReloadWaitStatus::Waiting { pid } => {
+                    last_known_pid = pid;
+                    crate::logging::info(&format!(
+                        "await_reload_handoff: waiting for reload event socket={} pid={:?}",
+                        socket_path.display(),
+                        pid
+                    ));
+                    wait_for_reload_handoff_event(pid, socket_path).await;
+                }
+                other => {
+                    crate::logging::info(&format!(
+                        "await_reload_handoff: completed socket={} result={:?} state={}",
+                        socket_path.display(),
+                        other,
+                        reload_state_summary(max_age)
+                    ));
+                    return other;
+                }
             }
         }
+    };
+
+    #[cfg(windows)]
+    {
+        // The successor process is not tied to the predecessor's liveness and
+        // can take arbitrarily long to bind, so bound the whole wait (probes
+        // included) by max_age as a total duration.
+        match tokio::time::timeout(max_age, run).await {
+            Ok(status) => return status,
+            Err(_) => {
+                let status = ReloadWaitStatus::Failed(Some(format!(
+                    "timed out waiting for reload handoff after {}ms",
+                    max_age.as_millis()
+                )));
+                crate::logging::warn(&format!(
+                    "await_reload_handoff: timed out socket={} state={}",
+                    socket_path.display(),
+                    reload_state_summary(max_age)
+                ));
+                return status;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        run.await
     }
 }
 
@@ -647,6 +729,12 @@ mod tests {
             crate::env::set_var(key, path);
             Self { key, old }
         }
+
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let old = std::env::var_os(key);
+            crate::env::set_var(key, value);
+            Self { key, old }
+        }
     }
 
     impl Drop for EnvGuard {
@@ -966,5 +1054,151 @@ mod tests {
             reload_process_alive(std::process::id()),
             "the current process must be reported alive"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn adopt_windows_reload_marker_adopts_matching_predecessor_marker() {
+        let _lock = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _runtime = EnvGuard::set_runtime_dir(temp.path());
+        let current = std::process::id();
+        let predecessor = current.wrapping_add(7);
+
+        ReloadState {
+            request_id: "req-adopt".to_string(),
+            hash: "hash-adopt".to_string(),
+            phase: ReloadPhase::Starting,
+            pid: predecessor,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            detail: Some("triggering-session".to_string()),
+        }
+        .write();
+
+        let _pid = EnvGuard::set("RAYU_RELOAD_PREDECESSOR_PID", predecessor.to_string());
+        let _request = EnvGuard::set("RAYU_RELOAD_REQUEST_ID", "req-adopt");
+
+        clear_reload_marker_if_stale_for_pid(current, ForeignMarkerPolicy::MayClear);
+
+        let state = ReloadState::load().expect("adopted marker must remain on disk");
+        assert_eq!(state.pid, current, "adoption must republish under new pid");
+        assert_eq!(state.request_id, "req-adopt");
+        assert_eq!(state.hash, "hash-adopt");
+        assert_eq!(state.phase, ReloadPhase::Starting);
+        assert_eq!(state.detail.as_deref(), Some("triggering-session"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn adopt_windows_reload_marker_rejects_foreign_marker() {
+        let _lock = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _runtime = EnvGuard::set_runtime_dir(temp.path());
+        let current = std::process::id();
+        let predecessor = current.wrapping_add(7);
+
+        let write_starting = |request_id: &str, pid: u32| {
+            ReloadState {
+                request_id: request_id.to_string(),
+                hash: "hash-foreign".to_string(),
+                phase: ReloadPhase::Starting,
+                pid,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                detail: None,
+            }
+            .write();
+        };
+
+        // Request id mismatch: same predecessor pid, different reload request.
+        write_starting("req-foreign", predecessor);
+        let _pid = EnvGuard::set("RAYU_RELOAD_PREDECESSOR_PID", predecessor.to_string());
+        let _request = EnvGuard::set("RAYU_RELOAD_REQUEST_ID", "req-mine");
+        clear_reload_marker_if_stale_for_pid(current, ForeignMarkerPolicy::MayClear);
+        assert!(
+            !reload_marker_exists(),
+            "a marker with a foreign request id must not be adopted"
+        );
+
+        // Predecessor pid mismatch: same request id, different pid.
+        write_starting("req-mine", predecessor.wrapping_add(1));
+        let state = ReloadState::load().expect("foreign marker written");
+        assert!(
+            !adopt_windows_reload_marker(&state),
+            "a marker with a foreign predecessor pid must not be adopted"
+        );
+        let state = ReloadState::load().expect("foreign marker must remain untouched");
+        assert_eq!(state.pid, predecessor.wrapping_add(1));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn inspect_reload_wait_status_keeps_waiting_for_dead_predecessor_pid() {
+        let _lock = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _runtime = EnvGuard::set_runtime_dir(temp.path());
+        let dead_pid = std::process::id().saturating_add(1_000_000);
+        assert!(!reload_process_alive(dead_pid));
+
+        ReloadState {
+            request_id: "req-dead".to_string(),
+            hash: "hash-dead".to_string(),
+            phase: ReloadPhase::Starting,
+            pid: dead_pid,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            detail: None,
+        }
+        .write();
+
+        let status = inspect_reload_wait_status(
+            &temp.path().join("missing.sock"),
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            ReloadWaitStatus::Waiting {
+                pid: Some(dead_pid)
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn await_reload_handoff_fails_when_windows_handoff_exceeds_deadline() {
+        let _lock = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _runtime = EnvGuard::set_runtime_dir(temp.path());
+        let dead_pid = std::process::id().saturating_add(1_000_000);
+
+        ReloadState {
+            request_id: "req-timeout".to_string(),
+            hash: "hash-timeout".to_string(),
+            phase: ReloadPhase::Starting,
+            pid: dead_pid,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            detail: None,
+        }
+        .write();
+
+        let started = std::time::Instant::now();
+        let status = tokio::time::timeout(
+            Duration::from_secs(2),
+            await_reload_handoff(
+                &temp.path().join("missing.sock"),
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("bounded handoff must resolve instead of hanging");
+        assert!(
+            matches!(status, ReloadWaitStatus::Failed(Some(_))),
+            "a handoff that never adopts must fail at the deadline, got {status:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

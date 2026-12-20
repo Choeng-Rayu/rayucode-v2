@@ -15,13 +15,9 @@ pub(super) fn destructive_command_refusal(
     justification: Option<&str>,
     working_dir: Option<std::path::PathBuf>,
 ) -> Option<String> {
-    #[cfg_attr(windows, allow(unused_mut))]
     let mut risk_ctx = rayucode_command_risk::RiskContext::from_env(working_dir);
     // Assess the same scratch path that the child shell actually receives.
-    #[cfg(not(windows))]
-    {
-        risk_ctx.scratch_dir = super::tool_scratch_dir();
-    }
+    risk_ctx.scratch_dir = super::tool_scratch_dir();
     let assessment = rayucode_command_risk::assess(command, &risk_ctx);
     if assessment.level.runs_immediately() {
         return None;

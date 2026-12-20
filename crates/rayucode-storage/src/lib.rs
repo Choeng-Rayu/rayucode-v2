@@ -716,33 +716,7 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
             }
         }
 
-        #[cfg(unix)]
-        std::fs::rename(&tmp_path, path)?;
-        #[cfg(not(unix))]
-        {
-            let mut last_err = None;
-            for attempt in 0..4 {
-                match std::fs::rename(&tmp_path, path) {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
-                    Err(err)
-                        if attempt < 3 && err.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
-                        last_err = Some(err);
-                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                        break;
-                    }
-                }
-            }
-            if let Some(err) = last_err {
-                return Err(err.into());
-            }
-        }
+        rename_replace_with_retry(&tmp_path, path)?;
         if secret {
             rayucode_core::fs::set_permissions_owner_only(path)?;
         }
@@ -763,6 +737,51 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
     }
 
     result
+}
+
+/// Atomically replace `target` with `tmp` without removing `target` first.
+///
+/// Windows readers, indexers, and antivirus scanners can briefly hold the
+/// destination open, making the atomic rename fail with a sharing or lock
+/// violation even though the destination is replaceable. Retry transient
+/// errors while keeping the previous file visible to concurrent readers.
+pub(crate) fn rename_replace_with_retry(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ATTEMPTS: u32 = 6;
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(tmp, target) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt + 1 < ATTEMPTS && is_transient_windows_replace_error(&error) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(attempt)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, target)
+    }
+}
+
+#[cfg(windows)]
+fn is_transient_windows_replace_error(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == ERROR_ACCESS_DENIED as i32
+                || code == ERROR_SHARING_VIOLATION as i32
+                || code == ERROR_LOCK_VIOLATION as i32
+    )
 }
 
 pub enum StorageRecoveryEvent<'a> {

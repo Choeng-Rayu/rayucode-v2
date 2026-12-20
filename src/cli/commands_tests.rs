@@ -39,6 +39,18 @@ fn run_auto_poke_default_skips_quality_reviews_but_keeps_unfinished_work() {
     ));
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn dictate_type_is_rejected_on_windows_before_recording() {
+    let error = run_dictate_command(true)
+        .await
+        .expect_err("Windows must reject --type before running dictation");
+    let message = error.to_string();
+    assert!(message.contains("not supported on Windows"));
+    assert!(message.contains("rayu dictate"));
+    assert!(!message.contains("not configured"));
+}
+
 #[test]
 fn headless_file_changes_summary_formats_pending_only() {
     use crate::file_changes::{
