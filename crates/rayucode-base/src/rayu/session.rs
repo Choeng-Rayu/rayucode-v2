@@ -148,15 +148,9 @@ pub fn read_session_for(product: Product) -> Option<RayuSession> {
     }
 }
 
-/// Locate a usable Rayu session belonging to `account` across products.
-///
-/// Checks `preferred` first (e.g. the product that paired Telegram), then the
-/// running product, then the remaining products. Prefers a session whose token
-/// is non-expired or renewable over a dead token-less file.
-pub fn find_session_for_account(
-    account: i64,
-    preferred: Option<Product>,
-) -> Option<(Product, RayuSession)> {
+/// Canonical product search order prioritizing `preferred`, then the running
+/// product, then Desktop, VS Code, and CLI without duplicates.
+pub fn product_search_order(preferred: Option<Product>) -> Vec<Product> {
     let mut order = Vec::with_capacity(4);
     for candidate in [
         preferred,
@@ -172,10 +166,20 @@ pub fn find_session_for_account(
             order.push(candidate);
         }
     }
+    order
+}
 
+/// Locate all usable Rayu sessions belonging to `account` across products,
+/// ordered with non-expired sessions first and expired-but-renewable fallbacks
+/// after them (respecting [`product_search_order`]).
+pub(crate) fn find_sessions_for_account(
+    account: i64,
+    preferred: Option<Product>,
+) -> Vec<(Product, RayuSession)> {
     let now = now_ms();
-    let mut renewable_fallback: Option<(Product, RayuSession)> = None;
-    for product in order {
+    let mut fresh = Vec::new();
+    let mut renewable = Vec::new();
+    for product in product_search_order(preferred) {
         let Some(session) = read_session_for(product) else {
             continue;
         };
@@ -183,13 +187,27 @@ pub fn find_session_for_account(
             continue;
         }
         if !is_access_token_expired(&session, now) {
-            return Some((product, session));
-        }
-        if !session.refresh_token.is_empty() && renewable_fallback.is_none() {
-            renewable_fallback = Some((product, session));
+            fresh.push((product, session));
+        } else if !session.refresh_token.is_empty() {
+            renewable.push((product, session));
         }
     }
-    renewable_fallback
+    fresh.extend(renewable);
+    fresh
+}
+
+/// Locate a usable Rayu session belonging to `account` across products.
+///
+/// Checks `preferred` first (e.g. the product that paired Telegram), then the
+/// running product, then the remaining products. Prefers a session whose token
+/// is non-expired or renewable over a dead token-less file.
+pub fn find_session_for_account(
+    account: i64,
+    preferred: Option<Product>,
+) -> Option<(Product, RayuSession)> {
+    find_sessions_for_account(account, preferred)
+        .into_iter()
+        .next()
 }
 
 pub fn write_session(session: &RayuSession) -> anyhow::Result<()> {
