@@ -1178,3 +1178,109 @@ async fn local_project_bm25_recall_is_project_only_adaptive_and_zero_on_miss() {
         None => crate::env::remove_var("RAYU_HOME"),
     }
 }
+
+#[tokio::test]
+async fn local_project_bm25_enforces_final_formatted_token_limit_and_strict_deadlines() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_opt = std::env::var_os("RAYU_LOCAL_AUTO_RECALL");
+    let prev_rayu = std::env::var_os("RAYU_HOME");
+    let tmp_home = tempfile::tempdir().unwrap();
+    crate::env::set_var("RAYU_HOME", tmp_home.path());
+    crate::env::remove_var("RAYU_LOCAL_AUTO_RECALL");
+
+    let dir = tempfile::tempdir().unwrap();
+    let manager = MemoryManager::new_test().with_project_dir(dir.path());
+
+    // 1. Single oversized 4,500-char memory must be truncated so the FINAL
+    // rendered prompt (+ <system-reminder> wrapper) strictly obeys max_tokens.
+    let huge_body = format!(
+        "In billing_settlement_ledger keep exact cents precision: {}",
+        "detailed historical notes about ledger rounding ".repeat(90)
+    );
+    assert!(huge_body.len() > 4_000);
+    manager
+        .remember_project(MemoryEntry::new(MemoryCategory::Correction, huge_body))
+        .unwrap();
+
+    let sid = format!("test-local-bm25-budget-{}", uuid::Uuid::new_v4());
+    let max_tokens = crate::config::config()
+        .agents
+        .local_auto_recall_max_tokens
+        .clamp(100, 2_000);
+    let hit = manager
+        .recall_project_local_bounded(&sid, "Fix billing_settlement_ledger rounding")
+        .await
+        .expect("oversized top memory should still be recalled cleanly within budget");
+    let wrapped_len = format!("<system-reminder>\n{}\n</system-reminder>", hit.prompt).len();
+    assert!(
+        wrapped_len <= max_tokens * 4,
+        "final wrapped memory prompt ({wrapped_len} chars) exceeded max_tokens*4 ({})",
+        max_tokens * 4
+    );
+    assert!(
+        hit.prompt.contains("..."),
+        "oversized single entry should truncate cleanly"
+    );
+    clear_injected_memories(&sid);
+
+    // 2. Multiple medium entries must pack strictly within final formatted budget.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mgr2 = MemoryManager::new_test().with_project_dir(dir2.path());
+    for i in 0..6 {
+        mgr2.remember_project(MemoryEntry::new(
+            MemoryCategory::Fact,
+            format!(
+                "Entry {i} for alpha_router_dispatch: {}",
+                "extra context about dispatch invariants ".repeat(14)
+            ),
+        ))
+        .unwrap();
+    }
+    let sid2 = format!("test-local-bm25-multi-{}", uuid::Uuid::new_v4());
+    let multi_hit = mgr2
+        .recall_project_local_bounded(&sid2, "Inspect alpha_router_dispatch invariants")
+        .await
+        .expect("should recall matching entries");
+    let multi_wrapped =
+        format!("<system-reminder>\n{}\n</system-reminder>", multi_hit.prompt).len();
+    assert!(
+        multi_wrapped <= max_tokens * 4,
+        "multi-entry final wrapped prompt ({multi_wrapped} chars) exceeded max_tokens*4 ({})",
+        max_tokens * 4
+    );
+    assert!(multi_hit.count >= 1 && multi_hit.count < 6);
+    clear_injected_memories(&sid2);
+
+    // 3. Strict warm deadline: an already-expired deadline returns None and
+    // must NOT mark any memory as injected.
+    let graph = mgr2.load_project_graph_arc_readonly().unwrap();
+    let sid3 = format!("test-local-bm25-deadline-{}", uuid::Uuid::new_v4());
+    let expired = Instant::now() - std::time::Duration::from_millis(1);
+    let timed_out = mgr2.recall_project_local_from_graph(
+        &sid3,
+        "Inspect alpha_router_dispatch invariants",
+        &graph,
+        Instant::now(),
+        Some(expired),
+    );
+    assert!(
+        timed_out.is_none(),
+        "expired warm deadline must return None without returning stale results"
+    );
+    assert!(
+        mgr2.recall_project_local_bounded(&sid3, "Inspect alpha_router_dispatch invariants")
+            .await
+            .is_some(),
+        "timed-out recall must not have marked entries as already injected"
+    );
+    clear_injected_memories(&sid3);
+
+    match prev_opt {
+        Some(v) => crate::env::set_var("RAYU_LOCAL_AUTO_RECALL", v),
+        None => crate::env::remove_var("RAYU_LOCAL_AUTO_RECALL"),
+    }
+    match prev_rayu {
+        Some(v) => crate::env::set_var("RAYU_HOME", v),
+        None => crate::env::remove_var("RAYU_HOME"),
+    }
+}

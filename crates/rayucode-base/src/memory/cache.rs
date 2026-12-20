@@ -1,8 +1,9 @@
 use crate::memory_graph::MemoryGraph;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
+use tokio::sync::Notify;
 
 // === Graph Cache ===
 
@@ -13,16 +14,27 @@ struct GraphCacheEntry {
 
 struct GraphCache {
     entries: HashMap<PathBuf, GraphCacheEntry>,
-    in_flight_warm: HashSet<PathBuf>,
+    in_flight_warm: HashMap<PathBuf, Arc<Notify>>,
 }
 
 impl GraphCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            in_flight_warm: HashSet::new(),
+            in_flight_warm: HashMap::new(),
         }
     }
+}
+
+pub(super) enum WarmClaim {
+    /// Cache already contains a fresh graph matching disk `(mtime, byte_len)`.
+    AlreadyWarm(Arc<MemoryGraph>),
+    /// Caller owns the single in-flight disk load for `path` and must call
+    /// [`finish_warm`] when done.
+    Claimed,
+    /// Another task is already loading `path`; await this `Notify` up to the
+    /// remaining cold deadline instead of parsing the same file twice.
+    InFlight(Arc<Notify>),
 }
 
 static GRAPH_CACHE: OnceLock<Mutex<GraphCache>> = OnceLock::new();
@@ -67,23 +79,38 @@ pub(super) fn cache_graph(path: PathBuf, graph: &MemoryGraph) {
     cache_graph_arc(path, Arc::new(graph.clone()));
 }
 
-/// Claim a deduplicated background warm-up slot for `path`. Returns `false` if
-/// the cache already holds a fresh graph or another warm task is in flight.
-pub(super) fn try_begin_warm(path: &PathBuf) -> bool {
+/// Claim a deduplicated cold-load slot or subscribe to an in-flight warm load.
+pub(super) fn claim_warm_or_subscribe(path: &PathBuf) -> WarmClaim {
     let stamp = graph_stamp(path);
     let Ok(mut cache) = graph_cache().lock() else {
-        return false;
+        return WarmClaim::Claimed;
     };
     if let Some(entry) = cache.entries.get(path)
         && entry.stamp == stamp
     {
-        return false;
+        return WarmClaim::AlreadyWarm(Arc::clone(&entry.graph));
     }
-    cache.in_flight_warm.insert(path.clone())
+    if let Some(notify) = cache.in_flight_warm.get(path) {
+        return WarmClaim::InFlight(Arc::clone(notify));
+    }
+    cache
+        .in_flight_warm
+        .insert(path.clone(), Arc::new(Notify::new()));
+    WarmClaim::Claimed
+}
+
+/// Claim a deduplicated background warm-up slot for `path`. Returns `false` if
+/// the cache already holds a fresh graph or another warm task is in flight.
+pub(super) fn try_begin_warm(path: &PathBuf) -> bool {
+    matches!(claim_warm_or_subscribe(path), WarmClaim::Claimed)
 }
 
 pub(super) fn finish_warm(path: &PathBuf) {
-    if let Ok(mut cache) = graph_cache().lock() {
-        cache.in_flight_warm.remove(path);
+    let notify = graph_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.in_flight_warm.remove(path));
+    if let Some(notify) = notify {
+        notify.notify_waiters();
     }
 }

@@ -189,16 +189,18 @@ fn category_weight(cat: &MemoryCategory) -> f32 {
 ///
 /// Returns `(entry_index, weighted_score)` pairs that clear adaptive corpus-
 /// and query-dependent thresholds, returning an empty Vec (`0` tokens
-/// injected) when no memory is genuinely relevant.
+/// injected) when no memory is genuinely relevant or when `deadline` expires.
 pub(super) fn rank_project_local_adaptive(
     entries: &[&MemoryEntry],
     query_text: &str,
     max_entries: usize,
+    deadline: Option<std::time::Instant>,
 ) -> Vec<(usize, f32)> {
     const K1: f32 = 1.2;
     const B: f32 = 0.75;
+    let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
 
-    if entries.is_empty() || max_entries == 0 {
+    if entries.is_empty() || max_entries == 0 || expired() {
         return Vec::new();
     }
 
@@ -207,17 +209,21 @@ pub(super) fn rank_project_local_adaptive(
         return Vec::new();
     }
 
-    // Tokenize each entry's normalized search text once.
-    let docs: Vec<Vec<String>> = entries
-        .iter()
-        .map(|e| {
+    // Tokenize each entry's normalized search text once (checking deadline
+    // periodically so multi-thousand-entry graphs never blow warm/cold caps).
+    let mut docs: Vec<Vec<String>> = Vec::with_capacity(entries.len());
+    for (idx, e) in entries.iter().enumerate() {
+        if idx & 31 == 0 && expired() {
+            return Vec::new();
+        }
+        docs.push(
             e.searchable_text()
                 .split_whitespace()
                 .filter(|t| t.len() >= 2)
                 .map(str::to_string)
-                .collect()
-        })
-        .collect();
+                .collect(),
+        );
+    }
 
     let n_actual = docs.len().max(1) as f32;
     let n_eff = n_actual.max(ADAPTIVE_IDF_CORPUS_FLOOR);
@@ -227,7 +233,10 @@ pub(super) fn rank_project_local_adaptive(
     // 1+ MB stores than indexing every token across all memories).
     let q_ref: std::collections::HashSet<&str> = q_terms.iter().map(String::as_str).collect();
     let mut df: std::collections::HashMap<&str, f32> = std::collections::HashMap::new();
-    for doc in &docs {
+    for (idx, doc) in docs.iter().enumerate() {
+        if idx & 31 == 0 && expired() {
+            return Vec::new();
+        }
         let mut seen_in_doc: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for tok in doc {
             let s = tok.as_str();
@@ -243,6 +252,9 @@ pub(super) fn rank_project_local_adaptive(
 
     let mut scored: Vec<(usize, f32)> = Vec::new();
     for (idx, doc) in docs.iter().enumerate() {
+        if idx & 31 == 0 && expired() {
+            return Vec::new();
+        }
         if doc.is_empty() {
             continue;
         }

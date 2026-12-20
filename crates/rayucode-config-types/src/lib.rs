@@ -640,6 +640,10 @@ pub struct AgentsConfig {
     /// memory recall before returning empty and warming cache in background.
     #[serde(default = "default_local_auto_recall_budget_ms")]
     pub local_auto_recall_budget_ms: u64,
+    /// Strict latency budget in milliseconds for warm-cache local project
+    /// memory ranking (clamped to `<= local_auto_recall_budget_ms`).
+    #[serde(default = "default_local_auto_recall_warm_budget_ms")]
+    pub local_auto_recall_warm_budget_ms: u64,
     /// Automatically initialize a complementary `RAYU.md` on the first
     /// eligible authorized source edit in a project that has no Rayu
     /// instruction file (`RAYU.md`, `.rayu/RAYU.md`, `RAYU.local.md`).
@@ -842,6 +846,7 @@ impl Default for AgentsConfig {
             local_auto_recall_max_tokens: default_local_auto_recall_max_tokens(),
             local_auto_recall_max_entries: default_local_auto_recall_max_entries(),
             local_auto_recall_budget_ms: default_local_auto_recall_budget_ms(),
+            local_auto_recall_warm_budget_ms: default_local_auto_recall_warm_budget_ms(),
             auto_init_rayu_md: true,
         }
     }
@@ -857,6 +862,10 @@ fn default_local_auto_recall_max_entries() -> usize {
 
 fn default_local_auto_recall_budget_ms() -> u64 {
     20
+}
+
+fn default_local_auto_recall_warm_budget_ms() -> u64 {
+    10
 }
 
 impl AgentsConfig {
