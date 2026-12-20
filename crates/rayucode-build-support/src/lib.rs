@@ -6,10 +6,11 @@ mod upgrade_verify;
 mod version_gc;
 
 pub use upgrade_verify::{
-    MANAGED_SHA256_FILENAME, VerifiedUpgradeCandidate, is_valid_version_dir_name,
-    parse_strict_semver, reverify_managed_upgrade_candidate, sha256_file_hex,
-    verify_managed_upgrade_candidate, verify_managed_upgrade_candidate_in,
-    write_version_sha256_manifest,
+    MANAGED_SHA256_FILENAME, VerifiedUpgradeCandidate, apply_verified_candidate_runtime_env,
+    discover_newer_managed_upgrade_candidate, discover_newer_managed_upgrade_candidate_in,
+    is_valid_version_dir_name, parse_strict_semver, reverify_managed_upgrade_candidate,
+    sha256_file_hex, strip_runtime_identity_env, verify_managed_upgrade_candidate,
+    verify_managed_upgrade_candidate_in, write_version_sha256_manifest,
 };
 
 pub use paths::{

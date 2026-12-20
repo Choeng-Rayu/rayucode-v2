@@ -17,6 +17,11 @@ fn prepare_server_exec(cmd: &mut std::process::Command, socket_path: &std::path:
     // before exec so we never inherit a stale on-disk endpoint through reload.
     crate::server::cleanup_socket_pair(socket_path);
     cmd.env_remove("RAYU_READY_FD");
+    // The shared daemon serves CLI, Desktop, and VS Code simultaneously.
+    // Even if CLI signed out while Desktop/VS Code remained signed in via
+    // their isolated auth files, reloading the live daemon must never abort
+    // on the CLI-only startup auth gate.
+    cmd.env("RAYU_DEFERRED_AUTH_BOOTSTRAP", "1");
 
     // The shared daemon may have inherited stderr from the client process that
     // originally spawned it. Once that client exits, later reload execs can hit
@@ -28,8 +33,8 @@ fn prepare_server_exec(cmd: &mut std::process::Command, socket_path: &std::path:
         .stderr(Stdio::null());
 }
 
-#[cfg(windows)]
-fn configure_windows_reload_handoff(cmd: &mut std::process::Command, request_id: &str) {
+#[cfg(any(windows, test))]
+pub(super) fn configure_windows_reload_handoff(cmd: &mut std::process::Command, request_id: &str) {
     let current_pid = std::process::id().to_string();
     cmd.arg("--wait-for-pid").arg(&current_pid);
     cmd.env("RAYU_RELOAD_PREDECESSOR_PID", &current_pid);

@@ -20,11 +20,14 @@
 pub mod allocator;
 pub mod background_progress;
 pub mod capabilities;
+mod reload_handoff;
 pub mod timing;
 pub mod translate;
 
 #[cfg(all(test, unix))]
 mod external_sessions_tests;
+#[cfg(all(test, unix))]
+mod reload_handoff_tests;
 #[cfg(all(test, unix))]
 mod session_presence_tests;
 #[cfg(all(test, unix))]
@@ -82,25 +85,32 @@ struct SocketIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
     modified: Option<std::time::SystemTime>,
+    #[cfg(not(unix))]
+    hash_contents: Option<String>,
+    #[cfg(not(unix))]
+    hash_modified: Option<std::time::SystemTime>,
+    #[cfg(not(unix))]
+    reload_modified: Option<std::time::SystemTime>,
 }
 
 fn socket_identity(socket: &std::path::Path) -> Option<SocketIdentity> {
-    let Ok(meta) = std::fs::metadata(socket) else {
-        return None;
-    };
-    let modified = match meta.modified() {
-        Ok(ts) => Some(ts),
-        Err(err) => {
-            rayucode_base::logging::debug(&format!(
-                "socket_identity mtime unavailable for {}: {err}",
-                socket.display()
-            ));
-            None
-        }
-    };
     #[cfg(unix)]
     {
+        let Ok(meta) = std::fs::metadata(socket) else {
+            return None;
+        };
+        let modified = match meta.modified() {
+            Ok(ts) => Some(ts),
+            Err(err) => {
+                rayucode_base::logging::debug(&format!(
+                    "socket_identity mtime unavailable for {}: {err}",
+                    socket.display()
+                ));
+                None
+            }
+        };
         use std::os::unix::fs::MetadataExt;
         Some(SocketIdentity {
             dev: meta.dev(),
@@ -110,7 +120,40 @@ fn socket_identity(socket: &std::path::Path) -> Option<SocketIdentity> {
     }
     #[cfg(not(unix))]
     {
-        Some(SocketIdentity { modified })
+        // Named pipes on Windows are not filesystem entries, so track the
+        // companion `<socket>.hash` and `rayu.reload` marker files instead.
+        let mut hash_os = socket.as_os_str().to_os_string();
+        hash_os.push(".hash");
+        let hash_path = PathBuf::from(hash_os);
+        let hash_modified = if let Ok(meta) = std::fs::metadata(&hash_path)
+            && let Ok(ts) = meta.modified()
+        {
+            Some(ts)
+        } else {
+            None
+        };
+        let hash_contents = if let Ok(contents) = std::fs::read_to_string(&hash_path) {
+            Some(contents)
+        } else {
+            None
+        };
+        if hash_modified.is_none() && hash_contents.is_none() {
+            return None;
+        }
+        let reload_modified = reload_handoff::reload_marker_path_for(socket).and_then(|path| {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return None;
+            };
+            let Ok(ts) = meta.modified() else {
+                return None;
+            };
+            Some(ts)
+        });
+        Some(SocketIdentity {
+            hash_contents,
+            hash_modified,
+            reload_modified,
+        })
     }
 }
 
@@ -145,6 +188,19 @@ fn cache_daemon_capabilities(socket: &std::path::Path, caps: &[String]) {
 fn cached_daemon_capabilities_entry(socket: &std::path::Path) -> Option<CachedDaemonCaps> {
     let cache = DAEMON_CAPS_CACHE.get()?;
     cache.lock().ok()?.get(socket).cloned()
+}
+
+pub(crate) fn invalidate_daemon_caches(socket: &std::path::Path) {
+    if let Some(cache) = DAEMON_CAPS_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.remove(socket);
+    }
+    if let Some(cache) = USER_CONNECTIONS_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.remove(socket);
+    }
 }
 
 /// Capabilities the native daemon advertises in its ping reply. `None` means
@@ -613,403 +669,7 @@ impl Drop for WindowsBridgePidFile {
     }
 }
 
-struct BridgeUpgradeController {
-    single_flight: tokio::sync::Mutex<()>,
-    last_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
-    cooldown: std::time::Duration,
-    upgrade_tx: tokio::sync::mpsc::Sender<rayucode_build_support::VerifiedUpgradeCandidate>,
-}
-
-impl BridgeUpgradeController {
-    fn new(
-        upgrade_tx: tokio::sync::mpsc::Sender<rayucode_build_support::VerifiedUpgradeCandidate>,
-    ) -> Self {
-        Self {
-            single_flight: tokio::sync::Mutex::new(()),
-            last_failed_at: std::sync::Mutex::new(None),
-            cooldown: UPGRADE_FAILURE_COOLDOWN,
-            upgrade_tx,
-        }
-    }
-
-    fn cooldown_remaining(&self) -> Option<std::time::Duration> {
-        let guard = self
-            .last_failed_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let last = (*guard)?;
-        let elapsed = last.elapsed();
-        (elapsed < self.cooldown).then(|| self.cooldown - elapsed)
-    }
-
-    fn record_failure(&self) {
-        *self
-            .last_failed_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-    }
-}
-
-#[cfg(any(unix, windows))]
-fn strip_runtime_identity_env(command: &mut std::process::Command) {
-    for key in [
-        "RAYU_RUNTIME_RELEASE_SEMVER",
-        "RAYU_RUNTIME_RELEASE_GIT_HASH",
-        "RAYU_RUNTIME_RELEASE_GIT_DATE",
-        "RAYU_RUNTIME_RELEASE_GIT_TAG",
-        "RAYU_READY_FD",
-    ] {
-        command.env_remove(key);
-    }
-}
-
-/// Perform self-upgrade of the local harness API bridge process once the daemon
-/// has accepted the idle upgrade (`SEC-1`).
-fn perform_bridge_self_upgrade(
-    verified: &rayucode_build_support::VerifiedUpgradeCandidate,
-    api_socket: &std::path::Path,
-    legacy_socket: &std::path::Path,
-) -> Result<()> {
-    rayucode_build_support::reverify_managed_upgrade_candidate(verified)
-        .context("bridge upgrade candidate changed before exec")?;
-    let mut command = std::process::Command::new(&verified.path);
-    command
-        .args(["--no-update", "api-bridge", "--api-socket"])
-        .arg(api_socket)
-        .env("RAYU_SOCKET", legacy_socket)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    strip_runtime_identity_env(&mut command);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // `File::open` and `UnixListener` set `CLOEXEC` by default on Unix, so
-        // exec atomically closes the old listener and flock on success while
-        // keeping the old bridge intact if exec returns an error.
-        let err = command.exec();
-        Err(err).context("exec replacement api-bridge failed")
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command
-            .args(["--wait-for-pid", &std::process::id().to_string()])
-            .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
-        let _child = command
-            .spawn()
-            .context("spawn replacement Windows api-bridge failed")?;
-        return Ok(());
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = command;
-        anyhow::bail!("bridge self-upgrade is unsupported on this platform");
-    }
-}
-
-async fn forward_daemon_upgrade_runtime(
-    legacy_socket: &std::path::Path,
-    candidate_path: &std::path::Path,
-) -> Result<(String, String)> {
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        Stream::connect(legacy_socket),
-    )
-    .await
-    .context("timed out connecting to daemon for upgrade_runtime")?
-    .context("failed to connect to daemon for upgrade_runtime")?;
-    write_json_line(
-        &mut stream,
-        &serde_json::json!({
-            "type": "upgrade_runtime",
-            "id": 1,
-            "candidate": candidate_path.display().to_string(),
-        }),
-    )
-    .await?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        line.clear();
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            anyhow::bail!("timed out awaiting daemon upgrade_runtime status");
-        }
-        let n = tokio::time::timeout(remaining, read_frame(&mut reader, &mut line))
-            .await
-            .context("timed out awaiting daemon upgrade_runtime status")??;
-        if n == 0 {
-            anyhow::bail!("daemon closed connection before reporting upgrade_runtime status");
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let reply: Value = serde_json::from_str(line.trim())?;
-        match reply["type"].as_str() {
-            Some("ack") => continue,
-            Some("reload_progress") => {
-                let step = reply["step"].as_str().unwrap_or("failed").to_string();
-                let message = reply["message"]
-                    .as_str()
-                    .unwrap_or("Runtime upgrade status reported.")
-                    .to_string();
-                return Ok((step, message));
-            }
-            Some("error") => {
-                let message = reply["message"]
-                    .as_str()
-                    .unwrap_or("Daemon rejected runtime upgrade.")
-                    .to_string();
-                let lower = message.to_ascii_lowercase();
-                if lower.contains("unknown") || lower.contains("unsupported") {
-                    return Ok((
-                        "unsupported".to_string(),
-                        format!(
-                            "Connected Rayu daemon does not support live runtime upgrades (missing `shared_daemon_v1` capability): {message}"
-                        ),
-                    ));
-                }
-                return Ok(("invalid".to_string(), message));
-            }
-            _ => continue,
-        }
-    }
-}
-
-async fn handle_upgrade_runtime_request(
-    api_id: u64,
-    request: &Value,
-    legacy_socket: &std::path::Path,
-    upgrade_controller: Option<&std::sync::Arc<BridgeUpgradeController>>,
-    shared_daemon_supported: bool,
-) -> (
-    ServerFrame,
-    Option<rayucode_build_support::VerifiedUpgradeCandidate>,
-) {
-    let Some(controller) = upgrade_controller else {
-        return (
-            ServerFrame::reply(
-                api_id,
-                ApiEvent::Error {
-                    code: ErrorCode::InvalidRequest,
-                    message: "upgrade_runtime is not permitted over stdio or remote connections"
-                        .into(),
-                    detail_code: None,
-                    model_code: None,
-                    request_url: None,
-                    retry_after_secs: None,
-                    notice: None,
-                },
-            ),
-            None,
-        );
-    };
-    if !shared_daemon_supported {
-        return (
-            ServerFrame::reply(
-                api_id,
-                ApiEvent::UpgradeRuntimeResult {
-                    status: "unsupported".into(),
-                    message: "Connected Rayu daemon does not support live runtime upgrades (missing `shared_daemon_v1` capability); restart or update the daemon.".into(),
-                    version: None,
-                },
-            ),
-            None,
-        );
-    }
-    let Ok(_flight_guard) = controller.single_flight.try_lock() else {
-        return (
-            ServerFrame::reply(
-                api_id,
-                ApiEvent::UpgradeRuntimeResult {
-                    status: "busy".into(),
-                    message: "Another runtime upgrade is already in progress.".into(),
-                    version: None,
-                },
-            ),
-            None,
-        );
-    };
-    if let Some(wait) = controller.cooldown_remaining() {
-        return (
-            ServerFrame::reply(
-                api_id,
-                ApiEvent::UpgradeRuntimeResult {
-                    status: "invalid".into(),
-                    message: format!(
-                        "Runtime upgrade temporarily rate-limited after a recent failed attempt (retry in {}s).",
-                        wait.as_secs().max(1)
-                    ),
-                    version: None,
-                },
-            ),
-            None,
-        );
-    }
-    let Some(candidate_str) = request["candidate"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        controller.record_failure();
-        return (
-            ServerFrame::reply(
-                api_id,
-                ApiEvent::UpgradeRuntimeResult {
-                    status: "invalid".into(),
-                    message: "upgrade_runtime requires a non-empty local candidate path.".into(),
-                    version: None,
-                },
-            ),
-            None,
-        );
-    };
-    let candidate_owned = PathBuf::from(candidate_str);
-    let verified = match tokio::task::spawn_blocking(move || {
-        rayucode_build_support::verify_managed_upgrade_candidate(&candidate_owned)
-    })
-    .await
-    {
-        Ok(Ok(verified)) => verified,
-        Ok(Err(error)) => {
-            controller.record_failure();
-            return (
-                ServerFrame::reply(
-                    api_id,
-                    ApiEvent::UpgradeRuntimeResult {
-                        status: "invalid".into(),
-                        message: format!("Runtime upgrade candidate rejected: {error}"),
-                        version: None,
-                    },
-                ),
-                None,
-            );
-        }
-        Err(_) => {
-            controller.record_failure();
-            return (
-                ServerFrame::reply(
-                    api_id,
-                    ApiEvent::UpgradeRuntimeResult {
-                        status: "failed".into(),
-                        message: "Runtime upgrade candidate verification task failed.".into(),
-                        version: None,
-                    },
-                ),
-                None,
-            );
-        }
-    };
-
-    let (step, message) = match forward_daemon_upgrade_runtime(legacy_socket, &verified.path).await
-    {
-        Ok(res) => res,
-        Err(error) => {
-            controller.record_failure();
-            return (
-                ServerFrame::reply(
-                    api_id,
-                    ApiEvent::UpgradeRuntimeResult {
-                        status: "failed".into(),
-                        message: format!("Runtime upgrade failed: {error}"),
-                        version: None,
-                    },
-                ),
-                None,
-            );
-        }
-    };
-
-    match step.as_str() {
-        "upgrading" => (
-            ServerFrame::reply(
-                api_id,
-                ApiEvent::UpgradeRuntimeResult {
-                    status: "upgrading".into(),
-                    message,
-                    version: Some(verified.version.clone()),
-                },
-            ),
-            Some(verified),
-        ),
-        "unchanged" => {
-            let bridge_older = rayucode_build_support::parse_strict_semver(&verified.version)
-                .ok()
-                .zip(
-                    rayucode_build_support::parse_strict_semver(
-                        rayucode_build_meta::update_semver(),
-                    )
-                    .ok(),
-                )
-                .is_some_and(|(cand, cur)| cand > cur);
-            if bridge_older {
-                (
-                    ServerFrame::reply(
-                        api_id,
-                        ApiEvent::UpgradeRuntimeResult {
-                            status: "upgrading".into(),
-                            message:
-                                "Daemon is already up to date; upgrading API bridge while idle."
-                                    .into(),
-                            version: Some(verified.version.clone()),
-                        },
-                    ),
-                    Some(verified),
-                )
-            } else {
-                (
-                    ServerFrame::reply(
-                        api_id,
-                        ApiEvent::UpgradeRuntimeResult {
-                            status: "unchanged".into(),
-                            message,
-                            version: Some(verified.version),
-                        },
-                    ),
-                    None,
-                )
-            }
-        }
-        "busy" | "unsupported" => (
-            ServerFrame::reply(
-                api_id,
-                ApiEvent::UpgradeRuntimeResult {
-                    status: step,
-                    message,
-                    version: None,
-                },
-            ),
-            None,
-        ),
-        _ => {
-            controller.record_failure();
-            let normalized = if step == "failed" {
-                "failed".into()
-            } else {
-                "invalid".into()
-            };
-            (
-                ServerFrame::reply(
-                    api_id,
-                    ApiEvent::UpgradeRuntimeResult {
-                        status: normalized,
-                        message,
-                        version: None,
-                    },
-                ),
-                None,
-            )
-        }
-    }
-}
+use reload_handoff::{BridgeUpgradeController, handle_upgrade_runtime_request};
 
 pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<()> {
     run_bridge_with_watchdog(api_socket, legacy_socket, std::time::Duration::from_secs(2)).await
@@ -1137,7 +797,7 @@ async fn run_bridge_with_watchdog(
         let accept_res = tokio::select! {
             biased;
             Some(verified) = upgrade_rx.recv() => {
-                match perform_bridge_self_upgrade(&verified, &api_socket, &legacy_socket) {
+                match reload_handoff::perform_bridge_self_upgrade(&verified, &api_socket, &legacy_socket) {
                     Ok(()) => return Ok(()),
                     Err(error) => {
                         eprintln!("harness API bridge: self-upgrade failed; keeping existing bridge: {error:#}");
@@ -1167,8 +827,17 @@ async fn run_bridge_with_watchdog(
         let accept_res = tokio::select! {
             biased;
             Some(verified) = upgrade_rx.recv() => {
-                match perform_bridge_self_upgrade(&verified, &api_socket, &legacy_socket) {
-                    Ok(()) => return Ok(()),
+                match reload_handoff::perform_bridge_self_upgrade(&verified, &api_socket, &legacy_socket) {
+                    Ok(()) => {
+                        drop(listener);
+                        #[cfg(windows)]
+                        {
+                            drop(_win_pid_file);
+                            std::process::exit(0);
+                        }
+                        #[cfg(not(windows))]
+                        return Ok(());
+                    }
                     Err(error) => {
                         eprintln!("harness API bridge: self-upgrade failed; keeping existing bridge: {error:#}");
                         continue;
@@ -1416,11 +1085,16 @@ where
     };
     let hello_at = std::time::Instant::now();
     // Do not claim a usable connection before the native daemon is reachable.
-    let legacy = Stream::connect(&legacy_socket)
-        .await
-        .with_context(|| format!("connect legacy socket {}", legacy_socket.display()))?;
+    // During an active `rayu.reload`, wait boundedly for the successor daemon
+    // to rebind instead of immediately failing handshakes.
+    let (legacy, waited_for_reload) =
+        reload_handoff::connect_legacy_with_reload_wait(&legacy_socket).await?;
     let daemon_connected = hello_at.elapsed();
-    let daemon_caps = daemon_capabilities_for_hello(&legacy_socket).await;
+    let daemon_caps = reload_handoff::daemon_capabilities_for_hello_with_reload_retry(
+        &legacy_socket,
+        waited_for_reload,
+    )
+    .await;
     let process_product = rayucode_base::product::Product::current();
     if daemon_caps.is_none()
         && upgrade_controller.is_some()
@@ -1606,12 +1280,17 @@ where
     const BRIDGE_OUTBOUND_QUEUE_CAPACITY: usize = 256;
     const BRIDGE_SOCKET_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+    struct OutboundChunk {
+        bytes: Vec<u8>,
+        flushed: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
     let (legacy_read, mut legacy_write) = legacy.into_split();
     let mut legacy_reader = BufReader::new(legacy_read);
     let (legacy_tx, mut legacy_rx) =
         tokio::sync::mpsc::channel::<Vec<u8>>(BRIDGE_OUTBOUND_QUEUE_CAPACITY);
     let (client_tx, mut client_rx) =
-        tokio::sync::mpsc::channel::<Vec<u8>>(BRIDGE_OUTBOUND_QUEUE_CAPACITY);
+        tokio::sync::mpsc::channel::<OutboundChunk>(BRIDGE_OUTBOUND_QUEUE_CAPACITY);
 
     let legacy_writer_handle = tokio::spawn(async move {
         let mut legacy_writer = BufWriter::new(&mut legacy_write);
@@ -1660,9 +1339,16 @@ where
 
     let client_writer = async move {
         while let Some(chunk) = client_rx.recv().await {
-            let mut batch = chunk;
+            let mut batch = chunk.bytes;
+            let mut flushed_notifiers = Vec::new();
+            if let Some(tx) = chunk.flushed {
+                flushed_notifiers.push(tx);
+            }
             while let Ok(more) = client_rx.try_recv() {
-                batch.extend_from_slice(&more);
+                batch.extend_from_slice(&more.bytes);
+                if let Some(tx) = more.flushed {
+                    flushed_notifiers.push(tx);
+                }
                 if batch.len() >= 256 * 1024 {
                     break;
                 }
@@ -1673,7 +1359,13 @@ where
             })
             .await;
             match write_res {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    for tx in flushed_notifiers {
+                        if tx.send(()).is_err() {
+                            timing::log("api-bridge outbound flush listener dropped");
+                        }
+                    }
+                }
                 Ok(Err(err)) => return Err(anyhow::Error::from(err)),
                 Err(_) => {
                     timing::log(&format!(
@@ -1695,12 +1387,17 @@ where
     let pump = async move {
         let mut api_frame = Vec::new();
         let mut legacy_frame = Vec::new();
-        let enqueue_client =
-            |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, bytes: Vec<u8>| -> Result<bool> {
-                if bytes.is_empty() {
+        let enqueue_client_chunk =
+            |tx: &tokio::sync::mpsc::Sender<OutboundChunk>, chunk: OutboundChunk| -> Result<bool> {
+                if chunk.bytes.is_empty() {
+                    if let Some(flushed) = chunk.flushed
+                        && flushed.send(()).is_err()
+                    {
+                        timing::log("api-bridge empty-chunk flush listener dropped");
+                    }
                     return Ok(true);
                 }
-                match tx.try_send(bytes) {
+                match tx.try_send(chunk) {
                     Ok(()) => Ok(true),
                     // Client writer exited (peer closed or write timed out): treat as clean disconnect.
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Ok(false),
@@ -1708,6 +1405,16 @@ where
                         Err(anyhow::anyhow!("api-bridge client outbound queue full"))
                     }
                 }
+            };
+        let enqueue_client =
+            |tx: &tokio::sync::mpsc::Sender<OutboundChunk>, bytes: Vec<u8>| -> Result<bool> {
+                enqueue_client_chunk(
+                    tx,
+                    OutboundChunk {
+                        bytes,
+                        flushed: None,
+                    },
+                )
             };
         let enqueue_legacy =
             |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, bytes: Vec<u8>| -> Result<()> {
@@ -1732,6 +1439,13 @@ where
                     return Ok::<(), anyhow::Error>(());
                 }
                 _ = legacy_tx.closed() => {
+                    invalidate_daemon_caches(&legacy_socket);
+                    if let Some(ctl) = upgrade_controller.as_ref() {
+                        reload_handoff::spawn_catchup_bridge_upgrade_if_needed(
+                            legacy_socket.clone(),
+                            std::sync::Arc::clone(ctl),
+                        );
+                    }
                     let frame = ServerFrame::event(ApiEvent::Error {
                         code: ErrorCode::Internal,
                         message: "daemon connection closed".into(),
@@ -1744,7 +1458,7 @@ where
                     if let Ok(bytes) = encode_json_line(&frame) {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
-                            client_tx.send(bytes),
+                            client_tx.send(OutboundChunk { bytes, flushed: None }),
                         )
                         .await;
                     }
@@ -1787,7 +1501,7 @@ where
                             let bytes = encode_json_line(&frame)?;
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_secs(2),
-                                client_tx.send(bytes),
+                                client_tx.send(OutboundChunk { bytes, flushed: None }),
                             )
                             .await;
                             return Ok(());
@@ -1916,13 +1630,54 @@ where
                         )
                         .await;
                         let bytes = encode_frames_timed(&[reply_frame], &mut pending, "bridge")?;
-                        if !enqueue_client(&client_tx, bytes)? {
-                            return Ok(());
-                        }
-                        if let (Some(verified), Some(controller)) =
+                        if let (Some((verified, _flight_guard)), Some(controller)) =
                             (trigger_self_upgrade, upgrade_controller.as_ref())
                         {
-                            let _ = controller.upgrade_tx.try_send(verified);
+                            let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+                            let enqueued = enqueue_client_chunk(
+                                &client_tx,
+                                OutboundChunk {
+                                    bytes,
+                                    flushed: Some(flushed_tx),
+                                },
+                            )?;
+                            if enqueued {
+                                if tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    flushed_rx,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    timing::log(
+                                        "timed out awaiting upgrade_runtime reply flush before bridge self-upgrade",
+                                    );
+                                }
+                                // Wait briefly for the caller to consume the reply and close cleanly
+                                // before exec() / Windows exit tears down the socket/pipe.
+                                if tokio::time::timeout(
+                                    std::time::Duration::from_millis(250),
+                                    read_frame_bytes(&mut reader, &mut api_frame),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    timing::log(
+                                        "proceeding with bridge self-upgrade after client close grace window",
+                                    );
+                                }
+                            }
+                            // The daemon already accepted the upgrade; always schedule the
+                            // bridge self-upgrade even if the requesting client closed early.
+                            if let Err(err) = controller.upgrade_tx.try_send(verified) {
+                                timing::log(&format!(
+                                    "failed to schedule bridge self-upgrade: {err}"
+                                ));
+                            }
+                            return Ok(());
+                        }
+                        if !enqueue_client(&client_tx, bytes)? {
+                            return Ok(());
                         }
                         continue;
                     }
@@ -2042,6 +1797,13 @@ where
                     let n = match n {
                         Ok(n) => n,
                         Err(error) => {
+                            invalidate_daemon_caches(&legacy_socket);
+                            if let Some(ctl) = upgrade_controller.as_ref() {
+                                reload_handoff::spawn_catchup_bridge_upgrade_if_needed(
+                                    legacy_socket.clone(),
+                                    std::sync::Arc::clone(ctl),
+                                );
+                            }
                             let frame = ServerFrame::event(ApiEvent::Error {
                                 code: ErrorCode::Internal,
                                 message: format!("daemon stream read error: {error}"),
@@ -2054,7 +1816,7 @@ where
                             if let Ok(bytes) = encode_json_line(&frame) {
                                 let _ = tokio::time::timeout(
                                     std::time::Duration::from_secs(2),
-                                    client_tx.send(bytes),
+                                    client_tx.send(OutboundChunk { bytes, flushed: None }),
                                 )
                                 .await;
                             }
@@ -2062,6 +1824,13 @@ where
                         }
                     };
                     if n == 0 {
+                        invalidate_daemon_caches(&legacy_socket);
+                        if let Some(ctl) = upgrade_controller.as_ref() {
+                            reload_handoff::spawn_catchup_bridge_upgrade_if_needed(
+                                legacy_socket.clone(),
+                                std::sync::Arc::clone(ctl),
+                            );
+                        }
                         let frame = ServerFrame::event(ApiEvent::Error {
                             code: ErrorCode::Internal,
                             message: "daemon connection closed".into(),
@@ -2074,7 +1843,7 @@ where
                         let bytes = encode_json_line(&frame)?;
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
-                            client_tx.send(bytes),
+                            client_tx.send(OutboundChunk { bytes, flushed: None }),
                         )
                         .await;
                         return Ok(());
