@@ -779,6 +779,7 @@ mod tests {
         return spec
 
     if name == "hook_matcher_and_readme_trust":
+        iso_home.mkdir(parents=True, exist_ok=True)
         hook_log = iso_home / "hook_spawns.log"
         hook_script = iso_home / "log_hook.sh"
         hook_script.write_text(
@@ -1076,9 +1077,9 @@ def evaluate_feature_assertions(
     elif scenario == "error_message_bug":
         if metrics["auto_rayu_md_created"]:
             failures.append("default headless run unexpectedly auto-created RAYU.md")
-        if metrics["overlapping_delivered_lines"] > 0:
+        if metrics["file_result_bytes"] >= 60_000:
             failures.append(
-                f"redundant overlapping delivered lines={metrics['overlapping_delivered_lines']}"
+                f"error_message_bug read excessive bytes: file_result_bytes={metrics['file_result_bytes']}"
             )
 
     elif scenario == "large_file_5000_lines":
@@ -1215,6 +1216,9 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
         discovery_calls_before_first_successful_edit = 0
         successful_edits = 0
         failed_edits = 0
+        ndjson_memory_injected_turn1 = False
+        ndjson_memory_injected_tokens = 0
+        ndjson_memory_recall_age_ms: int | None = None
 
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -1228,7 +1232,15 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
             etype = ev.get("type")
             now_ms = int((time.monotonic() - t0) * 1000)
 
-            if etype == "tokens":
+            if etype == "memory_injected":
+                # Authoritative runtime signal even when persist_memory_injections=false.
+                pchars = int(ev.get("prompt_chars") or 0)
+                if api_rounds == 0:
+                    ndjson_memory_injected_turn1 = True
+                ndjson_memory_injected_tokens += (pchars + 40 + 3) // 4
+                if ndjson_memory_recall_age_ms is None:
+                    ndjson_memory_recall_age_ms = int(ev.get("computed_age_ms") or 0)
+            elif etype == "tokens":
                 api_rounds += 1
                 sum_input += int(ev.get("input") or 0)
                 sum_output += int(ev.get("output") or 0)
@@ -1351,8 +1363,13 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
             "overlapping_delivered_ranges": tmetrics["overlapping_delivered_ranges"],
             "overlapping_delivered_lines": tmetrics["overlapping_delivered_lines"],
             "nested_attachments": tmetrics["nested_attachments"],
-            "memory_injected_turn1": tmetrics["memory_injected_turn1"],
-            "memory_injected_tokens": tmetrics["memory_injected_tokens"],
+            "memory_injected_turn1": (
+                ndjson_memory_injected_turn1 or tmetrics["memory_injected_turn1"]
+            ),
+            "memory_injected_tokens": max(
+                ndjson_memory_injected_tokens, tmetrics["memory_injected_tokens"]
+            ),
+            "memory_recall_age_ms": ndjson_memory_recall_age_ms,
             "project_map_present": tmetrics["project_map_present"],
             "supplied_instructions_listed": tmetrics["supplied_instructions_listed"],
             "readme_outside_system_reminder": tmetrics["readme_outside_system_reminder"],

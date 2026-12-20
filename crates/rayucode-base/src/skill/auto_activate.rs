@@ -359,7 +359,7 @@ pub fn message_is_matchable(message: &str) -> bool {
 /// invocations bypass `select_skill` completely.
 fn is_localized_micro_edit(message: &str) -> bool {
     let words: Vec<&str> = message.split_whitespace().collect();
-    if words.is_empty() || words.len() > 16 {
+    if words.is_empty() || words.len() > 36 {
         return false;
     }
     let lower = message.to_ascii_lowercase();

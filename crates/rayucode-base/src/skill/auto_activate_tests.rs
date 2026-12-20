@@ -252,6 +252,15 @@ fn scope_gating_suppresses_workflow_skills_on_micro_edits_without_blocking_real_
         .is_none(),
         "localized file:line fix should go straight to targeted read/edit"
     );
+    assert!(
+        select_skill(
+            "Fix typo/off-by-one bug in src/window.rs:210 using read and edit and verify with rustc --test src/window.rs -o /tmp/bench_sk && /tmp/bench_sk.",
+            &skills,
+            AutoActivateThresholds::default(),
+        )
+        .is_none(),
+        "localized file:line fix with inline verification command must still be scope-gated"
+    );
     let debug_pick = select_skill(
         "Investigate intermittent test failures and unexpected crashes in auth",
         &skills,
