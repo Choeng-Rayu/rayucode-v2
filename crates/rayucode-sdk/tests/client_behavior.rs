@@ -1286,4 +1286,5 @@ fn tool_names_arrive_before_any_arguments_and_interleaved_inputs_keep_call_ids()
     }
 }
 
+#[path = "client_behavior/part_02.rs"]
 mod part_02;

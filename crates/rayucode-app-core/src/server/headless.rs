@@ -461,18 +461,13 @@ fn explicit_route_matches_agent(
 
     // Explicit non-Rayu `route_api_method_override` or `provider_key_override`
     // must never silently land on a Rayu-hosted agent.
-    if agent_is_rayu
+    !(agent_is_rayu
         && (route_api_method_override
             .map(str::trim)
             .is_some_and(|m| !m.is_empty())
             || provider_key_override
                 .map(str::trim)
-                .is_some_and(|k| !k.is_empty()))
-    {
-        return false;
-    }
-
-    true
+                .is_some_and(|k| !k.is_empty())))
 }
 
 /// Whether a resolved provider model satisfies a requested model id.
