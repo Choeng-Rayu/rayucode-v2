@@ -767,8 +767,7 @@ enum SelfDevProductContext {
 }
 
 impl SelfDevProductContext {
-    fn from_working_dir(working_dir: Option<&Path>) -> Self {
-        let _ = working_dir;
+    fn from_working_dir(_working_dir: Option<&Path>) -> Self {
         Self::Tui
     }
 
@@ -1166,15 +1165,23 @@ fn collect_instruction_files_from_dirs(
     // Helper to load a non-empty file if it exists, returning (formatted_content, trimmed, raw_size)
     let load_file = |path: &Path, label: &str| -> Option<(String, String, usize)> {
         if path.exists() {
-            std::fs::read_to_string(path).ok().and_then(|content| {
-                let trimmed = content.trim();
-                if trimmed.is_empty() {
+            let content = match std::fs::read_to_string(path) {
+                Ok(content) => content,
+                Err(err) => {
+                    crate::logging::debug(&format!(
+                        "Failed to read instruction file {}: {err}",
+                        path.display()
+                    ));
                     return None;
                 }
-                let raw_size = content.len();
-                let formatted = format!("# {}\n\n{}", label, trimmed);
-                Some((formatted, trimmed.to_string(), raw_size))
-            })
+            };
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let raw_size = content.len();
+            let formatted = format!("# {}\n\n{}", label, trimmed);
+            Some((formatted, trimmed.to_string(), raw_size))
         } else {
             None
         }
@@ -1335,11 +1342,20 @@ fn load_prompt_overlay_files_from_dir(working_dir: Option<&Path>) -> (Option<Str
 
     let load_file = |path: &Path, label: &str| -> Option<(String, usize)> {
         if path.exists() {
-            std::fs::read_to_string(path).ok().map(|content| {
-                let raw_size = content.len();
-                let formatted = format!("# {}\n\n{}", label, content.trim());
-                (formatted, raw_size)
-            })
+            match std::fs::read_to_string(path) {
+                Ok(content) => {
+                    let raw_size = content.len();
+                    let formatted = format!("# {}\n\n{}", label, content.trim());
+                    Some((formatted, raw_size))
+                }
+                Err(err) => {
+                    crate::logging::debug(&format!(
+                        "Failed to read prompt overlay {}: {err}",
+                        path.display()
+                    ));
+                    None
+                }
+            }
         } else {
             None
         }
@@ -1390,11 +1406,20 @@ fn load_preferred_tools_files_from_dir(working_dir: Option<&Path>) -> (Option<St
 
     let load_file = |path: &Path, label: &str| -> Option<(String, usize)> {
         if path.exists() {
-            std::fs::read_to_string(path).ok().map(|content| {
-                let raw_size = content.len();
-                let formatted = format!("# {}\n\n{}", label, content.trim());
-                (formatted, raw_size)
-            })
+            match std::fs::read_to_string(path) {
+                Ok(content) => {
+                    let raw_size = content.len();
+                    let formatted = format!("# {}\n\n{}", label, content.trim());
+                    Some((formatted, raw_size))
+                }
+                Err(err) => {
+                    crate::logging::debug(&format!(
+                        "Failed to read prompt overlay {}: {err}",
+                        path.display()
+                    ));
+                    None
+                }
+            }
         } else {
             None
         }

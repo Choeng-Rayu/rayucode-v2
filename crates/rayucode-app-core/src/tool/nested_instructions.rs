@@ -32,14 +32,13 @@ const NESTED_NAMES: &[&str] = &[
 ];
 
 fn nested_instructions_disabled() -> bool {
-    std::env::var("RAYU_DISABLE_NESTED_INSTRUCTIONS")
-        .ok()
-        .is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes"
-            )
-        })
+    match std::env::var("RAYU_DISABLE_NESTED_INSTRUCTIONS") {
+        Ok(raw) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => false,
+    }
 }
 
 fn is_whole_read_request(input: &Value) -> bool {
@@ -75,9 +74,9 @@ pub(crate) fn attach_pending_for_read(
     let Ok(read_canon) = std::fs::canonicalize(&resolved_read) else {
         return;
     };
-    let Ok(rel_read) = read_canon.strip_prefix(&root_canon) else {
+    if read_canon.strip_prefix(&root_canon).is_err() {
         return;
-    };
+    }
     let Some(read_parent) = read_canon.parent() else {
         return;
     };
@@ -199,7 +198,6 @@ pub(crate) fn attach_pending_for_read(
         }
     }
 
-    let _ = rel_read;
     let mut footer_bytes: Option<usize> = None;
     if !blocks.is_empty() {
         let joined = blocks.join("\n\n");

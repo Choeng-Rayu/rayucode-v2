@@ -270,9 +270,18 @@ impl RayuProvider {
             let raw_retry_after_secs = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .filter(|&s| s > 0);
+                .and_then(|v| match v.to_str() {
+                    Ok(s) => match s.trim().parse::<i64>() {
+                        Ok(secs) if secs > 0 => Some(secs),
+                        _ => None,
+                    },
+                    Err(err) => {
+                        rayucode_base::logging::debug(&format!(
+                            "Rayu gateway Retry-After header non-UTF-8: {err}"
+                        ));
+                        None
+                    }
+                });
             let retry_after_secs = raw_retry_after_secs.or_else(|| {
                 retry_after
                     .map(|r| {
@@ -283,11 +292,12 @@ impl RayuProvider {
                     .filter(|&s| s > 0)
             });
             let limit_header = rayucode_base::rayu::extract_rayu_limit_header(response.headers());
-            let should_retry = response
-                .headers()
-                .get("x-should-retry")
-                .and_then(|v| v.to_str().ok())
-                .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+            let should_retry = response.headers().get("x-should-retry").is_none_or(|v| {
+                match v.to_str() {
+                    Ok(s) => !s.eq_ignore_ascii_case("false"),
+                    Err(_) => true,
+                }
+            });
             let body = rayucode_provider_core::http_error_body(response, "Rayu gateway").await;
             rayucode_base::logging::warn(&format!(
                 "Rayu gateway request failed (HTTP {status}, endpoint={url}, request_id={request_id}, x_rayu_limit={limit_header:?}, retry_after={retry_after_secs:?}, should_retry={should_retry}): {}",

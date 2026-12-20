@@ -93,30 +93,46 @@ struct RefreshFileLockGuard {
 
 impl Drop for RefreshFileLockGuard {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        if let Err(err) = self.file.unlock() {
+            crate::logging::debug(&format!("rayu refresh lock unlock failed: {err}"));
+        }
     }
 }
 
 async fn acquire_refresh_file_lock(product: Product) -> Option<RefreshFileLockGuard> {
     let lock_path = refresh_lock_path_for(product);
-    tokio::task::spawn_blocking(move || {
-        if let Some(parent) = lock_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    let join = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = lock_path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            crate::logging::debug(&format!(
+                "rayu refresh lock dir create failed {}: {err}",
+                parent.display()
+            ));
         }
-        let file = std::fs::OpenOptions::new()
+        let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(&lock_path)
-            .ok()?;
+        else {
+            return None;
+        };
         crate::storage::harden_secret_file_permissions(&lock_path);
-        file.lock().ok()?;
+        if file.lock().is_err() {
+            return None;
+        }
         Some(RefreshFileLockGuard { file })
     })
-    .await
-    .ok()
-    .flatten()
+    .await;
+    match join {
+        Ok(guard) => guard,
+        Err(err) => {
+            crate::logging::debug(&format!("rayu refresh lock task join failed: {err}"));
+            None
+        }
+    }
 }
 
 /// Return a non-expired access token for the running product, refreshing when needed.
@@ -127,7 +143,16 @@ pub async fn access_token() -> Option<String> {
 
 /// Return a non-expired access token for `product`, refreshing when needed.
 pub async fn access_token_for(product: Product) -> Option<String> {
-    access_token_result_for(product).await.ok()
+    match access_token_result_for(product).await {
+        Ok(token) => Some(token),
+        Err(err) => {
+            crate::logging::debug(&format!(
+                "rayu access token unavailable for {}: {err}",
+                product.as_str()
+            ));
+            None
+        }
+    }
 }
 
 /// Return a non-expired access token for the running product with a typed error.
@@ -190,7 +215,16 @@ pub async fn refresh_access_token(stale: Option<&str>) -> Option<String> {
 /// session and that token is returned without a network round trip.
 /// Never panics and never logs token material.
 pub async fn refresh_access_token_for(product: Product, stale: Option<&str>) -> Option<String> {
-    refresh_access_token_result_for(product, stale).await.ok()
+    match refresh_access_token_result_for(product, stale).await {
+        Ok(token) => Some(token),
+        Err(err) => {
+            crate::logging::debug(&format!(
+                "rayu token refresh unavailable for {}: {err}",
+                product.as_str()
+            ));
+            None
+        }
+    }
 }
 
 /// Exchange the running product's stored refresh token with a typed error.
@@ -310,11 +344,14 @@ fn session_still_current(product: Product, session: &RayuSession) -> Option<Rayu
 }
 
 fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&secs| secs > 0)
+    let value = headers.get(reqwest::header::RETRY_AFTER)?;
+    let Ok(raw) = value.to_str() else {
+        return None;
+    };
+    let Ok(secs) = raw.trim().parse::<u64>() else {
+        return None;
+    };
+    (secs > 0).then_some(secs)
 }
 
 fn refresh_retry_delay(retry_after_secs: Option<u64>) -> Duration {

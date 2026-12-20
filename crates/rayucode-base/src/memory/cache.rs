@@ -87,8 +87,20 @@ fn graph_cache() -> &'static Mutex<GraphCache> {
 }
 
 fn graph_stamp(path: &PathBuf) -> Option<(Option<SystemTime>, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok(), meta.len()))
+    let Ok(meta) = std::fs::metadata(path) else {
+        return None;
+    };
+    let modified = match meta.modified() {
+        Ok(ts) => Some(ts),
+        Err(err) => {
+            crate::logging::debug(&format!(
+                "memory cache mtime unavailable for {}: {err}",
+                path.display()
+            ));
+            None
+        }
+    };
+    Some((modified, meta.len()))
 }
 
 /// Zero-copy Arc lookup for read-only recall paths (avoids cloning 1+ MB
@@ -96,7 +108,9 @@ fn graph_stamp(path: &PathBuf) -> Option<(Option<SystemTime>, u64)> {
 /// so rapid same-tick writes invalidate reliably.
 pub(super) fn cached_graph_arc(path: &PathBuf) -> Option<Arc<MemoryGraph>> {
     let stamp = graph_stamp(path);
-    let cache = graph_cache().lock().ok()?;
+    let Ok(cache) = graph_cache().lock() else {
+        return None;
+    };
     let entry = cache.entries.get(path)?;
     if entry.stamp == stamp {
         Some(Arc::clone(&entry.graph))
@@ -146,19 +160,26 @@ pub(super) fn claim_warm_or_subscribe(path: &PathBuf) -> WarmClaim {
 }
 
 fn finish_warm_generation(path: &PathBuf, generation: u64) {
-    let tx = graph_cache().lock().ok().and_then(|mut cache| {
-        let matches = cache
-            .in_flight_warm
-            .get(path)
-            .is_some_and(|entry| entry.generation == generation);
-        if matches {
-            cache.in_flight_warm.remove(path).map(|entry| entry.tx)
-        } else {
-            None
+    let tx = match graph_cache().lock() {
+        Ok(mut cache) => {
+            let matches = cache
+                .in_flight_warm
+                .get(path)
+                .is_some_and(|entry| entry.generation == generation);
+            if matches {
+                cache.in_flight_warm.remove(path).map(|entry| entry.tx)
+            } else {
+                None
+            }
         }
-    });
-    if let Some(tx) = tx {
-        let _ = tx.send(true);
+        Err(_) => None,
+    };
+    if let Some(tx) = tx
+        && let Err(err) = tx.send(true)
+    {
+        crate::logging::debug(&format!(
+            "memory cache warm notify skipped (no active waiters): {err}"
+        ));
     }
 }
 

@@ -352,9 +352,8 @@ pub trait Provider: Send + Sync {
     /// this provider handle or taking session locks. Never blocks on network I/O.
     fn hosted_default_subagent_model_for(
         &self,
-        product: rayucode_core::product::Product,
+        _product: rayucode_core::product::Product,
     ) -> HostedDefaultSubagentModel {
-        let _ = product;
         self.hosted_default_subagent_model()
     }
 

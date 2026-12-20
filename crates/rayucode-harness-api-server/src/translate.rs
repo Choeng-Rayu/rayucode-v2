@@ -1053,9 +1053,17 @@ impl BridgeState {
             "list_sessions" => {
                 let list_started = std::time::Instant::now();
                 let include_external = request["include_external"].as_bool().unwrap_or(false);
-                let sources: Option<Vec<String>> = request
-                    .get("sources")
-                    .and_then(|value| serde_json::from_value(value.clone()).ok());
+                let sources: Option<Vec<String>> = request.get("sources").and_then(|value| {
+                    match serde_json::from_value(value.clone()) {
+                        Ok(parsed) => Some(parsed),
+                        Err(err) => {
+                            rayucode_base::logging::debug(&format!(
+                                "list_sessions invalid sources filter ignored: {err}"
+                            ));
+                            None
+                        }
+                    }
+                });
                 // Opt-in sources (Antigravity) are only *discovered* when named,
                 // so older clients never receive an external row they cannot
                 // label or open. Already-imported sessions are ordinary Rayu

@@ -521,8 +521,9 @@ impl RayuGatewayError {
                 let cap = self
                     .parsed
                     .credit_limit
-                    .map(|limit| format!(" ({} credits)", format_compact_number(limit)))
-                    .unwrap_or_default();
+                    .map_or_else(String::new, |limit| {
+                        format!(" ({} credits)", format_compact_number(limit))
+                    });
                 let mut n = base(
                     TurnNoticeSeverity::Limit,
                     "api_key_limit",
@@ -1096,8 +1097,7 @@ pub fn extract_turn_notice_from_text(text: &str) -> Option<TurnNotice> {
             let custom = parsed
                 .message
                 .as_deref()
-                .map(sanitize_custom_error_message)
-                .unwrap_or_default();
+                .map_or_else(String::new, sanitize_custom_error_message);
             if !custom.is_empty() {
                 return Some(TurnNotice {
                     severity: TurnNoticeSeverity::Limit,

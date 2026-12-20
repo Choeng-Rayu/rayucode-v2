@@ -921,8 +921,20 @@ async fn broadcast_swarm_status_now(
 
     // Snapshot file touches and non-blocking session metadata before locking
     // `swarm_members` so we never hold the member map lock across `.await`.
-    let file_touch = FILE_TOUCH_HOOK.read().ok().and_then(|guard| guard.clone());
-    let sessions = SESSIONS_HOOK.read().ok().and_then(|guard| guard.clone());
+    let file_touch = match FILE_TOUCH_HOOK.read() {
+        Ok(guard) => guard.clone(),
+        Err(err) => {
+            crate::logging::debug(&format!("swarm FILE_TOUCH_HOOK lock poisoned: {err}"));
+            None
+        }
+    };
+    let sessions = match SESSIONS_HOOK.read() {
+        Ok(guard) => guard.clone(),
+        Err(err) => {
+            crate::logging::debug(&format!("swarm SESSIONS_HOOK lock poisoned: {err}"));
+            None
+        }
+    };
     let mut files_by_session: HashMap<String, Vec<String>> = HashMap::new();
     let mut meta_by_session: HashMap<String, NonBlockingSessionMeta> = HashMap::new();
     for sid in &session_ids {

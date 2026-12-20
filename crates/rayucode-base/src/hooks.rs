@@ -1030,7 +1030,11 @@ async fn run_capturing_command(
             use tokio::io::AsyncWriteExt;
             // A hook that exits without reading stdin closes the pipe; that
             // is fine, its stdout still counts.
-            let _ = stdin.write_all(stdin_payload.as_bytes()).await;
+            if let Err(err) = stdin.write_all(stdin_payload.as_bytes()).await {
+                crate::logging::debug(&format!(
+                    "Hook '{hook_name}' stdin write ended early: {err}"
+                ));
+            }
         }
         child.wait_with_output().await
     })

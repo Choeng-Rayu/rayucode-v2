@@ -302,7 +302,9 @@ pub fn settings_path() -> Result<PathBuf> {
 /// turn on a shared multi-product daemon. Prefers the product that paired
 /// Telegram (or another product signed into that same linked account).
 pub(crate) fn linked_turn_product() -> Option<rayucode_core::product::Product> {
-    let settings = load().ok().flatten()?;
+    let Ok(Some(settings)) = load() else {
+        return None;
+    };
     match settings.mode {
         Mode::Hosted {
             account,
@@ -323,7 +325,9 @@ pub(crate) fn linked_turn_product() -> Option<rayucode_core::product::Product> {
 /// with a 2-module quiet zone around the matrix.
 pub fn qr_svg_path(data: &str) -> Option<(usize, String)> {
     use qrcode::{Color, QrCode};
-    let code = QrCode::new(data.as_bytes()).ok()?;
+    let Ok(code) = QrCode::new(data.as_bytes()) else {
+        return None;
+    };
     let width = code.width();
     const QUIET: usize = 2;
     let total = width + QUIET * 2;
@@ -419,13 +423,18 @@ impl Cursor {
                 // Older cursors recorded only the offset. Use the file timestamp
                 // until a newly received update writes a timestamp explicitly.
                 if cursor.last_update_at.is_none() && cursor.after != 0 {
-                    cursor.last_update_at = path
-                        .metadata()
-                        .ok()
-                        .and_then(|metadata| metadata.modified().ok())
-                        .map(|modified| {
-                            chrono::DateTime::<chrono::Utc>::from(modified).timestamp()
-                        });
+                    cursor.last_update_at = match path.metadata().and_then(|m| m.modified()) {
+                        Ok(modified) => {
+                            Some(chrono::DateTime::<chrono::Utc>::from(modified).timestamp())
+                        }
+                        Err(err) => {
+                            crate::logging::debug(&format!(
+                                "telegram cursor mtime fallback failed for {}: {err}",
+                                path.display()
+                            ));
+                            None
+                        }
+                    };
                 }
                 return Ok(cursor);
             }

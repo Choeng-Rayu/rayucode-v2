@@ -33,9 +33,21 @@ pub(crate) struct FileFingerprint {
 
 impl FileFingerprint {
     pub(crate) fn capture(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return None;
+        };
+        let modified = match meta.modified() {
+            Ok(ts) => Some(ts),
+            Err(err) => {
+                crate::logging::debug(&format!(
+                    "exposure_store mtime unavailable for {}: {err}",
+                    path.display()
+                ));
+                None
+            }
+        };
         Some(Self {
-            modified: meta.modified().ok(),
+            modified,
             byte_len: meta.len(),
         })
     }
@@ -468,11 +480,12 @@ pub(crate) fn evict_session(session_id: &str) {
 }
 
 pub(crate) fn current_compaction_generation(session_id: &str) -> usize {
-    registry()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(session_id).map(|s| s.compaction_generation))
-        .unwrap_or(0)
+    match registry().lock() {
+        Ok(map) => map
+            .get(session_id)
+            .map_or(0, |s| s.compaction_generation),
+        Err(_) => 0,
+    }
 }
 
 /// Claim the once-per-session automatic `RAYU.md` initialization check after

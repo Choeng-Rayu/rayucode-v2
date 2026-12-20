@@ -274,7 +274,13 @@ pub(super) async fn execute_for_product(
             let working_dir = agent
                 .working_dir()
                 .map(std::path::PathBuf::from)
-                .or_else(|| std::env::current_dir().ok())
+                .or_else(|| match std::env::current_dir() {
+                    Ok(dir) => Some(dir),
+                    Err(err) => {
+                        crate::logging::debug(&format!("/init cwd fallback failed: {err}"));
+                        None
+                    }
+                })
                 .ok_or_else(|| anyhow::anyhow!("No active working directory for /init"))?;
             let outcome = crate::project_init::run_init(&working_dir, opts)?;
             let message = outcome.summary_message();
@@ -3017,11 +3023,21 @@ fn memory_list_snapshot(
         };
         let bytes = content.len();
         let tokens = crate::util::estimate_tokens(&content);
-        let modified_ms = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64);
+        let modified_ms = match std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(std::io::Error::other)
+            }) {
+            Ok(d) => Some(d.as_millis() as u64),
+            Err(err) => {
+                crate::logging::debug(&format!(
+                    "context instruction mtime failed for {}: {err}",
+                    path.display()
+                ));
+                None
+            }
+        };
         let preview: String = content.chars().take(280).collect();
         instruction_files.push(json!({
             "name": label,

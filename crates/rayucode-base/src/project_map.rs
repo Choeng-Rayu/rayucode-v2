@@ -113,12 +113,9 @@ pub fn render_session_project_map_and_readme(
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, Slot>>> = LazyLock::new(Default::default);
 
     let key = working_dir.to_path_buf();
-    let slot = CACHE
-        .lock()
-        .map(|mut cache| cache.entry(key).or_default().clone())
-        .ok();
-    let Some(slot) = slot else {
-        return render_session_project_map_and_readme_uncached(working_dir);
+    let slot = match CACHE.lock() {
+        Ok(mut cache) => cache.entry(key).or_default().clone(),
+        Err(_) => return render_session_project_map_and_readme_uncached(working_dir),
     };
     let mut entry = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((at, cached)) = entry.as_ref()
@@ -397,9 +394,13 @@ fn join_lines_within_budget(lines: &[String], max_chars: usize) -> Option<String
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
-    let file = File::open(path).ok()?;
+    let Ok(file) = File::open(path) else {
+        return None;
+    };
     let mut buf = Vec::new();
-    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    if file.take(max_bytes as u64).read_to_end(&mut buf).is_err() {
+        return None;
+    }
     if buf.contains(&0) {
         return None;
     }
@@ -506,11 +507,13 @@ fn parse_package_json(
         Some(serde_json::Value::Array(arr)) => {
             arr.iter().filter_map(serde_json::Value::as_str).collect()
         }
-        Some(serde_json::Value::Object(obj)) => obj
+        Some(serde_json::Value::Object(obj)) => match obj
             .get("packages")
             .and_then(serde_json::Value::as_array)
-            .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
-            .unwrap_or_default(),
+        {
+            Some(arr) => arr.iter().filter_map(serde_json::Value::as_str).collect(),
+            None => Vec::new(),
+        },
         _ => Vec::new(),
     };
     if !ws_patterns.is_empty() {

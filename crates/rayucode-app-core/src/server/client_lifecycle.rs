@@ -2083,9 +2083,25 @@ pub(super) async fn handle_client(
                     // interactive client's stdin forwarder so we restore it
                     // once the Telegram turn finishes or disconnects.
                     let terminal_input = if is_telegram_turn {
-                        tokio::time::timeout(Duration::from_millis(250), agent.lock()).await.ok()
+                        match tokio::time::timeout(Duration::from_millis(250), agent.lock()).await {
+                            Ok(guard) => Some(guard),
+                            Err(elapsed) => {
+                                crate::logging::debug(&format!(
+                                    "telegram turn stdin lock timed out: {elapsed}"
+                                ));
+                                None
+                            }
+                        }
                     } else {
-                        agent.try_lock().ok()
+                        match agent.try_lock() {
+                            Ok(guard) => Some(guard),
+                            Err(err) => {
+                                crate::logging::debug(&format!(
+                                    "agent stdin try_lock busy: {err}"
+                                ));
+                                None
+                            }
+                        }
                     };
                     if let Some(mut agent) = terminal_input {
                         if is_telegram_turn {

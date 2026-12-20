@@ -51,37 +51,43 @@ impl Session {
     /// Read a session's saved overrides from the sidecar file only, without
     /// parsing the (possibly huge) transcript snapshot.
     pub fn read_agent_model_overrides(id: &str) -> AgentModelOverrides {
-        path(id)
-            .ok()
-            .and_then(|path| read_saved(&path))
-            .unwrap_or_default()
+        match path(id) {
+            Ok(p) => {
+                if let Some(saved) = read_saved(&p) {
+                    return saved;
+                }
+                AgentModelOverrides::new()
+            }
+            Err(err) => {
+                crate::logging::debug(&format!("agent_models path failed for {id}: {err}"));
+                AgentModelOverrides::new()
+            }
+        }
     }
 
     /// Return the session's current overrides, preferring the sidecar file
     /// (including an explicit empty `{}` clear) over the in-memory copy.
     pub fn current_agent_model_overrides(&self) -> AgentModelOverrides {
-        path(&self.id)
-            .ok()
-            .and_then(|path| read_saved(&path))
-            .unwrap_or_else(|| self.agent_model_overrides.clone())
+        match path(&self.id) {
+            Ok(p) => read_saved(&p).unwrap_or_else(|| self.agent_model_overrides.clone()),
+            Err(_) => self.agent_model_overrides.clone(),
+        }
     }
 
     /// True once `"swarm"` has been written or cleared via the canonical
     /// override store so legacy `Session.subagent_model` values cannot override
     /// or resurrect a cleared pin.
     pub fn swarm_override_is_synced(id: &str) -> bool {
-        swarm_sync_marker_path(id)
-            .ok()
-            .is_some_and(|marker| marker.exists())
+        matches!(swarm_sync_marker_path(id), Ok(marker) if marker.exists())
     }
 
     /// Read the session's effective saved worker choice (`agent_model_overrides["swarm"]`
     /// first, falling back to legacy `Session.subagent_model` only while unsynced).
     pub fn effective_subagent_model(&self) -> Option<String> {
-        let current = path(&self.id)
-            .ok()
-            .and_then(|path| read_saved(&path))
-            .unwrap_or_else(|| self.agent_model_overrides.clone());
+        let current = match path(&self.id) {
+            Ok(p) => read_saved(&p).unwrap_or_else(|| self.agent_model_overrides.clone()),
+            Err(_) => self.agent_model_overrides.clone(),
+        };
         if let Some(canonical) = current
             .get("swarm")
             .map(|v| v.trim())
@@ -170,10 +176,19 @@ impl Session {
     /// pre-resolving `profile:<name>` references. Prefers the sidecar file
     /// (including an explicit empty `{}` clear) over `self.agent_model_overrides`.
     pub fn raw_agent_model_override_for(&self, session_id: &str, target: &str) -> Option<String> {
-        let saved = if session_id == self.id {
-            path(&self.id).ok().and_then(|path| read_saved(&path))
+        let target_id = if session_id == self.id {
+            &self.id
         } else {
-            path(session_id).ok().and_then(|path| read_saved(&path))
+            session_id
+        };
+        let saved = match path(target_id) {
+            Ok(p) => read_saved(&p),
+            Err(err) => {
+                crate::logging::debug(&format!(
+                    "agent_models override path failed for {target_id}: {err}"
+                ));
+                None
+            }
         };
         saved
             .as_ref()

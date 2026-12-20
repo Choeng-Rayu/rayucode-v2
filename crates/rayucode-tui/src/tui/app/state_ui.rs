@@ -2083,7 +2083,13 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
             .working_dir
             .as_deref()
             .map(std::path::PathBuf::from)
-            .or_else(|| std::env::current_dir().ok());
+            .or_else(|| match std::env::current_dir() {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    crate::logging::debug(&format!("TUI /init cwd fallback failed: {err}"));
+                    None
+                }
+            });
         let reply = match (working_dir, crate::project_init::parse_init_args(&arg_tokens)) {
             (Some(dir), Ok(opts)) => match crate::project_init::run_init(&dir, opts) {
                 Ok(outcome) => outcome.summary_message(),

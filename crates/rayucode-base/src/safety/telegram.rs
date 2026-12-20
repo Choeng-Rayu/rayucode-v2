@@ -60,7 +60,9 @@ pub fn pending() -> Vec<Approval> {
                 return None;
             }
             let id = path.file_stem()?.to_str()?;
-            let approval = read(id).ok()?;
+            let Ok(approval) = read(id) else {
+                return None;
+            };
             (live(&approval) && approval.decision.is_none()).then_some(approval)
         })
         .collect()

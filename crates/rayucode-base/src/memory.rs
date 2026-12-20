@@ -209,7 +209,12 @@ pub fn warm_project_graph_async(project_dir: impl Into<PathBuf>) {
     handle.spawn_blocking(move || {
         let _guard = guard;
         let manager = MemoryManager::new().with_project_dir(&project_dir);
-        let _ = manager.load_project_graph_arc_readonly();
+        if let Err(err) = manager.load_project_graph_arc_readonly() {
+            crate::logging::debug(&format!(
+                "memory warm preload failed for {}: {err}",
+                project_dir.display()
+            ));
+        }
     });
 }
 
@@ -1516,7 +1521,9 @@ impl MemoryManager {
             return None;
         }
         let project_dir = self.project_dir.as_ref()?;
-        let path = self.project_memory_path().ok()??;
+        let Ok(Some(path)) = self.project_memory_path() else {
+            return None;
+        };
         let started_at = Instant::now();
         let cfg = &crate::config::config().agents;
         let cold_budget_ms = cfg.local_auto_recall_budget_ms.clamp(5, 250);
@@ -1527,7 +1534,9 @@ impl MemoryManager {
         let warm_deadline = started_at + std::time::Duration::from_millis(warm_budget_ms);
 
         let recalled = if self.test_mode {
-            let graph = self.load_project_graph_arc_readonly().ok()?;
+            let Ok(graph) = self.load_project_graph_arc_readonly() else {
+                return None;
+            };
             self.recall_project_local_from_graph(
                 session_id,
                 query,
@@ -1601,7 +1610,9 @@ impl MemoryManager {
             return None;
         }
         let _project_dir = self.project_dir.as_ref()?;
-        let path = self.project_memory_path().ok()??;
+        let Ok(Some(path)) = self.project_memory_path() else {
+            return None;
+        };
         if !path.exists() {
             return None;
         }
@@ -2060,16 +2071,14 @@ impl MemoryManager {
         };
 
         // Cascade through project graph
-        let project_cascade = project_graph
-            .as_mut()
-            .map(|graph| graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit * 2))
-            .unwrap_or_default();
+        let project_cascade = project_graph.as_mut().map_or_else(Vec::new, |graph| {
+            graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit * 2)
+        });
 
         // Cascade through global graph
-        let global_cascade = global_graph
-            .as_mut()
-            .map(|graph| graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit * 2))
-            .unwrap_or_default();
+        let global_cascade = global_graph.as_mut().map_or_else(Vec::new, |graph| {
+            graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit * 2)
+        });
 
         // Merge results, keeping highest score for each memory
         let mut merged: std::collections::HashMap<String, f32> = std::collections::HashMap::new();

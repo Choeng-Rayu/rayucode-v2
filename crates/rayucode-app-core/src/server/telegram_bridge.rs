@@ -851,14 +851,27 @@ impl Bridge {
             return Some(PathBuf::from(dir));
         }
         let id = session_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            crate::session::Session::load_startup_stub(&id)
-                .ok()
-                .and_then(|session| session.working_dir.map(PathBuf::from))
+        let join = tokio::task::spawn_blocking(move || {
+            match crate::session::Session::load_startup_stub(&id) {
+                Ok(session) => session.working_dir.map(PathBuf::from),
+                Err(err) => {
+                    crate::logging::debug(&format!(
+                        "telegram_bridge startup stub lookup failed for {id}: {err}"
+                    ));
+                    None
+                }
+            }
         })
-        .await
-        .ok()
-        .flatten()
+        .await;
+        match join {
+            Ok(dir) => dir,
+            Err(err) => {
+                crate::logging::debug(&format!(
+                    "telegram_bridge working_dir task join failed: {err}"
+                ));
+                None
+            }
+        }
     }
 
     async fn eligible(&self, id: &str) -> bool {

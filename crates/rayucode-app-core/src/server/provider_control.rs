@@ -641,9 +641,12 @@ pub(super) async fn handle_refresh_models(
         // for other providers. Send the current snapshot on both paths.
         crate::bus::Bus::global().publish_models_updated();
         if let Some(agent_arc) = agent_weak.upgrade() {
-            let same_product = agent_arc.try_lock().ok().is_none_or(|guard| {
-                guard.provider_handle().client_product() == provider_clone.client_product()
-            });
+            let same_product = match agent_arc.try_lock() {
+                Ok(guard) => {
+                    guard.provider_handle().client_product() == provider_clone.client_product()
+                }
+                Err(_) => true,
+            };
             let event = if same_product {
                 available_models_updated_event(&agent_arc).await
             } else {

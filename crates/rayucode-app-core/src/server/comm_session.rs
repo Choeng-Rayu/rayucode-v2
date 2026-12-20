@@ -1518,7 +1518,13 @@ pub(super) async fn handle_comm_list_models(
         let agent_sessions = sessions.read().await;
         agent_sessions.get(req_session_id).cloned()
     };
-    let model_routes = match agent.as_ref().and_then(|agent| agent.try_lock().ok()) {
+    let model_routes = match agent.as_ref().and_then(|agent| match agent.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            crate::logging::debug(&format!("comm_session model_routes try_lock busy: {err}"));
+            None
+        }
+    }) {
         Some(agent_guard) => agent_guard.model_routes(),
         // Agent busy (mid-turn, the common case for tool calls) or not
         // resident: the provider template exposes the same route catalog.

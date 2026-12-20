@@ -82,7 +82,16 @@ fn with_init_state<T>(f: impl FnOnce(&mut HashMap<String, ProjectInitRecord>) ->
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.loaded_path.as_ref() != Some(&path) {
         guard.records = if path.is_file() {
-            crate::storage::read_json(&path).unwrap_or_default()
+            match crate::storage::read_json(&path) {
+                Ok(records) => records,
+                Err(err) => {
+                    crate::logging::debug(&format!(
+                        "project_init: failed to read state {}: {err}",
+                        path.display()
+                    ));
+                    HashMap::new()
+                }
+            }
         } else {
             HashMap::new()
         };
@@ -91,10 +100,20 @@ fn with_init_state<T>(f: impl FnOnce(&mut HashMap<String, ProjectInitRecord>) ->
     let (result, dirty) = f(&mut guard.records);
     if dirty {
         prune_init_records(&mut guard.records);
-        if let Some(dir) = path.parent() {
-            let _ = crate::storage::ensure_dir(dir);
+        if let Some(dir) = path.parent()
+            && let Err(err) = crate::storage::ensure_dir(dir)
+        {
+            crate::logging::debug(&format!(
+                "project_init: failed to create state dir {}: {err}",
+                dir.display()
+            ));
         }
-        let _ = crate::storage::write_json(&path, &guard.records);
+        if let Err(err) = crate::storage::write_json(&path, &guard.records) {
+            crate::logging::debug(&format!(
+                "project_init: failed to persist state {}: {err}",
+                path.display()
+            ));
+        }
     }
     result
 }
@@ -345,7 +364,7 @@ impl InitOutcome {
                         "initialized via {} (root RAYU.md not created)",
                         self.existing_rayu_files.join(", ")
                     ),
-                    _ if self.reason.is_some() => self.reason.clone().unwrap_or_default(),
+                    _ if let Some(reason) = &self.reason => reason.clone(),
                     _ => "not initialized (run /init or /init --deep)".to_string(),
                 };
                 format!(
@@ -639,7 +658,16 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
                 None
             };
             let (has_markers, up_to_date) = if let Some(rel) = inspect_rel {
-                let raw = std::fs::read_to_string(project_root.join(rel)).unwrap_or_default();
+                let raw = match std::fs::read_to_string(project_root.join(rel)) {
+                    Ok(content) => content,
+                    Err(err) => {
+                        crate::logging::debug(&format!(
+                            "project_init: failed to read {}: {err}",
+                            project_root.join(rel).display()
+                        ));
+                        String::new()
+                    }
+                };
                 match extract_managed_section(&raw) {
                     Some(current) => (Some(true), Some(current.trim() == expected_managed.trim())),
                     None => (Some(false), None),
@@ -820,13 +848,24 @@ pub fn maybe_auto_init_rayu_md_on_edit(
 
     let rayu_path = project_root.join("RAYU.md");
     let content = render_full_rayu_md(project_root, false);
-    let mut file = OpenOptions::new()
+    let Ok(mut file) = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&rayu_path)
-        .ok()?;
-    if file.write_all(content.as_bytes()).is_err() {
-        let _ = std::fs::remove_file(&rayu_path);
+    else {
+        return None;
+    };
+    if let Err(err) = file.write_all(content.as_bytes()) {
+        crate::logging::warn(&format!(
+            "Auto-init failed writing {}: {err}",
+            rayu_path.display()
+        ));
+        if let Err(rm_err) = std::fs::remove_file(&rayu_path) {
+            crate::logging::debug(&format!(
+                "Auto-init cleanup remove failed for {}: {rm_err}",
+                rayu_path.display()
+            ));
+        }
         return None;
     }
     record_project_initialized(project_root);

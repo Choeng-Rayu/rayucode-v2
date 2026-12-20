@@ -68,7 +68,15 @@ pub(crate) async fn run(
 
         TelegramCommand::Status => {
             let daemon_status = if super::dispatch::server_is_running().await {
-                telegram_remote::daemon_status().await.ok()
+                match telegram_remote::daemon_status().await {
+                    Ok(status) => Some(status),
+                    Err(err) => {
+                        crate::logging::debug(&format!(
+                            "telegram status probe could not query daemon: {err}"
+                        ));
+                        None
+                    }
+                }
             } else {
                 None
             };

@@ -237,7 +237,9 @@ pub(super) fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> anyhow::
         #[cfg(not(unix))]
         crate::storage::harden_secret_file_permissions(&tmp_path);
         file.write_all(bytes)?;
-        file.sync_all().ok();
+        if let Err(err) = file.sync_all() {
+            crate::logging::debug(&format!("rayu session sync_all failed: {err}"));
+        }
         drop(file);
         std::fs::rename(&tmp_path, path)?;
         // Re-harden even if the platform did not preserve permissions across rename.
@@ -246,9 +248,21 @@ pub(super) fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> anyhow::
     })();
 
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+        remove_file_if_present(&tmp_path);
     }
     result
+}
+
+fn remove_file_if_present(path: impl AsRef<std::path::Path>) {
+    let path = path.as_ref();
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::logging::debug(&format!(
+            "Failed to remove {}: {err}",
+            path.display()
+        ));
+    }
 }
 
 pub fn clear_session() {
@@ -256,7 +270,7 @@ pub fn clear_session() {
 }
 
 pub fn clear_session_for(product: Product) {
-    let _ = std::fs::remove_file(session_path_for(product));
+    remove_file_if_present(session_path_for(product));
 }
 
 /// True when the stored session can authenticate now, or can renew itself.
@@ -319,7 +333,7 @@ pub(super) fn clear_account_caches_for(product: Product, account_user_id: Option
             format!("rayu-entitlements-{uid}.json"),
             format!("rayu-feature-usage-{uid}.json"),
         ] {
-            let _ = std::fs::remove_file(dir.join(name));
+            remove_file_if_present(dir.join(name));
         }
     }
 
@@ -327,7 +341,7 @@ pub(super) fn clear_account_caches_for(product: Product, account_user_id: Option
     // signs out or no other product holds an active session.
     if product == Product::Cli || !other_any_signed_in {
         for name in ["rayu-entitlements.json", "rayu-feature-usage.json"] {
-            let _ = std::fs::remove_file(dir.join(name));
+            remove_file_if_present(dir.join(name));
         }
     }
 
@@ -363,7 +377,7 @@ pub(super) fn clear_account_caches_for(product: Product, account_user_id: Option
                     false
                 };
                 if should_remove {
-                    let _ = std::fs::remove_file(path);
+                    remove_file_if_present(path);
                 }
             }
         }

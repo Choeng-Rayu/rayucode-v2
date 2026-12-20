@@ -376,7 +376,15 @@ impl SkillRegistry {
     pub fn load_project_overlay(working_dir: Option<&Path>) -> Result<Self> {
         let root_key = working_dir
             .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok())
+            .or_else(|| match std::env::current_dir() {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    crate::logging::debug(&format!(
+                        "skill project overlay cwd lookup failed: {err}"
+                    ));
+                    None
+                }
+            })
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
             .unwrap_or_else(|| PathBuf::from("."));
         let stamp = Self::compute_project_overlay_stamp(working_dir);
@@ -404,20 +412,51 @@ impl SkillRegistry {
         ];
         let mut entries = Vec::new();
         for dir in dirs {
-            let dir_mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+            let dir_mtime = match std::fs::metadata(&dir).and_then(|m| m.modified()) {
+                Ok(ts) => Some(ts),
+                Err(err) => {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        crate::logging::debug(&format!(
+                            "skill dir metadata failed for {}: {err}",
+                            dir.display()
+                        ));
+                    }
+                    None
+                }
+            };
             let mut children = Vec::new();
             if let Ok(read_dir) = std::fs::read_dir(&dir) {
                 for entry in read_dir.flatten() {
                     let path = entry.path();
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let meta = if path.is_dir() {
+                    let meta_res = if path.is_dir() {
                         std::fs::metadata(path.join("SKILL.md"))
                             .or_else(|_| std::fs::metadata(&path))
-                            .ok()
                     } else {
-                        std::fs::metadata(&path).ok()
+                        std::fs::metadata(&path)
                     };
-                    let stamp = meta.map(|m| (m.modified().ok(), m.len()));
+                    let stamp = match meta_res {
+                        Ok(m) => {
+                            let modified = match m.modified() {
+                                Ok(ts) => Some(ts),
+                                Err(err) => {
+                                    crate::logging::debug(&format!(
+                                        "skill entry mtime failed for {}: {err}",
+                                        path.display()
+                                    ));
+                                    None
+                                }
+                            };
+                            Some((modified, m.len()))
+                        }
+                        Err(err) => {
+                            crate::logging::debug(&format!(
+                                "skill entry metadata failed for {}: {err}",
+                                path.display()
+                            ));
+                            None
+                        }
+                    };
                     children.push((name, stamp));
                 }
                 children.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1453,7 +1492,9 @@ fn cached_project_overlay(
     root: &Path,
     stamp: &ProjectOverlayStamp,
 ) -> Option<SkillRegistry> {
-    let cache = project_overlay_cache().lock().ok()?;
+    let Ok(cache) = project_overlay_cache().lock() else {
+        return None;
+    };
     let entry = cache.get(root)?;
     if &entry.stamp == stamp {
         Some(entry.registry.clone())

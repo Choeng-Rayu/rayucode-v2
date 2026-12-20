@@ -1026,10 +1026,16 @@ pub fn resolve_session_subagent_model_decision(
     } else if effective_id == session.id {
         session.subagent_model.clone()
     } else {
-        Session::load_startup_stub(effective_id)
-            .ok()
-            .and_then(|stub| stub.subagent_model)
-            .or_else(|| session.subagent_model.clone())
+        let from_stub = match Session::load_startup_stub(effective_id) {
+            Ok(stub) => stub.subagent_model,
+            Err(err) => {
+                crate::logging::debug(&format!(
+                    "spawn_model_selection startup stub load failed for {effective_id}: {err}"
+                ));
+                None
+            }
+        };
+        from_stub.or_else(|| session.subagent_model.clone())
     };
     let profiles = crate::session::effective_agent_profiles_for(effective_id);
     let rayu_admin_default = if coordinator.is_rayu_hosted {

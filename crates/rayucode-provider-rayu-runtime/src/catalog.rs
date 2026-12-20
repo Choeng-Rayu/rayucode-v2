@@ -1066,9 +1066,18 @@ async fn fetch_gateway_models_with_bearer(
         let retry_after_secs = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .filter(|&s| s > 0);
+            .and_then(|v| match v.to_str() {
+                Ok(s) => match s.trim().parse::<i64>() {
+                    Ok(secs) if secs > 0 => Some(secs),
+                    _ => None,
+                },
+                Err(err) => {
+                    rayucode_base::logging::debug(&format!(
+                        "Rayu catalog Retry-After header non-UTF-8: {err}"
+                    ));
+                    None
+                }
+            });
         let body = rayucode_provider_core::http_error_body(response, "Rayu catalog").await;
         rayucode_base::logging::warn(&format!(
             "Rayu model catalog request failed (HTTP {status}, endpoint={url}): {}",

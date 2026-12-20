@@ -86,21 +86,31 @@ struct SocketIdentity {
 }
 
 fn socket_identity(socket: &std::path::Path) -> Option<SocketIdentity> {
-    let meta = std::fs::metadata(socket).ok()?;
+    let Ok(meta) = std::fs::metadata(socket) else {
+        return None;
+    };
+    let modified = match meta.modified() {
+        Ok(ts) => Some(ts),
+        Err(err) => {
+            rayucode_base::logging::debug(&format!(
+                "socket_identity mtime unavailable for {}: {err}",
+                socket.display()
+            ));
+            None
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         Some(SocketIdentity {
             dev: meta.dev(),
             ino: meta.ino(),
-            modified: meta.modified().ok(),
+            modified,
         })
     }
     #[cfg(not(unix))]
     {
-        Some(SocketIdentity {
-            modified: meta.modified().ok(),
-        })
+        Some(SocketIdentity { modified })
     }
 }
 
