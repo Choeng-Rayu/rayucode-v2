@@ -1423,113 +1423,18 @@ async fn telegram(
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
         "status" => {
-            tokio::task::spawn_blocking(|| {
-                let link = crate::telegram_remote::load()?;
-                let uninstall_enabled = crate::telegram_remote::uninstall::enabled();
-                let pending_count = crate::safety::telegram::pending().len();
-                let bridge_running = super::telegram_bridge::is_polling_active_or_spawned();
-                let last_error = super::telegram_bridge::last_error();
-                let auth_path = crate::telegram_remote::settings_path()
-                    .ok()
-                    .map(|p| p.display().to_string());
-                let data = match link {
-                    Some(link) => {
-                        let mode = match link.mode {
-                            rayucode_base::telegram::remote::Mode::Hosted { .. } => "hosted",
-                            rayucode_base::telegram::remote::Mode::BotFather { .. } => "botfather",
-                        };
-                        let expired = link.expired();
-                        let active_account = link.active_account();
-                        let effective_bridge_running = bridge_running && active_account && !expired;
-                        let bridge_warning = if !active_account {
-                            Some(
-                                "The linked Rayu account is signed out. Sign in with the linked Rayu account to resume Telegram polling."
-                                    .to_string(),
-                            )
-                        } else if expired {
-                            Some(
-                                "Telegram pairing expired. Start a new pairing link to connect."
-                                    .to_string(),
-                            )
-                        } else if !bridge_running {
-                            Some(
-                                "Telegram polling bridge is inactive on this daemon socket. Restart the daemon so incoming Telegram messages and QR pairing complete automatically."
-                                    .to_string(),
-                            )
-                        } else {
-                            last_error.clone()
-                        };
-                        let (pairing_url, pairing_code, qr_size, qr_path) =
-                            if link.owner.is_none() && !expired {
-                                if let Some(url) = link.pairing_url.clone() {
-                                    let (size, path) = crate::telegram_remote::qr_svg_path(&url)
-                                        .map(|(s, p)| (Some(s), Some(p)))
-                                        .unwrap_or((None, None));
-                                    (Some(url), link.pairing_code.clone(), size, path)
-                                } else {
-                                    (None, None, None, None)
-                                }
-                            } else {
-                                (None, None, None, None)
-                            };
-                        json!({
-                            "generation": link.generation.to_string(),
-                            "linked": link.owner.is_some(),
-                            "configured": true,
-                            "status": link.status(),
-                            "expired": expired,
-                            "active_account": active_account,
-                            "username": link.username,
-                            "mode": mode,
-                            "owner_chat_id": link.owner,
-                            "selected_session": link.selected,
-                            "pending_until": link.pending_until,
-                            "pairing_url": pairing_url,
-                            "pairing_code": pairing_code,
-                            "qr_size": qr_size,
-                            "qr_path": qr_path,
-                            "auth_path": auth_path,
-                            "uninstall_enabled": uninstall_enabled,
-                            "pending_approvals_count": pending_count,
-                            "bridge_running": effective_bridge_running,
-                            "bridge_warning": bridge_warning,
-                            "last_error": last_error,
-                        })
-                    }
-                    None => json!({
-                        "generation": null,
-                        "linked": false,
-                        "configured": false,
-                        "status": "Disconnected",
-                        "expired": false,
-                        "active_account": true,
-                        "username": null,
-                        "mode": null,
-                        "owner_chat_id": null,
-                        "selected_session": null,
-                        "pending_until": null,
-                        "pairing_url": null,
-                        "pairing_code": null,
-                        "qr_size": null,
-                        "qr_path": null,
-                        "auth_path": auth_path,
-                        "uninstall_enabled": uninstall_enabled,
-                        "pending_approvals_count": pending_count,
-                        "bridge_running": bridge_running,
-                        "bridge_warning": Value::Null,
-                        "last_error": Value::Null,
-                    }),
-                };
-                let message = format!(
-                    "Telegram status: {} (pending approvals: {}, remote uninstall: {}).",
-                    data["status"].as_str().unwrap_or("Disconnected"),
-                    pending_count,
-                    if uninstall_enabled { "enabled" } else { "disabled" }
-                );
-                Ok((data, message))
-            })
-            .await?
+            let force_sync = args
+                .iter()
+                .skip(1)
+                .any(|arg| matches!(arg.as_str(), "sync" | "--sync" | "refresh" | "--refresh"));
+            let mode = if force_sync {
+                TelegramStatusSync::Force
+            } else {
+                TelegramStatusSync::Auto
+            };
+            build_telegram_status(mode, client_product).await
         }
+        "sync" => build_telegram_status(TelegramStatusSync::Force, client_product).await,
         "sessions" => {
             let rows = super::telegram_bridge::eligible_sessions(sessions).await?;
             let entries: Vec<Value> = rows
@@ -1598,8 +1503,16 @@ async fn telegram(
             tokio::task::spawn_blocking(move || {
                 let generation = crate::telegram_remote::load()?
                     .map(|link| link.generation)
-                    .ok_or_else(|| anyhow::anyhow!("Telegram is not currently linked on this host."))?;
-                crate::safety::telegram::decide(&id, approved, "harness_api", None, Some(generation))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Telegram is not currently linked on this host.")
+                    })?;
+                crate::safety::telegram::decide(
+                    &id,
+                    approved,
+                    "harness_api",
+                    None,
+                    Some(generation),
+                )?;
                 let data = json!({
                     "id": id,
                     "approved": approved,
@@ -1648,8 +1561,10 @@ async fn telegram(
             };
             let username = link.username.clone();
             if local_only {
-                tokio::task::spawn_blocking(move || crate::telegram_remote::disconnect_local(&link))
-                    .await??;
+                tokio::task::spawn_blocking(move || {
+                    crate::telegram_remote::disconnect_local(&link)
+                })
+                .await??;
             } else {
                 crate::telegram_remote::disconnect(&link).await?;
             }
@@ -1672,35 +1587,73 @@ async fn telegram(
                 .iter()
                 .skip(1)
                 .any(|arg| matches!(arg.as_str(), "replace" | "--replace-existing"));
-            let (link, pairing_url, pairing_code) =
-                crate::telegram_remote::hosted_pairing_with_code_for(
-                    Some(client_product),
-                    replace_existing,
-                )
-                .await?;
+            let outcome = crate::telegram_remote::hosted_pairing_outcome_for(
+                Some(client_product),
+                replace_existing,
+            )
+            .await?;
             super::telegram_bridge::set_last_error(None);
             super::telegram_bridge::notify_bridge();
-            let (qr_size, qr_path) = crate::telegram_remote::qr_svg_path(&pairing_url)
-                .map(|(size, path)| (Some(size), Some(path)))
-                .unwrap_or((None, None));
-            let auth_path = crate::telegram_remote::settings_path()
-                .ok()
-                .map(|p| p.display().to_string());
-            let data = json!({
-                "generation": link.generation.to_string(),
-                "linked": false,
-                "mode": "hosted",
-                "username": link.username,
-                "status": link.status(),
-                "pairing_url": pairing_url,
-                "pairing_code": pairing_code,
-                "qr_size": qr_size,
-                "qr_path": qr_path,
-                "pending_until": link.pending_until,
-                "auth_path": auth_path,
-            });
-            let message = format!("Pairing link generated for @{}: {pairing_url}", link.username);
-            Ok((data, message))
+            let auth_path = match crate::telegram_remote::settings_path() {
+                Ok(path) => Some(path.display().to_string()),
+                Err(_) => None,
+            };
+            match outcome {
+                crate::telegram_remote::HostedPairingOutcome::AlreadyLinked(link) => {
+                    let data = json!({
+                        "generation": link.generation.to_string(),
+                        "linked": true,
+                        "already_linked": true,
+                        "mode": "hosted",
+                        "username": link.username,
+                        "owner_chat_id": link.owner,
+                        "status": link.status(),
+                        "pairing_url": Value::Null,
+                        "pairing_code": Value::Null,
+                        "qr_size": Value::Null,
+                        "qr_path": Value::Null,
+                        "pending_until": Value::Null,
+                        "auth_path": auth_path,
+                    });
+                    let message = match link.owner {
+                        Some(chat_id) => format!(
+                            "Connected existing Telegram link for @{} (chat {chat_id}).",
+                            link.username
+                        ),
+                        None => format!("Connected existing Telegram link for @{}.", link.username),
+                    };
+                    Ok((data, message))
+                }
+                crate::telegram_remote::HostedPairingOutcome::Pending {
+                    link,
+                    url: pairing_url,
+                    code: pairing_code,
+                } => {
+                    let (qr_size, qr_path) = crate::telegram_remote::qr_svg_path(&pairing_url)
+                        .map(|(size, path)| (Some(size), Some(path)))
+                        .unwrap_or((None, None));
+                    let data = json!({
+                        "generation": link.generation.to_string(),
+                        "linked": false,
+                        "already_linked": false,
+                        "mode": "hosted",
+                        "username": link.username,
+                        "owner_chat_id": Value::Null,
+                        "status": link.status(),
+                        "pairing_url": pairing_url,
+                        "pairing_code": pairing_code,
+                        "qr_size": qr_size,
+                        "qr_path": qr_path,
+                        "pending_until": link.pending_until,
+                        "auth_path": auth_path,
+                    });
+                    let message = format!(
+                        "Pairing link generated for @{}: {pairing_url}",
+                        link.username
+                    );
+                    Ok((data, message))
+                }
+            }
         }
         "link_botfather" => {
             anyhow::ensure!(
@@ -1802,9 +1755,213 @@ async fn telegram(
             Ok((data, message))
         }
         other => bail!(
-            "Unknown telegram subcommand `{other}`. Usage: telegram [status|sessions|approvals|decide <id> <allow|deny>|uninstall <status|enable|disable>|disconnect [local_only]|link_hosted [replace]|link_botfather <token> [chat_id] [replace]|select_session <session_id>|ping]"
+            "Unknown telegram subcommand `{other}`. Usage: telegram [status|sync|sessions|approvals|decide <id> <allow|deny>|uninstall <status|enable|disable>|disconnect [local_only]|link_hosted [replace]|link_botfather <token> [chat_id] [replace]|select_session <session_id>|ping]"
         ),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TelegramStatusSync {
+    Auto,
+    Force,
+}
+
+static LAST_TELEGRAM_AUTO_SYNC_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+fn should_auto_sync_telegram(
+    local: Option<&crate::telegram_remote::Link>,
+    client_product: rayucode_core::product::Product,
+) -> bool {
+    let min_interval_ms = match local {
+        Some(link) => match link.mode {
+            rayucode_base::telegram::remote::Mode::Hosted { .. }
+                if link.owner.is_none() && !link.expired() && link.active_account() =>
+            {
+                1_000
+            }
+            rayucode_base::telegram::remote::Mode::Hosted { .. }
+                if link.owner.is_none()
+                    && link.expired()
+                    && crate::telegram_remote::select_hosted_session_for(Some(client_product))
+                        .is_some() =>
+            {
+                10_000
+            }
+            _ => return false,
+        },
+        None => {
+            if crate::telegram_remote::select_hosted_session_for(Some(client_product)).is_some() {
+                10_000
+            } else {
+                return false;
+            }
+        }
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let prev = LAST_TELEGRAM_AUTO_SYNC_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < min_interval_ms {
+        return false;
+    }
+    LAST_TELEGRAM_AUTO_SYNC_MS
+        .compare_exchange(
+            prev,
+            now_ms,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+}
+
+async fn build_telegram_status(
+    sync_mode: TelegramStatusSync,
+    client_product: rayucode_core::product::Product,
+) -> Result<(Value, String)> {
+    let (local_before, should_sync) = tokio::task::spawn_blocking(move || {
+        let local = crate::telegram_remote::load()?;
+        let sync = match sync_mode {
+            TelegramStatusSync::Force => true,
+            TelegramStatusSync::Auto => should_auto_sync_telegram(local.as_ref(), client_product),
+        };
+        Ok::<_, anyhow::Error>((local, sync))
+    })
+    .await??;
+    let (link, did_sync, sync_changed, sync_error) = if should_sync {
+        LAST_TELEGRAM_AUTO_SYNC_MS.store(
+            chrono::Utc::now().timestamp_millis(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let outcome = crate::telegram_remote::reconcile_hosted_link(Some(client_product)).await?;
+        if outcome.changed {
+            super::telegram_bridge::set_last_error(None);
+            super::telegram_bridge::notify_bridge();
+        }
+        (outcome.link, true, outcome.changed, outcome.error)
+    } else {
+        (local_before, false, false, None)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let uninstall_enabled = crate::telegram_remote::uninstall::enabled();
+        let pending_count = crate::safety::telegram::pending().len();
+        let bridge_running = super::telegram_bridge::is_polling_active_or_spawned();
+        let bridge_last_error = super::telegram_bridge::last_error();
+        let last_error = sync_error.or(bridge_last_error);
+        let auth_path = match crate::telegram_remote::settings_path() {
+            Ok(path) => Some(path.display().to_string()),
+            Err(_) => None,
+        };
+        let data = match link {
+            Some(link) => {
+                let mode = match link.mode {
+                    rayucode_base::telegram::remote::Mode::Hosted { .. } => "hosted",
+                    rayucode_base::telegram::remote::Mode::BotFather { .. } => "botfather",
+                };
+                let expired = link.expired();
+                let active_account = link.active_account();
+                let effective_bridge_running = bridge_running && active_account;
+                let bridge_warning = if !active_account {
+                    Some(
+                        "The linked Rayu account is signed out. Sign in with the linked Rayu account to resume Telegram polling."
+                            .to_string(),
+                    )
+                } else if expired {
+                    Some(
+                        "Telegram pairing expired. Start a new pairing link to connect."
+                            .to_string(),
+                    )
+                } else if !bridge_running {
+                    Some(
+                        "Telegram polling bridge is inactive on this daemon socket. Restart the daemon so incoming Telegram messages and QR pairing complete automatically."
+                            .to_string(),
+                    )
+                } else {
+                    last_error.clone()
+                };
+                let (pairing_url, pairing_code, qr_size, qr_path) =
+                    if link.owner.is_none() && !expired {
+                        if let Some(url) = link.pairing_url.clone() {
+                            let (size, path) = crate::telegram_remote::qr_svg_path(&url)
+                                .map(|(s, p)| (Some(s), Some(p)))
+                                .unwrap_or((None, None));
+                            (Some(url), link.pairing_code.clone(), size, path)
+                        } else {
+                            (None, None, None, None)
+                        }
+                    } else {
+                        (None, None, None, None)
+                    };
+                json!({
+                    "generation": link.generation.to_string(),
+                    "linked": link.owner.is_some(),
+                    "configured": true,
+                    "status": link.status(),
+                    "expired": expired,
+                    "active_account": active_account,
+                    "username": link.username,
+                    "mode": mode,
+                    "owner_chat_id": link.owner,
+                    "selected_session": link.selected,
+                    "pending_until": link.pending_until,
+                    "pairing_url": pairing_url,
+                    "pairing_code": pairing_code,
+                    "qr_size": qr_size,
+                    "qr_path": qr_path,
+                    "auth_path": auth_path,
+                    "uninstall_enabled": uninstall_enabled,
+                    "pending_approvals_count": pending_count,
+                    "bridge_running": effective_bridge_running,
+                    "bridge_warning": bridge_warning,
+                    "last_error": last_error,
+                    "synced": did_sync,
+                    "changed": sync_changed,
+                })
+            }
+            None => {
+                let bridge_warning = if !bridge_running {
+                    Some(
+                        "Telegram polling bridge is inactive on this daemon socket. Restart the daemon so incoming Telegram messages and QR pairing complete automatically."
+                            .to_string(),
+                    )
+                } else {
+                    last_error.clone()
+                };
+                json!({
+                    "generation": null,
+                    "linked": false,
+                    "configured": false,
+                    "status": "Disconnected",
+                    "expired": false,
+                    "active_account": true,
+                    "username": null,
+                    "mode": null,
+                    "owner_chat_id": null,
+                    "selected_session": null,
+                    "pending_until": null,
+                    "pairing_url": null,
+                    "pairing_code": null,
+                    "qr_size": null,
+                    "qr_path": null,
+                    "auth_path": auth_path,
+                    "uninstall_enabled": uninstall_enabled,
+                    "pending_approvals_count": pending_count,
+                    "bridge_running": bridge_running,
+                    "bridge_warning": bridge_warning,
+                    "last_error": last_error,
+                    "synced": did_sync,
+                    "changed": sync_changed,
+                })
+            }
+        };
+        let message = format!(
+            "Telegram status: {} (pending approvals: {}, remote uninstall: {}).",
+            data["status"].as_str().unwrap_or("Disconnected"),
+            pending_count,
+            if uninstall_enabled { "enabled" } else { "disabled" }
+        );
+        Ok((data, message))
+    })
+    .await?
 }
 
 fn parse_bool_flag(raw: &str) -> Result<bool> {

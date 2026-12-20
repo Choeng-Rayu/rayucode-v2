@@ -831,6 +831,7 @@ pub(super) async fn handle_notify_auth_changed(
     } else {
         crate::auth::AuthStatus::invalidate_cache();
     }
+    super::telegram_bridge::notify_bridge();
     provider.set_client_product(client_product);
     let (session_id, before_snapshot) = if let Ok(agent_guard) = agent.try_lock() {
         (
@@ -1150,6 +1151,7 @@ pub(super) async fn handle_unbound_notify_auth_changed(
     } else {
         crate::auth::AuthStatus::invalidate_cache();
     }
+    super::telegram_bridge::notify_bridge();
     let activation = crate::auth::lifecycle::activate_auth_change_for(
         &AuthActivationRequest::new(provider_hint, auth),
         product_filter,

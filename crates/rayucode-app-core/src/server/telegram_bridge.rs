@@ -11,7 +11,10 @@ use std::time::Duration;
 
 static BRIDGE_TASK_SPAWNED: AtomicBool = AtomicBool::new(false);
 static BRIDGE_POLLING_ACTIVE: AtomicBool = AtomicBool::new(false);
-static BRIDGE_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+static BRIDGE_WAKE: LazyLock<tokio::sync::watch::Sender<u64>> = LazyLock::new(|| {
+    let (tx, _rx) = tokio::sync::watch::channel(0u64);
+    tx
+});
 static BRIDGE_LAST_ERROR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 pub(super) fn mark_bridge_spawned() {
@@ -24,7 +27,13 @@ pub(super) fn clear_bridge_spawned() {
 }
 
 pub(super) fn notify_bridge() {
-    BRIDGE_WAKE.notify_one();
+    BRIDGE_WAKE.send_modify(|seq| {
+        *seq = seq.wrapping_add(1);
+    });
+}
+
+pub(super) fn subscribe_bridge_wake() -> tokio::sync::watch::Receiver<u64> {
+    BRIDGE_WAKE.subscribe()
 }
 
 pub(super) fn set_last_error(error: Option<String>) {
@@ -123,7 +132,9 @@ impl Bridge {
                 ));
             }
             let mut backoff_secs = 2u64;
+            let mut wake_rx = subscribe_bridge_wake();
             loop {
+                let wake_seq = *wake_rx.borrow_and_update();
                 let Some(latest) = telegram_remote::load()?.filter(|current| {
                     current.generation == link.generation
                         && !current.expired()
@@ -135,15 +146,10 @@ impl Bridge {
                 match transport.link().await {
                     Ok(remote) => {
                         backoff_secs = 2;
-                        set_last_error(None);
-                        let owner = remote
-                            .chat_id
-                            .as_deref()
-                            .filter(|_| remote.linked)
-                            .and_then(|id| id.parse::<i64>().ok())
-                            .filter(|id| *id > 0);
-                        match (link.owner, owner) {
-                            (None, Some(owner)) => {
+                        let owner = remote.owner_chat_id();
+                        match (link.owner, remote.linked, owner) {
+                            (None, true, Some(owner)) => {
+                                set_last_error(None);
                                 link.owner = Some(owner);
                                 link.clear_pending_pairing();
                                 if !telegram_remote::replace(Some(link.generation), Some(&link))? {
@@ -153,23 +159,60 @@ impl Bridge {
                                     "Telegram hosted pairing completed for @{} (chat {owner})",
                                     link.username
                                 ));
-                                let _ = transport
+                                if let Err(error) = transport
                                     .send(
                                         owner,
                                         "Rayu is linked. Use /sessions to choose a session.",
                                         None,
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    crate::logging::warn(&format!(
+                                        "Telegram welcome message skipped after pairing: {error}"
+                                    ));
+                                }
                                 break;
                             }
-                            (None, None) => {
-                                tokio::select! {
-                                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                                    _ = BRIDGE_WAKE.notified() => {}
+                            (_, true, None) => {
+                                let msg = "Rayu backend reports Telegram is linked, but did not return a valid chat ID. Retry sync or run rayu telegram link --replace-existing.".to_string();
+                                set_last_error(Some(msg.clone()));
+                                crate::logging::warn(&format!("Telegram hosted link check: {msg}"));
+                                if *wake_rx.borrow() == wake_seq {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs.clamp(2, 30))) => {}
+                                        _ = wake_rx.changed() => {}
+                                    }
+                                }
+                                backoff_secs = (backoff_secs * 2).min(30);
+                            }
+                            (None, false, _) => {
+                                set_last_error(None);
+                                if *wake_rx.borrow() == wake_seq {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                        _ = wake_rx.changed() => {}
+                                    }
                                 }
                             }
-                            (Some(local), Some(remote)) if local == remote => break,
-                            (Some(_), _) => {
+                            (Some(local), true, Some(remote_owner)) if local == remote_owner => {
+                                set_last_error(None);
+                                break;
+                            }
+                            (Some(local), true, Some(remote_owner)) => {
+                                set_last_error(None);
+                                link.owner = Some(remote_owner);
+                                link.clear_pending_pairing();
+                                if !telegram_remote::replace(Some(link.generation), Some(&link))? {
+                                    return Ok(());
+                                }
+                                crate::logging::info(&format!(
+                                    "Telegram hosted owner updated for @{} ({local} -> {remote_owner})",
+                                    link.username
+                                ));
+                                break;
+                            }
+                            (Some(_), false, _) => {
+                                set_last_error(None);
                                 crate::logging::info(&format!(
                                     "Telegram hosted link for @{} was disconnected remotely",
                                     link.username
@@ -188,9 +231,11 @@ impl Bridge {
                         let msg = format!("Telegram hosted link check paused: {error}");
                         set_last_error(Some(msg.clone()));
                         crate::logging::warn(&msg);
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
-                            _ = BRIDGE_WAKE.notified() => {}
+                        if *wake_rx.borrow() == wake_seq {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                                _ = wake_rx.changed() => {}
+                            }
                         }
                         backoff_secs = (backoff_secs * 2).min(30);
                     }
@@ -229,6 +274,11 @@ impl Bridge {
         }) else {
             return Ok(false);
         };
+        if self.link.owner != latest.owner {
+            self.link.owner = latest.owner;
+            self.link.pending = latest.pending;
+            self.link.pending_until = latest.pending_until;
+        }
         if self.link.selected != latest.selected {
             self.link.selected = latest.selected;
             self.model_choices.clear();
@@ -265,7 +315,19 @@ impl Bridge {
                     }
                 }
                 Some(Batch { linked, updates, cursor, ack }) = updates_rx.recv() => {
-                    if !linked || !self.sync_link_from_disk(generation)? {
+                    if !linked {
+                        if matches!(self.link.mode, Mode::Hosted { .. })
+                            && self.link.owner.is_some()
+                        {
+                            crate::logging::info(&format!(
+                                "Telegram hosted link for @{} was disconnected remotely (updates returned linked=false)",
+                                self.link.username
+                            ));
+                            telegram_remote::replace(Some(generation), None)?;
+                        }
+                        return Ok(());
+                    }
+                    if !self.sync_link_from_disk(generation)? {
                         return Ok(());
                     }
                     self.cursor = cursor;
@@ -347,13 +409,19 @@ impl Bridge {
                     self.link.owner = Some(chat);
                     self.link.clear_pending_pairing();
                     if telegram_remote::replace(Some(self.link.generation), Some(&self.link))? {
-                        self.transport
+                        if let Err(error) = self
+                            .transport
                             .send(
                                 chat,
                                 "Rayu is linked. Use /sessions to choose a session.",
                                 None,
                             )
-                            .await?;
+                            .await
+                        {
+                            crate::logging::warn(&format!(
+                                "Telegram BotFather welcome message skipped after pairing: {error}"
+                            ));
+                        }
                     } else {
                         self.link.owner = None;
                     }
@@ -400,7 +468,7 @@ impl Bridge {
                 "/uninstall" => self.uninstall(chat, arg).await,
                 "/start" | "/link" | "/help" => self.say(chat, HELP).await,
                 "/sessions" | "/session" | "/switch" if arg.is_empty() => self.picker(chat).await,
-                "/session" | "/switch" => {
+                "/sessions" | "/session" | "/switch" => {
                     let id = arg.parse::<usize>().ok()
                         .and_then(|n| n.checked_sub(1))
                         .and_then(|index| self.session_choices.get(index)).cloned();

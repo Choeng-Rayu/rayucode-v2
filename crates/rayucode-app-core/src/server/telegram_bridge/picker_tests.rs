@@ -186,3 +186,24 @@ fn last_error_roundtrips_and_clears() {
     set_last_error(None);
     assert_eq!(last_error(), None);
 }
+
+#[tokio::test]
+async fn notify_bridge_wake_sequence_is_never_lost_between_checks() {
+    let mut rx_a = subscribe_bridge_wake();
+    let mut rx_b = subscribe_bridge_wake();
+    let seq_a = *rx_a.borrow_and_update();
+    let seq_b = *rx_b.borrow_and_update();
+
+    notify_bridge();
+
+    assert_ne!(*rx_a.borrow(), seq_a);
+    assert_ne!(*rx_b.borrow(), seq_b);
+    tokio::time::timeout(Duration::from_millis(100), rx_a.changed())
+        .await
+        .expect("subscriber A should wake immediately")
+        .expect("watch channel stays open");
+    tokio::time::timeout(Duration::from_millis(100), rx_b.changed())
+        .await
+        .expect("subscriber B should wake immediately")
+        .expect("watch channel stays open");
+}
