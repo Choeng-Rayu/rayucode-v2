@@ -901,6 +901,7 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
 
     successful_edits_transcript = 0
     failed_edits_transcript = 0
+    rounds_to_first_successful_edit: int | None = None
     first_user_seen = False
 
     u_in = u_out = u_cr = u_cw = r_cnt = 0
@@ -968,6 +969,8 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
                         failed_edits_transcript += 1
                     else:
                         successful_edits_transcript += 1
+                        if rounds_to_first_successful_edit is None:
+                            rounds_to_first_successful_edit = max(r_cnt, 1)
                         # Invalidate seen lines for edited file(s).
                         if tinp.get("file_path"):
                             rel = norm_rel_path(str(tinp["file_path"]), sandbox)
@@ -1049,6 +1052,7 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
         "overlapping_delivered_lines": overlapping_lines,
         "successful_edits_transcript": successful_edits_transcript,
         "failed_edits_transcript": failed_edits_transcript,
+        "rounds_to_first_successful_edit": rounds_to_first_successful_edit,
     }
 
 
@@ -1297,6 +1301,7 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
             "overlapping_delivered_lines": 0,
             "successful_edits_transcript": successful_edits,
             "failed_edits_transcript": failed_edits,
+            "rounds_to_first_successful_edit": rounds_to_first_successful_edit,
         }
         auth_model = model
         sessions_dir = iso_home / "sessions"
@@ -1342,7 +1347,7 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
             "code_passed": code_passed,
             "wall_ms": wall_ms,
             "time_to_first_successful_edit_ms": time_to_first_successful_edit_ms,
-            "rounds_to_first_successful_edit": rounds_to_first_successful_edit,
+            "rounds_to_first_successful_edit": tmetrics["rounds_to_first_successful_edit"],
             "api_rounds": tmetrics["api_rounds"],
             "discovery_calls_before_first_successful_edit": discovery_calls_before_first_successful_edit,
             "successful_edits": final_succ_edits,
