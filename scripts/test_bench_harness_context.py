@@ -946,5 +946,193 @@ sys.exit(0)
         self.assertTrue(comp["known_line_bug_within_2_calls"])
 
 
+class EngineBatchTimingAndFidelityTests(unittest.TestCase):
+    def test_real_engine_batch_timing_prefix_parses_reads_overlaps_edits_and_footer(self) -> None:
+        """Regression test using exact `BatchSubcallMetrics::section_prefix()` + `batch.rs` output."""
+        batch_output = (
+            "[batch timing: duration_ms=14 output_bytes=84] --- [1] read ---\n"
+            "     1\tpub fn alpha() -> u32 {\n"
+            "     2\t    1\n"
+            "     3\t}\n"
+            "<nested-instructions path=\"src/AGENTS.md\">\nBe careful\n</nested-instructions>\n\n"
+            "[batch timing: duration_ms=9] --- [2] read ---\n"
+            "     2\t    1\n"
+            "     3\t}\n"
+            "     4\t// end\n\n"
+            "[batch timing: duration_ms=42 output_bytes=200] --- [3] bash ---\n"
+            "running 1 test\ntest ok\n\n"
+            "[batch timing: duration_ms=11 output_bytes=32] --- [4] edit ---\n"
+            "Updated src/a.rs\n\n"
+            "[batch timing: duration_ms=5 output_bytes=40] --- [5] edit ---\n"
+            "Error: target snippet not found in src/b.rs\n\n"
+            "Completed: 4 succeeded, 1 failed"
+        )
+        detailed = bench.split_batch_sections_detailed(batch_output)
+        self.assertEqual(len(detailed), 5)
+        self.assertEqual(detailed[0]["index"], 0)
+        self.assertEqual(detailed[0]["tool"], "read")
+        self.assertEqual(detailed[0]["duration_ms"], 14)
+        self.assertEqual(detailed[0]["output_bytes"], 84)
+        self.assertEqual(detailed[1]["duration_ms"], 9)
+        self.assertIsNone(detailed[1]["output_bytes"])
+        self.assertNotIn("Completed:", detailed[4]["body"])
+        self.assertTrue(detailed[4]["body"].startswith("Error:"))
+
+        # Verify NDJSON accounting: bash/edit output inside batch must NOT inflate file_result_bytes.
+        nd = bench.parse_ndjson_events(
+            [
+                json.dumps(
+                    {
+                        "type": "tool_done",
+                        "name": "batch",
+                        "output": batch_output,
+                    }
+                ),
+                json.dumps({"type": "done", "model": "minimax-m4", "text": "done"}),
+            ],
+            timestamps_ms=[320, 400],
+        )
+        self.assertEqual(nd["batched_read_subcalls"], 2)
+        self.assertEqual(nd["batched_edits_succeeded"], 1)
+        self.assertEqual(nd["batched_edits_failed"], 1)
+        self.assertEqual(nd["successful_edits_ndjson"], 1)
+        self.assertEqual(nd["failed_edits_ndjson"], 1)
+        self.assertEqual(nd["time_to_first_successful_edit_ms"], 320)
+        self.assertEqual(nd["batch_subcall_duration_ms"], 14 + 9 + 42 + 11 + 5)
+        self.assertEqual(nd["batch_reported_output_bytes"], 84 + 200 + 32 + 40)
+        expected_file_bytes = len(detailed[0]["body"].encode("utf-8")) + len(
+            detailed[1]["body"].encode("utf-8")
+        )
+        self.assertEqual(nd["file_result_bytes"], expected_file_bytes)
+
+        # Verify transcript accounting extracts unique files, lines, overlaps, and strips nested footer.
+        sandbox = Path("/tmp/engine_batch_sb")
+        transcript = {
+            "model": "minimax-m4",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "token_usage": {
+                        "input_tokens": 2000,
+                        "cache_read_input_tokens": 500,
+                        "cache_creation_input_tokens": 1000,
+                        "output_tokens": 100,
+                    },
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "b1",
+                            "name": "batch",
+                            "input": {
+                                "tool_calls": [
+                                    {"tool": "read", "parameters": {"file_path": "src/a.rs"}},
+                                    {"tool": "read", "parameters": {"file_path": "src/a.rs"}},
+                                    {"tool": "bash", "parameters": {"command": "cargo test"}},
+                                    {"tool": "edit", "parameters": {"file_path": "src/a.rs"}},
+                                    {"tool": "edit", "parameters": {"file_path": "src/b.rs"}},
+                                ]
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "b1",
+                            "content": batch_output,
+                            "is_error": False,
+                        }
+                    ],
+                },
+            ],
+        }
+        tm = bench.analyze_session_transcript(transcript, sandbox)
+        self.assertEqual(tm["unique_files_read"], 1)
+        self.assertEqual(tm["unique_files_read_paths"], ["src/a.rs"])
+        self.assertEqual(tm["delivered_read_intervals"], 2)
+        self.assertEqual(tm["delivered_read_lines"], 6)
+        self.assertEqual(tm["overlapping_delivered_ranges"], 1)
+        self.assertEqual(tm["overlapping_delivered_lines"], 2)  # lines 2 & 3 overlapped
+        self.assertEqual(tm["successful_edits_transcript"], 1)
+        self.assertEqual(tm["failed_edits_transcript"], 1)
+        self.assertEqual(tm["batched_read_subcalls"], 2)
+        self.assertEqual(tm["batched_edits_succeeded"], 1)
+        self.assertEqual(tm["batched_edits_failed"], 1)
+        self.assertEqual(tm["nested_attachments"], 1)
+        self.assertTrue(tm["provider_prefix_cache_warm_on_turn1"])
+        self.assertAlmostEqual(tm["turn1_cache_hit_ratio"], 500 / 3500, places=4)
+
+    def test_tokens_per_successful_task_includes_failed_attempts_and_subagents(self) -> None:
+        results = [
+            {
+                "scenario": "nl_pagination_off_by_one",
+                "model": "deepseek-v4.1-flash-1214",
+                "infrastructure_passed": True,
+                "code_passed": True,
+                "feature_passed": True,
+                "overall_passed": True,
+                "wall_ms": 4000,
+                "total_tokens": 10000,
+                "all_attempts_total_tokens": 12000,  # includes 2000 subagent tokens
+                "uncached_input_tokens": 3000,
+                "all_attempts_uncached_tokens": 3500,
+                "cached_input_tokens": 6500,
+                "output_tokens": 500,
+                "estimated_cost_usd": 0.0014,
+                "file_result_bytes": 1500,
+                "discovery_calls_before_first_successful_edit": 1,
+                "discovery_calls_total": 2,
+                "unique_files_read": 1,
+                "delivered_read_lines": 50,
+                "delivered_read_bytes": 1500,
+                "overlapping_delivered_ranges": 0,
+                "overlapping_delivered_lines": 0,
+                "successful_edits": 1,
+                "failed_edits": 0,
+                "api_rounds": 2,
+            },
+            {
+                "scenario": "nl_pagination_off_by_one",
+                "model": "deepseek-v4.1-flash-1214",
+                "infrastructure_passed": False,
+                "code_passed": False,
+                "feature_passed": False,
+                "overall_passed": False,
+                "wall_ms": 9000,
+                "total_tokens": 8000,
+                "all_attempts_total_tokens": 8000,
+                "uncached_input_tokens": 4000,
+                "all_attempts_uncached_tokens": 4000,
+                "cached_input_tokens": 3500,
+                "output_tokens": 500,
+                "estimated_cost_usd": 0.0016,
+                "file_result_bytes": 4000,
+                "discovery_calls_before_first_successful_edit": 3,
+                "discovery_calls_total": 3,
+                "unique_files_read": 2,
+                "delivered_read_lines": 100,
+                "delivered_read_bytes": 4000,
+                "overlapping_delivered_ranges": 0,
+                "overlapping_delivered_lines": 0,
+                "successful_edits": 0,
+                "failed_edits": 1,
+                "api_rounds": 2,
+            },
+        ]
+        summary = bench.summarize(results, replicates=2)
+        self.assertEqual(summary["verified_successful_tasks"], 1)
+        self.assertEqual(summary["all_attempts_total_tokens"], 20000)
+        self.assertEqual(summary["tokens_per_successful_task"], 20000.0)
+        self.assertAlmostEqual(summary["estimated_cost_usd_total"], 0.003, places=6)
+        self.assertIn("deepseek-v4.1-flash-1214", summary["by_model"])
+        ci = bench.mean_ci95([100.0, 110.0, 120.0, 130.0, 140.0])
+        self.assertIsNotNone(ci)
+        self.assertAlmostEqual(ci["mean"], 120.0)
+        self.assertLess(ci["ci95_low"], 120.0)
+        self.assertGreater(ci["ci95_high"], 120.0)
+
+
 if __name__ == "__main__":
     unittest.main()

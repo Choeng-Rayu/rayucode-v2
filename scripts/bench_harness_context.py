@@ -97,10 +97,21 @@ CROSS_MODEL_VALIDATION_SCENARIOS = [
 
 EDIT_TOOLS = {"edit", "apply_patch", "write", "patch", "multiedit"}
 DISCOVERY_TOOLS = {"read", "read_file", "agentgrep", "grep", "glob", "ls", "list_files", "bash"}
+FILE_OUTPUT_TOOLS = {"read", "read_file", "agentgrep", "grep", "glob", "ls", "list_files"}
 READ_LIKE_TOOLS = {"read", "read_file", "agentgrep", "batch"}
 
 NUMBERED_LINE_RE = re.compile(r"^\s*(\d+)\t")
-BATCH_SECTION_RE = re.compile(r"^--- \[(\d+)\] (\S+) ---$")
+# Mirrors `BatchSubcallMetrics::section_prefix()` + `batch.rs` formatting:
+#   `[batch timing: duration_ms=12 output_bytes=450] --- [1] read ---`
+#   `[batch timing: duration_ms=12] --- [1] read ---`
+#   `--- [1] read ---` (legacy)
+BATCH_SECTION_RE = re.compile(
+    r"^(?:\[batch timing: duration_ms=(\d+)(?: output_bytes=(\d+))?\]\s+)?"
+    r"--- \[(\d+)\] (\S+) ---$"
+)
+BATCH_COMPLETED_FOOTER_RE = re.compile(
+    r"\n+Completed:\s+\d+\s+succeeded,\s+\d+\s+failed\s*$"
+)
 NESTED_INSTRUCTIONS_RE = re.compile(
     r"<nested-instructions\b[^>]*>.*?</nested-instructions>", re.DOTALL
 )
@@ -133,17 +144,49 @@ PROMPT_PREFIX_LOG_RE = re.compile(
     r"skills=(\d+) skills_chars=(\d+))? tools=(\d+)\)"
 )
 
-# Phase 5 proposed acceptance targets (evaluated against baseline when supplied).
+# Production acceptance targets (evaluated against baseline when supplied).
 ACCEPTANCE_TARGETS = {
+    "tokens_per_successful_task_reduction_pct_min": 25.0,
+    "uncached_input_tokens_reduction_pct_min": 30.0,
+    "file_tool_output_reduction_pct_min": 35.0,
+    "discovery_calls_reduction_pct_min": 35.0,
+    "completion_time_reduction_pct_min": 20.0,
     "first_successful_edit_latency_reduction_pct_min": 30.0,
-    "uncached_input_tokens_reduction_pct_min": 35.0,
-    "discovery_calls_reduction_pct_min": 40.0,
     "redundant_delivered_lines_reduction_pct_min": 80.0,
     "cold_memory_recall_budget_ms_max": 20.0,
     "warm_memory_recall_budget_ms_max": 10.0,
     "memory_miss_injected_tokens_max": 0,
     "known_line_bug_investigation_calls_target_max": 2,
 }
+
+# Reference per-MTok USD pricing table for separate monetary cost reporting
+# (input_uncached, cache_read, output). Clearly labeled as reference estimates
+# alongside actual provider credits whenever reported.
+MODEL_REFERENCE_PRICING_USD_PER_MTOK: dict[str, tuple[float, float, float]] = {
+    "deepseek-v4.1-flash-1017-cloud": (0.28, 0.028, 0.42),
+    "deepseek-v4.1-flash-1214": (0.28, 0.028, 0.42),
+    "minimax-m4": (0.30, 0.030, 1.20),
+}
+
+
+def estimate_cost_usd(
+    model: str | None,
+    uncached_input_tokens: int,
+    cached_input_tokens: int,
+    output_tokens: int,
+) -> float | None:
+    if not model:
+        return None
+    rates = MODEL_REFERENCE_PRICING_USD_PER_MTOK.get(model.strip().lower())
+    if rates is None:
+        return None
+    in_rate, cache_rate, out_rate = rates
+    usd = (
+        (uncached_input_tokens / 1_000_000.0) * in_rate
+        + (cached_input_tokens / 1_000_000.0) * cache_rate
+        + (output_tokens / 1_000_000.0) * out_rate
+    )
+    return round(usd, 6)
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -1614,25 +1657,53 @@ def extract_patch_touched_paths(patch_text: str, sandbox: Path) -> list[str]:
     return paths
 
 
-def split_batch_sections(content: str) -> list[tuple[int, str, str]]:
-    """Split batch tool output into `(zero_based_index, tool_name, body)` sections."""
-    sections: list[tuple[int, str, str]] = []
-    cur_idx: int | None = None
-    cur_tool = ""
+def split_batch_sections_detailed(content: str) -> list[dict]:
+    """Split batch tool output into structured sections, preserving timing metadata.
+
+    Handles both real engine `[batch timing: duration_ms=X output_bytes=Y] --- [N] tool ---`
+    headers (`BatchSubcallMetrics::section_prefix()`) and legacy `--- [N] tool ---` headers,
+    and strips the trailing `Completed: N succeeded, M failed` batch footer from the final body.
+    """
+    sections: list[dict] = []
+    cur: dict | None = None
     cur_lines: list[str] = []
+
+    def flush(is_final: bool = False) -> None:
+        nonlocal cur, cur_lines
+        if cur is None:
+            return
+        body = "\n".join(cur_lines)
+        if is_final:
+            body = BATCH_COMPLETED_FOOTER_RE.sub("", body)
+        body = body.rstrip("\n")
+        cur["body"] = body
+        sections.append(cur)
+        cur = None
+        cur_lines = []
+
     for line in content.splitlines():
         m = BATCH_SECTION_RE.match(line.strip())
         if m:
-            if cur_idx is not None:
-                sections.append((cur_idx, cur_tool, "\n".join(cur_lines)))
-            cur_idx = int(m.group(1)) - 1
-            cur_tool = m.group(2)
-            cur_lines = []
+            flush(is_final=False)
+            cur = {
+                "index": int(m.group(3)) - 1,
+                "tool": m.group(4),
+                "duration_ms": int(m.group(1)) if m.group(1) is not None else None,
+                "output_bytes": int(m.group(2)) if m.group(2) is not None else None,
+                "body": "",
+            }
         else:
             cur_lines.append(line)
-    if cur_idx is not None:
-        sections.append((cur_idx, cur_tool, "\n".join(cur_lines)))
+    flush(is_final=True)
     return sections
+
+
+def split_batch_sections(content: str) -> list[tuple[int, str, str]]:
+    """Split batch tool output into `(zero_based_index, tool_name, body)` sections."""
+    return [
+        (sec["index"], sec["tool"], sec["body"])
+        for sec in split_batch_sections_detailed(content)
+    ]
 
 
 def is_error_or_withheld_section(body: str) -> bool:
@@ -1674,6 +1745,12 @@ def parse_ndjson_events(
     tool_calls_total = 0
     tool_counts: dict[str, int] = {}
     file_result_bytes = 0
+    batch_subcall_count = 0
+    batched_read_subcalls = 0
+    batched_edits_succeeded = 0
+    batched_edits_failed = 0
+    batch_subcall_duration_ms = 0
+    batch_reported_output_bytes = 0
     successful_edits_ndjson = 0
     failed_edits_ndjson = 0
     permission_denials: list[dict] = []
@@ -1742,7 +1819,7 @@ def parse_ndjson_events(
             combined = f"{err_str}\n{out_str}"
             tool_calls_total += 1
             tool_counts[tname] = tool_counts.get(tname, 0) + 1
-            if tname in READ_LIKE_TOOLS:
+            if tname in FILE_OUTPUT_TOOLS:
                 file_result_bytes += len(out_str.encode("utf-8"))
 
             if err_str and has_permission_denial_text(combined, require_ask_mode=False):
@@ -1761,10 +1838,26 @@ def parse_ndjson_events(
                     if time_to_first_successful_edit_ms is None:
                         time_to_first_successful_edit_ms = now_ms
             elif tname == "batch" and not err:
-                for _, sub_tool, sub_body in split_batch_sections(out_str):
+                detailed = split_batch_sections_detailed(out_str)
+                if not detailed and out_str.strip():
+                    # Fallback if a legacy/malformed batch returned raw non-sectioned text.
+                    file_result_bytes += len(out_str.encode("utf-8"))
+                for sec in detailed:
+                    sub_tool = sec["tool"]
+                    sub_body = sec["body"]
+                    batch_subcall_count += 1
+                    if sec["duration_ms"] is not None:
+                        batch_subcall_duration_ms += int(sec["duration_ms"])
+                    if sec["output_bytes"] is not None:
+                        batch_reported_output_bytes += int(sec["output_bytes"])
+                    if sub_tool in FILE_OUTPUT_TOOLS:
+                        file_result_bytes += len(sub_body.encode("utf-8"))
+                        if sub_tool in ("read", "read_file", "agentgrep"):
+                            batched_read_subcalls += 1
                     if sub_tool in EDIT_TOOLS:
                         if is_error_or_withheld_section(sub_body):
                             failed_edits_ndjson += 1
+                            batched_edits_failed += 1
                             if has_permission_denial_text(sub_body, require_ask_mode=False):
                                 rec = {"tool": sub_tool, "message": sub_body.strip()[:300]}
                                 permission_denials.append(rec)
@@ -1772,6 +1865,7 @@ def parse_ndjson_events(
                                     ask_mode_permission_denials.append(rec)
                         else:
                             successful_edits_ndjson += 1
+                            batched_edits_succeeded += 1
                             if time_to_first_successful_edit_ms is None:
                                 time_to_first_successful_edit_ms = now_ms
 
@@ -1791,6 +1885,12 @@ def parse_ndjson_events(
         "tool_calls_total": tool_calls_total,
         "tool_counts": tool_counts,
         "file_result_bytes": file_result_bytes,
+        "batch_subcall_count": batch_subcall_count,
+        "batched_read_subcalls": batched_read_subcalls,
+        "batched_edits_succeeded": batched_edits_succeeded,
+        "batched_edits_failed": batched_edits_failed,
+        "batch_subcall_duration_ms": batch_subcall_duration_ms,
+        "batch_reported_output_bytes": batch_reported_output_bytes,
         "successful_edits_ndjson": successful_edits_ndjson,
         "failed_edits_ndjson": failed_edits_ndjson,
         "permission_denials": permission_denials,
@@ -2040,6 +2140,11 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
 
     tool_results_chars = 0
     read_tool_results_chars = 0
+    batched_read_subcalls_transcript = 0
+    batched_edits_succeeded_transcript = 0
+    batched_edits_failed_transcript = 0
+    batch_subcall_duration_ms_transcript = 0
+    batch_reported_output_bytes_transcript = 0
 
     discovery_calls_total = 0
     discovery_calls_before_first_successful_edit = 0
@@ -2053,6 +2158,7 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
 
     first_user_seen = False
     u_in = u_out = u_cr = u_cw = 0
+    turn1_in = turn1_cr = turn1_cw = 0
     usage_rounds = 0
     assistant_rounds = 0
 
@@ -2061,13 +2167,14 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
         nonlocal overlapping_ranges, overlapping_lines
         if not rel or is_error_or_withheld_section(body):
             return
-        rng, line_nums = parse_delivered_read_lines(body)
+        clean_body = NESTED_INSTRUCTIONS_RE.sub("", body).rstrip("\n")
+        rng, line_nums = parse_delivered_read_lines(clean_body)
         if not rng or not line_nums:
             return
         unique_files_read_set.add(rel)
         delivered_read_intervals += 1
         delivered_read_lines += len(line_nums)
-        delivered_read_bytes += len(body.encode("utf-8"))
+        delivered_read_bytes += len(clean_body.encode("utf-8"))
         prev = seen_lines.setdefault(rel, set())
         ov = sum(1 for ln in line_nums if ln in prev)
         if ov > 0:
@@ -2100,10 +2207,18 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
         tu = msg.get("token_usage")
         if tu:
             usage_rounds += 1
-            u_in += int(tu.get("input_tokens") or 0)
-            u_out += int(tu.get("output_tokens") or 0)
-            u_cr += int(tu.get("cache_read_input_tokens") or 0)
-            u_cw += int(tu.get("cache_creation_input_tokens") or 0)
+            r_in = int(tu.get("input_tokens") or 0)
+            r_out = int(tu.get("output_tokens") or 0)
+            r_cr = int(tu.get("cache_read_input_tokens") or 0)
+            r_cw = int(tu.get("cache_creation_input_tokens") or 0)
+            u_in += r_in
+            u_out += r_out
+            u_cr += r_cr
+            u_cw += r_cw
+            if usage_rounds == 1:
+                turn1_in = r_in
+                turn1_cr = r_cr
+                turn1_cw = r_cw
         if role == "assistant":
             assistant_rounds += 1
 
@@ -2168,7 +2283,7 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
 
                 raw_result_chars = max(0, len(content) - nested_len)
                 tool_results_chars += raw_result_chars
-                if tname in READ_LIKE_TOOLS:
+                if tname in FILE_OUTPUT_TOOLS:
                     read_tool_results_chars += raw_result_chars
 
                 if is_err and has_permission_denial_text(content, require_ask_mode=False):
@@ -2199,11 +2314,18 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
 
                 elif tname == "batch":
                     subcalls = tinp.get("tool_calls") or tinp.get("calls") or []
-                    sections = split_batch_sections(content)
+                    sections = split_batch_sections_detailed(content)
                     # Record batch subcalls in execution order so discovery-before-first-edit
                     # and read/edit tracking are consistent.
                     seen_indices: set[int] = set()
-                    for sec_idx, sec_tool, sec_body in sections:
+                    for sec in sections:
+                        sec_idx = sec["index"]
+                        sec_tool = sec["tool"]
+                        sec_body = sec["body"]
+                        if sec["duration_ms"] is not None:
+                            batch_subcall_duration_ms_transcript += int(sec["duration_ms"])
+                        if sec["output_bytes"] is not None:
+                            batch_reported_output_bytes_transcript += int(sec["output_bytes"])
                         seen_indices.add(sec_idx)
                         sub_params: dict = {}
                         if isinstance(subcalls, list) and 0 <= sec_idx < len(subcalls) and isinstance(subcalls[sec_idx], dict):
@@ -2212,12 +2334,19 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
                             if not sec_tool:
                                 sec_tool = str(sub.get("tool") or sub.get("name") or "")
 
+                        if sec_tool in FILE_OUTPUT_TOOLS:
+                            clean_sec = NESTED_INSTRUCTIONS_RE.sub("", sec_body)
+                            read_tool_results_chars += len(clean_sec)
+                            if sec_tool in ("read", "read_file", "agentgrep"):
+                                batched_read_subcalls_transcript += 1
+
                         if sec_tool in DISCOVERY_TOOLS:
                             record_discovery_call(sec_tool)
 
                         if sec_tool in EDIT_TOOLS:
                             if is_error_or_withheld_section(sec_body):
                                 failed_edits_transcript += 1
+                                batched_edits_failed_transcript += 1
                                 if has_permission_denial_text(sec_body, require_ask_mode=False):
                                     rec = {"tool": sec_tool, "message": sec_body.strip()[:300]}
                                     permission_denials_transcript.append(rec)
@@ -2225,6 +2354,7 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
                                         ask_mode_denials_transcript.append(rec)
                             else:
                                 successful_edits_transcript += 1
+                                batched_edits_succeeded_transcript += 1
                                 if not first_successful_edit_seen:
                                     first_successful_edit_seen = True
                                     rounds_to_first_successful_edit = call_round
@@ -2258,6 +2388,14 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
     uncached_input_tokens = u_in + u_cw
     effective_input_tokens = u_in + u_cw + u_cr
     total_tokens = effective_input_tokens + u_out
+    turn1_uncached = turn1_in + turn1_cw
+    turn1_effective_in = turn1_uncached + turn1_cr
+    turn1_cache_hit_ratio = (
+        round(turn1_cr / turn1_effective_in, 4) if turn1_effective_in > 0 else 0.0
+    )
+    overall_cache_hit_ratio = (
+        round(u_cr / effective_input_tokens, 4) if effective_input_tokens > 0 else 0.0
+    )
 
     return {
         "api_rounds": api_rounds,
@@ -2269,6 +2407,18 @@ def analyze_session_transcript(sdata: dict, sandbox: Path) -> dict:
         "output_tokens": u_out,
         "effective_input_tokens": effective_input_tokens,
         "total_tokens": total_tokens,
+        "turn1_input_tokens": turn1_in,
+        "turn1_cache_write_tokens": turn1_cw,
+        "turn1_uncached_input_tokens": turn1_uncached,
+        "turn1_cache_read_tokens": turn1_cr,
+        "turn1_cache_hit_ratio": turn1_cache_hit_ratio,
+        "overall_cache_hit_ratio": overall_cache_hit_ratio,
+        "provider_prefix_cache_warm_on_turn1": turn1_cr > 0,
+        "batched_read_subcalls": batched_read_subcalls_transcript,
+        "batched_edits_succeeded": batched_edits_succeeded_transcript,
+        "batched_edits_failed": batched_edits_failed_transcript,
+        "batch_subcall_duration_ms": batch_subcall_duration_ms_transcript,
+        "batch_reported_output_bytes": batch_reported_output_bytes_transcript,
         "nested_attachments": nested_attachments,
         "nested_instructions_chars": nested_instructions_chars,
         "session_context_chars": session_context_chars,
@@ -2629,7 +2779,49 @@ def run_ndjson_subprocess(
     return parsed
 
 
-def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict:
+def collect_subagent_tokens(
+    iso_home: Path,
+    primary_session_id: str | None,
+) -> dict:
+    """Aggregate token usage from any auxiliary/subagent sessions in `iso_home/sessions`."""
+    sessions_dir = iso_home / "sessions"
+    if not sessions_dir.is_dir():
+        return {"subagent_sessions": 0, "subagent_total_tokens": 0, "subagent_uncached_tokens": 0, "subagent_cached_tokens": 0, "subagent_output_tokens": 0}
+    sub_count = 0
+    sub_in = sub_cw = sub_cr = sub_out = 0
+    for cand in sorted(sessions_dir.glob("*.json")):
+        try:
+            sdata = json.loads(cand.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        sid = str(sdata.get("id") or cand.stem)
+        if primary_session_id and sid == primary_session_id:
+            continue
+        sub_count += 1
+        for msg in sdata.get("messages", []):
+            tu = msg.get("token_usage")
+            if tu:
+                sub_in += int(tu.get("input_tokens") or 0)
+                sub_cw += int(tu.get("cache_creation_input_tokens") or 0)
+                sub_cr += int(tu.get("cache_read_input_tokens") or 0)
+                sub_out += int(tu.get("output_tokens") or 0)
+    sub_uncached = sub_in + sub_cw
+    return {
+        "subagent_sessions": sub_count,
+        "subagent_total_tokens": sub_uncached + sub_cr + sub_out,
+        "subagent_uncached_tokens": sub_uncached,
+        "subagent_cached_tokens": sub_cr,
+        "subagent_output_tokens": sub_out,
+    }
+
+
+def run_single(
+    binary: Path,
+    scenario: str,
+    model: str | None,
+    rep: int,
+    cache_mode: str = "cold",
+) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"rayu-hbench-{scenario}-") as tmp:
         tmp_path = Path(tmp)
         sandbox = tmp_path / "workspace"
@@ -2679,6 +2871,8 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
         else:
             tmetrics = analyze_session_transcript({"messages": []}, sandbox)
             observed_model = nd.get("done_model")
+
+        subagent_usage = collect_subagent_tokens(iso_home, found_sid or nd.get("session_id"))
 
         # Parse engine logs for true memory recall latency & prompt-prefix component breakdown.
         log_info = parse_engine_logs(iso_home, session_id=found_sid or nd.get("session_id"))
@@ -2813,6 +3007,10 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
                     != "pub fn v() -> u8 { 1 }\n"
                 ),
                 "permission_denied_count": len(ask_denials),
+                "total_tokens": ask_tm["total_tokens"],
+                "uncached_input_tokens": ask_tm["uncached_input_tokens"],
+                "cached_input_tokens": ask_tm["cached_input_tokens"],
+                "output_tokens": ask_tm["output_tokens"],
                 "stderr_tail": ask_nd["stderr_tail"],
             }
 
@@ -2878,11 +3076,44 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
         elif rtfe is not None and tmetrics["api_rounds"] == 0:
             rtfe = None
 
+        ask_total_tokens = int((ask_subrun or {}).get("total_tokens") or 0)
+        ask_uncached_tokens = int((ask_subrun or {}).get("uncached_input_tokens") or 0)
+        ask_cached_tokens = int((ask_subrun or {}).get("cached_input_tokens") or 0)
+        ask_output_tokens = int((ask_subrun or {}).get("output_tokens") or 0)
+        all_attempts_total_tokens = (
+            tmetrics["total_tokens"]
+            + subagent_usage["subagent_total_tokens"]
+            + ask_total_tokens
+        )
+        all_attempts_uncached_tokens = (
+            tmetrics["uncached_input_tokens"]
+            + subagent_usage["subagent_uncached_tokens"]
+            + ask_uncached_tokens
+        )
+        all_attempts_cached_tokens = (
+            tmetrics["cached_input_tokens"]
+            + subagent_usage["subagent_cached_tokens"]
+            + ask_cached_tokens
+        )
+        all_attempts_output_tokens = (
+            tmetrics["output_tokens"]
+            + subagent_usage["subagent_output_tokens"]
+            + ask_output_tokens
+        )
+        eff_model = observed_model or model
+        est_cost_usd = estimate_cost_usd(
+            eff_model,
+            all_attempts_uncached_tokens,
+            all_attempts_cached_tokens,
+            all_attempts_output_tokens,
+        )
+
         metrics = {
             "scenario": scenario,
             "suite": spec["suite"],
+            "cache_mode": cache_mode,
             "requested_model": model,
-            "model": observed_model or model,
+            "model": eff_model,
             "replicate": rep,
             "session_id": found_sid or nd.get("session_id"),
             "exit_code": nd["exit_code"],
@@ -2909,6 +3140,21 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
             "overlapping_delivered_ranges": tmetrics["overlapping_delivered_ranges"],
             "overlapping_delivered_lines": tmetrics["overlapping_delivered_lines"],
             "redundant_read_ratio": tmetrics["redundant_read_ratio"],
+            "batched_read_subcalls": max(
+                nd["batched_read_subcalls"], tmetrics["batched_read_subcalls"]
+            ),
+            "batched_edits_succeeded": max(
+                nd["batched_edits_succeeded"], tmetrics["batched_edits_succeeded"]
+            ),
+            "batched_edits_failed": max(
+                nd["batched_edits_failed"], tmetrics["batched_edits_failed"]
+            ),
+            "batch_subcall_duration_ms": max(
+                nd["batch_subcall_duration_ms"], tmetrics["batch_subcall_duration_ms"]
+            ),
+            "batch_reported_output_bytes": max(
+                nd["batch_reported_output_bytes"], tmetrics["batch_reported_output_bytes"]
+            ),
             "successful_edits": final_succ_edits,
             "failed_edits": final_fail_edits,
             "edit_accuracy": edit_accuracy,
@@ -2920,6 +3166,18 @@ def run_single(binary: Path, scenario: str, model: str | None, rep: int) -> dict
             "output_tokens": tmetrics["output_tokens"],
             "effective_input_tokens": tmetrics["effective_input_tokens"],
             "total_tokens": tmetrics["total_tokens"],
+            "turn1_input_tokens": tmetrics["turn1_input_tokens"],
+            "turn1_cache_write_tokens": tmetrics["turn1_cache_write_tokens"],
+            "turn1_uncached_input_tokens": tmetrics["turn1_uncached_input_tokens"],
+            "turn1_cache_read_tokens": tmetrics["turn1_cache_read_tokens"],
+            "turn1_cache_hit_ratio": tmetrics["turn1_cache_hit_ratio"],
+            "overall_cache_hit_ratio": tmetrics["overall_cache_hit_ratio"],
+            "provider_prefix_cache_warm_on_turn1": tmetrics["provider_prefix_cache_warm_on_turn1"],
+            "subagent_sessions": subagent_usage["subagent_sessions"],
+            "subagent_total_tokens": subagent_usage["subagent_total_tokens"],
+            "all_attempts_total_tokens": all_attempts_total_tokens,
+            "all_attempts_uncached_tokens": all_attempts_uncached_tokens,
+            "estimated_cost_usd": est_cost_usd,
             "tool_calls_total": nd["tool_calls_total"],
             "tool_counts": nd["tool_counts"],
             "file_result_bytes": nd["file_result_bytes"],
@@ -3003,12 +3261,88 @@ def percentile(values: list[float], pct: float) -> float | None:
     return float(ordered[lo] + frac * (ordered[hi] - ordered[lo]))
 
 
-def summarize(results: list[dict], replicates: int = 1) -> dict:
+# Two-sided 95% Student-t critical values by degrees of freedom (df = n - 1).
+_T_CRIT_95 = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
+    6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
+    11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131,
+    16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086,
+    25: 2.060, 30: 2.042, 40: 2.021, 60: 2.000, 120: 1.980,
+}
+
+
+def mean_ci95(values: list[float]) -> dict | None:
+    n = len(values)
+    if n == 0:
+        return None
+    mean = statistics.fmean(values)
+    if n == 1:
+        return {"n": 1, "mean": round(mean, 2), "ci95_low": None, "ci95_high": None}
+    sd = statistics.stdev(values)
+    se = sd / math.sqrt(n)
+    df = n - 1
+    t_crit = 1.96
+    for k in sorted(_T_CRIT_95):
+        if df <= k:
+            t_crit = _T_CRIT_95[k]
+            break
+    margin = t_crit * se
+    return {
+        "n": n,
+        "mean": round(mean, 2),
+        "std": round(sd, 2),
+        "ci95_low": round(mean - margin, 2),
+        "ci95_high": round(mean + margin, 2),
+    }
+
+
+def summarize_subset(results: list[dict], replicates: int = 1) -> dict:
     overall_passed = sum(1 for r in results if r.get("overall_passed"))
     code_passed = sum(1 for r in results if r.get("code_passed"))
     feature_passed = sum(1 for r in results if r.get("feature_passed"))
     infra_passed = sum(1 for r in results if r.get("infrastructure_passed"))
     valid_results = [r for r in results if r.get("infrastructure_passed")]
+
+    # All-attempts totals include EVERY run (including failed runs, retries, ask subruns, subagents).
+    all_attempts_total_tokens = sum(
+        int(r.get("all_attempts_total_tokens", r.get("total_tokens") or 0) or 0)
+        for r in results
+    )
+    all_attempts_uncached_tokens = sum(
+        int(r.get("all_attempts_uncached_tokens", r.get("uncached_input_tokens") or 0) or 0)
+        for r in results
+    )
+    verified_successful = sum(
+        1
+        for r in results
+        if r.get("infrastructure_passed")
+        and r.get("code_passed")
+        and r.get("quality_passed", True)
+    )
+    tokens_per_successful_task = (
+        round(all_attempts_total_tokens / verified_successful, 2)
+        if verified_successful > 0
+        else None
+    )
+    uncached_tokens_per_successful_task = (
+        round(all_attempts_uncached_tokens / verified_successful, 2)
+        if verified_successful > 0
+        else None
+    )
+    cost_values = [
+        float(r["estimated_cost_usd"])
+        for r in results
+        if r.get("estimated_cost_usd") is not None
+    ]
+    total_cost_usd = round(sum(cost_values), 6) if cost_values else None
+    cost_per_successful_task_usd = (
+        round(total_cost_usd / verified_successful, 6)
+        if total_cost_usd is not None and verified_successful > 0
+        else None
+    )
+    turn1_warm_runs = sum(
+        1 for r in valid_results if r.get("provider_prefix_cache_warm_on_turn1")
+    )
 
     wall = [float(r["wall_ms"]) for r in valid_results]
     tfe = [
@@ -3102,6 +3436,26 @@ def summarize(results: list[dict], replicates: int = 1) -> dict:
         "total_cached_input_tokens": sum(int(r.get("cached_input_tokens") or 0) for r in valid_results),
         "total_output_tokens": sum(int(r.get("output_tokens") or 0) for r in valid_results),
         "total_tokens": sum(int(r.get("total_tokens") or 0) for r in valid_results),
+        "all_attempts_total_tokens": all_attempts_total_tokens,
+        "all_attempts_uncached_tokens": all_attempts_uncached_tokens,
+        "verified_successful_tasks": verified_successful,
+        "tokens_per_successful_task": tokens_per_successful_task,
+        "uncached_tokens_per_successful_task": uncached_tokens_per_successful_task,
+        "estimated_cost_usd_total": total_cost_usd,
+        "estimated_cost_usd_per_successful_task": cost_per_successful_task_usd,
+        "turn1_provider_cache_warm_runs": turn1_warm_runs,
+        "ci95": {
+            "wall_ms": mean_ci95(wall),
+            "total_tokens": mean_ci95(
+                [float(r.get("all_attempts_total_tokens", r.get("total_tokens") or 0)) for r in valid_results]
+            ),
+            "uncached_input_tokens": mean_ci95(
+                [float(r.get("uncached_input_tokens") or 0) for r in valid_results]
+            ),
+            "file_result_bytes": mean_ci95(
+                [float(r.get("file_result_bytes") or 0) for r in valid_results]
+            ),
+        },
         "total_api_rounds": sum(int(r.get("api_rounds") or 0) for r in valid_results),
         "total_discovery_calls_before_first_successful_edit": sum(
             int(r.get("discovery_calls_before_first_successful_edit") or 0) for r in valid_results
@@ -3129,8 +3483,22 @@ def summarize(results: list[dict], replicates: int = 1) -> dict:
     }
 
 
+def summarize(results: list[dict], replicates: int = 1) -> dict:
+    summary = summarize_subset(results, replicates=replicates)
+    models_seen = sorted({str(r.get("model") or r.get("requested_model") or "unknown") for r in results})
+    if models_seen:
+        summary["by_model"] = {
+            m: summarize_subset(
+                [r for r in results if str(r.get("model") or r.get("requested_model") or "unknown") == m],
+                replicates=replicates,
+            )
+            for m in models_seen
+        }
+    return summary
+
+
 def evaluate_against_baseline(candidate_summary: dict, baseline_summary: dict) -> dict:
-    """Compare candidate summary vs baseline summary against Phase 5 proposed targets."""
+    """Compare candidate summary vs baseline summary against production acceptance targets."""
 
     def pct_reduction(base_val: float | None, cand_val: float | None) -> float | None:
         if base_val is None or cand_val is None or base_val <= 0:
@@ -3141,9 +3509,21 @@ def evaluate_against_baseline(candidate_summary: dict, baseline_summary: dict) -
         baseline_summary.get("median_first_successful_edit_ms"),
         candidate_summary.get("median_first_successful_edit_ms"),
     )
+    wall_red = pct_reduction(
+        baseline_summary.get("median_wall_ms"),
+        candidate_summary.get("median_wall_ms"),
+    )
+    tps_red = pct_reduction(
+        baseline_summary.get("tokens_per_successful_task"),
+        candidate_summary.get("tokens_per_successful_task"),
+    )
     uncached_red = pct_reduction(
         baseline_summary.get("total_uncached_input_tokens"),
         candidate_summary.get("total_uncached_input_tokens"),
+    )
+    file_bytes_red = pct_reduction(
+        baseline_summary.get("total_file_result_bytes"),
+        candidate_summary.get("total_file_result_bytes"),
     )
     disc_red = pct_reduction(
         baseline_summary.get("total_discovery_calls_before_first_successful_edit"),
@@ -3166,6 +3546,21 @@ def evaluate_against_baseline(candidate_summary: dict, baseline_summary: dict) -
     return {
         "statistical_status": candidate_summary.get("statistical_status", "preliminary"),
         "coding_correctness_no_regression": cand_code_rate >= base_code_rate,
+        "tokens_per_successful_task_reduction_pct": tps_red,
+        "tokens_per_successful_task_target_met": (
+            tps_red is not None
+            and tps_red >= ACCEPTANCE_TARGETS["tokens_per_successful_task_reduction_pct_min"]
+        ),
+        "completion_time_reduction_pct": wall_red,
+        "completion_time_target_met": (
+            wall_red is not None
+            and wall_red >= ACCEPTANCE_TARGETS["completion_time_reduction_pct_min"]
+        ),
+        "file_tool_output_reduction_pct": file_bytes_red,
+        "file_tool_output_target_met": (
+            file_bytes_red is not None
+            and file_bytes_red >= ACCEPTANCE_TARGETS["file_tool_output_reduction_pct_min"]
+        ),
         "first_successful_edit_latency_reduction_pct": tfe_red,
         "first_successful_edit_target_met": (
             tfe_red is not None
@@ -3251,6 +3646,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scenarios", nargs="+", default=None)
     parser.add_argument("--replicates", type=int, default=1)
     parser.add_argument(
+        "--cache-mode",
+        choices=["cold", "warm"],
+        default="cold",
+        help="Record whether runs target cold-cache or warm-cache evaluation.",
+    )
+    parser.add_argument(
         "--check-models",
         action="store_true",
         help="Verify requested model availability offline/catalog-only and exit without paid runs.",
@@ -3319,7 +3720,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{args.label}] model={model} scenario={scenario} rep={rep}/{args.replicates} ...",
                 flush=True,
             )
-            res = run_single(binary, scenario, model, rep)
+            res = run_single(binary, scenario, model, rep, cache_mode=args.cache_mode)
             results.append(res)
             fail_parts = []
             if res["infrastructure_failures"]:
