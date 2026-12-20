@@ -474,7 +474,9 @@ fn read_state_for_key(key: &str) -> Option<ApiKeyState> {
     (state.fingerprint == fingerprint(key)).then_some(state)
 }
 
-pub(super) fn cached_verdict_and_plan_for_key(key: &str) -> (Option<ApiKeyVerdict>, Option<String>) {
+pub(super) fn cached_verdict_and_plan_for_key(
+    key: &str,
+) -> (Option<ApiKeyVerdict>, Option<String>) {
     let Some(state) = read_state_for_key(key) else {
         return (None, None);
     };

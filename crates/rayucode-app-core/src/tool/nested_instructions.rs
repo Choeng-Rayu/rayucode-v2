@@ -53,11 +53,7 @@ fn is_whole_read_request(input: &Value) -> bool {
 ///
 /// Delivery tracking is deferred to [`confirm_delivered_nested_instructions`]
 /// so truncated or withheld reads never mark unseen nested files as delivered.
-pub(crate) fn attach_pending_for_read(
-    input: &Value,
-    ctx: &ToolContext,
-    output: &mut ToolOutput,
-) {
+pub(crate) fn attach_pending_for_read(input: &Value, ctx: &ToolContext, output: &mut ToolOutput) {
     if nested_instructions_disabled() {
         return;
     }
@@ -247,8 +243,7 @@ pub(super) fn extract_trailing_attached_blocks(output: &ToolOutput) -> Option<St
 
 fn is_withheld(content: &str) -> bool {
     let trimmed = content.trim_start();
-    trimmed.starts_with("⚠️ OUTPUT WITHHELD:")
-        || trimmed.starts_with("⚠️ CONTEXT LIMIT REACHED:")
+    trimmed.starts_with("⚠️ OUTPUT WITHHELD:") || trimmed.starts_with("⚠️ CONTEXT LIMIT REACHED:")
 }
 
 /// Confirm which pending nested instructions actually survived context-guard
@@ -385,12 +380,18 @@ mod tests {
             super::super::read::delivered_read_range_from_output(&out1.output),
             Some((1, 1))
         );
-        let pkg_pos = out1.output.find("pkg policy").expect("pkg AGENTS.md attached");
+        let pkg_pos = out1
+            .output
+            .find("pkg policy")
+            .expect("pkg AGENTS.md attached");
         let sub_pos = out1
             .output
             .find("sub rayu policy")
             .expect("sub RAYU.md attached");
-        assert!(pkg_pos < sub_pos, "parent nested instructions precede child");
+        assert!(
+            pkg_pos < sub_pos,
+            "parent nested instructions precede child"
+        );
         assert!(!out1.output.contains("root policy"));
 
         confirm_delivered_nested_instructions(&sid, &out1, false, 0);
@@ -449,8 +450,9 @@ mod tests {
         exposure_store::mark_fresh_session(&sid);
         let ctx = test_ctx(&sid, dir.path());
 
-        let mut self_out = ToolOutput::new("    1\tpkg direct rule\n")
-            .with_metadata(json!({"read_range": {"start_line": 1, "end_line": 1, "has_more": false}}));
+        let mut self_out = ToolOutput::new("    1\tpkg direct rule\n").with_metadata(
+            json!({"read_range": {"start_line": 1, "end_line": 1, "has_more": false}}),
+        );
         let self_in = json!({"file_path": "pkg/AGENTS.md"});
         attach_pending_for_read(&self_in, &ctx, &mut self_out);
         assert!(
@@ -534,8 +536,9 @@ mod tests {
         let mut read_out = ToolOutput::new("    1\tpub fn a() {}\n");
         let input = json!({"file_path": "subpkg/a.rs"});
         attach_pending_for_read(&input, &ctx, &mut read_out);
-        let sub_meta = exposure_store::build_batch_subcall_exposure_meta("read", &input, &read_out.output)
-            .expect("subcall meta");
+        let sub_meta =
+            exposure_store::build_batch_subcall_exposure_meta("read", &input, &read_out.output)
+                .expect("subcall meta");
         let pending_nested = read_out
             .metadata
             .as_ref()
@@ -549,11 +552,20 @@ mod tests {
                 "batch_subcall_exposures": [sub_meta],
                 "pending_nested_instructions": pending_nested,
             }));
-        exposure_store::record_delivered_batch_exposures(&sid, &withheld_batch, Some(dir.path()), 5, 0);
+        exposure_store::record_delivered_batch_exposures(
+            &sid,
+            &withheld_batch,
+            Some(dir.path()),
+            5,
+            0,
+        );
         confirm_delivered_nested_instructions(&sid, &withheld_batch, false, 0);
 
         let snap = exposure_store::snapshot_for_agentgrep(&sid, Some(dir.path()), || None);
-        assert!(snap.entries.is_empty(), "withheld batch must not record exposures");
+        assert!(
+            snap.entries.is_empty(),
+            "withheld batch must not record exposures"
+        );
 
         // Next read MUST re-attach subpkg/AGENTS.md because the withheld batch released its claim.
         let mut retry_out = ToolOutput::new("    1\tpub fn a() {}\n");
@@ -561,14 +573,21 @@ mod tests {
         assert!(retry_out.output.contains("subpkg rule"));
 
         // Truncated (non-withheld) batch clears batch_subcall_exposures via clear_delivery_metadata.
-        let mut trunc_batch = ToolOutput::new("--- [1] read ---\n    1\tpub fn a() {}\n\n⚠️ OUTPUT TRUNCATED")
-            .with_metadata(json!({
-                "delivered_reads": [{"index": 1}],
-                "batch_subcall_exposures": [sub_meta],
-                "pending_nested_instructions": pending_nested,
-            }));
+        let mut trunc_batch =
+            ToolOutput::new("--- [1] read ---\n    1\tpub fn a() {}\n\n⚠️ OUTPUT TRUNCATED")
+                .with_metadata(json!({
+                    "delivered_reads": [{"index": 1}],
+                    "batch_subcall_exposures": [sub_meta],
+                    "pending_nested_instructions": pending_nested,
+                }));
         super::super::read::clear_delivery_metadata("batch", &mut trunc_batch);
-        exposure_store::record_delivered_batch_exposures(&sid, &trunc_batch, Some(dir.path()), 6, 0);
+        exposure_store::record_delivered_batch_exposures(
+            &sid,
+            &trunc_batch,
+            Some(dir.path()),
+            6,
+            0,
+        );
         confirm_delivered_nested_instructions(&sid, &trunc_batch, false, 0);
         let snap_trunc = exposure_store::snapshot_for_agentgrep(&sid, Some(dir.path()), || None);
         assert!(
@@ -602,8 +621,9 @@ mod tests {
         exposure_store::mark_fresh_session(&sid);
         let ctx = test_ctx(&sid, dir.path());
 
-        let mut self_out = ToolOutput::new("    1\tpkg batch self rule\n")
-            .with_metadata(json!({"read_range": {"start_line": 1, "end_line": 1, "has_more": false}}));
+        let mut self_out = ToolOutput::new("    1\tpkg batch self rule\n").with_metadata(
+            json!({"read_range": {"start_line": 1, "end_line": 1, "has_more": false}}),
+        );
         attach_pending_for_read(&json!({"file_path": "pkg/AGENTS.md"}), &ctx, &mut self_out);
         let mut pending = self_out
             .metadata
@@ -613,7 +633,10 @@ mod tests {
             .cloned()
             .unwrap();
         for entry in &mut pending {
-            entry.as_object_mut().unwrap().insert("self_read_complete".to_string(), json!(true));
+            entry
+                .as_object_mut()
+                .unwrap()
+                .insert("self_read_complete".to_string(), json!(true));
         }
 
         let intact_batch = ToolOutput::new("--- [1] read ---\n    1\tpkg batch self rule\n")

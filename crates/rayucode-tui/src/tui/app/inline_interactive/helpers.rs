@@ -360,17 +360,16 @@ pub(in crate::tui::app) fn resolve_tui_subagent_model_decision(
         app.session
             .raw_agent_model_override_for(&session_id, "swarm")
     };
-    let legacy_session = if clear_session
-        || crate::session::Session::swarm_override_is_synced(&session_id)
-    {
-        None
-    } else {
-        app.session
-            .subagent_model
-            .clone()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-    };
+    let legacy_session =
+        if clear_session || crate::session::Session::swarm_override_is_synced(&session_id) {
+            None
+        } else {
+            app.session
+                .subagent_model
+                .clone()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+        };
     let conflict = match (session_override.as_deref(), legacy_session.as_deref()) {
         (Some(canonical), Some(legacy)) if canonical != legacy => {
             Some(crate::server::LegacySubagentModelConflict {
@@ -419,7 +418,10 @@ pub(in crate::tui::app) fn format_subagent_decision_short(
     }
 }
 
-pub(in crate::tui::app) fn format_subagent_decision_status(app: &App, global_scope: bool) -> String {
+pub(in crate::tui::app) fn format_subagent_decision_status(
+    app: &App,
+    global_scope: bool,
+) -> String {
     let (result, conflict) = resolve_tui_subagent_model_decision(app, global_scope, false);
     let scope_label = if global_scope { "global" } else { "session" };
     let mut lines = Vec::new();

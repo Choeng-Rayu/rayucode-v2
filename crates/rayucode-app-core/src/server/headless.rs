@@ -395,17 +395,18 @@ fn explicit_route_matches_agent(
     route_api_method_override: Option<&str>,
 ) -> bool {
     let trimmed = model_request.trim();
-    let agent_is_rayu = super::comm_session::provider_is_rayu_hosted(agent.provider_handle().as_ref());
+    let agent_is_rayu =
+        super::comm_session::provider_is_rayu_hosted(agent.provider_handle().as_ref());
     let requests_rayu = route_api_method_override
         .is_some_and(|m| m.eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD))
         || provider_key_override
             .is_some_and(|k| k.eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD))
-        || trimmed
-            .split_once(':')
-            .is_some_and(|(prefix, rest)| {
-                !rest.trim().is_empty()
-                    && prefix.trim().eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
-            });
+        || trimmed.split_once(':').is_some_and(|(prefix, rest)| {
+            !rest.trim().is_empty()
+                && prefix
+                    .trim()
+                    .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+        });
     if requests_rayu {
         return agent_is_rayu;
     }
@@ -418,7 +419,8 @@ fn explicit_route_matches_agent(
     {
         return false;
     }
-    if let Some((provider_id, prefix, _)) = crate::provider::explicit_model_provider_prefix(trimmed) {
+    if let Some((provider_id, prefix, _)) = crate::provider::explicit_model_provider_prefix(trimmed)
+    {
         if rayucode_provider_core::AuthRoute::parse_explicit_credential_prefix(prefix).is_some() {
             return false;
         }
@@ -450,9 +452,9 @@ fn explicit_route_matches_agent(
             if agent_is_rayu {
                 return false;
             }
-            let route_matches = agent
-                .session_route_api_method()
-                .is_some_and(|m| m.eq_ignore_ascii_case(prefix) || m.ends_with(&format!(":{prefix}")));
+            let route_matches = agent.session_route_api_method().is_some_and(|m| {
+                m.eq_ignore_ascii_case(prefix) || m.ends_with(&format!(":{prefix}"))
+            });
             return route_matches || agent.provider_name().eq_ignore_ascii_case(prefix);
         }
     }
@@ -604,14 +606,9 @@ mod tests {
             "bedrock:gpt-5.5",
             "openai/gpt-5.5@OpenAI",
         ] {
-            let err = super::apply_and_verify_worker_model_switch(
-                &mut agent,
-                pinned,
-                None,
-                None,
-                false,
-            )
-            .expect_err(&format!("must refuse silent Rayu fallback for {pinned}"));
+            let err =
+                super::apply_and_verify_worker_model_switch(&mut agent, pinned, None, None, false)
+                    .expect_err(&format!("must refuse silent Rayu fallback for {pinned}"));
             assert!(
                 err.to_string().contains("Refusing to silently switch"),
                 "unexpected error for {pinned}: {err}"

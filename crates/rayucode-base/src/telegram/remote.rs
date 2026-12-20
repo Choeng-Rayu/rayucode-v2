@@ -315,16 +315,9 @@ impl Transport {
     async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T> {
         const MAX_BODY: usize = 16 * 1024 * 1024;
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "Telegram response was interrupted: {}",
-                    err.without_url()
-                )
-            })?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            anyhow::anyhow!("Telegram response was interrupted: {}", err.without_url())
+        })? {
             if body.len() + chunk.len() > MAX_BODY {
                 bail!("Telegram response exceeded its size limit");
             }

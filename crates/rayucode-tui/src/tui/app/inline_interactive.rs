@@ -2,9 +2,7 @@
 mod cache_signature;
 use super::*;
 use crate::tui::session_picker::{self, OverlayAction, PickerResult, ResumeTarget, SessionPicker};
-use crate::tui::{
-    InlineInteractiveState, PickerAction, PickerEntry, PickerKind, PickerOption,
-};
+use crate::tui::{InlineInteractiveState, PickerAction, PickerEntry, PickerKind, PickerOption};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2194,13 +2192,17 @@ impl App {
         if let Some(previous) = previous_picker
             && let Some(mut picker) = self.inline_interactive_state.take()
         {
-            if let Some(target) = previous.entries.iter().find_map(|entry| match entry.action {
-                PickerAction::AgentModelChoice { target, .. } => Some(target),
-                PickerAction::SubagentModelChoice { .. } => {
-                    Some(crate::tui::AgentModelTarget::Swarm)
-                }
-                _ => None,
-            }) {
+            if let Some(target) = previous
+                .entries
+                .iter()
+                .find_map(|entry| match entry.action {
+                    PickerAction::AgentModelChoice { target, .. } => Some(target),
+                    PickerAction::SubagentModelChoice { .. } => {
+                        Some(crate::tui::AgentModelTarget::Swarm)
+                    }
+                    _ => None,
+                })
+            {
                 self.configure_agent_model_picker(&mut picker, target);
             }
             // Catalog order can change while the picker is open. Restore the
@@ -3588,7 +3590,8 @@ impl App {
                 self.inline_interactive_state = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                if matches!(code, KeyCode::Char('k')) && !modifiers.contains(KeyModifiers::CONTROL) {
+                if matches!(code, KeyCode::Char('k')) && !modifiers.contains(KeyModifiers::CONTROL)
+                {
                     if let Some(ref mut picker) = self.inline_interactive_state {
                         picker.filter.push('k');
                         Self::apply_inline_interactive_filter(picker);
@@ -3605,7 +3608,8 @@ impl App {
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if matches!(code, KeyCode::Char('j')) && !modifiers.contains(KeyModifiers::CONTROL) {
+                if matches!(code, KeyCode::Char('j')) && !modifiers.contains(KeyModifiers::CONTROL)
+                {
                     if let Some(ref mut picker) = self.inline_interactive_state {
                         picker.filter.push('j');
                         Self::apply_inline_interactive_filter(picker);
@@ -3905,7 +3909,8 @@ impl App {
                                     }
                                 );
                                 if clear_override {
-                                    let effective = if target == crate::tui::AgentModelTarget::Swarm {
+                                    let effective = if target == crate::tui::AgentModelTarget::Swarm
+                                    {
                                         resolve_tui_subagent_model_decision(
                                             self,
                                             self.agent_models_global_scope,

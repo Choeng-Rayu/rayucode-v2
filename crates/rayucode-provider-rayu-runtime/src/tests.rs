@@ -1514,7 +1514,9 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .to_string();
     assert!(
         err_team_weekly.contains("team admin")
-            && !err_team_weekly.to_ascii_lowercase().contains("use all credits"),
+            && !err_team_weekly
+                .to_ascii_lowercase()
+                .contains("use all credits"),
         "{err_team_weekly}"
     );
 
@@ -2022,14 +2024,12 @@ async fn default_subagent_model_is_isolated_across_endpoints_auth_changes_and_re
     )]);
     let (addr_b, server_b) = spawn_mock(vec![(
         "200 OK",
-        r#"{"object":"list","data":[{"id":"rayu-ep-b-worker","supportsTools":true}]}"#
-            .to_string(),
+        r#"{"object":"list","data":[{"id":"rayu-ep-b-worker","supportsTools":true}]}"#.to_string(),
     )]);
 
     // Endpoint A sets a default.
     test.env.set("RAYU_API_KEY", "rayu_sk_live_iso_key_1");
-    test.env
-        .set("RAYU_GATEWAY_URL", format!("http://{addr_a}"));
+    test.env.set("RAYU_GATEWAY_URL", format!("http://{addr_a}"));
     let provider_a = RayuProvider::new();
     provider_a.prefetch_models().await.unwrap();
     assert_eq!(
@@ -2038,8 +2038,7 @@ async fn default_subagent_model_is_isolated_across_endpoints_auth_changes_and_re
     );
 
     // Endpoint B has no default and must not inherit Endpoint A's default.
-    test.env
-        .set("RAYU_GATEWAY_URL", format!("http://{addr_b}"));
+    test.env.set("RAYU_GATEWAY_URL", format!("http://{addr_b}"));
     let provider_b = RayuProvider::new();
     assert_eq!(
         provider_b.hosted_default_subagent_model(),
@@ -2052,8 +2051,7 @@ async fn default_subagent_model_is_isolated_across_endpoints_auth_changes_and_re
     );
 
     // Back to Endpoint A, switch API key: must not reuse key 1's cached default.
-    test.env
-        .set("RAYU_GATEWAY_URL", format!("http://{addr_a}"));
+    test.env.set("RAYU_GATEWAY_URL", format!("http://{addr_a}"));
     test.env.set("RAYU_API_KEY", "rayu_sk_live_iso_key_2");
     assert_eq!(
         provider_a.hosted_default_subagent_model(),
@@ -2206,7 +2204,11 @@ async fn expired_jwt_transient_refresh_failure_retries_and_never_claims_missing_
 
     // All refresh attempts fail transiently (2 attempts per open_attempt * MAX_ATTEMPTS).
     let replies = vec![
-        ("503 Service Unavailable", "", r#"{"error":"down"}"#.to_string());
+        (
+            "503 Service Unavailable",
+            "",
+            r#"{"error":"down"}"#.to_string()
+        );
         (retry::MAX_ATTEMPTS as usize) * 2
     ];
     let (api_addr, api_server) = spawn_mock_with_headers(replies);
@@ -2334,7 +2336,9 @@ async fn http2_error_triggers_fresh_http1_transport_mode_on_retry() {
                 0 => Err(anyhow::anyhow!(
                     "Failed to send Rayu gateway request: http2 error: stream error received: unspecific protocol error detected"
                 )),
-                _ => Ok(stream_of(vec![Ok(StreamEvent::TextDelta("h1-recovered".into()))])),
+                _ => Ok(stream_of(vec![Ok(StreamEvent::TextDelta(
+                    "h1-recovered".into(),
+                ))])),
             }
         })
     });
@@ -2504,7 +2508,8 @@ async fn concurrent_force_refresh_coalesces_into_single_live_fetch() {
             let _ = stream.read(&mut buf);
             let n = count_ref.fetch_add(1, Ordering::SeqCst) + 1;
             std::thread::sleep(Duration::from_millis(120));
-            let body = r#"{"object":"list","data":[{"id":"rayu-coalesced-model","supportsTools":true}]}"#;
+            let body =
+                r#"{"object":"list","data":[{"id":"rayu-coalesced-model","supportsTools":true}]}"#;
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

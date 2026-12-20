@@ -169,9 +169,7 @@ pub(crate) async fn ensure_ready_for_interactive_launch(args: &Args) -> Result<b
             }
             Ok(true)
         }
-        PreUiAction::RunAuthOnly { reason, notice } => {
-            run_auth_only_screen(reason, notice).await
-        }
+        PreUiAction::RunAuthOnly { reason, notice } => run_auth_only_screen(reason, notice).await,
         PreUiAction::ValidateApiKeyThenMaybePrompt => {
             if let Some(verdict) = rayu::ensure_api_key_validated_once().await
                 && let Some((reason, notice)) =

@@ -3142,10 +3142,13 @@ endpoint = \"https://example.invalid\"
             .unwrap();
         assert_eq!(triggered["triggered"], true);
         assert_eq!(triggered["schedule"]["enabled"], true);
-        let (tg_status, _) =
-            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
-                .await
-                .unwrap();
+        let (tg_status, _) = telegram(
+            &["status".into()],
+            None,
+            rayucode_core::product::Product::Cli,
+        )
+        .await
+        .unwrap();
         assert!(tg_status.get("bridge_running").is_some());
         let _ = schedules(&global_ctx, &["cancel".into(), cron_id])
             .await
@@ -3356,10 +3359,13 @@ endpoint = \"https://example.invalid\"
         assert!(qr_path.contains("v1h-"));
 
         // 2. Unconfigured status reports configured=false and auth_path.
-        let (unlinked, _) =
-            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
-                .await
-                .unwrap();
+        let (unlinked, _) = telegram(
+            &["status".into()],
+            None,
+            rayucode_core::product::Product::Cli,
+        )
+        .await
+        .unwrap();
         assert_eq!(unlinked["linked"], false);
         assert_eq!(unlinked["configured"], false);
         assert!(unlinked["auth_path"].as_str().is_some());
@@ -3387,10 +3393,13 @@ endpoint = \"https://example.invalid\"
         link.pending_until = None;
         assert!(crate::telegram_remote::replace(None, Some(&link)).unwrap());
 
-        let (linked_status, _) =
-            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
-                .await
-                .unwrap();
+        let (linked_status, _) = telegram(
+            &["status".into()],
+            None,
+            rayucode_core::product::Product::Cli,
+        )
+        .await
+        .unwrap();
         assert_eq!(linked_status["linked"], true);
         assert_eq!(linked_status["configured"], true);
         assert_eq!(linked_status["mode"], "botfather");
@@ -3398,10 +3407,13 @@ endpoint = \"https://example.invalid\"
         assert_eq!(linked_status["owner_chat_id"], 987654321);
         assert_eq!(linked_status["generation"], link.generation.to_string());
 
-        let (sessions_data, _) =
-            telegram(&["sessions".into()], None, rayucode_core::product::Product::Cli)
-                .await
-                .unwrap();
+        let (sessions_data, _) = telegram(
+            &["sessions".into()],
+            None,
+            rayucode_core::product::Product::Cli,
+        )
+        .await
+        .unwrap();
         assert!(sessions_data["sessions"].is_array());
 
         let (selected, _) = telegram(
@@ -3414,10 +3426,13 @@ endpoint = \"https://example.invalid\"
         assert_eq!(selected["ok"], true);
         assert_eq!(selected["selected_session"], "ses_alpha_42");
 
-        let (after_select, _) =
-            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
-                .await
-                .unwrap();
+        let (after_select, _) = telegram(
+            &["status".into()],
+            None,
+            rayucode_core::product::Product::Cli,
+        )
+        .await
+        .unwrap();
         assert_eq!(after_select["selected_session"], "ses_alpha_42");
 
         // Reject invalid session id traversal.
@@ -3441,10 +3456,13 @@ endpoint = \"https://example.invalid\"
         .unwrap();
         assert_eq!(disc["disconnected"], true);
         assert_eq!(disc["local_only"], true);
-        let (final_status, _) =
-            telegram(&["status".into()], None, rayucode_core::product::Product::Cli)
-                .await
-                .unwrap();
+        let (final_status, _) = telegram(
+            &["status".into()],
+            None,
+            rayucode_core::product::Product::Cli,
+        )
+        .await
+        .unwrap();
         assert_eq!(final_status["configured"], false);
         assert_eq!(final_status["linked"], false);
     }

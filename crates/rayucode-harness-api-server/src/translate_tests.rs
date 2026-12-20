@@ -5887,7 +5887,12 @@ fn set_and_clear_api_key_reject_non_rayu_providers_in_rayu_only_mode() {
         }
     }
     assert!(
-        !home.path.join(".config").join("rayucode").join("openai.env").exists(),
+        !home
+            .path
+            .join(".config")
+            .join("rayucode")
+            .join("openai.env")
+            .exists(),
         "blocked provider must not write credential files"
     );
 

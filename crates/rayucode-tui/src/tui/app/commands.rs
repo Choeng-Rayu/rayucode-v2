@@ -860,12 +860,11 @@ fn handle_subagent_model_command(app: &mut App, trimmed: &str) -> bool {
     let scope_label = if global { "global" } else { "session" };
     match result {
         Ok(()) => {
-            let effective = super::inline_interactive::resolve_tui_subagent_decision(
-                app, global, false,
-            )
-            .0
-            .map(|d| super::inline_interactive::format_tui_subagent_decision_short(&d))
-            .unwrap_or_else(|e| format!("invalid ({e})"));
+            let effective =
+                super::inline_interactive::resolve_tui_subagent_decision(app, global, false)
+                    .0
+                    .map(|d| super::inline_interactive::format_tui_subagent_decision_short(&d))
+                    .unwrap_or_else(|e| format!("invalid ({e})"));
             match next.as_deref() {
                 None => {
                     app.push_display_message(DisplayMessage::system(format!(

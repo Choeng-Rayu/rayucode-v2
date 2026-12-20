@@ -68,7 +68,9 @@ pub fn is_rayu_hosted_route(
     if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
         if let Some((prefix, rest)) = model.split_once(':')
             && !rest.trim().is_empty()
-            && prefix.trim().eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+            && prefix
+                .trim()
+                .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
         {
             return true;
         }
@@ -356,7 +358,12 @@ impl SubagentModelDecision {
 
     /// Concise model string suitable for UI and status display.
     pub fn display_model(&self) -> String {
-        if let Some(model) = self.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        if let Some(model) = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
             if self.is_rayu_route() && !model.starts_with("rayu:") {
                 format!("rayu:{model}")
             } else {
@@ -369,8 +376,7 @@ impl SubagentModelDecision {
 
     /// Human-readable source + optional profile / fallback reason label.
     pub fn source_summary(&self) -> String {
-        let mut out = if self.inherited_parent
-            && self.source != SubagentModelSource::InheritParent
+        let mut out = if self.inherited_parent && self.source != SubagentModelSource::InheritParent
         {
             format!("inherit main model ({})", self.source.label())
         } else {
@@ -725,8 +731,8 @@ pub(super) async fn resolve_coordinator_routing_context(
                     identity.is_rayu_hosted,
                     identity.is_canary,
                 ));
-                let canonical = sidecar_swarm
-                    .or_else(|| session.agent_model_overrides.get("swarm").cloned());
+                let canonical =
+                    sidecar_swarm.or_else(|| session.agent_model_overrides.get("swarm").cloned());
                 (identity, canonical, session.subagent_model.clone())
             }
             Err(error) => {
@@ -812,7 +818,9 @@ pub(super) async fn resolve_coordinator_spawn_identity(
 /// auth method instead of guessing from the bare model name.
 pub(super) fn explicit_route_for_configured_model(model: &str) -> Option<SwarmSpawnSelection> {
     if let Some((prefix, rest)) = model.trim().split_once(':')
-        && prefix.trim().eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
+        && prefix
+            .trim()
+            .eq_ignore_ascii_case(crate::rayu::RAYU_ROUTE_API_METHOD)
     {
         let bare = rest.trim();
         if !bare.is_empty() {
@@ -1009,11 +1017,8 @@ pub fn resolve_session_subagent_model_decision(
 ) -> anyhow::Result<SubagentModelDecision> {
     let config = crate::config::Config::load();
     let effective_id = session_id_override.unwrap_or(&session.id);
-    let coordinator = CoordinatorSpawnIdentity::from_session_and_provider(
-        session,
-        provider,
-        client_product,
-    );
+    let coordinator =
+        CoordinatorSpawnIdentity::from_session_and_provider(session, provider, client_product);
     let sidecar = Session::read_agent_model_overrides(effective_id);
     let synced = Session::swarm_override_is_synced(effective_id);
     let canonical = sidecar.get("swarm").cloned().or_else(|| {

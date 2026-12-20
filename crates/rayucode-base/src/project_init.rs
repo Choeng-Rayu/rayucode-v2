@@ -416,7 +416,9 @@ fn set_mode(slot: &mut Option<InitMode>, next: InitMode) -> Result<()> {
     if let Some(prev) = *slot
         && prev != next
     {
-        bail!("Conflicting /init modes: specify only one of --status, --dry-run, --refresh, or --force");
+        bail!(
+            "Conflicting /init modes: specify only one of --status, --dry-run, --refresh, or --force"
+        );
     }
     *slot = Some(next);
     Ok(())
@@ -468,7 +470,8 @@ pub fn is_eligible_auto_init_root(project_root: &Path) -> bool {
             return false;
         }
     }
-    let temp_canon = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let temp_canon =
+        std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
     if canon == temp_canon || canon == Path::new("/tmp") || canon == Path::new("/var/tmp") {
         return false;
     }
@@ -590,7 +593,11 @@ pub fn render_managed_block(
 
     lines.push(MANAGED_END.to_string());
 
-    let max_chars = if deep { DEEP_MAX_CHARS } else { SHALLOW_MAX_CHARS };
+    let max_chars = if deep {
+        DEEP_MAX_CHARS
+    } else {
+        SHALLOW_MAX_CHARS
+    };
     let mut body = lines.join("\n");
     if body.len() > max_chars {
         let room = max_chars.saturating_sub(MANAGED_END.len() + 2);
@@ -675,13 +682,12 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
             } else {
                 (None, None)
             };
-            let reason = if existing_rayu.is_empty()
-                && is_auto_init_suppressed_by_deletion(project_root)
-            {
-                Some("auto-init suppressed after deletion (run /init to recreate)".to_string())
-            } else {
-                None
-            };
+            let reason =
+                if existing_rayu.is_empty() && is_auto_init_suppressed_by_deletion(project_root) {
+                    Some("auto-init suppressed after deletion (run /init to recreate)".to_string())
+                } else {
+                    None
+                };
             Ok(InitOutcome {
                 action: "status".to_string(),
                 path: inspect_rel
@@ -728,7 +734,11 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
                 });
             }
             let content = render_full_rayu_md(project_root, opts.deep);
-            match OpenOptions::new().write(true).create_new(true).open(&rayu_path) {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&rayu_path)
+            {
                 Ok(mut file) => {
                     file.write_all(content.as_bytes())?;
                     record_project_initialized(project_root);
@@ -752,7 +762,9 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
                     existing_peer_files: existing_peers,
                     has_managed_markers: None,
                     up_to_date: None,
-                    reason: Some("RAYU.md already exists; use /init --refresh or /init --force".to_string()),
+                    reason: Some(
+                        "RAYU.md already exists; use /init --refresh or /init --force".to_string(),
+                    ),
                     preview: None,
                 }),
                 Err(err) => Err(err.into()),
@@ -826,10 +838,7 @@ pub fn run_init(project_root: &Path, opts: InitOptions) -> Result<InitOutcome> {
 ///   `CLAUDE.md` exists.
 /// - Uses atomic `create_new(true)` and rejects non-project roots or
 ///   out-of-workspace/internal edits.
-pub fn maybe_auto_init_rayu_md_on_edit(
-    project_root: &Path,
-    edited_path: &Path,
-) -> Option<PathBuf> {
+pub fn maybe_auto_init_rayu_md_on_edit(project_root: &Path, edited_path: &Path) -> Option<PathBuf> {
     if !auto_init_rayu_md_enabled() {
         return None;
     }
@@ -914,9 +923,8 @@ mod tests {
         )
         .unwrap();
 
-        let created =
-            maybe_auto_init_rayu_md_on_edit(dir.path(), &dir.path().join("src/lib.rs"))
-                .expect("should create RAYU.md when only AGENTS.md/CLAUDE.md exist");
+        let created = maybe_auto_init_rayu_md_on_edit(dir.path(), &dir.path().join("src/lib.rs"))
+            .expect("should create RAYU.md when only AGENTS.md/CLAUDE.md exist");
         assert_eq!(created, dir.path().join("RAYU.md"));
 
         let body = std::fs::read_to_string(&created).unwrap();
@@ -1029,7 +1037,10 @@ mod tests {
         assert_eq!(dry.action, "dry_run");
         assert!(dry.preview.as_deref().unwrap().contains("src/lib.rs"));
         assert!(
-            !dry.preview.as_deref().unwrap().contains("Untrusted README body"),
+            !dry.preview
+                .as_deref()
+                .unwrap()
+                .contains("Untrusted README body"),
             "explicit --deep RAYU.md must remain manifest/layout-only"
         );
         assert!(!dir.path().join("RAYU.md").exists());
@@ -1182,7 +1193,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            status.summary_message().contains("suppressed after deletion"),
+            status
+                .summary_message()
+                .contains("suppressed after deletion"),
             "status should explain deletion suppression: {}",
             status.summary_message()
         );

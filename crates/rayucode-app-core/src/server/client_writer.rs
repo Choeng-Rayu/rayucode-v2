@@ -36,7 +36,10 @@ pub(super) async fn write_bytes_with_timeout(
     .map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!("client socket write timed out after {}ms", timeout.as_millis()),
+            format!(
+                "client socket write timed out after {}ms",
+                timeout.as_millis()
+            ),
         )
     })?
 }

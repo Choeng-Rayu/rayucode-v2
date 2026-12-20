@@ -634,8 +634,8 @@ impl Tool for ReadTool {
 
         // Read file using a bounded streaming reader (stop after range + O(1)
         // lookahead, with bounded per-line buffering).
-        let soft_byte_budget = (!explicit_range_size && !accept_large_output)
-            .then_some(READ_DEFAULT_MAX_BYTES);
+        let soft_byte_budget =
+            (!explicit_range_size && !accept_large_output).then_some(READ_DEFAULT_MAX_BYTES);
         let read_result = read_text_file_bounded(&path, range, soft_byte_budget).await?;
         let mut output = read_result.output;
         let delivered_start = read_result
@@ -644,7 +644,10 @@ impl Tool for ReadTool {
         let delivered_end = read_result.delivered_end.unwrap_or(0);
 
         let touch_summary = if read_result.delivered_start.is_none() {
-            format!("read empty range (file has {} lines)", read_result.lines_seen)
+            format!(
+                "read empty range (file has {} lines)",
+                read_result.lines_seen
+            )
         } else if read_result.has_more {
             format!("read lines {delivered_start}-{delivered_end}+")
         } else {
@@ -702,8 +705,10 @@ impl Tool for ReadTool {
             output.push_str(&note);
         }
 
-        let range_metadata = read_result.delivered_start.zip(read_result.delivered_end).map(
-            |(start_line, end_line)| {
+        let range_metadata = read_result
+            .delivered_start
+            .zip(read_result.delivered_end)
+            .map(|(start_line, end_line)| {
                 json!({
                     "read_range": {
                         "start_line": start_line,
@@ -716,8 +721,7 @@ impl Tool for ReadTool {
                         },
                     }
                 })
-            },
-        );
+            });
 
         let tool_output = if output.is_empty() {
             if read_result.lines_seen == 0 {

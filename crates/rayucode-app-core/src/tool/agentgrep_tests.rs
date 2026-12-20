@@ -1260,7 +1260,13 @@ fn read_exposure_tracks_only_delivered_numbered_lines() {
 #[test]
 fn harness_context_skips_failed_withheld_and_empty_reads_in_session() {
     let temp = tempfile::tempdir().expect("tempdir");
-    for name in ["failed.rs", "withheld.rs", "empty_range.rs", "ok.rs", "outlined.rs"] {
+    for name in [
+        "failed.rs",
+        "withheld.rs",
+        "empty_range.rs",
+        "ok.rs",
+        "outlined.rs",
+    ] {
         std::fs::write(temp.path().join(name), "fn main() {}\n").unwrap();
     }
     let ctx = test_ctx(temp.path());

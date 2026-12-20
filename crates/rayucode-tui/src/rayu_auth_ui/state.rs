@@ -465,9 +465,7 @@ impl RayuAuthState {
                 }
                 if !normalized.starts_with(RAYU_API_KEY_PREFIX) {
                     *unavailable_key = None;
-                    *error = Some(format!(
-                        "Rayu API keys start with '{RAYU_API_KEY_PREFIX}'."
-                    ));
+                    *error = Some(format!("Rayu API keys start with '{RAYU_API_KEY_PREFIX}'."));
                     return Vec::new();
                 }
                 *checking = true;

@@ -29,24 +29,39 @@ struct InventoryCache {
 
 static INVENTORY_CACHE: OnceLock<Mutex<InventoryCache>> = OnceLock::new();
 pub(crate) fn invalidate_cache() {
-    if let Ok(mut state) = INVENTORY_CACHE.get_or_init(Default::default).lock() { state.updated = None; }
+    if let Ok(mut state) = INVENTORY_CACHE.get_or_init(Default::default).lock() {
+        state.updated = None;
+    }
     GENERATION.fetch_add(1, Ordering::Release);
 }
 fn cached_inventory() -> Inventory {
     let cache = INVENTORY_CACHE.get_or_init(Default::default);
-    let Ok(mut state) = cache.try_lock() else { return Inventory::default(); };
+    let Ok(mut state) = cache.try_lock() else {
+        return Inventory::default();
+    };
     let inventory = state.inventory.clone();
-    if !state.refreshing && state.updated.is_none_or(|when| when.elapsed() >= Duration::from_secs(2)) {
+    if !state.refreshing
+        && state
+            .updated
+            .is_none_or(|when| when.elapsed() >= Duration::from_secs(2))
+    {
         state.refreshing = true;
-        let spawned = std::thread::Builder::new().name("header-account-inventory".into()).spawn(move || {
-            let inventory = load_inventory();
-            if let Ok(mut state) = cache.lock() {
-                if state.inventory != inventory { state.inventory = inventory; GENERATION.fetch_add(1, Ordering::Release); }
-                state.updated = Some(Instant::now());
-                state.refreshing = false;
-            }
-        });
-        if spawned.is_err() { state.refreshing = false; }
+        let spawned = std::thread::Builder::new()
+            .name("header-account-inventory".into())
+            .spawn(move || {
+                let inventory = load_inventory();
+                if let Ok(mut state) = cache.lock() {
+                    if state.inventory != inventory {
+                        state.inventory = inventory;
+                        GENERATION.fetch_add(1, Ordering::Release);
+                    }
+                    state.updated = Some(Instant::now());
+                    state.refreshing = false;
+                }
+            });
+        if spawned.is_err() {
+            state.refreshing = false;
+        }
     }
     inventory
 }
@@ -235,11 +250,23 @@ fn inventory_lines(
 ) -> Vec<Line<'static>> {
     if !crate::rayu::other_providers_enabled() {
         if let Some(s) = inventory.rayu_snapshot.as_ref() {
-            let state = if s.is_signed_in() { auth.rayu } else { AuthState::NotConfigured };
+            let state = if s.is_signed_in() {
+                auth.rayu
+            } else {
+                AuthState::NotConfigured
+            };
             return vec![detail(state, s.short_status_label(), s.is_signed_in())];
         }
-        let label = if auth.rayu != AuthState::NotConfigured { "rayu" } else { "rayu · signed out" };
-        return vec![detail(auth.rayu, label.into(), auth.rayu != AuthState::NotConfigured)];
+        let label = if auth.rayu != AuthState::NotConfigured {
+            "rayu"
+        } else {
+            "rayu · signed out"
+        };
+        return vec![detail(
+            auth.rayu,
+            label.into(),
+            auth.rayu != AuthState::NotConfigured,
+        )];
     }
     use crate::auth::{ActiveCredential, resolve_dual_credential_auth};
     use rayucode_provider_core::ActiveProvider;
@@ -395,7 +422,11 @@ fn inventory_lines(
         })
         .collect();
     if lines.is_empty() {
-        lines.push(Line::raw(if crate::rayu::other_providers_enabled() { "No auto-routing accounts · /login to add credential" } else { "No auto-routing accounts · signed out" }));
+        lines.push(Line::raw(if crate::rayu::other_providers_enabled() {
+            "No auto-routing accounts · /login to add credential"
+        } else {
+            "No auto-routing accounts · signed out"
+        }));
     }
     lines
 }

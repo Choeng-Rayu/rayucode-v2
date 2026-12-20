@@ -1775,9 +1775,9 @@ impl Provider for MultiProductRayuMockProvider {
         product: rayucode_core::product::Product,
     ) -> rayucode_provider_core::HostedDefaultSubagentModel {
         match self.defaults_by_product.get(&product) {
-            Some(code) => rayucode_provider_core::HostedDefaultSubagentModel::Configured(
-                code.clone(),
-            ),
+            Some(code) => {
+                rayucode_provider_core::HostedDefaultSubagentModel::Configured(code.clone())
+            }
             None => rayucode_provider_core::HostedDefaultSubagentModel::Unset,
         }
     }
@@ -1863,12 +1863,15 @@ async fn busy_rayu_coordinator_spawn_uses_initiating_products_catalog_without_bl
         HashMap::new(),
     );
     let (coord, _rx) = member("rayu_busy", Some("swarm-rayu-busy"), "coordinator");
-    state.members.write().await.insert("rayu_busy".into(), coord);
     state
-        .swarms_by_id
+        .members
         .write()
         .await
-        .insert("swarm-rayu-busy".into(), HashSet::from(["rayu_busy".into()]));
+        .insert("rayu_busy".into(), coord);
+    state.swarms_by_id.write().await.insert(
+        "swarm-rayu-busy".into(),
+        HashSet::from(["rayu_busy".into()]),
+    );
     state
         .coordinators
         .write()
@@ -1920,7 +1923,10 @@ async fn busy_rayu_coordinator_spawn_uses_initiating_products_catalog_without_bl
     let child = sessions.read().await.get(&child_id).cloned().unwrap();
     let child_guard = child.lock().await;
     assert_eq!(child_guard.provider_model(), "claude-sonnet-4-6");
-    assert_eq!(child_guard.provider_handle().client_product(), Product::Desktop);
+    assert_eq!(
+        child_guard.provider_handle().client_product(),
+        Product::Desktop
+    );
     assert_eq!(child_guard.session_provider_key().as_deref(), Some("rayu"));
     drop(child_guard);
     drop(held);
@@ -1982,9 +1988,9 @@ impl Provider for RecordingCompleteRayuProvider {
     }
     fn hosted_default_subagent_model(&self) -> rayucode_provider_core::HostedDefaultSubagentModel {
         match &self.admin_default {
-            Some(code) => rayucode_provider_core::HostedDefaultSubagentModel::Configured(
-                code.clone(),
-            ),
+            Some(code) => {
+                rayucode_provider_core::HostedDefaultSubagentModel::Configured(code.clone())
+            }
             None => rayucode_provider_core::HostedDefaultSubagentModel::Unset,
         }
     }
@@ -2049,17 +2055,17 @@ async fn all_four_launch_paths_agree_and_one_run_override_does_not_stick() {
         HashMap::new(),
         HashMap::new(),
     );
-    let (coord_member, mut coord_rx) = member("four_paths_coord", Some("swarm-four"), "coordinator");
+    let (coord_member, mut coord_rx) =
+        member("four_paths_coord", Some("swarm-four"), "coordinator");
     state
         .members
         .write()
         .await
         .insert("four_paths_coord".into(), coord_member);
-    state
-        .swarms_by_id
-        .write()
-        .await
-        .insert("swarm-four".into(), HashSet::from(["four_paths_coord".into()]));
+    state.swarms_by_id.write().await.insert(
+        "swarm-four".into(),
+        HashSet::from(["four_paths_coord".into()]),
+    );
     state
         .coordinators
         .write()
@@ -2176,15 +2182,16 @@ async fn all_four_launch_paths_agree_and_one_run_override_does_not_stick() {
         client_connections: &client_connections,
         swarm_mutation_runtime: &mutation_runtime,
     };
-    let (rt_default_data, _) = crate::server::runtime_commands::execute_role_launch_with_swarm_context(
-        &swarm_ctx,
-        "four_paths_coord",
-        None,
-        rayucode_harness_api::RuntimeCommand::Subagent,
-        &["inspect".into(), "routing".into()],
-    )
-    .await
-    .unwrap();
+    let (rt_default_data, _) =
+        crate::server::runtime_commands::execute_role_launch_with_swarm_context(
+            &swarm_ctx,
+            "four_paths_coord",
+            None,
+            rayucode_harness_api::RuntimeCommand::Subagent,
+            &["inspect".into(), "routing".into()],
+        )
+        .await
+        .unwrap();
     let rt_default_id = rt_default_data["spawned_session_id"].as_str().unwrap();
     let rt_default_model = sessions
         .read()
@@ -2216,19 +2223,20 @@ async fn all_four_launch_paths_agree_and_one_run_override_does_not_stick() {
 
     // 5. Explicit human one-run `--model profile:architect` preserves profile effort ("high")
     //    and applies to ONLY that launch (does not mutate saved session choice).
-    let (rt_override_data, _) = crate::server::runtime_commands::execute_role_launch_with_swarm_context(
-        &swarm_ctx,
-        "four_paths_coord",
-        None,
-        rayucode_harness_api::RuntimeCommand::Subagent,
-        &[
-            "--model".into(),
-            "profile:architect".into(),
-            "one-off".into(),
-        ],
-    )
-    .await
-    .unwrap();
+    let (rt_override_data, _) =
+        crate::server::runtime_commands::execute_role_launch_with_swarm_context(
+            &swarm_ctx,
+            "four_paths_coord",
+            None,
+            rayucode_harness_api::RuntimeCommand::Subagent,
+            &[
+                "--model".into(),
+                "profile:architect".into(),
+                "one-off".into(),
+            ],
+        )
+        .await
+        .unwrap();
     let rt_override_id = rt_override_data["spawned_session_id"].as_str().unwrap();
     {
         let child = sessions.read().await.get(rt_override_id).cloned().unwrap();
@@ -2369,13 +2377,18 @@ async fn all_four_launch_paths_agree_and_one_run_override_does_not_stick() {
                 saw_done = true;
                 break;
             }
-            ServerEvent::Error { id: 99, message, .. } => {
+            ServerEvent::Error {
+                id: 99, message, ..
+            } => {
                 panic!("resume run_subagent errored: {message}");
             }
             _ => {}
         }
     }
-    assert!(saw_tool_ok, "resume run_subagent should emit successful ToolDone");
+    assert!(
+        saw_tool_ok,
+        "resume run_subagent should emit successful ToolDone"
+    );
     assert!(saw_done, "resume run_subagent should finish with Done");
     assert_eq!(
         state.members.read().await.len(),
@@ -2405,7 +2418,7 @@ async fn all_four_launch_paths_agree_and_one_run_override_does_not_stick() {
 
 #[tokio::test]
 async fn server_ignores_agent_supplied_model_and_profile_while_preserving_user_profiles_and_restrictions()
-{
+ {
     let _lock = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().unwrap();
     let workspace = temp.path().join("repo");
@@ -2608,7 +2621,9 @@ async fn server_ignores_agent_supplied_model_and_profile_while_preserving_user_p
     .await
     .expect_err("workspace escape must still be rejected");
     assert!(
-        escape_err.to_string().contains("outside the coordinator workspace"),
+        escape_err
+            .to_string()
+            .contains("outside the coordinator workspace"),
         "unexpected escape error: {escape_err}"
     );
 

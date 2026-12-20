@@ -966,8 +966,12 @@ pub trait TuiState {
 
     // ---- Input ----
     /// Authentication input is never an AI prompt, including async exchanges.
-    fn login_input_hint(&self) -> Option<&'static str> { None }
-    fn mask_composer_input(&self) -> bool { false }
+    fn login_input_hint(&self) -> Option<&'static str> {
+        None
+    }
+    fn mask_composer_input(&self) -> bool {
+        false
+    }
     fn input(&self) -> &str;
     /// Whether the one-based composer image tag has a pending payload.
     /// This does not acknowledge delivery to a provider.

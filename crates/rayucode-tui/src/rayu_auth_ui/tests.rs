@@ -40,7 +40,10 @@ fn render_screen(state: &RayuAuthState, width: u16, height: u16) -> String {
     terminal
         .draw(|frame| {
             let lines = render::build_auth_lines(state, frame.area().width);
-            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), frame.area());
+            frame.render_widget(
+                Paragraph::new(lines).wrap(Wrap { trim: false }),
+                frame.area(),
+            );
         })
         .unwrap();
     let buf = terminal.backend().buffer();
@@ -80,9 +83,15 @@ fn choose_view_offers_only_single_auth_options_and_blocks_esc_bypass() {
 
     // Down toggles cleanly between the 2 options only.
     assert!(state.handle_key(press(KeyCode::Down)).is_empty());
-    assert!(matches!(state.view, RayuAuthView::Choose { selected: 1, .. }));
+    assert!(matches!(
+        state.view,
+        RayuAuthView::Choose { selected: 1, .. }
+    ));
     assert!(state.handle_key(press(KeyCode::Down)).is_empty());
-    assert!(matches!(state.view, RayuAuthView::Choose { selected: 0, .. }));
+    assert!(matches!(
+        state.view,
+        RayuAuthView::Choose { selected: 0, .. }
+    ));
 }
 
 #[test]
@@ -112,7 +121,10 @@ fn api_key_esc_during_validation_emits_cancel_and_unavailable_allows_offline_sav
         state.handle_key(press(KeyCode::Esc)),
         vec![RayuAuthEffect::CancelApiKeyValidation]
     );
-    assert!(matches!(state.view, RayuAuthView::Choose { selected: 1, .. }));
+    assert!(matches!(
+        state.view,
+        RayuAuthView::Choose { selected: 1, .. }
+    ));
 
     // Re-enter API key, simulate Unavailable -> [S] saves offline cleanly.
     state.handle_key(press(KeyCode::Char('2')));

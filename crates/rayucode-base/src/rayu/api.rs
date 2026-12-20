@@ -273,9 +273,9 @@ pub struct RayuModelAccessDetail {
 async fn bearer_jwt_for(product: Product) -> anyhow::Result<String> {
     match super::access_token_result_for(product).await {
         Ok(token) => Ok(token),
-        Err(super::GatewayCredentialError::NotConfigured) => anyhow::bail!(
-            "Not signed in to Rayu. Sign in with RayuCode Auth or a Rayu API key."
-        ),
+        Err(super::GatewayCredentialError::NotConfigured) => {
+            anyhow::bail!("Not signed in to Rayu. Sign in with RayuCode Auth or a Rayu API key.")
+        }
         Err(super::GatewayCredentialError::SessionExpired { detail }) => {
             Err(RayuGatewayError::session_expired(detail).into())
         }

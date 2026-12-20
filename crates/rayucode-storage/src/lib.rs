@@ -728,8 +728,7 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
                         break;
                     }
                     Err(err)
-                        if attempt < 3
-                            && err.kind() == std::io::ErrorKind::PermissionDenied =>
+                        if attempt < 3 && err.kind() == std::io::ErrorKind::PermissionDenied =>
                     {
                         last_err = Some(err);
                         std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));

@@ -1202,7 +1202,9 @@ impl Agent {
                                 ),
                             ],
                         );
-                        return Err(StreamError::with_notice(message, retry_after_secs, notice).into());
+                        return Err(
+                            StreamError::with_notice(message, retry_after_secs, notice).into()
+                        );
                     }
                 }
             }
@@ -1882,10 +1884,7 @@ impl Agent {
                                     repeated_failures.record_success();
                                     let output = cap_tool_output_for_history(&wtc.name, output);
                                     self.record_delivered_tool_exposure(
-                                        &wtc.name,
-                                        &wtc.input,
-                                        &output,
-                                        false,
+                                        &wtc.name, &wtc.input, &output, false,
                                     );
                                     let _ = event_tx.send(ServerEvent::ToolDone {
                                         tool_duration_ms: Some(elapsed.as_millis() as u64),
@@ -2249,10 +2248,7 @@ impl Agent {
                             repeated_failures.record_success();
                             let output = cap_tool_output_for_history(&tc.name, output);
                             self.record_delivered_tool_exposure(
-                                &tc.name,
-                                &tc.input,
-                                &output,
-                                false,
+                                &tc.name, &tc.input, &output, false,
                             );
                             let _ = event_tx.send(ServerEvent::ToolDone {
                                 tool_duration_ms: Some(tool_start.elapsed().as_millis() as u64),

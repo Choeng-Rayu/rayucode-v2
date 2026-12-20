@@ -195,7 +195,10 @@ pub(super) fn format_turn_stopped_for_telegram(
         crate::protocol::TurnStopReason::Interrupted => "Turn interrupted.".to_string(),
         crate::protocol::TurnStopReason::LimitReached => {
             if !message.trim().is_empty() {
-                format!("⏳ Usage limit reached\n\n{}", sanitize_error_for_telegram(message))
+                format!(
+                    "⏳ Usage limit reached\n\n{}",
+                    sanitize_error_for_telegram(message)
+                )
             } else {
                 "⏳ Usage limit reached. Check your plan or usage on rayucode.com.".to_string()
             }
@@ -208,7 +211,10 @@ pub(super) fn format_turn_stopped_for_telegram(
         }
         crate::protocol::TurnStopReason::Failure | crate::protocol::TurnStopReason::Unknown => {
             if !message.trim().is_empty() {
-                format!("⚠️ Turn stopped\n\n{}", sanitize_error_for_telegram(message))
+                format!(
+                    "⚠️ Turn stopped\n\n{}",
+                    sanitize_error_for_telegram(message)
+                )
             } else {
                 "Turn stopped due to an error. Check the local session for details.".to_string()
             }
@@ -728,9 +734,18 @@ mod tests {
             "raw",
             Some(&notice),
         );
-        assert!(rendered.starts_with("⏳ Weekly credit allowance reached"), "{rendered}");
+        assert!(
+            rendered.starts_with("⏳ Weekly credit allowance reached"),
+            "{rendered}"
+        );
         assert!(rendered.contains("Resets in about 2 days."), "{rendered}");
-        assert!(rendered.contains("https://rayucode.com/dashboard/plan"), "{rendered}");
-        assert!(!rendered.contains("Turn stopped due to an error"), "{rendered}");
+        assert!(
+            rendered.contains("https://rayucode.com/dashboard/plan"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("Turn stopped due to an error"),
+            "{rendered}"
+        );
     }
 }

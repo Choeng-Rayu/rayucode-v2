@@ -910,7 +910,11 @@ post_tool_feedback = [
         }),
         None,
     );
-    assert!(entry_matches_tool_call(&entries[1], "write", &unified_paths));
+    assert!(entry_matches_tool_call(
+        &entries[1],
+        "write",
+        &unified_paths
+    ));
     assert!(!hook_glob_matches(
         "**/**/**/**/**/**/nonexistent.rs",
         "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/file.rs"

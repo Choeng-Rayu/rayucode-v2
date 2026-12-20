@@ -202,7 +202,10 @@ async fn notify_auth_changed_suppresses_catalog_activity_card_when_rayu_signed_o
         }
     }
     assert!(saw_done, "logout auth refresh must still ack Done");
-    assert!(saw_models, "logout auth refresh must still push updated models");
+    assert!(
+        saw_models,
+        "logout auth refresh must still push updated models"
+    );
     assert!(
         !saw_catalog_card,
         "signed-out Rayu logout must NOT emit a misleading 'Model access refreshed' card"

@@ -1695,33 +1695,35 @@ where
     let pump = async move {
         let mut api_frame = Vec::new();
         let mut legacy_frame = Vec::new();
-        let enqueue_client = |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, bytes: Vec<u8>| -> Result<bool> {
-            if bytes.is_empty() {
-                return Ok(true);
-            }
-            match tx.try_send(bytes) {
-                Ok(()) => Ok(true),
-                // Client writer exited (peer closed or write timed out): treat as clean disconnect.
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Ok(false),
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    Err(anyhow::anyhow!("api-bridge client outbound queue full"))
+        let enqueue_client =
+            |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, bytes: Vec<u8>| -> Result<bool> {
+                if bytes.is_empty() {
+                    return Ok(true);
                 }
-            }
-        };
-        let enqueue_legacy = |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, bytes: Vec<u8>| -> Result<()> {
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            match tx.try_send(bytes) {
-                Ok(()) => Ok(()),
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    Err(anyhow::anyhow!("legacy daemon writer closed"))
+                match tx.try_send(bytes) {
+                    Ok(()) => Ok(true),
+                    // Client writer exited (peer closed or write timed out): treat as clean disconnect.
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Ok(false),
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        Err(anyhow::anyhow!("api-bridge client outbound queue full"))
+                    }
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    Err(anyhow::anyhow!("legacy daemon outbound queue full"))
+            };
+        let enqueue_legacy =
+            |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, bytes: Vec<u8>| -> Result<()> {
+                if bytes.is_empty() {
+                    return Ok(());
                 }
-            }
-        };
+                match tx.try_send(bytes) {
+                    Ok(()) => Ok(()),
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        Err(anyhow::anyhow!("legacy daemon writer closed"))
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        Err(anyhow::anyhow!("legacy daemon outbound queue full"))
+                    }
+                }
+            };
         loop {
             let can_read_legacy = client_tx.capacity() > 0;
             let can_read_api = can_read_legacy && legacy_tx.capacity() > 0;

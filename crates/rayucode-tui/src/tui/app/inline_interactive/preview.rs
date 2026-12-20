@@ -108,7 +108,10 @@ impl App {
         if let Some(mut picker) = self.inline_interactive_state.take() {
             if picker.preview {
                 if matches!(request, InlinePickerPreviewRequest::SubagentModel { .. }) {
-                    self.configure_agent_model_picker(&mut picker, crate::tui::AgentModelTarget::Swarm);
+                    self.configure_agent_model_picker(
+                        &mut picker,
+                        crate::tui::AgentModelTarget::Swarm,
+                    );
                 }
                 picker.filter = request.filter().to_string();
                 Self::apply_inline_interactive_filter(&mut picker);
@@ -180,9 +183,7 @@ impl App {
             .inline_interactive_state
             .as_ref()
             .map(|picker| {
-                picker.kind == PickerKind::Login
-                    && picker.filter.is_empty()
-                    && picker.selected == 0
+                picker.kind == PickerKind::Login && picker.filter.is_empty() && picker.selected == 0
             })
             .unwrap_or(false)
         {

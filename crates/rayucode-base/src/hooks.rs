@@ -310,14 +310,12 @@ pub fn hook_glob_matches(pattern: &str, candidate: &str) -> bool {
                 next_pi
             };
             for ti in (0..=tlen).rev() {
-                dp[pi][ti] = dp[after_slash][ti]
-                    || dp[next_pi][ti]
-                    || (ti < tlen && dp[pi][ti + 1]);
+                dp[pi][ti] =
+                    dp[after_slash][ti] || dp[next_pi][ti] || (ti < tlen && dp[pi][ti + 1]);
             }
         } else if pat[pi] == '*' {
             for ti in (0..=tlen).rev() {
-                dp[pi][ti] = dp[pi + 1][ti]
-                    || (ti < tlen && txt[ti] != '/' && dp[pi][ti + 1]);
+                dp[pi][ti] = dp[pi + 1][ti] || (ti < tlen && txt[ti] != '/' && dp[pi][ti + 1]);
             }
         } else if pat[pi] == '?' {
             for ti in 0..tlen {
@@ -345,7 +343,14 @@ fn extract_paths_from_tool_input(value: &Value, working_dir: Option<&str>) -> Ve
         }
     };
     if let Some(obj) = value.as_object() {
-        for key in ["file_path", "path", "old_path", "new_path", "target_path", "file"] {
+        for key in [
+            "file_path",
+            "path",
+            "old_path",
+            "new_path",
+            "target_path",
+            "file",
+        ] {
             if let Some(s) = obj.get(key).and_then(Value::as_str) {
                 push(s);
             }

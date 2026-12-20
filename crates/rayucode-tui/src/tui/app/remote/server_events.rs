@@ -1325,11 +1325,7 @@ fn handle_server_event_inner(
                 return false;
             }
             app.session.agent_model_overrides = overrides;
-            app.session.subagent_model = app
-                .session
-                .agent_model_overrides
-                .get("swarm")
-                .cloned();
+            app.session.subagent_model = app.session.agent_model_overrides.get("swarm").cloned();
             if app.pending_agent_model_request_id == Some(id) {
                 app.pending_agent_model_request_id = None;
                 app.set_status_notice(if app.agent_models_global_scope {
@@ -1469,8 +1465,7 @@ fn handle_server_event_inner(
             app.pending_turn_notice = None;
             false
         }
-        ServerEvent::TurnState { .. }
-        | ServerEvent::TurnEvent { .. } => false,
+        ServerEvent::TurnState { .. } | ServerEvent::TurnEvent { .. } => false,
         ServerEvent::Done { id } => {
             app.pending_turn_notice = None;
             let mut auto_poked = false;

@@ -419,7 +419,10 @@ async fn batch_reallocates_unused_budget_and_truncates_reads_at_line_boundaries(
     {
         let mut tools = registry.tools.write().await;
         tools.insert("echo".to_string(), Arc::new(EchoTool));
-        tools.insert("read".to_string(), Arc::new(super::super::read::ReadTool::new()));
+        tools.insert(
+            "read".to_string(),
+            Arc::new(super::super::read::ReadTool::new()),
+        );
         tools.insert(
             "batch".to_string(),
             Arc::new(BatchTool::new(registry.downgrade())),
@@ -447,7 +450,9 @@ async fn batch_reallocates_unused_budget_and_truncates_reads_at_line_boundaries(
         .expect("mixed batch should succeed");
     assert!(mixed.output.contains("  500\tlet entry_500"));
     assert!(
-        !mixed.output.contains("truncated to fit parallel output budget"),
+        !mixed
+            .output
+            .contains("truncated to fit parallel output budget"),
         "unused space from small siblings should prevent truncating medium.rs"
     );
 
@@ -539,9 +544,21 @@ fn apply_parallel_wave_budget_respects_accept_large_output_and_truncates_at_line
         },
     ];
     let mut wave_results = vec![
-        (Ok(make_read_output(400)), std::time::Duration::from_millis(5), false),
-        (Ok(make_read_output(400)), std::time::Duration::from_millis(5), false),
-        (Ok(make_read_output(400)), std::time::Duration::from_millis(5), false),
+        (
+            Ok(make_read_output(400)),
+            std::time::Duration::from_millis(5),
+            false,
+        ),
+        (
+            Ok(make_read_output(400)),
+            std::time::Duration::from_millis(5),
+            false,
+        ),
+        (
+            Ok(make_read_output(400)),
+            std::time::Duration::from_millis(5),
+            false,
+        ),
     ];
 
     apply_parallel_wave_budget(&wave_calls, &mut wave_results, 6_000);
@@ -627,7 +644,10 @@ fn truncate_output_to_budget_avoids_false_continuations_on_midline_eof_or_pdf() 
     );
 
     // 3. Non-numbered `read` output (e.g. PDF with TSV table) must use generic truncation.
-    let pdf_out_text = format!("PDF: doc.pdf\n--- Page 1 ---\n1\trow\n{}\n", "p".repeat(1000));
+    let pdf_out_text = format!(
+        "PDF: doc.pdf\n--- Page 1 ---\n1\trow\n{}\n",
+        "p".repeat(1000)
+    );
     let mut pdf_out = ToolOutput::new(pdf_out_text);
     assert!(truncate_output_to_budget("read", &mut pdf_out, 500));
     assert!(!pdf_out.output.contains("use start_line="));
@@ -677,7 +697,8 @@ async fn batch_parent_accept_large_output_skips_aggregate_truncation() {
         .expect("batch with top-level accept_large_output should succeed");
 
     assert!(
-        !out.output.contains("truncated to fit parallel output budget"),
+        !out.output
+            .contains("truncated to fit parallel output budget"),
         "top-level accept_large_output: true should bypass batch truncation"
     );
     assert!(out.output.contains("  600\tlet item_600"));

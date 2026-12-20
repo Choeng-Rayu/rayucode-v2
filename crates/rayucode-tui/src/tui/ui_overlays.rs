@@ -633,7 +633,10 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         ));
         lines.push(help_entry("/logout [provider]", "Sign out of a provider"));
     } else {
-        lines.push(help_entry("/auth", "Show active Rayu auth status and credits"));
+        lines.push(help_entry(
+            "/auth",
+            "Show active Rayu auth status and credits",
+        ));
         lines.push(help_entry("/auth doctor", "Diagnose Rayu authentication"));
         lines.push(help_entry(
             "/logout",

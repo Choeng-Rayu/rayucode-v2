@@ -503,7 +503,9 @@ fn format_swarm_model_list_inner(
         ),
     }
     if model_routes.is_empty() {
-        out.push_str("\nNo model routes reported. Worker models follow user/admin subagent policy.");
+        out.push_str(
+            "\nNo model routes reported. Worker models follow user/admin subagent policy.",
+        );
         return out;
     }
     out.push('\n');

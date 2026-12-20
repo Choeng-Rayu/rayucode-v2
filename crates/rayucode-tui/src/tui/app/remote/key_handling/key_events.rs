@@ -32,8 +32,9 @@ async fn dispatch_remote_agent_model_picker_enter(
                     crate::tui::AgentModelTarget::Ambient => "ambient",
                 }
                 .to_string(),
-                (!clear_override)
-                    .then(|| crate::tui::app::inline_interactive::subagent_picker_model_spec(entry)),
+                (!clear_override).then(|| {
+                    crate::tui::app::inline_interactive::subagent_picker_model_spec(entry)
+                }),
             )),
             _ => None,
         });

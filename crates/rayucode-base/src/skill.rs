@@ -1488,10 +1488,7 @@ fn project_overlay_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, CachedP
     PROJECT_SKILL_OVERLAY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn cached_project_overlay(
-    root: &Path,
-    stamp: &ProjectOverlayStamp,
-) -> Option<SkillRegistry> {
+fn cached_project_overlay(root: &Path, stamp: &ProjectOverlayStamp) -> Option<SkillRegistry> {
     let Ok(cache) = project_overlay_cache().lock() else {
         return None;
     };

@@ -57,7 +57,10 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::hidden("/model-status", "Alias for /provider-test-coverage"),
     RegisteredCommand::public("/refresh-model-list", "Refresh provider model catalogs"),
     RegisteredCommand::public("/agent", "Configure agent models, profiles, and delegation"),
-    RegisteredCommand::public("/agents", "Alias for /agent — configure agent models and profiles"),
+    RegisteredCommand::public(
+        "/agents",
+        "Alias for /agent — configure agent models and profiles",
+    ),
     RegisteredCommand::public(
         "/swarm-prompt",
         "Open the active swarm routing prompt in your editor",
@@ -673,10 +676,7 @@ impl App {
                         format!("{base} ambient"),
                         "Configure ambient model [session]",
                     ),
-                    (
-                        format!("{base} profile"),
-                        "Manage optional agent profiles",
-                    ),
+                    (format!("{base} profile"), "Manage optional agent profiles"),
                     (
                         format!("{base} default"),
                         "Configure saved global agent defaults",

@@ -1569,12 +1569,10 @@ async fn duplicate_rayu_notify_auth_changed_coalesces_and_deduplicates_deferred_
         Registry::empty(),
     )));
     let req_sid = req_agent.lock().await.session_id().to_string();
-    let sessions: SessionAgents = Arc::new(
-        crate::server::session_manager::SessionManager::from_agents(HashMap::from([(
-            req_sid.clone(),
-            Arc::clone(&req_agent),
-        )])),
-    );
+    let sessions: SessionAgents =
+        Arc::new(crate::server::session_manager::SessionManager::from_agents(
+            HashMap::from([(req_sid.clone(), Arc::clone(&req_agent))]),
+        ));
     let (tx, mut rx) = mpsc::unbounded_channel();
     for id in 900..905 {
         handle_notify_auth_changed(

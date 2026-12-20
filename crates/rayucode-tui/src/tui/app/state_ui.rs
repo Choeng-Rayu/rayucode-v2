@@ -2090,12 +2090,17 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
                     None
                 }
             });
-        let reply = match (working_dir, crate::project_init::parse_init_args(&arg_tokens)) {
+        let reply = match (
+            working_dir,
+            crate::project_init::parse_init_args(&arg_tokens),
+        ) {
             (Some(dir), Ok(opts)) => match crate::project_init::run_init(&dir, opts) {
                 Ok(outcome) => outcome.summary_message(),
                 Err(err) => format!("`/init` failed: {err}"),
             },
-            (None, _) => "`/init` failed: could not determine active working directory.".to_string(),
+            (None, _) => {
+                "`/init` failed: could not determine active working directory.".to_string()
+            }
             (_, Err(err)) => format!("`/init`: {err}"),
         };
         app.push_display_message(DisplayMessage {

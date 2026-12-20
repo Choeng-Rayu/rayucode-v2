@@ -46,9 +46,7 @@ fn push_esc_skip_hint(lines: &mut Vec<Line<'static>>, align: Alignment) {
         "Esc to skip onboarding."
     };
     lines.push(Line::from(""));
-    lines.push(
-        Line::from(Span::styled(hint, Style::default().fg(dim_color()))).alignment(align),
-    );
+    lines.push(Line::from(Span::styled(hint, Style::default().fg(dim_color()))).alignment(align));
 }
 
 /// Whether the terminal renders the U+25D6/U+25D7 half-circle pill caps as

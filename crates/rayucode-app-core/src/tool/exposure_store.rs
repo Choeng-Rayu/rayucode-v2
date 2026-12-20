@@ -106,8 +106,7 @@ fn registry() -> &'static ExposureRegistry {
 
 pub(crate) fn is_withheld_output(content: &str) -> bool {
     let trimmed = content.trim_start();
-    trimmed.starts_with("⚠️ OUTPUT WITHHELD:")
-        || trimmed.starts_with("⚠️ CONTEXT LIMIT REACHED:")
+    trimmed.starts_with("⚠️ OUTPUT WITHHELD:") || trimmed.starts_with("⚠️ CONTEXT LIMIT REACHED:")
 }
 
 fn is_context_guard_withheld(content: &str) -> bool {
@@ -121,9 +120,7 @@ pub(crate) fn build_batch_subcall_exposure_meta(
     input: &Value,
     delivered_output: &str,
 ) -> Option<Value> {
-    if is_withheld_output(delivered_output)
-        || !matches!(tool_name, "read" | "agentgrep" | "bash")
-    {
+    if is_withheld_output(delivered_output) || !matches!(tool_name, "read" | "agentgrep" | "bash") {
         return None;
     }
     if tool_name == "read" {
@@ -309,8 +306,8 @@ fn build_recorded_exposure(
         });
     }
 
-    let compact_output = crate::util::truncate_str(delivered_output, MAX_STORED_OUTPUT_BYTES)
-        .to_string();
+    let compact_output =
+        crate::util::truncate_str(delivered_output, MAX_STORED_OUTPUT_BYTES).to_string();
     Some(RecordedExposure {
         tool_name: tool_name.to_string(),
         input: compact_input_for_tool(tool_name, input),
@@ -335,10 +332,7 @@ fn trim_registry_if_needed(map: &mut HashMap<String, SessionExposureState>, keep
     if map.len() <= MAX_TRACKED_SESSIONS {
         return;
     }
-    let victim = map
-        .keys()
-        .find(|k| k.as_str() != keep_id)
-        .cloned();
+    let victim = map.keys().find(|k| k.as_str() != keep_id).cloned();
     if let Some(victim) = victim {
         map.remove(&victim);
     }
@@ -481,9 +475,7 @@ pub(crate) fn evict_session(session_id: &str) {
 
 pub(crate) fn current_compaction_generation(session_id: &str) -> usize {
     match registry().lock() {
-        Ok(map) => map
-            .get(session_id)
-            .map_or(0, |s| s.compaction_generation),
+        Ok(map) => map.get(session_id).map_or(0, |s| s.compaction_generation),
         Err(_) => 0,
     }
 }
@@ -537,7 +529,10 @@ pub(crate) fn try_claim_nested_instruction(
     state
         .in_flight_nested_instructions
         .retain(|_, claimed_at| claimed_at.elapsed() < IN_FLIGHT_NESTED_TTL);
-    if state.in_flight_nested_instructions.contains_key(canonical_path) {
+    if state
+        .in_flight_nested_instructions
+        .contains_key(canonical_path)
+    {
         return false;
     }
     state

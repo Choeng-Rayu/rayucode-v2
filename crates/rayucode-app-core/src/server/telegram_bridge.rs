@@ -34,7 +34,10 @@ pub(super) fn set_last_error(error: Option<String>) {
 }
 
 pub(super) fn last_error() -> Option<String> {
-    BRIDGE_LAST_ERROR.lock().ok().and_then(|guard| guard.clone())
+    BRIDGE_LAST_ERROR
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
 }
 
 struct BridgeTaskGuard;
@@ -142,8 +145,7 @@ pub(super) async fn run(
 /// actively polling in this process, or actively polling in another daemon
 /// sharing the same `RAYU_HOME` (advisory `telegram-remote.poll.lock` held).
 pub(super) fn is_polling_active_or_spawned() -> bool {
-    if BRIDGE_TASK_SPAWNED.load(Ordering::Relaxed)
-        || BRIDGE_POLLING_ACTIVE.load(Ordering::Relaxed)
+    if BRIDGE_TASK_SPAWNED.load(Ordering::Relaxed) || BRIDGE_POLLING_ACTIVE.load(Ordering::Relaxed)
     {
         return true;
     }
@@ -1781,8 +1783,8 @@ fn resolve_device_hostname() -> String {
 /// `rayu-backend`, while scoping by Rayu account avoids 409 conflicts when two
 /// accounts sign in on the same machine.
 fn stable_device_id(link: &Link) -> String {
-    let host_token = load_or_create_host_device_token()
-        .unwrap_or_else(|| link.generation.simple().to_string());
+    let host_token =
+        load_or_create_host_device_token().unwrap_or_else(|| link.generation.simple().to_string());
     let suffix = match link.mode {
         Mode::Hosted { account, .. } => format!("-u{account}"),
         Mode::BotFather { .. } => String::new(),

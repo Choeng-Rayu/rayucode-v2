@@ -10,9 +10,9 @@ const LOCAL_RECALL_STOPWORDS: &[&str] = &[
     "line", "lines", "make", "me", "more", "my", "need", "new", "no", "not", "now", "of", "on",
     "one", "only", "or", "our", "out", "please", "read", "remove", "run", "see", "should", "so",
     "some", "test", "tests", "than", "that", "the", "their", "them", "then", "there", "these",
-    "they", "this", "those", "to", "update", "use", "using", "verify", "want", "was", "we",
-    "what", "when", "where", "which", "who", "why", "will", "with", "without", "work", "would",
-    "you", "your",
+    "they", "this", "those", "to", "update", "use", "using", "verify", "want", "was", "we", "what",
+    "when", "where", "which", "who", "why", "will", "with", "without", "work", "would", "you",
+    "your",
 ];
 
 /// Smoothed corpus floor so small project stores (3-15 entries) and large
@@ -121,7 +121,8 @@ pub(super) fn bm25_rank(
 }
 
 fn is_identifier_like(raw_token: &str) -> bool {
-    let trimmed = raw_token.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '/' | '.' | ':' | '-'));
+    let trimmed = raw_token
+        .trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '/' | '.' | ':' | '-'));
     if trimmed.len() < 4 {
         return false;
     }
@@ -298,7 +299,9 @@ pub(super) fn rank_project_local_adaptive(
         let passes_adaptive_gate = if matched_identifier && weighted >= IDENTIFIER_MIN_SCORE {
             true
         } else {
-            matched_terms >= 2 && coverage >= MULTI_TERM_MIN_COVERAGE && weighted >= multi_term_floor
+            matched_terms >= 2
+                && coverage >= MULTI_TERM_MIN_COVERAGE
+                && weighted >= multi_term_floor
         };
 
         if passes_adaptive_gate {

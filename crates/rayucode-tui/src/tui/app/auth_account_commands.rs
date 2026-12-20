@@ -87,8 +87,7 @@ pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
             return true;
         }
         let providers = crate::provider_catalog::tui_login_providers();
-        if let Some(provider) =
-            crate::provider_catalog::resolve_login_selection(target, &providers)
+        if let Some(provider) = crate::provider_catalog::resolve_login_selection(target, &providers)
         {
             app.start_logout_provider(provider);
         } else {

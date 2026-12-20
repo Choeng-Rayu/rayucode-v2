@@ -142,8 +142,7 @@ fn build_harness_context_from_snapshot(
 #[cfg(test)]
 fn is_context_guard_withheld(content: &str) -> bool {
     let trimmed = content.trim_start();
-    trimmed.starts_with("⚠️ OUTPUT WITHHELD:")
-        || trimmed.starts_with("⚠️ CONTEXT LIMIT REACHED:")
+    trimmed.starts_with("⚠️ OUTPUT WITHHELD:") || trimmed.starts_with("⚠️ CONTEXT LIMIT REACHED:")
 }
 
 #[cfg(test)]

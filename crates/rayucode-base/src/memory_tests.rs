@@ -1241,8 +1241,11 @@ async fn local_project_bm25_enforces_final_formatted_token_limit_and_strict_dead
         .recall_project_local_bounded(&sid2, "Inspect alpha_router_dispatch invariants")
         .await
         .expect("should recall matching entries");
-    let multi_wrapped =
-        format!("<system-reminder>\n{}\n</system-reminder>", multi_hit.prompt).len();
+    let multi_wrapped = format!(
+        "<system-reminder>\n{}\n</system-reminder>",
+        multi_hit.prompt
+    )
+    .len();
     assert!(
         multi_wrapped <= max_tokens * 4,
         "multi-entry final wrapped prompt ({multi_wrapped} chars) exceeded max_tokens*4 ({})",

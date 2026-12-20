@@ -1544,7 +1544,11 @@ async fn expired_session_transient_503_retries_and_succeeds() {
         "expiresAt": future_ms(),
     });
     let (base, requests) = mock_server(vec![
-        (503, r#"{"error":"temporarily unavailable"}"#.into(), Duration::ZERO),
+        (
+            503,
+            r#"{"error":"temporarily unavailable"}"#.into(),
+            Duration::ZERO,
+        ),
         (200, renewed.to_string(), Duration::ZERO),
     ]);
     crate::env::set_var("RAYU_API_URL", &base);
@@ -1590,7 +1594,11 @@ async fn expired_session_429_and_401_return_distinct_typed_credential_errors() {
             detail: "HTTP 429".into(),
         }
     );
-    assert!(!err.to_string().to_ascii_lowercase().contains("no rayu credentials"));
+    assert!(
+        !err.to_string()
+            .to_ascii_lowercase()
+            .contains("no rayu credentials")
+    );
     assert!(read_session().is_some(), "429 must preserve stored session");
     server.join().unwrap();
     drop(env);
@@ -1598,11 +1606,8 @@ async fn expired_session_429_and_401_return_distinct_typed_credential_errors() {
     // 401 returns SessionExpired and clears the session.
     let env = RayuTestEnv::new();
     write_stored_session(&env, past_ms());
-    let (base, _requests) = mock_server(vec![(
-        401,
-        r#"{"error":"revoked"}"#.into(),
-        Duration::ZERO,
-    )]);
+    let (base, _requests) =
+        mock_server(vec![(401, r#"{"error":"revoked"}"#.into(), Duration::ZERO)]);
     crate::env::set_var("RAYU_API_URL", &base);
 
     let err = gateway_credential_result_for(Product::Cli)

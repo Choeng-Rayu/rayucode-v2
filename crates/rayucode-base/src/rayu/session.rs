@@ -66,7 +66,10 @@ pub struct RayuSessionUser {
     pub display_name: Option<String>,
     #[serde(rename = "avatarUrl")]
     pub avatar_url: Option<String>,
-    #[serde(default = "default_user_role", deserialize_with = "deserialize_user_role")]
+    #[serde(
+        default = "default_user_role",
+        deserialize_with = "deserialize_user_role"
+    )]
     pub role: String,
 }
 
@@ -258,10 +261,7 @@ fn remove_file_if_present(path: impl AsRef<std::path::Path>) {
     if let Err(err) = std::fs::remove_file(path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        crate::logging::debug(&format!(
-            "Failed to remove {}: {err}",
-            path.display()
-        ));
+        crate::logging::debug(&format!("Failed to remove {}: {err}", path.display()));
     }
 }
 
@@ -751,8 +751,8 @@ mod tests {
             let mut reads = 0usize;
             while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) || reads < 50 {
                 let text = std::fs::read_to_string(&path).expect("session file must never vanish");
-                let parsed: RayuSession =
-                    serde_json::from_str(&text).expect("concurrent reader must never see partial/empty JSON");
+                let parsed: RayuSession = serde_json::from_str(&text)
+                    .expect("concurrent reader must never see partial/empty JSON");
                 assert!(parsed.access_token.starts_with("access-token-"));
                 reads += 1;
             }
@@ -765,7 +765,9 @@ mod tests {
             write_session_for(Product::Cli, &next).unwrap();
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let reads = reader.join().expect("reader thread must not see torn writes");
+        let reads = reader
+            .join()
+            .expect("reader thread must not see torn writes");
         assert!(reads >= 50);
 
         // No stray temp or backup files left behind in config dir.

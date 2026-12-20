@@ -139,7 +139,12 @@ pub(super) async fn execute_for_product(
             };
             let (explicit_model, label, requested) = role_args(args, role)?;
             let prompt = role_launch_prompt(command, requested)?;
-            let raw_model = role_launch_model_intent(agent.session_for_split(), command, explicit_model, &config);
+            let raw_model = role_launch_model_intent(
+                agent.session_for_split(),
+                command,
+                explicit_model,
+                &config,
+            );
             let permission_mode = match command {
                 RuntimeCommand::Review | RuntimeCommand::Judge => {
                     Some(crate::protocol::PermissionMode::Plan)
@@ -3117,8 +3122,9 @@ fn memory_list_snapshot(
 }
 
 fn load_lock_free_session(session_id: &str) -> crate::session::Session {
-    let mut session = crate::session::Session::load_startup_stub(session_id)
-        .unwrap_or_else(|_| crate::session::Session::create_with_id(session_id.to_string(), None, None));
+    let mut session = crate::session::Session::load_startup_stub(session_id).unwrap_or_else(|_| {
+        crate::session::Session::create_with_id(session_id.to_string(), None, None)
+    });
     let _ = session.refresh_agent_model_overrides();
     session
 }
@@ -3275,10 +3281,8 @@ fn format_subagent_model_snapshot_message(data: &Value) -> String {
         format!("Subagent model: {effective} ({source})")
     };
     if let Some(conflict) = data.get("legacy_conflict").filter(|v| !v.is_null())
-        && let (Some(canonical), Some(legacy)) = (
-            conflict["canonical"].as_str(),
-            conflict["legacy"].as_str(),
-        )
+        && let (Some(canonical), Some(legacy)) =
+            (conflict["canonical"].as_str(), conflict["legacy"].as_str())
     {
         msg.push_str(&format!(
             "\nNote: session override '{canonical}' takes precedence over legacy pin '{legacy}'."
@@ -4447,15 +4451,10 @@ mod tests {
             "explicit_inherit"
         );
 
-        let (agents_after_inherit, _) = execute(
-            &mut agent,
-            RuntimeCommand::Agents,
-            &[],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
+        let (agents_after_inherit, _) =
+            execute(&mut agent, RuntimeCommand::Agents, &[], true, Value::Null)
+                .await
+                .unwrap();
         assert_eq!(agents_after_inherit["overrides"]["swarm"], "inherit");
         assert_eq!(agents_after_inherit["subagent_model"], "inherit");
 
@@ -4496,10 +4495,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sub_from_agents["model"], "rayu:worker-from-agents");
-        assert_eq!(
-            sub_from_agents["decision"]["model"],
-            "worker-from-agents"
-        );
+        assert_eq!(sub_from_agents["decision"]["model"], "worker-from-agents");
         assert_eq!(sub_from_agents["decision"]["route_api_method"], "rayu");
 
         let (lock_free_agents, _) = execute_agents_lock_free(
@@ -4766,15 +4762,10 @@ mod tests {
             "{conflict_msg}"
         );
 
-        let (agents_conflict, _) = execute(
-            &mut agent,
-            RuntimeCommand::Agents,
-            &[],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
+        let (agents_conflict, _) =
+            execute(&mut agent, RuntimeCommand::Agents, &[], true, Value::Null)
+                .await
+                .unwrap();
         assert_eq!(
             agents_conflict["legacy_conflict"]["canonical"],
             "rayu:canonical-wins"
@@ -4831,15 +4822,17 @@ mod tests {
             match ev {
                 crate::protocol::ServerEvent::Done { id: 77 } => saw_done_1 = true,
                 crate::protocol::ServerEvent::AgentModelsChanged { overrides, .. }
-                    if overrides.get("swarm").map(String::as_str)
-                        == Some("rayu:shared-worker") =>
+                    if overrides.get("swarm").map(String::as_str) == Some("rayu:shared-worker") =>
                 {
                     saw_changed_1 = true;
                 }
                 _ => {}
             }
         }
-        assert!(saw_done_1, "legacy SetSubagentModel caller must receive Done");
+        assert!(
+            saw_done_1,
+            "legacy SetSubagentModel caller must receive Done"
+        );
         assert!(saw_changed_1, "caller must receive AgentModelsChanged");
         assert!(matches!(
             rx2.try_recv(),
@@ -5020,10 +5013,8 @@ mod tests {
         assert_eq!(desktop_sub["rayu_default_subagent_model"], "desktop-worker");
         assert_eq!(desktop_sub["decision"]["model"], "desktop-worker");
 
-        let desktop_agents = global_agents_snapshot_json(
-            &cli_template,
-            rayucode_core::product::Product::Desktop,
-        );
+        let desktop_agents =
+            global_agents_snapshot_json(&cli_template, rayucode_core::product::Product::Desktop);
         assert_eq!(
             desktop_agents["rayu_default_subagent_model"],
             "desktop-worker"
@@ -5049,8 +5040,14 @@ mod tests {
             "source": "session_override",
             "source_label": "session override",
         }));
-        assert!(msg.contains("Global subagent model: rayu:global-c"), "{msg}");
-        assert!(msg.contains("Active in this session: rayu:session-d"), "{msg}");
+        assert!(
+            msg.contains("Global subagent model: rayu:global-c"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("Active in this session: rayu:session-d"),
+            "{msg}"
+        );
 
         if let Some(previous) = previous {
             crate::env::set_var("RAYU_HOME", previous);

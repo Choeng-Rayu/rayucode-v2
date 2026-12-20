@@ -52,10 +52,7 @@ impl EditInput {
     /// non-empty inputs.
     fn operations(&self) -> Result<Vec<EditOperation>> {
         let single = self.old_string.is_some() || self.new_string.is_some();
-        let single_is_empty_placeholder = self
-            .old_string
-            .as_deref()
-            .is_none_or(str::is_empty)
+        let single_is_empty_placeholder = self.old_string.as_deref().is_none_or(str::is_empty)
             && self.new_string.as_deref().is_none_or(str::is_empty);
         match (&self.edits, single) {
             (Some(edits), true) if !edits.is_empty() && single_is_empty_placeholder => {

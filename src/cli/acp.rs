@@ -380,9 +380,9 @@ impl TurnOutcome {
                 notice,
             } => match reason {
                 crate::protocol::TurnStopReason::LimitReached => {
-                    let is_usage_limit = notice.as_deref().is_some_and(|n| {
-                        n.severity == crate::protocol::TurnNoticeSeverity::Limit
-                    });
+                    let is_usage_limit = notice
+                        .as_deref()
+                        .is_some_and(|n| n.severity == crate::protocol::TurnNoticeSeverity::Limit);
                     if is_usage_limit {
                         self.terminal = Some("refusal");
                     } else {

@@ -518,12 +518,9 @@ impl RayuGatewayError {
                 n
             }
             RayuErrorKind::ApiKeyCreditLimit => {
-                let cap = self
-                    .parsed
-                    .credit_limit
-                    .map_or_else(String::new, |limit| {
-                        format!(" ({} credits)", format_compact_number(limit))
-                    });
+                let cap = self.parsed.credit_limit.map_or_else(String::new, |limit| {
+                    format!(" ({} credits)", format_compact_number(limit))
+                });
                 let mut n = base(
                     TurnNoticeSeverity::Limit,
                     "api_key_limit",
@@ -650,7 +647,8 @@ impl RayuGatewayError {
             RayuErrorKind::ModelAccessRestricted => {
                 let info = self.model_access_info();
                 let title = if info.as_ref().is_some_and(|i| {
-                    i.code.eq_ignore_ascii_case("model_identity_verification_required")
+                    i.code
+                        .eq_ignore_ascii_case("model_identity_verification_required")
                 }) {
                     "Identity verification required".to_string()
                 } else {
@@ -2952,10 +2950,7 @@ mod tests {
             custom_notice.message,
             "Scheduled maintenance until 18:00 UTC."
         );
-        assert_eq!(
-            custom_notice.model_code.as_deref(),
-            Some("deepseek-v4.1")
-        );
+        assert_eq!(custom_notice.model_code.as_deref(), Some("deepseek-v4.1"));
         assert!(!is_rayu_account_wide_failure(&err.message));
 
         // Capability codes
@@ -3161,7 +3156,10 @@ mod tests {
         assert_eq!(notice.reset_seconds, Some(172_800));
         assert!(!notice.transient);
         assert!(notice.can_enable_use_all_credits);
-        assert_eq!(notice.action_url.as_deref(), Some("https://rayucode.com/dashboard/plan"));
+        assert_eq!(
+            notice.action_url.as_deref(),
+            Some("https://rayucode.com/dashboard/plan")
+        );
 
         // Monthly period limit -> Limit severity, non-transient, no /model hint, plan + credits URLs
         let period = RayuGatewayError::from_http_response(
@@ -3176,7 +3174,10 @@ mod tests {
         assert_eq!(pnotice.category, "credit_limit");
         assert!(!pnotice.transient);
         assert!(!pnotice.can_enable_use_all_credits);
-        assert_eq!(pnotice.action_url.as_deref(), Some("https://rayucode.com/dashboard/plan"));
+        assert_eq!(
+            pnotice.action_url.as_deref(),
+            Some("https://rayucode.com/dashboard/plan")
+        );
         assert_eq!(
             pnotice.secondary_url.as_deref(),
             Some("https://rayucode.com/dashboard/credits")
@@ -3238,8 +3239,16 @@ mod tests {
         assert!(from_text.can_enable_use_all_credits);
         assert_eq!(from_text.reset_seconds, Some(172_800));
         assert!(from_text.message.contains("Use all credits"));
-        assert!(from_text.message.contains("remove 5-hour and weekly credit limits"));
-        assert!(from_text.message.contains("https://rayucode.com/dashboard/usage"));
+        assert!(
+            from_text
+                .message
+                .contains("remove 5-hour and weekly credit limits")
+        );
+        assert!(
+            from_text
+                .message
+                .contains("https://rayucode.com/dashboard/usage")
+        );
         assert_eq!(from_text.request_id.as_deref(), Some("rv2_legacy"));
 
         // Team pacing phrasing ("team's credit allowance") maps to team scope, never personal use-all-credits
@@ -3258,10 +3267,15 @@ mod tests {
         assert!(upstream.action_url.is_none());
 
         // Plan feature gate ("not enabled on your current plan") and identity verification are NOT account-wide
-        let feature = extract_turn_notice_from_text("Image generation is not enabled on your current plan.")
-            .expect("plan feature notice");
+        let feature =
+            extract_turn_notice_from_text("Image generation is not enabled on your current plan.")
+                .expect("plan feature notice");
         assert_eq!(feature.category, "plan_access");
-        assert!(!is_rayu_account_wide_failure("HTTP 403 model_identity_verification_required"));
-        assert!(!is_rayu_account_wide_failure("HTTP 403 Image generation is not enabled on your current plan."));
+        assert!(!is_rayu_account_wide_failure(
+            "HTTP 403 model_identity_verification_required"
+        ));
+        assert!(!is_rayu_account_wide_failure(
+            "HTTP 403 Image generation is not enabled on your current plan."
+        ));
     }
 }

@@ -86,8 +86,8 @@ pub(crate) async fn run(
                         Mode::Hosted { .. } => "Rayu account",
                         Mode::BotFather { .. } => "BotFather",
                     };
-                    let cli_online = daemon_status.is_some()
-                        || super::dispatch::server_is_running().await;
+                    let cli_online =
+                        daemon_status.is_some() || super::dispatch::server_is_running().await;
                     let other_product = [
                         crate::product::Product::Desktop,
                         crate::product::Product::Vscode,
@@ -119,9 +119,8 @@ pub(crate) async fn run(
                             .filter(|s| !s.trim().is_empty())
                         {
                             println!("Warning: {warning}");
-                        } else if let Some(err) = ds["last_error"]
-                            .as_str()
-                            .filter(|s| !s.trim().is_empty())
+                        } else if let Some(err) =
+                            ds["last_error"].as_str().filter(|s| !s.trim().is_empty())
                         {
                             println!("Last error: {err}");
                         }
@@ -131,7 +130,9 @@ pub(crate) async fn run(
             }
         }
         TelegramCommand::Disconnect { local_only } => {
-            if telegram_remote::daemon_disconnect(local_only).await.is_err()
+            if telegram_remote::daemon_disconnect(local_only)
+                .await
+                .is_err()
                 && let Some(link) = link
             {
                 if local_only {
@@ -231,9 +232,7 @@ pub(crate) async fn run(
                     return Ok(());
                 }
             }
-            bail!(
-                "Telegram pairing expired. Run rayu telegram link again to generate a fresh QR."
-            );
+            bail!("Telegram pairing expired. Run rayu telegram link again to generate a fresh QR.");
         }
     }
     Ok(())

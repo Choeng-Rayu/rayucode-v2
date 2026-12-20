@@ -275,8 +275,7 @@ impl App {
                     .to_string(),
                     available: true,
                     presentation: None,
-                    detail: "rayu-api · Enter or replace RAYU_API_KEY (rayu_sk_live_…)"
-                        .to_string(),
+                    detail: "rayu-api · Enter or replace RAYU_API_KEY (rayu_sk_live_…)".to_string(),
                     estimated_reference_cost_micros: None,
                     access: None,
                 }],
@@ -551,10 +550,7 @@ impl App {
             if let Some(conflict) = conflict
                 && !global_scope
             {
-                default_detail.push_str(&format!(
-                    " · overrides legacy {}",
-                    conflict.legacy
-                ));
+                default_detail.push_str(&format!(" · overrides legacy {}", conflict.legacy));
             }
             picker.entries.insert(
                 0,
@@ -691,7 +687,10 @@ impl App {
         if target == AgentModelTarget::Memory {
             for entry in &mut picker.entries {
                 for option in &mut entry.options {
-                    if !option.detail.starts_with("Extraction only; recall uses Jev.") {
+                    if !option
+                        .detail
+                        .starts_with("Extraction only; recall uses Jev.")
+                    {
                         option.detail =
                             format!("Extraction only; recall uses Jev. {}", option.detail);
                     }

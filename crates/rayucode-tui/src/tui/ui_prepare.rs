@@ -1982,7 +1982,12 @@ fn render_message_into(
             let continuation = if centered { "  " } else { "    " };
             let prefix_width = unicode_width::UnicodeWidthStr::width(prefix);
             let mut rendered_header = false;
-            if let Some(title) = msg.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            if let Some(title) = msg
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
                 rendered_header = true;
                 let raw_line = acc.raw_plain_lines.len();
                 acc.raw_plain_lines.push(title.to_string());

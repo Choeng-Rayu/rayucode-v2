@@ -3,9 +3,7 @@
 //! Ensures task cancellation, generation fencing, and main-thread credential
 //! persistence live in one place only for the pre-UI auth screen.
 
-use crate::rayu::{
-    self, ApiKeyVerdict, PreparedRayuLogin, RayuAuthSnapshot, mask_api_key_preview,
-};
+use crate::rayu::{self, ApiKeyVerdict, PreparedRayuLogin, RayuAuthSnapshot, mask_api_key_preview};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 

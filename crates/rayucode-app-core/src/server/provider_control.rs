@@ -2,9 +2,9 @@
 
 use crate::agent::Agent;
 use crate::auth::lifecycle::{AuthActivationRequest, AuthActivationResult};
-use crate::protocol::{AuthChanged, ServerEvent};
 #[cfg(test)]
 use crate::protocol::NotificationType;
+use crate::protocol::{AuthChanged, ServerEvent};
 use crate::provider::{ModelCatalogRefreshSummary, ModelRoute, Provider, RouteSelection};
 use rayucode_provider_core::ModelCatalogSnapshot;
 use std::collections::HashMap;
@@ -1020,13 +1020,16 @@ pub(super) async fn handle_notify_auth_changed(
     let (suppress_logout_catalog_card, shared_env_changed) =
         catalog_activity::prepare_rayu_auth_sync(product_scoped, client_product);
     let shared_api_key_change = shared_env_changed
-        || auth.as_ref().and_then(|a| a.credential_source.as_ref()).is_some_and(|src| {
-            matches!(
-                src,
-                crate::protocol::AuthCredentialSource::ApiKeyFile
-                    | crate::protocol::AuthCredentialSource::ProcessEnv
-            )
-        });
+        || auth
+            .as_ref()
+            .and_then(|a| a.credential_source.as_ref())
+            .is_some_and(|src| {
+                matches!(
+                    src,
+                    crate::protocol::AuthCredentialSource::ApiKeyFile
+                        | crate::protocol::AuthCredentialSource::ProcessEnv
+                )
+            });
     let effective_product_scoped = product_scoped && !shared_api_key_change;
     let product_filter = effective_product_scoped.then_some(client_product);
     if effective_product_scoped
@@ -1312,7 +1315,9 @@ pub(super) async fn handle_notify_auth_changed(
                 ("timed_out", refresh_timed_out.to_string()),
             ],
         );
-        if !suppress_logout_catalog_card { send_catalog_activity(&client_event_tx_clone, &catalog_message); }
+        if !suppress_logout_catalog_card {
+            send_catalog_activity(&client_event_tx_clone, &catalog_message);
+        }
         finish_auth_refresh(&session_id, auth_refresh_generation);
     });
     let _ = client_event_tx.send(ServerEvent::Done { id });
@@ -1336,13 +1341,16 @@ pub(super) async fn handle_unbound_notify_auth_changed(
         is_product_scoped_rayu_auth_change(provider_hint.as_deref(), auth.as_ref());
     let shared_env_changed = catalog_activity::sync_rayu_env_if_relevant(product_scoped);
     let shared_api_key_change = shared_env_changed
-        || auth.as_ref().and_then(|a| a.credential_source.as_ref()).is_some_and(|src| {
-            matches!(
-                src,
-                crate::protocol::AuthCredentialSource::ApiKeyFile
-                    | crate::protocol::AuthCredentialSource::ProcessEnv
-            )
-        });
+        || auth
+            .as_ref()
+            .and_then(|a| a.credential_source.as_ref())
+            .is_some_and(|src| {
+                matches!(
+                    src,
+                    crate::protocol::AuthCredentialSource::ApiKeyFile
+                        | crate::protocol::AuthCredentialSource::ProcessEnv
+                )
+            });
     let effective_product_scoped = product_scoped && !shared_api_key_change;
     let product_filter = effective_product_scoped.then_some(client_product);
     if effective_product_scoped

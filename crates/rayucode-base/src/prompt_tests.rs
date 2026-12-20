@@ -1196,8 +1196,7 @@ fn load_instruction_files_deduplicates_identical_project_content_and_skips_empty
     let content = content.expect("instruction files");
     assert!(info.has_project_agents_md);
     assert_eq!(
-        content,
-        "# Project Instructions (AGENTS.md)\n\nshared rules",
+        content, "# Project Instructions (AGENTS.md)\n\nshared rules",
         "duplicate content and empty files must not trigger multi-file precedence or duplicate blocks"
     );
 }
@@ -1277,7 +1276,9 @@ fn available_skills_section_enforces_combined_budget_and_prioritizes_project_ski
     let mut skills: Vec<SkillInfo> = (0..100)
         .map(|i| SkillInfo {
             name: format!("global-skill-{i:03}"),
-            description: format!("Detailed global workflow skill number {i} for routine coding operations"),
+            description: format!(
+                "Detailed global workflow skill number {i} for routine coding operations"
+            ),
             is_project_local: false,
         })
         .collect();

@@ -924,7 +924,12 @@ fn turn_footer_line(
             rayucode_tui_style::theme::success_color(),
         ),
         Interrupted => ("◼", "Rayu interrupted".into(), "Ra stop", rgb(225, 165, 90)),
-        LimitReached => ("◷", "Usage limit reached".into(), "Ra limit", rgb(255, 193, 7)),
+        LimitReached => (
+            "◷",
+            "Usage limit reached".into(),
+            "Ra limit",
+            rgb(255, 193, 7),
+        ),
         Failed => (
             "✗",
             "Rayu failed".into(),
@@ -3200,9 +3205,11 @@ pub(super) fn draw_input(
 
     let voice_preview = app.voice_composer_preview();
     let mask_secret = app.mask_composer_input();
-    let masked_pair = mask_secret.then(|| crate::rayu::mask_secret_input_with_cursor(input_text, cursor_pos));
-    let (display_input_text, display_cursor_pos) =
-        masked_pair.as_ref().map_or((input_text, cursor_pos), |(s, c)| (s.as_str(), *c));
+    let masked_pair =
+        mask_secret.then(|| crate::rayu::mask_secret_input_with_cursor(input_text, cursor_pos));
+    let (display_input_text, display_cursor_pos) = masked_pair
+        .as_ref()
+        .map_or((input_text, cursor_pos), |(s, c)| (s.as_str(), *c));
     let (all_lines, cursor_line, cursor_col) = wrap_input_text_with_ghost(
         display_input_text,
         display_cursor_pos,
@@ -3266,7 +3273,11 @@ pub(super) fn draw_input(
     }
 
     if let Some(capture) = debug_capture {
-        capture.rendered_text.input_area = if mask_secret { "[redacted]".into() } else { input_text.to_string() };
+        capture.rendered_text.input_area = if mask_secret {
+            "[redacted]".into()
+        } else {
+            input_text.to_string()
+        };
         if let Some(hint) = &hint_line {
             capture.rendered_text.input_hint = Some(hint.clone());
         }

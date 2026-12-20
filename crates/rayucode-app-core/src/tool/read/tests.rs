@@ -608,7 +608,9 @@ async fn read_tool_slices_notebook_images_by_line_range_and_handles_binary_ipynb
 async fn read_tool_defaults_to_500_lines_and_continues_cleanly() {
     let temp = tempfile::tempdir().expect("tempdir");
     let path = temp.path().join("six_hundred.rs");
-    let content: String = (1..=600).map(|i| format!("let line_{i} = {i};\n")).collect();
+    let content: String = (1..=600)
+        .map(|i| format!("let line_{i} = {i};\n"))
+        .collect();
     std::fs::write(&path, content).expect("write fixture");
 
     let tool = ReadTool::new();
@@ -683,7 +685,9 @@ async fn read_tool_implicit_byte_budget_breaks_at_line_boundary_with_continuatio
     // 250 lines x ~300 bytes = ~75 KiB, exceeding READ_DEFAULT_MAX_BYTES (32 KiB)
     // while under the 500-line default cap.
     let filler = "x".repeat(280);
-    let content: String = (1..=250).map(|i| format!("row_{i:03}_{filler}\n")).collect();
+    let content: String = (1..=250)
+        .map(|i| format!("row_{i:03}_{filler}\n"))
+        .collect();
     std::fs::write(&path, content).expect("write wide fixture");
 
     let output = ReadTool::new()
@@ -784,7 +788,12 @@ async fn read_line_bounded_caps_memory_for_huge_single_line() {
     let first = read_line_bounded(&mut reader, &mut buf)
         .await
         .expect("first line");
-    assert!(matches!(first, BoundedLine::Line { truncated_at_cap: true }));
+    assert!(matches!(
+        first,
+        BoundedLine::Line {
+            truncated_at_cap: true
+        }
+    ));
     assert_eq!(buf.len(), LINE_CAPTURE_LIMIT);
     assert!(
         buf.capacity() <= LINE_CAPTURE_LIMIT * 2,
@@ -795,12 +804,15 @@ async fn read_line_bounded_caps_memory_for_huge_single_line() {
     let second = read_line_bounded(&mut reader, &mut buf)
         .await
         .expect("second line");
-    assert!(matches!(second, BoundedLine::Line { truncated_at_cap: false }));
+    assert!(matches!(
+        second,
+        BoundedLine::Line {
+            truncated_at_cap: false
+        }
+    ));
     assert_eq!(buf, b"second line\n");
 
-    let eof = read_line_bounded(&mut reader, &mut buf)
-        .await
-        .expect("eof");
+    let eof = read_line_bounded(&mut reader, &mut buf).await.expect("eof");
     assert!(matches!(eof, BoundedLine::Eof));
 }
 

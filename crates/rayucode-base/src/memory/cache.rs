@@ -126,9 +126,7 @@ pub(super) fn cached_graph(path: &PathBuf) -> Option<MemoryGraph> {
 pub(super) fn cache_graph_arc(path: PathBuf, graph: Arc<MemoryGraph>) {
     let stamp = graph_stamp(&path);
     if let Ok(mut cache) = graph_cache().lock() {
-        cache
-            .entries
-            .insert(path, GraphCacheEntry { graph, stamp });
+        cache.entries.insert(path, GraphCacheEntry { graph, stamp });
     }
 }
 

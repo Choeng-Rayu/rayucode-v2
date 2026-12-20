@@ -942,7 +942,9 @@ impl Agent {
                                 ),
                             ],
                         );
-                        return Err(StreamError::with_notice(message, retry_after_secs, notice).into());
+                        return Err(
+                            StreamError::with_notice(message, retry_after_secs, notice).into()
+                        );
                     }
                 }
             }
@@ -1369,10 +1371,7 @@ impl Agent {
                                 repeated_failures.record_success();
                                 let output = cap_tool_output_for_history(&tc.name, output);
                                 self.record_delivered_tool_exposure(
-                                    &tc.name,
-                                    &tc.input,
-                                    &output,
-                                    false,
+                                    &tc.name, &tc.input, &output, false,
                                 );
                                 Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                                     session_id: self.session.id.clone(),
@@ -1661,12 +1660,7 @@ impl Agent {
                     Ok(output) => {
                         repeated_failures.record_success();
                         let output = cap_tool_output_for_history(&tc.name, output);
-                        self.record_delivered_tool_exposure(
-                            &tc.name,
-                            &tc.input,
-                            &output,
-                            false,
-                        );
+                        self.record_delivered_tool_exposure(&tc.name, &tc.input, &output, false);
                         Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                             session_id: self.session.id.clone(),
                             message_id: message_id.clone(),

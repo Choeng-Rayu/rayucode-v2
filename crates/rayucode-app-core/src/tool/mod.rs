@@ -1269,7 +1269,8 @@ impl Registry {
         ctx: &ToolContext,
         output: &mut ToolOutput,
     ) {
-        if permission_gate::classify_tool(resolved_name) != permission_gate::ToolPermissionClass::Edit
+        if permission_gate::classify_tool(resolved_name)
+            != permission_gate::ToolPermissionClass::Edit
         {
             return;
         }
@@ -1321,9 +1322,7 @@ impl Registry {
         let Some(resolved_target) = Self::extract_edited_paths_for_auto_init(resolved_name, input)
             .into_iter()
             .map(|p| ctx.resolve_path(&p))
-            .find(|resolved| {
-                crate::project_init::is_eligible_source_edit(project_root, resolved)
-            })
+            .find(|resolved| crate::project_init::is_eligible_source_edit(project_root, resolved))
         else {
             return;
         };

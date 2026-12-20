@@ -407,7 +407,8 @@ fn is_localized_micro_edit(message: &str) -> bool {
     .iter()
     .any(|cue| lower.contains(cue));
     let has_file_line = words.iter().any(|w| {
-        let cleaned = w.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '.' | '(' | ')'));
+        let cleaned =
+            w.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '.' | '(' | ')'));
         if let Some((path_part, line_part)) = cleaned.rsplit_once(':') {
             !path_part.is_empty()
                 && path_part.contains('.')
@@ -436,14 +437,11 @@ pub fn select_skill<'a>(
 
     if is_localized_micro_edit(message) {
         let lowered = message.to_ascii_lowercase();
-        let has_verbatim_phrase = skill_vec
-            .iter()
-            .find(|s| s.name == name)
-            .is_some_and(|s| {
-                s.activation.triggers.iter().any(|trigger| {
-                    trigger.split_whitespace().count() > 1 && lowered.contains(trigger.as_str())
-                })
-            });
+        let has_verbatim_phrase = skill_vec.iter().find(|s| s.name == name).is_some_and(|s| {
+            s.activation.triggers.iter().any(|trigger| {
+                trigger.split_whitespace().count() > 1 && lowered.contains(trigger.as_str())
+            })
+        });
         if !has_verbatim_phrase {
             return None;
         }

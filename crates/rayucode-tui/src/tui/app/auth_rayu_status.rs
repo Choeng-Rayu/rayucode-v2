@@ -8,18 +8,14 @@ impl App {
         let has_credentials = snapshot.is_signed_in();
 
         let mut message = String::from("Rayu Auth Status\n\n");
-        message.push_str(&format!(
-            "  - {}\n",
-            rayu_snapshot_identity_line(&snapshot)
-        ));
+        message.push_str(&format!("  - {}\n", rayu_snapshot_identity_line(&snapshot)));
         if snapshot.oauth_shadows_api_key {
             message.push_str(
                 "  - Note: a separate RAYU_API_KEY is also present and ignored while RayuCode Auth is active (run /logout to clear local credentials)\n",
             );
         } else if snapshot.env_overrides_saved_key {
-            message.push_str(
-                "  - Warning: shell $RAYU_API_KEY overrides the saved key in rayu.env\n",
-            );
+            message
+                .push_str("  - Warning: shell $RAYU_API_KEY overrides the saved key in rayu.env\n");
         }
         message.push_str(&format!("  - Gateway: {}\n", crate::rayu::gateway_base()));
         message.push_str(&format!("  - Account: {}\n", crate::rayu::account_url()));

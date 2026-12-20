@@ -250,7 +250,9 @@ pub(super) fn handle_input_shell(
 fn normalize_saved_agent_model(model: Option<String>) -> Option<String> {
     let trimmed = model
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty() && !super::comm_session::is_clear_default_sentinel(value))?;
+        .filter(|value| {
+            !value.is_empty() && !super::comm_session::is_clear_default_sentinel(value)
+        })?;
     if super::comm_session::is_inherit_sentinel(&trimmed) {
         Some("inherit".to_string())
     } else {
@@ -442,14 +444,7 @@ pub(super) fn handle_run_subagent_with_swarm_context(
             "command": "/subagent",
         });
 
-        let (
-            turn_lease,
-            message_id,
-            registry,
-            session_id,
-            working_dir,
-            shutdown_signal,
-        ) = {
+        let (turn_lease, message_id, registry, session_id, working_dir, shutdown_signal) = {
             let mut agent_guard =
                 match tokio::time::timeout(std::time::Duration::from_millis(250), agent.lock())
                     .await

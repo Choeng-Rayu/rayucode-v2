@@ -592,7 +592,10 @@ mod tests {
             legacy.save_prepared().unwrap();
 
             let loaded = Session::load("legacy_unify").unwrap();
-            assert_eq!(loaded.effective_subagent_model().as_deref(), Some("legacy-pin"));
+            assert_eq!(
+                loaded.effective_subagent_model().as_deref(),
+                Some("legacy-pin")
+            );
             assert!(!Session::swarm_override_is_synced("legacy_unify"));
 
             // Editing another role (review) must preserve the legacy-only swarm pin.

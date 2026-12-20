@@ -292,12 +292,14 @@ impl RayuProvider {
                     .filter(|&s| s > 0)
             });
             let limit_header = rayucode_base::rayu::extract_rayu_limit_header(response.headers());
-            let should_retry = response.headers().get("x-should-retry").is_none_or(|v| {
-                match v.to_str() {
-                    Ok(s) => !s.eq_ignore_ascii_case("false"),
-                    Err(_) => true,
-                }
-            });
+            let should_retry =
+                response
+                    .headers()
+                    .get("x-should-retry")
+                    .is_none_or(|v| match v.to_str() {
+                        Ok(s) => !s.eq_ignore_ascii_case("false"),
+                        Err(_) => true,
+                    });
             let body = rayucode_provider_core::http_error_body(response, "Rayu gateway").await;
             rayucode_base::logging::warn(&format!(
                 "Rayu gateway request failed (HTTP {status}, endpoint={url}, request_id={request_id}, x_rayu_limit={limit_header:?}, retry_after={retry_after_secs:?}, should_retry={should_retry}): {}",
@@ -357,7 +359,9 @@ impl RayuProvider {
         let credential = match rayucode_base::rayu::gateway_credential_result_for(product).await {
             Ok(credential) => credential,
             Err(rayucode_base::rayu::GatewayCredentialError::NotConfigured) => {
-                bail!("No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY");
+                bail!(
+                    "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY"
+                );
             }
             Err(rayucode_base::rayu::GatewayCredentialError::SessionExpired { detail }) => {
                 return Err(rayucode_base::rayu::RayuGatewayError::session_expired(detail).into());
@@ -415,7 +419,9 @@ impl RayuProvider {
                         .into());
                     }
                     Err(
-                        err @ rayucode_base::rayu::GatewayCredentialError::TransientRefreshFailed { .. },
+                        err @ rayucode_base::rayu::GatewayCredentialError::TransientRefreshFailed {
+                            ..
+                        },
                     ) => {
                         // The gateway already rejected `credential` with 401 and
                         // `refresh_access_token_result_for` already ran its bounded
@@ -1160,13 +1166,11 @@ impl Provider for RayuProvider {
         // Mark this product's catalog stale so the next prefetch fetches live
         // while preserving last-good models/disk cache on 429/outages; when
         // signed out, evicts stale entries without touching other products.
-        self.catalog
-            .mark_stale_for(self.resolved_client_product());
+        self.catalog.mark_stale_for(self.resolved_client_product());
     }
 
     async fn invalidate_credentials(&self) {
-        self.catalog
-            .clear_cache_for(self.resolved_client_product());
+        self.catalog.clear_cache_for(self.resolved_client_product());
     }
 
     fn active_auth_method_label(&self) -> Option<&'static str> {

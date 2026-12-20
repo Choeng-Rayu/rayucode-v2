@@ -576,12 +576,14 @@ fn shared_subagent_model_picker_fits_narrow_terminal_widths_without_wrapping() {
     picker.selected = 0;
 
     for width in [20usize, 28, 40, 60] {
-        assert!(picker_render_width(&picker, width) <= width, "width={width}");
+        assert!(
+            picker_render_width(&picker, width) <= width,
+            "width={width}"
+        );
         let lines = model_suggestion_lines(&picker, 6);
         assert!(!lines.is_empty());
         for line in lines {
-            let truncated =
-                rayucode_tui_render::truncate_line_with_ellipsis_to_width(&line, width);
+            let truncated = rayucode_tui_render::truncate_line_with_ellipsis_to_width(&line, width);
             let cell_width: usize = truncated
                 .spans
                 .iter()

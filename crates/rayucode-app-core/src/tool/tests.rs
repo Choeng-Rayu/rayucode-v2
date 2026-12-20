@@ -2404,7 +2404,11 @@ async fn first_authorized_edit_auto_creates_rayu_md_and_respects_plan_mode() {
     // updated before the eligible source file in the same patch) creates RAYU.md.
     let patch_dir = make_repo("patch_demo");
     std::fs::write(patch_dir.path().join("AGENTS.md"), "# Agents\nold\n").unwrap();
-    std::fs::write(patch_dir.path().join("src/lib.rs"), "pub fn v() -> u8 { 1 }\n").unwrap();
+    std::fs::write(
+        patch_dir.path().join("src/lib.rs"),
+        "pub fn v() -> u8 { 1 }\n",
+    )
+    .unwrap();
     let mut patch_ctx = mcp_test_context(patch_dir.path());
     patch_ctx.execution_mode = ToolExecutionMode::AgentTurn;
     patch_ctx.session_id = format!("test-auto-init-patch-{}", uuid::Uuid::new_v4());

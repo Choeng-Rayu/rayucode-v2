@@ -191,12 +191,12 @@ pub use spawn_model_selection::{
     resolve_requested_profile, resolve_session_subagent_model_decision,
     resolve_subagent_model_decision,
 };
+use spawn_model_selection::{
+    SwarmSpawnSelection, provider_key_for_spawn_model, resolve_coordinator_routing_context,
+};
 #[cfg(test)]
 use spawn_model_selection::{
     resolve_coordinator_spawn_identity, resolve_swarm_spawn_selection, session_swarm_model,
-};
-use spawn_model_selection::{
-    SwarmSpawnSelection, provider_key_for_spawn_model, resolve_coordinator_routing_context,
 };
 
 fn persist_headed_startup_message(session_id: &str, message: &str) {
@@ -715,8 +715,8 @@ async fn spawn_swarm_agent_with_policy(
     let spawn_provider_key = decision.provider_key.clone();
     let spawn_route_api_method = decision.route_api_method.clone();
     let spawn_effort = decision.effort.clone();
-    let allow_stale_credential_fallback =
-        !decision.is_explicit_user_pin() && decision.source != SubagentModelSource::RayuAdminDefault;
+    let allow_stale_credential_fallback = !decision.is_explicit_user_pin()
+        && decision.source != SubagentModelSource::RayuAdminDefault;
     crate::logging::info(&format!(
         "Swarm spawn model resolution: source={:?} fallback={:?} profile={:?} requested_model={:?} requested_effort={:?} configured_swarm_effort={:?} coordinator_model={:?} coordinator_provider_key={:?} coordinator_route={:?} product={} rayu={} -> spawn_model={:?} spawn_provider_key={:?} spawn_route={:?} spawn_effort={:?}",
         decision.source,
@@ -1030,8 +1030,7 @@ async fn spawn_swarm_agent_with_policy(
                             != crate::protocol::TurnStopReason::Crash
                             && notice.as_ref().is_some_and(|n| {
                                 n.severity == crate::protocol::TurnNoticeSeverity::Limit
-                            })
-                        {
+                            }) {
                             crate::protocol::TurnStopReason::LimitReached
                         } else {
                             stop_reason
@@ -1221,9 +1220,7 @@ pub(super) async fn spawn_human_subagent_direct(
     let mut spawn_error: Option<String> = None;
     while let Ok(event) = rx.try_recv() {
         match event {
-            ServerEvent::CommSpawnResponse { new_session_id, .. }
-                if !new_session_id.is_empty() =>
-            {
+            ServerEvent::CommSpawnResponse { new_session_id, .. } if !new_session_id.is_empty() => {
                 spawned_id = Some(new_session_id);
             }
             ServerEvent::Error { message, .. } => {

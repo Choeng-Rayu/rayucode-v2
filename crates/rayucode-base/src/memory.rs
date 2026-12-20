@@ -1455,7 +1455,12 @@ impl MemoryManager {
             let overhead = rendered.len().saturating_sub(single.content.trim().len());
             let allowed_content = max_final_chars.saturating_sub(overhead + 3);
             if allowed_content < 24 {
-                Self::log_local_recall_miss(session_id, started_at, cache_state, "budget_too_small");
+                Self::log_local_recall_miss(
+                    session_id,
+                    started_at,
+                    cache_state,
+                    "budget_too_small",
+                );
                 return None;
             }
             let trimmed_src = single.content.trim();

@@ -288,10 +288,7 @@ impl SseParser {
                     self.model.as_deref(),
                 );
                 let notice = err.to_turn_notice();
-                let retry_after_secs = notice
-                    .transient
-                    .then_some(notice.reset_seconds)
-                    .flatten();
+                let retry_after_secs = notice.transient.then_some(notice.reset_seconds).flatten();
                 self.queue.push_back(Ok(StreamEvent::Error {
                     message: err.message,
                     retry_after_secs,

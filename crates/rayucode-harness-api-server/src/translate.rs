@@ -3408,8 +3408,7 @@ impl BridgeState {
                 let reason = if reason == rayucode_harness_api::TurnStopReason::Failure
                     && notice.as_deref().is_some_and(|n| {
                         n.severity == rayucode_harness_api::TurnNoticeSeverity::Limit
-                    })
-                {
+                    }) {
                     rayucode_harness_api::TurnStopReason::LimitReached
                 } else {
                     reason

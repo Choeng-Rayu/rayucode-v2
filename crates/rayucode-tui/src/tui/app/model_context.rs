@@ -1456,16 +1456,18 @@ impl App {
                         .as_deref()
                         .unwrap_or("https://rayucode.com/dashboard/plan")
                 )),
-                "credit_limit" => Some(match (
-                    notice.action_url.as_deref(),
-                    notice.secondary_url.as_deref(),
-                ) {
-                    (Some(plan), Some(credits)) => {
-                        format!("Upgrade at {plan} or add credits at {credits}")
-                    }
-                    (Some(plan), None) => format!("Upgrade at {plan}"),
-                    _ => "Run /usage to inspect your balance.".to_string(),
-                }),
+                "credit_limit" => Some(
+                    match (
+                        notice.action_url.as_deref(),
+                        notice.secondary_url.as_deref(),
+                    ) {
+                        (Some(plan), Some(credits)) => {
+                            format!("Upgrade at {plan} or add credits at {credits}")
+                        }
+                        (Some(plan), None) => format!("Upgrade at {plan}"),
+                        _ => "Run /usage to inspect your balance.".to_string(),
+                    },
+                ),
                 "daily_limit" => Some(format!(
                     "Upgrade at {}",
                     notice
@@ -1487,9 +1489,10 @@ impl App {
                 "provider_limit" => {
                     Some("Wait a moment and retry, or run /model to switch models.".to_string())
                 }
-                "plan_access" => notice.action_url.as_deref().map(|u| {
-                    format!("Run /model to pick another model, or manage access at {u}")
-                }),
+                "plan_access" => notice
+                    .action_url
+                    .as_deref()
+                    .map(|u| format!("Run /model to pick another model, or manage access at {u}")),
                 "model_access" => notice.action_url.as_deref().map(ToString::to_string),
                 _ => notice.action_url.as_deref().map(ToString::to_string),
             };
@@ -1635,10 +1638,7 @@ impl App {
         if offered && self.pending_provider_failover.is_some() {
             // The countdown notice already includes the compact cause.
         } else if offered || crate::rayu::is_self_contained_rayu_guidance(&error) {
-            self.push_display_message(DisplayMessage::error(format!(
-                "Error: {}",
-                visible_error
-            )));
+            self.push_display_message(DisplayMessage::error(format!("Error: {}", visible_error)));
         } else {
             self.push_display_message(DisplayMessage::error(format!(
                 "Error: {} Run /fix to attempt recovery.",

@@ -403,7 +403,11 @@ fn logged_out_reason_shows_reauth_prompt_and_blocks_esc_bypass() {
     assert!(screen.contains("Use a Rayu API key"));
 
     // Esc must never bypass re-authentication after /logout.
-    assert!(state.handle_key(press(KeyCode::Esc), Instant::now()).is_empty());
+    assert!(
+        state
+            .handle_key(press(KeyCode::Esc), Instant::now())
+            .is_empty()
+    );
     let after_esc = render_to_string(&state);
     assert!(after_esc.contains("Rayu sign-in is required before entering the CLI"));
 }
@@ -433,7 +437,10 @@ fn standard_80x24_terminal_keeps_oauth_error_and_footer_visible() {
 
     let compact = render_to_string_sized(&state, 80, 24);
     assert!(compact.contains("Welcome to Rayu-CLI"), "{compact}");
-    assert!(compact.contains("The callback URL contains no authorization code."), "{compact}");
+    assert!(
+        compact.contains("The callback URL contains no authorization code."),
+        "{compact}"
+    );
     assert!(compact.contains("Ctrl+U"), "{compact}");
     assert!(compact.contains("Esc to go back"), "{compact}");
 }

@@ -287,12 +287,9 @@ async fn bidirectional_burst_between_client_and_daemon_never_deadlocks_bridge() 
             }
             let req: Value = serde_json::from_str(&line).unwrap();
             let req_id = req["id"].as_u64().unwrap_or(0);
-            write_json_line(
-                &mut daemon_write,
-                &json!({"type":"text_delta","text":pad}),
-            )
-            .await
-            .unwrap();
+            write_json_line(&mut daemon_write, &json!({"type":"text_delta","text":pad}))
+                .await
+                .unwrap();
             write_json_line(&mut daemon_write, &json!({"type":"ack","id":req_id}))
                 .await
                 .unwrap();

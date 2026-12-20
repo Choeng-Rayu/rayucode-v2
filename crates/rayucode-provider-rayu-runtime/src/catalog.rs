@@ -1107,7 +1107,11 @@ async fn fetch_live(
     product: Product,
     route: CatalogRoute,
     endpoint: &str,
-) -> Result<(Vec<RayuCatalogModel>, Option<String>, HashMap<String, String>)> {
+) -> Result<(
+    Vec<RayuCatalogModel>,
+    Option<String>,
+    HashMap<String, String>,
+)> {
     let (models, default_subagent_raw, tiers_raw) = match route {
         CatalogRoute::Jwt => match rayucode_base::rayu::fetch_entitlements_for(product).await {
             Ok(entitlements) => {

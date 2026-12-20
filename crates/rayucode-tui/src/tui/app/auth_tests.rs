@@ -1114,21 +1114,27 @@ fn rayu_only_mode_hides_third_party_providers_across_tui() -> anyhow::Result<()>
         // /login and /login rayu-api guide the user to /logout (single-auth CLI rule).
         app.input = "/login".to_string();
         app.submit_input();
-        assert!(app.display_messages.last().is_some_and(|m| {
-            m.role == "system" && m.content.contains("/logout")
-        }));
+        assert!(
+            app.display_messages
+                .last()
+                .is_some_and(|m| { m.role == "system" && m.content.contains("/logout") })
+        );
         app.input = "/login rayu-api".to_string();
         app.submit_input();
-        assert!(app.display_messages.last().is_some_and(|m| {
-            m.role == "system" && m.content.contains("/logout")
-        }));
+        assert!(
+            app.display_messages
+                .last()
+                .is_some_and(|m| { m.role == "system" && m.content.contains("/logout") })
+        );
 
         // /auth status shows Rayu status (not the /login guidance).
         app.input = "/auth status".to_string();
         app.submit_input();
-        assert!(app.display_messages.last().is_some_and(|m| {
-            m.role == "system" && m.content.contains("Rayu Auth Status")
-        }));
+        assert!(
+            app.display_messages
+                .last()
+                .is_some_and(|m| { m.role == "system" && m.content.contains("Rayu Auth Status") })
+        );
 
         // Typing removed /account is caught locally (never starts an AI turn).
         app.input = "/account".to_string();

@@ -263,7 +263,8 @@ fn build_available_skills_section(available_skills: &[SkillInfo]) -> Option<Stri
     }
 
     let header = "# Available Skills\n\nYou have access to the following skills that the user can invoke with `/skillname`:\n";
-    let footer = "\n\nWhen a user asks about available skills or capabilities, mention these skills.";
+    let footer =
+        "\n\nWhen a user asks about available skills or capabilities, mention these skills.";
     const OMISSION_RESERVE: usize = 96;
 
     // Deterministic order for KV-cache stability: project-local skills first

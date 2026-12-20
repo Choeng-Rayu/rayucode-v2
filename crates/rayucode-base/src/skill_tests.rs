@@ -911,5 +911,10 @@ fn project_overlay_cache_serves_hits_and_invalidates_on_skill_addition() {
     write_test_skill(dir.path(), ".rayu", "local-two");
     let third = SkillRegistry::load_project_overlay(Some(dir.path())).expect("invalidated load");
     assert!(third.get("local-one").is_some());
-    assert!(third.get("local-two").expect("local-two loaded").is_project_local);
+    assert!(
+        third
+            .get("local-two")
+            .expect("local-two loaded")
+            .is_project_local
+    );
 }

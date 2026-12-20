@@ -71,9 +71,17 @@ mod ssh_runtime_routing_tests {
             ("/wrapped status", "productivity", vec!["status"]),
             ("/goals", "initiatives", vec![]),
             ("/agent", "agents", vec![]),
-            ("/agent global swarm default", "agents", vec!["global", "swarm", "default"]),
+            (
+                "/agent global swarm default",
+                "agents",
+                vec!["global", "swarm", "default"],
+            ),
             ("/agents profile list", "agents", vec!["profile", "list"]),
-            ("/subagent-model global default", "subagent_model", vec!["global", "default"]),
+            (
+                "/subagent-model global default",
+                "subagent_model",
+                vec!["global", "default"],
+            ),
             ("/model-status", "provider_test_coverage", vec![]),
             ("/z", "premium", vec!["normal"]),
             ("/zz", "premium", vec!["toggle-one"]),
@@ -555,11 +563,13 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             }
             let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
             remote.runtime_command("subagent_model", args).await?;
-            app.set_status_notice(if tail.eq_ignore_ascii_case("show") || tail.eq_ignore_ascii_case("status") {
-                "Inspecting subagent model…"
-            } else {
-                "Updating subagent model…"
-            });
+            app.set_status_notice(
+                if tail.eq_ignore_ascii_case("show") || tail.eq_ignore_ascii_case("status") {
+                    "Inspecting subagent model…"
+                } else {
+                    "Updating subagent model…"
+                },
+            );
             return Ok(());
         }
 

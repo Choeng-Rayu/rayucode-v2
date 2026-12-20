@@ -87,16 +87,16 @@ pub use api::{
     cancel_model_access_request, cancel_model_access_request_for, fetch_credits, fetch_credits_for,
     fetch_entitlements, fetch_entitlements_for, fetch_me, fetch_me_for, fetch_model_access_detail,
     fetch_model_access_detail_for, gateway_credential, gateway_credential_for,
-    gateway_credential_result, gateway_credential_result_for, has_credentials,
-    has_credentials_for, model_request_url,
+    gateway_credential_result, gateway_credential_result_for, has_credentials, has_credentials_for,
+    model_request_url,
 };
 pub use apikey::{
     ApiKeyVerdict, RAYU_API_KEY_PREFIX, activate_api_key, api_key_verdict_message,
     clear_apikey_state, clear_saved_api_key, configured_api_key, ensure_api_key_validated_once,
     has_api_key, has_env_api_key, has_saved_api_key, has_validated_api_key, logout_api_key,
-    mask_api_key_preview, mask_secret_input, mask_secret_input_with_cursor, normalize_api_key_input,
-    record_daemon_startup_saved_api_key, relaunch_api_key_issue, save_api_key,
-    sync_after_api_key_file_update, sync_after_api_key_file_update_for,
+    mask_api_key_preview, mask_secret_input, mask_secret_input_with_cursor,
+    normalize_api_key_input, record_daemon_startup_saved_api_key, relaunch_api_key_issue,
+    save_api_key, sync_after_api_key_file_update, sync_after_api_key_file_update_for,
     sync_daemon_env_key_from_saved_file, validate_api_key, validate_api_key_for,
 };
 pub use error::{

@@ -476,9 +476,7 @@ impl Tool for BatchTool {
                 let subcall_accepts_large = subcalls
                     .get(*i)
                     .is_some_and(|(_, _, params)| super::accepts_large_output(params));
-                if !subcall_accepts_large
-                    && let Ok(out) = result
-                {
+                if !subcall_accepts_large && let Ok(out) = result {
                     eligible_indices.push(pos);
                     eligible_lengths.push(out.output.len());
                 }

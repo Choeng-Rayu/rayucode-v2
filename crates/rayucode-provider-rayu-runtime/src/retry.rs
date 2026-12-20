@@ -327,9 +327,10 @@ const GATEWAY_UPSTREAM_ENDED: &str = "ended the response unexpectedly";
 /// Whether a send/stream error is a transient transport or upstream-proxy fault
 /// worth replaying within `MAX_ATTEMPTS`.
 pub(crate) fn is_retryable_error(error: &anyhow::Error) -> bool {
-    if error.chain().any(|e| {
-        e.is::<TransientGatewayError>() || e.is::<TransientCredentialRefreshError>()
-    }) {
+    if error
+        .chain()
+        .any(|e| e.is::<TransientGatewayError>() || e.is::<TransientCredentialRefreshError>())
+    {
         return true;
     }
     if error
@@ -505,8 +506,7 @@ pub(crate) async fn open_with_retry_config(
                 used_fresh_retry = true;
             }
             Err(error)
-                if !config.connectivity_window.is_zero()
-                    && is_connectivity_send_error(&error) =>
+                if !config.connectivity_window.is_zero() && is_connectivity_send_error(&error) =>
             {
                 let started = *connectivity_started.get_or_insert_with(std::time::Instant::now);
                 let elapsed = started.elapsed();
@@ -549,7 +549,11 @@ pub(crate) async fn open_with_retry_config(
                 } else {
                     publish_retry_notice(
                         session_id,
-                        format!("Connection interrupted — retrying ({}/{})...", attempt + 1, MAX_ATTEMPTS),
+                        format!(
+                            "Connection interrupted — retrying ({}/{})...",
+                            attempt + 1,
+                            MAX_ATTEMPTS
+                        ),
                     );
                 }
                 rayucode_base::logging::warn(&format!(

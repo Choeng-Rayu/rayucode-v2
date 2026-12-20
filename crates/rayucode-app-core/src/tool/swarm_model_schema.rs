@@ -5,10 +5,7 @@ use super::*;
 /// human launches, never by coordinator tool arguments. Remove both `profile`
 /// and `model` from the advertised tool schema regardless of legacy
 /// `swarm_model_autoselect` or allowlist flags.
-pub(super) fn apply_swarm_model_policy(
-    schema: &mut Value,
-    _agents: &crate::config::AgentsConfig,
-) {
+pub(super) fn apply_swarm_model_policy(schema: &mut Value, _agents: &crate::config::AgentsConfig) {
     let Some(properties) = schema["properties"].as_object_mut() else {
         crate::logging::error(
             "Cannot apply swarm model policy: schema properties are not an object",

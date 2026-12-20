@@ -1177,9 +1177,7 @@ fn resolve_sections(sections: Option<&[String]>) -> Result<Vec<String>> {
 fn is_third_party_only_provider_key(key: &str) -> bool {
     matches!(
         key,
-        "provider.default_provider"
-            | "provider.openai_service_tier"
-            | "provider.openai_transport"
+        "provider.default_provider" | "provider.openai_service_tier" | "provider.openai_transport"
     )
 }
 
