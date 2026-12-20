@@ -665,6 +665,107 @@ $script:capturedNodeArgs = @{
         . $installScript
     }
 
+    Write-Host 'test_sac_audit_edge_cases'
+    # 1. Nested real Win32Exception(4551) detection under StrictMode
+    $win32Blocked = New-Object System.ComponentModel.Win32Exception(4551)
+    $wrappedBlocked = New-Object System.Exception('Program failed to run', $win32Blocked)
+    Assert-Equal $true (Test-RayuApplicationControlException $wrappedBlocked) 'Nested Win32Exception(4551) should be detected as an Application Control block'
+    Assert-Equal $false (Test-RayuReleaseBinarySigned '') 'Empty release tag should return false without requesting metadata'
+
+    # 2. Explicit -Channel Node rejects v3+ Rust release tags clearly
+    $v3NodeErr = ''
+    try {
+        Install-RayuFromNodeChannel -NodeVersion 'v3.0.112'
+    } catch {
+        $v3NodeErr = [string]$_
+    }
+    Assert-True ($v3NodeErr -match 'Rust v3\+ release tag') "Node channel should clearly reject v3+ version tags (got: $v3NodeErr)"
+
+    # 3. Repair-RayuNodeShadowing covers RAYU_INSTALL_DIR, custom InstallDir vs default LOCALAPPDATA\rayu\bin, and same-dir rayucode.exe
+    $auditShadowRoot = Join-Path $testRoot 'audit-shadow'
+    $customNodeDir = Join-Path $auditShadowRoot 'custom-node'
+    $defaultV3Dir = Get-DefaultRayuInstallDir
+    New-Item -ItemType Directory -Path $customNodeDir, $defaultV3Dir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $customNodeDir 'rayu.cmd') -Value '@echo 2.6.4' -NoNewline
+    Set-Content -LiteralPath (Join-Path $customNodeDir 'rayucode.exe') -Value 'blocked-same-dir-alias' -NoNewline
+    Set-Content -LiteralPath (Join-Path $defaultV3Dir 'rayu.exe') -Value 'blocked-default-v3' -NoNewline
+    $savedInstallDirAudit = $script:InstallDir
+    $savedRayuInstallDirEnv = [Environment]::GetEnvironmentVariable('RAYU_INSTALL_DIR', 'Process')
+    function Invoke-RayuVersionProbe([string]$BinaryPath) {
+        return [pscustomobject]@{
+            Version = $null
+            ExitCode = 4551
+            Output = ''
+            ErrorMessage = 'An Application Control policy has blocked this file'
+            IsApplicationControlBlocked = $true
+        }
+    }
+    try {
+        $script:InstallDir = $customNodeDir
+        [Environment]::SetEnvironmentVariable('RAYU_INSTALL_DIR', $customNodeDir, 'Process')
+        Repair-RayuNodeShadowing -TargetDir ''
+        Assert-Equal $false (Test-Path -LiteralPath (Join-Path $defaultV3Dir 'rayu.exe')) 'Shadow cleanup should still remove SAC-blocked default LOCALAPPDATA\rayu\bin\rayu.exe when using a custom InstallDir/RAYU_INSTALL_DIR'
+        Assert-Equal $false (Test-Path -LiteralPath (Join-Path $customNodeDir 'rayucode.exe')) 'Shadow cleanup should remove SAC-blocked same-dir rayucode.exe'
+        Assert-Equal $true (Test-Path -LiteralPath (Join-Path $customNodeDir 'rayu.cmd')) 'Shadow cleanup must keep rayu.cmd intact'
+    } finally {
+        $script:InstallDir = $savedInstallDirAudit
+        [Environment]::SetEnvironmentVariable('RAYU_INSTALL_DIR', $savedRayuInstallDirEnv, 'Process')
+        Remove-Item Function:\Invoke-RayuVersionProbe -ErrorAction SilentlyContinue
+        . $installScript
+    }
+
+    # 4. Under SAC Enforcement, Auto mode still falls back to Node even if GitHub release lookup fails
+    $script:githubOutageNodeCalls = @()
+    function Get-RayuSmartAppControlState { return 'Enforcement' }
+    function Test-RayuMicrosoftStoreAvailable { return $false }
+    function Get-LatestRayuReleaseTag { throw 'simulated GitHub outage' }
+    function Install-RayuFromNodeChannel {
+        param([string]$Reason = '', [string]$NodeVersion = '', [string]$TargetDir = '')
+        $script:githubOutageNodeCalls += [pscustomobject]@{
+            Reason = $Reason
+            NodeVersion = $NodeVersion
+            TargetDir = $TargetDir
+        }
+    }
+    $savedChannelOutage = $script:Channel
+    $savedVersionOutage = $script:Version
+    $savedArtifactExeOutage = $script:ArtifactExePath
+    $savedArtifactTgzOutage = $script:ArtifactTgzPath
+    $savedBuildFromSourceOutage = $script:BuildFromSource
+    try {
+        $script:Channel = 'Auto'
+        $script:Version = ''
+        $script:ArtifactExePath = ''
+        $script:ArtifactTgzPath = ''
+        $script:BuildFromSource = $false
+        Invoke-RayuInstall
+        Assert-Equal 1 $script:githubOutageNodeCalls.Count 'SAC Auto fallback should succeed even if GitHub release lookup fails'
+        Assert-Equal '' $script:githubOutageNodeCalls[0].NodeVersion 'GitHub outage SAC fallback should pass empty NodeVersion'
+        Assert-True ($script:githubOutageNodeCalls[0].Reason -notmatch '  ') "Reason message must not contain a double space when Version is empty (got: $($script:githubOutageNodeCalls[0].Reason))"
+
+        # Conflicting -Channel Store + -BuildFromSource should error cleanly
+        $script:Channel = 'Store'
+        $script:BuildFromSource = $true
+        $storeConflictErr = ''
+        try {
+            Invoke-RayuInstall
+        } catch {
+            $storeConflictErr = [string]$_
+        }
+        Assert-True ($storeConflictErr -match '-Channel Store cannot be combined with -BuildFromSource') "Conflicting -Channel Store + -BuildFromSource should error clearly (got: $storeConflictErr)"
+    } finally {
+        $script:Channel = $savedChannelOutage
+        $script:Version = $savedVersionOutage
+        $script:ArtifactExePath = $savedArtifactExeOutage
+        $script:ArtifactTgzPath = $savedArtifactTgzOutage
+        $script:BuildFromSource = $savedBuildFromSourceOutage
+        Remove-Item Function:\Get-RayuSmartAppControlState -ErrorAction SilentlyContinue
+        Remove-Item Function:\Test-RayuMicrosoftStoreAvailable -ErrorAction SilentlyContinue
+        Remove-Item Function:\Get-LatestRayuReleaseTag -ErrorAction SilentlyContinue
+        Remove-Item Function:\Install-RayuFromNodeChannel -ErrorAction SilentlyContinue
+        . $installScript
+    }
+
     Write-Host 'All Windows launcher install tests passed.' -ForegroundColor Green
 } finally {
     if ($null -eq $originalLocalAppData) { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $originalLocalAppData }
