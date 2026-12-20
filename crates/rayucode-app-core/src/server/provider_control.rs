@@ -16,13 +16,12 @@ use tokio::sync::{Mutex, mpsc};
 use super::SessionAgents;
 static AUTH_REFRESH_GENERATIONS: OnceLock<StdMutex<HashMap<String, u64>>> = OnceLock::new();
 static NEXT_AUTH_REFRESH_GENERATION: AtomicU64 = AtomicU64::new(1);
-static RECENT_RAYU_AUTH_NOTIFICATIONS: OnceLock<
-    StdMutex<HashMap<(rayucode_core::product::Product, String), (u64, Instant)>>,
-> = OnceLock::new();
+type RayuAuthNotifyMap = HashMap<(rayucode_core::product::Product, String), (u64, Instant)>;
+static RECENT_RAYU_AUTH_NOTIFICATIONS: OnceLock<StdMutex<RayuAuthNotifyMap>> = OnceLock::new();
 const RAYU_AUTH_NOTIFY_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Secret-free fingerprint of `product`'s current Rayu auth state (session token
-/// + user id + configured API key). Used strictly to coalesce duplicate
+/// Secret-free fingerprint of `product`'s current Rayu auth state (session token,
+/// user id, and configured API key). Used strictly to coalesce duplicate
 /// unsolicited `notify_auth_changed("rayu")` storms within a short window when
 /// credentials did not actually change.
 fn rayu_auth_state_fingerprint(product: rayucode_core::product::Product) -> u64 {

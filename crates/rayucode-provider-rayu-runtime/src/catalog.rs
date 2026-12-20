@@ -498,8 +498,8 @@ fn disk_memo() -> &'static DiskMemo {
     MEMO.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Load the persistent catalog and filesystem mtime for EXACTLY this endpoint
-/// + route + credential scope, regardless of age (freshness is decided by the
+/// Load the persistent catalog and filesystem mtime for EXACTLY this endpoint,
+/// route, and credential scope, regardless of age (freshness is decided by the
 /// caller; stale entries are still the last-good catalog on failure).
 fn load_disk_with_mtime(
     endpoint: &str,

@@ -358,12 +358,12 @@ impl RayuGatewayError {
     /// Whether this error is a short transient rate/capacity limit safe for brief retry.
     /// Hard quota/credit/pacing/daily/team/key-credit limits MUST return `false`.
     pub fn is_transient_rate_limit(&self) -> bool {
-        match self.kind {
+        matches!(
+            self.kind,
             RayuErrorKind::TransientCapacity
-            | RayuErrorKind::ProviderRateLimited
-            | RayuErrorKind::ApiKeyRpmLimit => true,
-            _ => false,
-        }
+                | RayuErrorKind::ProviderRateLimited
+                | RayuErrorKind::ApiKeyRpmLimit
+        )
     }
 
     /// Convert this typed gateway error into a structured [`TurnNotice`] for
@@ -1030,26 +1030,26 @@ fn extract_reset_seconds_from_text(text: &str) -> Option<u64> {
         while i < tokens.len() {
             let tok = tokens[i];
             let digit_len = tok.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digit_len > 0 {
-                if let Ok(val) = tok[..digit_len].parse::<u64>() {
-                    let suffix = &tok[digit_len..];
-                    let unit = if !suffix.is_empty() {
-                        suffix
-                    } else if i + 1 < tokens.len() {
-                        i += 1;
-                        tokens[i]
-                    } else {
-                        ""
-                    };
-                    if unit.starts_with("day") || unit == "d" {
-                        total = total.saturating_add(val.saturating_mul(86_400));
-                    } else if unit.starts_with("hour") || unit.starts_with("hr") || unit == "h" {
-                        total = total.saturating_add(val.saturating_mul(3_600));
-                    } else if unit.starts_with("min") || unit == "m" {
-                        total = total.saturating_add(val.saturating_mul(60));
-                    } else if unit.starts_with("sec") || unit == "s" {
-                        total = total.saturating_add(val);
-                    }
+            if digit_len > 0
+                && let Ok(val) = tok[..digit_len].parse::<u64>()
+            {
+                let suffix = &tok[digit_len..];
+                let unit = if !suffix.is_empty() {
+                    suffix
+                } else if i + 1 < tokens.len() {
+                    i += 1;
+                    tokens[i]
+                } else {
+                    ""
+                };
+                if unit.starts_with("day") || unit == "d" {
+                    total = total.saturating_add(val.saturating_mul(86_400));
+                } else if unit.starts_with("hour") || unit.starts_with("hr") || unit == "h" {
+                    total = total.saturating_add(val.saturating_mul(3_600));
+                } else if unit.starts_with("min") || unit == "m" {
+                    total = total.saturating_add(val.saturating_mul(60));
+                } else if unit.starts_with("sec") || unit == "s" {
+                    total = total.saturating_add(val);
                 }
             }
             i += 1;

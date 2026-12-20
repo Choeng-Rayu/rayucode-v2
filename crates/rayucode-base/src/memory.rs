@@ -1446,7 +1446,7 @@ impl MemoryManager {
             // Even the single highest-ranked memory exceeds `max_final_chars`:
             // truncate its content cleanly so the FINAL formatted output obeys
             // `local_auto_recall_max_tokens` strictly.
-            let mut single = selected.pop().unwrap();
+            let mut single = selected.pop()?;
             let overhead = rendered.len().saturating_sub(single.content.trim().len());
             let allowed_content = max_final_chars.saturating_sub(overhead + 3);
             if allowed_content < 24 {

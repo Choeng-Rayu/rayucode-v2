@@ -1279,16 +1279,33 @@ mod tests {
         );
         assert_eq!(masked_identity(Some("a@bad\ndomain")), "saved account");
         assert_eq!(masked_identity(Some("éx@example.com")), "é*@example.com");
-        let rendered = text(inventory_lines(
-            &AuthStatus::default(),
-            ActiveCredentialOverrides::default(),
-            &Inventory::default(),
-            "",
-            None,
-        ));
-        assert!(rendered.contains("No auto-routing accounts"));
-        assert!(rendered.contains("signed out"));
-        assert!(!rendered.contains("/login"));
+
+        {
+            let _rayu_only = crate::rayu::scoped_other_providers_enabled_for_tests(false);
+            let rendered = text(inventory_lines(
+                &AuthStatus::default(),
+                ActiveCredentialOverrides::default(),
+                &Inventory::default(),
+                "",
+                None,
+            ));
+            assert!(rendered.contains("rayu"), "{rendered}");
+            assert!(rendered.contains("signed out"), "{rendered}");
+            assert!(!rendered.contains("/login"), "{rendered}");
+        }
+
+        {
+            let _multi = crate::rayu::scoped_other_providers_enabled_for_tests(true);
+            let rendered = text(inventory_lines(
+                &AuthStatus::default(),
+                ActiveCredentialOverrides::default(),
+                &Inventory::default(),
+                "",
+                None,
+            ));
+            assert!(rendered.contains("No auto-routing accounts"), "{rendered}");
+            assert!(rendered.contains("/login"), "{rendered}");
+        }
     }
 
     #[test]

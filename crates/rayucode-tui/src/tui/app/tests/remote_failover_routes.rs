@@ -1040,8 +1040,13 @@ fn test_remote_usage_limit_shows_error_and_single_switch_line() {
 
     let added: Vec<_> = app.display_messages()[before..].to_vec();
     assert_eq!(added.len(), 2, "{added:?}");
-    assert_eq!(added[0].role, "error");
-    assert!(added[0].content.contains("usage limit"));
+    assert_eq!(added[0].role, "notice");
+    assert_eq!(
+        added[0].title.as_deref(),
+        Some("Model quota limit reached"),
+        "{added:?}"
+    );
+    assert!(added[0].content.contains("quota"), "{added:?}");
     assert_eq!(added[1].role, "system");
     assert!(added[1].content.starts_with('↪'), "{}", added[1].content);
     assert!(!added[1].content.contains('\n'));

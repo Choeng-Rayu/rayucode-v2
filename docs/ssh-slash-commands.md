@@ -61,7 +61,7 @@ A blocked command must not silently execute against the laptop.
 | `/claude-code`, `/claude-desktop` | Prompt | Built-in AI setup workflows execute on the attached host daemon (injecting the setup playbook for Claude Code CLI or Claude Desktop on that host). |
 | `/refresh-model-list` | Wire | Refresh provider catalogs on the server. |
 | `/provider-test-coverage`, `/model-status` | Runtime | Read persisted verification evidence from the VM, not the laptop. |
-| `/agents`, `/subagent-model`, `/subagent` | Runtime | Session/global role policy and daemon-side swarm spawn. No local headed terminal is opened. |
+| `/agents`, `/agent`, `/subagent-model`, `/subagent` | Runtime | Session/global role policy and daemon-side swarm spawn. No local headed terminal is opened. |
 | `/swarm-prompt` | Runtime | View effective host prompt or persist `set global|project <text>`. `edit` displays the host content and command-based editing instructions, never a laptop editor. |
 | `/observe`, `/splitview`, `/split-view` | UI | Client side panels use the rendered remote conversation and tool events. |
 | `/btw` | Wire | Create a daemon-side child session, switch in this terminal, then send the side question after its history loads. |
@@ -93,6 +93,7 @@ A blocked command must not silently execute against the laptop.
 | `/activity`, `/bg`, `/swarm` | Wire + UI | Open the full-screen Project Activity Dashboard (`All`, `Bg Tasks`, or `My Swarm` tab) backed by lightweight daemon activity and live-peek requests, with no laptop storage lookup (`Alt+O` local terminal pop-out stays disabled in SSH mode). `/swarm on`, `/swarm off`, and `/swarm status` preserve daemon feature toggles. |
 | `/test` | Prompt | Verification instruction is staged for the remote tick loop, not a laptop test process. |
 | `/initiatives`, `/goals` | Runtime | Explicit retired-feature notice, preserving old records. Does not resurrect obsolete tracking. |
+| `/init` | Runtime | Generate, inspect (`--status`), preview (`--dry-run`), or deep-scan (`--deep`) `RAYU.md` on the attached host daemon's active working directory, never writing to the laptop. |
 | `/overnight` | Runtime | Daemon-owned coordinator, status, log, review and cancellation scoped to the attached session. |
 | `/context`, `/skills`, `/info` | Runtime | Server-owned context, skills and session data. Remote skill invocation also remains available. |
 | `/version`, `/changelog` | UI | Client build/changelog information. Version display labels cached server version separately. |

@@ -163,12 +163,13 @@ pub(super) async fn auth_refresh_targets(
     }
 }
 
+type DeferredAuthRefreshKey = (usize, Option<rayucode_core::product::Product>);
 static PENDING_DEFERRED_AUTH_REFRESHES: OnceLock<
-    StdMutex<std::collections::HashSet<(usize, Option<rayucode_core::product::Product>)>>,
+    StdMutex<std::collections::HashSet<DeferredAuthRefreshKey>>,
 > = OnceLock::new();
 
 struct DeferredAuthRefreshGuard {
-    key: (usize, Option<rayucode_core::product::Product>),
+    key: DeferredAuthRefreshKey,
 }
 
 impl Drop for DeferredAuthRefreshGuard {

@@ -3624,13 +3624,12 @@ impl App {
                 }
             }
             KeyCode::Right => {
-                if let Some(ref mut picker) = self.inline_interactive_state {
-                    if picker.column < picker.max_navigable_column()
-                        && let Some(&idx) = picker.filtered.get(picker.selected)
-                        && (picker.entries[idx].options.len() > 1 || picker.column > 0)
-                    {
-                        picker.column += 1;
-                    }
+                if let Some(ref mut picker) = self.inline_interactive_state
+                    && picker.column < picker.max_navigable_column()
+                    && let Some(&idx) = picker.filtered.get(picker.selected)
+                    && (picker.entries[idx].options.len() > 1 || picker.column > 0)
+                {
+                    picker.column += 1;
                 }
             }
             KeyCode::BackTab => {
@@ -3643,17 +3642,17 @@ impl App {
                     self.cycle_selected_model_favorite();
                     return Ok(());
                 }
-                if let Some(ref mut picker) = self.inline_interactive_state {
-                    if picker.column > 0 {
-                        picker.column -= 1;
-                    }
+                if let Some(ref mut picker) = self.inline_interactive_state
+                    && picker.column > 0
+                {
+                    picker.column -= 1;
                 }
             }
             KeyCode::Left => {
-                if let Some(ref mut picker) = self.inline_interactive_state {
-                    if picker.column > 0 {
-                        picker.column -= 1;
-                    }
+                if let Some(ref mut picker) = self.inline_interactive_state
+                    && picker.column > 0
+                {
+                    picker.column -= 1;
                 }
             }
             KeyCode::Tab => {

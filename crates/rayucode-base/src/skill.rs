@@ -1426,12 +1426,13 @@ fn normalize_skill_search_text(text: &str) -> String {
     out
 }
 
+type FileMtimeStamp = Option<(Option<std::time::SystemTime>, u64)>;
+type DirChildStamp = (String, FileMtimeStamp);
+type DirOverlayStamp = (Option<std::time::SystemTime>, Vec<DirChildStamp>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProjectOverlayStamp {
-    entries: Vec<(
-        Option<std::time::SystemTime>,
-        Vec<(String, Option<(Option<std::time::SystemTime>, u64)>)>,
-    )>,
+    entries: Vec<DirOverlayStamp>,
     disabled: Vec<String>,
 }
 

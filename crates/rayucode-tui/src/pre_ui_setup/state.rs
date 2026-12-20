@@ -92,7 +92,7 @@ pub struct PreUiSetupConfig {
 #[derive(Debug, Clone)]
 pub enum SetupStep {
     Theme { selected: usize },
-    RayuAuth(RayuAuthState),
+    RayuAuth(Box<RayuAuthState>),
     Security,
 }
 
@@ -130,7 +130,7 @@ impl PreUiSetupState {
                 initial_view: RayuAuthInitialView::Choose,
                 snapshot: RayuAuthSnapshot::load(),
             });
-            steps.push(SetupStep::RayuAuth(auth_state));
+            steps.push(SetupStep::RayuAuth(Box::new(auth_state)));
         }
         if config.include_security {
             steps.push(SetupStep::Security);

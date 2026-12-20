@@ -4,7 +4,7 @@ use super::state::{
     ThemeChoice,
 };
 use crate::rayu::ApiKeyVerdict;
-use crate::rayu_auth_ui::{RayuAuthEffect, RayuAuthState};
+use crate::rayu_auth_ui::RayuAuthEffect;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -84,10 +84,8 @@ fn first_run_wizard_runs_theme_then_auth_then_security_and_freezes_steps() {
     );
     assert!(matches!(
         state.current_step(),
-        Some(SetupStep::RayuAuth(RayuAuthState {
-            view: AuthSubView::Choose { selected: 0, .. },
-            ..
-        }))
+        Some(SetupStep::RayuAuth(auth))
+            if matches!(auth.view, AuthSubView::Choose { selected: 0, .. })
     ));
 
     // Esc on root Choose MUST NOT bypass into main UI.
@@ -95,10 +93,8 @@ fn first_run_wizard_runs_theme_then_auth_then_security_and_freezes_steps() {
     assert!(effects.is_empty());
     assert!(matches!(
         state.current_step(),
-        Some(SetupStep::RayuAuth(RayuAuthState {
-            view: AuthSubView::Choose { esc_hint: true, .. },
-            ..
-        }))
+        Some(SetupStep::RayuAuth(auth))
+            if matches!(auth.view, AuthSubView::Choose { esc_hint: true, .. })
     ));
 
     // Selecting option 1 starts OAuth login.
@@ -109,10 +105,8 @@ fn first_run_wizard_runs_theme_then_auth_then_security_and_freezes_steps() {
     );
     assert!(matches!(
         state.current_step(),
-        Some(SetupStep::RayuAuth(RayuAuthState {
-            view: AuthSubView::OAuthLogin { .. },
-            ..
-        }))
+        Some(SetupStep::RayuAuth(auth))
+            if matches!(auth.view, AuthSubView::OAuthLogin { .. })
     ));
 
     // OAuth URL renders visibly so users can copy/paste it.
@@ -157,10 +151,8 @@ fn oauth_cancel_and_error_return_cleanly_without_bypassing() {
     );
     assert!(matches!(
         state.current_step(),
-        Some(SetupStep::RayuAuth(RayuAuthState {
-            view: AuthSubView::Choose { selected: 0, .. },
-            ..
-        }))
+        Some(SetupStep::RayuAuth(auth))
+            if matches!(auth.view, AuthSubView::Choose { selected: 0, .. })
     ));
 
     // Pasted callback URL submits directly for SSH/headless login.
@@ -242,14 +234,15 @@ fn api_key_input_masks_secret_validates_prefix_and_handles_all_verdicts() {
         assert!(effects.is_empty());
         assert!(matches!(
             state.current_step(),
-            Some(SetupStep::RayuAuth(RayuAuthState {
-                view: AuthSubView::ApiKeyInput {
-                    checking: false,
-                    error: Some(_),
-                    ..
-                },
-                ..
-            }))
+            Some(SetupStep::RayuAuth(auth))
+                if matches!(
+                    auth.view,
+                    AuthSubView::ApiKeyInput {
+                        checking: false,
+                        error: Some(_),
+                        ..
+                    }
+                )
         ));
     }
 

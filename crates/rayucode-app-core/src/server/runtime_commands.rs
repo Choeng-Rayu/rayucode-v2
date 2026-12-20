@@ -3271,7 +3271,7 @@ fn format_subagent_model_snapshot_message(data: &Value) -> String {
     msg
 }
 
-fn build_subagent_model_payload(
+struct SubagentModelPayloadArgs {
     saved_model: Option<String>,
     configured_default: Option<String>,
     inherit_model: String,
@@ -3282,7 +3282,21 @@ fn build_subagent_model_payload(
     global: bool,
     decision: Result<super::comm_session::SubagentModelDecision>,
     rayu_default: rayucode_provider_core::HostedDefaultSubagentModel,
-) -> Value {
+}
+
+fn build_subagent_model_payload(args: SubagentModelPayloadArgs) -> Value {
+    let SubagentModelPayloadArgs {
+        saved_model,
+        configured_default,
+        inherit_model,
+        overrides,
+        profiles,
+        models,
+        routes,
+        global,
+        decision,
+        rayu_default,
+    } = args;
     match decision {
         Ok(decision) => {
             let effective_model = decision.display_model();
@@ -3377,18 +3391,18 @@ fn session_subagent_model_snapshot_lock_free(
         .clone()
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| provider.model());
-    build_subagent_model_payload(
-        session.effective_subagent_model(),
-        config.agents.swarm_model,
+    build_subagent_model_payload(SubagentModelPayloadArgs {
+        saved_model: session.effective_subagent_model(),
+        configured_default: config.agents.swarm_model,
         inherit_model,
-        json!(session.current_agent_model_overrides()),
-        annotated_profiles_json(&effective_profiles, &session_profiles),
-        provider.available_models_for_switching(),
-        provider.model_routes(),
+        overrides: json!(session.current_agent_model_overrides()),
+        profiles: annotated_profiles_json(&effective_profiles, &session_profiles),
+        models: provider.available_models_for_switching(),
+        routes: provider.model_routes(),
         global,
         decision,
         rayu_default,
-    )
+    })
 }
 
 fn session_agents_snapshot_lock_free(
@@ -3493,18 +3507,18 @@ fn global_subagent_model_snapshot_json(
         provider.as_ref(),
         client_product,
     );
-    build_subagent_model_payload(
-        config.agents.swarm_model.clone(),
-        config.agents.swarm_model,
-        provider.model(),
-        json!({}),
-        annotated_profiles_json(&global_profiles, &[]),
-        provider.available_models_for_switching(),
-        provider.model_routes(),
-        true,
+    build_subagent_model_payload(SubagentModelPayloadArgs {
+        saved_model: config.agents.swarm_model.clone(),
+        configured_default: config.agents.swarm_model,
+        inherit_model: provider.model(),
+        overrides: json!({}),
+        profiles: annotated_profiles_json(&global_profiles, &[]),
+        models: provider.available_models_for_switching(),
+        routes: provider.model_routes(),
+        global: true,
         decision,
         rayu_default,
-    )
+    })
 }
 
 fn global_agents_snapshot_json(
@@ -3727,18 +3741,18 @@ fn subagent_model_snapshot_json(
         provider.as_ref(),
         client_product,
     );
-    build_subagent_model_payload(
-        agent.subagent_model(),
-        config.agents.swarm_model,
-        agent.provider_model(),
-        agent.runtime_agent_model_overrides(),
-        annotated_profiles_json(&effective_profiles, &session_profiles),
-        agent.available_models_for_switching(),
-        agent.model_routes(),
+    build_subagent_model_payload(SubagentModelPayloadArgs {
+        saved_model: agent.subagent_model(),
+        configured_default: config.agents.swarm_model,
+        inherit_model: agent.provider_model(),
+        overrides: agent.runtime_agent_model_overrides(),
+        profiles: annotated_profiles_json(&effective_profiles, &session_profiles),
+        models: agent.available_models_for_switching(),
+        routes: agent.model_routes(),
         global,
         decision,
         rayu_default,
-    )
+    })
 }
 
 fn agents_snapshot_json(
