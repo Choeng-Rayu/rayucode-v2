@@ -149,7 +149,7 @@ pub fn create(working_dir: &str, branch: &str) -> Result<Worktree> {
     )?;
     list(working_dir)?
         .into_iter()
-        .find(|entry| entry.path == path)
+        .find(|entry| Path::new(&entry.path) == Path::new(path))
         .context("Created worktree was not present in Git's worktree list")
 }
 
@@ -263,28 +263,33 @@ mod tests {
     #[test]
     fn lists_existing_detached_locked_prunable_and_bare_worktrees() {
         let (temp, path) = repo();
-        let detached = temp.path().join("detached\nwith space");
+        let (detached_name, lock_reason) = if cfg!(windows) {
+            ("detached with space café", "keep this café")
+        } else {
+            ("detached\nwith space", "keep\nthis")
+        };
+        let detached = temp.path().join(detached_name);
         let detached = detached.to_str().unwrap();
         git(&path, &["worktree", "add", "--detach", detached, "HEAD"]).unwrap();
         git(
             &path,
-            &["worktree", "lock", "--reason", "keep\nthis", detached],
+            &["worktree", "lock", "--reason", lock_reason, detached],
         )
         .unwrap();
         let entry = list(&path)
             .unwrap()
             .into_iter()
-            .find(|w| w.path == detached)
+            .find(|w| Path::new(&w.path) == Path::new(detached))
             .unwrap();
         assert!(entry.detached);
-        assert_eq!(entry.locked.as_deref(), Some("keep\nthis"));
+        assert_eq!(entry.locked.as_deref(), Some(lock_reason));
         git(&path, &["worktree", "unlock", detached]).unwrap();
         std::fs::remove_dir_all(detached).unwrap();
         assert!(
             list(&path)
                 .unwrap()
                 .iter()
-                .any(|w| w.path == detached && w.prunable.is_some())
+                .any(|w| Path::new(&w.path) == Path::new(detached) && w.prunable.is_some())
         );
         let bare = temp.path().join("bare.git");
         git(&path, &["clone", "--bare", &path, bare.to_str().unwrap()]).unwrap();

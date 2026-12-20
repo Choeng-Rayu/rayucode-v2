@@ -178,7 +178,7 @@ try {
         Stop-ProcessTree -ProcessId $runningProcess.Id
         try { Wait-Process -Id $runningProcess.Id -Timeout 10 -ErrorAction SilentlyContinue } catch {}
     }
-    Remove-RayuStaleLauncherBackups -LauncherDir $runningDir
+    Remove-RayuStaleReplacementBackups -Directory $runningDir
     $runningBackups = @(Get-ChildItem -LiteralPath $runningDir -Filter '.rayu-launcher-old-*.exe' -Force -ErrorAction SilentlyContinue)
     Assert-Equal 0 $runningBackups.Count 'stale live-upgrade launchers should be removable after the old process exits'
 
@@ -220,6 +220,112 @@ try {
     Assert-Equal 'known-good' (Get-Content -LiteralPath $rollbackLauncher -Raw) 'launcher replacement should restore the previous stable launcher after a final move failure'
     Assert-Equal 0 @(Get-ChildItem -LiteralPath $rollbackDir -Filter '.rayu-launcher-*.tmp.exe' -Force -ErrorAction SilentlyContinue).Count 'rollback should remove temporary launcher files'
     Assert-Equal 0 @(Get-ChildItem -LiteralPath $rollbackDir -Filter '.rayu-launcher-old-*.exe' -Force -ErrorAction SilentlyContinue).Count 'rollback should restore rather than retain the previous launcher backup'
+
+    Write-Host 'test_stable_and_version_executables_use_staged_replacement'
+    Assert-True ($installText -match 'Install-RayuExecutable -SourcePath \$VersionSource -DestinationPath \$DestBin -ValidateStaged \$validateVersionStaged') 'versioned executable should use staged validation and move-aside replacement'
+    Assert-True ($installText -match 'Install-RayuExecutable -SourcePath \$DestBin -DestinationPath \$StableBin') 'stable executable should use staged move-aside replacement'
+    Assert-True ($installText -match 'Install-RayuLauncher -SourcePath \$StableBin -LauncherPath \$LauncherPath') 'launcher should keep using the shared move-aside replacement helper'
+
+    Write-Host 'test_locked_stable_and_version_executables_can_be_replaced'
+    $executableRoot = Join-Path $testRoot 'locked-executables'
+    $stableDir = Join-Path $executableRoot 'stable'
+    $versionDir = Join-Path $executableRoot 'versions\1.2.3'
+    $siblingVersionDir = Join-Path $executableRoot 'versions\1.2.2'
+    New-Item -ItemType Directory -Path $stableDir, $versionDir, $siblingVersionDir -Force | Out-Null
+    $stableBinary = Join-Path $stableDir 'rayu.exe'
+    $versionBinary = Join-Path $versionDir 'rayu.exe'
+    $siblingVersionBinary = Join-Path $siblingVersionDir 'rayu.exe'
+    $siblingManifest = Join-Path $siblingVersionDir '.sha256'
+    # The bin-mode download path is `rayu.download` without an `.exe` suffix.
+    # Staging must still validate and execute it through the `.tmp.exe` name.
+    $replacementSource = Join-Path $executableRoot 'rayu.download'
+    Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\ping.exe') -Destination $stableBinary
+    Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\ping.exe') -Destination $versionBinary
+    Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\where.exe') -Destination $replacementSource
+    Set-Content -LiteralPath $siblingVersionBinary -Value 'immutable-sibling' -NoNewline
+    Set-Content -LiteralPath $siblingManifest -Value 'immutable-manifest' -NoNewline
+    $stableProcess = Start-Process -FilePath $stableBinary -ArgumentList @('-n', '30', '127.0.0.1') -WindowStyle Hidden -PassThru
+    $versionProcess = Start-Process -FilePath $versionBinary -ArgumentList @('-n', '30', '127.0.0.1') -WindowStyle Hidden -PassThru
+    try {
+        Start-Sleep -Milliseconds 500
+        Assert-Equal $false $stableProcess.HasExited 'test stable binary process should be running before replacement'
+        Assert-Equal $false $versionProcess.HasExited 'test version binary process should be running before replacement'
+
+        Install-RayuExecutable -SourcePath $replacementSource -DestinationPath $stableBinary | Out-Null
+        Install-RayuExecutable -SourcePath $replacementSource -DestinationPath $versionBinary | Out-Null
+
+        $replacementHash = (Get-FileHash -LiteralPath $replacementSource -Algorithm SHA256).Hash
+        Assert-Equal $replacementHash (Get-FileHash -LiteralPath $stableBinary -Algorithm SHA256).Hash 'locked stable binary should be replaced via move-aside'
+        Assert-Equal $replacementHash (Get-FileHash -LiteralPath $versionBinary -Algorithm SHA256).Hash 'locked versioned binary should be replaced via move-aside'
+        Assert-Equal $false $stableProcess.HasExited 'stable replacement should not terminate the process using the previous executable'
+        Assert-Equal $false $versionProcess.HasExited 'version replacement should not terminate the process using the previous executable'
+        Assert-Equal 1 @(Get-ChildItem -LiteralPath $stableDir -Filter '.rayu-launcher-old-*.exe' -Force -ErrorAction SilentlyContinue).Count 'stable replacement should retain one locked backup until the process exits'
+        Assert-Equal 1 @(Get-ChildItem -LiteralPath $versionDir -Filter '.rayu-launcher-old-*.exe' -Force -ErrorAction SilentlyContinue).Count 'version replacement should retain one locked backup until the process exits'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $stableDir -Filter '.rayu-launcher-*.tmp.exe' -Force -ErrorAction SilentlyContinue).Count 'stable replacement should clean temporary files'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $versionDir -Filter '.rayu-launcher-*.tmp.exe' -Force -ErrorAction SilentlyContinue).Count 'version replacement should clean temporary files'
+        Assert-Equal 'immutable-sibling' (Get-Content -LiteralPath $siblingVersionBinary -Raw) 'replacing one version executable should preserve other immutable versions'
+        Assert-Equal 'immutable-manifest' (Get-Content -LiteralPath $siblingManifest -Raw) 'replacing one version executable should preserve sibling integrity manifests'
+    } finally {
+        Stop-ProcessTree -ProcessId $stableProcess.Id
+        Stop-ProcessTree -ProcessId $versionProcess.Id
+        try { Wait-Process -Id $stableProcess.Id -Timeout 10 -ErrorAction SilentlyContinue } catch {}
+        try { Wait-Process -Id $versionProcess.Id -Timeout 10 -ErrorAction SilentlyContinue } catch {}
+    }
+    Remove-RayuStaleReplacementBackups -Directory $stableDir
+    Remove-RayuStaleReplacementBackups -Directory $versionDir
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $stableDir -Filter '.rayu-launcher-old-*.exe' -Force -ErrorAction SilentlyContinue).Count 'stale stable backups should be removable after the old process exits'
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $versionDir -Filter '.rayu-launcher-old-*.exe' -Force -ErrorAction SilentlyContinue).Count 'stale version backups should be removable after the old process exits'
+
+    Write-Host 'test_version_replacement_validation_and_rollback'
+    $versionRollbackDir = Join-Path $testRoot 'version-rollback'
+    New-Item -ItemType Directory -Path $versionRollbackDir -Force | Out-Null
+    $versionRollbackBinary = Join-Path $versionRollbackDir 'rayu.exe'
+    $versionRollbackSource = Join-Path $versionRollbackDir 'replacement.exe'
+    Set-Content -LiteralPath $versionRollbackBinary -Value 'known-good-version' -NoNewline
+    Set-Content -LiteralPath $versionRollbackSource -Value 'replacement-version' -NoNewline
+
+    $validationThrew = $false
+    try {
+        Install-RayuExecutable -SourcePath $versionRollbackSource -DestinationPath $versionRollbackBinary -ValidateStaged { param($staged) throw 'simulated staged validation failure' } | Out-Null
+    } catch {
+        $validationThrew = $true
+    }
+    Assert-Equal $true $validationThrew 'staged validation failure should surface'
+    Assert-Equal 'known-good-version' (Get-Content -LiteralPath $versionRollbackBinary -Raw) 'staged validation failure should preserve the existing version executable'
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $versionRollbackDir -Filter '.rayu-launcher-old-*.exe' -Force -ErrorAction SilentlyContinue).Count 'staged validation failure should not move the existing version executable aside'
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $versionRollbackDir -Filter '.rayu-launcher-*.tmp.exe' -Force -ErrorAction SilentlyContinue).Count 'staged validation failure should remove the temporary version executable'
+
+    $script:injectVersionMoveFailure = $true
+    function Move-Item {
+        [CmdletBinding()]
+        param(
+            [string]$Path,
+            [string]$LiteralPath,
+            [Parameter(Mandatory = $true)][string]$Destination,
+            [switch]$Force
+        )
+        $source = if ($PSBoundParameters.ContainsKey('LiteralPath')) { $LiteralPath } else { $Path }
+        if ($script:injectVersionMoveFailure -and $source -like '*.tmp.exe' -and $Destination -eq $versionRollbackBinary) {
+            $script:injectVersionMoveFailure = $false
+            throw 'simulated final version move failure'
+        }
+        $moveArgs = @{ Destination = $Destination }
+        if ($PSBoundParameters.ContainsKey('LiteralPath')) { $moveArgs.LiteralPath = $LiteralPath } else { $moveArgs.Path = $Path }
+        if ($Force) { $moveArgs.Force = $true }
+        Microsoft.PowerShell.Management\Move-Item @moveArgs
+    }
+    $versionRollbackThrew = $false
+    try {
+        Install-RayuExecutable -SourcePath $versionRollbackSource -DestinationPath $versionRollbackBinary | Out-Null
+    } catch {
+        $versionRollbackThrew = $true
+    } finally {
+        Remove-Item Function:\Move-Item -ErrorAction SilentlyContinue
+    }
+    Assert-Equal $true $versionRollbackThrew 'version replacement should surface a final move failure'
+    Assert-Equal 'known-good-version' (Get-Content -LiteralPath $versionRollbackBinary -Raw) 'version replacement should restore the previous executable after a final move failure'
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $versionRollbackDir -Filter '.rayu-launcher-*.tmp.exe' -Force -ErrorAction SilentlyContinue).Count 'version rollback should remove temporary executable files'
+    Assert-Equal 0 @(Get-ChildItem -LiteralPath $versionRollbackDir -Filter '.rayu-launcher-old-*.exe' -Force -ErrorAction SilentlyContinue).Count 'version rollback should restore rather than retain the previous executable backup'
 
     Write-Host 'test_uninstall_removes_launcher_and_only_rayu_path'
     $removeCurrentPath = "$installDir;C:\Keep;$installVariant;C:\Keep"

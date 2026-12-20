@@ -114,6 +114,19 @@ pub async fn run_command(command: &str, timeout_secs: u64) -> Result<String> {
     Ok(transcript)
 }
 
+#[cfg(windows)]
+pub fn ensure_type_supported() -> Result<()> {
+    anyhow::bail!(
+        "`rayu dictate --type` is not supported on Windows; run `rayu dictate` without `--type` to send the transcript to rayu."
+    );
+}
+
+#[cfg(windows)]
+pub fn type_text(_text: &str) -> Result<()> {
+    ensure_type_supported()
+}
+
+#[cfg(not(windows))]
 pub fn type_text(text: &str) -> Result<()> {
     let status = Command::new("wtype")
         .arg("--")

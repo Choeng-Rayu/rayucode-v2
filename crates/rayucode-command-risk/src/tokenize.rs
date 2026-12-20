@@ -61,13 +61,27 @@ const SEGMENT_SEPARATORS: &[&str] = &["&&", "||", ";", "|", "\n", "(", ")"];
 /// `rm -rf a && rm -rf b` yields two segments so both are assessed. Without
 /// this, chaining would be a trivial bypass.
 pub fn split_segments(command: &str) -> Vec<Vec<Token>> {
-    let tokens = tokenize(command);
+    split_segments_with(command, false)
+}
+
+/// Split a Windows command line into segments, preserving backslashes so
+/// `C:\Windows\System32` stays a path instead of losing its separators.
+#[cfg(windows)]
+pub(crate) fn split_segments_windows(command: &str) -> Vec<Vec<Token>> {
+    split_segments_with(command, true)
+}
+
+fn split_segments_with(command: &str, preserve_backslashes: bool) -> Vec<Vec<Token>> {
+    let tokens = tokenize_with(command, preserve_backslashes);
     let mut segments = Vec::new();
     let mut current = Vec::new();
 
     let mut next_receives_pipe = false;
     for token in tokens {
-        if token.is_operator && SEGMENT_SEPARATORS.contains(&token.text.as_str()) {
+        let is_windows_command_separator = preserve_backslashes && token.text == "&";
+        if token.is_operator
+            && (SEGMENT_SEPARATORS.contains(&token.text.as_str()) || is_windows_command_separator)
+        {
             if !current.is_empty() {
                 segments.push(std::mem::take(&mut current));
             }
@@ -93,6 +107,10 @@ pub fn split_segments(command: &str) -> Vec<Vec<Token>> {
 /// rather than expanding it, and the path layer treats an unexpanded variable
 /// as unknown-and-therefore-risky.
 pub fn tokenize(command: &str) -> Vec<Token> {
+    tokenize_with(command, false)
+}
+
+fn tokenize_with(command: &str, preserve_backslashes: bool) -> Vec<Token> {
     let command = without_heredoc_bodies(command);
     let mut tokens: Vec<Token> = Vec::new();
     let mut current = String::new();
@@ -134,7 +152,8 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                     if q == '"' {
                         break;
                     }
-                    if q == '\\'
+                    if !preserve_backslashes
+                        && q == '\\'
                         && let Some(&next) = chars.peek()
                         && matches!(next, '"' | '\\' | '$' | '`')
                     {
@@ -146,7 +165,10 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                 }
             }
             '\\' => {
-                if let Some(next) = chars.next() {
+                if preserve_backslashes {
+                    has_content = true;
+                    current.push('\\');
+                } else if let Some(next) = chars.next() {
                     has_content = true;
                     current.push(next);
                 }

@@ -28,6 +28,10 @@ use std::path::PathBuf;
 pub mod keymap;
 
 mod cli_launch_hints;
+#[cfg(windows)]
+mod windows_toast;
+#[cfg(windows)]
+pub use windows_toast::send_windows_toast;
 
 #[cfg(any(test, target_os = "macos", target_os = "linux", windows))]
 mod launch_hotkeys;

@@ -379,28 +379,7 @@ fn send_desktop_notification(title: &str, body: &str) {
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        fn ps_quote(value: &str) -> String {
-            value.replace('`', "``").replace('"', "`\"")
-        }
-        let script = format!(
-            "$title=\"{}\";$body=\"{}\";\
-             [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null;\
-             [Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom,ContentType=WindowsRuntime]>$null;\
-             $xml=New-Object Windows.Data.Xml.Dom.XmlDocument;\
-             $xml.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$title</text><text>$body</text></binding></visual></toast>\");\
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('RayuCode').Show([Windows.UI.Notifications.ToastNotification]::new($xml))",
-            ps_quote(title),
-            ps_quote(body)
-        );
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        crate::send_windows_toast(title, body);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]

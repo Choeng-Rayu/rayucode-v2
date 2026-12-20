@@ -5885,6 +5885,7 @@ dependencies = [
  "libc",
  "rand 0.10.1",
  "rayucode-applet-types",
+ "rayucode-core",
  "rayucode-harness-api",
  "rayucode-provider-metadata",
  "rayucode-todo-policy",
@@ -5956,9 +5957,12 @@ dependencies = [
  "libc",
  "rand 0.9.3",
  "rayucode-core",
+ "rayucode-transport",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6013,6 +6017,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
