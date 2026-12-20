@@ -150,28 +150,30 @@ impl Bridge {
                         match (link.owner, remote.linked, owner) {
                             (None, true, Some(owner)) => {
                                 set_last_error(None);
-                                link.owner = Some(owner);
-                                link.clear_pending_pairing();
-                                if !telegram_remote::replace(Some(link.generation), Some(&link))? {
-                                    return Ok(());
-                                }
-                                crate::logging::info(&format!(
-                                    "Telegram hosted pairing completed for @{} (chat {owner})",
-                                    link.username
-                                ));
-                                if let Err(error) = transport
-                                    .send(
-                                        owner,
-                                        "Rayu is linked. Use /sessions to choose a session.",
-                                        None,
-                                    )
-                                    .await
-                                {
-                                    crate::logging::warn(&format!(
-                                        "Telegram welcome message skipped after pairing: {error}"
+                                if let Some(completed) = telegram_remote::complete_pending_owner(
+                                    link.generation,
+                                    owner,
+                                    remote.bot_username.as_deref(),
+                                )? {
+                                    link = completed;
+                                    crate::logging::info(&format!(
+                                        "Telegram hosted pairing completed for @{} (chat {owner})",
+                                        link.username
                                     ));
+                                    if let Err(error) = transport
+                                        .send(
+                                            owner,
+                                            "Rayu is linked. Use /sessions to choose a session.",
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        crate::logging::warn(&format!(
+                                            "Telegram welcome message skipped after pairing: {error}"
+                                        ));
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                             (_, true, None) => {
                                 let msg = "Rayu backend reports Telegram is linked, but did not return a valid chat ID. Retry sync or run rayu telegram link --replace-existing.".to_string();
@@ -213,6 +215,9 @@ impl Bridge {
                             }
                             (Some(_), false, _) => {
                                 set_last_error(None);
+                                if telegram_remote::is_setup_active() {
+                                    return Ok(());
+                                }
                                 crate::logging::info(&format!(
                                     "Telegram hosted link for @{} was disconnected remotely",
                                     link.username
@@ -318,6 +323,7 @@ impl Bridge {
                     if !linked {
                         if matches!(self.link.mode, Mode::Hosted { .. })
                             && self.link.owner.is_some()
+                            && !telegram_remote::is_setup_active()
                         {
                             crate::logging::info(&format!(
                                 "Telegram hosted link for @{} was disconnected remotely (updates returned linked=false)",

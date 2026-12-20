@@ -146,6 +146,12 @@ async fn reconcile_upgrades_pending_hosted_link_preserving_generation_and_select
     let persisted = load().unwrap().expect("persisted link");
     assert_eq!(persisted.generation, generation);
     assert_eq!(persisted.owner, Some(778899));
+    // Subsequent complete_pending_owner call is a no-op (prevents duplicate welcomes).
+    assert!(
+        super::super::complete_pending_owner(generation, 778899, None)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -304,4 +310,14 @@ async fn hosted_pairing_replaces_when_requested_and_parses_expires_at_and_deep_l
     let hits = requests.lock().unwrap().clone();
     assert!(hits.contains(&("DELETE".into(), "/telegram/link".into())));
     assert!(hits.contains(&("POST".into(), "/telegram/pair".into())));
+}
+
+#[test]
+fn is_setup_active_reflects_setup_lock_lifetime() {
+    let _env = EnvGuard::new("http://127.0.0.1:9");
+    assert!(!super::super::is_setup_active());
+    let guard = super::super::claim_setup().unwrap();
+    assert!(super::super::is_setup_active());
+    drop(guard);
+    assert!(!super::super::is_setup_active());
 }

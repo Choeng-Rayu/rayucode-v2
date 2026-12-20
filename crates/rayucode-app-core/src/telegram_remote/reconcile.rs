@@ -156,6 +156,42 @@ async fn apply_remote_hosted_link(
         };
 
         if same_account && let Some(existing) = local {
+            if existing.owner.is_none() {
+                let was_expired = existing.expired();
+                if let Some(completed) = super::complete_pending_owner(
+                    existing.generation,
+                    owner,
+                    remote.bot_username.as_deref(),
+                )? {
+                    crate::logging::info(&format!(
+                        "Reconciled Telegram hosted link for @{} (chat {owner})",
+                        completed.username
+                    ));
+                    if !was_expired
+                        && let Err(error) = transport
+                            .send(
+                                owner,
+                                "Rayu is linked. Use /sessions to choose a session.",
+                                None,
+                            )
+                            .await
+                    {
+                        crate::logging::warn(&format!(
+                            "Telegram welcome message skipped after reconcile: {error}"
+                        ));
+                    }
+                    return Ok(ReconcileOutcome {
+                        link: Some(completed),
+                        changed: true,
+                        error: None,
+                    });
+                }
+                return Ok(ReconcileOutcome {
+                    link: load()?,
+                    changed: true,
+                    error: None,
+                });
+            }
             let mut updated = existing.clone();
             if let Some(remote_name) = remote.bot_username.as_deref().and_then(clean_bot_username) {
                 updated.username = remote_name;
@@ -345,7 +381,17 @@ pub async fn hosted_pairing_outcome_for(
     link.pairing_url = Some(url.clone());
     link.pairing_code = Some(pairing.code.clone());
     let expected = existing_local.map(|current| current.generation);
-    if !replace(expected, Some(&link))? {
+    let saved = if replace(expected, Some(&link))? {
+        true
+    } else if replace_existing && expected.is_some() {
+        // After `transport.unlink()`, an active bridge poll may have already
+        // cleared the previous generation before we finished `transport.pair()`.
+        // We still hold `telegram-remote.setup.lock`, so replacing `None` is safe.
+        replace(None, Some(&link))?
+    } else {
+        false
+    };
+    if !saved {
         bail!("Another Telegram setup is active");
     }
     Ok(HostedPairingOutcome::Pending {

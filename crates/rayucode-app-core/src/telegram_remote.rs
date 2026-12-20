@@ -427,6 +427,40 @@ pub fn replace(expected: Option<uuid::Uuid>, link: Option<&Link>) -> Result<bool
     Ok(true)
 }
 
+/// Atomically transition a pending link (`owner == None`) of `generation` to
+/// `owner = Some(owner)` under the settings lock. Returns `Ok(Some(updated))`
+/// only to the single caller that performed the `None -> Some(owner)`
+/// transition, preventing duplicate welcome messages or concurrent overwrite races.
+pub(crate) fn complete_pending_owner(
+    generation: uuid::Uuid,
+    owner: i64,
+    bot_username: Option<&str>,
+) -> Result<Option<Link>> {
+    let path = path()?;
+    let parent = path
+        .parent()
+        .context("Missing Telegram settings directory")?;
+    crate::storage::ensure_dir(parent)?;
+    let lock = file_lock("telegram-remote.settings.lock")?;
+    lock.lock()?;
+    let Some(mut current) = load()? else {
+        return Ok(None);
+    };
+    if current.generation != generation || current.owner.is_some() {
+        return Ok(None);
+    }
+    current.owner = Some(owner);
+    if let Some(name) = bot_username
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    {
+        current.username = name.to_owned();
+    }
+    current.clear_pending_pairing();
+    crate::storage::write_json_secret(&path, &current)?;
+    Ok(Some(current))
+}
+
 pub(crate) fn file_lock(name: &str) -> Result<File> {
     let path = crate::storage::rayu_dir()?.join(name);
     let mut options = OpenOptions::new();
@@ -523,6 +557,20 @@ pub fn claim_setup() -> Result<File> {
     lock.try_lock()
         .context("Another Telegram setup or disconnect is active")?;
     Ok(lock)
+}
+
+/// True while another setup, replacement, or disconnect holds
+/// `telegram-remote.setup.lock` (in this process or another Rayu process).
+pub(crate) fn is_setup_active() -> bool {
+    match file_lock("telegram-remote.setup.lock") {
+        Ok(lock) => matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        Err(error) => {
+            crate::logging::debug(&format!(
+                "Could not probe Telegram setup lock state: {error}"
+            ));
+            false
+        }
+    }
 }
 
 /// Pick a usable Rayu session for Hosted Telegram pairing, prioritizing the
