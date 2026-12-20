@@ -100,8 +100,7 @@ fn debounced_resize_burst_arms_the_snap_on_its_trailing_frame() {
     assert!(!app.should_redraw_after_resize(), "second event debounces");
     assert!(app.resize_redraw_pending);
 
-    app.last_resize_redraw =
-        Some(std::time::Instant::now() - std::time::Duration::from_millis(40));
+    app.last_resize_redraw = Some(std::time::Instant::now() - std::time::Duration::from_millis(40));
     assert!(app.flush_pending_resize_redraw());
 
     let mut narrow_terminal =
@@ -180,4 +179,49 @@ fn resize_without_overflow_stays_at_the_top() {
     assert_eq!(crate::tui::ui::last_max_scroll(), 0);
     assert_eq!(crate::tui::ui::last_resolved_chat_scroll(), 0);
     assert!(!crate::tui::ui::tail_catchup_active());
+}
+
+#[test]
+fn scroll_immediately_after_resize_starts_from_the_reconciled_row() {
+    // A wheel tick can land before the tick that adopts a pending resize anchor.
+    // Scrolling must reconcile first and step from where the narrow layout put
+    // the reader, not from the stale pre-resize line index.
+    let _lock = scroll_render_test_lock();
+    crate::perf::pin_full_profile_for_tests();
+
+    let mut app = anchored_scroll_test_app();
+    let mut wide = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    render_and_snap(&app, &mut wide);
+    app.scroll_up(20);
+    render_and_snap(&app, &mut wide);
+
+    assert!(app.should_redraw_after_resize());
+    let mut narrow = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 30)).unwrap();
+    render_and_snap(&app, &mut narrow);
+    assert!(app.pending_resize_anchor.is_some());
+    let resolved_narrow = crate::tui::ui::last_resolved_chat_scroll();
+    assert!(resolved_narrow > 1);
+    let anchored_token = top_token(&anchored_chat_area(&narrow)).expect("token at the top row");
+
+    assert!(app.scroll_up(1));
+    assert!(app.pending_resize_anchor.is_none());
+    render_and_snap(&app, &mut narrow);
+    assert_eq!(
+        crate::tui::ui::last_resolved_chat_scroll(),
+        resolved_narrow - 1,
+        "the scroll must step from the reconciled narrow row, not the wide index"
+    );
+
+    assert!(app.scroll_down(1));
+    render_and_snap(&app, &mut narrow);
+    assert_eq!(
+        crate::tui::ui::last_resolved_chat_scroll(),
+        resolved_narrow,
+        "scrolling back must return to the anchored row"
+    );
+    assert_eq!(
+        top_token(&anchored_chat_area(&narrow)).as_deref(),
+        Some(anchored_token.as_str()),
+        "the message under the reader must stay at the top row"
+    );
 }

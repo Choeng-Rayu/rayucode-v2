@@ -3252,8 +3252,6 @@ fn run_interactive_editor_with(
 }
 
 fn suspend_terminal_for_editor() {
-    use crossterm::event::DisableMouseCapture;
-
     // The caller publishes the handoff only after this function returns, so a
     // termination signal firing between these restores and the publication
     // runs a full cleanup instead of skipping one (greptile #4230626960).
@@ -3262,14 +3260,12 @@ fn suspend_terminal_for_editor() {
     // before leaving the alternate screen so the child receives normal input.
     let _ = crate::tui::disable_bracketed_paste();
     let _ = crate::tui::disable_focus_change();
-    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = crate::tui::disable_mouse_capture();
     crate::tui::disable_keyboard_enhancement();
     rayucode_tui_style::restore_terminal_quietly();
 }
 
 fn resume_terminal_after_editor() {
-    use crossterm::event::EnableMouseCapture;
-
     // Defense in depth for the run_interactive_editor_with early return: a
     // termination signal already recorded that the process is exiting, so
     // enabling modes here would leave them active on the shell after death
@@ -3292,7 +3288,7 @@ fn resume_terminal_after_editor() {
         let _ = crate::tui::enable_focus_change();
     }
     if policy.enable_mouse_capture {
-        let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+        let _ = crate::tui::enable_mouse_capture();
     }
     if policy.enable_keyboard_enhancement {
         crate::tui::enable_keyboard_enhancement();

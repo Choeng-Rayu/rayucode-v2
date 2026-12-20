@@ -49,6 +49,13 @@ pub(super) fn redraw_timer(period: Duration) -> tokio::time::Interval {
     interval
 }
 
+async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => futures::future::pending::<()>().await,
+    }
+}
+
 pub(crate) fn refresh_preview_redraw_timer(
     state: &dyn TuiState,
     period: &mut Duration,
@@ -476,22 +483,18 @@ impl StatusSpinnerRenderer {
         // Same protocol as the one-cell spinner fast path: keep ratatui's
         // virtual buffers authoritative, flush the diff inside a synchronized
         // update, and preserve the user's cursor position.
-        crossterm::queue!(
+        let begin_result = crossterm::queue!(
             terminal.backend_mut(),
             BeginSynchronizedUpdate,
             SavePosition
-        )?;
-        terminal.flush()?;
-        crossterm::queue!(
-            terminal.backend_mut(),
-            RestorePosition,
-            EndSynchronizedUpdate
-        )?;
+        );
+        let saved = begin_result.is_ok();
+        let result = begin_result.and_then(|()| terminal.flush());
+        finish_synchronized_update(terminal.backend_mut(), result, saved)?;
         // Retain exactly the flushed cells. Re-rendering samples a later clock
         // and doubles scene work while potentially diverging from the screen.
         self.remember_partial_frame(terminal.current_buffer_mut(), area);
         self.swap_after_animation_frame(terminal);
-        terminal.backend_mut().flush()?;
         // Without this the animation-only path was invisible in `draw-stats`:
         // `partial_repaints` stayed at 0 while this path served ~60 repaints a
         // second, which reads as "the cheap path never runs" and sends anyone
@@ -520,54 +523,68 @@ impl StatusSpinnerRenderer {
         // backend streams cells one-by-one and eagerly-repainting terminals (and slow/remote or
         // multiplexed sessions) show visible flicker. See issue #282.
         let sync = crossterm::execute!(terminal.backend_mut(), BeginSynchronizedUpdate).is_ok();
-        match invalidation {
-            FullFrameInvalidation::HardClear => {
-                terminal.clear()?;
-                self.invalidate();
+        let frame_result: std::io::Result<_> = (|| {
+            match invalidation {
+                FullFrameInvalidation::HardClear => {
+                    terminal.clear()?;
+                    self.invalidate();
+                }
+                FullFrameInvalidation::SoftRepaint => {
+                    invalidate_previous_terminal_buffer(terminal);
+                    self.invalidate();
+                }
+                FullFrameInvalidation::None => {}
             }
-            FullFrameInvalidation::SoftRepaint => {
-                invalidate_previous_terminal_buffer(terminal);
-                self.invalidate();
-            }
-            FullFrameInvalidation::None => {}
-        }
-        app.force_full_redraw = false;
-        app.force_full_repaint = false;
+            app.force_full_redraw = false;
+            app.force_full_repaint = false;
 
-        // Take the previous frame so its allocation can be reused below
-        // (`clone_from`) instead of allocating a whole new buffer per frame.
-        let stored_frame = self.last_frame.take();
-        let previous_frame = stored_frame.as_ref();
-        let draw_start = Instant::now();
-        let mut render_elapsed = Duration::ZERO;
-        let completed = terminal.draw(|frame| {
-            let render_start = Instant::now();
-            crate::tui::ui::draw(frame, app);
-            render_elapsed = render_start.elapsed();
-        })?;
-        let total_elapsed = draw_start.elapsed();
-        // ratatui-rayucode reports how many cells its own diff emitted, so there is
-        // no second full-buffer comparison here.
-        let changed_cells = previous_frame
-            .filter(|_| crate::tui::ui::changed_cells_wanted())
-            .filter(|previous| previous.area == completed.buffer.area)
-            .map(|_| completed.flushed_updates);
-        let total_cells = Some(completed.buffer.content.len());
-        let completed_buffer = match stored_frame {
-            Some(mut buffer) => {
-                // Derived `Buffer::clone_from` reallocates; `Vec::clone_from`
-                // reuses the existing cell storage.
-                buffer.area = completed.buffer.area;
-                buffer.content.clone_from(&completed.buffer.content);
-                buffer
-            }
-            None => completed.buffer.clone(),
+            // Take the previous frame so its allocation can be reused below
+            // (`clone_from`) instead of allocating a whole new buffer per frame.
+            let stored_frame = self.last_frame.take();
+            let previous_frame = stored_frame.as_ref();
+            let draw_start = Instant::now();
+            let mut render_elapsed = Duration::ZERO;
+            let completed = terminal.draw(|frame| {
+                let render_start = Instant::now();
+                crate::tui::ui::draw(frame, app);
+                render_elapsed = render_start.elapsed();
+            })?;
+            let total_elapsed = draw_start.elapsed();
+            // ratatui-rayucode reports how many cells its own diff emitted, so there is
+            // no second full-buffer comparison here.
+            let changed_cells = previous_frame
+                .filter(|_| crate::tui::ui::changed_cells_wanted())
+                .filter(|previous| previous.area == completed.buffer.area)
+                .map(|_| completed.flushed_updates);
+            let total_cells = Some(completed.buffer.content.len());
+            let completed_buffer = match stored_frame {
+                Some(mut buffer) => {
+                    // Derived `Buffer::clone_from` reallocates; `Vec::clone_from`
+                    // reuses the existing cell storage.
+                    buffer.area = completed.buffer.area;
+                    buffer.content.clone_from(&completed.buffer.content);
+                    buffer
+                }
+                None => completed.buffer.clone(),
+            };
+            Ok((
+                completed_buffer,
+                render_elapsed,
+                total_elapsed,
+                changed_cells,
+                total_cells,
+            ))
+        })();
+        let result = if sync {
+            finish_synchronized_update(terminal.backend_mut(), frame_result, false)
+        } else {
+            frame_result
         };
-        // `completed` borrows the terminal; it is unused past this point, so the
-        // borrow ends here (NLL) before we touch the backend again below.
-        if sync {
-            let _ = crossterm::execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+        if result.is_err() {
+            self.invalidate();
+            app.force_full_repaint = true;
         }
+        let (completed_buffer, render_elapsed, total_elapsed, changed_cells, total_cells) = result?;
         crate::tui::ui::record_draw_call_attribution(crate::tui::ui::DrawCallAttribution {
             timestamp_ms: crate::tui::ui::wall_clock_ms(),
             total_ms: total_elapsed.as_secs_f64() * 1000.0,
@@ -643,23 +660,18 @@ impl StatusSpinnerRenderer {
         // The only terminal mutation outside ratatui here is cursor save/restore; cell contents still
         // go through Terminal's retained-cell API so the next full-frame diff stays synchronized. Wrap the
         // single-cell update in a synchronized update so it applies atomically (see issue #282).
-        crossterm::queue!(
+        let begin = crossterm::queue!(
             terminal.backend_mut(),
             BeginSynchronizedUpdate,
             SavePosition
-        )?;
-        let patch_result = terminal.draw_retained_cell((area.x, area.y).into(), cell.clone());
-        let cleanup_result = crossterm::queue!(
-            terminal.backend_mut(),
-            RestorePosition,
-            EndSynchronizedUpdate
         );
-        let patched = patch_result?;
-        cleanup_result?;
+        let saved = begin.is_ok();
+        let result =
+            begin.and_then(|()| terminal.draw_retained_cell((area.x, area.y).into(), cell.clone()));
+        let patched = finish_synchronized_update(terminal.backend_mut(), result, saved)?;
         if patched && let Some(previous) = self.last_frame.as_mut() {
             previous[(area.x, area.y)] = cell;
         }
-        terminal.backend_mut().flush()?;
         // The working buffer remains reset. A later animation repaint must seed it.
         self.seeded_animation_area = None;
         if !patched {
@@ -668,6 +680,25 @@ impl StatusSpinnerRenderer {
         crate::tui::ui::note_idle_animation_partial_repaint();
         Ok(true)
     }
+}
+
+fn finish_synchronized_update<T>(
+    writer: &mut impl Write,
+    result: std::io::Result<T>,
+    saved: bool,
+) -> std::io::Result<T> {
+    let restore = if saved {
+        crossterm::queue!(writer, RestorePosition)
+    } else {
+        Ok(())
+    };
+    let end = crossterm::queue!(writer, EndSynchronizedUpdate);
+    let flushed = writer.flush();
+    let value = result?;
+    restore?;
+    end?;
+    flushed?;
+    Ok(value)
 }
 
 fn render_status_spinner_into_buffer(buffer: &Buffer, area: Rect, symbol: &str) -> bool {
@@ -773,6 +804,9 @@ impl App {
                 local::finish_turn(&mut self);
                 needs_redraw = true;
             } else {
+                let resize_redraw_at = self
+                    .pending_resize_redraw_deadline()
+                    .map(tokio::time::Instant::from_std);
                 // Wait for input or redraw tick
                 tokio::select! {
                     // Declaration-order polling: user input outranks timers and
@@ -802,6 +836,9 @@ impl App {
                     }
                     _ = redraw_interval.tick() => {
                         needs_redraw |= local::handle_tick(&mut self);
+                    }
+                    _ = wait_for_deadline(resize_redraw_at) => {
+                        needs_redraw |= self.flush_pending_resize_redraw();
                     }
                     command = async {
                         match handterm_native_scroll.as_mut() {
@@ -1037,6 +1074,9 @@ impl App {
                 let peek_debounce_at = self
                     .activity_dashboard_peek_debounce_deadline()
                     .map(tokio::time::Instant::from_std);
+                let resize_redraw_at = self
+                    .pending_resize_redraw_deadline()
+                    .map(tokio::time::Instant::from_std);
 
                 tokio::select! {
                     // Poll in declaration order so user input always wins the
@@ -1091,21 +1131,15 @@ impl App {
                         super::wake_stats::note("tick");
                         needs_redraw |= remote::handle_tick(&mut self, &mut remote_conn).await;
                     }
-                    _ = async {
-                        match deferred_redraw_at {
-                            Some(at) => tokio::time::sleep_until(at).await,
-                            None => futures::future::pending::<()>().await,
-                        }
-                    } => {
+                    _ = wait_for_deadline(deferred_redraw_at) => {
                         super::wake_stats::note("deferred_redraw");
                         deferred_redraw_at = None;
                     }
-                    _ = async {
-                        match peek_debounce_at {
-                            Some(at) => tokio::time::sleep_until(at).await,
-                            None => futures::future::pending::<()>().await,
-                        }
-                    } => {
+                    _ = wait_for_deadline(resize_redraw_at) => {
+                        super::wake_stats::note("resize_redraw");
+                        needs_redraw |= self.flush_pending_resize_redraw();
+                    }
+                    _ = wait_for_deadline(peek_debounce_at) => {
                         super::wake_stats::note("activity_peek_debounce");
                         needs_redraw |=
                             remote::flush_pending_activity_dashboard_actions(&mut self, &mut remote_conn)

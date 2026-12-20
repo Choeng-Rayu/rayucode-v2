@@ -514,3 +514,36 @@ fn idle_animation_repaint_preserves_cells_outside_animation_after_swap() {
         renderer.swap_after_animation_frame(&mut terminal);
     }
 }
+
+#[test]
+fn finish_synchronized_update_preserves_error_and_still_flushes() {
+    use std::io::{self, ErrorKind, Write};
+
+    struct FailingFlushWriter {
+        flush_attempts: usize,
+    }
+
+    impl Write for FailingFlushWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_attempts += 1;
+            Err(io::Error::other("flush failed"))
+        }
+    }
+
+    let mut writer = FailingFlushWriter { flush_attempts: 0 };
+    let original = io::Error::new(ErrorKind::InvalidInput, "original failure");
+
+    let result = super::finish_synchronized_update(&mut writer, Err::<(), _>(original), false);
+
+    let error = result.expect_err("original error must be returned");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "original failure");
+    assert!(
+        writer.flush_attempts >= 1,
+        "flush must be attempted after an error"
+    );
+}

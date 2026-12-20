@@ -48,7 +48,7 @@ fn buffer_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
 }
 
 fn fact_test_state(input: String, scheduled: bool) -> TestState {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/test".to_string());
+    let home = crate::tui::session_facts::home_directory().unwrap_or_else(std::env::temp_dir);
     let ambient_info = scheduled.then(|| info_widget::AmbientWidgetData {
         show_widget: false,
         status: crate::ambient::AmbientStatus::Idle,
@@ -77,7 +77,7 @@ fn fact_test_state(input: String, scheduled: bool) -> TestState {
         input,
         provider_name: Some("openai".to_string()),
         provider_model: Some("gpt-5.6-sol".to_string()),
-        working_dir: Some(format!("{home}/rayucode")),
+        working_dir: Some(home.join("rayucode").to_string_lossy().into_owned()),
         info_widget_data,
         suppress_info_widgets: true,
         display_messages: vec![DisplayMessage::assistant("last transcript line")],

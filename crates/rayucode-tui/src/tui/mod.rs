@@ -168,6 +168,79 @@ static KITTY_KEYBOARD_STATE_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) static TERMINAL_OWNERSHIP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+// Crossterm's Windows mouse capture only toggles Win32 console input and never
+// writes VT mouse-tracking modes. ConPTY hosts such as Windows Terminal and VS
+// Code use those VT modes to decide whether wheel events are mouse input or
+// Up/Down keys, so they are enabled alongside native capture and disabled in
+// reverse order on teardown.
+const WINDOWS_VT_MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h";
+const WINDOWS_VT_MOUSE_DISABLE: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+
+#[cfg(windows)]
+fn windows_vt_mouse_output_supported() -> bool {
+    crossterm::ansi_support::supports_ansi()
+}
+
+#[cfg(not(windows))]
+fn windows_vt_mouse_output_supported() -> bool {
+    false
+}
+
+fn write_windows_vt_mouse_tracking(
+    writer: &mut impl std::io::Write,
+    enabled: bool,
+    windows_console: bool,
+    vt_output_supported: bool,
+) -> std::io::Result<()> {
+    if !windows_console || !vt_output_supported {
+        return Ok(());
+    }
+    writer.write_all(if enabled {
+        WINDOWS_VT_MOUSE_ENABLE
+    } else {
+        WINDOWS_VT_MOUSE_DISABLE
+    })
+}
+
+#[cfg(windows)]
+fn sync_windows_vt_mouse_capture(enabled: bool) {
+    use std::io::Write as _;
+
+    let mut stdout = std::io::stdout().lock();
+    let result = write_windows_vt_mouse_tracking(
+        &mut stdout,
+        enabled,
+        true,
+        windows_vt_mouse_output_supported(),
+    );
+    let result = result.and_then(|()| stdout.flush());
+    if let Err(error) = result {
+        let action = if enabled { "enable" } else { "disable" };
+        crate::logging::warn(&format!(
+            "failed to {action} Windows VT mouse tracking: {error}"
+        ));
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_windows_vt_mouse_capture(_enabled: bool) {}
+
+/// Enable mouse capture and, on VT-capable Windows consoles, the matching
+/// ConPTY mouse-tracking modes.
+pub fn enable_mouse_capture() -> std::io::Result<()> {
+    crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+    sync_windows_vt_mouse_capture(true);
+    Ok(())
+}
+
+/// Disable the ConPTY mouse-tracking modes before restoring native mouse
+/// capture, mirroring [`enable_mouse_capture`].
+pub fn disable_mouse_capture() -> std::io::Result<()> {
+    sync_windows_vt_mouse_capture(false);
+    crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
+    Ok(())
+}
+
 /// Enable bracketed paste mode when the platform event reader parses it.
 ///
 /// Crossterm's Windows event source (`WindowsEventSource`) reads Win32
@@ -278,9 +351,9 @@ fn enable_keyboard_enhancement_to(
 ) -> std::io::Result<()> {
     use crossterm::event::PushKeyboardEnhancementFlags;
     request_tmux_extended_keys_to(writer, inside_tmux)?;
-    crossterm::execute!(
+    write_keyboard_enhancement_command(
         writer,
-        PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
+        PushKeyboardEnhancementFlags(keyboard_enhancement_flags()),
     )
 }
 
@@ -302,6 +375,12 @@ pub fn disable_keyboard_enhancement() {
 /// happen as one unit: termination waits for the pop instead of exiting with
 /// the entry still active.
 pub fn disable_keyboard_enhancement_if_owned() -> bool {
+    if cfg!(windows) {
+        // Adoption can record an ownership flag from an exec handoff, but
+        // Windows never armed the Kitty protocol. Consume the flag without
+        // writing pop bytes to stdout.
+        return disable_keyboard_enhancement_if_owned_to(&mut std::io::sink(), inside_tmux());
+    }
     disable_keyboard_enhancement_if_owned_to(&mut std::io::stdout(), inside_tmux())
 }
 
@@ -419,7 +498,19 @@ fn disable_keyboard_enhancement_to(
     if inside_tmux {
         writer.write_all(b"\x1b[>4;0m")?;
     }
-    crossterm::execute!(writer, crossterm::event::PopKeyboardEnhancementFlags)
+    write_keyboard_enhancement_command(writer, crossterm::event::PopKeyboardEnhancementFlags)
+}
+
+fn write_keyboard_enhancement_command(
+    writer: &mut impl std::io::Write,
+    command: impl crossterm::Command,
+) -> std::io::Result<()> {
+    let mut ansi = String::new();
+    command
+        .write_ansi(&mut ansi)
+        .map_err(|_| std::io::Error::other("keyboard command encoding failed"))?;
+    writer.write_all(ansi.as_bytes())?;
+    writer.flush()
 }
 
 fn request_tmux_extended_keys_to(
@@ -458,6 +549,7 @@ pub(crate) fn reapply_terminal_modes_to(
         keyboard_enhanced,
         focus_change,
         cfg!(windows),
+        mouse_capture && windows_vt_mouse_output_supported(),
     )
 }
 
@@ -467,6 +559,7 @@ fn reapply_terminal_modes_for_platform(
     keyboard_enhanced: bool,
     focus_change: bool,
     windows_console: bool,
+    windows_vt_mouse_supported: bool,
 ) -> std::io::Result<()> {
     use crossterm::QueueableCommand;
     use crossterm::event::{EnableBracketedPaste, EnableFocusChange, EnableMouseCapture};
@@ -487,9 +580,7 @@ fn reapply_terminal_modes_for_platform(
         // Crossterm toggles Win32 console mouse input on Windows, but ConPTY
         // hosts such as Windows Terminal / VS Code also need the VT tracking
         // modes reasserted so wheel events do not turn into Up/Down keys.
-        if windows_console {
-            writer.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h")?;
-        }
+        write_windows_vt_mouse_tracking(writer, true, windows_console, windows_vt_mouse_supported)?;
     }
     if !windows_console && keyboard_enhanced {
         reapply_keyboard_enhancement_to(writer, inside_tmux())?;
@@ -751,7 +842,8 @@ mod terminal_mode_tests {
     #[test]
     fn windows_reapply_never_emits_kitty_bracketed_paste_or_vt_focus_sequences() {
         let mut output = Vec::new();
-        super::reapply_terminal_modes_for_platform(&mut output, false, true, true, true).unwrap();
+        super::reapply_terminal_modes_for_platform(&mut output, false, true, true, true, true)
+            .unwrap();
         assert!(
             output.is_empty(),
             "Windows focus reapply without mouse capture must emit no VT input-mode sequences, got: {:?}",
@@ -761,8 +853,15 @@ mod terminal_mode_tests {
         #[cfg(not(windows))]
         {
             let mut mouse_output = Vec::new();
-            super::reapply_terminal_modes_for_platform(&mut mouse_output, true, true, true, true)
-                .unwrap();
+            super::reapply_terminal_modes_for_platform(
+                &mut mouse_output,
+                true,
+                true,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
             let text = String::from_utf8(mouse_output).unwrap();
             assert!(
                 !text.contains("\x1b[="),
@@ -785,6 +884,78 @@ mod terminal_mode_tests {
                 "Windows mouse capture still reasserts ConPTY VT mouse tracking: {text:?}"
             );
         }
+    }
+
+    fn vt_mouse_modes(sequence: &[u8]) -> Vec<&str> {
+        let text = std::str::from_utf8(sequence).expect("VT mouse sequence must be ASCII");
+        text.split("\x1b[?")
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                part.strip_suffix('h')
+                    .or_else(|| part.strip_suffix('l'))
+                    .expect("VT mouse mode must end with h or l")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn windows_vt_mouse_tracking_sequences_are_symmetric() {
+        let enable = vt_mouse_modes(super::WINDOWS_VT_MOUSE_ENABLE);
+        let mut disable = vt_mouse_modes(super::WINDOWS_VT_MOUSE_DISABLE);
+
+        assert_eq!(enable, ["1000", "1002", "1003", "1015", "1006"]);
+        disable.reverse();
+        assert_eq!(
+            disable, enable,
+            "disable must turn off the same VT mouse modes in reverse order"
+        );
+        assert!(super::WINDOWS_VT_MOUSE_ENABLE.ends_with(b"h"));
+        assert!(super::WINDOWS_VT_MOUSE_DISABLE.ends_with(b"l"));
+    }
+
+    #[test]
+    fn windows_vt_mouse_tracking_writes_nothing_outside_supported_console() {
+        for enabled in [false, true] {
+            for (windows_console, vt_supported) in [(false, false), (false, true), (true, false)] {
+                let mut output = Vec::new();
+                super::write_windows_vt_mouse_tracking(
+                    &mut output,
+                    enabled,
+                    windows_console,
+                    vt_supported,
+                )
+                .unwrap();
+                assert!(
+                    output.is_empty(),
+                    "raw VT mouse modes written for enabled={enabled} windows_console={windows_console} vt_supported={vt_supported}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_vt_mouse_tracking_writes_paired_sequences_on_supported_console() {
+        let mut enable = Vec::new();
+        super::write_windows_vt_mouse_tracking(&mut enable, true, true, true).unwrap();
+        assert_eq!(enable.as_slice(), super::WINDOWS_VT_MOUSE_ENABLE);
+
+        let mut disable = Vec::new();
+        super::write_windows_vt_mouse_tracking(&mut disable, false, true, true).unwrap();
+        assert_eq!(disable.as_slice(), super::WINDOWS_VT_MOUSE_DISABLE);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_public_keyboard_enhancement_enable_remains_false() {
+        let _guard = super::TERMINAL_OWNERSHIP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        reset_keyboard_enhancement_ownership_for_test();
+
+        assert!(!super::enable_keyboard_enhancement());
+        assert!(!kitty_keyboard_push_active().load(std::sync::atomic::Ordering::Acquire));
+
+        reset_keyboard_enhancement_ownership_for_test();
     }
 }
 

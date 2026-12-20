@@ -2495,7 +2495,7 @@ impl SessionPicker {
         let mouse_capture = perf_policy.enable_mouse_capture;
         super::enable_bracketed_paste()?;
         if mouse_capture {
-            crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+            super::enable_mouse_capture()?;
         }
 
         let mut no_sessions_found = false;
@@ -2591,7 +2591,7 @@ impl SessionPicker {
 
         let _ = super::disable_bracketed_paste();
         if mouse_capture {
-            let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
+            let _ = super::disable_mouse_capture();
         }
         if keyboard_enhanced {
             super::disable_keyboard_enhancement();

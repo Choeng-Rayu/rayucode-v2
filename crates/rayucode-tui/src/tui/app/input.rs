@@ -3627,6 +3627,19 @@ impl App {
         }
     }
 
+    /// Deadline for the trailing frame of a debounced resize burst, if one is
+    /// still owed. Used by the event loops so the final geometry is painted
+    /// without waiting for the next idle tick.
+    pub(super) fn pending_resize_redraw_deadline(&self) -> Option<Instant> {
+        if !self.resize_redraw_pending {
+            return None;
+        }
+        Some(match self.last_resize_redraw {
+            Some(last) => last + Self::RESIZE_REDRAW_MIN_INTERVAL,
+            None => Instant::now(),
+        })
+    }
+
     pub(super) fn update_copy_badge_key_event(&mut self, event: crossterm::event::KeyEvent) {
         if self.remote_login.is_some() {
             return;
@@ -4525,3 +4538,31 @@ mod terminal_control_sequence_tests;
 
 #[cfg(test)]
 mod ssh_loop_followup_tests;
+
+#[cfg(test)]
+mod pending_resize_deadline_tests {
+    use super::*;
+    use crate::tui::app::tests::create_test_app;
+
+    #[test]
+    fn pending_resize_deadline_tracks_debounced_redraw() {
+        let mut app = create_test_app();
+
+        assert_eq!(app.pending_resize_redraw_deadline(), None);
+        let last = Instant::now();
+        app.last_resize_redraw = Some(last);
+        assert!(!app.should_redraw_after_resize());
+        assert_eq!(
+            app.pending_resize_redraw_deadline(),
+            Some(last + App::RESIZE_REDRAW_MIN_INTERVAL)
+        );
+
+        app.last_resize_redraw = Some(Instant::now() - Duration::from_millis(40));
+        let deadline = app
+            .pending_resize_redraw_deadline()
+            .expect("pending resize must expose a deadline");
+        assert!(deadline <= Instant::now());
+        assert!(app.flush_pending_resize_redraw());
+        assert_eq!(app.pending_resize_redraw_deadline(), None);
+    }
+}

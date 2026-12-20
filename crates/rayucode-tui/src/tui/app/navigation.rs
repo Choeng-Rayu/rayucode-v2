@@ -1865,6 +1865,15 @@ impl App {
         }
     }
 
+    /// A user scroll supersedes a pending resize anchor, but if a frame has
+    /// already been laid out against the new geometry, adopt the resolved
+    /// position first so the scroll continues from where the reader sees the
+    /// transcript.
+    fn supersede_pending_resize_anchor(&mut self) {
+        self.reconcile_resize_anchor();
+        self.pending_resize_anchor = None;
+    }
+
     /// Scroll the chat transcript up by `amount` lines.
     ///
     /// Returns `true` if the stored scroll position actually changed. Callers
@@ -1872,8 +1881,7 @@ impl App {
     /// "phantom" scroll once the viewport is already pinned to the top.
     pub(super) fn scroll_up(&mut self, amount: usize) -> bool {
         self.clear_footer_activity_focus();
-        // A user scroll supersedes a pending resize anchor.
-        self.pending_resize_anchor = None;
+        self.supersede_pending_resize_anchor();
         // Leaving the collapsed terminal-clear screen: drop the trailing Ctrl+L
         // spacer so scrolling up reveals the transcript immediately instead of
         // first having to travel back through a viewport of blank rows.
@@ -1951,8 +1959,7 @@ impl App {
     /// `false`, so the mouse-wheel queue does not accumulate phantom scroll
     /// that would later have to be undone before scrolling up moves the view.
     pub(super) fn scroll_down(&mut self, amount: usize) -> bool {
-        // A user scroll supersedes a pending resize anchor.
-        self.pending_resize_anchor = None;
+        self.supersede_pending_resize_anchor();
         // Mirror `scroll_up`: while an older-history prepend is still settling,
         // the renderer is anchored to distance-from-bottom, so move the anchor
         // toward the bottom instead of a stale `scroll_offset`.
