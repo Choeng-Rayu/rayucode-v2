@@ -14,14 +14,40 @@ use rayucode_harness_api::{
     MessageVisibility, ModelRouteInfo, ServerFrame, SessionInfo, TextMatch,
 };
 
-pub(super) fn api_error_from_daemon_message(code: ErrorCode, message: String) -> ApiEvent {
+pub(super) fn api_error_from_daemon_message(
+    code: ErrorCode,
+    message: String,
+    retry_after_secs: Option<u64>,
+    notice: Option<Box<rayucode_harness_api::TurnNotice>>,
+) -> ApiEvent {
     let gov = rayucode_base::rayu::extract_model_access_error_from_text(&message);
+    let notice = notice
+        .or_else(|| rayucode_base::rayu::extract_turn_notice_from_text(&message).map(Box::new));
+    let retry_after_secs = retry_after_secs.or_else(|| {
+        notice
+            .as_deref()
+            .filter(|n| n.transient)
+            .and_then(|n| n.reset_seconds)
+    });
+    let detail_code = gov
+        .as_ref()
+        .map(|g| g.code.clone())
+        .or_else(|| notice.as_deref().and_then(|n| n.reason.clone()));
+    let model_code = gov
+        .as_ref()
+        .and_then(|g| g.model_code.clone())
+        .or_else(|| notice.as_deref().and_then(|n| n.model_code.clone()));
+    let request_url = gov
+        .and_then(|g| g.request_url)
+        .or_else(|| notice.as_deref().and_then(|n| n.action_url.clone()));
     ApiEvent::Error {
         code,
         message,
-        detail_code: gov.as_ref().map(|g| g.code.clone()),
-        model_code: gov.as_ref().and_then(|g| g.model_code.clone()),
-        request_url: gov.and_then(|g| g.request_url),
+        detail_code,
+        model_code,
+        request_url,
+        retry_after_secs,
+        notice,
     }
 }
 use rusqlite::{Connection, params};
@@ -193,6 +219,9 @@ pub struct BridgeState {
     observed_turn_active: bool,
     /// Deduplicate specific limit/cancel notices from the subsequent failure.
     turn_stop_reported: bool,
+    /// Structured notice captured from the most recent `turn_stopped` event so the
+    /// paired `error` frame carries the exact same authoritative `TurnNotice`.
+    pending_turn_notice: Option<Box<rayucode_harness_api::TurnNotice>>,
     activity_version: u64,
     pending_activity_snapshots: std::collections::HashMap<u64, u64>,
     /// Control requests also emit done, sometimes after their richer reply.
@@ -479,6 +508,8 @@ impl BridgeState {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             ))];
         }
@@ -503,6 +534,8 @@ impl BridgeState {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             ))];
         }
@@ -1020,9 +1053,17 @@ impl BridgeState {
             "list_sessions" => {
                 let list_started = std::time::Instant::now();
                 let include_external = request["include_external"].as_bool().unwrap_or(false);
-                let sources: Option<Vec<String>> = request
-                    .get("sources")
-                    .and_then(|value| serde_json::from_value(value.clone()).ok());
+                let sources: Option<Vec<String>> = request.get("sources").and_then(|value| {
+                    match serde_json::from_value(value.clone()) {
+                        Ok(parsed) => Some(parsed),
+                        Err(err) => {
+                            rayucode_base::logging::debug(&format!(
+                                "list_sessions invalid sources filter ignored: {err}"
+                            ));
+                            None
+                        }
+                    }
+                });
                 // Opt-in sources (Antigravity) are only *discovered* when named,
                 // so older clients never receive an external row they cannot
                 // label or open. Already-imported sessions are ordinary Rayu
@@ -1302,6 +1343,16 @@ impl BridgeState {
                         "invalid auth provider identifier",
                     );
                 }
+                if !rayucode_base::rayu::other_providers_enabled()
+                    && !provider.eq_ignore_ascii_case("all")
+                    && Self::credential_binding(provider).is_none()
+                {
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "Only Rayu authentication and RAYU_API_KEY are supported. Third-party providers are disabled.",
+                    );
+                }
                 let id = self.legacy_id();
                 self.pending_simple.push((id, api_id, SimpleKind::Ok));
                 let mut legacy = json!({
@@ -1311,14 +1362,27 @@ impl BridgeState {
                 vec![Outbound::Legacy(legacy)]
             }
             "invalidate_usage" => {
-                let legacy_type = match request["provider"].as_str().unwrap_or("") {
+                let raw_provider = request["provider"].as_str().unwrap_or("");
+                if Self::credential_binding(raw_provider)
+                    .is_some_and(|(canonical, _, _)| canonical == "rayu")
+                {
+                    return vec![Outbound::Reply(ServerFrame::reply(api_id, ApiEvent::Ok))];
+                }
+                if !rayucode_base::rayu::other_providers_enabled() {
+                    return Self::error_reply(
+                        api_id,
+                        ErrorCode::InvalidRequest,
+                        "Only Rayu is supported; third-party usage providers are disabled.",
+                    );
+                }
+                let legacy_type = match raw_provider {
                     "claude" | "anthropic" => "invalidate_anthropic_usage",
                     "openai" => "invalidate_openai_usage",
                     _ => {
                         return Self::error_reply(
                             api_id,
                             ErrorCode::InvalidRequest,
-                            "unsupported usage provider; supported: claude, openai",
+                            "unsupported usage provider; supported: claude, openai, rayu",
                         );
                     }
                 };
@@ -1342,12 +1406,20 @@ impl BridgeState {
                 let provider = request["provider"].as_str().unwrap_or("");
                 let Some((provider, env_keys, file_name)) = Self::credential_binding(provider)
                 else {
+                    let message = if !rayucode_base::rayu::other_providers_enabled() {
+                        rayucode_base::rayu::other_providers_disabled_message()
+                    } else {
+                        "unsupported API-key provider; supported: claude-api, openai-api, openrouter, cursor, gemini, rayu"
+                    };
+                    return Self::error_reply(api_id, ErrorCode::InvalidRequest, message);
+                };
+                if provider != "rayu" && !rayucode_base::rayu::other_providers_enabled() {
                     return Self::error_reply(
                         api_id,
                         ErrorCode::InvalidRequest,
-                        "unsupported API-key provider; supported: claude-api, openai-api, openrouter, cursor, gemini, rayu",
+                        rayucode_base::rayu::other_providers_disabled_message(),
                     );
-                };
+                }
                 let configured = req == "set_api_key";
                 let key = request["api_key"].as_str().unwrap_or("");
                 if configured
@@ -1367,7 +1439,13 @@ impl BridgeState {
                     return Self::error_reply(api_id, ErrorCode::Internal, &message);
                 }
                 if provider == "rayu" {
-                    rayucode_base::rayu::sync_after_api_key_file_update(configured);
+                    let effective_product = self
+                        .client_product
+                        .unwrap_or_else(rayucode_base::product::Product::current);
+                    rayucode_base::rayu::sync_after_api_key_file_update_for(
+                        effective_product,
+                        configured,
+                    );
                 }
                 let id = self.legacy_id();
                 self.pending_simple.push((
@@ -1656,6 +1734,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     ))];
                 }
@@ -1678,6 +1758,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     ))];
                 }
@@ -1933,6 +2015,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     ))];
                 }
@@ -1974,6 +2058,8 @@ impl BridgeState {
                     detail_code: None,
                     model_code: None,
                     request_url: None,
+                    retry_after_secs: None,
+                    notice: None,
                 },
             ))],
         }
@@ -2368,6 +2454,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 )];
             };
@@ -2446,8 +2534,10 @@ impl BridgeState {
                             &message,
                             ErrorCode::Internal,
                         );
+                        let retry_after_secs = event["retry_after_secs"].as_u64();
+                        let notice = self.pending_turn_notice.take();
                         let mut err_frames = vec![ServerFrame::event(
-                            api_error_from_daemon_message(code, message),
+                            api_error_from_daemon_message(code, message, retry_after_secs, notice),
                         )];
                         self.stamp_stream_frames(&mut err_frames, active_turn_id.as_deref());
                         return err_frames;
@@ -2465,9 +2555,10 @@ impl BridgeState {
                     let message = event["message"].as_str().unwrap_or("").to_string();
                     let code =
                         crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal);
+                    let retry_after_secs = event["retry_after_secs"].as_u64();
                     return vec![ServerFrame::reply(
                         api_id,
-                        api_error_from_daemon_message(code, message),
+                        api_error_from_daemon_message(code, message, retry_after_secs, None),
                     )];
                 }
                 if self.pending_control_done_ids.contains(&id)
@@ -2550,6 +2641,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 )];
             };
@@ -2622,6 +2715,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -3067,6 +3162,8 @@ impl BridgeState {
                                     detail_code: None,
                                     model_code: None,
                                     request_url: None,
+                                    retry_after_secs: None,
+                                    notice: None,
                                 },
                             )],
                             None => vec![],
@@ -3112,6 +3209,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -3134,6 +3233,8 @@ impl BridgeState {
                         detail_code: None,
                         model_code: None,
                         request_url: None,
+                        retry_after_secs: None,
+                        notice: None,
                     },
                 };
                 vec![ServerFrame::reply(api_id, reply)]
@@ -3246,6 +3347,7 @@ impl BridgeState {
                     self.session_id = None;
                     self.turn_fence.reset_for_session("");
                     self.turn_stop_reported = false;
+                    self.pending_turn_notice = None;
                     self.observed_turn_active = false;
                     self.text_message_id = None;
                     self.text_attempt.clear();
@@ -3262,6 +3364,7 @@ impl BridgeState {
                 if completed_message || completed_idle_interrupt || observed_done {
                     self.observed_turn_active = false;
                     self.turn_stop_reported = false;
+                    self.pending_turn_notice = None;
                     self.activity_version += 1;
                     self.pending_message_id = None;
                     // Any other retained soft interrupts were queued into the
@@ -3284,27 +3387,47 @@ impl BridgeState {
                 }
                 self.turn_stop_reported = true;
                 self.observed_turn_active = true;
+                let message = event["message"]
+                    .as_str()
+                    .unwrap_or("The turn stopped unexpectedly.")
+                    .to_string();
                 let reason = if kind == "provider_guardrail" {
                     rayucode_harness_api::TurnStopReason::ProviderGuardrail
                 } else {
                     serde_json::from_value(event["reason"].clone())
                         .unwrap_or(rayucode_harness_api::TurnStopReason::Unknown)
                 };
+                let notice = event
+                    .get("notice")
+                    .and_then(|value| {
+                        serde_json::from_value::<rayucode_harness_api::TurnNotice>(value.clone())
+                            .ok()
+                    })
+                    .or_else(|| rayucode_base::rayu::extract_turn_notice_from_text(&message))
+                    .map(Box::new);
+                let reason = if reason == rayucode_harness_api::TurnStopReason::Failure
+                    && notice.as_deref().is_some_and(|n| {
+                        n.severity == rayucode_harness_api::TurnNoticeSeverity::Limit
+                    }) {
+                    rayucode_harness_api::TurnStopReason::LimitReached
+                } else {
+                    reason
+                };
+                self.pending_turn_notice = notice.clone();
                 vec![ServerFrame::event(ApiEvent::TurnStopped {
                     session_id: session(self),
                     reason,
-                    message: event["message"]
-                        .as_str()
-                        .unwrap_or("The turn stopped unexpectedly.")
-                        .to_string(),
+                    message,
                     provider_stop_reason: event["provider_stop_reason"]
                         .as_str()
                         .or_else(|| event["stop_reason"].as_str())
                         .map(str::to_string),
+                    notice,
                 })]
             }
             "interrupted" => {
                 self.activity_version += 1;
+                self.pending_turn_notice = None;
                 let mut frames = vec![];
                 // Older runtimes may only emit Interrupted. An idle cancel is
                 // not an abnormal turn, and a late notice after Done is not a
@@ -3318,6 +3441,7 @@ impl BridgeState {
                         reason: rayucode_harness_api::TurnStopReason::Interrupted,
                         message: "The turn was interrupted by a cancellation request.".into(),
                         provider_stop_reason: None,
+                        notice: None,
                     }));
                 }
                 frames.push(ServerFrame::event(ApiEvent::SessionStatus {
@@ -3707,6 +3831,8 @@ impl BridgeState {
                             ErrorCode::InvalidRequest,
                         ),
                         error.to_string(),
+                        None,
+                        None,
                     );
                     return match reply_to {
                         Some(api_id) => vec![ServerFrame::reply(api_id, frame)],
@@ -3785,6 +3911,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     )],
                     None => std::iter::once(ServerFrame::reply(api_id, ApiEvent::Ok))
@@ -3814,6 +3942,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     )];
                 }
@@ -4037,6 +4167,8 @@ impl BridgeState {
                             detail_code: None,
                             model_code: None,
                             request_url: None,
+                            retry_after_secs: None,
+                            notice: None,
                         },
                     )];
                 }
@@ -4071,9 +4203,17 @@ impl BridgeState {
                         .position(|(legacy_id, _, _)| *legacy_id == id)
                         .map(|index| self.pending_simple.remove(index).1)
                 });
+                let retry_after_secs = event["retry_after_secs"].as_u64();
+                let notice = if reply_to.is_none() {
+                    self.pending_turn_notice.take()
+                } else {
+                    None
+                };
                 let frame_event = api_error_from_daemon_message(
                     crate::capabilities::classify_daemon_error(&message, ErrorCode::Internal),
                     message,
+                    retry_after_secs,
+                    notice,
                 );
                 let mut frames = vec![match reply_to {
                     Some(api_id) => ServerFrame::reply(api_id, frame_event),
@@ -4888,6 +5028,8 @@ impl BridgeState {
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
         ))]
     }
@@ -4979,217 +5121,9 @@ impl BridgeState {
     }
 }
 
-fn merge_session_infos_with_external(
-    native_sessions: Vec<SessionInfo>,
-    external_sessions: &[rayucode_base::import::discovery::ExternalSessionSummary],
-    sources: Option<&[String]>,
-    limit: Option<usize>,
-) -> Vec<SessionInfo> {
-    use rayucode_base::import::discovery::{
-        NativeSessionRecord, merge_with_native_sessions, source_matches_filter,
-    };
-
-    let native_records: Vec<NativeSessionRecord> = native_sessions
-        .iter()
-        .map(|session| NativeSessionRecord {
-            session_id: session.session_id.clone(),
-            working_dir: session.working_dir.clone(),
-            title: session.title.clone(),
-            saved: session.saved,
-            updated_at_ms: session.updated_at_ms,
-            transcript_bytes: session.transcript_bytes,
-        })
-        .collect();
-
-    let merged_records = merge_with_native_sessions(&native_records, external_sessions);
-    let mut out = Vec::with_capacity(merged_records.len());
-
-    for record in merged_records {
-        if !source_matches_filter(&record.source, sources) {
-            continue;
-        }
-        let info = if let Some(idx) = record.native_index {
-            let mut base = native_sessions[idx].clone();
-            base.source = Some(record.source);
-            base.external_session_id = record.external_session_id;
-            base.external_path = record.external_path;
-            base.external_project_name = record.external_project_name;
-            base.imported = record.imported;
-            base.sync_stale = record.sync_stale;
-            if base.working_dir.is_none() {
-                base.working_dir = record.working_dir;
-            }
-            if base.title.is_none() {
-                base.title = record.title;
-            }
-            base
-        } else {
-            SessionInfo {
-                user_connected: false,
-                active_products: Vec::new(),
-                edit_stats: None,
-                session_id: record.session_id,
-                parent_session_id: None,
-                agent_label: None,
-                swarm_status: None,
-                working_dir: record.working_dir,
-                title: record.title,
-                status: "idle".to_string(),
-                transcript_bytes: record.transcript_bytes,
-                saved: false,
-                save_label: None,
-                updated_at_ms: record.updated_at_ms,
-                last_active_at_ms: record.updated_at_ms,
-                archived: false,
-                archived_at_ms: None,
-                source: Some(record.source),
-                external_session_id: record.external_session_id,
-                external_path: record.external_path,
-                external_project_name: record.external_project_name,
-                imported: false,
-                sync_stale: false,
-            }
-        };
-        out.push(info);
-    }
-
-    out.sort_by(|a, b| {
-        b.saved
-            .cmp(&a.saved)
-            .then_with(|| {
-                b.updated_at_ms
-                    .unwrap_or(0)
-                    .cmp(&a.updated_at_ms.unwrap_or(0))
-            })
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-
-    if let Some(limit) = limit {
-        // Apply per-source-group budgets so heavy native Rayu histories never
-        // crowd out Codex, Claude Code, Antigravity, Cursor, OpenCode, or Pi
-        // sessions from the unified listing. When a caller explicitly filters
-        // out native `rayu`, each requested external source gets the full `limit`.
-        let include_native_rayu =
-            sources.is_none_or(|filter| source_matches_filter("rayu", Some(filter)));
-        let external_bucket_limit = if include_native_rayu {
-            limit.min(100)
-        } else {
-            limit
-        };
-        let mut kept_by_bucket: BTreeMap<&'static str, usize> = BTreeMap::new();
-        out.retain(|session| {
-            if session.saved || session.user_connected {
-                return true;
-            }
-            let bucket = match session.source.as_deref().unwrap_or("rayu") {
-                "claude_code" | "claude_desktop" => "claude",
-                "codex" | "codex_desktop" => "codex",
-                "cursor" => "cursor",
-                "opencode" => "opencode",
-                "pi" => "pi",
-                "antigravity" => "antigravity",
-                _ => "rayu",
-            };
-            let cap = if bucket == "rayu" {
-                limit
-            } else {
-                external_bucket_limit
-            };
-            let count = kept_by_bucket.entry(bucket).or_insert(0);
-            if *count < cap {
-                *count += 1;
-                true
-            } else {
-                false
-            }
-        });
-    }
-
-    out
-}
-
-fn external_summary_to_session_info(
-    summary: &rayucode_base::import::discovery::ExternalSessionSummary,
-) -> SessionInfo {
-    let imported_exists =
-        BridgeState::session_record_path(&summary.imported_session_id).is_some_and(|p| p.is_file());
-    let local_updated_ms = if imported_exists {
-        BridgeState::session_modified_ms(&summary.imported_session_id).map(|ms| ms as i64)
-    } else {
-        None
-    };
-    let sync_stale = local_updated_ms.is_some_and(|local_ms| summary.updated_at_ms > local_ms);
-    let session_id = if imported_exists {
-        summary.imported_session_id.clone()
-    } else {
-        format!("{}:{}", summary.source, summary.external_session_id)
-    };
-    SessionInfo {
-        user_connected: false,
-        active_products: Vec::new(),
-        edit_stats: None,
-        session_id,
-        parent_session_id: None,
-        agent_label: None,
-        swarm_status: None,
-        working_dir: summary.working_dir.clone(),
-        title: Some(summary.title.clone()),
-        status: "idle".to_string(),
-        transcript_bytes: summary.transcript_bytes,
-        saved: false,
-        save_label: None,
-        updated_at_ms: local_updated_ms.or(Some(summary.updated_at_ms)),
-        last_active_at_ms: local_updated_ms.or(Some(summary.updated_at_ms)),
-        archived: false,
-        archived_at_ms: None,
-        source: Some(summary.source.clone()),
-        external_session_id: Some(summary.external_session_id.clone()),
-        external_path: Some(summary.external_path.clone()),
-        external_project_name: summary.external_project_name.clone(),
-        imported: imported_exists,
-        sync_stale,
-    }
-}
-
-/// Handle `ApiRequest::ListExternalProjects` locally (safe to run via `spawn_blocking`).
-pub fn list_external_projects_reply(api_id: u64, request: &Value) -> ServerFrame {
-    let source = request
-        .get("source")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    // Opt-in sources (Antigravity) are only listed when the client names them.
-    let requested = source.map(|s| vec![s.to_string()]);
-    let sources = rayucode_base::import::discovery::api_default_source_filter(requested.as_deref());
-
-    let projects = rayucode_base::import::discovery::list_external_projects_for_sources(
-        rayucode_base::import::discovery::DEFAULT_EXTERNAL_SCAN_LIMIT,
-        Some(&sources),
-    )
-    .into_iter()
-    .map(|project| {
-        let project_key = project
-            .working_dir
-            .as_deref()
-            .unwrap_or(project.project_name.as_str());
-        ExternalProjectInfo {
-            id: format!("{}:{project_key}", project.source),
-            source: project.source,
-            name: project.project_name,
-            working_dir: project.working_dir,
-            session_count: project.session_count,
-            updated_at_ms: project.latest_updated_at_ms,
-            sessions: project
-                .sessions
-                .iter()
-                .map(external_summary_to_session_info)
-                .collect(),
-        }
-    })
-    .collect();
-
-    ServerFrame::reply(api_id, ApiEvent::ExternalProjects { projects })
-}
+mod external_sessions;
+pub use external_sessions::list_external_projects_reply;
+use external_sessions::merge_session_infos_with_external;
 
 /// Handle `ApiRequest::ImportExternalSessions` locally (safe to run via `spawn_blocking`).
 pub fn import_external_sessions_reply(api_id: u64, request: &Value) -> ServerFrame {
@@ -5207,6 +5141,8 @@ pub fn import_external_sessions_reply(api_id: u64, request: &Value) -> ServerFra
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
         );
     };

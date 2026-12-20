@@ -1,159 +1,100 @@
-# Product 4: RayuCode Web Developer Guide (Next.js + React)
+# Product 4: RayuCode Web Developer Guide (`Choeng-Rayu/rayu-web`)
 
-RayuCode Web (`../rayucode-web`) is the browser-based AI coding agent workspace built with **Next.js (App Router) + React + Tailwind CSS**. It reuses the exact same React UI components, state reducer, sanitized Markdown/code renderer, diff viewer, and Harness `v1.12` protocol as the VS Code extension via **`@rayu-dev/rayucode-ui`** and **`@rayu-dev/rayucode-sdk`**.
+`Choeng-Rayu/rayu-web` (sibling checkout `../rayu-web`, private repository serving the public site at [`https://rayucode.com`](https://rayucode.com)) is a **Next.js App Router + NextAuth** application. It hosts RayuCode's marketing site, installers, public documentation portal, user account dashboard, billing/credits (Stripe and Bakong KHQR), OAuth device-handoff pages, and internal admin console.
 
-> **Boundary vs. `../rayu-web`:** Keep `../rayu-web` focused on the public site, billing/credits (Stripe & KHQR), API key portal, and admin console (as documented in `../rayu-web/PRODUCT.md`), while **RayuCode Web** (`../rayucode-web`) runs the interactive coding agent workspace and shares `DESIGN.md` brand tokens (`#00d992` primary on `#101010` dark canvas, plus WCAG-AA light mode).
+> **Important Distinction:** `rayu-web` does **not** import `@rayu-dev/rayucode-ui` or `@rayu-dev/rayucode-sdk`, and does **not** open a local `rayu-api.sock` bridge. All live account, billing, and inference operations go through `rayu-backend` (`RAYU_API_URL`) and `rayu-gateway-rust` (`RAYU_GATEWAY_URL`).
 
 ---
 
-## Architecture: Next.js + Shared UI + Harness WebSocket Bridge
+## Tech Stack & Directory Layout (`../rayu-web`)
+
+| Area | Stack / Implementation | Location in `rayu-web` |
+|---|---|---|
+| **Framework & Auth** | Next.js (`^16.4.5`, App Router, `output: 'standalone'`), React 19, NextAuth v5, Tailwind CSS v3 | `app/`, `lib/` |
+| **Marketing & Pricing** | Home (`/`), Plans (`/plans`), Models (`/models`), Download (`/download`), Changelog (`/changelog`) | `app/(main)/_home/`, `app/(main)/plans/`, `app/(main)/models/`, `app/(main)/changelog/` |
+| **OAuth Handoff Routes** | Loopback browser sign-in redirects for CLI/Desktop (`/cli-login`), VS Code (`/vscode-login`), and Studio (`/studio-login`) | `app/(main)/cli-login/`, `app/(main)/vscode-login/`, `app/(main)/studio-login/` |
+| **Account Dashboard & Billing** | Usage charts, API keys (`/dashboard/api-keys`), connected product sessions (`/dashboard/apps`), Stripe & KHQR top-ups | `app/(main)/dashboard/`, `app/(main)/billing/`, `app/(main)/credits/` |
+| **Public Installers** | `/install`, `/install.sh`, `/install.ps1` (from `rayucode-v2/scripts/`); `/desktop`, `/install-desktop.sh`, `/install-desktop.ps1` (from `rayucode-app/scripts/`) | `app/install/`, `app/desktop/`, `public/install*.{sh,ps1}` |
+| **Public Documentation** | Static SSG Markdown docs synced from `Rayu-Code/RayuCode-Docs` + SupportBot retrieval corpus | `app/(main)/docs/`, `public/docs/`, `lib/supportBot/` |
+| **Admin Console** | Staff-only provider, model catalog, plan, promo, and audit management | `app/admin/` |
+
+---
+
+## Visual Design System (`../rayu-web/DESIGN.md`)
+
+Unlike the older dark-only prototype specs, `rayu-web` ships a **warm-paper light default** (`<html data-theme="light">`) with an automatic/toggleable dark mode (`app/layout.tsx`, `app/InlineScript.tsx`):
+
+| Token | Light Default | Dark Mode | Role |
+|---|---|---|---|
+| `primary` | `#0f7b4f` | `#3dbd84` | Brand green accent, CTAs, savings/price highlights |
+| `canvas` | `#f7f7f4` | `#11110e` | Page background |
+| `surface` | `#ffffff` | `#1b1b17` | Cards and elevated containers |
+| `ink` | `#26251e` | `#eceae3` | Primary headings and foreground text |
+| `body` | `#5a5852` | `#b4b0a5` | Body copy |
+| `hairline` | `#e6e5e0` | `#2a2924` | 1px structural borders |
+
+Typography loads `Space Grotesk` (display), `Inter` (sans), `JetBrains Mono` (code/labels), and `Instrument Serif` (italic headline accents).
+
+---
+
+## Public Documentation Sync Pipeline (Option A)
+
+End-user documentation lives in the public repository **[`Rayu-Code/RayuCode-Docs`](https://github.com/Rayu-Code/RayuCode-Docs)** and is synced into `rayu-web/public/docs/` at build/CI time:
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│ Browser (Next.js Client Components, Zero Node Builtins)  │
-│                                                          │
-│ • packages/ui: @rayu-dev/rayucode-ui                     │
-│   <RayucodeWorkspace adapter={wsAdapter} />              │
-│   themes/web.css + rayucodeTailwindPreset                │
-│ • @rayu-dev/rayucode-sdk/browser (types + rayuCredits)   │
-│ • createWebSocketAdapter({ socket })                     │
-└───────────────────────────┬──────────────────────────────┘
-                            │ wss:// / ws:// /api/harness/ws
-                            │ (JSON Protocol v1.12 + Origin & Token Auth)
-┌───────────────────────────▼──────────────────────────────┐
-│ Server Bridge (Node / Next.js Custom WS Server)          │
-│                                                          │
-│ • Verifies Origin header + bearer session token          │
-│ • Imports `@rayu-dev/rayucode-sdk` (Node)                │
-│ • Proxies JSON frames <-> NDJSON unix socket             │
-│   (~/.rayu/rayu-api.sock -> rayucode-harness-api-bridge) │
-└──────────────────────────────────────────────────────────┘
+Rayu-Code/RayuCode-Docs (public GitHub repo: flat 01..33-*.md + README.md)
+  │
+  ├── CI (.github/workflows/docs-sync.yml: cron, repository_dispatch 'docs-updated', workflow_dispatch)
+  │     └── scripts/sync-public-docs.mjs (or SYNC_LOCAL_DOCS=1 from ../RayuCode-Docs)
+  │           ├── Copies *.md into public/docs/ (verifies line-1 `# H1`, zero YAML frontmatter, required slugs)
+  │           ├── Syncs CHANGELOG.md from Choeng-Rayu/rayucode-v2 (or RayuCode-Docs)
+  │           └── Runs scripts/build-search-index.mjs -> public/docs/search-index.json
+  │
+  └── Next.js Build / SSG (next build --webpack)
+        ├── prebuild -> scripts/copy-docs.js -> build-search-index.mjs
+        ├── app/(main)/docs/getDocs.ts + docsNav.ts + [slug]/page.tsx (generateStaticParams, dynamicParams = false)
+        ├── app/(main)/docs/DocsRenderer.tsx (react-markdown + remark-gfm)
+        └── lib/supportBot/docs.ts (/api/support-chat corpus)
 ```
+
+### Preserved Contracts in `rayu-web` Docs
+
+- **Flat numbered filenames without YAML frontmatter:** Every guide starts with `# Title` on line 1; `getDocs.ts`, `DocsRenderer.tsx`, `build-search-index.mjs`, and `supportBot/docs.ts` rely on this convention.
+- **Test-coupled slugs and headings:** `01-installation`, `02-quickstart`, `04-models`, `15-api-keys`, `17-vscode-extension`, `19-credits-and-limits`, `20-how-token-credit-charge`, and `21-policies` (including all `LOCAL_PAYMENT_TERMS_*` legal sections) are asserted by `rayu-web`'s Vitest/Jest suites.
+- **Canonical URLs referenced by the Rust engine (`crates/rayucode-base/src/rayu/urls.rs`):**
+  - `{web}/cli-login?port=&state=[&client=]`
+  - `{web}/dashboard`
+  - `{web}/dashboard/api-keys`
+  - `{web}/dashboard/apps`
+  - `{web}/plans`
+  - `{web}/install`, `{web}/install.sh`, `{web}/install.ps1`
+  - `{web}/desktop`, `{web}/install-desktop.sh`, `{web}/install-desktop.ps1`
+  - `{web}/docs` (and `/docs/06-cli-reference` for CLI reference)
 
 ---
 
-## Wiring a Next.js App Router Project (`../rayucode-web`)
+## Hosted Backend & Gateway Integration
 
-### 1. Package Dependencies (`package.json`)
-Link directly to `rayucode-v2` during local development:
-
-```json
-{
-  "dependencies": {
-    "@rayu-dev/rayucode-sdk": "file:../rayucode-v2/sdk/typescript",
-    "@rayu-dev/rayucode-ui": "file:../rayucode-v2/packages/ui",
-    "next": "^16.0.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
-  }
-}
-```
-
-### 2. Next.js Config (`next.config.ts`)
-
-```ts
-import type { NextConfig } from "next";
-
-const nextConfig: NextConfig = {
-  transpilePackages: ["@rayu-dev/rayucode-ui"],
-};
-
-export default nextConfig;
-```
-
-### 3. Tailwind Config (`tailwind.config.ts`) & Global CSS (`app/globals.css`)
-
-```ts
-import type { Config } from "tailwindcss";
-import { rayucodeTailwindPreset } from "@rayu-dev/rayucode-ui/tailwind-preset";
-
-const config: Config = {
-  presets: [rayucodeTailwindPreset],
-  content: [
-    "./app/**/*.{ts,tsx}",
-    "./components/**/*.{ts,tsx}",
-    "../rayucode-v2/packages/ui/src/**/*.{ts,tsx}",
-  ],
-};
-
-export default config;
-```
-
-In `app/globals.css` (and include `<meta name="color-scheme" content="light dark" />` in `app/layout.tsx` to avoid theme flash):
-
-```css
-@import "@rayu-dev/rayucode-ui/styles/tokens.css";
-@import "@rayu-dev/rayucode-ui/styles/themes/web.css";
-@import "@rayu-dev/rayucode-ui/styles/components.css";
-
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-```
-
-### 4. Client Workspace Component (`components/WebAgentWorkspace.tsx`)
-
-```tsx
-"use client";
-
-import { useEffect, useState } from "react";
-import {
-  createWebSocketAdapter,
-  RayucodeWorkspace,
-  type RayucodePlatformAdapter,
-} from "@rayu-dev/rayucode-ui";
-
-export function WebAgentWorkspace({
-  wsUrl,
-  sessionId,
-}: {
-  wsUrl: string;
-  sessionId?: string | null;
-}) {
-  const [adapter, setAdapter] = useState<RayucodePlatformAdapter | null>(null);
-
-  useEffect(() => {
-    const socket = new WebSocket(wsUrl);
-    const { adapter: nextAdapter, dispose } = createWebSocketAdapter({ socket });
-    const onOpen = () => setAdapter(nextAdapter);
-    socket.addEventListener("open", onOpen);
-    return () => {
-      socket.removeEventListener("open", onOpen);
-      dispose();
-      socket.close();
-    };
-  }, [wsUrl]);
-
-  if (!adapter) {
-    return <div className="p-4 text-rc-muted">Connecting to RayuCode daemon...</div>;
-  }
-
-  return <RayucodeWorkspace adapter={adapter} initialSessionId={sessionId} />;
-}
-```
-
-### 5. Recommended Next.js Routes
-- `/` — Session launcher & workspace overview
-- `/s/[sessionId]` — Active coding agent view (`<WebAgentWorkspace sessionId={params.sessionId} />`)
-- `/settings` — Reuses `SettingsPanel` from `@rayu-dev/rayucode-ui`
+`rayu-web` reads `RAYU_API_URL` (`https://api.rayucode.com/api`) and `RAYU_GATEWAY_URL` (`https://gateway.rayucode.com`) server-side via `lib/config.ts`:
+- Never connects directly to upstream LLM providers or stores provider API keys.
+- `lib/cachePolicy.js` and `proxy.ts` serve `/docs` and `/docs/:path*` as Tier 1 public cacheable routes (`auth()`, `cookies()`, and `searchParams` are forbidden there).
 
 ---
 
-## Security Requirements for the WebSocket Bridge
-
-Browsers do not respect Unix file permissions (`0600`) when opening `ws://localhost` connections. Any WebSocket bridge fronting `rayucode-harness-api-bridge` MUST:
-1. Bind to `127.0.0.1` by default for local dev (or sit behind authenticated TLS in cloud deployments).
-2. Validate both the HTTP `Origin` header and a per-session bearer/query token during the WebSocket upgrade handshake before opening `net.connect(apiSocketPath())`.
-3. Never expose raw `~/.rayu/` auth files or `RAYU_API_KEY` values to client browser bundles.
-
----
-
-## Testing Web + Shared UI Integration
+## Local Development & Verification (`../rayu-web`)
 
 ```bash
-# Ensure local daemon + bridge are up:
-rayu api-bridge
+cd /home/rayu/rayu/rayu-web
 
-# Verify shared packages in rayucode-v2:
-cd /home/rayu/rayu/rayucode-v2 && npm run check:ts
+# Sync local docs from sibling ../RayuCode-Docs (when testing doc updates)
+SYNC_LOCAL_DOCS=1 node scripts/sync-public-docs.mjs
+
+# Verify installer script parity with rayucode-v2 & rayucode-app
+bash scripts/check-installer-sync.sh
+
+# Run tests, lint, typecheck, and production build
+npm test
+npm run lint
+npm run typecheck
+npm run build
 ```

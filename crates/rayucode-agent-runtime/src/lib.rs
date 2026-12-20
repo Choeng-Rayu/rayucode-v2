@@ -238,6 +238,7 @@ impl Default for InterruptSignal {
 pub struct StreamError {
     pub message: String,
     pub retry_after_secs: Option<u64>,
+    pub notice: Option<Box<rayucode_message_types::TurnNotice>>,
 }
 
 impl StreamError {
@@ -245,6 +246,19 @@ impl StreamError {
         Self {
             message,
             retry_after_secs,
+            notice: None,
+        }
+    }
+
+    pub fn with_notice(
+        message: String,
+        retry_after_secs: Option<u64>,
+        notice: Option<Box<rayucode_message_types::TurnNotice>>,
+    ) -> Self {
+        Self {
+            message,
+            retry_after_secs,
+            notice,
         }
     }
 }

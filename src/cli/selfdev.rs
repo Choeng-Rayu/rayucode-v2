@@ -12,7 +12,7 @@ use super::provider_init::ProviderChoice;
 pub use rayucode_selfdev_types::CLIENT_SELFDEV_ENV;
 pub use rayucode_selfdev_types::client_selfdev_requested;
 
-const RAYU_REPO_URL: &str = "https://github.com/Choeng-Rayu/rayucode.git";
+const RAYU_REPO_URL: &str = "https://github.com/Choeng-Rayu/rayucode-v2.git";
 
 fn selfdev_clone_dir() -> Result<PathBuf> {
     Ok(crate::storage::rayu_dir()?.join("source").join("rayu"))

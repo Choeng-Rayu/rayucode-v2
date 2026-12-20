@@ -178,6 +178,7 @@ jobs:
     timeout-minutes: 90
     env:
       RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+      RUSTUP_TOOLCHAIN: stable
     strategy:
       fail-fast: false
       matrix:
@@ -219,6 +220,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: rust-src
 
       - name: Setup sccache
         if: matrix.compat_container != true
@@ -228,9 +230,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: matrix.compat_container != true
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.target }}-stablepin
           cache-all-crates: "true"
-          cache-on-failure: "true"
+          cache-on-failure: "false"
 
       - name: Cache Linux compat Docker Cargo registry & rustup
         if: matrix.compat_container == true
@@ -275,6 +277,10 @@ jobs:
             cargo build --locked --release --target "${{ matrix.target }}" \
               -p rayucode --bin rayu --features linux-compat-vendored-openssl
           else
+            if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+              # Bound parallel rustc/LTO peak RAM on hosted Intel macOS runners.
+              export CARGO_BUILD_JOBS=4
+            fi
             cargo build --locked --release --target "${{ matrix.target }}" \
               -p rayucode --bin rayu
           fi
@@ -338,6 +344,7 @@ jobs:
     timeout-minutes: 90
     env:
       RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+      RUSTUP_TOOLCHAIN: stable
     strategy:
       fail-fast: false
       matrix:
@@ -722,6 +729,7 @@ jobs:
       contents: write
     env:
       RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+      RUSTUP_TOOLCHAIN: stable
       PREV_TAG: ${{ needs.prepare-release.outputs.prev_tag }}
       TAG_SHA: ${{ needs.prepare-release.outputs.tag_sha }}
       CREATE_TAG: ${{ needs.prepare-release.outputs.create_tag }}
@@ -885,6 +893,7 @@ jobs:
     timeout-minutes: 15
     env:
       RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - name: Verify anonymous public access, checksums, and Linux installer
         shell: bash
@@ -947,6 +956,7 @@ jobs:
     timeout-minutes: 5
     env:
       RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+      RUSTUP_TOOLCHAIN: stable
       DISPATCH_TOKEN: ${{ secrets.RAYUCODE_APP_DISPATCH_TOKEN }}
     steps:
       - name: Trigger repository_dispatch in Choeng-Rayu/rayucode-app

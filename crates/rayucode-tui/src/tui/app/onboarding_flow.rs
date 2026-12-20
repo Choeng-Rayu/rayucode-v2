@@ -870,46 +870,29 @@ impl super::App {
     }
 
     pub(super) fn start_rayu_api_key_login(&mut self) {
+        self.start_rayu_api_key_composer_login();
+    }
+
+    pub(super) fn start_rayu_api_key_composer_login(&mut self) {
         self.abort_rayu_oauth_login_task();
-        let url = format!("{}/dashboard/api-keys", crate::rayu::web_base());
+        let url = crate::rayu::api_keys_url();
         self.push_display_message(super::DisplayMessage::system(format!(
-            "Rayu API Key\n\nGet your key from: {url}\n\nPaste your Rayu API key (rayu_sk_live_...) below, or type /cancel to abort."
+            "Rayu API Key\n\nGet your key from: {url}\n\nPaste your Rayu API key (rayu_sk_live_...) below (input is masked), or press Esc / type /cancel to abort."
         )));
         self.set_status_notice("Rayu API key: paste rayu_sk_live_...");
-        self.begin_pending_login(super::PendingLogin::ApiKeyProfile {
-            provider_id: "rayu".to_string(),
-            provider: "Rayu".to_string(),
-            auth_method: "api_key".to_string(),
-            docs_url: url,
-            env_file: "rayu.env".to_string(),
-            key_name: crate::rayu::RAYU_API_KEY_ENV.to_string(),
-            default_model: None,
-            endpoint: None,
-            api_key_optional: false,
-            openai_compatible_profile: None,
-        });
+        self.begin_pending_login(Self::rayu_api_key_pending_login());
     }
 
     pub(super) fn complete_rayu_api_key_submission(&mut self, input: String) {
         self.abort_rayu_oauth_login_task();
-        let key = input.trim().to_string();
-        if !key.starts_with("rayu_sk_live_") {
-            let url = format!("{}/dashboard/api-keys", crate::rayu::web_base());
+        let key = crate::rayu::normalize_api_key_input(&input);
+        if !key.starts_with(crate::rayu::RAYU_API_KEY_PREFIX) {
+            let url = crate::rayu::api_keys_url();
             self.push_display_message(super::DisplayMessage::error(format!(
-                "Invalid Rayu API key format (keys start with 'rayu_sk_live_'). Get one at {url}, or type /cancel to abort."
+                "Invalid Rayu API key format (keys start with '{}'). Get one at {url}, or press Esc / type /cancel to abort.",
+                crate::rayu::RAYU_API_KEY_PREFIX
             )));
-            self.begin_pending_login(super::PendingLogin::ApiKeyProfile {
-                provider_id: "rayu".to_string(),
-                provider: "Rayu".to_string(),
-                auth_method: "api_key".to_string(),
-                docs_url: url,
-                env_file: "rayu.env".to_string(),
-                key_name: crate::rayu::RAYU_API_KEY_ENV.to_string(),
-                default_model: None,
-                endpoint: None,
-                api_key_optional: false,
-                openai_compatible_profile: None,
-            });
+            self.begin_pending_login(Self::rayu_api_key_pending_login());
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -949,6 +932,13 @@ impl super::App {
                 (false, msg)
             } else {
                 match crate::rayu::activate_api_key(&key) {
+                    Ok(path) if verdict == crate::rayu::ApiKeyVerdict::Unavailable => (
+                        true,
+                        format!(
+                            "Rayu API key saved to {} (gateway unreachable — will verify on your first request).",
+                            path.display()
+                        ),
+                    ),
                     Ok(path) => (
                         true,
                         format!(
@@ -990,7 +980,7 @@ impl super::App {
         self.push_display_message(super::DisplayMessage::error(
             crate::rayu::auth_gate_error_message().to_string(),
         ));
-        self.set_status_notice("Rayu authentication required first (/login rayu)");
+        self.set_status_notice("Rayu sign-in required first");
         true
     }
 
@@ -1005,10 +995,10 @@ impl super::App {
             self.onboarding_flow = Some(OnboardingFlow::begin_at_login(None));
         }
         self.push_display_message(super::DisplayMessage::system(
-            "Rayu sign-in required first: choose 1 (Sign in with Rayu account) or 2 (Enter Rayu API key), or run /login rayu or /login rayu-api."
+            "Rayu sign-in required first: choose 1 (Sign in with RayuCode Auth) or 2 (Use a Rayu API key)."
                 .to_string(),
         ));
-        self.set_status_notice("Rayu authentication required first (/login rayu)");
+        self.set_status_notice("Rayu sign-in required first");
         true
     }
 
@@ -1026,15 +1016,15 @@ impl super::App {
                 (
                     true,
                     format!(
-                        "Rayu Account Ready\n\nSigned in as {identity}. Rayu hosted models are being refreshed automatically.\n\nStatus: /account rayu status\nManage: /account rayu manage\nLogout: /account rayu logout"
+                        "Rayu Auth Ready\n\nSigned in as {identity}. Rayu hosted models are being refreshed automatically.\n\nStatus: /auth\nLogout: /logout"
                     ),
                 )
             }
             Err(error) => {
                 let retry = if callback_mode {
-                    "Paste the full callback URL again, or retry /login rayu."
+                    "Paste the full callback URL again, or run /logout to restart Rayu sign-in."
                 } else {
-                    "Retry /login rayu. No credential was saved."
+                    "Run /logout to retry Rayu sign-in. No credential was saved."
                 };
                 (false, format!("Rayu Account Login\n\n{error}\n\n{retry}"))
             }
@@ -1095,7 +1085,7 @@ impl super::App {
         self.push_display_message(super::DisplayMessage::error(
             crate::rayu::auth_gate_error_message().to_string(),
         ));
-        self.set_status_notice("Rayu authentication required (/login rayu)");
+        self.set_status_notice("Rayu sign-in required");
         true
     }
 }

@@ -377,18 +377,17 @@ impl Agent {
     }
 
     pub fn set_agent_model_override(&mut self, target: &str, model: Option<String>) -> Result<()> {
-        self.session.save_prepared()?;
-        self.session.set_agent_model_override(target, model)
+        self.session.set_agent_model_override(target, model)?;
+        self.session.save_prepared()
     }
 
     pub fn subagent_model(&self) -> Option<String> {
-        self.session.subagent_model.clone()
+        self.session.effective_subagent_model()
     }
 
     pub fn set_subagent_model(&mut self, model: Option<String>) -> Result<()> {
-        self.session.subagent_model = model;
+        self.set_agent_model_override("swarm", model)?;
         self.log_env_snapshot("set_subagent_model");
-        self.session.save()?;
         Ok(())
     }
 
@@ -496,6 +495,9 @@ impl Agent {
         self.sync_session_tool_policy();
         self.refresh_agents_md_snapshot();
         self.session.refresh_initial_session_context_message();
+        if self.memory_enabled && crate::memory::local_auto_recall_enabled() {
+            crate::memory::warm_project_graph_async(dir);
+        }
         self.log_env_snapshot("working_dir");
     }
 

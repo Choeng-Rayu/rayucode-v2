@@ -6,109 +6,7 @@ use crate::{terminal_eprintln as eprintln, terminal_print as print, terminal_pri
 #[path = "provider_prewarm.rs"]
 mod provider_prewarm;
 
-impl Agent {
-    /// Run turns until no more tool calls
-    /// Maximum number of context-limit compaction retries before giving up.
-    pub(super) const MAX_CONTEXT_LIMIT_RETRIES: u32 = 5;
-    pub(super) const MAX_INCOMPLETE_CONTINUATION_ATTEMPTS: u32 = 3;
-    /// Retries allowed when the provider returns an empty response right after
-    /// tool results. This is a transient provider hiccup, not a signal that the
-    /// task is finished, so a single retry is too few: one empty response
-    /// observed once in 43 turns silently ended a 20-hour benchmark run with the
-    /// task half-done. The counter is per turn-loop, so a genuinely finished
-    /// agent still exits promptly.
-    pub(crate) const MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS: u32 = 5;
-    pub(super) const SEQUENTIAL_TOOL_ROUNDS_BEFORE_BATCH_NUDGE: u32 = 3;
-    pub(super) const BATCH_NUDGE: &str = "<system-reminder>Several tool calls have been made one at a time. If the next independent operations can run concurrently, emit them together in one response or use the batch tool instead of making more sequential calls. Keep sequential calls when one result is required to decide the next operation.</system-reminder>";
-    pub(super) const TOOL_CALLS_BEFORE_TODO_NUDGE: usize = 20;
-    pub(super) const TODO_NUDGE: &str = "<system-reminder>Many tool calls have been made but this session has no todos. Use the todo tool to plan and track this task, e.g. {\"phases\":[{\"phase\":1,\"lanes\":[{\"lane\":\"main\",\"items\":[{\"name\":\"...\",\"status\":\"pending\",\"priority\":\"high\",\"confidence\":\"plausible\"}]}]}]}.</system-reminder>";
-    pub(super) const REPEATED_FAILURE_THRESHOLD: u32 = 3;
-    pub(super) const REPEATED_FAILURE_NUDGE: &str = "<system-reminder>The exact same tool call has failed 3 times in a row. Stop retrying it verbatim. Inspect the error output and relevant files or state, diagnose the root cause, and try a different approach.</system-reminder>";
-    pub(super) const MAX_PARALLEL_READ_WAVE: usize = 8;
-
-    pub(super) fn should_inject_todo_nudge(
-        todo_nudge_sent: bool,
-        turn_tool_calls: usize,
-        todo_tool_available: bool,
-        todos_empty: bool,
-    ) -> bool {
-        !todo_nudge_sent
-            && turn_tool_calls > Self::TOOL_CALLS_BEFORE_TODO_NUDGE
-            && todo_tool_available
-            && todos_empty
-    }
-
-    pub(super) fn update_sequential_tool_rounds(
-        current: u32,
-        tool_count: usize,
-        used_batch: bool,
-    ) -> u32 {
-        if tool_count == 1 && !used_batch {
-            current.saturating_add(1)
-        } else {
-            0
-        }
-    }
-
-    pub(super) fn should_inject_batch_nudge(pending: bool, batch_available: bool) -> bool {
-        pending && batch_available
-    }
-
-    /// Strict whitelist of side-effect-free read/search tools that can safely
-    /// run concurrently in a parallel wave within a single assistant turn.
-    pub(super) fn is_parallel_safe_read_only_tool(name: &str) -> bool {
-        let unqualified = name.strip_prefix("functions.").unwrap_or(name);
-        let canonical = crate::tool::Registry::resolve_tool_name(unqualified);
-        matches!(
-            canonical,
-            "read"
-                | "read_file"
-                | "agentgrep"
-                | "glob"
-                | "grep"
-                | "search_files"
-                | "ls"
-                | "list_files"
-                | "webfetch"
-                | "websearch"
-                | "session_search"
-                | "conversation_search"
-                | "rayu_docs"
-                | "codesearch"
-        )
-    }
-}
-
-/// Detects repeated identical failing tool calls so the turn loop can break
-/// stuck retry cycles with a targeted diagnostic `<system-reminder>`.
-#[derive(Default)]
-pub(super) struct RepeatedFailureTracker {
-    last_signature: Option<String>,
-    consecutive: u32,
-}
-
-impl RepeatedFailureTracker {
-    pub(super) fn record_failure(&mut self, name: &str, input: &serde_json::Value) -> bool {
-        let sig = format!("{name}:{input}");
-        if self.last_signature.as_deref() == Some(sig.as_str()) {
-            self.consecutive = self.consecutive.saturating_add(1);
-        } else {
-            self.last_signature = Some(sig);
-            self.consecutive = 1;
-        }
-        self.consecutive >= Agent::REPEATED_FAILURE_THRESHOLD
-    }
-
-    pub(super) fn record_success(&mut self) {
-        self.last_signature = None;
-        self.consecutive = 0;
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.last_signature = None;
-        self.consecutive = 0;
-    }
-}
+pub(super) use super::turn_policy::RepeatedFailureTracker;
 
 impl Agent {
     pub(super) async fn run_turn(&mut self, print_output: bool) -> Result<String> {
@@ -181,7 +79,8 @@ impl Agent {
             // Start provider transport setup before deriving and potentially
             // compacting the request history. This is the first point where the
             // stable request settings are available.
-            let (mut tools, mut split_prompt, request_mode) = self.provider_request_context().await;
+            let (mut tools, mut split_prompt, request_mode, mut prompt_context_info) =
+                self.provider_request_context().await;
             self.provider
                 .prewarm(&tools, &split_prompt.static_part)
                 .await;
@@ -207,15 +106,17 @@ impl Agent {
             if compacted
                 || crate::tool::permission_gate::current_mode(&self.session.id) != request_mode
             {
-                (tools, split_prompt, _) = self.provider_request_context().await;
+                (tools, split_prompt, _, prompt_context_info) =
+                    self.provider_request_context().await;
             }
 
             let messages: std::sync::Arc<[Message]> = messages.into();
             // Non-blocking memory: uses pending result from last turn, spawns check for next turn
-            let memory_pending =
-                self.build_memory_prompt_nonblocking_shared(std::sync::Arc::clone(&messages), None);
+            let memory_pending = self
+                .build_memory_prompt_for_turn_shared(std::sync::Arc::clone(&messages), None)
+                .await;
             // Use split prompt for better caching - static content cached, dynamic not
-            self.log_prompt_prefix_accounting(&split_prompt, &tools);
+            self.log_prompt_prefix_accounting(&split_prompt, &tools, &prompt_context_info);
 
             // Check for client-side cache violations before memory injection.
             // Memory is an ephemeral suffix that changes each turn; tracking it would cause
@@ -889,6 +790,7 @@ impl Agent {
                     StreamEvent::Error {
                         message,
                         retry_after_secs,
+                        notice,
                     } => {
                         if trace {
                             eprintln!("[trace] stream_error {}", message);
@@ -938,7 +840,9 @@ impl Agent {
                                 ),
                             ],
                         );
-                        return Err(StreamError::new(message, retry_after_secs).into());
+                        return Err(
+                            StreamError::with_notice(message, retry_after_secs, notice).into()
+                        );
                     }
                 }
             }
@@ -1313,7 +1217,12 @@ impl Agent {
                             }
                         }
                     });
-                    let wave_results = futures::future::join_all(futs).await;
+                    let mut wave_results = futures::future::join_all(futs).await;
+                    crate::tool::batch::apply_parallel_wave_budget(
+                        &wave_calls,
+                        &mut wave_results,
+                        crate::tool::batch::PARALLEL_OUTPUT_TOTAL_BUDGET_BYTES,
+                    );
                     let mut wave_interrupted = false;
                     for (tc, (result, elapsed, interrupted)) in
                         wave_calls.into_iter().zip(wave_results)
@@ -1359,6 +1268,9 @@ impl Agent {
                             Ok(output) => {
                                 repeated_failures.record_success();
                                 let output = cap_tool_output_for_history(&tc.name, output);
+                                self.record_delivered_tool_exposure(
+                                    &tc.name, &tc.input, &output, false,
+                                );
                                 Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                                     session_id: self.session.id.clone(),
                                     message_id: message_id.clone(),
@@ -1397,6 +1309,9 @@ impl Agent {
                                 tool_results_dirty = true;
                             }
                             Err(e) => {
+                                if matches!(tc.name.as_str(), "read" | "batch") {
+                                    self.release_in_flight_nested_instructions();
+                                }
                                 crate::telemetry::record_tool_failure();
                                 if repeated_failures.record_failure(&tc.name, &tc.input) {
                                     stuck_loop_nudge_pending = true;
@@ -1643,6 +1558,7 @@ impl Agent {
                     Ok(output) => {
                         repeated_failures.record_success();
                         let output = cap_tool_output_for_history(&tc.name, output);
+                        self.record_delivered_tool_exposure(&tc.name, &tc.input, &output, false);
                         Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                             session_id: self.session.id.clone(),
                             message_id: message_id.clone(),
@@ -1677,6 +1593,9 @@ impl Agent {
                         tool_results_dirty = true;
                     }
                     Err(e) => {
+                        if matches!(tc.name.as_str(), "read" | "batch") {
+                            self.release_in_flight_nested_instructions();
+                        }
                         crate::telemetry::record_tool_failure();
                         if repeated_failures.record_failure(&tc.name, &tc.input) {
                             stuck_loop_nudge_pending = true;

@@ -42,8 +42,8 @@ impl App {
             "refresh-model-list" => {
                 "/refresh-model-list\nForce-refresh provider model catalogs, update /model, and persist the refreshed cache."
             }
-            "agents" => {
-                "/agents\nConfigure agent models for this session only, preserved on resume.\n\n/agents <swarm|review|judge|memory|ambient>\nChoose a session override. Use global default clears it, while inherit bypasses a global pin.\n\n/agents default [role] (or /agents global [role])\nEdit saved global defaults for all sessions without a session override. Ambient session choices apply to scheduled workers spawned from this session, not the daemon's independent ambient loop."
+            "agent" | "agents" => {
+                "/agent (alias: /agents)\nConfigure agent models, optional profiles, and delegation settings for this session, preserved on resume.\n\n/agent <swarm|review|judge|memory|ambient>\nChoose a session override. Subagent Model opens the same picker as /subagent-model. Use default clears the override, while inherit always inherits the main model.\n\n/agent global [role] (or /agent default [role])\nEdit saved global defaults for all sessions without a session override. Ambient session choices apply to scheduled workers spawned from this session, not the daemon's independent ambient loop."
             }
             "swarm-prompt" => {
                 "/swarm-prompt\nOpen the active swarm routing prompt in $VISUAL or $EDITOR.\n\nRayu uses a nonblank project override at ./.rayu/swarm-prompt.md when present, then ~/.rayu/swarm-prompt.md, then the built-in default. If no editable override exists, this command creates the global file from the built-in default. Restart or reload Rayu after editing because running agent tool registries cache the prompt."
@@ -115,7 +115,7 @@ impl App {
                 "/back\nReturn to the previous session (also Alt+B).\n\nWorks after switching sessions from the Project Activity Dashboard (Enter / a) or via Catch Up (/catchup next or the Catch Up picker)."
             }
             "subagent-model" => {
-                "/subagent-model\nShow the current subagent model policy for this session.\n\n/subagent-model <name>\nPin a fixed model for future subagents in this session.\n\n/subagent-model inherit\nReset to using the current active model."
+                "/subagent-model\nOpen the quick subagent model picker showing the effective model and its source (shared with /agent → Subagent Model).\n\n/subagent-model [global] show\nShow the effective subagent model, source, and any fallback or conflict.\n\n/subagent-model [global] <name|profile:NAME>\nPin a fixed model or profile for future subagents.\n\n/subagent-model [global] default\nClear the override at this scope and use the global or Rayu default.\n\n/subagent-model [global] inherit\nAlways inherit the current main model, even if a global or Rayu default is set."
             }
             "autoreview" => {
                 "/autoreview\nShow autoreview status for this session.\n\n/autoreview on\nEnable end-of-turn autoreview for this session.\n\n/autoreview off\nDisable autoreview for this session.\n\n/autoreview now\nLaunch a headed reviewer immediately in a new window."
@@ -211,7 +211,7 @@ impl App {
             }
             "usage" => "/usage\nFetch and display usage limits for your connected Rayu account.",
             "rayu" => {
-                "/login rayu\nSign in to your Rayu account in the browser and connect Rayu hosted models with a live catalog.\n\n/account rayu status\nShow the signed-in account, plan, and remaining credits.\n\n/account rayu manage\nOpen your Rayu dashboard in the browser.\n\n/account rayu logout\nClear the local Rayu session and caches."
+                "/auth\nShow the active Rayu auth status (RayuCode Auth or API key), plan, and remaining credits.\n\n/auth doctor\nDiagnose Rayu authentication state and endpoints.\n\n/logout\nSign out of Rayu and return to the sign-in screen to choose RayuCode Auth or a Rayu API key."
             }
             "version" => "/version\nShow rayu version/build details.",
             "changelog" => "/changelog\nShow recent changes embedded in this build.",
@@ -240,17 +240,17 @@ impl App {
             "auth" | "login" if other_providers => {
                 "/auth\nShow authentication status for all providers.\n\n/login\nInteractive provider selection - pick a provider to log into.\n\n/login <provider>\nStart login flow directly for any provider shown by /login or the /login completions.\n\nUse /login rayu to sign in to your Rayu account in the browser and connect Rayu hosted models with a live catalog. No API key is pasted into the terminal."
             }
-            "auth" | "login" => {
-                "/auth\nShow Rayu authentication status.\n\n/login\nChoose between Rayu account login and Rayu API key.\n\n/login rayu\nSign in to your Rayu account in the browser and connect Rayu hosted models with a live catalog.\n\n/login rayu-api\nEnter or replace your RAYU_API_KEY."
+            "auth" => {
+                "/auth\nShow active Rayu authentication status (RayuCode Auth or API key), plan, and remaining credits.\n\n/auth doctor\nInspect Rayu credentials, endpoints, and validation state.\n\n/logout\nSign out and return to the Rayu sign-in screen."
+            }
+            "logout" if other_providers => {
+                "/logout\nChoose a provider to log out of.\n\n/logout <provider>\nClear stored credentials for that provider.\n\n/logout all\nClear stored credentials for all providers."
+            }
+            "logout" => {
+                "/logout\nSign out of Rayu (clears local session and saved API key) and return directly to the first-launch sign-in screen to choose RayuCode Auth or a Rayu API key."
             }
             "reset" if other_providers => {
                 "/reset  or  /reset usage limits openai\nCheck available banked OpenAI resets without spending one. Repeating this command shows the same pending confirmation.\n\n/reset usage limits openai confirm\nSpend the reviewed reset. This cannot be undone. On an uncertain error, confirm again to retry the same request safely.\n\n/reset usage limits openai cancel\nClear the pending confirmation. An already submitted reset cannot be cancelled."
-            }
-            "account" | "accounts" if other_providers => {
-                "/account\nOpen the inline account picker showing both Claude and OpenAI accounts together. It lists saved accounts plus new/replace actions for each provider.\n\n/account claude  or  /account openai\nOpen the inline picker filtered to that provider.\n\n/account <provider> settings\nShow provider-specific account/settings details.\n\n/account <provider> login\nStart or refresh credentials for a provider.\n\n/account claude add  or  /account openai add\nCreate the next numbered OAuth account directly.\n\n/account <provider> switch <label>\nSwitch the active account for multi-account providers.\n\n/account <provider> remove <label>\nRemove a saved account.\n\n/account rayu status\nShow the signed-in Rayu account, plan, and remaining credits.\n\n/account rayu manage\nOpen your Rayu dashboard in the browser.\n\n/account rayu logout\nClear the local Rayu session and caches.\n\n/account default-provider <provider|auto>\nSet the preferred default provider for future sessions.\n\n/account default-model <model|clear>\nSet the preferred default model for future sessions.\n\nOpenAI-specific settings:\n  /account openai transport ...\n  /account openai effort ...\n  /account openai fast on|off\n\nCustom provider settings:\n  /account openai-compatible api-base ...\n  /account openai-compatible api-key-name ...\n  /account openai-compatible env-file ...\n  /account openai-compatible default-model ..."
-            }
-            "account" | "accounts" => {
-                "/account\nOpen the inline Rayu account and API key picker.\n\n/account rayu status\nShow the signed-in Rayu account, plan, and remaining credits.\n\n/account rayu api-key\nEnter or replace your RAYU_API_KEY.\n\n/account rayu manage\nOpen your Rayu dashboard in the browser.\n\n/account rayu logout\nClear the local Rayu session, saved API key, and caches.\n\n/account default-model <model|clear>\nSet the preferred default Rayu model for future sessions."
             }
             "save" => {
                 "/save\nBookmark the current session for the Saved filter in /resume. Recently used bookmarks also appear at the top of All for 7 days after their last resume-menu selection.\n\n/save <label>\nBookmark with a custom label for easy identification.\n\nSaved sessions remain in the Saved filter even after their temporary top placement in All expires."

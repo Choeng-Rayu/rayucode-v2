@@ -31,6 +31,10 @@
 //! Hook processes get `RAYU_HOOKS_DISABLED=1` in their environment so a
 //! hook that itself invokes rayu does not recursively trigger hooks.
 
+mod matching;
+pub use matching::hook_glob_matches;
+use matching::{entry_matches_tool_call, extract_paths_from_event, extract_paths_from_tool_input};
+
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -249,11 +253,7 @@ where
     }
 }
 
-/// The configured commands for `event`, in declaration order.
-pub fn hook_commands(event: &str) -> Vec<String> {
-    if hooks_suppressed() {
-        return Vec::new();
-    }
+fn raw_hook_entries(event: &str) -> Option<&'static [crate::config::HookEntry]> {
     let hooks = &crate::config::config().hooks;
     let raw = match event {
         "turn_start" => hooks.turn_start.as_ref(),
@@ -261,15 +261,45 @@ pub fn hook_commands(event: &str) -> Vec<String> {
         "session_start" => hooks.session_start.as_ref(),
         "session_end" => hooks.session_end.as_ref(),
         "pre_tool" => hooks.pre_tool.as_ref(),
+        "pre_tool_transform" => hooks.pre_tool_transform.as_ref(),
         "post_tool" => hooks.post_tool.as_ref(),
         "post_tool_feedback" => hooks.post_tool_feedback.as_ref(),
         "session_start_context" => hooks.session_start_context.as_ref(),
         "turn_start_context" => hooks.turn_start_context.as_ref(),
         _ => None,
     };
-    raw.into_iter()
-        .flat_map(|commands| commands.iter())
-        .map(str::trim)
+    raw.map(crate::config::HookCommands::entries)
+}
+
+/// Configured commands for `event` filtered by optional `tools`/`paths`
+/// matchers. Plain string entries always match.
+pub fn hook_commands_for_tool(
+    event: &str,
+    tool_name: &str,
+    touched_paths: &[String],
+) -> Vec<String> {
+    if hooks_suppressed() {
+        return Vec::new();
+    }
+    raw_hook_entries(event)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry_matches_tool_call(entry, tool_name, touched_paths))
+        .map(|entry| entry.command().trim())
+        .filter(|command| !command.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The configured commands for `event`, in declaration order.
+pub fn hook_commands(event: &str) -> Vec<String> {
+    if hooks_suppressed() {
+        return Vec::new();
+    }
+    raw_hook_entries(event)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.command().trim())
         .filter(|command| !command.is_empty())
         .map(str::to_owned)
         .collect()
@@ -299,16 +329,8 @@ pub async fn transform_tool_input(
     if hooks_suppressed() {
         return input;
     }
-    let commands: Vec<String> = crate::config::config()
-        .hooks
-        .pre_tool_transform
-        .as_ref()
-        .into_iter()
-        .flat_map(|commands| commands.iter())
-        .map(str::trim)
-        .filter(|command| !command.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let touched = extract_paths_from_tool_input(&input, working_dir);
+    let commands = hook_commands_for_tool("pre_tool_transform", tool_name, &touched);
     if commands.is_empty() {
         return input;
     }
@@ -488,7 +510,31 @@ fn build_hook_process(
 /// Detached and fire-and-forget: failures are logged, never propagated, and
 /// the hook process cannot block the agent.
 pub fn dispatch_observer(event: HookEvent) {
-    let command_lines = hook_commands(event.event);
+    let command_lines = if event.event == "post_tool"
+        && let Some(tool_name) = event
+            .fields
+            .iter()
+            .find(|(k, _)| *k == "TOOL_NAME")
+            .map(|(_, v)| v.as_str())
+    {
+        let mut paths = extract_paths_from_event(&event);
+        if let Some(input_raw) = event
+            .fields
+            .iter()
+            .find(|(k, _)| *k == "TOOL_INPUT")
+            .map(|(_, v)| v.as_str())
+            && let Ok(val) = serde_json::from_str::<Value>(input_raw)
+        {
+            for p in extract_paths_from_tool_input(&val, event.cwd.as_deref()) {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        hook_commands_for_tool("post_tool", tool_name, &paths)
+    } else {
+        hook_commands(event.event)
+    };
     if command_lines.is_empty() {
         return;
     }
@@ -534,7 +580,10 @@ pub async fn run_pre_tool_gate(
     tool_name: &str,
     tool_input_json: &str,
 ) -> GateOutcome {
-    let command_lines = hook_commands("pre_tool");
+    let touched = serde_json::from_str::<Value>(tool_input_json)
+        .map(|val| extract_paths_from_tool_input(&val, working_dir))
+        .unwrap_or_default();
+    let command_lines = hook_commands_for_tool("pre_tool", tool_name, &touched);
     let mut outcome = GateOutcome::allow();
     if command_lines.is_empty() {
         return outcome;
@@ -713,7 +762,25 @@ async fn run_pre_tool_command(
 /// exit code, because linters conventionally exit non-zero when they report
 /// findings. Timeouts, spawn failures, and empty stdout contribute nothing.
 pub async fn run_post_tool_feedback(event: &HookEvent, tool_input_json: &str) -> Option<String> {
-    let command_lines = hook_commands("post_tool_feedback");
+    let tool_name = event
+        .fields
+        .iter()
+        .find(|(k, _)| *k == "TOOL_NAME")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let mut touched = extract_paths_from_event(event);
+    if let Ok(val) = serde_json::from_str::<Value>(tool_input_json) {
+        for p in extract_paths_from_tool_input(&val, event.cwd.as_deref()) {
+            if !touched.contains(&p) {
+                touched.push(p);
+            }
+        }
+    }
+    let command_lines = if tool_name.is_empty() {
+        hook_commands("post_tool_feedback")
+    } else {
+        hook_commands_for_tool("post_tool_feedback", tool_name, &touched)
+    };
     if command_lines.is_empty() {
         return None;
     }
@@ -800,7 +867,11 @@ async fn run_capturing_command(
             use tokio::io::AsyncWriteExt;
             // A hook that exits without reading stdin closes the pipe; that
             // is fine, its stdout still counts.
-            let _ = stdin.write_all(stdin_payload.as_bytes()).await;
+            if let Err(err) = stdin.write_all(stdin_payload.as_bytes()).await {
+                crate::logging::debug(&format!(
+                    "Hook '{hook_name}' stdin write ended early: {err}"
+                ));
+            }
         }
         child.wait_with_output().await
     })

@@ -108,6 +108,7 @@ fn full_and_split_prompt_builders_use_the_same_one_line_skill_descriptions() {
     let skills = vec![SkillInfo {
         name: "example".to_string(),
         description: format!("First line\n\t{}", "д".repeat(SKILL_DESC_MAX_CHARS + 20)),
+        is_project_local: false,
     }];
     let expected = build_available_skills_section(&skills).expect("skills section");
 
@@ -521,7 +522,18 @@ fn test_default_swarm_prompt_defines_lane_ownership_and_parallel_work() {
         "swarm prompt should stay lean, got {} chars",
         DEFAULT_SWARM_PROMPT.len()
     );
-    assert!(DEFAULT_SWARM_PROMPT.contains("pass a user `profile`"));
+    assert!(
+        !DEFAULT_SWARM_PROMPT.contains("pass a user `profile`"),
+        "swarm prompt must not tell the coordinator to override worker models"
+    );
+    assert!(
+        !DEFAULT_SWARM_PROMPT.contains("else a `model`"),
+        "swarm prompt must not tell the coordinator to pick per-task worker models"
+    );
+    assert!(
+        DEFAULT_SWARM_PROMPT.contains("cannot be overridden by the coordinator"),
+        "swarm prompt should state that worker models follow user/admin policy"
+    );
     assert!(!DEFAULT_SWARM_PROMPT.contains("<!--"));
     assert!(DEFAULT_SWARM_PROMPT.contains("named todo lane is the source of truth"));
     assert!(DEFAULT_SWARM_PROMPT.contains("prepopulated into the worker"));
@@ -1017,6 +1029,7 @@ fn default_system_prompt_names_only_real_editing_tools() {
 #[test]
 fn default_system_prompt_covers_harness_verification_and_git_discipline() {
     assert!(DEFAULT_SYSTEM_PROMPT.contains("<system-reminder>"));
+    assert!(DEFAULT_SYSTEM_PROMPT.contains("Efficient Codebase Investigation"));
     assert!(DEFAULT_SYSTEM_PROMPT.contains("Verification and Finishing Work"));
     assert!(DEFAULT_SYSTEM_PROMPT.contains("Report outcomes faithfully"));
     assert!(DEFAULT_SYSTEM_PROMPT.contains("Only create git commits when requested"));
@@ -1155,19 +1168,5 @@ fn session_context_reports_git_repo_and_recent_commits() {
     assert!(in_git.contains("initial commit"));
 }
 
-#[test]
-fn load_instruction_files_includes_claude_md_in_precedence_order() {
-    let project_dir = tempfile::tempdir().unwrap();
-    std::fs::write(project_dir.path().join("AGENTS.md"), "agents rule").unwrap();
-    std::fs::write(project_dir.path().join("CLAUDE.md"), "claude rule").unwrap();
-    std::fs::write(project_dir.path().join("RAYU.md"), "rayu rule").unwrap();
-
-    let (content, info) = load_instruction_files_from_dirs(project_dir.path(), None, None);
-    let content = content.expect("instruction files");
-    assert!(info.has_project_agents_md);
-    assert!(content.contains("# Project Instructions (CLAUDE.md)"));
-    let agents = content.find("agents rule").unwrap();
-    let claude = content.find("claude rule").unwrap();
-    let rayu = content.find("rayu rule").unwrap();
-    assert!(agents < claude && claude < rayu);
-}
+#[path = "prompt_tests/part_02.rs"]
+mod part_02;

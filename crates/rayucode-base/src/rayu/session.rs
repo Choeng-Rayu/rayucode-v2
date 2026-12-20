@@ -25,14 +25,51 @@ const PRODUCT_AUTH_DIR: &str = "auth";
 /// Refresh this many milliseconds before the access token actually expires.
 pub(super) const REFRESH_SKEW_MS: i64 = 60 * 1000;
 
+fn default_user_role() -> String {
+    "user".to_string()
+}
+
+fn deserialize_user_id<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|v| i64::try_from(v).ok()))
+            .unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn deserialize_user_role<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_user_role))
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RayuSessionUser {
+    #[serde(default, deserialize_with = "deserialize_user_id")]
     pub id: i64,
     pub email: Option<String>,
     #[serde(rename = "displayName")]
     pub display_name: Option<String>,
     #[serde(rename = "avatarUrl")]
     pub avatar_url: Option<String>,
+    #[serde(
+        default = "default_user_role",
+        deserialize_with = "deserialize_user_role"
+    )]
     pub role: String,
 }
 
@@ -93,8 +130,22 @@ pub fn read_session() -> Option<RayuSession> {
 
 /// Read the persisted Rayu account session for a specific product.
 pub fn read_session_for(product: Product) -> Option<RayuSession> {
-    let text = std::fs::read_to_string(session_path_for(product)).ok()?;
-    serde_json::from_str(&text).ok()
+    let path = session_path_for(product);
+    let text = std::fs::read_to_string(&path).ok()?;
+    match serde_json::from_str(&text) {
+        Ok(session) => Some(session),
+        Err(err) => {
+            if !text.trim().is_empty() {
+                crate::logging::warn(&format!(
+                    "Ignoring malformed Rayu session file for {} ({}): {}",
+                    product.as_str(),
+                    path.display(),
+                    err
+                ));
+            }
+            None
+        }
+    }
 }
 
 /// Locate a usable Rayu session belonging to `account` across products.
@@ -162,23 +213,56 @@ pub fn write_session_for(product: Product, session: &RayuSession) -> anyhow::Res
     Ok(())
 }
 
-/// Write a secret file owner-only (0600), creating or truncating it.
+/// Atomically write a secret file owner-only (0600) via a same-directory temp
+/// file and rename so concurrent readers never observe a truncated/empty file.
 pub(super) fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("session path has no parent: {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("rayu-auth.json");
+    let pid = std::process::id();
+    let nonce: u64 = rand::random();
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nonce:016x}"));
+
+    let result = (|| -> anyhow::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        #[cfg(not(unix))]
+        crate::storage::harden_secret_file_permissions(&tmp_path);
+        file.write_all(bytes)?;
+        if let Err(err) = file.sync_all() {
+            crate::logging::debug(&format!("rayu session sync_all failed: {err}"));
+        }
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        // Re-harden even if the platform did not preserve permissions across rename.
+        crate::storage::harden_secret_file_permissions(path);
+        Ok(())
+    })();
+
+    if result.is_err() {
+        remove_file_if_present(&tmp_path);
     }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all().ok();
-    drop(file);
-    // Re-harden even when the file pre-existed with looser permissions.
-    crate::storage::harden_secret_file_permissions(path);
-    Ok(())
+    result
+}
+
+fn remove_file_if_present(path: impl AsRef<std::path::Path>) {
+    let path = path.as_ref();
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::logging::debug(&format!("Failed to remove {}: {err}", path.display()));
+    }
 }
 
 pub fn clear_session() {
@@ -186,7 +270,7 @@ pub fn clear_session() {
 }
 
 pub fn clear_session_for(product: Product) {
-    let _ = std::fs::remove_file(session_path_for(product));
+    remove_file_if_present(session_path_for(product));
 }
 
 /// True when the stored session can authenticate now, or can renew itself.
@@ -249,7 +333,7 @@ pub(super) fn clear_account_caches_for(product: Product, account_user_id: Option
             format!("rayu-entitlements-{uid}.json"),
             format!("rayu-feature-usage-{uid}.json"),
         ] {
-            let _ = std::fs::remove_file(dir.join(name));
+            remove_file_if_present(dir.join(name));
         }
     }
 
@@ -257,7 +341,7 @@ pub(super) fn clear_account_caches_for(product: Product, account_user_id: Option
     // signs out or no other product holds an active session.
     if product == Product::Cli || !other_any_signed_in {
         for name in ["rayu-entitlements.json", "rayu-feature-usage.json"] {
-            let _ = std::fs::remove_file(dir.join(name));
+            remove_file_if_present(dir.join(name));
         }
     }
 
@@ -293,11 +377,19 @@ pub(super) fn clear_account_caches_for(product: Product, account_user_id: Option
                     false
                 };
                 if should_remove {
-                    let _ = std::fs::remove_file(path);
+                    remove_file_if_present(path);
                 }
             }
         }
     }
+}
+
+/// Atomically capture the active user id, remove `product`'s session file,
+/// and purge account-scoped caches belonging to that product/user.
+pub(super) fn clear_session_and_caches_for(product: Product) {
+    let logged_out_user_id = read_session_for(product).map(|s| s.user.id);
+    clear_session_for(product);
+    clear_account_caches_for(product, logged_out_user_id);
 }
 
 /// Remove account-scoped caches for the running process product.
@@ -306,6 +398,20 @@ pub(super) fn clear_account_caches() {
     let product = Product::current();
     let uid = read_session_for(product).map(|s| s.user.id);
     clear_account_caches_for(product, uid);
+}
+
+/// Sign out only the browser OAuth session for the running product, leaving
+/// any separately saved `RAYU_API_KEY` intact.
+pub fn logout_session_only() -> anyhow::Result<()> {
+    logout_session_only_for(Product::current())
+}
+
+/// Sign out only `product`'s browser OAuth session and account-scoped caches,
+/// leaving any shared `RAYU_API_KEY` and other products' sessions untouched.
+pub fn logout_session_only_for(product: Product) -> anyhow::Result<()> {
+    clear_session_and_caches_for(product);
+    crate::auth::AuthStatus::invalidate_cache_for(product);
+    Ok(())
 }
 
 /// Sign out of the running product.
@@ -321,8 +427,6 @@ pub fn logout() -> anyhow::Result<()> {
 /// behavior). The key is shared by every product, so a VS Code or Desktop
 /// sign-out leaves it, and the other products' sign-ins, untouched.
 pub fn logout_for(product: Product) -> anyhow::Result<()> {
-    let logged_out_user_id = read_session_for(product).map(|s| s.user.id);
-    clear_session_for(product);
     if product == Product::Cli
         && let Err(err) = super::apikey::clear_saved_api_key()
     {
@@ -330,9 +434,7 @@ pub fn logout_for(product: Product) -> anyhow::Result<()> {
             "Could not clear saved Rayu API key during logout: {err}"
         ));
     }
-    clear_account_caches_for(product, logged_out_user_id);
-    crate::auth::AuthStatus::invalidate_cache_for(product);
-    Ok(())
+    logout_session_only_for(product)
 }
 
 #[cfg(test)]
@@ -634,5 +736,46 @@ mod tests {
             crate::auth::AuthStatus::check_fast_for(Product::Vscode).rayu,
             crate::auth::AuthState::Available
         );
+    }
+
+    #[test]
+    fn write_session_is_atomic_for_concurrent_readers() {
+        let env = super::super::test_support::RayuTestEnv::new();
+        let initial = session();
+        write_session_for(Product::Cli, &initial).unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = std::sync::Arc::clone(&stop);
+        let path = session_path_for(Product::Cli);
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) || reads < 50 {
+                let text = std::fs::read_to_string(&path).expect("session file must never vanish");
+                let parsed: RayuSession = serde_json::from_str(&text)
+                    .expect("concurrent reader must never see partial/empty JSON");
+                assert!(parsed.access_token.starts_with("access-token-"));
+                reads += 1;
+            }
+            reads
+        });
+
+        for i in 0..200 {
+            let mut next = session();
+            next.access_token = format!("access-token-{i}");
+            write_session_for(Product::Cli, &next).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let reads = reader
+            .join()
+            .expect("reader thread must not see torn writes");
+        assert!(reads >= 50);
+
+        // No stray temp or backup files left behind in config dir.
+        let entries: Vec<String> = std::fs::read_dir(env.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["rayu-auth.json".to_string()]);
     }
 }

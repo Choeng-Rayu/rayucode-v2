@@ -23,8 +23,16 @@ use std::time::Duration;
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
 
 /// Longest total time spent waiting out gateway capacity answers (429/503)
-/// before any output, across all of their retries.
-pub(crate) const CAPACITY_BUDGET: Duration = Duration::from_secs(60);
+/// before any output, across all of their retries. Tracked independently of
+/// transport/connect retry time so a slow reconnect never consumes the capacity
+/// wait budget.
+pub(crate) const CAPACITY_BUDGET: Duration = Duration::from_secs(120);
+
+/// Default recovery window for pre-response connectivity/connect-timeout
+/// interruptions (e.g. a brief local internet drop or Wi-Fi handoff).
+/// Overridable via `RAYU_CONNECTIVITY_RECOVERY_WINDOW_SECS`.
+pub(crate) const DEFAULT_CONNECTIVITY_RECOVERY_WINDOW: Duration = Duration::from_secs(120);
+pub(crate) const CONNECTIVITY_RECOVERY_WINDOW_ENV: &str = "RAYU_CONNECTIVITY_RECOVERY_WINDOW_SECS";
 
 /// Wait used when a capacity answer carries no `Retry-After`.
 const CAPACITY_DEFAULT_WAIT: Duration = Duration::from_secs(3);
@@ -37,9 +45,59 @@ fn is_capacity_status(status: u16) -> bool {
     matches!(status, 429 | 503)
 }
 
-/// The longest `Retry-After` still treated as a short capacity wait. Anything
-/// longer is a real quota window, surfaced at once rather than holding the turn.
+/// The longest `Retry-After` still treated as a short capacity wait when the
+/// response carries no explicit transient reason or Cloudflare edge marker.
 const CAPACITY_MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// The longest `Retry-After` waited out for explicitly transient capacity
+/// denials (Cloudflare 1015, gateway `transient: true`, or a known transient
+/// `X-Rayu-Limit` reason).
+const TRANSIENT_CAPACITY_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Transport client selection passed to each attempt opened by [`open_with_retry`]
+/// and [`transport_retry_stream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryTransportMode {
+    /// Initial attempt: reuse the pooled chat HTTP client.
+    Pooled,
+    /// Retry attempt: open a fresh TCP+TLS connection without idle pool reuse.
+    Fresh,
+    /// Retry attempt after an HTTP/2 stream/protocol/keep-alive failure:
+    /// open a fresh HTTP/1.1-only connection to bypass poisoned H2 state.
+    FreshHttp1,
+}
+
+/// Whether `text` indicates an HTTP/2 protocol, stream reset, GOAWAY, or
+/// keep-alive failure where retrying over HTTP/1.1 avoids reusing broken H2
+/// framing or middlebox state.
+pub(crate) fn is_http2_transport_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("http2 error")
+        || lower.contains("h2 protocol error")
+        || lower.contains("stream error received")
+        || lower.contains("keep-alive timed out")
+        || lower.contains("unspecific protocol error")
+        || lower.contains("refused_stream")
+        || lower.contains("goaway")
+}
+
+pub(crate) fn transport_mode_for_retry(attempt: u32, saw_http2_error: bool) -> RetryTransportMode {
+    if attempt <= 1 {
+        RetryTransportMode::Pooled
+    } else if saw_http2_error {
+        RetryTransportMode::FreshHttp1
+    } else {
+        RetryTransportMode::Fresh
+    }
+}
+
+fn is_cloudflare_rate_limit(parsed: &rayucode_base::rayu::ParsedRayuError) -> bool {
+    parsed.cloudflare_error
+        || parsed.message.as_deref().is_some_and(|msg| {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("error code: 1015") || lower.contains("rate limited by cloudflare")
+        })
+}
 
 /// Gateway denial reasons a short wait CAN clear. Every other `reason` (daily
 /// turns, weekly/session/period credit limits, API-key caps) is a balance or
@@ -81,14 +139,28 @@ pub(crate) fn is_transient_capacity_for_parsed(
     if !is_capacity_status(status) {
         return false;
     }
-    if retry_after.is_some_and(|d| d > CAPACITY_MAX_RETRY_AFTER) {
+    if parsed.rayu_custom {
         return false;
     }
-    if parsed.rayu_custom {
+    let explicitly_transient = parsed.transient == Some(true)
+        || is_cloudflare_rate_limit(parsed)
+        || parsed
+            .reason
+            .as_deref()
+            .is_some_and(|reason| TRANSIENT_REASONS.contains(&reason));
+    let max_retry_after = if explicitly_transient {
+        TRANSIENT_CAPACITY_MAX_RETRY_AFTER
+    } else {
+        CAPACITY_MAX_RETRY_AFTER
+    };
+    if retry_after.is_some_and(|d| d > max_retry_after) {
         return false;
     }
     if let Some(transient) = parsed.transient {
         return transient;
+    }
+    if is_cloudflare_rate_limit(parsed) {
+        return true;
     }
     if let Some(reason) = parsed.reason.as_deref() {
         return TRANSIENT_REASONS.contains(&reason);
@@ -121,6 +193,7 @@ pub(crate) fn is_transient_capacity(
 #[derive(Debug)]
 pub(crate) struct CapacityError {
     message: String,
+    source: Option<rayucode_base::rayu::RayuGatewayError>,
     retry_after: Option<rayucode_provider_core::retry_after::RetryAfter>,
 }
 
@@ -137,6 +210,43 @@ pub(crate) fn is_transient_gateway_status(
         return false;
     }
     true
+}
+
+/// Wraps a transient Rayu token refresh failure so `open_with_retry` and
+/// `State::replay` can retry it cleanly instead of falsely reporting missing
+/// credentials.
+#[derive(Debug)]
+pub(crate) struct TransientCredentialRefreshError {
+    message: String,
+    retry_after: Option<Duration>,
+}
+
+impl TransientCredentialRefreshError {
+    pub(crate) fn new(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self {
+            message: message.into(),
+            retry_after: retry_after.filter(|d| !d.is_zero()),
+        }
+    }
+
+    pub(crate) fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+}
+
+impl std::fmt::Display for TransientCredentialRefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TransientCredentialRefreshError {}
+
+fn credential_refresh_wait(error: &anyhow::Error) -> Option<Duration> {
+    error
+        .chain()
+        .find_map(|e| e.downcast_ref::<TransientCredentialRefreshError>())
+        .and_then(TransientCredentialRefreshError::retry_after)
 }
 
 /// Wraps a [`rayucode_base::rayu::RayuGatewayError`] for transient upstream
@@ -159,12 +269,14 @@ impl std::error::Error for TransientGatewayError {
 }
 
 impl CapacityError {
-    pub(crate) fn new(
-        message: String,
+    pub(crate) fn from_gateway(
+        gateway_error: rayucode_base::rayu::RayuGatewayError,
         retry_after: Option<rayucode_provider_core::retry_after::RetryAfter>,
     ) -> Self {
+        let message = gateway_error.to_string();
         Self {
             message,
+            source: Some(gateway_error),
             retry_after,
         }
     }
@@ -183,7 +295,13 @@ impl std::fmt::Display for CapacityError {
     }
 }
 
-impl std::error::Error for CapacityError {}
+impl std::error::Error for CapacityError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// The wait a capacity error asks for, or `None` for any other error.
 fn capacity_wait(error: &anyhow::Error) -> Option<Duration> {
@@ -193,8 +311,9 @@ fn capacity_wait(error: &anyhow::Error) -> Option<Duration> {
         .map(CapacityError::wait)
 }
 
-/// Opens one full attempt (credential lookup, send, 401 refresh).
-pub(crate) type OpenFn = Arc<dyn Fn() -> RetryFuture + Send + Sync>;
+/// Opens one full attempt (credential lookup, send, 401 refresh) using the
+/// requested [`RetryTransportMode`].
+pub(crate) type OpenFn = Arc<dyn Fn(RetryTransportMode) -> RetryFuture + Send + Sync>;
 
 /// Prefix of a non-2xx response error from `complete_once`. A status reply is
 /// a real answer from the gateway, not a transport fault, so it is not replayed
@@ -208,7 +327,10 @@ const GATEWAY_UPSTREAM_ENDED: &str = "ended the response unexpectedly";
 /// Whether a send/stream error is a transient transport or upstream-proxy fault
 /// worth replaying within `MAX_ATTEMPTS`.
 pub(crate) fn is_retryable_error(error: &anyhow::Error) -> bool {
-    if error.chain().any(|e| e.is::<TransientGatewayError>()) {
+    if error
+        .chain()
+        .any(|e| e.is::<TransientGatewayError>() || e.is::<TransientCredentialRefreshError>())
+    {
         return true;
     }
     if error
@@ -222,43 +344,224 @@ pub(crate) fn is_retryable_error(error: &anyhow::Error) -> bool {
         && rayucode_provider_core::is_transient_transport_error(&text)
 }
 
+/// Whether an initial send failure is a pre-response connectivity interruption
+/// (connect timeout, DNS failure, unreachable host, refused connection) eligible
+/// for bounded recovery across the connectivity recovery window.
+pub(crate) fn is_connectivity_send_error(error: &anyhow::Error) -> bool {
+    if error.chain().any(|e| {
+        e.is::<rayucode_base::rayu::RayuGatewayError>()
+            || e.is::<CapacityError>()
+            || e.is::<TransientGatewayError>()
+            || e.is::<TransientCredentialRefreshError>()
+    }) {
+        return false;
+    }
+    let text = format!("{error:#}");
+    if text.starts_with(HTTP_STATUS_ERROR_PREFIX) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    // A refused connection to a local loopback test mock or closed local port
+    // should fail fast under MAX_ATTEMPTS rather than sleeping for the full
+    // 2-minute internet-recovery window.
+    let is_loopback_refused = lower.contains("connection refused")
+        && (lower.contains("127.0.0.1")
+            || lower.contains("://localhost")
+            || lower.contains("[::1]"));
+    if is_loopback_refused {
+        return false;
+    }
+    lower.contains("client error (connect)")
+        || lower.contains("error trying to connect")
+        || lower.contains("connection refused")
+        || lower.contains("connection timed out")
+        || lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("host is unreachable")
+}
+
 /// Whether an in-band gateway `error` event reports a broken upstream stream.
 fn is_retryable_stream_event(message: &str) -> bool {
     message.contains(GATEWAY_UPSTREAM_ENDED)
 }
 
-fn backoff(attempt: u32) -> Duration {
-    Duration::from_millis(500 * u64::from(attempt))
+fn jitter_fraction_ms(base_ms: u64, attempt: u32) -> u64 {
+    let max_jitter = (base_ms / 4).max(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    (nanos.wrapping_add(u64::from(attempt).wrapping_mul(2654435761))) % (max_jitter + 1)
 }
 
-/// Opens the first attempt, replaying transient send failures and waiting out
-/// gateway capacity answers (bounded by [`CAPACITY_BUDGET`]).
-pub(crate) async fn open_with_retry(open: &OpenFn) -> Result<(EventStream, u32)> {
-    let mut attempt = 1;
-    let started = std::time::Instant::now();
+fn backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    let base_ms = (500u64 << shift).min(8_000);
+    Duration::from_millis(base_ms + jitter_fraction_ms(base_ms, attempt))
+}
+
+fn connectivity_backoff(connectivity_attempt: u32, window: Duration) -> Duration {
+    let shift = connectivity_attempt.min(4);
+    let base_ms = (1_000u64 << shift).min(10_000);
+    let window_cap_ms = (window.as_millis() as u64 / 8).max(50);
+    let capped_base = base_ms.min(window_cap_ms);
+    Duration::from_millis(capped_base + jitter_fraction_ms(capped_base, connectivity_attempt + 1))
+}
+
+pub(crate) fn connectivity_recovery_window() -> Duration {
+    if let Ok(raw) = std::env::var(CONNECTIVITY_RECOVERY_WINDOW_ENV)
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs);
+    }
+    DEFAULT_CONNECTIVITY_RECOVERY_WINDOW
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryPolicyConfig {
+    pub(crate) capacity_budget: Duration,
+    pub(crate) connectivity_window: Duration,
+}
+
+impl Default for RetryPolicyConfig {
+    fn default() -> Self {
+        Self {
+            capacity_budget: CAPACITY_BUDGET,
+            connectivity_window: connectivity_recovery_window(),
+        }
+    }
+}
+
+fn publish_retry_notice(session_id: Option<&str>, notice: String) {
+    let activity = rayucode_base::bus::UiActivity::background(
+        session_id.map(str::to_string),
+        "",
+        Some(notice),
+    );
+    rayucode_base::bus::Bus::global().publish(rayucode_base::bus::BusEvent::UiActivity(activity));
+}
+
+/// Opens the first attempt, replaying transient send failures, recovering
+/// through temporary connectivity drops across the configured recovery window,
+/// and waiting out gateway capacity answers (bounded independently by
+/// [`CAPACITY_BUDGET`]).
+pub(crate) async fn open_with_retry(
+    open: &OpenFn,
+    session_id: Option<&str>,
+) -> Result<(EventStream, u32)> {
+    open_with_retry_config(open, session_id, RetryPolicyConfig::default()).await
+}
+
+pub(crate) async fn open_with_retry_config(
+    open: &OpenFn,
+    session_id: Option<&str>,
+    config: RetryPolicyConfig,
+) -> Result<(EventStream, u32)> {
+    let mut attempt = 1u32;
+    let mut saw_http2_error = false;
+    let mut used_fresh_retry = false;
+    let mut retried = false;
+    let mut capacity_spent = Duration::ZERO;
+    let mut connectivity_started: Option<std::time::Instant> = None;
+    let mut connectivity_attempts = 0u32;
     loop {
-        match open().await {
-            Ok(stream) => return Ok((stream, attempt)),
+        let mode = if attempt > 1 || used_fresh_retry {
+            transport_mode_for_retry(attempt.max(2), saw_http2_error)
+        } else {
+            RetryTransportMode::Pooled
+        };
+        match open(mode).await {
+            Ok(stream) => {
+                if retried {
+                    publish_retry_notice(
+                        session_id,
+                        "Connection restored — continuing...".to_string(),
+                    );
+                }
+                return Ok((stream, attempt));
+            }
             Err(error) if capacity_wait(&error).is_some() => {
                 let wait = capacity_wait(&error).unwrap_or(CAPACITY_DEFAULT_WAIT);
-                let spent = started.elapsed();
-                if spent + wait > CAPACITY_BUDGET {
+                if capacity_spent + wait > config.capacity_budget {
                     return Err(error);
                 }
+                capacity_spent += wait;
+                retried = true;
+                let wait_secs = wait.as_secs().max(1);
+                publish_retry_notice(
+                    session_id,
+                    format!("Gateway busy — retrying in {wait_secs}s..."),
+                );
                 rayucode_base::logging::warn(&format!(
                     "Rayu gateway at capacity; retrying in {:.1}s (waited {:.1}s of {}s): {}",
                     wait.as_secs_f64(),
-                    spent.as_secs_f64(),
-                    CAPACITY_BUDGET.as_secs(),
+                    capacity_spent.as_secs_f64(),
+                    config.capacity_budget.as_secs(),
                     error.to_string().lines().next().unwrap_or_default()
                 ));
                 tokio::time::sleep(wait).await;
+                used_fresh_retry = true;
+            }
+            Err(error)
+                if !config.connectivity_window.is_zero() && is_connectivity_send_error(&error) =>
+            {
+                let started = *connectivity_started.get_or_insert_with(std::time::Instant::now);
+                let elapsed = started.elapsed();
+                let wait = connectivity_backoff(connectivity_attempts, config.connectivity_window);
+                if elapsed + wait >= config.connectivity_window {
+                    return Err(error);
+                }
+                connectivity_attempts = connectivity_attempts.saturating_add(1);
+                retried = true;
+                let wait_secs = wait.as_secs().max(1);
+                publish_retry_notice(
+                    session_id,
+                    format!("Connection temporarily unavailable — retrying in {wait_secs}s..."),
+                );
+                rayucode_base::logging::warn(&format!(
+                    "Rayu gateway unreachable (connect retry #{connectivity_attempts}, elapsed {:.1}s/{}s); retrying in {:.2}s on fresh connection: {error:#}",
+                    elapsed.as_secs_f64(),
+                    config.connectivity_window.as_secs(),
+                    wait.as_secs_f64(),
+                ));
+                tokio::time::sleep(wait).await;
+                used_fresh_retry = true;
             }
             Err(error) if attempt < MAX_ATTEMPTS && is_retryable_error(&error) => {
+                let error_text = format!("{error:#}");
+                saw_http2_error |= is_http2_transport_error(&error_text);
+                retried = true;
+                let wait = credential_refresh_wait(&error)
+                    .map(|d| d.min(TRANSIENT_CAPACITY_MAX_RETRY_AFTER))
+                    .unwrap_or_else(|| backoff(attempt));
+                let wait_secs = wait.as_secs().max(1);
+                if error
+                    .chain()
+                    .any(|e| e.is::<TransientCredentialRefreshError>())
+                {
+                    publish_retry_notice(
+                        session_id,
+                        format!("Renewing Rayu session — retrying in {wait_secs}s..."),
+                    );
+                } else {
+                    publish_retry_notice(
+                        session_id,
+                        format!(
+                            "Connection interrupted — retrying ({}/{})...",
+                            attempt + 1,
+                            MAX_ATTEMPTS
+                        ),
+                    );
+                }
                 rayucode_base::logging::warn(&format!(
-                    "Rayu gateway send failed (attempt {attempt}/{MAX_ATTEMPTS}); retrying: {error:#}"
+                    "Rayu gateway send failed (attempt {attempt}/{MAX_ATTEMPTS}, next_mode={:?}); retrying in {:.2}s: {error_text}",
+                    transport_mode_for_retry(attempt + 1, saw_http2_error),
+                    wait.as_secs_f64()
                 ));
-                tokio::time::sleep(backoff(attempt)).await;
+                tokio::time::sleep(wait).await;
                 attempt += 1;
             }
             Err(error) => return Err(error),
@@ -270,6 +573,7 @@ struct State {
     inner: EventStream,
     open: OpenFn,
     attempt: u32,
+    saw_http2_error: bool,
     /// Whether this attempt already yielded content the consumer accumulates
     /// (text, thinking, tools, charge). Phase notices and usage counters do
     /// not count: the turn overwrites usage with each new value.
@@ -286,18 +590,27 @@ impl State {
     /// Replays the request. Returns the terminal error when replay is no
     /// longer possible.
     async fn replay(&mut self, mut cause: String) -> Option<anyhow::Error> {
+        self.saw_http2_error |= is_http2_transport_error(&cause);
         let mut skip_backoff = false;
+        let mut next_wait_override: Option<Duration> = None;
         loop {
             if !skip_backoff {
+                let wait = next_wait_override
+                    .take()
+                    .unwrap_or_else(|| backoff(self.attempt));
                 rayucode_base::logging::warn(&format!(
-                    "Rayu gateway stream failed (attempt {}/{MAX_ATTEMPTS}, partial_output={}); replaying request: {cause}",
-                    self.attempt, self.saw_output
+                    "Rayu gateway stream failed (attempt {}/{MAX_ATTEMPTS}, partial_output={}, next_mode={:?}); replaying request in {:.2}s: {cause}",
+                    self.attempt,
+                    self.saw_output,
+                    transport_mode_for_retry(self.attempt + 1, self.saw_http2_error),
+                    wait.as_secs_f64(),
                 ));
-                tokio::time::sleep(backoff(self.attempt)).await;
+                tokio::time::sleep(wait).await;
             }
             skip_backoff = false;
             self.attempt += 1;
-            match (self.open)().await {
+            let mode = transport_mode_for_retry(self.attempt, self.saw_http2_error);
+            match (self.open)(mode).await {
                 Ok(stream) => {
                     self.inner = stream;
                     let event = if self.saw_output {
@@ -321,6 +634,9 @@ impl State {
                 // output from the earlier attempt.
                 Err(error) if self.attempt < MAX_ATTEMPTS && is_retryable_error(&error) => {
                     cause = format!("{error:#}");
+                    self.saw_http2_error |= is_http2_transport_error(&cause);
+                    next_wait_override = credential_refresh_wait(&error)
+                        .map(|d| d.min(TRANSIENT_CAPACITY_MAX_RETRY_AFTER));
                 }
                 // The replay landed on a full gateway: wait out capacity (its
                 // own budget) without spending a transport attempt.
@@ -359,6 +675,7 @@ pub(crate) fn transport_retry_stream(
         inner,
         open,
         attempt,
+        saw_http2_error: false,
         saw_output: false,
         ended: false,
         done: false,

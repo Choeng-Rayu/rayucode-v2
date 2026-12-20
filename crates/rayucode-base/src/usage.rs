@@ -595,7 +595,7 @@ fn enqueue_activity_sweeper_task(tasks: &mut tokio::task::JoinSet<Option<Provide
             if source_key == "rayu" {
                 extra_info.push((
                     "Credit balance".to_string(),
-                    "Unavailable: no Rayu credential configured. Use /login rayu to load your remaining credits.".to_string(),
+                    "Unavailable: no Rayu credential configured. Sign in to Rayu to load your remaining credits.".to_string(),
                 ));
             }
             if let Some(spend) = entry.spend {

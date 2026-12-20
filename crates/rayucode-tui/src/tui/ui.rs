@@ -2121,6 +2121,8 @@ struct CopyViewportSnapshots {
 
 #[cfg(not(test))]
 static LAST_COPY_VIEWPORT: OnceLock<Mutex<CopyViewportSnapshots>> = OnceLock::new();
+#[path = "ui/chrome_selection.rs"]
+pub(crate) mod chrome_selection;
 #[path = "ui/copy_selection.rs"]
 mod copy_selection;
 #[path = "ui/display_width.rs"]
@@ -2135,6 +2137,8 @@ pub(crate) mod selection_highlight;
 pub(crate) mod todo_completion_flash;
 #[path = "ui/url.rs"]
 mod url_regex_support;
+#[path = "ui/working_tips.rs"]
+pub(crate) mod working_tips;
 use self::copy_selection::{copy_point_from_snapshot, link_target_from_snapshot};
 #[cfg(test)]
 use self::display_width::display_col_slice;
@@ -2150,34 +2154,32 @@ fn copy_viewport_state() -> &'static Mutex<CopyViewportSnapshots> {
 fn copy_snapshot_slot_mut(
     snapshots: &mut CopyViewportSnapshots,
     pane: crate::tui::CopySelectionPane,
-) -> &mut Option<CopyViewportSnapshot> {
+) -> Option<&mut Option<CopyViewportSnapshot>> {
     match pane {
-        crate::tui::CopySelectionPane::Chat => &mut snapshots.chat,
-        crate::tui::CopySelectionPane::SidePane => &mut snapshots.side,
-        crate::tui::CopySelectionPane::Input => &mut snapshots.input,
+        crate::tui::CopySelectionPane::Chat => Some(&mut snapshots.chat),
+        crate::tui::CopySelectionPane::SidePane => Some(&mut snapshots.side),
+        crate::tui::CopySelectionPane::Input => Some(&mut snapshots.input),
+        crate::tui::CopySelectionPane::Status => None,
     }
 }
 
 fn copy_snapshot_for_pane(pane: crate::tui::CopySelectionPane) -> Option<CopyViewportSnapshot> {
+    let pick = |snapshots: CopyViewportSnapshots| match pane {
+        crate::tui::CopySelectionPane::Chat => snapshots.chat,
+        crate::tui::CopySelectionPane::SidePane => snapshots.side,
+        crate::tui::CopySelectionPane::Input => snapshots.input,
+        crate::tui::CopySelectionPane::Status => None,
+    };
     #[cfg(test)]
     {
-        TEST_COPY_VIEWPORT.with(|snapshots| {
-            let snapshots = snapshots.borrow().clone();
-            match pane {
-                crate::tui::CopySelectionPane::Chat => snapshots.chat,
-                crate::tui::CopySelectionPane::SidePane => snapshots.side,
-                crate::tui::CopySelectionPane::Input => snapshots.input,
-            }
-        })
+        TEST_COPY_VIEWPORT.with(|snapshots| pick(snapshots.borrow().clone()))
     }
     #[cfg(not(test))]
     {
-        let snapshots = copy_viewport_state().lock().ok()?.clone();
-        match pane {
-            crate::tui::CopySelectionPane::Chat => snapshots.chat,
-            crate::tui::CopySelectionPane::SidePane => snapshots.side,
-            crate::tui::CopySelectionPane::Input => snapshots.input,
-        }
+        let Ok(guard) = copy_viewport_state().lock() else {
+            return None;
+        };
+        pick(guard.clone())
     }
 }
 
@@ -2185,6 +2187,7 @@ pub(crate) fn clear_copy_viewport_snapshot() {
     if secondary_render_active() {
         return;
     }
+    chrome_selection::clear();
     #[cfg(test)]
     {
         TEST_COPY_VIEWPORT.with(|state| {
@@ -2216,42 +2219,34 @@ fn record_copy_pane_snapshot(
     if secondary_render_active() {
         return;
     }
+    let snapshot = CopyViewportSnapshot {
+        pane,
+        data: CopyViewportData::Dense {
+            link_lines: None,
+            wrapped_plain_lines,
+            wrapped_copy_offsets,
+            raw_plain_lines,
+            wrapped_line_map,
+        },
+        scroll,
+        visible_end,
+        content_area,
+        left_margins: left_margins.to_vec(),
+    };
     #[cfg(test)]
     {
         TEST_COPY_VIEWPORT.with(|state| {
-            *copy_snapshot_slot_mut(&mut state.borrow_mut(), pane) = Some(CopyViewportSnapshot {
-                pane,
-                data: CopyViewportData::Dense {
-                    link_lines: None,
-                    wrapped_plain_lines,
-                    wrapped_copy_offsets,
-                    raw_plain_lines,
-                    wrapped_line_map,
-                },
-                scroll,
-                visible_end,
-                content_area,
-                left_margins: left_margins.to_vec(),
-            });
+            if let Some(slot) = copy_snapshot_slot_mut(&mut state.borrow_mut(), pane) {
+                *slot = Some(snapshot);
+            }
         });
         return;
     }
     #[cfg(not(test))]
-    if let Ok(mut state) = copy_viewport_state().lock() {
-        *copy_snapshot_slot_mut(&mut state, pane) = Some(CopyViewportSnapshot {
-            pane,
-            data: CopyViewportData::Dense {
-                link_lines: None,
-                wrapped_plain_lines,
-                wrapped_copy_offsets,
-                raw_plain_lines,
-                wrapped_line_map,
-            },
-            scroll,
-            visible_end,
-            content_area,
-            left_margins: left_margins.to_vec(),
-        });
+    if let Ok(mut state) = copy_viewport_state().lock()
+        && let Some(slot) = copy_snapshot_slot_mut(&mut state, pane)
+    {
+        *slot = Some(snapshot);
     }
 }
 
@@ -2265,32 +2260,24 @@ fn record_copy_viewport_frame_snapshot(
     if secondary_render_active() {
         return;
     }
+    let snapshot = CopyViewportSnapshot {
+        pane: crate::tui::CopySelectionPane::Chat,
+        data: CopyViewportData::ChatFrame { prepared },
+        scroll,
+        visible_end,
+        content_area,
+        left_margins: left_margins.to_vec(),
+    };
     #[cfg(test)]
     {
         TEST_COPY_VIEWPORT.with(|state| {
-            *copy_snapshot_slot_mut(&mut state.borrow_mut(), crate::tui::CopySelectionPane::Chat) =
-                Some(CopyViewportSnapshot {
-                    pane: crate::tui::CopySelectionPane::Chat,
-                    data: CopyViewportData::ChatFrame { prepared },
-                    scroll,
-                    visible_end,
-                    content_area,
-                    left_margins: left_margins.to_vec(),
-                });
+            state.borrow_mut().chat = Some(snapshot);
         });
         return;
     }
     #[cfg(not(test))]
     if let Ok(mut state) = copy_viewport_state().lock() {
-        *copy_snapshot_slot_mut(&mut state, crate::tui::CopySelectionPane::Chat) =
-            Some(CopyViewportSnapshot {
-                pane: crate::tui::CopySelectionPane::Chat,
-                data: CopyViewportData::ChatFrame { prepared },
-                scroll,
-                visible_end,
-                content_area,
-                left_margins: left_margins.to_vec(),
-            });
+        state.chat = Some(snapshot);
     }
 }
 
@@ -2338,7 +2325,7 @@ fn record_link_lines(pane: crate::tui::CopySelectionPane, lines: &[Line<'static>
         })
         .then(|| Arc::new(lines.to_vec()));
     let update = |state: &mut CopyViewportSnapshots| {
-        if let Some(snapshot) = copy_snapshot_slot_mut(state, pane).as_mut()
+        if let Some(Some(snapshot)) = copy_snapshot_slot_mut(state, pane)
             && let CopyViewportData::Dense { link_lines, .. } = &mut snapshot.data
         {
             *link_lines = lines;
@@ -2517,48 +2504,38 @@ pub(crate) fn copy_point_from_screen(
     column: u16,
     row: u16,
 ) -> Option<crate::tui::CopySelectionPoint> {
-    #[cfg(test)]
-    {
-        TEST_COPY_VIEWPORT.with(|snapshots| {
-            let snapshots = snapshots.borrow().clone();
-            snapshots
-                .chat
-                .as_ref()
-                .and_then(|snapshot| copy_point_from_snapshot(snapshot, column, row))
-                .or_else(|| {
-                    snapshots
-                        .side
-                        .as_ref()
-                        .and_then(|snapshot| copy_point_from_snapshot(snapshot, column, row))
-                })
-                .or_else(|| {
-                    snapshots
-                        .input
-                        .as_ref()
-                        .and_then(|snapshot| copy_point_from_snapshot(snapshot, column, row))
-                })
-        })
-    }
-    #[cfg(not(test))]
-    {
-        let snapshots = copy_viewport_state().lock().ok()?.clone();
+    let find = |snapshots: CopyViewportSnapshots| {
         snapshots
             .chat
             .as_ref()
-            .and_then(|snapshot| copy_point_from_snapshot(snapshot, column, row))
+            .and_then(|s| copy_point_from_snapshot(s, column, row))
             .or_else(|| {
                 snapshots
                     .side
                     .as_ref()
-                    .and_then(|snapshot| copy_point_from_snapshot(snapshot, column, row))
+                    .and_then(|s| copy_point_from_snapshot(s, column, row))
             })
             .or_else(|| {
                 snapshots
                     .input
                     .as_ref()
-                    .and_then(|snapshot| copy_point_from_snapshot(snapshot, column, row))
+                    .and_then(|s| copy_point_from_snapshot(s, column, row))
             })
-    }
+    };
+    let hit = {
+        #[cfg(test)]
+        {
+            TEST_COPY_VIEWPORT.with(|snapshots| find(snapshots.borrow().clone()))
+        }
+        #[cfg(not(test))]
+        {
+            let Ok(guard) = copy_viewport_state().lock() else {
+                return chrome_selection::point_from_screen(column, row);
+            };
+            find(guard.clone())
+        }
+    };
+    hit.or_else(|| chrome_selection::point_from_screen(column, row))
 }
 
 /// Number of rows at the top/bottom of a pane that act as the browser-style
@@ -2631,129 +2608,14 @@ pub(crate) fn side_pane_point_from_screen(
     (point.pane == crate::tui::CopySelectionPane::SidePane).then_some(point)
 }
 
-fn copy_pane_line_text(pane: crate::tui::CopySelectionPane, abs_line: usize) -> Option<String> {
-    copy_snapshot_for_pane(pane)?
-        .wrapped_plain_line(abs_line)
-        .map(str::to_owned)
-}
-
-pub(crate) fn copy_viewport_line_text(abs_line: usize) -> Option<String> {
-    copy_pane_line_text(crate::tui::CopySelectionPane::Chat, abs_line)
-}
-
-pub(crate) fn side_pane_line_text(abs_line: usize) -> Option<String> {
-    copy_pane_line_text(crate::tui::CopySelectionPane::SidePane, abs_line)
-}
-
-pub(crate) fn input_pane_line_text(abs_line: usize) -> Option<String> {
-    copy_pane_line_text(crate::tui::CopySelectionPane::Input, abs_line)
-}
-
-fn copy_pane_line_count(pane: crate::tui::CopySelectionPane) -> Option<usize> {
-    Some(copy_snapshot_for_pane(pane)?.wrapped_plain_line_count())
-}
-
-pub(crate) fn copy_viewport_line_count() -> Option<usize> {
-    copy_pane_line_count(crate::tui::CopySelectionPane::Chat)
-}
-
-pub(crate) fn side_pane_line_count() -> Option<usize> {
-    copy_pane_line_count(crate::tui::CopySelectionPane::SidePane)
-}
-
-pub(crate) fn input_pane_line_count() -> Option<usize> {
-    copy_pane_line_count(crate::tui::CopySelectionPane::Input)
-}
-
-pub(crate) fn copy_viewport_visible_range() -> Option<(usize, usize)> {
-    let snapshot = copy_snapshot_for_pane(crate::tui::CopySelectionPane::Chat)?;
-    Some((snapshot.scroll, snapshot.visible_end))
-}
-
-#[cfg(test)]
-pub(crate) fn side_pane_visible_range() -> Option<(usize, usize)> {
-    let snapshot = copy_snapshot_for_pane(crate::tui::CopySelectionPane::SidePane)?;
-    Some((snapshot.scroll, snapshot.visible_end))
-}
-
-pub(crate) fn copy_pane_first_visible_point(
-    pane: crate::tui::CopySelectionPane,
-) -> Option<crate::tui::CopySelectionPoint> {
-    let snapshot = copy_snapshot_for_pane(pane)?;
-    if snapshot.scroll >= snapshot.visible_end
-        || snapshot.scroll >= snapshot.wrapped_plain_line_count()
-    {
-        return None;
-    }
-    Some(crate::tui::CopySelectionPoint {
-        pane,
-        abs_line: snapshot.scroll,
-        column: 0,
-    })
-}
-
-pub(crate) fn copy_selection_text(range: crate::tui::CopySelectionRange) -> Option<String> {
-    if range.start.pane != range.end.pane {
-        return None;
-    }
-    let snapshot = copy_snapshot_for_pane(range.start.pane)?;
-    let (start, end) =
-        if (range.start.abs_line, range.start.column) <= (range.end.abs_line, range.end.column) {
-            (range.start, range.end)
-        } else {
-            (range.end, range.start)
-        };
-
-    if start.abs_line >= snapshot.wrapped_plain_line_count()
-        || end.abs_line >= snapshot.wrapped_plain_line_count()
-    {
-        return None;
-    }
-
-    copy_selection::copy_selection_text_any(&snapshot, start, end)
-}
-
-/// Compute `(char_count, line_count)` for the current copy selection without
-/// allocating the full joined selection string. Mirrors `copy_selection_text`
-/// so the status line "N chars · M lines" matches what would be copied, but is
-/// allocation-free so it can run cheaply on every render frame / drag move.
-pub(crate) fn copy_selection_metrics(
-    range: crate::tui::CopySelectionRange,
-) -> Option<(usize, usize)> {
-    if range.start.pane != range.end.pane {
-        return None;
-    }
-    let snapshot = copy_snapshot_for_pane(range.start.pane)?;
-    let (start, end) =
-        if (range.start.abs_line, range.start.column) <= (range.end.abs_line, range.end.column) {
-            (range.start, range.end)
-        } else {
-            (range.end, range.start)
-        };
-
-    if start.abs_line >= snapshot.wrapped_plain_line_count()
-        || end.abs_line >= snapshot.wrapped_plain_line_count()
-    {
-        return None;
-    }
-
-    if let Some(metrics) =
-        copy_selection::copy_selection_metrics_from_raw_lines(&snapshot, start, end)
-    {
-        return Some(metrics);
-    }
-
-    // Fallback for selections that start on unmapped chrome. Rare, so the
-    // allocation is acceptable and keeps metrics identical to copied text.
-    let text = copy_selection::copy_selection_text_from_wrapped_lines(&snapshot, start, end)?;
-    Some((text.chars().count(), text.split('\n').count().max(1)))
-}
-
 pub(crate) fn link_target_from_screen(column: u16, row: u16) -> Option<String> {
     let point = copy_point_from_screen(column, row)?;
     // Clicking a URL you are still composing should reposition the caret, not
     // open the link; only transcript/side-pane links are click-to-open.
-    if point.pane == crate::tui::CopySelectionPane::Input {
+    if matches!(
+        point.pane,
+        crate::tui::CopySelectionPane::Input | crate::tui::CopySelectionPane::Status
+    ) {
         return None;
     }
     let snapshot = copy_snapshot_for_pane(point.pane)?;
@@ -2769,7 +2631,10 @@ pub(crate) fn link_target_from_screen_with_state(
     app: &dyn TuiState,
 ) -> Option<String> {
     let point = copy_point_from_screen(column, row)?;
-    if point.pane == crate::tui::CopySelectionPane::Input {
+    if matches!(
+        point.pane,
+        crate::tui::CopySelectionPane::Input | crate::tui::CopySelectionPane::Status
+    ) {
         return None;
     }
     let snapshot = copy_snapshot_for_pane(point.pane)?;
@@ -3210,19 +3075,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         return;
     }
 
-    if !question_active && let Some(picker_cell) = app.account_picker_overlay() {
-        let mut picker = picker_cell.borrow_mut();
-        picker.render(frame);
-        finalize_frame_metrics(
-            app,
-            total_start,
-            Duration::ZERO,
-            total_start.elapsed(),
-            None,
-        );
-        return;
-    }
-
     if !question_active
         && app.activity_dashboard_open()
         && let Some(data) = app.activity_dashboard_render_data()
@@ -3592,6 +3444,8 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         record_status_area(status);
         if status_height > 0 {
             input_ui::draw_status(frame, app, status, pending_count);
+            chrome_selection::record_rect(status);
+            chrome_selection::finalize_and_highlight(frame, app);
         }
         finalize_frame_metrics(
             app,
@@ -3678,6 +3532,21 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     } else {
         0
     };
+    let terminal_clear_collapsed =
+        !question_active && !swarm_page_active && app.terminal_clear_collapsed();
+    let working_tip_height = reserve_rows(u16::from(
+        status_height > 0
+            && working_tips::should_show_working_tip(
+                app,
+                chat_area.width,
+                available_height,
+                question_active
+                    || onboarding_welcome
+                    || swarm_page_active
+                    || side_panel_fullscreen
+                    || terminal_clear_collapsed,
+            ),
+    ));
     let composer_rules_height = if !question_active
         && available_height >= 10
         && app.login_input_hint().is_none()
@@ -3691,6 +3560,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         .min(chrome_rows.saturating_sub(composer_rules_height));
     let composer_height = input_height + composer_rules_height;
     let fixed_chrome_height = status_height
+        + working_tip_height
         + queued_height
         + swarm_strip_height
         + notification_height
@@ -3700,8 +3570,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         + blocker_height
         + composer_height
         + donut_height;
-    let terminal_clear_collapsed =
-        !question_active && !swarm_page_active && app.terminal_clear_collapsed();
     let task_inset = left_aligned_content_inset(chat_area.width, app.centered_mode());
     let height_without_chrome = available_height.saturating_sub(fixed_chrome_height);
     let task_capacity = height_without_chrome.saturating_sub(min_messages_height);
@@ -3725,12 +3593,13 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // On short screens a task can use the optional shortcut row, leaving the
     // input, status and transcript visible.
     let overscroll_height = overscroll_height.min(task_capacity.saturating_sub(todo_height));
+    let status_block_height = status_height + working_tip_height;
     let turn_status_height = if question_active || app.turn_footer().is_some() || todo_height > 0 {
-        status_height
+        status_block_height
     } else {
         0
     };
-    let footer_height = status_height - turn_status_height;
+    let footer_height = status_block_height - turn_status_height;
     let fixed_height = fixed_chrome_height + overscroll_height + todo_height;
     let overflows = |prepared: &PreparedChatFrame| {
         let started = Instant::now();
@@ -3899,10 +3768,19 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     } else {
         (chunks[7], chunks[9])
     };
-    let status_area = if turn_status_height > 0 {
+    let status_block = if turn_status_height > 0 {
         turn_status
     } else {
         footer
+    };
+    let status_area = Rect {
+        height: status_height.min(status_block.height),
+        ..status_block
+    };
+    let working_tip_area = Rect {
+        y: status_area.bottom(),
+        height: status_block.height.saturating_sub(status_area.height),
+        ..status_block
     };
     let has_composer_rules = composer_rules_height > 0 && composer_area.height >= 3;
     let input_area = input_ui::composer_input_area(composer_area, has_composer_rules);
@@ -3911,6 +3789,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     if swarm_strip_height > 0 {
         clear_area(frame, chunks[2]);
         frame.render_widget(Paragraph::new(swarm_strip_lines.clone()), chunks[2]);
+        chrome_selection::record_rect(chunks[2]);
     }
 
     // Capture layout info for visual debug
@@ -4134,6 +4013,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             capture.render_order.push("draw_queued".to_string());
         }
         input_ui::draw_queued(frame, app, chunks[1], first_queued_prompt);
+        chrome_selection::record_rect(chunks[1]);
     }
     if let Some(ref mut capture) = debug_capture {
         capture.render_order.push("draw_status".to_string());
@@ -4141,14 +4021,21 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let status = draw_jump_to_latest(frame, app, status_area);
     record_status_area(status);
     input_ui::draw_status(frame, app, status, pending_count);
+    chrome_selection::record_rect(status_area);
+    if !working_tip_area.is_empty() {
+        working_tips::draw_working_tip(frame, app, working_tip_area);
+        chrome_selection::record_rect(working_tip_area);
+    }
     let todo_area = Rect {
         x: chunks[8].x.saturating_add(task_inset),
         width: chunks[8].width.saturating_sub(task_inset),
         ..chunks[8]
     };
     viewport::draw_pinned_todo_band(frame, todo_area, todo_lines, todo_more_line);
+    chrome_selection::record_rect(todo_area);
     if notification_height > 0 {
         input_ui::draw_notification(frame, app, chunks[3]);
+        chrome_selection::record_rect(chunks[3]);
     }
     if let Some(ref mut capture) = debug_capture {
         capture.render_order.push("draw_input".to_string());
@@ -4162,6 +4049,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
 
     if blocker_height > 0 {
         frame.render_widget(Paragraph::new(blocker_lines), blocker_area);
+        chrome_selection::record_rect(blocker_area);
     }
 
     if pop_message_callout_height > 0 {
@@ -4172,6 +4060,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             ..chunks[10]
         };
         input_ui::draw_pop_message_callout(frame, app, callout_area);
+        chrome_selection::record_rect(callout_area);
     }
 
     let model_in_composer =
@@ -4186,7 +4075,9 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
 
     if overscroll_height > 0 {
         input_ui::draw_overscroll_status(frame, app, chunks[12], model_in_composer);
+        chrome_selection::record_rect(chunks[12]);
     }
+    chrome_selection::finalize_and_highlight(frame, app);
 
     if donut_height > 0 {
         animations::draw_idle_animation(frame, app, chunks[6]);

@@ -116,7 +116,8 @@ impl Agent {
             // Start provider transport setup before deriving and potentially
             // compacting the request history. This is the first point where the
             // stable request settings are available.
-            let (mut tools, mut split_prompt, request_mode) = self.provider_request_context().await;
+            let (mut tools, mut split_prompt, request_mode, mut prompt_context_info) =
+                self.provider_request_context().await;
             self.provider
                 .prewarm(&tools, &split_prompt.static_part)
                 .await;
@@ -150,22 +151,25 @@ impl Agent {
             if compacted
                 || crate::tool::permission_gate::current_mode(&self.session.id) != request_mode
             {
-                (tools, split_prompt, _) = self.provider_request_context().await;
+                (tools, split_prompt, _, prompt_context_info) =
+                    self.provider_request_context().await;
             }
 
             let messages: std::sync::Arc<[Message]> = messages.into();
-            // Non-blocking memory: uses pending result from last turn, spawns check for next turn
-            let memory_pending = self.build_memory_prompt_nonblocking_shared(
-                std::sync::Arc::clone(&messages),
-                Some(std::sync::Arc::new({
-                    let event_tx = event_tx.clone();
-                    move |event| {
-                        let _ = event_tx.send(event);
-                    }
-                })),
-            );
+            // Bounded non-blocking turn-1 local project BM25 memory recall + extraction hook
+            let memory_pending = self
+                .build_memory_prompt_for_turn_shared(
+                    std::sync::Arc::clone(&messages),
+                    Some(std::sync::Arc::new({
+                        let event_tx = event_tx.clone();
+                        move |event| {
+                            let _ = event_tx.send(event);
+                        }
+                    })),
+                )
+                .await;
             // Use split prompt for better caching - static content cached, dynamic not
-            self.log_prompt_prefix_accounting(&split_prompt, &tools);
+            self.log_prompt_prefix_accounting(&split_prompt, &tools, &prompt_context_info);
 
             // Check for client-side cache violations before memory injection.
             // Memory is an ephemeral suffix that changes each turn; tracking it would cause
@@ -177,70 +181,19 @@ impl Agent {
             // wait and response stream.
             self.session.release_provider_messages_cache();
 
-            let mut cache_signature_messages =
-                if crate::config::config().features.message_timestamps {
-                    Message::with_timestamps(&messages)
-                } else {
-                    messages.iter().cloned().collect()
-                };
-            let mut ephemeral_signature_messages = Vec::new();
-
-            // Inject memory as a user message at the end (preserves cache prefix)
-            let mut messages_with_memory: Vec<Message> = messages.iter().cloned().collect();
-            if let Some(memory) = memory_pending.as_ref() {
-                let memory_count = memory.count.max(1);
-                let computed_age_ms = memory.computed_at.elapsed().as_millis() as u64;
-                crate::memory::record_injected_prompt(
-                    &memory.prompt,
-                    memory_count,
-                    computed_age_ms,
+            let (cache_signature_messages, ephemeral_signature_messages, messages_with_memory) =
+                self.assemble_turn_request_suffix(
+                    &messages,
+                    memory_pending.as_ref(),
+                    &tools,
+                    &event_tx,
+                    &mut batch_nudge_pending,
+                    &mut sequential_single_tool_rounds,
+                    &mut todo_nudge_sent,
+                    turn_tool_calls,
+                    &mut stuck_loop_nudge_pending,
+                    &mut repeated_failures,
                 );
-                self.record_memory_injection_in_session(memory);
-                let _ = event_tx.send(ServerEvent::MemoryInjected {
-                    count: memory_count,
-                    prompt: memory.prompt.clone(),
-                    display_prompt: memory.display_prompt.clone(),
-                    prompt_chars: memory.prompt.chars().count(),
-                    computed_age_ms,
-                });
-                let (memory_msg, persisted) = self.prepare_memory_injection_message(memory);
-                if !persisted {
-                    ephemeral_signature_messages.push(memory_msg.clone());
-                } else {
-                    cache_signature_messages.push(memory_msg.clone());
-                }
-                messages_with_memory.push(memory_msg);
-            }
-            if Self::should_inject_batch_nudge(
-                batch_nudge_pending,
-                tools.iter().any(|tool| tool.name == "batch"),
-            ) {
-                let nudge = Message::user(Self::BATCH_NUDGE);
-                ephemeral_signature_messages.push(nudge.clone());
-                messages_with_memory.push(nudge);
-                batch_nudge_pending = false;
-                sequential_single_tool_rounds = 0;
-            }
-            if Self::should_inject_todo_nudge(
-                todo_nudge_sent,
-                turn_tool_calls,
-                tools.iter().any(|tool| tool.name == "todo"),
-                crate::todo::load_todos(&self.session.id)
-                    .map(|t| t.is_empty())
-                    .unwrap_or(false),
-            ) {
-                let nudge = Message::user(Self::TODO_NUDGE);
-                ephemeral_signature_messages.push(nudge.clone());
-                messages_with_memory.push(nudge);
-                todo_nudge_sent = true;
-            }
-            if stuck_loop_nudge_pending {
-                let nudge = Message::user(Self::REPEATED_FAILURE_NUDGE);
-                ephemeral_signature_messages.push(nudge.clone());
-                messages_with_memory.push(nudge);
-                stuck_loop_nudge_pending = false;
-                repeated_failures.reset();
-            }
             logging::info(&format!(
                 "API call starting: {} messages, {} tools",
                 messages_with_memory.len(),
@@ -334,6 +287,7 @@ impl Agent {
                                                 reason: crate::protocol::TurnStopReason::LimitReached,
                                                 message: format!("Context limit exceeded after {} compaction retries", Self::MAX_CONTEXT_LIMIT_RETRIES),
                                                 provider_stop_reason: None,
+                                                notice: None,
                                             });
                                             return Err(anyhow::anyhow!(
                                                 "Context limit exceeded after {} compaction retries",
@@ -509,6 +463,7 @@ impl Agent {
                                         Self::MAX_CONTEXT_LIMIT_RETRIES
                                     ),
                                     provider_stop_reason: None,
+                                    notice: None,
                                 });
                                 return Err(anyhow::anyhow!(
                                     "Context limit exceeded after {} compaction retries",
@@ -1139,6 +1094,7 @@ impl Agent {
                     StreamEvent::Error {
                         message,
                         retry_after_secs,
+                        notice,
                     } => {
                         usage_recorder.finish();
                         if self.try_auto_compact_after_context_limit(&message) {
@@ -1168,6 +1124,7 @@ impl Agent {
                                         Self::MAX_CONTEXT_LIMIT_RETRIES
                                     ),
                                     provider_stop_reason: None,
+                                    notice: None,
                                 });
                                 return Err(anyhow::anyhow!(
                                     "Context limit exceeded after {} compaction retries",
@@ -1194,7 +1151,9 @@ impl Agent {
                                 ),
                             ],
                         );
-                        return Err(StreamError::new(message, retry_after_secs).into());
+                        return Err(
+                            StreamError::with_notice(message, retry_after_secs, notice).into()
+                        );
                     }
                 }
             }
@@ -1645,7 +1604,6 @@ impl Agent {
             // Execute tools and add results (running contiguous read-only waves
             // concurrently while keeping mutating/command calls strictly sequential)
             let tool_count = tool_calls.len();
-            turn_tool_calls += tool_count;
             let mut malformed_calls: Vec<MalformedToolCallInfo> = Vec::new();
             let mut executed_valid_call = false;
             let mut tool_results_dirty = false;
@@ -1802,7 +1760,12 @@ impl Agent {
                                 }
                             });
                         }
-                        let wave_results = futures::future::join_all(wave_futs).await;
+                        let mut wave_results = futures::future::join_all(wave_futs).await;
+                        crate::tool::batch::apply_parallel_wave_budget(
+                            wave_slice,
+                            &mut wave_results,
+                            crate::tool::batch::PARALLEL_OUTPUT_TOTAL_BUDGET_BYTES,
+                        );
                         let mut wave_interrupted = false;
                         for (wtc, (result, elapsed, interrupted)) in
                             wave_slice.iter().zip(wave_results)
@@ -1869,6 +1832,9 @@ impl Agent {
                                 Ok(output) => {
                                     repeated_failures.record_success();
                                     let output = cap_tool_output_for_history(&wtc.name, output);
+                                    self.record_delivered_tool_exposure(
+                                        &wtc.name, &wtc.input, &output, false,
+                                    );
                                     let _ = event_tx.send(ServerEvent::ToolDone {
                                         tool_duration_ms: Some(elapsed.as_millis() as u64),
                                         id: wtc.id.clone(),
@@ -1929,6 +1895,10 @@ impl Agent {
                         if inline_output_tap {
                             self.publish_inline_tail();
                         }
+                        // All wave subcalls have finished and settled any
+                        // delivered claims; release anything still in-flight
+                        // from errored or interrupted reads in this wave.
+                        self.release_in_flight_nested_instructions();
                         if wave_interrupted || self.is_user_cancel() || self.is_graceful_shutdown()
                         {
                             let user_cancelled = self.is_user_cancel();
@@ -2226,6 +2196,9 @@ impl Agent {
                         Ok(output) => {
                             repeated_failures.record_success();
                             let output = cap_tool_output_for_history(&tc.name, output);
+                            self.record_delivered_tool_exposure(
+                                &tc.name, &tc.input, &output, false,
+                            );
                             let _ = event_tx.send(ServerEvent::ToolDone {
                                 tool_duration_ms: Some(tool_start.elapsed().as_millis() as u64),
                                 id: tc.id.clone(),
@@ -2258,6 +2231,9 @@ impl Agent {
                             tool_results_dirty = true;
                         }
                         Err(e) => {
+                            if matches!(tc.name.as_str(), "read" | "batch") {
+                                self.release_in_flight_nested_instructions();
+                            }
                             if repeated_failures.record_failure(&tc.name, &tc.input) {
                                 stuck_loop_nudge_pending = true;
                             }
@@ -2293,6 +2269,9 @@ impl Agent {
                     ));
                     if let Some(handle) = background_handle {
                         handle.abort();
+                    }
+                    if matches!(tc.name.as_str(), "read" | "batch") {
+                        self.release_in_flight_nested_instructions();
                     }
 
                     let interrupted_msg = format!(
@@ -2348,6 +2327,9 @@ impl Agent {
                     ));
                     if let Some(handle) = background_handle {
                         handle.abort();
+                    }
+                    if matches!(tc.name.as_str(), "read" | "batch") {
+                        self.release_in_flight_nested_instructions();
                     }
 
                     // For selfdev reload and wait-like tools, the interruption is expected:

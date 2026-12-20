@@ -847,3 +847,76 @@ fn detect_plugin_hooks_scans_roots_without_executing() {
     assert!(!found[0].enabled);
     assert!(!marker.exists(), "detection must never run hook scripts");
 }
+
+#[test]
+fn hook_entry_matchers_deserialize_compatibly_and_filter_tools_and_paths() {
+    let cfg: crate::config::HooksConfig = toml::from_str(
+        r#"
+post_tool_feedback = [
+  "always-hook.sh",
+  { command = "contract-hook.sh", tools = ["edit", "write"], paths = ["crates/rayucode-harness-api/**", "sdk/typescript/**"] }
+]
+"#,
+    )
+    .expect("parse mixed legacy and matched hook entries");
+
+    let entries = cfg.post_tool_feedback.as_ref().expect("entries").entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].command(), "always-hook.sh");
+    assert!(entries[0].tools().is_empty());
+    assert_eq!(entries[1].command(), "contract-hook.sh");
+    assert_eq!(entries[1].tools(), &["edit", "write"]);
+
+    // Verify glob matcher and entry filtering without spawning subprocesses.
+    assert!(hook_glob_matches(
+        "crates/rayucode-harness-api/**",
+        "crates/rayucode-harness-api/src/lib.rs"
+    ));
+    assert!(!hook_glob_matches(
+        "crates/rayucode-harness-api/**",
+        "crates/rayucode-base/src/prompt.rs"
+    ));
+    assert!(entry_matches_tool_call(
+        &entries[1],
+        "edit",
+        &["crates/rayucode-harness-api/src/lib.rs".to_string()]
+    ));
+    assert!(!entry_matches_tool_call(
+        &entries[1],
+        "read",
+        &["crates/rayucode-harness-api/src/lib.rs".to_string()]
+    ));
+    assert!(!entry_matches_tool_call(
+        &entries[1],
+        "edit",
+        &["crates/rayucode-base/src/prompt.rs".to_string()]
+    ));
+    // Legacy scalar entry still matches everything.
+    assert!(entry_matches_tool_call(&entries[0], "read", &[]));
+
+    // apply_patch (using its real `patch_text` field) and unified patch inputs
+    // extract touched file paths cleanly (including tab-timestamped headers),
+    // and repeated `**` patterns finish instantaneously in polynomial time.
+    let ap_paths = extract_paths_from_tool_input(
+        &serde_json::json!({
+            "patch_text": "*** Begin Patch\n*** Update File: crates/rayucode-harness-api/src/lib.rs\n*** End Patch\n"
+        }),
+        None,
+    );
+    assert!(entry_matches_tool_call(&entries[1], "edit", &ap_paths));
+    let unified_paths = extract_paths_from_tool_input(
+        &serde_json::json!({
+            "patch_text": "--- a/sdk/typescript/src/protocol.ts\t2026-01-01\n+++ b/sdk/typescript/src/protocol.ts\t2026-01-01\n"
+        }),
+        None,
+    );
+    assert!(entry_matches_tool_call(
+        &entries[1],
+        "write",
+        &unified_paths
+    ));
+    assert!(!hook_glob_matches(
+        "**/**/**/**/**/**/nonexistent.rs",
+        "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/file.rs"
+    ));
+}

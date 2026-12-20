@@ -2606,36 +2606,5 @@ fn test_remote_model_changed_for_same_model_adopts_window_silently() {
     );
 }
 
-/// Issue #1504: the effort chip must follow the effort the server reports for
-/// the switched-to model: adopt a new level, clear on `None`, and leave the
-/// running model's effort untouched when the switch fails.
-#[test]
-fn test_remote_model_changed_updates_reasoning_effort() {
-    let mut app = create_test_app();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _guard = rt.enter();
-    let mut remote = crate::tui::backend::RemoteConnection::dummy();
-    remote.mark_history_loaded();
-    app.is_remote = true;
 
-    app.remote_reasoning_effort = Some("medium".to_string());
-    app.handle_server_event(model_changed_event(None, Some("high")), &mut remote);
-    assert_eq!(app.remote_reasoning_effort.as_deref(), Some("high"));
-
-    app.handle_server_event(model_changed_event(None, None), &mut remote);
-    assert!(
-        app.remote_reasoning_effort.is_none(),
-        "a switch to a model without effort must clear the chip"
-    );
-
-    app.remote_reasoning_effort = Some("low".to_string());
-    app.handle_server_event(
-        model_changed_event(Some("switch failed"), None),
-        &mut remote,
-    );
-    assert_eq!(
-        app.remote_reasoning_effort.as_deref(),
-        Some("low"),
-        "a failed switch keeps the running model's effort"
-    );
-}
+include!("remote_events_reload_04_part_02.rs");

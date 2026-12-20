@@ -131,6 +131,7 @@ pub(super) async fn cancel_spawned_descendant_turns(
                 reason: crate::protocol::TurnStopReason::Interrupted,
                 message: format!("Stopped because its coordinator {session_id} was interrupted."),
                 provider_stop_reason: None,
+                notice: None,
             },
         )
         .await;
@@ -920,8 +921,20 @@ async fn broadcast_swarm_status_now(
 
     // Snapshot file touches and non-blocking session metadata before locking
     // `swarm_members` so we never hold the member map lock across `.await`.
-    let file_touch = FILE_TOUCH_HOOK.read().ok().and_then(|guard| guard.clone());
-    let sessions = SESSIONS_HOOK.read().ok().and_then(|guard| guard.clone());
+    let file_touch = match FILE_TOUCH_HOOK.read() {
+        Ok(guard) => guard.clone(),
+        Err(err) => {
+            crate::logging::debug(&format!("swarm FILE_TOUCH_HOOK lock poisoned: {err}"));
+            None
+        }
+    };
+    let sessions = match SESSIONS_HOOK.read() {
+        Ok(guard) => guard.clone(),
+        Err(err) => {
+            crate::logging::debug(&format!("swarm SESSIONS_HOOK lock poisoned: {err}"));
+            None
+        }
+    };
     let mut files_by_session: HashMap<String, Vec<String>> = HashMap::new();
     let mut meta_by_session: HashMap<String, NonBlockingSessionMeta> = HashMap::new();
     for sid in &session_ids {
@@ -2097,56 +2110,30 @@ pub(super) async fn run_swarm_task(
     prompt: &str,
 ) -> Result<String> {
     let started = Instant::now();
-    let (provider, registry, session_id, working_dir, coordinator, configured_model) = {
+    let (provider, registry, session_id, working_dir, decision) = {
         let agent = agent.lock().await;
-        // Raw value (may name a profile); resolved to a model below.
-        let configured_model = agent.subagent_model().or_else(|| {
-            Session::read_agent_model_overrides(agent.session_id())
-                .get("swarm")
-                .cloned()
-                .or_else(|| crate::config::config().agents.swarm_model.clone())
-        });
+        // Resolve once through the shared worker policy. Planner-generated
+        // `subagent_type` labels never override the user/admin worker model.
+        let decision =
+            super::comm_session::resolve_agent_subagent_model_decision(&agent, None, None)?;
         (
             agent.provider_fork(),
             agent.registry(),
             agent.session_id().to_string(),
             agent.working_dir().map(PathBuf::from),
-            super::comm_session::TaskCoordinatorIdentity {
-                model: Some(agent.provider_model()),
-                provider_key: agent.session_provider_key(),
-                route_api_method: agent.session_route_api_method(),
-                is_canary: agent.is_canary(),
-            },
-            configured_model,
+            decision,
         )
     };
-    // A task type naming an agent profile picks that profile's model. Other
-    // types fall back to the session/global swarm default, then inherit.
-    let profiles = crate::session::effective_agent_profiles_for(&session_id);
-    let profile = crate::config::find_agent_profile(&profiles, subagent_type).or_else(|| {
-        configured_model
-            .as_deref()
-            .and_then(|model| crate::config::find_agent_profile(&profiles, model))
-    });
-    let selection = super::comm_session::resolve_task_spawn_selection(
-        profile.map(|profile| profile.model.clone()),
-        configured_model.map(|model| crate::session::resolve_profile_reference(&profiles, &model)),
-        &coordinator,
-    );
-    let profile_effort = profile.and_then(|profile| profile.effort.clone());
     let parent_session_id = session_id.clone();
     let mut session = Session::create(
         Some(session_id),
         Some(format!("{} (@{} swarm)", description, subagent_type)),
     );
     let child_session_id = session.id.clone();
-    // Resolved model + exact auth route. When inheriting this is the
-    // coordinator's identity, so the worker keeps the same provider/auth
-    // route (OAuth vs API, openai-compatible profile).
-    session.model = selection.model.or(coordinator.model);
-    session.provider_key = selection.provider_key;
-    session.route_api_method = selection.route_api_method;
-    if let Some(effort) = profile_effort {
+    session.model = decision.model.clone();
+    session.provider_key = decision.provider_key.clone();
+    session.route_api_method = decision.route_api_method.clone();
+    if let Some(effort) = decision.effort.clone() {
         session.reasoning_effort = Some(effort);
     }
     if let Some(dir) = working_dir {
@@ -2160,6 +2147,7 @@ pub(super) async fn run_swarm_task(
             ("parent_session_id", parent_session_id.clone()),
             ("child_session_id", child_session_id.clone()),
             ("subagent_type", subagent_type.to_string()),
+            ("model_source", decision.source.as_str().to_string()),
             ("description_chars", description.chars().count().to_string()),
             ("prompt_chars", prompt.chars().count().to_string()),
         ],
@@ -2182,6 +2170,25 @@ pub(super) async fn run_swarm_task(
         .apply_to_allowed_set(&mut allowed);
 
     let mut worker = Agent::new_with_session(provider, registry, session, Some(allowed));
+    if let Some(model) = decision.model.as_deref() {
+        let allow_stale_credential_fallback = !decision.is_explicit_user_pin()
+            && decision.source != super::comm_session::SubagentModelSource::RayuAdminDefault;
+        super::headless::apply_and_verify_worker_model_switch(
+            &mut worker,
+            model,
+            decision.provider_key.as_deref(),
+            decision.route_api_method.as_deref(),
+            allow_stale_credential_fallback,
+        )?;
+    }
+    if let Some(effort) = decision
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        let _ = worker.set_reasoning_effort(effort);
+    }
     crate::session_env::inherit_session_env(&parent_session_id, &child_session_id);
     crate::tool::permission_modes::inherit_ephemeral_for_worker(
         &parent_session_id,
@@ -2230,34 +2237,19 @@ pub(super) async fn run_swarm_message(agent: Arc<Mutex<Agent>>, message: &str) -
         "message_start",
         vec![("message_chars", message.chars().count().to_string())],
     );
-    let (working_dir, session_id) = {
+    let working_dir = {
         let agent = agent.lock().await;
-        (
-            agent.working_dir().map(|dir| dir.to_string()),
-            agent.session_id().to_string(),
-        )
+        agent.working_dir().map(|dir| dir.to_string())
     };
     let working_dir_hint = working_dir
         .as_deref()
         .map(|dir| format!("Working directory: {}\n", dir))
         .unwrap_or_default();
-    let profiles = crate::session::effective_agent_profiles_for(&session_id);
-    let profile_hint = if profiles.is_empty() {
-        String::new()
-    } else {
-        let mut hint = String::from(
-            "Set subagent_type to one of these user agent profiles when it fits the subtask, else \"general\":\n",
-        );
-        for profile in &profiles {
-            hint.push_str(&format!("- {}: {}\n", profile.name, profile.description));
-        }
-        hint
-    };
 
     let planner_prompt = format!(
         "{working_dir_hint}You are a task planner. Break the request into 2-4 subtasks. \
-Return ONLY a JSON array of objects with keys: description, prompt, subagent_type. \
-No extra text.\n{profile_hint}\nRequest:\n{message}"
+Return ONLY a JSON array of objects with keys: description, prompt, subagent_type (descriptive label such as \"general\"). \
+No extra text.\n\nRequest:\n{message}"
     );
 
     let plan_text = {

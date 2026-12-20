@@ -1,5 +1,56 @@
 use super::*;
 
+async fn dispatch_remote_agent_model_picker_enter(
+    app: &mut App,
+    remote: &mut RemoteConnection,
+) -> Result<()> {
+    let (subagent_model, agent_choice) = {
+        let Some(ref picker) = app.inline_interactive_state else {
+            return Ok(());
+        };
+        let entry = picker
+            .filtered
+            .get(picker.selected)
+            .and_then(|index| picker.entries.get(*index));
+        let subagent_model = entry.and_then(|entry| match entry.action {
+            crate::tui::PickerAction::SubagentModelChoice { inherit: true } => Some(None),
+            crate::tui::PickerAction::SubagentModelChoice { inherit: false } => Some(Some(
+                crate::tui::app::inline_interactive::subagent_picker_model_spec(entry),
+            )),
+            _ => None,
+        });
+        let agent_choice = entry.and_then(|entry| match entry.action {
+            crate::tui::PickerAction::AgentModelChoice {
+                target,
+                clear_override,
+            } => Some((
+                match target {
+                    crate::tui::AgentModelTarget::Swarm => "swarm",
+                    crate::tui::AgentModelTarget::Review => "review",
+                    crate::tui::AgentModelTarget::Judge => "judge",
+                    crate::tui::AgentModelTarget::Memory => "memory",
+                    crate::tui::AgentModelTarget::Ambient => "ambient",
+                }
+                .to_string(),
+                (!clear_override).then(|| {
+                    crate::tui::app::inline_interactive::subagent_picker_model_spec(entry)
+                }),
+            )),
+            _ => None,
+        });
+        (subagent_model, agent_choice)
+    };
+    if let Some(model) = subagent_model {
+        remote.set_subagent_model(model).await?;
+    }
+    if let Some((target, model)) = agent_choice {
+        let global = app.agent_models_global_scope;
+        app.pending_agent_model_request_id =
+            Some(remote.set_agent_model(target, model, global).await?);
+    }
+    Ok(())
+}
+
 pub(in crate::tui::app) async fn handle_remote_key_event(
     app: &mut App,
     event: KeyEvent,
@@ -97,14 +148,6 @@ pub(super) async fn handle_remote_key_internal(
         return app.handle_login_picker_key(code, modifiers);
     }
 
-    if app.account_picker_overlay.is_some() {
-        if let Some(command) = app.next_account_picker_action(code, modifiers)? {
-            app.handle_account_picker_command_remote(remote, command)
-                .await?;
-        }
-        return Ok(());
-    }
-
     // Copy-selection mode owns the keyboard, mirroring the local path in
     // `input::handle_modal_key`. Without this, Enter/Y fell through to the
     // composer in client mode: Enter submitted the draft and letters were
@@ -134,56 +177,27 @@ pub(super) async fn handle_remote_key_internal(
         && !picker.preview
     {
         if code == KeyCode::Enter {
-            let subagent_model = picker
-                .filtered
-                .get(picker.selected)
-                .and_then(|index| picker.entries.get(*index))
-                .and_then(|entry| match entry.action {
-                    crate::tui::PickerAction::SubagentModelChoice { inherit: true } => Some(None),
-                    crate::tui::PickerAction::SubagentModelChoice { inherit: false } => Some(Some(
-                        crate::tui::app::inline_interactive::subagent_picker_model_spec(entry),
-                    )),
-                    _ => None,
-                });
-            if let Some(model) = subagent_model {
-                remote.set_subagent_model(model).await?;
-            }
-            if let Some((target, model)) = picker
-                .filtered
-                .get(picker.selected)
-                .and_then(|index| picker.entries.get(*index))
-                .and_then(|entry| match entry.action {
-                    crate::tui::PickerAction::AgentModelChoice {
-                        target,
-                        clear_override,
-                    } => Some((
-                        match target {
-                            crate::tui::AgentModelTarget::Swarm => "swarm",
-                            crate::tui::AgentModelTarget::Review => "review",
-                            crate::tui::AgentModelTarget::Judge => "judge",
-                            crate::tui::AgentModelTarget::Memory => "memory",
-                            crate::tui::AgentModelTarget::Ambient => "ambient",
-                        }
-                        .to_string(),
-                        (!clear_override).then(|| {
-                            crate::tui::app::inline_interactive::subagent_picker_model_spec(entry)
-                        }),
-                    )),
-                    _ => None,
-                })
-            {
-                let global = app.agent_models_global_scope;
-                app.pending_agent_model_request_id =
-                    Some(remote.set_agent_model(target, model, global).await?);
-            }
+            dispatch_remote_agent_model_picker_enter(app, remote).await?;
         }
         return app.handle_inline_interactive_key(code, modifiers);
     }
 
     if app.handle_transcript_view_key(code, modifiers)
         || app.handle_theme_picker_key(code, modifiers)
-        || app.handle_inline_interactive_preview_key(&code, modifiers)?
     {
+        return Ok(());
+    }
+
+    if code == KeyCode::Enter
+        && app
+            .inline_interactive_state
+            .as_ref()
+            .is_some_and(|picker| picker.preview && !picker.filtered.is_empty())
+    {
+        dispatch_remote_agent_model_picker_enter(app, remote).await?;
+    }
+
+    if app.handle_inline_interactive_preview_key(&code, modifiers)? {
         return Ok(());
     }
     if input::handle_shortcut_help_key(app, code, modifiers) {
@@ -530,10 +544,6 @@ pub(super) async fn handle_remote_key_internal(
         return Ok(());
     }
 
-    if input::handle_account_shortcut(app, code, modifiers) {
-        return Ok(());
-    }
-
     if handle_ctrl_kill_to_end(app, code, modifiers) {
         return Ok(());
     }
@@ -744,6 +754,11 @@ pub(super) async fn handle_remote_key_internal(
         return Ok(());
     }
 
+    if input::is_alternate_enter(code, modifiers) && app.pending_login.is_some() {
+        app.submit_input();
+        return Ok(());
+    }
+
     if input::is_alternate_enter(code, modifiers) && !app.input.trim().starts_with('/') {
         if app.activate_picker_from_preview() {
             return Ok(());
@@ -880,6 +895,8 @@ pub(super) async fn handle_remote_key_internal(
                 .unwrap_or(false)
             {
                 app.inline_interactive_state = None;
+                input::clear_input_for_escape(app);
+            } else if app.cancel_cancellable_pending_login() {
                 input::clear_input_for_escape(app);
             } else if app.is_processing && app.has_pending_user_followup() {
                 // The user typed a new prompt while this turn ran, then hit

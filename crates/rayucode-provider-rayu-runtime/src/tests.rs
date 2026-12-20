@@ -13,6 +13,7 @@ const RAYU_ENV_KEYS: &[&str] = &[
     "RAYU_CONFIG_DIR",
     "RAYU_HOME",
     "RAYU_CLIENT_PRODUCT",
+    "RAYU_CONNECTIVITY_RECOVERY_WINDOW_SECS",
 ];
 
 struct EnvGuard {
@@ -1050,7 +1051,7 @@ async fn transient_504_exhausts_bounded_attempts_and_preserves_gateway_error() {
 #[tokio::test]
 async fn transport_error_after_message_end_does_not_replay() {
     let open: retry::OpenFn =
-        Arc::new(|| -> RetryFuture { panic!("a finished message must not be replayed") });
+        Arc::new(|_| -> RetryFuture { panic!("a finished message must not be replayed") });
     let stream = retry::transport_retry_stream(
         stream_of(vec![
             Ok(StreamEvent::TextDelta("done".into())),
@@ -1477,7 +1478,7 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_402.contains("HTTP 402") && err_402.contains("/plans"),
+        err_402.contains("team has no active credit plan") && err_402.contains("/dashboard/plan"),
         "{err_402}"
     );
 
@@ -1488,7 +1489,8 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_plan.contains("not available on your current Rayu plan") && err_plan.contains("/plans"),
+        err_plan.contains("not available on your current Rayu plan")
+            && err_plan.contains("/dashboard/plan"),
         "{err_plan}"
     );
 
@@ -1499,7 +1501,8 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_weekly.contains("use all credits") && err_weekly.contains("one-way until weekly reset"),
+        err_weekly.to_ascii_lowercase().contains("use all credits")
+            && err_weekly.contains("next billing renewal"),
         "{err_weekly}"
     );
 
@@ -1510,7 +1513,10 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .unwrap()
         .to_string();
     assert!(
-        err_team_weekly.contains("team admin") && !err_team_weekly.contains("use all credits"),
+        err_team_weekly.contains("team admin")
+            && !err_team_weekly
+                .to_ascii_lowercase()
+                .contains("use all credits"),
         "{err_team_weekly}"
     );
 
@@ -1523,7 +1529,8 @@ async fn gateway_errors_surface_exact_structured_messages_for_rayu_auth_and_api_
         .to_string();
     assert!(
         err_period.contains("credit limit for this billing period")
-            && err_period.contains("/plans"),
+            && err_period.contains("/dashboard/plan")
+            && err_period.contains("/dashboard/credits"),
         "{err_period}"
     );
     assert_eq!(server2.join().unwrap().len(), 5);
@@ -1672,141 +1679,4 @@ async fn gateway_headers_honor_client_product_and_401_refresh_distinguishes_outa
     assert_eq!(server3.join().unwrap().len(), 2);
 }
 
-#[tokio::test]
-async fn shared_daemon_forks_isolate_product_tokens_headers_and_catalogs() {
-    let test = test_env();
-    let write_user = |product: rayucode_core::product::Product, id: i64, token: &str| {
-        rayucode_base::rayu::write_session_for(
-            product,
-            &rayucode_base::rayu::RayuSession {
-                access_token: token.into(),
-                refresh_token: format!("refresh-{id}"),
-                expires_at: now_ms() + 3_600_000,
-                user: rayucode_base::rayu::RayuSessionUser {
-                    id,
-                    email: Some(format!("user{id}@example.invalid")),
-                    display_name: None,
-                    avatar_url: None,
-                    role: "user".into(),
-                },
-            },
-        )
-        .unwrap();
-    };
-    write_user(
-        rayucode_core::product::Product::Desktop,
-        101,
-        "jwt-desktop-101",
-    );
-    write_user(
-        rayucode_core::product::Product::Vscode,
-        202,
-        "jwt-vscode-202",
-    );
-
-    // Mock 2 entitlements fetches + 2 gateway completions (Desktop then VS Code).
-    let (addr, server) = spawn_mock_with_headers(vec![
-        (
-            "200 OK",
-            "",
-            r#"{"allowedModels":[{"code":"desktop-pro-model","label":"Desktop Pro"}]}"#.to_string(),
-        ),
-        (
-            "200 OK",
-            "",
-            r#"{"allowedModels":[{"code":"vscode-lite-model","label":"VS Code Lite"}]}"#
-                .to_string(),
-        ),
-        ("200 OK", "", complete_sse("desktop ok")),
-        ("200 OK", "", complete_sse("vscode ok")),
-    ]);
-    test.env.set("RAYU_API_URL", format!("http://{addr}"));
-    test.env.set("RAYU_GATEWAY_URL", format!("http://{addr}"));
-
-    let root = RayuProvider::new();
-    let desktop = root.fork();
-    let vscode = root.fork();
-    let cli = root.fork();
-    desktop.set_client_product(rayucode_core::product::Product::Desktop);
-    vscode.set_client_product(rayucode_core::product::Product::Vscode);
-    cli.set_client_product(rayucode_core::product::Product::Cli);
-
-    assert_ne!(
-        desktop.catalog_sharing_identity(),
-        vscode.catalog_sharing_identity()
-    );
-    assert_ne!(
-        desktop.catalog_sharing_identity(),
-        cli.catalog_sharing_identity()
-    );
-
-    desktop.prefetch_models().await.unwrap();
-    vscode.prefetch_models().await.unwrap();
-    assert_eq!(
-        desktop.available_models_display(),
-        vec!["desktop-pro-model"]
-    );
-    assert_eq!(vscode.available_models_display(), vec!["vscode-lite-model"]);
-    assert!(cli.available_models_display().is_empty());
-
-    // Stream completions from both forked handles sharing the same Arc<CatalogCache>.
-    let d_stream = desktop
-        .complete(&user_message("hi desktop"), &[], "", None)
-        .await
-        .unwrap();
-    let d_events: Vec<StreamEvent> = d_stream
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(text_after_rollback(&d_events), "desktop ok");
-
-    let v_stream = vscode
-        .complete(&user_message("hi vscode"), &[], "", None)
-        .await
-        .unwrap();
-    let v_events: Vec<StreamEvent> = v_stream
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(text_after_rollback(&v_events), "vscode ok");
-
-    // Signed-out CLI must fail without inheriting Desktop or VS Code tokens.
-    let cli_err = cli
-        .complete(&user_message("hi cli"), &[], "", None)
-        .await
-        .err()
-        .expect("signed-out CLI must fail");
-    assert!(
-        cli_err.to_string().contains("No Rayu") || cli_err.to_string().contains("No Rayu models"),
-        "{cli_err}"
-    );
-
-    let captured = server.join().unwrap();
-    assert_eq!(captured.len(), 4);
-    assert_eq!(
-        captured[0].header("authorization"),
-        Some("Bearer jwt-desktop-101")
-    );
-    assert_eq!(
-        captured[1].header("authorization"),
-        Some("Bearer jwt-vscode-202")
-    );
-    assert_eq!(
-        captured[2].header("authorization"),
-        Some("Bearer jwt-desktop-101")
-    );
-    assert_eq!(captured[2].header("x-rayu-client"), Some("studio"));
-    assert_eq!(
-        captured[3].header("authorization"),
-        Some("Bearer jwt-vscode-202")
-    );
-    assert_eq!(captured[3].header("x-rayu-client"), Some("rayucode"));
-
-    // Invalidating Desktop's catalog on logout must leave VS Code's memory catalog intact.
-    desktop.on_auth_changed();
-    assert_eq!(vscode.available_models_display(), vec!["vscode-lite-model"]);
-}
+mod part_02;

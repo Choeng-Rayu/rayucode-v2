@@ -13,6 +13,7 @@ pub(super) enum Completion {
 pub(super) struct PairingWatch {
     generation: u128,
     next_check: Instant,
+    consecutive_misses: u8,
 }
 
 pub(super) fn handle(app: &mut App, input: &str) -> bool {
@@ -51,20 +52,39 @@ pub(super) fn handle(app: &mut App, input: &str) -> bool {
     let input = input.trim();
     let status = match input {
         "/telegram-bot" | "/telegram-bot status" => match telegram_remote::load() {
-            Ok(Some(link)) => format!("{} · @{}\nUse /telegram-bot disconnect to disconnect this host.", link.status(), link.username),
-            Ok(None) if input == "/telegram-bot" => return start_operation(app, link(false), "Starting Telegram pairing"),
-            Ok(None) => "Telegram is disconnected. Use /telegram-bot to pair the hosted Rayu bot.".into(),
+            Ok(Some(link)) if input == "/telegram-bot" && link.expired() => {
+                return start_operation(app, link_hosted(true), "Starting fresh Telegram pairing");
+            }
+            Ok(Some(link)) => format!(
+                "{} · @{}\nUse /telegram-bot disconnect to disconnect this host.",
+                link.status(),
+                link.username
+            ),
+            Ok(None) if input == "/telegram-bot" => {
+                return start_operation(app, link_hosted(false), "Starting Telegram pairing");
+            }
+            Ok(None) => {
+                "Telegram is disconnected. Use /telegram-bot to pair the hosted Rayu bot.".into()
+            }
             Err(error) => format!("Could not read Telegram settings: {error}"),
         },
-        "/telegram-bot link" => return start_operation(app, link(false), "Starting Telegram pairing"),
-        "/telegram-bot link --replace" | "/telegram-bot link --replace-existing" | "/telegram-bot replace" => {
-            return start_operation(app, link(true), "Replacing Telegram pairing");
+        "/telegram-bot link" => {
+            return start_operation(app, link_hosted(false), "Starting Telegram pairing");
+        }
+        "/telegram-bot link --replace"
+        | "/telegram-bot link --replace-existing"
+        | "/telegram-bot replace" => {
+            return start_operation(app, link_hosted(true), "Replacing Telegram pairing");
         }
         "/telegram-bot disconnect" => {
             return start_operation(app, disconnect_link(false), "Disconnecting Telegram");
         }
         "/telegram-bot disconnect --local-only" | "/telegram-bot disconnect local" => {
-            return start_operation(app, disconnect_link(true), "Clearing local Telegram link");
+            return start_operation(
+                app,
+                disconnect_link(true),
+                "Clearing local Telegram link",
+            );
         }
         "/telegram-bot ping" => {
             return start_operation(app, ping_link(), "Sending Telegram ping");
@@ -93,16 +113,19 @@ fn start_operation(
     true
 }
 
-async fn link(replace_existing: bool) -> anyhow::Result<Completion> {
-    telegram_remote::require_daemon().await?;
-    let (link, url) = telegram_remote::hosted_pairing(replace_existing).await?;
+async fn link_hosted(replace_existing: bool) -> anyhow::Result<Completion> {
+    telegram_remote::ensure_daemon().await?;
+    let paired = telegram_remote::daemon_link_hosted(replace_existing).await?;
     Ok(Completion::Pairing {
-        generation: link.generation.as_u128(),
-        url,
+        generation: paired.generation.as_u128(),
+        url: paired.url,
     })
 }
 
 async fn disconnect_link(local_only: bool) -> anyhow::Result<Completion> {
+    if telegram_remote::daemon_disconnect(local_only).await.is_ok() {
+        return Ok(Completion::Disconnected);
+    }
     if let Some(link) = telegram_remote::load()? {
         if local_only {
             telegram_remote::disconnect_local(&link)?;
@@ -114,7 +137,10 @@ async fn disconnect_link(local_only: bool) -> anyhow::Result<Completion> {
 }
 
 async fn ping_link() -> anyhow::Result<Completion> {
-    let (username, chat_id, _) = telegram_remote::send_ping().await?;
+    let (username, chat_id, _) = match telegram_remote::daemon_ping().await {
+        Ok(res) => res,
+        Err(_) => telegram_remote::send_ping().await?,
+    };
     Ok(Completion::Pinged { username, chat_id })
 }
 
@@ -132,6 +158,7 @@ fn poll_operation(app: &mut App) -> bool {
             app.telegram_pairing = Some(PairingWatch {
                 generation,
                 next_check: Instant::now(),
+                consecutive_misses: 0,
             });
             telegram_pairing_message(url)
         }
@@ -162,17 +189,23 @@ fn poll_pairing(app: &mut App) -> bool {
         return false;
     }
     watch.next_check = now + Duration::from_secs(1);
-    let Ok(link) = telegram_remote::load() else {
+    let Ok(loaded) = telegram_remote::load() else {
         return false;
     };
-    let Some(link) = link.filter(|link| link.generation.as_u128() == watch.generation) else {
-        app.telegram_pairing = None;
+    let Some(link) = loaded.filter(|link| link.generation.as_u128() == watch.generation) else {
+        // Tolerate brief transient missing-file windows (e.g. concurrent atomic
+        // replacement on Windows) before clearing the active pairing watcher.
+        watch.consecutive_misses = watch.consecutive_misses.saturating_add(1);
+        if watch.consecutive_misses >= 3 {
+            app.telegram_pairing = None;
+        }
         return false;
     };
+    watch.consecutive_misses = 0;
     let notice = match link.status() {
         "Linked" => format!("Telegram connected · @{}", link.username),
         "Pairing expired" => {
-            "Telegram pairing expired. Use /telegram-bot disconnect before pairing again.".into()
+            "Telegram pairing expired. Run /telegram-bot to generate a new pairing QR.".into()
         }
         "Rayu account signed out" => {
             "Telegram pairing stopped because the Rayu account signed out.".into()
@@ -253,6 +286,70 @@ mod tests {
             "Telegram connected · @fixture_bot"
         );
         assert!(!poll(&mut app));
+        Ok(())
+    }
+
+    #[test]
+    fn expired_pairing_starts_fresh_pairing_directly_from_telegram_bot() -> anyhow::Result<()> {
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+        let mut app = create_test_app();
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let _runtime = runtime.enter();
+
+        let mut expired = telegram_remote::Link::new(
+            "rayu_clawbot".into(),
+            crate::telegram::remote::Mode::BotFather {
+                bot_id: 42,
+                token: "fixture".into(),
+            },
+        );
+        expired.pending_until = Some(1);
+        assert!(telegram_remote::replace(None, Some(&expired))?);
+
+        assert!(dispatch_local_command(&mut app, "/telegram-bot"));
+        assert!(
+            app.pending_telegram.is_some(),
+            "expired unlinked pairing should directly start a fresh pairing"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn poll_pairing_tolerates_transient_missing_file_before_clearing() -> anyhow::Result<()> {
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+        let mut app = create_test_app();
+        let mut link = telegram_remote::Link::new(
+            "fixture_bot".into(),
+            crate::telegram::remote::Mode::BotFather {
+                bot_id: 42,
+                token: "fixture".into(),
+            },
+        );
+        assert!(telegram_remote::replace(None, Some(&link))?);
+        app.telegram_pairing = Some(PairingWatch {
+            generation: link.generation.as_u128(),
+            next_check: Instant::now(),
+            consecutive_misses: 0,
+        });
+
+        // Simulate a brief transient missing-file read (e.g. concurrent write).
+        assert!(telegram_remote::replace(Some(link.generation), None)?);
+        assert!(!poll(&mut app));
+        assert!(
+            app.telegram_pairing.is_some(),
+            "single transient miss must not drop the pairing watch"
+        );
+
+        // File reappears with owner set -> notifies linked!
+        link.owner = Some(99);
+        assert!(telegram_remote::replace(None, Some(&link))?);
+        app.telegram_pairing.as_mut().unwrap().next_check = Instant::now();
+        assert!(poll(&mut app));
+        assert_eq!(
+            app.display_messages.last().unwrap().content,
+            "Telegram connected · @fixture_bot"
+        );
+        assert!(app.telegram_pairing.is_none());
         Ok(())
     }
 }

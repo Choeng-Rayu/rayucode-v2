@@ -77,7 +77,6 @@ rayucode-tui-markdown = { path = "../rayucode-tui-markdown" }
 rayucode-tui-messages = { path = "../rayucode-tui-messages" }
 rayucode-tui-core = { path = "../rayucode-tui-core" }
 rayucode-tui-mermaid = { path = "../rayucode-tui-mermaid" }
-rayucode-tui-account-picker = { path = "../rayucode-tui-account-picker" }
 rayucode-tui-render = { path = "../rayucode-tui-render" }
 rayucode-tui-visual-debug = { path = "../rayucode-tui-visual-debug" }
 rayucode-tui-session-picker = { path = "../rayucode-tui-session-picker", features = ["serde"] }

@@ -31,6 +31,9 @@ pub(crate) struct BridgeModels {
     /// Rayu's own default model for this account, if the catalog advertises one.
     #[serde(default)]
     pub(crate) rayu_default_model: Option<String>,
+    /// Admin-configured default subagent model eligible for this account, if set.
+    #[serde(default)]
+    pub(crate) rayu_default_subagent_model: Option<String>,
     /// Family slots used by Claude Code's `opus` / `sonnet` / `haiku` aliases.
     #[serde(default)]
     pub(crate) rayu_tiers: BridgeTiers,
@@ -335,6 +338,7 @@ mod tests {
         "first_id": "rayu-sonnet-4-6",
         "last_id": "rayu-opus-4-6",
         "rayu_default_model": "rayu-sonnet-4-6",
+        "rayu_default_subagent_model": "rayu-haiku-4-6",
         "rayu_tiers": {"opus": "rayu-opus-4-6", "sonnet": "rayu-sonnet-4-6", "haiku": null}
     }"#;
 
@@ -345,6 +349,10 @@ mod tests {
         assert_eq!(
             models.rayu_default_model.as_deref(),
             Some("rayu-sonnet-4-6")
+        );
+        assert_eq!(
+            models.rayu_default_subagent_model.as_deref(),
+            Some("rayu-haiku-4-6")
         );
         assert_eq!(models.rayu_tiers.opus.as_deref(), Some("rayu-opus-4-6"));
         assert_eq!(models.rayu_tiers.haiku, None);
@@ -361,6 +369,7 @@ mod tests {
     fn tolerates_missing_optional_fields() {
         let models = parse_bridge_models(r#"{"data":[{"id":"only-id"}]}"#).expect("minimal");
         assert!(models.rayu_default_model.is_none());
+        assert!(models.rayu_default_subagent_model.is_none());
         assert!(models.rayu_tiers.opus.is_none());
         assert!(models.data[0].max_tokens.is_none());
     }

@@ -33,7 +33,7 @@ pub use reload::{ReloadRecoveryDirective, persisted_background_tasks_note};
 pub use status::selfdev_status_output;
 
 /// Public GitHub source used when cloning the rayucode repository for self-dev.
-pub const RAYU_REPO_URL: &str = "https://github.com/Choeng-Rayu/rayucode.git";
+pub const RAYU_REPO_URL: &str = "https://github.com/Choeng-Rayu/rayucode-v2.git";
 
 #[derive(Debug, Deserialize)]
 struct SelfDevInput {

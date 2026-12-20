@@ -167,6 +167,10 @@ pub fn set_current_session(session_id: &str) {
     crate::set_current_session(session_id);
 }
 
+pub fn clear_current_session() {
+    crate::clear_current_session();
+}
+
 pub fn get_current_session() -> Option<String> {
     crate::get_current_session()
 }

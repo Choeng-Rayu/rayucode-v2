@@ -692,7 +692,8 @@ fn clone_session_for_review(
     child.working_dir = app.session.working_dir.clone();
     child.model = Some(initial_model);
     child.provider_key = provider_key_override.or_else(|| app.session.provider_key.clone());
-    child.subagent_model = app.session.subagent_model.clone();
+    child.agent_model_overrides = app.session.current_agent_model_overrides();
+    child.subagent_model = app.session.effective_subagent_model();
     child.autoreview_enabled = Some(false);
     child.autojudge_enabled = Some(false);
     child.status = crate::session::SessionStatus::Closed;
@@ -710,7 +711,8 @@ fn clone_session_for_prompt(app: &App) -> anyhow::Result<(String, String)> {
     child.model = app.session.model.clone();
     child.provider_key = app.session.provider_key.clone();
     child.route_api_method = app.session.route_api_method.clone();
-    child.subagent_model = app.session.subagent_model.clone();
+    child.agent_model_overrides = app.session.current_agent_model_overrides();
+    child.subagent_model = app.session.effective_subagent_model();
     child.autoreview_enabled = app.session.autoreview_enabled;
     child.autojudge_enabled = app.session.autojudge_enabled;
     child.status = crate::session::SessionStatus::Closed;

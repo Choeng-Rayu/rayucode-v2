@@ -43,7 +43,7 @@ const ACP_MODES: &[AcpModeSpec] = &[
         mode: PermissionMode::Orchestrator,
         id: "orchestrator",
         name: "Orchestrator",
-        description: "Coordinate and plan without direct file edits or shell commands",
+        description: "Coordinate and run bash commands while delegating file edits to swarm workers",
     },
 ];
 

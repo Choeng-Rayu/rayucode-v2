@@ -4,7 +4,7 @@
 //! (TUI, desktop, web, scripts). It is deliberately smaller than the internal
 //! `rayucode-protocol`: only curated, stable surface lives here.
 //!
-//! Design rules (see docs/HARNESS_API_AND_DESKTOP_REWRITE.md):
+//! Design rules (see `docs/ECOSYSTEM.md` and `docs/MULTI_PRODUCT_ARCHITECTURE.md`):
 //! - Every frame is one JSON object on one line (NDJSON).
 //! - Every frame carries `v`, the protocol major version.
 //! - Clients must ignore unknown fields and skip unknown event kinds
@@ -41,9 +41,9 @@ pub use rayucode_applet_types;
 pub use rayucode_session_types::{
     FileChangeActionKind, FileChangeActionResponse, FileChangeConflict, FileChangeDiffPayload,
     FileChangeEntrySummary, FileChangeHunk, FileChangeKind, FileChangeStatus, FileChangesSnapshot,
-    MICRO_CREDITS_PER_CREDIT, RayuCreditsAccumulator, RayuRequestCharge, TurnStopReason,
-    format_model_fallback_notice, format_rayu_credits, format_rayu_credits_exact, rayu_credits,
-    rayu_credits_label, rayu_credits_tooltip,
+    MICRO_CREDITS_PER_CREDIT, RayuCreditsAccumulator, RayuRequestCharge, TurnNotice,
+    TurnNoticeSeverity, TurnStopReason, format_model_fallback_notice, format_rayu_credits,
+    format_rayu_credits_exact, rayu_credits, rayu_credits_label, rayu_credits_tooltip,
 };
 pub use rayucode_side_panel_types::{
     SidePanelPage, SidePanelPageFormat, SidePanelPageSource, SidePanelSnapshot,
@@ -82,7 +82,13 @@ pub const API_VERSION_MAJOR: u32 = 1;
 ///   capabilities; optional `Hello.product`, `SessionInfo.active_products`,
 ///   `ApiEvent::PeerUserMessage`, `ApiRequest::UpgradeRuntime`, and
 ///   `ApiEvent::UpgradeRuntimeResult`.
-pub const API_VERSION_MINOR: u32 = 21;
+/// - 22: `subagent_default_v1` capability; unified single subagent default
+///   decision metadata (`decision`/`subagent_decision`/`legacy_conflict`) on
+///   existing `agents`/`subagent_model` runtime commands and `/agent` alias.
+/// - 23: `project_init_v1` capability; additive `RuntimeCommand::Init` (`"init"`)
+///   and curated `/init` command descriptor supporting `--deep`, `--refresh`,
+///   `--force`, `--dry-run`, and `--status`.
+pub const API_VERSION_MINOR: u32 = 23;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

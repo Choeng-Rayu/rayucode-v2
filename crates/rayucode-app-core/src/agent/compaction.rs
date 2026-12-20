@@ -29,6 +29,17 @@ impl Agent {
         self.provider_session_id = None;
         self.session.provider_session_id = None;
         self.compaction_reinject_cache = None;
+        let covers_up_to = self
+            .session
+            .compaction
+            .as_ref()
+            .map(|state| state.covers_up_to_turn)
+            .unwrap_or(0);
+        crate::tool::exposure_store::advance_compaction(
+            &self.session.id,
+            covers_up_to,
+            self.compaction_generation(),
+        );
     }
 
     pub fn poll_compaction_completion_event(&mut self) -> Option<CompactionEvent> {

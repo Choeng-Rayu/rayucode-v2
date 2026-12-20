@@ -168,7 +168,7 @@ where
     }
 }
 
-fn read_clipboard_text() -> Option<String> {
+pub(crate) fn read_clipboard_text() -> Option<String> {
     if std::env::var("WAYLAND_DISPLAY").is_ok()
         && let Some(text) = read_wayland_clipboard_text()
     {
@@ -2416,28 +2416,11 @@ pub(super) fn handle_alt_key(app: &mut App, code: KeyCode) -> bool {
     }
 }
 
-pub(super) fn handle_account_shortcut(
-    app: &mut App,
-    code: KeyCode,
-    modifiers: KeyModifiers,
-) -> bool {
-    if modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT)
-        && matches!(code, KeyCode::Char('j' | 'k'))
-    {
-        app.cycle_account(code == KeyCode::Char('j'));
-        return true;
-    }
-    false
-}
-
 pub(super) fn handle_navigation_shortcuts(
     app: &mut App,
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> bool {
-    if handle_account_shortcut(app, code, modifiers) {
-        return true;
-    }
     if let Some(amount) = app.scroll_keys.scroll_amount(code, modifiers) {
         if amount < 0 {
             app.scroll_up((-amount) as usize);
@@ -2599,15 +2582,12 @@ pub(super) fn handle_pre_control_shortcuts(
     if handle_shortcut_help_key(app, code, modifiers) {
         return true;
     }
-    if handle_account_shortcut(app, code, modifiers) {
-        return true;
-    }
     // Plain Ctrl+K kills to end of line (emacs habit). Ctrl+Shift+K must fall
-    // through to the scroll handler: with the Kitty keyboard protocol enabled,
-    // terminals report Ctrl+Shift+K as Char('k') + CONTROL|SHIFT, so without the
-    // Shift guard this would swallow the scroll-up chord and wipe the draft.
+    // through to the scroll handler, and Ctrl+Alt+K must fall through to the
+    // account-switch hotkey handler so neither chord wipes the user's draft.
     if modifiers.contains(KeyModifiers::CONTROL)
         && !modifiers.contains(KeyModifiers::SHIFT)
+        && !modifiers.contains(KeyModifiers::ALT)
         && matches!(code, KeyCode::Char('k'))
         && !app.input.is_empty()
     {
@@ -2916,17 +2896,6 @@ pub(super) fn handle_modal_key(
         return Ok(true);
     }
 
-    if app.account_picker_overlay.is_some() {
-        if super::commands_dispatch::ssh_local_action_blocked(app, "Local account picker") {
-            app.account_picker_overlay = None;
-            return Ok(true);
-        }
-        if let Some(command) = app.next_account_picker_action(code, modifiers)? {
-            app.handle_account_picker_command(command);
-        }
-        return Ok(true);
-    }
-
     if app.copy_selection_mode {
         if app.transcript_view.is_some() && app.handle_transcript_toggle(code, modifiers) {
             return Ok(true);
@@ -3161,6 +3130,8 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
                 clear_input_for_escape(app);
             } else if app.inline_view_state.is_some() {
                 app.inline_view_state = None;
+                clear_input_for_escape(app);
+            } else if app.cancel_cancellable_pending_login() {
                 clear_input_for_escape(app);
             } else if app.is_processing && app.has_pending_user_followup() {
                 // The user typed a new prompt while this turn ran, then hit
@@ -3414,16 +3385,7 @@ impl App {
             return Ok(());
         }
 
-        if self.model_access_dialog.is_some()
-            && !(modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c'))
-        {
-            let action = self
-                .model_access_dialog
-                .as_mut()
-                .and_then(|dialog| dialog.handle_key(KeyEvent::new(code, modifiers)));
-            if let Some(action) = action {
-                self.apply_model_access_dialog_action_local(action);
-            }
+        if self.handle_bottom_dialog_local_key(code, modifiers) {
             return Ok(());
         }
 
@@ -4184,7 +4146,6 @@ impl App {
         self.cursor_pos = 0;
         self.clear_input_undo_history();
         if self.pending_login.is_none()
-            && self.pending_account_input.is_none()
             && self.pending_ssh_remote_name.is_none()
             && super::transcript_inspection::is_transcript_view_command(input.trim())
         {
@@ -4202,11 +4163,6 @@ impl App {
 
         if let Some(pending) = self.pending_login.take() {
             self.handle_login_input(pending, input);
-            return;
-        }
-
-        if let Some(pending) = self.pending_account_input.take() {
-            self.handle_pending_account_input(pending, input);
             return;
         }
 

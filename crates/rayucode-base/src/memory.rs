@@ -25,6 +25,7 @@ use std::time::Instant;
 #[path = "memory/activity.rs"]
 mod activity;
 mod cache;
+mod local_recall;
 #[path = "memory/pending.rs"]
 mod pending;
 #[path = "memory_prompt.rs"]
@@ -42,7 +43,10 @@ pub use activity::{
     activity_snapshot, add_event, apply_remote_activity_snapshot, check_staleness, clear_activity,
     get_activity, pipeline_start, pipeline_update, record_injected_prompt, set_state,
 };
-use cache::{cache_graph, cached_graph};
+use cache::{
+    WarmClaim, WarmGuard, cache_graph, cache_graph_arc, cached_graph, cached_graph_arc,
+    claim_warm_or_subscribe,
+};
 pub(crate) use pending::set_pending_memory_for_project_with_selection;
 pub use pending::{
     PendingMemory, clear_all_injected_memories, clear_all_pending_memory, clear_injected_memories,
@@ -132,12 +136,87 @@ pub fn memory_runtime_active() -> bool {
     crate::jev::JevClient::available()
 }
 
-/// Whether background automatic memory recall is enabled on turns.
+/// Whether background automatic remote (Jev) memory recall is enabled on turns.
 ///
-/// Automatic recall is currently disabled globally; explicit recall via the
-/// `memory` tool remains available through `memory_jev::recall`.
+/// Remote Jev automatic recall remains disabled globally; explicit recall via
+/// the `memory` tool remains available through `memory_jev::recall`.
 pub const fn automatic_recall_enabled() -> bool {
     false
+}
+
+/// Whether zero-network, project-only local BM25 recall is enabled on fresh
+/// user turns (default: true; opt-out via `[agents] local_auto_recall = false`
+/// or `RAYU_LOCAL_AUTO_RECALL=0`).
+pub fn local_auto_recall_enabled() -> bool {
+    if let Ok(raw) = std::env::var("RAYU_LOCAL_AUTO_RECALL") {
+        let lower = raw.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "0" | "false" | "off" | "no") {
+            return false;
+        }
+        if matches!(lower.as_str(), "1" | "true" | "on" | "yes") {
+            return true;
+        }
+    }
+    crate::config::config().agents.local_auto_recall
+}
+
+/// Extract the latest fresh user message text (ignoring `<system-reminder>`
+/// blocks) for local turn-1 project memory recall.
+pub fn latest_fresh_user_query(messages: &[crate::message::Message]) -> Option<String> {
+    if !crate::message::ends_with_fresh_user_turn(messages) {
+        return None;
+    }
+    for msg in messages.iter().rev() {
+        if msg.role != crate::message::Role::User {
+            break;
+        }
+        let mut parts = Vec::new();
+        for block in &msg.content {
+            if let crate::message::ContentBlock::Text { text, .. } = block {
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed.starts_with("<system-reminder>") {
+                    continue;
+                }
+                parts.push(trimmed);
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+/// Proactively load and cache the project's `MemoryGraph` on a blocking worker
+/// thread so turn-1 local BM25 recall hits the warm zero-copy `Arc` cache.
+pub fn warm_project_graph_async(project_dir: impl Into<PathBuf>) {
+    if !local_auto_recall_enabled() {
+        return;
+    }
+    let project_dir = project_dir.into();
+    let Ok(path) = project_memory_file(&project_dir) else {
+        return;
+    };
+    if !path.exists() {
+        return;
+    }
+    let WarmClaim::Claimed(guard) = claim_warm_or_subscribe(&path) else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        drop(guard);
+        return;
+    };
+    handle.spawn_blocking(move || {
+        let _guard = guard;
+        let manager = MemoryManager::new().with_project_dir(&project_dir);
+        if let Err(err) = manager.load_project_graph_arc_readonly() {
+            crate::logging::debug(&format!(
+                "memory warm preload failed for {}: {err}",
+                project_dir.display()
+            ));
+        }
+    });
 }
 
 fn emit_memory_activity(event_tx: Option<&MemoryEventSink>) {
@@ -1121,115 +1200,6 @@ impl MemoryManager {
         });
     }
 
-    /// Automatic recall is globally disabled. Explicit recall remains available.
-    pub async fn get_relevant_parallel(
-        &self,
-        session_id: &str,
-        _messages: &[crate::message::Message],
-        _event_tx: Option<MemoryEventSink>,
-    ) -> Result<MemoryRelevanceResult> {
-        // Automatic recall is disabled for everyone, including existing configs.
-        // Explicit memory-tool recall still uses memory_jev::recall directly.
-        clear_pending_memory(session_id);
-        Ok(MemoryRelevanceResult::default())
-    }
-
-    /// Retained Jev relevance pipeline for potential future opt-in recall.
-    #[allow(dead_code)]
-    pub(crate) async fn get_relevant_parallel_enabled(
-        &self,
-        session_id: &str,
-        messages: &[crate::message::Message],
-        event_tx: Option<MemoryEventSink>,
-    ) -> Result<MemoryRelevanceResult> {
-        let query = format_focused_query_for_relevance(messages);
-        let query = crate::util::truncate_str(&query, crate::memory_jev::MAX_QUERY_BYTES);
-        if query.trim().is_empty() {
-            return Ok(MemoryRelevanceResult::default());
-        }
-        pipeline_start();
-        let entries = match crate::memory_jev::collect_scoped(self, MemoryScope::All) {
-            Ok(entries) => entries,
-            Err(error) => {
-                clear_pending_memory(session_id);
-                pipeline_update(|p| {
-                    p.search = StepStatus::Error;
-                    p.verify = StepStatus::Skipped;
-                    p.inject = StepStatus::Skipped;
-                });
-                set_state(MemoryState::Idle);
-                emit_memory_activity(event_tx.as_ref());
-                return Err(error);
-            }
-        };
-        let entries: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| entry.active && !is_memory_injected(session_id, &entry.id))
-            .collect();
-        let entries = prefilter_for_jev(entries, query);
-        pipeline_update(|p| {
-            p.search = StepStatus::Done;
-            p.search_result = Some(StepResult {
-                summary: format!("{} local memories", entries.len()),
-                latency_ms: 0,
-            });
-            p.verify = StepStatus::Running;
-            p.maintain = StepStatus::Skipped;
-        });
-        set_state(MemoryState::SidecarChecking {
-            count: entries.len(),
-        });
-        emit_memory_activity(event_tx.as_ref());
-        let started = Instant::now();
-        let result = async {
-            if entries.is_empty() {
-                return Ok(Vec::new());
-            }
-            let client = crate::jev::JevClient::new()?;
-            crate::memory_jev::select(&client, query, entries, 5).await
-        }
-        .await;
-        let relevant: Vec<MemoryEntry> = match result {
-            Ok(results) => results.into_iter().map(|(entry, _)| entry).collect(),
-            Err(error) => {
-                clear_pending_memory(session_id);
-                pipeline_update(|p| {
-                    p.verify = StepStatus::Error;
-                    p.inject = StepStatus::Skipped;
-                });
-                set_state(MemoryState::Idle);
-                emit_memory_activity(event_tx.as_ref());
-                return Err(error);
-            }
-        };
-        let count = relevant.len();
-        pipeline_update(|p| {
-            p.verify = StepStatus::Done;
-            p.verify_result = Some(StepResult {
-                summary: format!("Jev: {count} relevant"),
-                latency_ms: started.elapsed().as_millis() as u64,
-            });
-            p.inject = if count == 0 {
-                StepStatus::Skipped
-            } else {
-                StepStatus::Pending
-            };
-        });
-        let prompt = format_relevant_prompt(&relevant, 5);
-        let display = format_relevant_display_prompt(&relevant, 5);
-        set_state(if count == 0 {
-            MemoryState::Idle
-        } else {
-            MemoryState::FoundRelevant { count }
-        });
-        emit_memory_activity(event_tx.as_ref());
-        Ok(MemoryRelevanceResult {
-            prompt,
-            display_prompt: display,
-            selected_entries: relevant,
-        })
-    }
-
     /// Load the existing project graph without generating embeddings.
     pub fn load_project_graph(&self) -> Result<MemoryGraph> {
         let Some(path) = self.project_memory_path()? else {
@@ -1486,16 +1456,14 @@ impl MemoryManager {
         };
 
         // Cascade through project graph
-        let project_cascade = project_graph
-            .as_mut()
-            .map(|graph| graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit * 2))
-            .unwrap_or_default();
+        let project_cascade = project_graph.as_mut().map_or_else(Vec::new, |graph| {
+            graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit * 2)
+        });
 
         // Cascade through global graph
-        let global_cascade = global_graph
-            .as_mut()
-            .map(|graph| graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit * 2))
-            .unwrap_or_default();
+        let global_cascade = global_graph.as_mut().map_or_else(Vec::new, |graph| {
+            graph.cascade_retrieve(&seed_ids, &seed_scores, 2, limit * 2)
+        });
 
         // Merge results, keeping highest score for each memory
         let mut merged: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
@@ -1568,7 +1536,7 @@ pub(crate) const MAX_JEV_RECALL_CANDIDATES: usize = 72;
 
 #[path = "memory/ranking.rs"]
 mod ranking;
-use ranking::{bm25_rank, prefilter_for_jev};
+use ranking::{bm25_rank, prefilter_for_jev, rank_project_local_adaptive};
 impl Default for MemoryManager {
     fn default() -> Self {
         Self::new()

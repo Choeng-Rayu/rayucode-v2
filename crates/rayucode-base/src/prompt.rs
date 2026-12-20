@@ -1,5 +1,11 @@
 //! System prompt management
 
+mod instructions;
+use instructions::{
+    collect_instruction_files_from_dirs, load_instruction_files_from_dirs,
+    load_preferred_tools_files_from_dir, load_prompt_overlay_files_from_dir,
+};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -231,13 +237,17 @@ impl SplitSystemPrompt {
 }
 
 /// Skill info for system prompt
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
+    pub is_project_local: bool,
 }
 
 const SKILL_DESC_MAX_CHARS: usize = 120;
+/// Combined character budget (~1,500 tokens) for the `# Available Skills`
+/// listing in the session-frozen static prefix.
+pub const SKILLS_SECTION_MAX_CHARS: usize = 6_000;
 
 fn clip_skill_description(description: &str) -> String {
     let one_line = description.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -258,17 +268,51 @@ fn build_available_skills_section(available_skills: &[SkillInfo]) -> Option<Stri
         return None;
     }
 
-    let mut section = "# Available Skills\n\nYou have access to the following skills that the user can invoke with `/skillname`:\n".to_string();
-    for skill in available_skills {
-        section.push_str(&format!(
+    let header = "# Available Skills\n\nYou have access to the following skills that the user can invoke with `/skillname`:\n";
+    let footer =
+        "\n\nWhen a user asks about available skills or capabilities, mention these skills.";
+    const OMISSION_RESERVE: usize = 96;
+
+    // Deterministic order for KV-cache stability: project-local skills first
+    // (alphabetical), then global skills (alphabetical).
+    let mut ordered: Vec<&SkillInfo> = available_skills.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.is_project_local
+            .cmp(&a.is_project_local)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let mut section = header.to_string();
+    let max_body = SKILLS_SECTION_MAX_CHARS.saturating_sub(footer.len());
+    let mut included = 0usize;
+    let total = ordered.len();
+
+    for (idx, skill) in ordered.iter().enumerate() {
+        let line = format!(
             "\n- `/{} ` - {}",
             skill.name,
             clip_skill_description(&skill.description)
+        );
+        let remaining_after = total.saturating_sub(idx + 1);
+        let reserve = if remaining_after > 0 {
+            OMISSION_RESERVE
+        } else {
+            0
+        };
+        if included > 0 && section.len() + line.len() + reserve > max_body {
+            break;
+        }
+        section.push_str(&line);
+        included += 1;
+    }
+
+    let omitted = total.saturating_sub(included);
+    if omitted > 0 {
+        section.push_str(&format!(
+            "\n- ... and {omitted} more skills (use `skill_manage` action `list` to view all)"
         ));
     }
-    section.push_str(
-        "\n\nWhen a user asks about available skills or capabilities, mention these skills.",
-    );
+    section.push_str(footer);
     Some(section)
 }
 
@@ -730,8 +774,7 @@ enum SelfDevProductContext {
 }
 
 impl SelfDevProductContext {
-    fn from_working_dir(working_dir: Option<&Path>) -> Self {
-        let _ = working_dir;
+    fn from_working_dir(_working_dir: Option<&Path>) -> Self {
         Self::Tui
     }
 
@@ -798,9 +841,34 @@ pub fn build_session_context(working_dir: Option<&Path>) -> String {
         } else {
             lines.push("Is git repository: false".to_string());
         }
+        let supplied = supplied_instruction_filenames(Some(cwd));
+        if !supplied.is_empty() {
+            lines.push(format!(
+                "Supplied instruction files (already in prompt, do not re-read unless edited): {}",
+                supplied.join(", ")
+            ));
+        }
+        if let Some(project_map) = crate::project_map::render_session_project_map(cwd) {
+            lines.push(project_map);
+        }
     }
 
     lines.join("\n")
+}
+
+/// Build the initial session-context message with strict trust separation:
+/// trusted harness metadata and manifest Project Map live inside
+/// `<system-reminder>`, while Level-5 untrusted README excerpts live OUTSIDE
+/// `</system-reminder>` inside `<untrusted_repo_readme>`.
+pub fn build_session_context_message(working_dir: Option<&Path>) -> String {
+    let trusted = build_session_context(working_dir);
+    let mut wrapped = format!("<system-reminder>\n{}\n</system-reminder>", trusted.trim());
+    if let Some(readme) = working_dir.and_then(crate::project_map::render_session_untrusted_readme)
+    {
+        wrapped.push_str("\n\n");
+        wrapped.push_str(&readme);
+    }
+    wrapped
 }
 
 fn current_shell_label() -> Option<String> {
@@ -1081,91 +1149,39 @@ fn load_agents_md_files_from_dirs(
     load_instruction_files_from_dirs(project_dir, global_agents_md, None)
 }
 
-fn load_instruction_files_from_dirs(
-    project_dir: &Path,
-    global_agents_md: Option<&Path>,
-    global_rayu_md: Option<&Path>,
-) -> (Option<String>, ContextInfo) {
-    let mut contents = vec![];
-    let mut info = ContextInfo::default();
+/// Short display names of root/global instruction files actually loaded into
+/// the prompt for `working_dir` (post canonical-path and content dedup).
+pub fn supplied_instruction_filenames(working_dir: Option<&Path>) -> Vec<String> {
+    let project_dir = working_dir.unwrap_or(Path::new("."));
+    let global_agents_md = crate::storage::user_home_path("AGENTS.md").ok();
+    let global_rayu_md = crate::storage::rayu_dir().ok().map(|d| d.join("RAYU.md"));
+    collect_instruction_files_from_dirs(
+        project_dir,
+        global_agents_md.as_deref(),
+        global_rayu_md.as_deref(),
+    )
+    .supplied_names
+}
 
-    // Helper to load a file if it exists, returns (formatted_content, raw_size)
-    let load_file = |path: &Path, label: &str| -> Option<(String, usize)> {
-        if path.exists() {
-            std::fs::read_to_string(path).ok().map(|content| {
-                let raw_size = content.len();
-                let formatted = format!("# {}\n\n{}", label, content.trim());
-                (formatted, raw_size)
-            })
-        } else {
-            None
-        }
-    };
-
-    let mut loaded_paths: Vec<PathBuf> = Vec::new();
-    let is_duplicate = |candidate: &Path, seen: &[PathBuf]| -> bool {
-        seen.iter()
-            .any(|existing| same_canonical_path(existing, candidate))
-    };
-
-    let project_agents_md = project_dir.join("AGENTS.md");
-    if let Some((content, size)) = load_file(&project_agents_md, "Project Instructions (AGENTS.md)")
-    {
-        info.has_project_agents_md = true;
-        info.project_agents_md_chars += size;
-        loaded_paths.push(project_agents_md);
-        contents.push(content);
-    }
-
-    for (rel, label) in [
-        ("CLAUDE.md", "Project Instructions (CLAUDE.md)"),
-        ("RAYU.md", "Project Instructions (RAYU.md)"),
-        (".rayu/RAYU.md", "Project Instructions (.rayu/RAYU.md)"),
-        ("RAYU.local.md", "Project Instructions (RAYU.local.md)"),
-    ] {
-        let candidate = project_dir.join(rel);
-        if !is_duplicate(&candidate, &loaded_paths)
-            && let Some((content, size)) = load_file(&candidate, label)
-        {
-            info.has_project_agents_md = true;
-            info.project_agents_md_chars += size;
-            loaded_paths.push(candidate);
-            contents.push(content);
-        }
-    }
-
-    if let Some(global_agents_md) = global_agents_md
-        && !is_duplicate(global_agents_md, &loaded_paths)
-        && let Some((content, size)) =
-            load_file(global_agents_md, "Global Instructions (~/AGENTS.md)")
-    {
-        info.has_global_agents_md = true;
-        info.global_agents_md_chars += size;
-        loaded_paths.push(global_agents_md.to_path_buf());
-        contents.push(content);
-    }
-
-    if let Some(global_rayu_md) = global_rayu_md
-        && !is_duplicate(global_rayu_md, &loaded_paths)
-        && let Some((content, size)) =
-            load_file(global_rayu_md, "Global Instructions (~/.rayu/RAYU.md)")
-    {
-        info.has_global_agents_md = true;
-        info.global_agents_md_chars += size;
-        contents.push(content);
-    }
-
-    if contents.is_empty() {
-        (None, info)
-    } else if contents.len() == 1 {
-        (Some(contents.remove(0)), info)
-    } else {
-        // Several files loaded: state how they combine so conflicts resolve
-        // predictably. Load order is unchanged (project before global, and
-        // within a scope AGENTS.md, RAYU.md, .rayu/RAYU.md, RAYU.local.md).
-        contents.insert(0, INSTRUCTION_PRECEDENCE_NOTE.to_string());
-        (Some(contents.join("\n\n")), info)
-    }
+/// Canonical paths and trimmed project instruction texts already loaded at the
+/// session root, used by lazy nested instruction loading to avoid duplicates.
+pub fn loaded_root_instruction_signatures(
+    working_dir: Option<&Path>,
+) -> (Vec<PathBuf>, std::collections::HashSet<String>) {
+    let project_dir = working_dir.unwrap_or(Path::new("."));
+    let global_agents_md = crate::storage::user_home_path("AGENTS.md").ok();
+    let global_rayu_md = crate::storage::rayu_dir().ok().map(|d| d.join("RAYU.md"));
+    let loaded = collect_instruction_files_from_dirs(
+        project_dir,
+        global_agents_md.as_deref(),
+        global_rayu_md.as_deref(),
+    );
+    let canonical_paths = loaded
+        .loaded_paths
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+    (canonical_paths, loaded.project_trimmed_texts)
 }
 
 /// Precedence rule prepended when more than one instruction file loads.
@@ -1189,118 +1205,6 @@ pub fn load_agents_md_files_from_dir(working_dir: Option<&Path>) -> (Option<Stri
         global_agents_md.as_deref(),
         global_rayu_md.as_deref(),
     )
-}
-
-/// Load optional prompt overlay markdown from ~/.rayu/ and ./.rayu/
-fn load_prompt_overlay_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, usize) {
-    let mut contents = vec![];
-    let mut total_chars = 0usize;
-
-    let load_file = |path: &Path, label: &str| -> Option<(String, usize)> {
-        if path.exists() {
-            std::fs::read_to_string(path).ok().map(|content| {
-                let raw_size = content.len();
-                let formatted = format!("# {}\n\n{}", label, content.trim());
-                (formatted, raw_size)
-            })
-        } else {
-            None
-        }
-    };
-
-    let project_dir = working_dir.unwrap_or(Path::new("."));
-    let project_overlay = project_dir.join(".rayu").join("prompt-overlay.md");
-    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
-    let mut loaded_project = false;
-    if project_trusted {
-        if let Some((content, size)) = load_file(
-            &project_overlay,
-            "Project Prompt Overlay (.rayu/prompt-overlay.md)",
-        ) {
-            total_chars += size;
-            contents.push(content);
-            loaded_project = true;
-        }
-    } else if project_overlay.exists() {
-        crate::logging::info(&format!(
-            "Skipping untrusted project prompt overlay at {} (trust workspace in [security] config to enable)",
-            project_overlay.display()
-        ));
-    }
-
-    if let Ok(global_overlay) = crate::storage::rayu_dir().map(|dir| dir.join("prompt-overlay.md"))
-        && !(loaded_project && same_canonical_path(&project_overlay, &global_overlay))
-        && let Some((content, size)) = load_file(
-            &global_overlay,
-            "Global Prompt Overlay (~/.rayu/prompt-overlay.md)",
-        )
-    {
-        total_chars += size;
-        contents.push(content);
-    }
-
-    if contents.is_empty() {
-        (None, 0)
-    } else {
-        (Some(contents.join("\n\n")), total_chars)
-    }
-}
-
-/// Load optional preferred-tool guidance from ~/.rayu/ and ./.rayu/
-fn load_preferred_tools_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, usize) {
-    let mut contents = vec![];
-    let mut total_chars = 0usize;
-
-    let load_file = |path: &Path, label: &str| -> Option<(String, usize)> {
-        if path.exists() {
-            std::fs::read_to_string(path).ok().map(|content| {
-                let raw_size = content.len();
-                let formatted = format!("# {}\n\n{}", label, content.trim());
-                (formatted, raw_size)
-            })
-        } else {
-            None
-        }
-    };
-
-    let project_dir = working_dir.unwrap_or(Path::new("."));
-    let project_preferred_tools = project_dir.join(".rayu").join("preferred-tools.md");
-    let project_trusted = crate::config::Config::is_project_prompts_trusted(project_dir);
-    let mut loaded_project = false;
-    if project_trusted {
-        if let Some((content, size)) = load_file(
-            &project_preferred_tools,
-            "Project Preferred Tools (.rayu/preferred-tools.md)",
-        ) {
-            total_chars += size;
-            contents.push(content);
-            loaded_project = true;
-        }
-    } else if project_preferred_tools.exists() {
-        crate::logging::info(&format!(
-            "Skipping untrusted project preferred-tools override at {} (trust workspace in [security] config to enable)",
-            project_preferred_tools.display()
-        ));
-    }
-
-    if let Ok(global_preferred_tools) =
-        crate::storage::rayu_dir().map(|dir| dir.join("preferred-tools.md"))
-        && !(loaded_project
-            && same_canonical_path(&project_preferred_tools, &global_preferred_tools))
-        && let Some((content, size)) = load_file(
-            &global_preferred_tools,
-            "Global Preferred Tools (~/.rayu/preferred-tools.md)",
-        )
-    {
-        total_chars += size;
-        contents.push(content);
-    }
-
-    if contents.is_empty() {
-        (None, 0)
-    } else {
-        (Some(contents.join("\n\n")), total_chars)
-    }
 }
 
 #[cfg(test)]

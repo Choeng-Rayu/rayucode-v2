@@ -7,7 +7,7 @@ use crate::tool::permission_gate;
 
 const PLAN_MODE_PROMPT: &str = include_str!("plan_mode_prompt.md");
 const ORCHESTRATOR_MODE_PROMPT: &str = include_str!("orchestrator_mode_prompt.md");
-const ORCHESTRATOR_TURN_REINFORCEMENT: &str = "<system-reminder>\nOrchestrator Mode is active: you MUST delegate all edits, commands, tests, skills, and multi-file investigations to swarm workers via `swarm` (`action: \"spawn\"`). Do not return manual DIY steps to the user.\n</system-reminder>";
+const ORCHESTRATOR_TURN_REINFORCEMENT: &str = "<system-reminder>\nOrchestrator Mode is active: delegate workspace edits, active skills, and multi-file work to swarm workers via `swarm` (`action: \"spawn\"`). `bash` is enabled on the main agent for direct shell commands and verification, not for bypassing file-edit delegation. Do not return manual DIY steps to the user.\n</system-reminder>";
 
 /// Apply permission-mode instructions (Plan / Orchestrator / Ask / Auto-edit /
 /// Full Manage) to a `SplitSystemPrompt`, keeping static and dynamic segments
@@ -42,7 +42,7 @@ impl Agent {
     }
 
     pub(crate) fn runtime_agent_model_overrides(&self) -> serde_json::Value {
-        serde_json::json!(self.session.agent_model_overrides)
+        serde_json::json!(self.session.current_agent_model_overrides())
     }
 
     pub(crate) async fn runtime_context_snapshot(&self) -> serde_json::Value {
@@ -196,16 +196,78 @@ impl Agent {
         &self,
         split: &crate::prompt::SplitSystemPrompt,
         tools: &[ToolDefinition],
+        context_info: &crate::prompt::ContextInfo,
     ) {
         let system_tokens = split.estimated_tokens();
+        let instructions_chars =
+            context_info.project_agents_md_chars + context_info.global_agents_md_chars;
+        let instructions_tokens = instructions_chars / 4;
+        let skills_chars = context_info.skills_chars;
+        let skills_tokens = skills_chars / 4;
+        let base_tokens = system_tokens
+            .saturating_sub(instructions_tokens)
+            .saturating_sub(skills_tokens);
         let tool_tokens = ToolDefinition::aggregate_prompt_token_estimate(tools);
         let prefix_tokens = system_tokens + tool_tokens;
         logging::info(&format!(
-            "Prompt prefix estimate: total={} tokens (system={} tools={})",
-            prefix_tokens, system_tokens, tool_tokens
+            "Prompt prefix estimate: total={} tokens (system={} base={} instructions={} instructions_chars={} skills={} skills_chars={} tools={})",
+            prefix_tokens,
+            system_tokens,
+            base_tokens,
+            instructions_tokens,
+            instructions_chars,
+            skills_tokens,
+            skills_chars,
+            tool_tokens
         ));
     }
 
+    pub(super) async fn build_memory_prompt_for_turn_shared(
+        &self,
+        messages: std::sync::Arc<[Message]>,
+        _memory_event_tx: Option<crate::memory::MemoryEventSink>,
+    ) -> Option<crate::memory::PendingMemory> {
+        if !self.memory_enabled {
+            return None;
+        }
+
+        let session_id = &self.session.id;
+        let fresh_user_turn = crate::message::ends_with_fresh_user_turn(&messages);
+        let mut pending = if fresh_user_turn {
+            crate::memory::take_pending_memory_for_project(
+                session_id,
+                self.session.working_dir.as_deref(),
+            )
+        } else {
+            None
+        };
+
+        // Zero-network, project-only local BM25 recall on fresh user turns
+        // (including turn 1) under a strict non-blocking latency budget.
+        if pending.is_none()
+            && fresh_user_turn
+            && crate::memory::local_auto_recall_enabled()
+            && let Some(ref working_dir) = self.session.working_dir
+            && let Some(query) = crate::memory::latest_fresh_user_query(&messages)
+        {
+            let manager = crate::memory::MemoryManager::new().with_project_dir(working_dir);
+            pending = manager
+                .recall_project_local_bounded(session_id, &query)
+                .await;
+        }
+
+        if fresh_user_turn {
+            crate::memory_agent::update_context_sync_with_dir(
+                session_id,
+                messages,
+                self.session.working_dir.clone(),
+            );
+        }
+
+        pending
+    }
+
+    #[cfg(test)]
     pub(super) fn build_memory_prompt_nonblocking_shared(
         &self,
         messages: std::sync::Arc<[Message]>,
@@ -218,7 +280,7 @@ impl Agent {
         let session_id = &self.session.id;
 
         let fresh_user_turn = crate::message::ends_with_fresh_user_turn(&messages);
-        let pending = if fresh_user_turn {
+        let mut pending = if fresh_user_turn {
             crate::memory::take_pending_memory_for_project(
                 session_id,
                 self.session.working_dir.as_deref(),
@@ -226,6 +288,16 @@ impl Agent {
         } else {
             None
         };
+
+        if pending.is_none()
+            && fresh_user_turn
+            && crate::memory::local_auto_recall_enabled()
+            && let Some(ref working_dir) = self.session.working_dir
+            && let Some(query) = crate::memory::latest_fresh_user_query(&messages)
+        {
+            let manager = crate::memory::MemoryManager::new().with_project_dir(working_dir);
+            pending = manager.recall_project_local_cached_only(session_id, &query);
+        }
 
         // Use the persistent memory-agent pipeline as the single source of truth.
         // Running both this and the legacy MemoryManager background retrieval path
@@ -262,9 +334,10 @@ impl Agent {
         Vec<ToolDefinition>,
         SplitSystemPrompt,
         Option<PermissionMode>,
+        crate::prompt::ContextInfo,
     ) {
         let (tools, mode) = self.tool_definitions_with_mode().await;
-        let mut prompt = self.build_system_prompt_split(None);
+        let (mut prompt, info) = self.build_system_prompt_split_with_info(None);
         if let Some(mode) =
             mode.filter(|mode| permission_gate::should_report_mode(self.session_id(), *mode))
         {
@@ -272,7 +345,7 @@ impl Agent {
             // message. Keep permission guidance in the provider's system field.
             apply_permission_mode_to_split_prompt(mode, &mut prompt);
         }
-        (tools, prompt, mode)
+        (tools, prompt, mode, info)
     }
 
     /// Build split system prompt along with its component `ContextInfo` metrics.

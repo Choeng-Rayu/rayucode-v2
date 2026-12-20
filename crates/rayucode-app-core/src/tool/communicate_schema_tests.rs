@@ -52,51 +52,53 @@ fn schema_still_requires_action() {
 }
 
 #[test]
-fn schema_hides_model_override_when_autoselect_off_and_keeps_effort_user_configured() {
-    let schema = CommunicateTool::new().parameters_schema();
-    let props = schema["properties"]
+fn schema_hides_model_and_profile_overrides_and_keeps_effort_user_configured() {
+    let base_schema = CommunicateTool::new().parameters_schema();
+    let props = base_schema["properties"]
         .as_object()
         .expect("swarm schema should have properties");
 
-    let mut schema = schema.clone();
-    let agents = crate::config::AgentsConfig {
-        swarm_model_autoselect: false,
-        ..Default::default()
-    };
-    super::super::apply_swarm_model_policy(&mut schema, &agents);
-    assert!(schema["properties"].get("model").is_none());
-    // Profiles stay available because the user defined them.
-    assert!(schema["properties"].get("profile").is_some());
-    // Worker effort is user-configured (`agents.swarm_effort`, default low),
-    // never chosen by the coordinating agent.
+    // Default config has `swarm_model_autoselect = true`; coordinator still must
+    // NOT be offered `model`, `profile`, or `effort` override parameters.
+    let mut default_schema = base_schema.clone();
+    let default_agents = crate::config::AgentsConfig::default();
+    assert!(
+        default_agents.swarm_model_autoselect,
+        "default config keeps autoselect flag enabled"
+    );
+    super::super::apply_swarm_model_policy(&mut default_schema, &default_agents);
+    assert!(default_schema["properties"].get("model").is_none());
+    assert!(default_schema["properties"].get("profile").is_none());
     assert!(!props.contains_key("effort"));
     assert!(
-        schema["properties"]["action"]["enum"]
+        default_schema["properties"]["action"]["enum"]
             .as_array()
             .expect("action enum")
             .contains(&json!("list_models"))
     );
+
+    let mut off_schema = base_schema.clone();
+    let agents = crate::config::AgentsConfig {
+        swarm_model_autoselect: false,
+        ..Default::default()
+    };
+    super::super::apply_swarm_model_policy(&mut off_schema, &agents);
+    assert!(off_schema["properties"].get("model").is_none());
+    assert!(off_schema["properties"].get("profile").is_none());
 }
 
 #[test]
-fn schema_only_exposes_exact_allowlisted_worker_models_when_enabled() {
+fn schema_hides_worker_model_even_when_legacy_allowlist_is_configured() {
     let mut schema = CommunicateTool::new().parameters_schema();
-    let mut agents = crate::config::AgentsConfig {
+    let agents = crate::config::AgentsConfig {
+        swarm_model_selection: true,
         swarm_model_allowlist: vec!["openai:gpt-5.5".to_string()],
-        swarm_model_autoselect: false,
+        swarm_model_autoselect: true,
         ..Default::default()
     };
     super::super::apply_swarm_model_policy(&mut schema, &agents);
     assert!(schema["properties"].get("model").is_none());
-    agents.swarm_model_selection = true;
-    super::super::apply_swarm_model_policy(&mut schema, &agents);
-    assert_eq!(
-        schema["properties"]["model"]["enum"],
-        json!(["openai:gpt-5.5"])
-    );
-    agents.swarm_model_allowlist.clear();
-    super::super::apply_swarm_model_policy(&mut schema, &agents);
-    assert!(schema["properties"].get("model").is_none());
+    assert!(schema["properties"].get("profile").is_none());
 }
 
 #[test]
@@ -131,44 +133,55 @@ fn spawning_actions_cannot_bypass_worker_model_policy() {
     }
 }
 
-#[tokio::test]
-async fn stale_worker_model_override_is_rejected_before_server_dispatch() {
-    let _env = crate::storage::lock_test_env();
-    let temp = tempfile::TempDir::new().unwrap();
-    let previous = std::env::var_os("RAYU_HOME");
-    crate::env::set_var("RAYU_HOME", temp.path());
-    std::fs::write(
-        temp.path().join("config.toml"),
-        "[agents]\nswarm_model_autoselect = false\n",
-    )
+#[test]
+fn coordinator_tool_calls_strip_raw_model_and_profile_overrides() {
+    let raw_model_input: CommunicateInput = serde_json::from_value(json!({
+        "action": "spawn",
+        "label": "worker",
+        "model": "claude-api:claude-opus-4-8"
+    }))
     .unwrap();
-    crate::config::Config::invalidate_cache();
-    let tool = CommunicateTool::new();
-    let result = tool
-        .execute(
-            json!({"action": "spawn", "label": "worker", "model": "claude-api:claude-opus-4-8"}),
-            test_ctx("coordinator", temp.path()),
+    let profile_input: CommunicateInput = serde_json::from_value(json!({
+        "action": "spawn",
+        "label": "worker",
+        "profile": "architect"
+    }))
+    .unwrap();
+    // Agent/LLM execution mode strips both raw models and suggested profiles.
+    assert_eq!(
+        super::super::effective_tool_spawn_model(
+            crate::tool::ToolExecutionMode::AgentTurn,
+            &raw_model_input,
+        ),
+        None
+    );
+    assert_eq!(
+        super::super::effective_tool_spawn_model(
+            crate::tool::ToolExecutionMode::AgentTurn,
+            &profile_input,
+        ),
+        None
+    );
+    // Direct execution still preserves explicit input for local callers
+    // (server-side policy remains authoritative over socket boundaries).
+    assert_eq!(
+        super::super::effective_tool_spawn_model(
+            crate::tool::ToolExecutionMode::Direct,
+            &profile_input,
         )
-        .await;
-    match previous {
-        Some(value) => crate::env::set_var("RAYU_HOME", value),
-        None => crate::env::remove_var("RAYU_HOME"),
-    }
-    crate::config::Config::invalidate_cache();
-    let error = result.unwrap_err().to_string();
-    assert!(
-        error.contains("Agent-selected swarm models are disabled"),
-        "{error}"
+        .as_deref(),
+        Some("profile:architect")
     );
 }
 
 #[test]
-fn schema_advertises_profile_and_per_task_model_by_default() {
+fn schema_hides_profile_and_model_by_default_even_with_autoselect_enabled() {
     let mut schema = CommunicateTool::new().parameters_schema();
-    super::super::apply_swarm_model_policy(&mut schema, &crate::config::AgentsConfig::default());
-    assert_eq!(schema["properties"]["profile"]["type"], json!("string"));
-    assert_eq!(schema["properties"]["model"]["type"], json!("string"));
-    assert!(schema["properties"]["model"].get("enum").is_none());
+    let defaults = crate::config::AgentsConfig::default();
+    assert!(defaults.swarm_model_autoselect);
+    super::super::apply_swarm_model_policy(&mut schema, &defaults);
+    assert!(schema["properties"].get("profile").is_none());
+    assert!(schema["properties"].get("model").is_none());
 }
 
 #[test]
@@ -435,9 +448,12 @@ fn format_swarm_model_list_renders_routes_and_default() {
     let output =
         format_swarm_model_list(Some("claude-fable-5"), Some("openai-api:gpt-5.5"), &routes);
     assert!(output.contains("Current coordinator model: claude-fable-5"));
-    assert!(output.contains("Configured agents.swarm_model default: openai-api:gpt-5.5"));
+    assert!(output.contains("Effective subagent worker model: openai-api:gpt-5.5"));
+    assert!(output.contains("informational only"));
+    assert!(output.contains("cannot be overridden by the coordinator"));
     assert!(output.contains("gpt-5.5 via OpenAI [openai-api-key] (API key)"));
     assert!(output.contains("claude-fable-5 via Anthropic [anthropic-api-key] [unavailable]"));
+    assert!(!output.contains("pass `model`"));
     assert!(!output.contains("pass effort"));
 }
 
@@ -477,7 +493,7 @@ fn format_swarm_model_list_caps_huge_catalogs_and_filters() {
 fn format_swarm_model_list_handles_empty_catalog() {
     let output = format_swarm_model_list(None, None, &[]);
     assert!(output.contains("Current coordinator model: unknown"));
-    assert!(output.contains("No agents.swarm_model default configured"));
+    assert!(output.contains("Subagent worker model follows user/admin policy"));
     assert!(!output.contains("unless model is passed"));
     assert!(output.contains("No model routes reported"));
 }

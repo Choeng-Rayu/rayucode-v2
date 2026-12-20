@@ -531,11 +531,14 @@ fn coordinator_identity(
     provider_key: Option<&str>,
     route_api_method: Option<&str>,
 ) -> CoordinatorSpawnIdentity {
+    let is_rayu_hosted = super::is_rayu_hosted_route(model, provider_key, route_api_method, false);
     CoordinatorSpawnIdentity {
         model: model.map(str::to_string),
         provider_key: provider_key.map(str::to_string),
         route_api_method: route_api_method.map(str::to_string),
         is_canary: false,
+        client_product: rayucode_core::product::Product::Cli,
+        is_rayu_hosted,
     }
 }
 
@@ -1438,53 +1441,11 @@ async fn orchestrator_mode_auto_enrolls_coordinator_into_swarm_when_swarm_disabl
     assert_eq!(updated.swarm_id.as_deref(), Some(swarm_id.as_str()));
 }
 
-#[test]
-fn validate_agent_spawn_working_dir_confines_to_workspace_and_rejects_escapes() {
-    let _guard = crate::storage::lock_test_env();
-    let temp_home = tempfile::TempDir::new().expect("temp home");
-    crate::env::set_var("RAYU_HOME", temp_home.path());
+#[path = "comm_session_tests/part_02.rs"]
+mod part_02;
 
-    let workspace = tempfile::TempDir::new().expect("workspace");
-    let nested = workspace.path().join("packages").join("core");
-    std::fs::create_dir_all(&nested).expect("nested dir");
-
-    let outside = tempfile::TempDir::new().expect("outside dir");
-    let coord_str = workspace.path().to_str().expect("utf8");
-
-    let ok =
-        super::validate_agent_spawn_working_dir(nested.to_str().expect("utf8"), Some(coord_str))
-            .expect("subdir inside coordinator workspace must be allowed");
-    assert_eq!(
-        std::path::PathBuf::from(ok),
-        std::fs::canonicalize(&nested).expect("canonical nested")
-    );
-
-    let err_outside = super::validate_agent_spawn_working_dir(
-        outside.path().to_str().expect("utf8"),
-        Some(coord_str),
-    )
-    .expect_err("directory outside coordinator workspace and worktrees must be refused");
-    assert!(
-        err_outside
-            .to_string()
-            .contains("Refusing to spawn worker outside")
-    );
-
-    let err_no_coord =
-        super::validate_agent_spawn_working_dir(outside.path().to_str().expect("utf8"), None)
-            .expect_err("validation must fail closed when coordinator working_dir is absent");
-    assert!(
-        err_no_coord
-            .to_string()
-            .contains("Refusing to spawn worker outside")
-    );
-
-    let err_ctrl = super::validate_agent_spawn_working_dir("/tmp\n/etc", Some(coord_str))
-        .expect_err("control characters must be refused");
-    assert!(err_ctrl.to_string().contains("control characters"));
-
-    crate::env::remove_var("RAYU_HOME");
-}
+#[path = "comm_session_tests/part_03.rs"]
+mod part_03;
 
 #[path = "comm_session_effort_tests.rs"]
 mod effort;

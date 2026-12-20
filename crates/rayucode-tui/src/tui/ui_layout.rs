@@ -111,16 +111,22 @@ pub(super) struct ToolRowsKey {
     pub(super) expanded: bool,
     pub(super) expanded_tool_outputs_version: u64,
     pub(super) theme_preset_id: u8,
+    pub(super) working_dir_hash: u64,
 }
 
 impl ToolRowsKey {
     pub(super) fn new(app: &dyn crate::tui::TuiState) -> Self {
+        let working_dir_hash = app
+            .working_dir()
+            .as_deref()
+            .map_or(0, super::hash_text_for_cache);
         Self {
             expanded: app.transcript_view().is_some(),
             expanded_tool_outputs_version: app
                 .rich_display_ui()
                 .map_or(0, |ui| ui.expanded_tool_outputs_version),
             theme_preset_id: rayucode_tui_style::active_theme_cache_key(),
+            working_dir_hash,
         }
     }
 }
@@ -142,25 +148,51 @@ pub(crate) fn compute_side_pane_width(available_width: u16, pane_ratio: u8) -> O
     )
 }
 
-/// Hit-test per-tool inline expand/collapse controls (Bash output and inline diffs).
-pub(crate) fn tool_toggle_target_from_screen(column: u16, row: u16) -> Option<String> {
-    let point = super::copy_point_from_screen(column, row)?;
-    if point.pane != crate::tui::CopySelectionPane::Chat {
+/// Resolve an exact un-clamped chat cell `(abs_line, display_col)` inside the
+/// visible chat content area, returning `None` for clicks in blank centering
+/// margins or past the end of the line.
+fn exact_chat_hit_cell(
+    column: u16,
+    row: u16,
+) -> Option<(std::sync::Arc<super::PreparedChatFrame>, usize, usize)> {
+    let snapshot = super::copy_snapshot_for_pane(crate::tui::CopySelectionPane::Chat)?;
+    let area = snapshot.content_area;
+    if row < area.y
+        || row >= area.y.saturating_add(area.height)
+        || column < area.x
+        || column >= area.x.saturating_add(area.width)
+    {
         return None;
     }
-    let snapshot = super::copy_snapshot_for_pane(point.pane)?;
-    match &snapshot.data {
-        super::CopyViewportData::ChatFrame { prepared } => prepared
-            .tool_toggles
-            .iter()
-            .find(|toggle| {
-                toggle.abs_line == point.abs_line
-                    && point.column >= toggle.col_start
-                    && point.column < toggle.col_start.saturating_add(toggle.col_width)
-            })
-            .map(|toggle| toggle.tool_key.clone()),
-        _ => None,
+    let rel_row = row.saturating_sub(area.y) as usize;
+    let abs_line = snapshot.scroll.saturating_add(rel_row);
+    if abs_line >= snapshot.visible_end || abs_line >= snapshot.wrapped_plain_line_count() {
+        return None;
     }
+    let left_margin = snapshot.left_margins.get(rel_row).copied().unwrap_or(0);
+    let content_x = area.x.saturating_add(left_margin);
+    if column < content_x {
+        return None;
+    }
+    let exact_col = usize::from(column - content_x);
+    let super::CopyViewportData::ChatFrame { prepared } = snapshot.data else {
+        return None;
+    };
+    Some((prepared, abs_line, exact_col))
+}
+
+/// Hit-test per-tool inline expand/collapse controls (Bash output and inline diffs).
+pub(crate) fn tool_toggle_target_from_screen(column: u16, row: u16) -> Option<String> {
+    let (prepared, abs_line, col) = exact_chat_hit_cell(column, row)?;
+    prepared
+        .tool_toggles
+        .iter()
+        .find(|toggle| {
+            toggle.abs_line == abs_line
+                && col >= toggle.col_start
+                && col < toggle.col_start.saturating_add(toggle.col_width)
+        })
+        .map(|toggle| toggle.tool_key.clone())
 }
 
 /// Hit-test clickable file paths registered across assistant prose, inline code,
@@ -169,21 +201,14 @@ pub(crate) fn file_link_target_from_screen(
     column: u16,
     row: u16,
 ) -> Option<(String, Option<usize>)> {
-    let point = super::copy_point_from_screen(column, row)?;
-    if point.pane != crate::tui::CopySelectionPane::Chat {
-        return None;
-    }
-    let snapshot = super::copy_snapshot_for_pane(point.pane)?;
-    match &snapshot.data {
-        super::CopyViewportData::ChatFrame { prepared } => prepared
-            .file_links
-            .iter()
-            .find(|link| {
-                link.abs_line == point.abs_line
-                    && point.column >= link.col_start
-                    && point.column < link.col_start.saturating_add(link.col_width)
-            })
-            .map(|link| (link.path.clone(), link.line_number)),
-        _ => None,
-    }
+    let (prepared, abs_line, col) = exact_chat_hit_cell(column, row)?;
+    prepared
+        .file_links
+        .iter()
+        .find(|link| {
+            link.abs_line == abs_line
+                && col >= link.col_start
+                && col < link.col_start.saturating_add(link.col_width)
+        })
+        .map(|link| (link.path.clone(), link.line_number))
 }

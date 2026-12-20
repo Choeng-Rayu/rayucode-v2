@@ -885,88 +885,10 @@ fn login_scriptable_flags_parse() {
 }
 
 #[test]
-fn account_subcommands_parse() {
-    let login =
-        Args::try_parse_from(["rayu", "account", "login", "--no-browser"]).expect("account login");
-    assert!(matches!(
-        login.command,
-        Some(Command::Account {
-            action: AccountCommand::Login {
-                no_browser: true,
-                print_auth_url: false,
-                callback_url: None
-            }
-        })
-    ));
-
-    let headless = Args::try_parse_from(["rayu", "account", "login", "--print-auth-url"])
-        .expect("account login --print-auth-url");
-    assert!(matches!(
-        headless.command,
-        Some(Command::Account {
-            action: AccountCommand::Login {
-                print_auth_url: true,
-                callback_url: None,
-                ..
-            }
-        })
-    ));
-
-    let callback = Args::try_parse_from([
-        "rayu",
-        "account",
-        "login",
-        "--callback-url",
-        "http://127.0.0.1:43210/callback?code=c&state=s",
-    ])
-    .expect("account login --callback-url");
-    assert!(matches!(
-        callback.command,
-        Some(Command::Account {
-            action: AccountCommand::Login {
-                callback_url: Some(url),
-                ..
-            }
-        }) if url.contains("code=c")
-    ));
-
-    // The printed-URL flow and a pasted callback are mutually exclusive.
-    assert!(
-        Args::try_parse_from([
-            "rayu",
-            "account",
-            "login",
-            "--print-auth-url",
-            "--callback-url",
-            "http://127.0.0.1:1/callback?code=c&state=s",
-        ])
-        .is_err()
-    );
-
-    let status =
-        Args::try_parse_from(["rayu", "account", "status", "--json"]).expect("account status");
-    assert!(matches!(
-        status.command,
-        Some(Command::Account {
-            action: AccountCommand::Status { json: true }
-        })
-    ));
-
-    let manage = Args::try_parse_from(["rayu", "account", "manage"]).expect("account manage");
-    assert!(matches!(
-        manage.command,
-        Some(Command::Account {
-            action: AccountCommand::Manage
-        })
-    ));
-
-    let logout = Args::try_parse_from(["rayu", "account", "logout"]).expect("account logout");
-    assert!(matches!(
-        logout.command,
-        Some(Command::Account {
-            action: AccountCommand::Logout
-        })
-    ));
+fn account_subcommand_is_removed() {
+    assert!(Args::try_parse_from(["rayu", "account", "status"]).is_err());
+    assert!(Args::try_parse_from(["rayu", "account", "login"]).is_err());
+    assert!(Args::try_parse_from(["rayu", "logout"]).is_ok());
 }
 
 #[test]
@@ -1011,10 +933,12 @@ fn run_json_subcommand_parses() {
         Some(Command::Run {
             json,
             ndjson,
+            permission_mode,
             message,
         }) => {
             assert!(json);
             assert!(!ndjson);
+            assert!(permission_mode.is_none());
             assert_eq!(message, "hello");
         }
         other => panic!("unexpected command: {:?}", other),
@@ -1023,15 +947,25 @@ fn run_json_subcommand_parses() {
 
 #[test]
 fn run_ndjson_subcommand_parses() {
-    let args = Args::try_parse_from(["rayu", "run", "--ndjson", "hello"]).unwrap();
+    let args = Args::try_parse_from([
+        "rayu",
+        "run",
+        "--ndjson",
+        "--permission-mode",
+        "full_manage",
+        "hello",
+    ])
+    .unwrap();
     match args.command {
         Some(Command::Run {
             json,
             ndjson,
+            permission_mode,
             message,
         }) => {
             assert!(!json);
             assert!(ndjson);
+            assert_eq!(permission_mode.as_deref(), Some("full_manage"));
             assert_eq!(message, "hello");
         }
         other => panic!("unexpected command: {:?}", other),

@@ -212,12 +212,25 @@ pub(super) async fn forward(
     // process product is the right credential scope: the daemon already runs as
     // that product and its sign-in file is the one the launcher used.
     let product = Product::current();
-    let Some(credential) = crate::rayu::gateway_credential_for(product).await else {
-        return anthropic_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "Rayu is not signed in. Run `rayu` and use /login, or set RAYU_API_KEY.",
-        );
+    let credential = match crate::rayu::gateway_credential_result_for(product).await {
+        Ok(credential) => credential,
+        Err(rayucode_base::rayu::GatewayCredentialError::NotConfigured) => {
+            return anthropic_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Rayu is not signed in. Run `rayu` and use /login, or set RAYU_API_KEY.",
+            );
+        }
+        Err(rayucode_base::rayu::GatewayCredentialError::SessionExpired { detail }) => {
+            return anthropic_error(StatusCode::UNAUTHORIZED, "authentication_error", detail);
+        }
+        Err(err @ rayucode_base::rayu::GatewayCredentialError::TransientRefreshFailed { .. }) => {
+            return anthropic_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                err.to_string(),
+            );
+        }
     };
 
     // The gateway groups attempts by the logical id; each physical attempt gets
@@ -260,8 +273,8 @@ pub(super) async fn forward(
             == rayucode_base::rayu::RayuAuthKind::AccountJwt
         && rayucode_base::rayu::has_usable_session_for(product)
     {
-        match crate::rayu::refresh_access_token_for(product, Some(&credential)).await {
-            Some(fresh) => match send(bridge, attempt, &fresh).await {
+        match crate::rayu::refresh_access_token_result_for(product, Some(&credential)).await {
+            Ok(fresh) => match send(bridge, attempt, &fresh).await {
                 Ok(replayed) => replayed,
                 Err(error) => {
                     return anthropic_error(
@@ -271,7 +284,16 @@ pub(super) async fn forward(
                     );
                 }
             },
-            None => response,
+            Err(
+                err @ rayucode_base::rayu::GatewayCredentialError::TransientRefreshFailed { .. },
+            ) => {
+                return anthropic_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded_error",
+                    err.to_string(),
+                );
+            }
+            Err(_) => response,
         }
     } else {
         response

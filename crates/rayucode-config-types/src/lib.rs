@@ -625,6 +625,31 @@ pub struct AgentsConfig {
     /// Env override: `RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE`.
     #[serde(default)]
     pub swarm_allow_cross_swarm_wake: bool,
+    /// Enable zero-network, project-only local BM25 memory recall on fresh
+    /// user turns (including turn 1). Default: true; set false to opt out.
+    /// Env override: `RAYU_LOCAL_AUTO_RECALL`.
+    #[serde(default = "default_true")]
+    pub local_auto_recall: bool,
+    /// Maximum estimated tokens injected by local project BM25 recall per turn.
+    #[serde(default = "default_local_auto_recall_max_tokens")]
+    pub local_auto_recall_max_tokens: usize,
+    /// Maximum memory entries injected by local project BM25 recall per turn.
+    #[serde(default = "default_local_auto_recall_max_entries")]
+    pub local_auto_recall_max_entries: usize,
+    /// Non-blocking latency budget in milliseconds for cold local project
+    /// memory recall before returning empty and warming cache in background.
+    #[serde(default = "default_local_auto_recall_budget_ms")]
+    pub local_auto_recall_budget_ms: u64,
+    /// Strict latency budget in milliseconds for warm-cache local project
+    /// memory ranking (clamped to `<= local_auto_recall_budget_ms`).
+    #[serde(default = "default_local_auto_recall_warm_budget_ms")]
+    pub local_auto_recall_warm_budget_ms: u64,
+    /// Automatically initialize a complementary `RAYU.md` on the first
+    /// eligible authorized source edit in a project that has no Rayu
+    /// instruction file (`RAYU.md`, `.rayu/RAYU.md`, `RAYU.local.md`).
+    /// Env override: `RAYU_AUTO_INIT_RAYU_MD`.
+    #[serde(default = "default_true")]
+    pub auto_init_rayu_md: bool,
 }
 
 /// Trust policy for repository-controlled prompt overrides under `<repo>/.rayu/`
@@ -817,8 +842,30 @@ impl Default for AgentsConfig {
             swarm_stall_after_secs: default_swarm_stall_after_secs(),
             swarm_stall_nudge: false,
             swarm_allow_cross_swarm_wake: false,
+            local_auto_recall: true,
+            local_auto_recall_max_tokens: default_local_auto_recall_max_tokens(),
+            local_auto_recall_max_entries: default_local_auto_recall_max_entries(),
+            local_auto_recall_budget_ms: default_local_auto_recall_budget_ms(),
+            local_auto_recall_warm_budget_ms: default_local_auto_recall_warm_budget_ms(),
+            auto_init_rayu_md: true,
         }
     }
+}
+
+fn default_local_auto_recall_max_tokens() -> usize {
+    500
+}
+
+fn default_local_auto_recall_max_entries() -> usize {
+    5
+}
+
+fn default_local_auto_recall_budget_ms() -> u64 {
+    20
+}
+
+fn default_local_auto_recall_warm_budget_ms() -> u64 {
+    10
 }
 
 impl AgentsConfig {
@@ -999,24 +1046,71 @@ pub struct TerminalConfig {
 /// failures only logged. `pre_tool` is a gate: rayu waits for it and exit
 /// code 2 blocks the tool call (stderr becomes the error shown to the model);
 /// exit 0 allows; anything else fails open.
+/// One configured lifecycle hook entry: either a plain command string (runs
+/// for all tools/paths) or a matched entry scoped to specific tools and/or
+/// file path globs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HookEntry {
+    Command(String),
+    Matched {
+        command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
+    },
+}
+
+impl HookEntry {
+    pub fn command(&self) -> &str {
+        match self {
+            Self::Command(cmd) => cmd.as_str(),
+            Self::Matched { command, .. } => command.as_str(),
+        }
+    }
+
+    pub fn tools(&self) -> &[String] {
+        match self {
+            Self::Command(_) => &[],
+            Self::Matched { tools, .. } => tools.as_slice(),
+        }
+    }
+
+    pub fn paths(&self) -> &[String] {
+        match self {
+            Self::Command(_) => &[],
+            Self::Matched { paths, .. } => paths.as_slice(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HookCommands(Vec<String>);
+pub struct HookCommands(Vec<HookEntry>);
 
 impl HookCommands {
     pub fn one(command: impl Into<String>) -> Self {
-        Self(vec![command.into()])
+        Self(vec![HookEntry::Command(command.into())])
     }
 
     pub fn many(commands: Vec<String>) -> Self {
-        Self(commands)
+        Self(commands.into_iter().map(HookEntry::Command).collect())
+    }
+
+    pub fn from_entries(entries: Vec<HookEntry>) -> Self {
+        Self(entries)
+    }
+
+    pub fn entries(&self) -> &[HookEntry] {
+        self.0.as_slice()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
+        self.0.iter().map(HookEntry::command)
     }
 
     pub fn first(&self) -> Option<&str> {
-        self.0.first().map(String::as_str)
+        self.0.first().map(HookEntry::command)
     }
 }
 
@@ -1025,7 +1119,7 @@ impl Serialize for HookCommands {
     where
         S: serde::Serializer,
     {
-        if let [command] = self.0.as_slice() {
+        if let [HookEntry::Command(command)] = self.0.as_slice() {
             command.serialize(serializer)
         } else {
             self.0.serialize(serializer)
@@ -1041,13 +1135,13 @@ impl<'de> Deserialize<'de> for HookCommands {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum OneOrMany {
-            One(String),
-            Many(Vec<String>),
+            One(HookEntry),
+            Many(Vec<HookEntry>),
         }
 
         Ok(match OneOrMany::deserialize(deserializer)? {
-            OneOrMany::One(command) => Self::one(command),
-            OneOrMany::Many(commands) => Self::many(commands),
+            OneOrMany::One(entry) => Self(vec![entry]),
+            OneOrMany::Many(entries) => Self(entries),
         })
     }
 }
@@ -1811,117 +1905,11 @@ pub struct LaunchHotkeysConfig {
 }
 
 #[cfg(test)]
-mod agent_profile_tests {
-    use super::*;
-
-    fn profile(name: &str, model: &str) -> AgentProfile {
-        AgentProfile {
-            name: name.into(),
-            model: model.into(),
-            description: String::new(),
-            effort: None,
-        }
-    }
-
-    #[test]
-    fn profiles_parse_from_toml_and_default_on_autoselect() {
-        let agents: AgentsConfig = serde_json::from_str(
-            r#"{"profiles":[{"name":"Coder","model":"claude:sonnet","description":"edits","effort":"high"}]}"#,
-        )
-        .unwrap();
-        assert!(agents.swarm_model_autoselect);
-        assert!(agents.profile_setup_hint);
-        assert_eq!(agents.profiles.len(), 1);
-        assert_eq!(agents.profiles[0].effort.as_deref(), Some("high"));
-        let merged = merge_agent_profiles([agents.profiles.as_slice()]);
-        assert_eq!(merged[0].name, "coder");
-        assert!(find_agent_profile(&merged, "profile:CODER").is_some());
-        assert!(find_agent_profile(&merged, "claude:sonnet").is_none());
-    }
-
-    #[test]
-    fn session_layer_overrides_global_and_skips_invalid() {
-        let global = vec![
-            profile("coder", "a"),
-            profile("bad name", "x"),
-            profile("r", ""),
-        ];
-        let session = vec![profile("CODER", "b"), profile("research", "c")];
-        let merged = merge_agent_profiles([global.as_slice(), session.as_slice()]);
-        let pairs: Vec<_> = merged
-            .iter()
-            .map(|p| (p.name.as_str(), p.model.as_str()))
-            .collect();
-        assert_eq!(pairs, vec![("coder", "b"), ("research", "c")]);
-        assert!(AgentProfile::normalize_name("inherit").is_err());
-    }
-
-    #[test]
-    fn raw_model_policy_autoselect_vs_strict_allowlist() {
-        let mut agents = AgentsConfig::default();
-        // Default: the coordinator may choose any concrete route.
-        assert!(
-            agents
-                .validate_swarm_model_request(Some("openai:gpt-x"))
-                .is_ok()
-        );
-        assert!(agents.validate_swarm_model_request(Some(" ")).is_err());
-        // Strict allowlist wins over autoselect.
-        agents.swarm_model_selection = true;
-        agents.swarm_model_allowlist = vec!["claude:opus".into()];
-        assert!(
-            agents
-                .validate_swarm_model_request(Some("claude:opus"))
-                .is_ok()
-        );
-        assert!(
-            agents
-                .validate_swarm_model_request(Some("openai:gpt-x"))
-                .is_err()
-        );
-        // Autoselect off and no strict list denies raw models.
-        let agents = AgentsConfig {
-            swarm_model_autoselect: false,
-            ..Default::default()
-        };
-        assert!(
-            agents
-                .validate_swarm_model_request(Some("openai:gpt-x"))
-                .is_err()
-        );
-        assert!(agents.validate_swarm_model_request(None).is_ok());
-    }
-}
+mod agent_profile_tests;
 
 #[cfg(test)]
 #[path = "reasoning_display_defaults_tests.rs"]
 mod reasoning_display_defaults_tests;
 
 #[cfg(test)]
-mod exhausted_usage_failover_tests {
-    use super::*;
-
-    #[test]
-    fn exhaustion_immediate_defaults_on_and_is_independent_of_manual_mode() {
-        let defaults: ProviderConfig = serde_json::from_str("{}").unwrap();
-        assert!(defaults.exhausted_usage_immediate_failover);
-        assert!(defaults.anthropic_retry_recoverable_rate_limits);
-        let rotate: ProviderConfig =
-            serde_json::from_str(r#"{"anthropic_retry_recoverable_rate_limits":false}"#).unwrap();
-        assert!(!rotate.anthropic_retry_recoverable_rate_limits);
-        let countdown: ProviderConfig =
-            serde_json::from_str(r#"{"exhausted_usage_immediate_failover":false}"#).unwrap();
-        assert!(!countdown.exhausted_usage_immediate_failover);
-        assert_eq!(
-            countdown.cross_provider_failover,
-            CrossProviderFailoverMode::Countdown
-        );
-        let manual: ProviderConfig =
-            serde_json::from_str(r#"{"cross_provider_failover":"manual"}"#).unwrap();
-        assert!(manual.exhausted_usage_immediate_failover);
-        assert_eq!(
-            manual.cross_provider_failover,
-            CrossProviderFailoverMode::Manual
-        );
-    }
-}
+mod exhausted_usage_failover_tests;

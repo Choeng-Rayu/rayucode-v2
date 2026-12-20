@@ -12,7 +12,7 @@ Cloud access is bundled into paid RayuCode subscriptions rather than sold as a s
 ### User journey
 
 1. Run `/remote` on desktop or select **RayuCode Cloud** in a client.
-2. Browser opens `https://rayucode.com/account`. During early access, the account
+2. Browser opens `https://rayucode.com/dashboard`. During early access, the dashboard
    page handles sign-in and plan management but does not yet provision a host.
 3. Sign in with the existing RayuCode account identity. If needed, subscribe or upgrade.
 4. Pick the nearest supported region. Defaults are automatic and reversible.

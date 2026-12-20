@@ -150,7 +150,9 @@ impl<'a> ProviderState<'a> {
     ) -> Option<bool> {
         self.default_provider_selection()
             .map(|selection| match selection {
-                ConfigProviderSelection::Rayu => crate::rayu::has_credentials(),
+                ConfigProviderSelection::Rayu => {
+                    crate::rayu::has_credentials_for(self.auth_status.resolved_product())
+                }
                 other => availability.is_configured(other.active_provider()),
             })
     }

@@ -226,6 +226,31 @@ pub(crate) enum Command {
         action: SkillsCommand,
     },
 
+    /// Initialize or refresh RAYU.md project context from repository manifests
+    Init {
+        /// Include deeper crate/package entry points and README summary
+        #[arg(long)]
+        deep: bool,
+        /// Refresh only the managed section inside an existing RAYU.md
+        #[arg(long)]
+        refresh: bool,
+        /// Overwrite an existing RAYU.md explicitly
+        #[arg(long)]
+        force: bool,
+        /// Preview the generated RAYU.md without writing to disk
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Show existing instruction files and managed-section freshness
+        #[arg(long)]
+        status: bool,
+        /// Print machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Target project directory (defaults to current working directory)
+        #[arg(long)]
+        path: Option<std::path::PathBuf>,
+    },
+
     /// Start the agent server (background daemon)
     Serve {
         /// Internal: mark this server as temporary so it can self-clean when its owner exits.
@@ -288,6 +313,12 @@ pub(crate) enum Command {
         /// Emit newline-delimited JSON events while the response streams
         #[arg(long, conflicts_with = "json")]
         ndjson: bool,
+
+        /// Optional explicit permission mode for this run
+        /// (`ask`/`default`, `accept_edits`, `plan`, `full_manage`, `orchestrator`).
+        /// Omit for standard headless mode (never auto-creates `RAYU.md`).
+        #[arg(long, value_name = "MODE")]
+        permission_mode: Option<String>,
 
         /// The message to send
         message: String,
@@ -362,15 +393,9 @@ pub(crate) enum Command {
 
     /// Log out of Rayu (clear local session, saved API key, and cached catalogs)
     Logout {
-        /// Optional provider target (`rayu` clears session + saved API key; `rayu-api` clears only saved RAYU_API_KEY).
+        /// Optional provider target (Rayu CLI clears the single active Rayu sign-in).
         #[arg(value_enum, id = "logout_provider", value_name = "PROVIDER")]
         provider: Option<ProviderChoice>,
-    },
-
-    /// Log in to and manage your Rayu account
-    Account {
-        #[command(subcommand)]
-        action: AccountCommand,
     },
 
     /// Run in simple REPL mode (no TUI)
@@ -781,32 +806,6 @@ pub(crate) enum TelemetryCommand {
     Enable,
     /// Disable all telemetry persistently
     Disable,
-}
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum AccountCommand {
-    /// Open the Rayu browser sign-in page and wait for the loopback redirect
-    Login {
-        /// Do not open a browser automatically; print the sign-in URL instead
-        #[arg(long, alias = "headless")]
-        no_browser: bool,
-        /// Print the sign-in URL without opening a browser
-        #[arg(long, conflicts_with = "callback_url")]
-        print_auth_url: bool,
-        /// Complete sign-in with a full callback URL pasted from the browser
-        #[arg(long)]
-        callback_url: Option<String>,
-    },
-    /// Show Rayu account, plan, and credit status
-    Status {
-        /// Emit JSON instead of human-readable output
-        #[arg(long)]
-        json: bool,
-    },
-    /// Open the Rayu dashboard
-    Manage,
-    /// Securely clear the local Rayu session and API-key state
-    Logout,
 }
 
 #[derive(Subcommand, Debug)]

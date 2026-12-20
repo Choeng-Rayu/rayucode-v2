@@ -17,6 +17,7 @@ use crossterm::event::{
 use ratatui::{DefaultTerminal, Terminal, backend::Backend};
 use std::time::{Duration, Instant};
 
+mod dialog_events;
 mod input_dispatch;
 mod key_handling;
 mod latency;
@@ -761,30 +762,8 @@ async fn apply_terminal_event<B: Backend>(
     remote: &mut RemoteConnection,
     event: Option<std::result::Result<Event, std::io::Error>>,
 ) -> Result<bool> {
-    if app.model_access_dialog.is_some() {
-        match &event {
-            Some(Ok(Event::Key(key)))
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::Char('c') =>
-            {
-                // Keep normal interrupt/copy behavior.
-            }
-            Some(Ok(Event::Key(key))) => {
-                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                    crate::tui::ui::note_key_event_read();
-                    app.note_client_interaction();
-                    if !(key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter)
-                        && let Some(dialog) = &mut app.model_access_dialog
-                        && let Some(action) = dialog
-                            .handle_key(rayucode_tui_core::korean_input::normalize_key_event(*key))
-                    {
-                        handle_remote_model_access_action(app, remote, action).await;
-                    }
-                }
-                return Ok(key.kind != KeyEventKind::Release);
-            }
-            _ => {}
-        }
+    if let Some(redraw) = dialog_events::try_handle_bottom_dialog_event(app, remote, &event).await {
+        return Ok(redraw);
     }
     if app.permission_dialog.is_some() {
         match &event {
@@ -970,22 +949,6 @@ async fn apply_terminal_event<B: Backend>(
                         }
                     }
                 }
-                if let Some(selection) = app.pending_account_picker_action.take() {
-                    if let crate::tui::AccountPickerAction::Switch { provider_id, label } =
-                        selection
-                    {
-                        let command = super::auth::AccountCommand::Switch { provider_id, label };
-                        if let Err(error) =
-                            super::auth::execute_account_command_remote(app, command, remote).await
-                        {
-                            app.push_display_message(DisplayMessage::error(format!(
-                                "Failed to request remote account switch: {error}"
-                            )));
-                        }
-                    } else {
-                        app.remote_account_management_notice();
-                    }
-                }
             }
             needs_redraw =
                 before_release.is_none_or(|before| before != app.key_release_visible_state());
@@ -1135,6 +1098,7 @@ pub(super) async fn handle_bus_event(
                 return true;
             }
             crate::auth::AuthStatus::invalidate_cache();
+            crate::tui::ui::header::invalidate_account_header_cache();
             app.invalidate_model_picker_cache();
             if provider
                 .as_deref()
@@ -2572,10 +2536,6 @@ fn handle_disconnected_key_internal(
     }
 
     if input::handle_scroll_overlay_key(app, code)? {
-        return Ok(());
-    }
-
-    if input::handle_account_shortcut(app, code, modifiers) {
         return Ok(());
     }
 

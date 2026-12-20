@@ -14,7 +14,7 @@ const DEFAULT_GATEWAY_BASE: &str = "https://gateway.rayucode.com";
 
 /// Directory holding the Rayu session shared with rayu-cli.
 ///
-/// Precedence: `RAYU_AUTH_CONFIG_DIR` > `RAYU_CONFIG_DIR` > `~/.rayu`.
+/// Precedence: `RAYU_AUTH_CONFIG_DIR` > `RAYU_HOME` > `RAYU_CONFIG_DIR` > `~/.rayu`.
 /// The auth override lets a second entrypoint keep an independent credential
 /// profile without moving the shared config home.
 pub fn config_dir() -> PathBuf {
@@ -49,6 +49,31 @@ pub fn gateway_base() -> String {
 /// The signed-in account dashboard on rayu-web.
 pub fn account_url() -> String {
     format!("{}/dashboard", web_base())
+}
+
+/// The signed-in plan & pacing management page on rayu-web.
+pub fn plan_url() -> String {
+    format!("{}/dashboard/plan", web_base())
+}
+
+/// The pay-as-you-go credit top-up page on rayu-web.
+pub fn credits_url() -> String {
+    format!("{}/dashboard/credits", web_base())
+}
+
+/// The usage analytics page on rayu-web.
+pub fn usage_url() -> String {
+    format!("{}/dashboard/usage", web_base())
+}
+
+/// The team workspace & pool management page on rayu-web.
+pub fn team_url() -> String {
+    format!("{}/dashboard/team", web_base())
+}
+
+/// The account settings page on rayu-web.
+pub fn settings_url() -> String {
+    format!("{}/dashboard/settings", web_base())
 }
 
 /// The API key management page on rayu-web.

@@ -5,6 +5,9 @@ pub(crate) fn copy_pane_vertical_edge_point(
     column: u16,
     row: u16,
 ) -> Option<(crate::tui::CopySelectionPoint, bool)> {
+    if pane == crate::tui::CopySelectionPane::Status {
+        return None;
+    }
     let snapshot = copy_snapshot_for_pane(pane)?;
     let area = snapshot.content_area;
     if area.width == 0 || area.height == 0 {
@@ -65,6 +68,9 @@ pub(crate) fn copy_pane_drag_point(
     column: u16,
     row: u16,
 ) -> Option<crate::tui::CopySelectionPoint> {
+    if pane == crate::tui::CopySelectionPane::Status {
+        return chrome_selection::drag_point(column, row);
+    }
     let snapshot = copy_snapshot_for_pane(pane)?;
     let area = snapshot.content_area;
     if area.width == 0 || area.height == 0 {
@@ -119,4 +125,139 @@ pub(crate) fn copy_pane_drag_point(
             ),
         },
     ))
+}
+
+fn copy_pane_line_text(pane: crate::tui::CopySelectionPane, abs_line: usize) -> Option<String> {
+    copy_snapshot_for_pane(pane)?
+        .wrapped_plain_line(abs_line)
+        .map(str::to_owned)
+}
+
+pub(crate) fn copy_viewport_line_text(abs_line: usize) -> Option<String> {
+    copy_pane_line_text(crate::tui::CopySelectionPane::Chat, abs_line)
+}
+
+pub(crate) fn side_pane_line_text(abs_line: usize) -> Option<String> {
+    copy_pane_line_text(crate::tui::CopySelectionPane::SidePane, abs_line)
+}
+
+pub(crate) fn input_pane_line_text(abs_line: usize) -> Option<String> {
+    copy_pane_line_text(crate::tui::CopySelectionPane::Input, abs_line)
+}
+
+pub(crate) fn status_pane_line_text(abs_line: usize) -> Option<String> {
+    chrome_selection::line_text(abs_line)
+}
+
+fn copy_pane_line_count(pane: crate::tui::CopySelectionPane) -> Option<usize> {
+    Some(copy_snapshot_for_pane(pane)?.wrapped_plain_line_count())
+}
+
+pub(crate) fn copy_viewport_line_count() -> Option<usize> {
+    copy_pane_line_count(crate::tui::CopySelectionPane::Chat)
+}
+
+pub(crate) fn side_pane_line_count() -> Option<usize> {
+    copy_pane_line_count(crate::tui::CopySelectionPane::SidePane)
+}
+
+pub(crate) fn input_pane_line_count() -> Option<usize> {
+    copy_pane_line_count(crate::tui::CopySelectionPane::Input)
+}
+
+pub(crate) fn status_pane_line_count() -> Option<usize> {
+    chrome_selection::line_count()
+}
+
+pub(crate) fn copy_viewport_visible_range() -> Option<(usize, usize)> {
+    let snapshot = copy_snapshot_for_pane(crate::tui::CopySelectionPane::Chat)?;
+    Some((snapshot.scroll, snapshot.visible_end))
+}
+
+#[cfg(test)]
+pub(crate) fn side_pane_visible_range() -> Option<(usize, usize)> {
+    let snapshot = copy_snapshot_for_pane(crate::tui::CopySelectionPane::SidePane)?;
+    Some((snapshot.scroll, snapshot.visible_end))
+}
+
+pub(crate) fn copy_pane_first_visible_point(
+    pane: crate::tui::CopySelectionPane,
+) -> Option<crate::tui::CopySelectionPoint> {
+    if pane == crate::tui::CopySelectionPane::Status {
+        return chrome_selection::first_visible_point();
+    }
+    let snapshot = copy_snapshot_for_pane(pane)?;
+    if snapshot.scroll >= snapshot.visible_end
+        || snapshot.scroll >= snapshot.wrapped_plain_line_count()
+    {
+        return None;
+    }
+    Some(crate::tui::CopySelectionPoint {
+        pane,
+        abs_line: snapshot.scroll,
+        column: 0,
+    })
+}
+
+pub(crate) fn copy_selection_text(range: crate::tui::CopySelectionRange) -> Option<String> {
+    if range.start.pane != range.end.pane {
+        return None;
+    }
+    if range.start.pane == crate::tui::CopySelectionPane::Status {
+        return chrome_selection::selection_text(range);
+    }
+    let snapshot = copy_snapshot_for_pane(range.start.pane)?;
+    let (start, end) =
+        if (range.start.abs_line, range.start.column) <= (range.end.abs_line, range.end.column) {
+            (range.start, range.end)
+        } else {
+            (range.end, range.start)
+        };
+
+    if start.abs_line >= snapshot.wrapped_plain_line_count()
+        || end.abs_line >= snapshot.wrapped_plain_line_count()
+    {
+        return None;
+    }
+
+    copy_selection::copy_selection_text_any(&snapshot, start, end)
+}
+
+/// Compute `(char_count, line_count)` for the current copy selection without
+/// allocating the full joined selection string. Mirrors `copy_selection_text`
+/// so the status line "N chars · M lines" matches what would be copied, but is
+/// allocation-free so it can run cheaply on every render frame / drag move.
+pub(crate) fn copy_selection_metrics(
+    range: crate::tui::CopySelectionRange,
+) -> Option<(usize, usize)> {
+    if range.start.pane != range.end.pane {
+        return None;
+    }
+    if range.start.pane == crate::tui::CopySelectionPane::Status {
+        return chrome_selection::selection_metrics(range);
+    }
+    let snapshot = copy_snapshot_for_pane(range.start.pane)?;
+    let (start, end) =
+        if (range.start.abs_line, range.start.column) <= (range.end.abs_line, range.end.column) {
+            (range.start, range.end)
+        } else {
+            (range.end, range.start)
+        };
+
+    if start.abs_line >= snapshot.wrapped_plain_line_count()
+        || end.abs_line >= snapshot.wrapped_plain_line_count()
+    {
+        return None;
+    }
+
+    if let Some(metrics) =
+        copy_selection::copy_selection_metrics_from_raw_lines(&snapshot, start, end)
+    {
+        return Some(metrics);
+    }
+
+    // Fallback for selections that start on unmapped chrome. Rare, so the
+    // allocation is acceptable and keeps metrics identical to copied text.
+    let text = copy_selection::copy_selection_text_from_wrapped_lines(&snapshot, start, end)?;
+    Some((text.chars().count(), text.split('\n').count().max(1)))
 }

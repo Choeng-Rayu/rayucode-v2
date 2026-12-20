@@ -7,6 +7,9 @@ impl BridgeState {
         provider: &str,
     ) -> Option<(&'static str, &'static [&'static str], &'static str)> {
         match provider.trim().to_ascii_lowercase().as_str() {
+            "rayu" | "rayucode" | "rayu-cloud" | "rayu-code" | "subscription" | "rayu-api"
+            | "rayu-key" | "rayu-apikey" => Some(("rayu", &["RAYU_API_KEY"], "rayu.env")),
+            _ if !rayucode_base::rayu::other_providers_enabled() => None,
             "claude-api" | "anthropic-api" | "anthropic-key" | "claude-key" | "anthropic"
             | "claude" => Some(("claude-api", &["ANTHROPIC_API_KEY"], "anthropic.env")),
             "openai-api" | "openai-key" | "openai-apikey" | "openai" => {
@@ -19,8 +22,6 @@ impl BridgeState {
                 &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
                 "gemini.env",
             )),
-            "rayu" | "rayucode" | "rayu-cloud" | "subscription" | "rayu-api" | "rayu-key"
-            | "rayu-apikey" => Some(("rayu", &["RAYU_API_KEY"], "rayu.env")),
             _ => None,
         }
     }

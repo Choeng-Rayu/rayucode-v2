@@ -52,9 +52,9 @@ pub(super) async fn rayu_credits_data_for(
             "message": "Log in to Rayu to fetch live credits and plan status."
         }));
     }
-    let credential = crate::rayu::gateway_credential_for(product)
+    let credential = crate::rayu::gateway_credential_result_for(product)
         .await
-        .ok_or_else(|| anyhow::anyhow!("No Rayu credential is available"))?;
+        .map_err(anyhow::Error::new)?;
     let auth_method = match crate::rayu::RayuAuthKind::from_credential(&credential) {
         crate::rayu::RayuAuthKind::AccountJwt => "oauth",
         crate::rayu::RayuAuthKind::ApiKey => "api_key",
@@ -138,26 +138,13 @@ pub(super) async fn execute_for_product(
                 _ => "swarm",
             };
             let (explicit_model, label, requested) = role_args(args, role)?;
-            let prompt = match command {
-                RuntimeCommand::Review => format!(
-                    "Independently review the current working tree changes. Inspect the diff, correctness, regressions, security and tests. Report concrete findings with file references. Do not edit files. User focus: {requested}"
-                ),
-                RuntimeCommand::Judge => format!(
-                    "Independently judge the current implementation against the user request. Inspect actual changes and verification evidence, identify unmet acceptance criteria and missing tests. Do not edit files. User focus: {requested}"
-                ),
-                _ if requested.trim().is_empty() => bail!("Usage: /subagent <task>"),
-                _ => requested,
-            };
-            let global = match command {
-                RuntimeCommand::Review => config.autoreview.model.clone(),
-                RuntimeCommand::Judge => config.autojudge.model.clone(),
-                _ => agent.subagent_model().or(config.agents.swarm_model.clone()),
-            };
-            let model = explicit_model.or_else(|| {
-                agent
-                    .session_for_split()
-                    .effective_agent_model(role, global)
-            });
+            let prompt = role_launch_prompt(command, requested)?;
+            let raw_model = role_launch_model_intent(
+                agent.session_for_split(),
+                command,
+                explicit_model,
+                &config,
+            );
             let permission_mode = match command {
                 RuntimeCommand::Review | RuntimeCommand::Judge => {
                     Some(crate::protocol::PermissionMode::Plan)
@@ -172,7 +159,7 @@ pub(super) async fn execute_for_product(
                         "action": "spawn",
                         "label": label,
                         "prompt": prompt,
-                        "model": model,
+                        "model": raw_model,
                         "permission_mode": permission_mode,
                     }),
                     crate::tool::ToolContext {
@@ -190,7 +177,7 @@ pub(super) async fn execute_for_product(
                 .metadata
                 .ok_or_else(|| anyhow::anyhow!("Spawn returned no structured session metadata"))?;
             return Ok((
-                json!({"spawned_session_id": metadata["session_id"], "role": role, "model": model}),
+                json!({"spawned_session_id": metadata["session_id"], "role": role, "model": raw_model}),
                 output.output,
             ));
         }
@@ -286,6 +273,24 @@ pub(super) async fn execute_for_product(
         RuntimeCommand::Context => {
             status_only(args)?;
             agent.runtime_context_snapshot().await
+        }
+        RuntimeCommand::Init => {
+            let opts = crate::project_init::parse_init_args(args)?;
+            let working_dir = agent
+                .working_dir()
+                .map(std::path::PathBuf::from)
+                .or_else(|| match std::env::current_dir() {
+                    Ok(dir) => Some(dir),
+                    Err(err) => {
+                        crate::logging::debug(&format!("/init cwd fallback failed: {err}"));
+                        None
+                    }
+                })
+                .ok_or_else(|| anyhow::anyhow!("No active working directory for /init"))?;
+            let outcome = crate::project_init::run_init(&working_dir, opts)?;
+            let message = outcome.summary_message();
+            let data = serde_json::to_value(&outcome)?;
+            return Ok((data, message));
         }
         RuntimeCommand::Info => {
             status_only(args)?;
@@ -411,7 +416,7 @@ pub(super) async fn execute_for_product(
                 && matches!(first.as_str(), "profile" | "profiles")
             {
                 let message = crate::agent_profiles::run(agent.session_for_split(), global, rest)?;
-                return Ok((agents_snapshot_json(agent, global), message));
+                return Ok((agents_snapshot_json(agent, global, client_product), message));
             }
             match args {
                 [] => {}
@@ -421,11 +426,7 @@ pub(super) async fn execute_for_product(
                         "show" | "status" | "swarm" | "review" | "judge" | "memory" | "ambient"
                     ) => {}
                 [target, model] => {
-                    let model = if model == "default" {
-                        None
-                    } else {
-                        Some(model.clone())
-                    };
+                    let model = normalize_agent_model_arg(model);
                     if global {
                         crate::config::Config::set_agent_model_default(target, model.as_deref())?;
                     } else {
@@ -443,7 +444,7 @@ pub(super) async fn execute_for_product(
                             _ => String::new(),
                         }
                     );
-                    let mut snapshot = agents_snapshot_json(agent, global);
+                    let mut snapshot = agents_snapshot_json(agent, global, client_product);
                     if let Some(obj) = snapshot.as_object_mut() {
                         obj.insert("target".into(), json!(target));
                         obj.insert("model".into(), json!(model));
@@ -451,43 +452,32 @@ pub(super) async fn execute_for_product(
                     return Ok((snapshot, message));
                 }
                 _ => bail!(
-                    "Usage: /agents [global] [swarm|review|judge|memory|ambient] [model|inherit]."
+                    "Usage: /agents [global] [swarm|review|judge|memory|ambient] [model|inherit|default]."
                 ),
             }
-            agents_snapshot_json(agent, global)
+            agents_snapshot_json(agent, global, client_product)
         }
         RuntimeCommand::SubagentModel => {
             let (global, effective_args) = match args.split_first() {
-                Some((scope, rest)) if matches!(scope.as_str(), "global" | "default") => {
-                    (true, rest)
-                }
+                Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => (true, rest),
                 _ => (false, args),
             };
             match effective_args {
                 [] => {}
                 [arg] if matches!(arg.as_str(), "status" | "show") => {}
                 [model] => {
-                    let next = if is_subagent_clear_sentinel(model) {
-                        None
-                    } else {
-                        Some(model.as_str())
-                    };
+                    let next = normalize_agent_model_arg(model);
                     if global {
-                        crate::config::Config::set_agent_model_default("swarm", next)?;
+                        crate::config::Config::set_agent_model_default("swarm", next.as_deref())?;
                     } else {
-                        agent.set_subagent_model(next.map(str::to_string))?;
+                        agent.set_agent_model_override("swarm", next)?;
                     }
                 }
                 _ => bail!("Usage: /subagent-model [global] [show|inherit|default|model]"),
             }
-            let refreshed_cfg = crate::config::Config::load();
-            json!({
-                "model": agent.subagent_model(),
-                "configured_default": refreshed_cfg.agents.swarm_model,
-                "inherit_model": agent.provider_model(),
-                "models": agent.available_models_for_switching(),
-                "routes": agent.model_routes(),
-            })
+            let data = subagent_model_snapshot_json(agent, global, client_product);
+            let message = format_subagent_model_snapshot_message(&data);
+            return Ok((data, message));
         }
         RuntimeCommand::Autoreview => {
             let current = agent
@@ -619,6 +609,120 @@ pub(super) async fn execute_for_product(
     Ok((data, message))
 }
 
+fn role_launch_prompt(command: RuntimeCommand, requested: String) -> Result<String> {
+    match command {
+        RuntimeCommand::Review => Ok(format!(
+            "Independently review the current working tree changes. Inspect the diff, correctness, regressions, security and tests. Report concrete findings with file references. Do not edit files. User focus: {requested}"
+        )),
+        RuntimeCommand::Judge => Ok(format!(
+            "Independently judge the current implementation against the user request. Inspect actual changes and verification evidence, identify unmet acceptance criteria and missing tests. Do not edit files. User focus: {requested}"
+        )),
+        _ if requested.trim().is_empty() => bail!("Usage: /subagent <task>"),
+        _ => Ok(requested),
+    }
+}
+
+/// Preserve user intent without pre-resolving profiles or turning defaults into
+/// one-run overrides:
+/// - `/subagent`: only an explicit human `--model` travels as a one-run choice;
+///   omitted choice stays `None` so the shared resolver applies session > global
+///   > Rayu admin default > inherit.
+/// - `/review` and `/judge`: honor explicit `--model`, else pass the raw role
+///   override (session > global) without pre-stripping profile names so the
+///   shared resolver resolves the profile once and preserves its effort.
+fn role_launch_model_intent(
+    session: &crate::session::Session,
+    command: RuntimeCommand,
+    explicit_model: Option<String>,
+    config: &crate::config::Config,
+) -> Option<String> {
+    let explicit = explicit_model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    if explicit.is_some() {
+        return explicit;
+    }
+    let (role, global_role_model) = match command {
+        RuntimeCommand::Review => ("review", config.autoreview.model.as_deref()),
+        RuntimeCommand::Judge => ("judge", config.autojudge.model.as_deref()),
+        _ => return None,
+    };
+    let overrides = session.current_agent_model_overrides();
+    overrides
+        .get(role)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            global_role_model
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+}
+
+/// Server-side handler for authenticated human `/subagent`, `/review`, and
+/// `/judge` runtime commands. Spawns directly through
+/// `spawn_human_subagent_direct` so explicit human overrides apply to one run
+/// only, defaults are never turned into one-run overrides, profile effort is
+/// preserved, and agent-side model restrictions never block human commands.
+pub(super) async fn execute_role_launch_with_swarm_context(
+    ctx: &SwarmControlContext<'_>,
+    session_id: &str,
+    working_dir: Option<String>,
+    command: RuntimeCommand,
+    args: &[String],
+) -> Result<(Value, String)> {
+    let config = crate::config::Config::load();
+    let role = match command {
+        RuntimeCommand::Review => "review",
+        RuntimeCommand::Judge => "judge",
+        _ => "swarm",
+    };
+    let (explicit_model, label, requested) = role_args(args, role)?;
+    let prompt = role_launch_prompt(command, requested)?;
+    let session_stub = load_lock_free_session(session_id);
+    let model_intent = role_launch_model_intent(&session_stub, command, explicit_model, &config);
+    let permission_mode = match command {
+        RuntimeCommand::Review | RuntimeCommand::Judge => {
+            Some(crate::protocol::PermissionMode::Plan)
+        }
+        _ => None,
+    };
+    let outcome = super::comm_session::spawn_human_subagent_direct(
+        session_id,
+        &label,
+        &prompt,
+        working_dir,
+        model_intent.clone(),
+        permission_mode,
+        ctx.sessions,
+        ctx.global_session_id,
+        ctx.provider_template,
+        ctx.swarm_members,
+        ctx.swarms_by_id,
+        ctx.swarm_coordinators,
+        ctx.swarm_plans,
+        ctx.channel_subscriptions,
+        ctx.channel_subscriptions_by_session,
+        ctx.event_history,
+        ctx.event_counter,
+        ctx.swarm_event_tx,
+        ctx.mcp_pool,
+        ctx.soft_interrupt_queues,
+        ctx.swarm_mutation_runtime,
+        ctx.client_connections,
+    )
+    .await?;
+    let message = format!("Spawned new agent: {}", outcome.session_id);
+    Ok((
+        json!({
+            "spawned_session_id": outcome.session_id,
+            "role": role,
+            "model": model_intent,
+        }),
+        message,
+    ))
+}
+
 pub(super) struct SwarmControlContext<'a> {
     pub(super) sessions: &'a super::SessionAgents,
     pub(super) global_session_id: &'a Arc<tokio::sync::RwLock<String>>,
@@ -654,11 +758,15 @@ pub(super) struct SwarmControlContext<'a> {
     pub(super) swarm_mutation_runtime: &'a super::SwarmMutationRuntime,
 }
 
-fn is_subagent_clear_sentinel(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "default" | "inherit" | "reset" | "clear" | "none"
-    )
+fn normalize_agent_model_arg(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || super::comm_session::is_clear_default_sentinel(trimmed) {
+        None
+    } else if super::comm_session::is_inherit_sentinel(trimmed) {
+        Some("inherit".to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1177,6 +1285,8 @@ async fn ensure_coordinator_for_swarm_spawn(
         None,
         super::headless::HeadlessMemoryScope::RealProject,
         None,
+        None,
+        true,
     )
     .await?;
     let coord_id = serde_json::from_str::<Value>(&result_json)
@@ -2368,7 +2478,10 @@ pub(super) async fn execute_global_for(
                 && matches!(first.as_str(), "profile" | "profiles")
             {
                 let message = crate::agent_profiles::run_global(rest)?;
-                return Ok((global_agents_snapshot_json(provider_template), message));
+                return Ok((
+                    global_agents_snapshot_json(provider_template, client_product),
+                    message,
+                ));
             }
             match effective_args {
                 [] => {}
@@ -2378,54 +2491,39 @@ pub(super) async fn execute_global_for(
                         "show" | "status" | "swarm" | "review" | "judge" | "memory" | "ambient"
                     ) => {}
                 [target, model] => {
-                    let next = if model == "default" {
-                        None
-                    } else {
-                        Some(model.as_str())
-                    };
-                    crate::config::Config::set_agent_model_default(target, next)?;
-                    let snapshot = global_agents_snapshot_json(provider_template);
+                    let next = normalize_agent_model_arg(model);
+                    crate::config::Config::set_agent_model_default(target, next.as_deref())?;
+                    let snapshot = global_agents_snapshot_json(provider_template, client_product);
                     let message = format!(
                         "{target} agent model [global] → {}",
-                        next.unwrap_or("default")
+                        next.as_deref().unwrap_or("default")
                     );
                     return Ok((snapshot, message));
                 }
                 _ => bail!(
-                    "Usage: /agents [global] [swarm|review|judge|memory|ambient] [model|inherit]."
+                    "Usage: /agents [global] [swarm|review|judge|memory|ambient] [model|inherit|default]."
                 ),
             }
-            let data = global_agents_snapshot_json(provider_template);
+            let data = global_agents_snapshot_json(provider_template, client_product);
             let message = serde_json::to_string_pretty(&data)?;
             Ok((data, message))
         }
         RuntimeCommand::SubagentModel => {
             let effective_args = match args.split_first() {
-                Some((scope, rest)) if matches!(scope.as_str(), "global" | "default") => rest,
+                Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => rest,
                 _ => args,
             };
             match effective_args {
                 [] => {}
                 [arg] if matches!(arg.as_str(), "status" | "show") => {}
                 [model] => {
-                    let next = if is_subagent_clear_sentinel(model) {
-                        None
-                    } else {
-                        Some(model.as_str())
-                    };
-                    crate::config::Config::set_agent_model_default("swarm", next)?;
+                    let next = normalize_agent_model_arg(model);
+                    crate::config::Config::set_agent_model_default("swarm", next.as_deref())?;
                 }
                 _ => bail!("Usage: /subagent-model [global] [show|inherit|default|model]"),
             }
-            let cfg = crate::config::Config::load();
-            let data = json!({
-                "model": cfg.agents.swarm_model,
-                "configured_default": cfg.agents.swarm_model,
-                "inherit_model": provider_template.model(),
-                "models": provider_template.available_models_for_switching(),
-                "routes": provider_template.model_routes(),
-            });
-            let message = serde_json::to_string_pretty(&data)?;
+            let data = global_subagent_model_snapshot_json(provider_template, client_product);
+            let message = format_subagent_model_snapshot_message(&data);
             Ok((data, message))
         }
         RuntimeCommand::Mcp
@@ -2930,11 +3028,21 @@ fn memory_list_snapshot(
         };
         let bytes = content.len();
         let tokens = crate::util::estimate_tokens(&content);
-        let modified_ms = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64);
+        let modified_ms = match std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(std::io::Error::other)
+            }) {
+            Ok(d) => Some(d.as_millis() as u64),
+            Err(err) => {
+                crate::logging::debug(&format!(
+                    "context instruction mtime failed for {}: {err}",
+                    path.display()
+                ));
+                None
+            }
+        };
         let preview: String = content.chars().take(280).collect();
         instruction_files.push(json!({
             "name": label,
@@ -3013,24 +3121,31 @@ fn memory_list_snapshot(
     }))
 }
 
+fn load_lock_free_session(session_id: &str) -> crate::session::Session {
+    let mut session = crate::session::Session::load_startup_stub(session_id).unwrap_or_else(|_| {
+        crate::session::Session::create_with_id(session_id.to_string(), None, None)
+    });
+    let _ = session.refresh_agent_model_overrides();
+    session
+}
+
 pub(super) fn execute_agents_lock_free(
     session_id: &str,
     provider: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
     args: &[String],
 ) -> Result<(Value, String)> {
     let (global, effective_args) = match args.split_first() {
         Some((scope, rest)) if matches!(scope.as_str(), "global" | "default") => (true, rest),
         _ => (false, args),
     };
-    let mut stub_session =
-        crate::session::Session::create_with_id(session_id.to_string(), None, None);
-    let _ = stub_session.refresh_agent_model_overrides();
+    let mut stub_session = load_lock_free_session(session_id);
     if let Some((first, rest)) = effective_args.split_first()
         && matches!(first.as_str(), "profile" | "profiles")
     {
         let message = crate::agent_profiles::run(&stub_session, global, rest)?;
         return Ok((
-            session_agents_snapshot_lock_free(&stub_session, provider, global),
+            session_agents_snapshot_lock_free(&stub_session, provider, client_product, global),
             message,
         ));
     }
@@ -3042,11 +3157,7 @@ pub(super) fn execute_agents_lock_free(
                 "show" | "status" | "swarm" | "review" | "judge" | "memory" | "ambient"
             ) => {}
         [target, model] => {
-            let model = if model == "default" {
-                None
-            } else {
-                Some(model.clone())
-            };
+            let model = normalize_agent_model_arg(model);
             if global {
                 crate::config::Config::set_agent_model_default(target, model.as_deref())?;
             } else {
@@ -3062,30 +3173,197 @@ pub(super) fn execute_agents_lock_free(
                     _ => String::new(),
                 }
             );
-            let mut snapshot = session_agents_snapshot_lock_free(&stub_session, provider, global);
+            let mut snapshot =
+                session_agents_snapshot_lock_free(&stub_session, provider, client_product, global);
             if let Some(obj) = snapshot.as_object_mut() {
                 obj.insert("target".into(), json!(target));
                 obj.insert("model".into(), json!(model));
             }
             return Ok((snapshot, message));
         }
-        _ => bail!("Usage: /agents [global] [swarm|review|judge|memory|ambient] [model|inherit]."),
+        _ => bail!(
+            "Usage: /agents [global] [swarm|review|judge|memory|ambient] [model|inherit|default]."
+        ),
     }
-    let data = session_agents_snapshot_lock_free(&stub_session, provider, global);
+    let data = session_agents_snapshot_lock_free(&stub_session, provider, client_product, global);
     let message = serde_json::to_string_pretty(&data)?;
     Ok((data, message))
 }
 
-fn session_agents_snapshot_lock_free(
-    session: &crate::session::Session,
+pub(super) fn execute_subagent_model_lock_free(
+    session_id: &str,
     provider: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
+    args: &[String],
+) -> Result<(Value, String)> {
+    let (global, effective_args) = match args.split_first() {
+        Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => (true, rest),
+        _ => (false, args),
+    };
+    let mut stub_session = load_lock_free_session(session_id);
+    match effective_args {
+        [] => {}
+        [arg] if matches!(arg.as_str(), "status" | "show") => {}
+        [model] => {
+            let next = normalize_agent_model_arg(model);
+            if global {
+                crate::config::Config::set_agent_model_default("swarm", next.as_deref())?;
+            } else {
+                stub_session.set_agent_model_override("swarm", next)?;
+            }
+        }
+        _ => bail!("Usage: /subagent-model [global] [show|inherit|default|model]"),
+    }
+    let data =
+        session_subagent_model_snapshot_lock_free(&stub_session, provider, client_product, global);
+    let message = format_subagent_model_snapshot_message(&data);
+    Ok((data, message))
+}
+
+/// Whether an `Agents` or `SubagentModel` runtime command invocation mutates
+/// saved overrides or profiles (as opposed to read-only inspection).
+///
+/// Read-only commands must not broadcast `AgentModelsChanged` with an empty
+/// sidecar map, which would clear legacy-only `Session.subagent_model` on
+/// attached clients.
+pub(super) fn command_mutates_agent_models(command: RuntimeCommand, args: &[String]) -> bool {
+    match command {
+        RuntimeCommand::Agents => {
+            let effective_args = match args.split_first() {
+                Some((scope, rest)) if matches!(scope.as_str(), "global" | "default") => rest,
+                _ => args,
+            };
+            if let Some((first, rest)) = effective_args.split_first()
+                && matches!(first.as_str(), "profile" | "profiles")
+            {
+                return !matches!(
+                    rest.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+                    None | Some("list" | "ls" | "show" | "status")
+                );
+            }
+            effective_args.len() == 2
+        }
+        RuntimeCommand::SubagentModel => {
+            let effective_args = match args.split_first() {
+                Some((scope, rest)) if scope.eq_ignore_ascii_case("global") => rest,
+                _ => args,
+            };
+            matches!(
+                effective_args,
+                [model] if !matches!(model.to_ascii_lowercase().as_str(), "status" | "show")
+            )
+        }
+        _ => false,
+    }
+}
+
+fn format_subagent_model_snapshot_message(data: &Value) -> String {
+    let effective = data["effective_model"]
+        .as_str()
+        .or_else(|| data["inherit_model"].as_str())
+        .unwrap_or("provider default");
+    let source = data["source_label"]
+        .as_str()
+        .unwrap_or("inherit main model");
+    let mut msg = if data["scope"].as_str() == Some("global")
+        && matches!(
+            data["source"].as_str(),
+            Some("session_override" | "legacy_session_pin")
+        ) {
+        let global_saved = data["configured_default"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("default");
+        format!(
+            "Global subagent model: {global_saved}. Active in this session: {effective} ({source})."
+        )
+    } else {
+        format!("Subagent model: {effective} ({source})")
+    };
+    if let Some(conflict) = data.get("legacy_conflict").filter(|v| !v.is_null())
+        && let (Some(canonical), Some(legacy)) =
+            (conflict["canonical"].as_str(), conflict["legacy"].as_str())
+    {
+        msg.push_str(&format!(
+            "\nNote: session override '{canonical}' takes precedence over legacy pin '{legacy}'."
+        ));
+    }
+    msg
+}
+
+struct SubagentModelPayloadArgs {
+    saved_model: Option<String>,
+    configured_default: Option<String>,
+    inherit_model: String,
+    overrides: Value,
+    profiles: Vec<Value>,
+    models: Vec<String>,
+    routes: Vec<crate::provider::ModelRoute>,
     global: bool,
-) -> Value {
-    let config = crate::config::Config::load();
-    let global_profiles = config.agents.profiles.clone();
-    let session_profiles = session.session_agent_profiles();
-    let effective_profiles = session.effective_agent_profiles();
-    let annotated_profiles: Vec<Value> = effective_profiles
+    decision: Result<super::comm_session::SubagentModelDecision>,
+    rayu_default: rayucode_provider_core::HostedDefaultSubagentModel,
+}
+
+fn build_subagent_model_payload(args: SubagentModelPayloadArgs) -> Value {
+    let SubagentModelPayloadArgs {
+        saved_model,
+        configured_default,
+        inherit_model,
+        overrides,
+        profiles,
+        models,
+        routes,
+        global,
+        decision,
+        rayu_default,
+    } = args;
+    match decision {
+        Ok(decision) => {
+            let effective_model = decision.display_model();
+            let source_label = decision.source_summary();
+            let source = decision.source;
+            let fallback_reason = decision.fallback_reason;
+            let legacy_conflict = decision.legacy_conflict.clone();
+            json!({
+                "scope": if global { "global" } else { "session" },
+                "model": saved_model,
+                "configured_default": configured_default,
+                "inherit_model": inherit_model,
+                "effective_model": effective_model,
+                "source": source,
+                "source_label": source_label,
+                "fallback_reason": fallback_reason,
+                "rayu_default_subagent_model": rayu_default.configured_model(),
+                "legacy_conflict": legacy_conflict,
+                "decision": decision,
+                "overrides": overrides,
+                "profiles": profiles,
+                "models": models,
+                "routes": routes,
+            })
+        }
+        Err(error) => json!({
+            "scope": if global { "global" } else { "session" },
+            "model": saved_model,
+            "configured_default": configured_default,
+            "inherit_model": inherit_model,
+            "effective_model": saved_model.clone().unwrap_or(inherit_model),
+            "source_label": format!("invalid saved choice: {error}"),
+            "decision_error": error.to_string(),
+            "rayu_default_subagent_model": rayu_default.configured_model(),
+            "overrides": overrides,
+            "profiles": profiles,
+            "models": models,
+            "routes": routes,
+        }),
+    }
+}
+
+fn annotated_profiles_json(
+    effective_profiles: &[crate::config::AgentProfile],
+    session_profiles: &[crate::config::AgentProfile],
+) -> Vec<Value> {
+    effective_profiles
         .iter()
         .map(|profile| {
             let scope = if session_profiles
@@ -3104,15 +3382,97 @@ fn session_agents_snapshot_lock_free(
                 "scope": scope,
             })
         })
-        .collect();
-    let overrides = crate::session::Session::read_agent_model_overrides(&session.id);
+        .collect()
+}
+
+fn session_subagent_model_snapshot_lock_free(
+    session: &crate::session::Session,
+    provider: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
+    global: bool,
+) -> Value {
+    let config = crate::config::Config::load();
+    let session_profiles = session.session_agent_profiles();
+    let effective_profiles = session.effective_agent_profiles();
+    let decision = super::comm_session::resolve_session_subagent_model_decision(
+        session,
+        None,
+        provider.as_ref(),
+        client_product,
+        None,
+        None,
+    );
+    let rayu_default = super::comm_session::hosted_default_subagent_model_for_provider(
+        provider.as_ref(),
+        client_product,
+    );
+    let inherit_model = session
+        .model
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| provider.model());
+    build_subagent_model_payload(SubagentModelPayloadArgs {
+        saved_model: session.effective_subagent_model(),
+        configured_default: config.agents.swarm_model,
+        inherit_model,
+        overrides: json!(session.current_agent_model_overrides()),
+        profiles: annotated_profiles_json(&effective_profiles, &session_profiles),
+        models: provider.available_models_for_switching(),
+        routes: provider.model_routes(),
+        global,
+        decision,
+        rayu_default,
+    })
+}
+
+fn session_agents_snapshot_lock_free(
+    session: &crate::session::Session,
+    provider: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
+    global: bool,
+) -> Value {
+    let config = crate::config::Config::load();
+    let global_profiles = config.agents.profiles.clone();
+    let session_profiles = session.session_agent_profiles();
+    let effective_profiles = session.effective_agent_profiles();
+    let annotated_profiles = annotated_profiles_json(&effective_profiles, &session_profiles);
+    let overrides = session.current_agent_model_overrides();
+    let decision = super::comm_session::resolve_session_subagent_model_decision(
+        session,
+        None,
+        provider.as_ref(),
+        client_product,
+        None,
+        None,
+    );
+    let rayu_default = super::comm_session::hosted_default_subagent_model_for_provider(
+        provider.as_ref(),
+        client_product,
+    );
+    let effective_swarm = decision
+        .as_ref()
+        .ok()
+        .and_then(|d| d.legacy_effective_model())
+        .or_else(|| session.effective_agent_model("swarm", config.agents.swarm_model.clone()));
     let effective = json!({
-        "swarm": session.effective_agent_model("swarm", config.agents.swarm_model.clone()),
+        "swarm": effective_swarm,
         "memory": session.effective_agent_model("memory", config.agents.memory_model.clone()),
         "review": session.effective_agent_model("review", config.autoreview.model.clone()),
         "judge": session.effective_agent_model("judge", config.autojudge.model.clone()),
         "ambient": session.effective_agent_model("ambient", config.ambient.model.clone()),
     });
+    let inherit_model = session
+        .model
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| provider.model());
+    let (subagent_decision, legacy_conflict) = match decision {
+        Ok(d) => {
+            let conflict = d.legacy_conflict.clone();
+            (json!(d), json!(conflict))
+        }
+        Err(err) => (json!({"error": err.to_string()}), Value::Null),
+    };
     json!({
         "scope": if global { "global" } else { "session" },
         "defaults": {
@@ -3124,8 +3484,11 @@ fn session_agents_snapshot_lock_free(
         },
         "overrides": overrides,
         "effective": effective,
-        "subagent_model": config.agents.swarm_model,
-        "inherit_model": provider.model(),
+        "subagent_model": session.effective_subagent_model(),
+        "subagent_decision": subagent_decision,
+        "rayu_default_subagent_model": rayu_default.configured_model(),
+        "legacy_conflict": legacy_conflict,
+        "inherit_model": inherit_model,
         "profiles": annotated_profiles,
         "global_profiles": global_profiles,
         "session_profiles": session_profiles,
@@ -3136,21 +3499,56 @@ fn session_agents_snapshot_lock_free(
     })
 }
 
-fn global_agents_snapshot_json(provider_template: &Arc<dyn crate::provider::Provider>) -> Value {
+fn provider_for_product(
+    provider_template: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
+) -> Arc<dyn crate::provider::Provider> {
+    if provider_template.client_product() == client_product {
+        Arc::clone(provider_template)
+    } else {
+        let forked = provider_template.fork();
+        forked.set_client_product(client_product);
+        forked
+    }
+}
+
+fn global_subagent_model_snapshot_json(
+    provider_template: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
+) -> Value {
     let config = crate::config::Config::load();
+    let provider = provider_for_product(provider_template, client_product);
     let global_profiles = config.agents.profiles.clone();
-    let annotated_profiles: Vec<Value> = global_profiles
-        .iter()
-        .map(|profile| {
-            json!({
-                "name": profile.name,
-                "model": profile.model,
-                "description": profile.description,
-                "effort": profile.effort,
-                "scope": "global",
-            })
-        })
-        .collect();
+    let decision = super::comm_session::resolve_global_subagent_model_decision(
+        provider.as_ref(),
+        client_product,
+    );
+    let rayu_default = super::comm_session::hosted_default_subagent_model_for_provider(
+        provider.as_ref(),
+        client_product,
+    );
+    build_subagent_model_payload(SubagentModelPayloadArgs {
+        saved_model: config.agents.swarm_model.clone(),
+        configured_default: config.agents.swarm_model,
+        inherit_model: provider.model(),
+        overrides: json!({}),
+        profiles: annotated_profiles_json(&global_profiles, &[]),
+        models: provider.available_models_for_switching(),
+        routes: provider.model_routes(),
+        global: true,
+        decision,
+        rayu_default,
+    })
+}
+
+fn global_agents_snapshot_json(
+    provider_template: &Arc<dyn crate::provider::Provider>,
+    client_product: rayucode_core::product::Product,
+) -> Value {
+    let config = crate::config::Config::load();
+    let provider = provider_for_product(provider_template, client_product);
+    let global_profiles = config.agents.profiles.clone();
+    let annotated_profiles = annotated_profiles_json(&global_profiles, &[]);
     let defaults = json!({
         "swarm": config.agents.swarm_model,
         "memory": config.agents.memory_model,
@@ -3162,26 +3560,46 @@ fn global_agents_snapshot_json(provider_template: &Arc<dyn crate::provider::Prov
         raw.as_deref()
             .map(|value| crate::session::resolve_profile_reference(&global_profiles, value))
     };
+    let decision = super::comm_session::resolve_global_subagent_model_decision(
+        provider.as_ref(),
+        client_product,
+    );
+    let rayu_default = super::comm_session::hosted_default_subagent_model_for_provider(
+        provider.as_ref(),
+        client_product,
+    );
+    let effective_swarm = decision
+        .as_ref()
+        .ok()
+        .and_then(|d| d.legacy_effective_model())
+        .or_else(|| resolve_global(&config.agents.swarm_model));
     let effective = json!({
-        "swarm": resolve_global(&config.agents.swarm_model),
+        "swarm": effective_swarm,
         "memory": resolve_global(&config.agents.memory_model),
         "review": resolve_global(&config.autoreview.model),
         "judge": resolve_global(&config.autojudge.model),
         "ambient": resolve_global(&config.ambient.model),
     });
+    let subagent_decision = match decision {
+        Ok(d) => json!(d),
+        Err(err) => json!({"error": err.to_string()}),
+    };
     json!({
         "scope": "global",
         "defaults": defaults,
         "overrides": json!({}),
         "effective": effective,
         "subagent_model": config.agents.swarm_model,
-        "inherit_model": provider_template.model(),
+        "subagent_decision": subagent_decision,
+        "rayu_default_subagent_model": rayu_default.configured_model(),
+        "legacy_conflict": Value::Null,
+        "inherit_model": provider.model(),
         "profiles": annotated_profiles,
         "global_profiles": global_profiles,
         "session_profiles": Vec::<Value>::new(),
         "swarm_allowlist": config.agents.swarm_model_allowlist,
-        "models": provider_template.available_models_for_switching(),
-        "routes": provider_template.model_routes(),
+        "models": provider.available_models_for_switching(),
+        "routes": provider.model_routes(),
         "config_path": crate::config::Config::path().map(|p| p.display().to_string()),
     })
 }
@@ -3233,6 +3651,7 @@ fn role_args(args: &[String], default_label: &str) -> Result<(Option<String>, St
         && (matches!(
             provider,
             "rayu"
+                | "profile"
                 | "openai"
                 | "openai-api"
                 | "claude"
@@ -3320,39 +3739,85 @@ fn skills_report(data: &Value) -> String {
     report
 }
 
-fn agents_snapshot_json(agent: &crate::agent::Agent, global: bool) -> Value {
+fn subagent_model_snapshot_json(
+    agent: &crate::agent::Agent,
+    global: bool,
+    client_product: rayucode_core::product::Product,
+) -> Value {
+    let config = crate::config::Config::load();
+    let session = agent.session_for_split();
+    let session_profiles = session.session_agent_profiles();
+    let effective_profiles = session.effective_agent_profiles();
+    let provider = agent.provider_handle();
+    let decision = super::comm_session::resolve_session_subagent_model_decision(
+        session,
+        None,
+        provider.as_ref(),
+        client_product,
+        None,
+        None,
+    );
+    let rayu_default = super::comm_session::hosted_default_subagent_model_for_provider(
+        provider.as_ref(),
+        client_product,
+    );
+    build_subagent_model_payload(SubagentModelPayloadArgs {
+        saved_model: agent.subagent_model(),
+        configured_default: config.agents.swarm_model,
+        inherit_model: agent.provider_model(),
+        overrides: agent.runtime_agent_model_overrides(),
+        profiles: annotated_profiles_json(&effective_profiles, &session_profiles),
+        models: agent.available_models_for_switching(),
+        routes: agent.model_routes(),
+        global,
+        decision,
+        rayu_default,
+    })
+}
+
+fn agents_snapshot_json(
+    agent: &crate::agent::Agent,
+    global: bool,
+    client_product: rayucode_core::product::Product,
+) -> Value {
     let config = crate::config::Config::load();
     let session = agent.session_for_split();
     let global_profiles = config.agents.profiles.clone();
     let session_profiles = session.session_agent_profiles();
     let effective_profiles = session.effective_agent_profiles();
-    let annotated_profiles: Vec<Value> = effective_profiles
-        .iter()
-        .map(|profile| {
-            let scope = if session_profiles
-                .iter()
-                .any(|p| p.name.eq_ignore_ascii_case(&profile.name))
-            {
-                "session"
-            } else {
-                "global"
-            };
-            json!({
-                "name": profile.name,
-                "model": profile.model,
-                "description": profile.description,
-                "effort": profile.effort,
-                "scope": scope,
-            })
-        })
-        .collect();
+    let annotated_profiles = annotated_profiles_json(&effective_profiles, &session_profiles);
+    let provider = agent.provider_handle();
+    let decision = super::comm_session::resolve_session_subagent_model_decision(
+        session,
+        None,
+        provider.as_ref(),
+        client_product,
+        None,
+        None,
+    );
+    let rayu_default = super::comm_session::hosted_default_subagent_model_for_provider(
+        provider.as_ref(),
+        client_product,
+    );
+    let effective_swarm = decision
+        .as_ref()
+        .ok()
+        .and_then(|d| d.legacy_effective_model())
+        .or_else(|| session.effective_agent_model("swarm", config.agents.swarm_model.clone()));
     let effective = json!({
-        "swarm": session.effective_agent_model("swarm", config.agents.swarm_model.clone()),
+        "swarm": effective_swarm,
         "memory": session.effective_agent_model("memory", config.agents.memory_model.clone()),
         "review": session.effective_agent_model("review", config.autoreview.model.clone()),
         "judge": session.effective_agent_model("judge", config.autojudge.model.clone()),
         "ambient": session.effective_agent_model("ambient", config.ambient.model.clone()),
     });
+    let (subagent_decision, legacy_conflict) = match decision {
+        Ok(d) => {
+            let conflict = d.legacy_conflict.clone();
+            (json!(d), json!(conflict))
+        }
+        Err(err) => (json!({"error": err.to_string()}), Value::Null),
+    };
     json!({
         "scope": if global { "global" } else { "session" },
         "defaults": {
@@ -3365,6 +3830,9 @@ fn agents_snapshot_json(agent: &crate::agent::Agent, global: bool) -> Value {
         "overrides": agent.runtime_agent_model_overrides(),
         "effective": effective,
         "subagent_model": agent.subagent_model(),
+        "subagent_decision": subagent_decision,
+        "rayu_default_subagent_model": rayu_default.configured_model(),
+        "legacy_conflict": legacy_conflict,
         "inherit_model": agent.provider_model(),
         "profiles": annotated_profiles,
         "global_profiles": global_profiles,
@@ -3377,781 +3845,5 @@ fn agents_snapshot_json(agent: &crate::agent::Agent, global: bool) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[derive(Default)]
-    struct NoInferenceProvider {
-        tier: std::sync::Mutex<Option<String>>,
-    }
-    #[async_trait::async_trait]
-    impl crate::provider::Provider for NoInferenceProvider {
-        async fn complete(
-            &self,
-            _: &[crate::message::Message],
-            _: &[crate::message::ToolDefinition],
-            _: &str,
-            _: Option<&str>,
-        ) -> Result<crate::provider::EventStream> {
-            panic!("Runtime status commands must never invoke a provider");
-        }
-        fn name(&self) -> &str {
-            "test"
-        }
-        fn fork(&self) -> Arc<dyn crate::provider::Provider> {
-            Arc::new(Self::default())
-        }
-        fn service_tier(&self) -> Option<String> {
-            self.tier.lock().unwrap().clone()
-        }
-        fn set_service_tier(&self, tier: &str) -> Result<()> {
-            *self.tier.lock().unwrap() = if tier == "off" {
-                None
-            } else {
-                Some(tier.into())
-            };
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn runtime_commands_read_actual_state_without_inference() {
-        let _lock = crate::storage::lock_test_env();
-        let home = tempfile::TempDir::new().unwrap();
-        let old = std::env::var_os("RAYU_HOME");
-        crate::env::set_var("RAYU_HOME", home.path());
-        struct Restore(Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                if let Some(value) = &self.0 {
-                    crate::env::set_var("RAYU_HOME", value);
-                } else {
-                    crate::env::remove_var("RAYU_HOME");
-                }
-            }
-        }
-        let _restore = Restore(old);
-        let provider: Arc<dyn crate::provider::Provider> = Arc::new(NoInferenceProvider::default());
-        let registry = crate::tool::Registry::new(provider.clone()).await;
-        let mut agent =
-            Agent::new_with_initial_working_dir(provider, registry, home.path().to_str());
-        for command in [
-            RuntimeCommand::Skills,
-            RuntimeCommand::Context,
-            RuntimeCommand::Info,
-            RuntimeCommand::Cache,
-            RuntimeCommand::Memory,
-            RuntimeCommand::Agents,
-            RuntimeCommand::SubagentModel,
-            RuntimeCommand::Autoreview,
-            RuntimeCommand::Autojudge,
-            RuntimeCommand::Transport,
-            RuntimeCommand::Fast,
-            RuntimeCommand::Telemetry,
-        ] {
-            let (data, message) =
-                execute(&mut agent, command, &["status".into()], true, Value::Null)
-                    .await
-                    .unwrap();
-            assert!(data.is_object(), "{command:?}");
-            assert!(!message.is_empty(), "{command:?}");
-            if command == RuntimeCommand::Skills {
-                assert!(
-                    data["endorsed"]
-                        .as_array()
-                        .is_some_and(|skills| !skills.is_empty())
-                );
-                assert!(message.contains("Endorsed skills"));
-            }
-            if command == RuntimeCommand::Context {
-                assert!(data.get("messages").is_some());
-                assert!(data["system_prompt"]["pending_memory_included"] == false);
-                let breakdown = data
-                    .get("token_breakdown")
-                    .expect("token_breakdown present");
-                assert!(breakdown.get("system").is_some());
-                assert!(breakdown.get("tools").is_some());
-                assert!(breakdown.get("memory").is_some());
-                assert!(breakdown.get("files").is_some());
-                assert!(breakdown.get("messages").is_some());
-                assert!(breakdown.get("free").is_some());
-            }
-        }
-        // Test v1.14 runtime commands and enriched Swarm/Overnight without inference.
-        for (command, cmd_args) in [
-            (RuntimeCommand::Background, vec!["list".into()]),
-            (RuntimeCommand::Mcp, vec!["list".into()]),
-            (RuntimeCommand::Telegram, vec!["status".into()]),
-            (RuntimeCommand::Telegram, vec!["approvals".into()]),
-            (
-                RuntimeCommand::Telegram,
-                vec!["uninstall".into(), "status".into()],
-            ),
-            (RuntimeCommand::Features, vec!["status".into()]),
-            (RuntimeCommand::Doctor, vec!["auth".into()]),
-            (RuntimeCommand::Doctor, vec!["providers".into()]),
-            (RuntimeCommand::SessionSearch, vec!["test-query".into()]),
-            (RuntimeCommand::Schedules, vec!["list".into()]),
-            (RuntimeCommand::Ambient, vec!["status".into()]),
-            (RuntimeCommand::Ambient, vec!["approvals".into()]),
-            (RuntimeCommand::Swarm, vec!["list".into()]),
-            (RuntimeCommand::Swarm, vec!["board".into()]),
-            (RuntimeCommand::Overnight, vec!["list".into()]),
-        ] {
-            let (data, message) = execute(&mut agent, command, &cmd_args, true, Value::Null)
-                .await
-                .unwrap_or_else(|e| panic!("command {command:?} {cmd_args:?} failed: {e:#}"));
-            assert!(data.is_object(), "{command:?}");
-            assert!(!message.is_empty(), "{command:?}");
-        }
-
-        // Verify Features::set persists to config.toml under temp RAYU_HOME.
-        let (feat_data, _) = execute(
-            &mut agent,
-            RuntimeCommand::Features,
-            &["set".into(), "mermaid".into(), "false".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(feat_data["key"], "mermaid");
-        assert_eq!(feat_data["features"]["mermaid"], false);
-        let (feat_status, _) = execute(
-            &mut agent,
-            RuntimeCommand::Features,
-            &["status".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(feat_status["features"]["mermaid"], false);
-
-        // Verify Schedules create -> list -> cancel roundtrip.
-        let (created, _) = execute(
-            &mut agent,
-            RuntimeCommand::Schedules,
-            &["create".into(), "30".into(), "Check build health".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        let sched_id = created["schedule"]["id"].as_str().unwrap().to_string();
-        let (listed, _) = execute(
-            &mut agent,
-            RuntimeCommand::Schedules,
-            &["list".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(listed["count"], 1);
-        let (cancelled, _) = execute(
-            &mut agent,
-            RuntimeCommand::Schedules,
-            &["cancel".into(), sched_id],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(cancelled["cancelled"], true);
-        execute(
-            &mut agent,
-            RuntimeCommand::Autoreview,
-            &["on".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(agent.autoreview_enabled(), Some(true));
-        execute(
-            &mut agent,
-            RuntimeCommand::Autojudge,
-            &["off".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(agent.autojudge_enabled(), Some(false));
-        execute(
-            &mut agent,
-            RuntimeCommand::Agents,
-            &["review".into(), "inherit".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(agent.runtime_agent_model_overrides()["review"], "inherit");
-        for alias in ["ultra", "ultrafast", "ultra-fast"] {
-            let (data, _) = execute(
-                &mut agent,
-                RuntimeCommand::Fast,
-                &[alias.into()],
-                true,
-                Value::Null,
-            )
-            .await
-            .unwrap();
-            assert_eq!(data["service_tier"], "ultrafast");
-            assert_eq!(
-                agent.provider_handle().service_tier().as_deref(),
-                Some("ultrafast")
-            );
-        }
-        agent.provider_handle().set_service_tier("off").unwrap();
-        execute(&mut agent, RuntimeCommand::Fast, &[], true, Value::Null)
-            .await
-            .unwrap();
-        assert_eq!(
-            agent.provider_handle().service_tier().as_deref(),
-            Some("priority")
-        );
-        execute(&mut agent, RuntimeCommand::Fast, &[], true, Value::Null)
-            .await
-            .unwrap();
-        assert_eq!(agent.provider_handle().service_tier(), None);
-        assert!(
-            execute(&mut agent, RuntimeCommand::Subagent, &[], true, Value::Null)
-                .await
-                .is_err()
-        );
-        assert!(
-            execute(
-                &mut agent,
-                RuntimeCommand::Transport,
-                &["typo".into()],
-                true,
-                Value::Null
-            )
-            .await
-            .is_err()
-        );
-    }
-    #[test]
-    fn toggle_and_status_are_distinct() {
-        assert_eq!(boolean_action(&[], true, true).unwrap(), Some(false));
-        assert_eq!(
-            boolean_action(&["status".into()], true, true).unwrap(),
-            None
-        );
-        assert_eq!(boolean_action(&[], false, false).unwrap(), None);
-        assert!(boolean_action(&["typo".into()], false, false).is_err());
-        assert!(boolean_action(&["on".into(), "off".into()], false, false).is_err());
-    }
-    #[test]
-    fn role_arguments_preserve_model_and_task_and_reject_unsupported_resume() {
-        let args = [
-            "--model",
-            "openai:gpt-5",
-            "--type",
-            "research",
-            "inspect",
-            "code",
-        ]
-        .map(str::to_string);
-        assert_eq!(
-            role_args(&args, "swarm").unwrap(),
-            (
-                Some("openai:gpt-5".into()),
-                "research".into(),
-                "inspect code".into()
-            )
-        );
-        let args = ["openai:gpt-5", "inspect", "code"].map(str::to_string);
-        assert_eq!(
-            role_args(&args, "review").unwrap().0.as_deref(),
-            Some("openai:gpt-5")
-        );
-        let rayu_args = ["rayu:claude-sonnet-4-5", "audit", "auth"].map(str::to_string);
-        assert_eq!(
-            role_args(&rayu_args, "review").unwrap(),
-            (
-                Some("rayu:claude-sonnet-4-5".into()),
-                "review".into(),
-                "audit auth".into()
-            )
-        );
-        assert!(role_args(&["--model".into()], "swarm").is_err());
-        assert!(role_args(&["--continue".into(), "session".into()], "swarm").is_err());
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn rayu_credits_data_reports_auth_method_user_and_pacing_windows() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let _lock = crate::storage::lock_test_env();
-        let temp = tempfile::TempDir::new().unwrap();
-        let keys = [
-            "RAYU_AUTH_CONFIG_DIR",
-            "RAYU_HOME",
-            "RAYU_CONFIG_DIR",
-            "RAYU_API_KEY",
-            "RAYU_GATEWAY_URL",
-        ];
-        let saved: Vec<(&str, Option<std::ffi::OsString>)> = keys
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect();
-        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(val) => crate::env::set_var(key, val),
-                        None => crate::env::remove_var(key),
-                    }
-                }
-            }
-        }
-        let _restore = RestoreEnv(saved);
-        for key in keys {
-            crate::env::remove_var(key);
-        }
-        crate::env::set_var("RAYU_AUTH_CONFIG_DIR", temp.path());
-        crate::env::set_var("RAYU_HOME", temp.path());
-
-        // 1. Signed-out state reports auth_method = "none" and user = null.
-        let unconfigured = rayu_credits_data().await.unwrap();
-        assert_eq!(unconfigured["configured"], false);
-        assert_eq!(unconfigured["source"], "local");
-        assert_eq!(unconfigured["auth_method"], "none");
-        assert!(unconfigured["user"].is_null());
-
-        // Spawn a minimal loopback gateway serving GET /v1/credits twice.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let body = serde_json::to_string(&json!({
-                "plan": "plus",
-                "planName": "Plus",
-                "creditsPerPeriod": 5000.0,
-                "usedCredits": 1250.5,
-                "remainingCredits": 3749.5,
-                "resetSeconds": 86400,
-                "periodEnd": "2026-12-01T00:00:00Z",
-                "topupBalance": 250.0,
-                "topUpEnabled": true,
-                "creditsPer5h": 500.0,
-                "windowUsedCredits": 120.0,
-                "windowRemainingCredits": 380.0,
-                "windowResetSeconds": 7200,
-                "sessionWindowMinutes": 300,
-                "creditsPerWeek": 2000.0,
-                "weekUsedCredits": 600.0,
-                "weekRemainingCredits": 1400.0,
-                "weekResetSeconds": 259200,
-                "limitMode": "gated",
-                "apiKey": {
-                    "keyId": 99,
-                    "creditLimit": 1000.0,
-                    "allowedModels": ["claude-sonnet-4"],
-                    "rateLimitRpm": 60
-                }
-            }))
-            .unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 1024];
-                let _ = socket.read(&mut buf).await;
-                socket.write_all(response.as_bytes()).await.unwrap();
-                let _ = socket.shutdown().await;
-            }
-        });
-        crate::env::set_var("RAYU_GATEWAY_URL", format!("http://{addr}"));
-
-        // 2. OAuth session reports auth_method = "oauth", full user profile, and pacing windows.
-        let session = crate::rayu::RayuSession {
-            access_token: "jwt-access-token".into(),
-            refresh_token: "jwt-refresh-token".into(),
-            expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
-            user: crate::rayu::RayuSessionUser {
-                id: 42,
-                email: Some("alice@example.invalid".into()),
-                display_name: Some("Alice".into()),
-                avatar_url: Some("https://example.invalid/alice.png".into()),
-                role: "member".into(),
-            },
-        };
-        crate::rayu::write_session(&session).unwrap();
-        let oauth_data = rayu_credits_data().await.unwrap();
-        assert_eq!(oauth_data["configured"], true);
-        assert_eq!(oauth_data["source"], "live");
-        assert_eq!(oauth_data["auth_method"], "oauth");
-        assert_eq!(oauth_data["user"]["id"], 42);
-        assert_eq!(oauth_data["user"]["display_name"], "Alice");
-        assert_eq!(oauth_data["user"]["email"], "alice@example.invalid");
-        assert_eq!(
-            oauth_data["user"]["avatar_url"],
-            "https://example.invalid/alice.png"
-        );
-        assert_eq!(oauth_data["user"]["role"], "member");
-        assert_eq!(oauth_data["credits"]["plan"], "plus");
-        assert_eq!(oauth_data["credits"]["credits_per_5h"], 500.0);
-        assert_eq!(oauth_data["credits"]["window_used_credits"], 120.0);
-        assert_eq!(oauth_data["credits"]["window_remaining_credits"], 380.0);
-        assert_eq!(oauth_data["credits"]["window_reset_seconds"], 7200);
-        assert_eq!(oauth_data["credits"]["session_window_minutes"], 300);
-        assert_eq!(oauth_data["credits"]["credits_per_week"], 2000.0);
-        assert_eq!(oauth_data["credits"]["week_used_credits"], 600.0);
-        assert_eq!(oauth_data["credits"]["week_remaining_credits"], 1400.0);
-        assert_eq!(oauth_data["credits"]["week_reset_seconds"], 259200);
-
-        // 3. API-key-only auth reports auth_method = "api_key" and user = null.
-        crate::rayu::clear_session();
-        crate::env::set_var("RAYU_API_KEY", "rayu_sk_live_credits_test_key");
-        let apikey_data = rayu_credits_data().await.unwrap();
-        assert_eq!(apikey_data["configured"], true);
-        assert_eq!(apikey_data["auth_method"], "api_key");
-        assert!(apikey_data["user"].is_null());
-        assert_eq!(apikey_data["credits"]["api_key"]["key_id"], 99);
-        assert_eq!(apikey_data["credits"]["credits_per_5h"], 500.0);
-        assert_eq!(apikey_data["credits"]["credits_per_week"], 2000.0);
-
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn agents_profiles_and_subagent_model_roundtrip() {
-        let _lock = crate::storage::lock_test_env();
-        let home = tempfile::TempDir::new().unwrap();
-        let old_home = std::env::var_os("RAYU_HOME");
-        let old_cfg = std::env::var_os("RAYU_CONFIG_DIR");
-        crate::env::set_var("RAYU_HOME", home.path());
-        crate::env::set_var("RAYU_CONFIG_DIR", home.path());
-        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => crate::env::set_var("RAYU_HOME", v),
-                    None => crate::env::remove_var("RAYU_HOME"),
-                }
-                match &self.1 {
-                    Some(v) => crate::env::set_var("RAYU_CONFIG_DIR", v),
-                    None => crate::env::remove_var("RAYU_CONFIG_DIR"),
-                }
-                crate::config::invalidate_config_cache();
-            }
-        }
-        let _restore = Restore(old_home, old_cfg);
-        crate::config::invalidate_config_cache();
-
-        let provider: Arc<dyn crate::provider::Provider> = Arc::new(NoInferenceProvider::default());
-        let mut agent =
-            crate::agent::Agent::new(provider.clone(), crate::tool::Registry::new(provider).await);
-
-        // Add global persona profile + session persona profile
-        let (added_global, _) = execute(
-            &mut agent,
-            RuntimeCommand::Agents,
-            &[
-                "global".into(),
-                "profile".into(),
-                "add".into(),
-                "architect".into(),
-                "rayu:claude-opus-4-5".into(),
-                "--effort".into(),
-                "high".into(),
-                "System design and deep reviews".into(),
-            ],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        let profiles = added_global["profiles"].as_array().unwrap();
-        let arch = profiles.iter().find(|p| p["name"] == "architect").unwrap();
-        assert_eq!(arch["scope"], "global");
-        assert_eq!(arch["model"], "rayu:claude-opus-4-5");
-        assert_eq!(arch["effort"], "high");
-
-        let (added_session, _) = execute(
-            &mut agent,
-            RuntimeCommand::Agents,
-            &[
-                "profile".into(),
-                "add".into(),
-                "coder".into(),
-                "rayu:claude-sonnet-4-5".into(),
-                "--effort".into(),
-                "medium".into(),
-                "Fast edits and tests".into(),
-            ],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        let profiles = added_session["profiles"].as_array().unwrap();
-        assert_eq!(profiles.len(), 2);
-        let coder = profiles.iter().find(|p| p["name"] == "coder").unwrap();
-        assert_eq!(coder["scope"], "session");
-
-        // Assign role to persona profile and confirm effective resolution
-        let (assigned, _) = execute(
-            &mut agent,
-            RuntimeCommand::Agents,
-            &["review".into(), "architect".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(assigned["overrides"]["review"], "architect");
-        assert_eq!(assigned["effective"]["review"], "rayu:claude-opus-4-5");
-
-        // Subagent default model session + global roundtrip
-        let (sub_data, _) = execute(
-            &mut agent,
-            RuntimeCommand::SubagentModel,
-            &["coder".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(sub_data["model"], "coder");
-
-        let (sub_global, _) = execute(
-            &mut agent,
-            RuntimeCommand::SubagentModel,
-            &["global".into(), "rayu:claude-sonnet-4-5".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(sub_global["configured_default"], "rayu:claude-sonnet-4-5");
-
-        // Remove session profile
-        let (after_rm, _) = execute(
-            &mut agent,
-            RuntimeCommand::Agents,
-            &["profile".into(), "rm".into(), "coder".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(after_rm["session_profiles"].as_array().unwrap().len(), 0);
-        assert_eq!(after_rm["global_profiles"].as_array().unwrap().len(), 1);
-
-        // Regression: `/subagent-model global show` must NOT write `"show"` to config.toml.
-        let (sub_show, _) = execute(
-            &mut agent,
-            RuntimeCommand::SubagentModel,
-            &["global".into(), "show".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert_eq!(sub_show["configured_default"], "rayu:claude-sonnet-4-5");
-        assert!(sub_show.get("routes").is_some());
-
-        // Regression: `/subagent-model inherit` clears session subagent_model to None.
-        let (sub_cleared, _) = execute(
-            &mut agent,
-            RuntimeCommand::SubagentModel,
-            &["inherit".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert!(sub_cleared["model"].is_null());
-
-        // Regression: global agents snapshot resolves profile references in `effective` and includes `routes`.
-        let _ = crate::config::Config::set_agent_model_default("review", Some("architect"));
-        let global_snap = global_agents_snapshot_json(&agent.provider_handle());
-        assert_eq!(global_snap["effective"]["review"], "rayu:claude-opus-4-5");
-        assert!(global_snap.get("routes").is_some());
-
-        // Regression: skills disable/enable persists `[skills] disabled` and filters SkillRegistry::load_global.
-        let skill_dir = home.path().join("skills").join("demo-parity-skill");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: demo-parity-skill\ndescription: Parity test skill\n---\nInstructions body.",
-        )
-        .unwrap();
-        let (skills_disabled, _) = execute(
-            &mut agent,
-            RuntimeCommand::Skills,
-            &["disable".into(), "demo-parity-skill".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        let disabled_entry = skills_disabled["skills"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["name"] == "demo-parity-skill")
-            .expect("skill listed even when disabled");
-        assert_eq!(disabled_entry["enabled"], false);
-        assert!(
-            !crate::skill::SkillRegistry::load_global()
-                .unwrap()
-                .contains("demo-parity-skill"),
-            "disabled skill must be excluded from active SkillRegistry"
-        );
-        let (skills_enabled, _) = execute(
-            &mut agent,
-            RuntimeCommand::Skills,
-            &["enable".into(), "demo-parity-skill".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        let enabled_entry = skills_enabled["skills"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["name"] == "demo-parity-skill")
-            .unwrap();
-        assert_eq!(enabled_entry["enabled"], true);
-        assert!(
-            crate::skill::SkillRegistry::load_global()
-                .unwrap()
-                .contains("demo-parity-skill")
-        );
-
-        // Regression: memory list returns instruction_files (including CLAUDE.md) and graph_entries, and context returns granular breakdown.
-        std::fs::write(home.path().join("AGENTS.md"), "# Test repo instructions\n").unwrap();
-        std::fs::write(
-            home.path().join("CLAUDE.md"),
-            "# Test Claude instructions\n",
-        )
-        .unwrap();
-        let (mem_list, _) = execute(
-            &mut agent,
-            RuntimeCommand::Memory,
-            &[
-                "list".into(),
-                "--working-dir".into(),
-                home.path().display().to_string(),
-            ],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        assert!(
-            mem_list["instruction_files"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["name"] == "AGENTS.md")
-        );
-        assert!(
-            mem_list["instruction_files"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["name"] == "CLAUDE.md")
-        );
-        assert!(mem_list["graph_entries"].is_array());
-
-        let (ctx_data, _) = execute(
-            &mut agent,
-            RuntimeCommand::Context,
-            &["status".into()],
-            true,
-            Value::Null,
-        )
-        .await
-        .unwrap();
-        let tb = &ctx_data["token_breakdown"];
-        assert!(tb.get("system_base").is_some());
-        assert!(tb.get("instruction_files").is_some());
-        assert!(tb.get("skills").is_some());
-        assert!(tb.get("builtin_tools").is_some());
-        assert!(tb.get("mcp_tools").is_some());
-    }
-
-    #[test]
-    fn leading_swarm_scope_flags_preserve_flags_inside_message_text() {
-        let args: Vec<String> = vec![
-            "--swarm".into(),
-            "swm_alpha".into(),
-            "worker-1".into(),
-            "please".into(),
-            "verify".into(),
-            "--swarm".into(),
-            "and".into(),
-            "--all-swarms".into(),
-        ];
-        let (swarm_id, all_swarms, rest) =
-            extract_leading_swarm_scope_flags(&args).expect("leading flags should parse");
-        assert_eq!(swarm_id.as_deref(), Some("swm_alpha"));
-        assert!(!all_swarms);
-        assert_eq!(
-            rest,
-            vec![
-                "worker-1",
-                "please",
-                "verify",
-                "--swarm",
-                "and",
-                "--all-swarms"
-            ]
-        );
-
-        let missing = extract_leading_swarm_scope_flags(&["--swarm".into()]);
-        assert!(missing.is_err());
-
-        let (_, _, after_sep) = extract_swarm_scope_flags(&[
-            "--swarm".into(),
-            "swm_beta".into(),
-            "--".into(),
-            "--all-swarms".into(),
-        ])
-        .expect("double-dash stops option parsing");
-        assert_eq!(after_sep, vec!["--all-swarms"]);
-    }
-
-    #[test]
-    fn skills_install_args_parse_source_filters_and_scope() {
-        let (src, skills, scope) = parse_skills_install_args(&[
-            "https://obsidian.md/help/connectors".into(),
-            "--skill".into(),
-            "obsidian-markdown".into(),
-            "--scope".into(),
-            "project".into(),
-        ])
-        .expect("parse install args");
-        assert_eq!(src, "https://obsidian.md/help/connectors");
-        assert_eq!(skills, vec!["obsidian-markdown".to_string()]);
-        assert_eq!(scope, crate::skill::install::SkillInstallScope::Project);
-
-        let (src2, skills2, scope2) =
-            parse_skills_install_args(&["obsidian".into()]).expect("default scope");
-        assert_eq!(src2, "obsidian");
-        assert!(skills2.is_empty());
-        assert_eq!(scope2, crate::skill::install::SkillInstallScope::Global);
-
-        assert!(parse_skills_install_args(&[]).is_err());
-        assert!(
-            parse_skills_install_args(&["obsidian".into(), "--scope".into(), "bogus".into()])
-                .is_err()
-        );
-    }
-}
+#[path = "runtime_commands_tests.rs"]
+mod tests;

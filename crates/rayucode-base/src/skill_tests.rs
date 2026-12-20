@@ -7,6 +7,7 @@ fn test_skill(name: &str, description: &str, content: &str) -> Skill {
         allowed_tools: None,
         content: content.to_string(),
         path: PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+        is_project_local: false,
         activation: SkillActivation::default(),
         search_text: std::sync::OnceLock::from(build_skill_search_text(name, description, content)),
     }
@@ -890,4 +891,30 @@ fn legacy_rayu_plugins_and_markdown_commands_load_read_only_with_proper_preceden
         None => crate::env::remove_var("RAYU_HOME"),
     }
     result.expect("legacy plugins and commands assertions");
+}
+
+#[test]
+fn project_overlay_cache_serves_hits_and_invalidates_on_skill_addition() {
+    let dir = tempfile::tempdir().unwrap();
+    write_test_skill(dir.path(), ".rayu", "local-one");
+
+    let first = SkillRegistry::load_project_overlay(Some(dir.path())).expect("first load");
+    let first_skill = first.get("local-one").expect("local-one loaded");
+    assert!(first_skill.is_project_local);
+    assert!(first.get("local-two").is_none());
+
+    // Second load hits cache identically.
+    let second = SkillRegistry::load_project_overlay(Some(dir.path())).expect("cached load");
+    assert!(second.get("local-one").is_some());
+
+    // Adding a new skill updates directory/file stamp and invalidates cache immediately.
+    write_test_skill(dir.path(), ".rayu", "local-two");
+    let third = SkillRegistry::load_project_overlay(Some(dir.path())).expect("invalidated load");
+    assert!(third.get("local-one").is_some());
+    assert!(
+        third
+            .get("local-two")
+            .expect("local-two loaded")
+            .is_project_local
+    );
 }

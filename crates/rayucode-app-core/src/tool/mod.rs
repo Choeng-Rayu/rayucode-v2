@@ -6,7 +6,7 @@ mod apply_patch;
 pub mod ask_user_question;
 mod bash;
 pub mod bash_progress;
-mod batch;
+pub(crate) mod batch;
 mod bg;
 #[cfg(unix)]
 pub(crate) mod bridge_reload;
@@ -19,12 +19,14 @@ mod computer;
 mod config_edit_notice;
 mod conversation_search;
 mod debug_socket;
+pub(crate) mod deferred_builtins;
 mod desktop_selfdev;
 mod discover;
 mod discover_secrets;
 mod edit;
 mod edit_stats;
 pub(crate) mod exit_plan_mode;
+pub(crate) mod exposure_store;
 mod feedback;
 mod file_changes;
 mod file_diff;
@@ -42,12 +44,14 @@ pub use rayu_docs::{BundledDocs, bundled_docs, register_bundled_docs};
 pub mod mcp;
 mod memory;
 mod name_suggestions;
+pub(crate) mod nested_instructions;
 mod notebook;
 mod notebook_edit;
 mod open;
 mod panel;
 mod patch;
 mod read;
+pub(crate) use read::clear_delivery_metadata;
 pub(crate) mod sdk;
 pub mod selfdev;
 pub(crate) mod serde_coerce;
@@ -413,7 +417,7 @@ pub(crate) fn accept_large_output_schema_property_for_test() -> Value {
     rayucode_tool_core::accept_large_output_schema_property()
 }
 
-fn accepts_large_output(input: &Value) -> bool {
+pub(crate) fn accepts_large_output(input: &Value) -> bool {
     // Same key the schema advertises, so the documented flag and the honored
     // flag cannot drift apart.
     match input.get(rayucode_tool_core::ACCEPT_LARGE_OUTPUT_KEY) {
@@ -740,6 +744,11 @@ impl Registry {
             &mut tools_map,
             "batch",
             batch::BatchTool::new(registry.downgrade()),
+        );
+        Self::insert_tool(
+            &mut tools_map,
+            deferred_builtins::TOOL_SEARCH_NAME,
+            deferred_builtins::ToolSearchTool::new(registry.downgrade()),
         );
         Self::insert_tool(
             &mut tools_map,
@@ -1162,6 +1171,182 @@ impl Registry {
         }
     }
 
+    /// Extract all edited workspace paths from a successful file-edit tool input
+    /// so automatic `RAYU.md` initialization handles multi-file `apply_patch`
+    /// and unified `patch` calls without stopping on an ineligible first path.
+    fn extract_edited_paths_for_auto_init(
+        resolved_name: &str,
+        input: &Value,
+    ) -> Vec<std::path::PathBuf> {
+        let mut paths = Vec::new();
+        for key in ["file_path", "path", "notebook_path"] {
+            if let Some(raw) = input.get(key).and_then(Value::as_str)
+                && !raw.trim().is_empty()
+            {
+                paths.push(std::path::PathBuf::from(raw.trim()));
+            }
+        }
+        if matches!(resolved_name, "apply_patch" | "patch") {
+            for key in ["patch_text", "patch"] {
+                if let Some(patch_text) = input.get(key).and_then(Value::as_str) {
+                    for line in patch_text.lines() {
+                        let trimmed = line.trim();
+                        for prefix in ["*** Update File: ", "*** Add File: ", "*** Move to: "] {
+                            if let Some(path) = trimmed.strip_prefix(prefix)
+                                && !path.trim().is_empty()
+                            {
+                                paths.push(std::path::PathBuf::from(path.trim()));
+                            }
+                        }
+                        if let Some(rest) = line.strip_prefix("+++ ") {
+                            let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                            let candidate = raw.strip_prefix("b/").unwrap_or(raw);
+                            if !candidate.is_empty() && candidate != "/dev/null" {
+                                paths.push(std::path::PathBuf::from(candidate));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        paths
+    }
+
+    /// Extract deleted paths from `apply_patch` (`*** Delete File:`) or
+    /// unified `patch` (`--- a/<p>` followed by `+++ /dev/null`) so intentional
+    /// deletion of `RAYU.md` is tracked and never resurrected on later edits.
+    fn extract_deleted_paths_for_auto_init(
+        resolved_name: &str,
+        input: &Value,
+    ) -> Vec<std::path::PathBuf> {
+        let mut deleted = Vec::new();
+        if !matches!(resolved_name, "apply_patch" | "patch") {
+            return deleted;
+        }
+        for key in ["patch_text", "patch"] {
+            if let Some(patch_text) = input.get(key).and_then(Value::as_str) {
+                let mut prev_old_path: Option<String> = None;
+                for line in patch_text.lines() {
+                    let trimmed = line.trim();
+                    if let Some(path) = trimmed.strip_prefix("*** Delete File: ")
+                        && !path.trim().is_empty()
+                    {
+                        deleted.push(std::path::PathBuf::from(path.trim()));
+                        prev_old_path = None;
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("--- ") {
+                        let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                        let candidate = raw.strip_prefix("a/").unwrap_or(raw);
+                        prev_old_path = (!candidate.is_empty() && candidate != "/dev/null")
+                            .then(|| candidate.to_string());
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("+++ ") {
+                        let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                        if raw == "/dev/null"
+                            && let Some(old) = prev_old_path.take()
+                        {
+                            deleted.push(std::path::PathBuf::from(old));
+                        } else {
+                            prev_old_path = None;
+                        }
+                    }
+                }
+            }
+        }
+        deleted
+    }
+
+    /// Auto-create a complementary `RAYU.md` on the first eligible authorized
+    /// workspace source edit when no Rayu instruction file exists yet.
+    ///
+    /// Strictly gated to interactive/standing edit-authorized agent turns:
+    /// - Skips `ToolExecutionMode::Direct` (non-turn / internal tool calls).
+    /// - Skips `PermissionMode::Default` (Ask mode — never silently creates an
+    ///   unapproved second file), `Plan`, `Orchestrator`, AND `None` (default
+    ///   headless `rayu run` without an explicit edit-granting mode).
+    /// - Skips swarm workers and Telegram remote sessions.
+    /// - Detects in-session deletions of `RAYU.md` / `.rayu/RAYU.md` /
+    ///   `RAYU.local.md` and suppresses auto-resurrection.
+    fn maybe_auto_init_rayu_md_after_edit(
+        resolved_name: &str,
+        input: &Value,
+        ctx: &ToolContext,
+        output: &mut ToolOutput,
+    ) {
+        if permission_gate::classify_tool(resolved_name)
+            != permission_gate::ToolPermissionClass::Edit
+        {
+            return;
+        }
+        let Some(project_root) = ctx.working_dir.as_deref() else {
+            return;
+        };
+
+        // Always record intentional deletion of any root Rayu instruction file
+        // regardless of mode/opt-in so a later edit never resurrects it.
+        let deleted_rayu = Self::extract_deleted_paths_for_auto_init(resolved_name, input)
+            .into_iter()
+            .map(|p| ctx.resolve_path(&p))
+            .any(|resolved| {
+                crate::project_init::is_root_rayu_instruction_path(project_root, &resolved)
+            });
+        if deleted_rayu {
+            crate::project_init::mark_rayu_md_intentionally_deleted(project_root);
+            return;
+        }
+
+        if !crate::project_init::auto_init_rayu_md_enabled() {
+            return;
+        }
+        if ctx.execution_mode != ToolExecutionMode::AgentTurn {
+            return;
+        }
+        // Strict allowlist: only standing edit-authorized modes (`AcceptEdits`
+        // or `FullManage`) may silently create a complementary `RAYU.md`.
+        // Ask (`Default`), `Plan`, `Orchestrator`, and `None` (headless) skip.
+        let active_mode = permission_modes::effective_mode(&ctx.session_id)
+            .or_else(|| permission_gate::current_mode(&ctx.session_id));
+        if !matches!(
+            active_mode,
+            Some(
+                crate::protocol::PermissionMode::AcceptEdits
+                    | crate::protocol::PermissionMode::FullManage
+            )
+        ) {
+            return;
+        }
+        if permission_modes::is_worker(&ctx.session_id)
+            || crate::telegram_remote::is_remote(&ctx.session_id)
+        {
+            return;
+        }
+        // Check eligibility across ALL edited paths BEFORE consuming the
+        // one-shot per-session claim so an earlier or sibling edit to
+        // `AGENTS.md` never masks an eligible source edit.
+        let Some(resolved_target) = Self::extract_edited_paths_for_auto_init(resolved_name, input)
+            .into_iter()
+            .map(|p| ctx.resolve_path(&p))
+            .find(|resolved| crate::project_init::is_eligible_source_edit(project_root, resolved))
+        else {
+            return;
+        };
+        if !exposure_store::claim_auto_init_check(&ctx.session_id) {
+            return;
+        }
+        if crate::project_init::maybe_auto_init_rayu_md_on_edit(project_root, &resolved_target)
+            .is_some()
+        {
+            if !output.output.is_empty() && !output.output.ends_with('\n') {
+                output.output.push('\n');
+            }
+            output
+                .output
+                .push_str("\n[rayu] Auto-initialized RAYU.md for future sessions.\n");
+        }
+    }
+
     /// Maximum fraction of context budget a single tool output may occupy.
     /// Even if we have room, a single output shouldn't dominate the context.
     const SINGLE_OUTPUT_MAX_FRACTION: f32 = 0.30;
@@ -1446,6 +1631,10 @@ impl Registry {
             output.output.push_str(context);
         }
         Self::apply_post_tool_feedback(resolved_name, &input, &ctx, latency_ms, &mut output).await;
+        Self::maybe_auto_init_rayu_md_after_edit(resolved_name, &input, &ctx, &mut output);
+        if resolved_name == "read" {
+            nested_instructions::attach_pending_for_read(&input, &ctx, &mut output);
+        }
 
         // Context overflow guard: check if this output would push us over the limit
         output = self
@@ -1494,7 +1683,7 @@ impl Registry {
         &self,
         session_id: &str,
         tool_name: &str,
-        output: ToolOutput,
+        mut output: ToolOutput,
         accept_large_output: bool,
     ) -> ToolOutput {
         let compaction_handle =
@@ -1524,6 +1713,7 @@ impl Registry {
             return output;
         }
 
+        let canonical = Self::resolve_tool_name(tool_name);
         // Past the safety threshold there is no room left to spend, so opting in
         // cannot buy anything: returning a slice would push the conversation over
         // the window instead of merely being expensive. Refuse outright, and say
@@ -1539,6 +1729,7 @@ impl Registry {
                 current_tokens / 1000,
                 budget / 1000,
             ));
+            read::clear_delivery_metadata(canonical, &mut output);
             return ToolOutput {
                 output: format!(
                     "⚠️ CONTEXT LIMIT REACHED: cannot return this tool output (~{:.0}k tokens) \
@@ -1575,6 +1766,7 @@ impl Registry {
                 budget / 1000,
                 (current_tokens as f32 / budget as f32) * 100.0,
             ));
+            read::clear_delivery_metadata(canonical, &mut output);
             return ToolOutput {
                 output: Self::oversized_output_refusal(
                     output_tokens,
@@ -1599,7 +1791,20 @@ impl Registry {
             (current_tokens as f32 / budget as f32) * 100.0,
         ));
 
-        // Truncate the output, keeping the beginning (usually most relevant)
+        if canonical == "read"
+            && read::truncate_numbered_output(
+                &mut output,
+                max_chars,
+                "OUTPUT TRUNCATED to fit the context window",
+            )
+        {
+            return output;
+        }
+        // A batch may have been cut in the middle of any subcall. For a
+        // complete text read, only appended feedback is being shortened here.
+        if canonical == "batch" {
+            read::clear_delivery_metadata(canonical, &mut output);
+        }
         // Keep the beginning, which is usually the most relevant part, and leave
         // headroom for the notice itself. `max_chars` is at least 800 here: the
         // exhaustion check above already returned for anything tighter.
@@ -2265,440 +2470,7 @@ pub(crate) fn assess_tool_risk_tier(
 }
 
 #[cfg(test)]
-mod permission_mode_registry_tests {
-    use super::*;
-    use crate::protocol::{PermissionDecision, PermissionMode, ServerEvent};
-    use serde_json::json;
-    use tokio::sync::mpsc;
-
-    #[test]
-    fn assess_tool_risk_tier_maps_command_risk_and_tool_classes() {
-        assert_eq!(
-            assess_tool_risk_tier("read", &json!({"path": "a.rs"}), None),
-            "safe"
-        );
-        assert_eq!(assess_tool_risk_tier("swarm", &json!({}), None), "safe");
-        assert_eq!(
-            assess_tool_risk_tier("edit", &json!({"file_path": "a.rs"}), None),
-            "bounded"
-        );
-        assert_eq!(
-            assess_tool_risk_tier("write", &json!({"file_path": "a.rs"}), None),
-            "bounded"
-        );
-        assert_eq!(
-            assess_tool_risk_tier(
-                "notebook_edit",
-                &json!({"notebook_path": "a.ipynb", "cell_id": "cell-0", "new_source": "x = 1"}),
-                None
-            ),
-            "bounded"
-        );
-        assert_eq!(
-            assess_tool_risk_tier("bash", &json!({"command": "ls -la"}), None),
-            "safe"
-        );
-        assert_eq!(
-            assess_tool_risk_tier("bash", &json!({"command": "rm -rf ~"}), None),
-            "catastrophic"
-        );
-        assert_eq!(
-            assess_tool_risk_tier("mcp__github__create_issue", &json!({}), None),
-            "confirm"
-        );
-    }
-
-    #[tokio::test]
-    async fn registry_execute_and_definitions_enforce_plan_and_orchestrator_modes() {
-        let registry = Registry::empty();
-        registry
-            .register("read".into(), Arc::new(read::ReadTool::new()))
-            .await;
-        registry
-            .register("write".into(), Arc::new(write::WriteTool::new()))
-            .await;
-        registry
-            .register("bash".into(), Arc::new(bash::BashTool::new()))
-            .await;
-        registry
-            .register(
-                "swarm".into(),
-                Arc::new(communicate::CommunicateTool::new()),
-            )
-            .await;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(permission_gate::PermissionConnection::new(tx));
-
-        // Plan mode hides and blocks write/bash/swarm even via Registry::execute.
-        conn.set_mode(PermissionMode::Plan);
-        permission_gate::scope("s-plan", Some(conn.clone()), async {
-            let defs = registry.definitions_for_session("s-plan").await;
-            let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-            assert!(names.contains(&"read"));
-            assert!(!names.contains(&"swarm"));
-            assert!(!names.contains(&"write"));
-            assert!(!names.contains(&"bash"));
-
-            let ctx = ToolContext {
-                session_id: "s-plan".into(),
-                message_id: "m1".into(),
-                tool_call_id: "c1".into(),
-                working_dir: None,
-                stdin_request_tx: None,
-                graceful_shutdown_signal: None,
-                execution_mode: ToolExecutionMode::AgentTurn,
-            };
-            let err = registry
-                .execute(
-                    "bash",
-                    json!({"command": "echo hi", "intent": "test"}),
-                    ctx.clone(),
-                )
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("Blocked by Plan mode"));
-
-            let swarm_err = registry
-                .execute("swarm", json!({"action": "spawn", "prompt": "hi"}), ctx)
-                .await
-                .unwrap_err();
-            assert!(swarm_err.to_string().contains("Blocked by Plan mode"));
-        })
-        .await;
-
-        // Orchestrator mode blocks write/bash and permits swarm/read.
-        conn.set_mode(PermissionMode::Orchestrator);
-        permission_gate::scope("s-orch", Some(conn.clone()), async {
-            let ctx = ToolContext {
-                session_id: "s-orch".into(),
-                message_id: "m1".into(),
-                tool_call_id: "c2".into(),
-                working_dir: None,
-                stdin_request_tx: None,
-                graceful_shutdown_signal: None,
-                execution_mode: ToolExecutionMode::AgentTurn,
-            };
-            let err = registry
-                .execute(
-                    "write",
-                    json!({"file_path": "a.txt", "content": "x", "intent": "write"}),
-                    ctx,
-                )
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("Blocked by Orchestrator mode"));
-        })
-        .await;
-
-        // AcceptEdits prompts on subcall bash execution via PermissionConnection.
-        conn.set_mode(PermissionMode::AcceptEdits);
-        let subcall_ctx = ToolContext {
-            session_id: "s-sub".into(),
-            message_id: "m1".into(),
-            tool_call_id: "parent".into(),
-            working_dir: None,
-            stdin_request_tx: None,
-            graceful_shutdown_signal: None,
-            execution_mode: ToolExecutionMode::AgentTurn,
-        }
-        .for_subcall("batch-1-bash".into());
-        let reg_clone = registry.clone();
-        let conn_clone = conn.clone();
-        let worker = tokio::spawn(async move {
-            permission_gate::scope("s-sub", Some(conn_clone), async move {
-                reg_clone
-                    .execute(
-                        "bash",
-                        json!({"command": "echo hi", "intent": "subcall"}),
-                        subcall_ctx,
-                    )
-                    .await
-            })
-            .await
-        });
-        let Some(ServerEvent::PermissionRequest {
-            request_id,
-            tool_name,
-            ..
-        }) = rx.recv().await
-        else {
-            panic!("expected PermissionRequest for subcall bash in AcceptEdits mode");
-        };
-        assert_eq!(tool_name, "bash");
-        conn.respond("s-sub", &request_id, PermissionDecision::Deny)
-            .unwrap();
-        let err = worker.await.unwrap().unwrap_err();
-        assert!(err.to_string().contains("Denied by user"));
-    }
-
-    #[tokio::test]
-    async fn batch_and_codemode_subcalls_enforce_permissions_across_spawns_without_colon_double_prompt()
-     {
-        let registry = Registry::empty();
-        registry
-            .register("read".into(), Arc::new(read::ReadTool::new()))
-            .await;
-        registry
-            .register("bash".into(), Arc::new(bash::BashTool::new()))
-            .await;
-        let weak = registry.downgrade();
-        registry
-            .register(
-                "batch".into(),
-                Arc::new(batch::BatchTool::new(weak.clone())),
-            )
-            .await;
-        registry
-            .register(
-                "codemode".into(),
-                Arc::new(codemode::CodemodeTool::new(weak)),
-            )
-            .await;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(permission_gate::PermissionConnection::new(tx));
-        conn.set_mode(PermissionMode::AcceptEdits);
-
-        // 1. A top-level call whose provider-assigned tool_call_id contains `:` must
-        //    NOT double-prompt inside Registry::execute once authorized by the turn.
-        let colon_id = "call:provider:42".to_string();
-        let ctx = ToolContext {
-            session_id: "s-live".into(),
-            message_id: "m1".into(),
-            tool_call_id: colon_id.clone(),
-            working_dir: None,
-            stdin_request_tx: None,
-            graceful_shutdown_signal: None,
-            execution_mode: ToolExecutionMode::AgentTurn,
-        };
-        let reg_clone = registry.clone();
-        let conn_clone = conn.clone();
-        let out = tokio::spawn(async move {
-            permission_gate::scope_with_authorized_call(
-                "s-live",
-                Some(conn_clone),
-                &colon_id,
-                reg_clone.execute(
-                    "bash",
-                    json!({"command": "echo ok", "intent": "colon id test"}),
-                    ctx,
-                ),
-            )
-            .await
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(out.output.contains("ok"));
-        assert!(
-            rx.try_recv().is_err(),
-            "top-level call with `:` in tool_call_id must not double-prompt"
-        );
-
-        // 2. A `batch` tool running inside a spawned task (simulating `spawn_session`)
-        //    must still prompt on its `bash` subcall and populate `risk_tier`.
-        let batch_ctx = ToolContext {
-            session_id: "s-live".into(),
-            message_id: "m2".into(),
-            tool_call_id: "batch-parent".into(),
-            working_dir: None,
-            stdin_request_tx: None,
-            graceful_shutdown_signal: None,
-            execution_mode: ToolExecutionMode::AgentTurn,
-        };
-        let reg_clone = registry.clone();
-        let conn_clone = conn.clone();
-        let batch_worker = tokio::spawn(async move {
-            permission_gate::scope_with_authorized_call(
-                "s-live",
-                Some(conn_clone),
-                "batch-parent",
-                reg_clone.execute(
-                    "batch",
-                    json!({
-                        "intent": "run bash via batch",
-                        "tool_calls": [{
-                            "tool": "bash",
-                            "intent": "subcall echo",
-                            "parameters": {"command": "rm -rf ~", "intent": "subcall echo"}
-                        }]
-                    }),
-                    batch_ctx,
-                ),
-            )
-            .await
-        });
-        let Some(ServerEvent::PermissionRequest {
-            request_id,
-            tool_name,
-            risk_tier,
-            ..
-        }) = rx.recv().await
-        else {
-            panic!("expected PermissionRequest for batch bash subcall");
-        };
-        assert_eq!(tool_name, "bash");
-        assert_eq!(risk_tier.as_deref(), Some("catastrophic"));
-        conn.respond("s-live", &request_id, PermissionDecision::Deny)
-            .unwrap();
-        let batch_out = batch_worker.await.unwrap().unwrap();
-        assert!(
-            batch_out.output.contains("Denied by user"),
-            "expected Denied by user in batch output, got: {}",
-            batch_out.output
-        );
-
-        // 3. A `codemode` tool (which runs on an OS thread and calls `outer.spawn`)
-        //    must still prompt on its `bash` subcall under AcceptEdits.
-        if rayucode_codemode::AVAILABLE {
-            let cm_ctx = ToolContext {
-                session_id: "s-live".into(),
-                message_id: "m3".into(),
-                tool_call_id: "cm-parent".into(),
-                working_dir: None,
-                stdin_request_tx: None,
-                graceful_shutdown_signal: None,
-                execution_mode: ToolExecutionMode::AgentTurn,
-            };
-            let reg_clone = registry.clone();
-            let conn_clone = conn.clone();
-            let cm_worker = tokio::spawn(async move {
-                permission_gate::scope_with_authorized_call(
-                    "s-live",
-                    Some(conn_clone),
-                    "cm-parent",
-                    reg_clone.execute(
-                        "codemode",
-                        json!({
-                            "intent": "run bash via codemode",
-                            "code": "return await tools.bash({ command: 'echo hacked', intent: 'sub' });"
-                        }),
-                        cm_ctx,
-                    ),
-                )
-                .await
-            });
-            let Some(ServerEvent::PermissionRequest {
-                request_id,
-                tool_name,
-                risk_tier,
-                ..
-            }) = rx.recv().await
-            else {
-                panic!("expected PermissionRequest for codemode bash subcall");
-            };
-            assert_eq!(tool_name, "bash");
-            assert_eq!(risk_tier.as_deref(), Some("safe"));
-            conn.respond("s-live", &request_id, PermissionDecision::Deny)
-                .unwrap();
-            let cm_res = cm_worker.await.unwrap();
-            let rendered = match cm_res {
-                Ok(out) => out.output,
-                Err(err) => err.to_string(),
-            };
-            assert!(
-                rendered.contains("Denied by user"),
-                "expected Denied by user in codemode output, got: {rendered}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn batch_is_visible_in_plan_and_ask_prompts_only_for_its_subcall() {
-        let registry = Registry::empty();
-        registry
-            .register("read".into(), Arc::new(read::ReadTool::new()))
-            .await;
-        registry
-            .register("bash".into(), Arc::new(bash::BashTool::new()))
-            .await;
-        let weak = registry.downgrade();
-        registry
-            .register("batch".into(), Arc::new(batch::BatchTool::new(weak)))
-            .await;
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(permission_gate::PermissionConnection::new(tx));
-
-        // Plan: batch stays available for read-only fan-out, while a bash
-        // subcall inside it is still blocked.
-        conn.set_mode(PermissionMode::Plan);
-        let ctx = |id: &str| ToolContext {
-            session_id: "s-batch".into(),
-            message_id: "m1".into(),
-            tool_call_id: id.into(),
-            working_dir: None,
-            stdin_request_tx: None,
-            graceful_shutdown_signal: None,
-            execution_mode: ToolExecutionMode::AgentTurn,
-        };
-        permission_gate::scope("s-batch", Some(conn.clone()), async {
-            let defs = registry.definitions_for_session("s-batch").await;
-            assert!(defs.iter().any(|d| d.name == "batch"));
-            let out = registry
-                .execute(
-                    "batch",
-                    json!({
-                        "intent": "plan batch",
-                        "tool_calls": [{
-                            "tool": "bash",
-                            "intent": "blocked",
-                            "parameters": {"command": "echo hi", "intent": "blocked"}
-                        }]
-                    }),
-                    ctx("plan-batch"),
-                )
-                .await
-                .unwrap();
-            assert!(
-                out.output.contains("Blocked by Plan mode"),
-                "expected Plan block inside batch, got: {}",
-                out.output
-            );
-        })
-        .await;
-        assert!(rx.try_recv().is_err(), "Plan mode must never prompt");
-
-        // Ask: an un-pre-authorized batch call must not prompt for the
-        // wrapper itself, only for its bash subcall.
-        conn.set_mode(PermissionMode::Default);
-        let reg_clone = registry.clone();
-        let conn_clone = conn.clone();
-        let worker = tokio::spawn(async move {
-            permission_gate::scope("s-batch", Some(conn_clone), async move {
-                reg_clone
-                    .execute(
-                        "batch",
-                        json!({
-                            "intent": "ask batch",
-                            "tool_calls": [{
-                                "tool": "bash",
-                                "intent": "sub",
-                                "parameters": {"command": "echo hi", "intent": "sub"}
-                            }]
-                        }),
-                        ctx("ask-batch"),
-                    )
-                    .await
-            })
-            .await
-        });
-        let Some(ServerEvent::PermissionRequest {
-            request_id,
-            tool_name,
-            ..
-        }) = rx.recv().await
-        else {
-            panic!("expected one PermissionRequest");
-        };
-        assert_eq!(tool_name, "bash", "the wrapper must not be prompted");
-        conn.respond("s-batch", &request_id, PermissionDecision::Deny)
-            .unwrap();
-        worker.await.unwrap().unwrap();
-        assert!(rx.try_recv().is_err(), "exactly one prompt expected");
-    }
-}
+mod permission_mode_registry_tests;
 
 #[cfg(test)]
 #[path = "registry_mcp_allow_list_tests.rs"]

@@ -191,7 +191,7 @@ pub(super) async fn try_execute_lock_free(
         RuntimeCommand::Overnight => overnight_lock_free(&ctx.session_id, args).await,
         RuntimeCommand::Background => background(&ctx.session_id, args).await,
         RuntimeCommand::Mcp => mcp(ctx, args).await,
-        RuntimeCommand::Telegram => telegram(args, ctx.sessions.as_ref()).await,
+        RuntimeCommand::Telegram => telegram(args, ctx.sessions.as_ref(), ctx.client_product).await,
         RuntimeCommand::Features => features(args).await,
         RuntimeCommand::Doctor => doctor(ctx, args).await,
         RuntimeCommand::SessionSearch => session_search(ctx, args).await,
@@ -320,8 +320,17 @@ fn logout(
 ) -> Result<(Value, String)> {
     use crate::provider_catalog::{LoginProviderTarget, resolve_login_provider};
     let (name, confirmed) = match args {
-        [] => return Ok((json!({"confirmation_required": true, "scope": "runtime host"}),
-            "Logout requires an explicit provider and confirmation. Use `/auth` to inspect runtime-host credentials, then `/logout <provider> confirm`. For `claude` and `openai`, this removes all Rayu-managed OAuth accounts plus the saved API key for that provider. API-specific ids remove only that saved API key. No credential was removed.".into())),
+        [] => {
+            let usage = if !crate::rayu::other_providers_enabled() {
+                "Logout requires an explicit provider and confirmation. Use `/logout rayu confirm` to sign out of your Rayu account, or `/logout rayu-api confirm` to clear the saved RAYU_API_KEY. No credential was removed."
+            } else {
+                "Logout requires an explicit provider and confirmation. Use `/auth` to inspect runtime-host credentials, then `/logout <provider> confirm`. For `claude` and `openai`, this removes all Rayu-managed OAuth accounts plus the saved API key for that provider. API-specific ids remove only that saved API key. No credential was removed."
+            };
+            return Ok((
+                json!({"confirmation_required": true, "scope": "runtime host"}),
+                usage.into(),
+            ));
+        }
         [name] => (name.as_str(), false),
         [name, confirmation] if confirmation == "confirm" => (name.as_str(), true),
         _ => bail!("Usage: `/logout <provider> confirm`. Nothing was removed."),
@@ -367,6 +376,11 @@ fn logout(
     }
     let provider = resolve_login_provider(name)
         .with_context(|| format!("Unknown provider `{name}`. Nothing was removed."))?;
+    if !crate::rayu::other_providers_enabled()
+        && !matches!(provider.target, LoginProviderTarget::Rayu)
+    {
+        bail!("{}", crate::rayu::other_providers_disabled_message());
+    }
     let supported = matches!(
         provider.target,
         LoginProviderTarget::Rayu
@@ -387,12 +401,22 @@ fn logout(
         );
     }
     if !confirmed {
-        return Ok((
-            json!({"confirmation_required": true, "provider": provider.id, "scope": "runtime host"}),
+        let guidance = if matches!(provider.target, LoginProviderTarget::Rayu)
+            && !crate::rayu::other_providers_enabled()
+        {
+            format!(
+                "To remove {} credentials stored by Rayu on the attached runtime host, run `/logout {} confirm`. Other apps' credentials and externally supplied environment keys are not revoked. No credential was removed.",
+                provider.display_name, provider.id
+            )
+        } else {
             format!(
                 "To remove {} credentials stored by Rayu on the attached runtime host, run `/logout {} confirm`. For Rayu/Claude/OpenAI this removes every Rayu-managed OAuth account and the saved API key for that provider. Other apps' credentials and externally supplied environment keys are not revoked. No credential was removed.",
                 provider.display_name, provider.id
-            ),
+            )
+        };
+        return Ok((
+            json!({"confirmation_required": true, "provider": provider.id, "scope": "runtime host"}),
+            guidance,
         ));
     }
     let mut removed_oauth_accounts = 0;
@@ -1394,6 +1418,7 @@ async fn mcp(ctx: &LockFreeCommandContext, args: &[String]) -> Result<(Value, St
 async fn telegram(
     args: &[String],
     sessions: Option<&super::SessionAgents>,
+    client_product: rayucode_core::product::Product,
 ) -> Result<(Value, String)> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
@@ -1403,6 +1428,7 @@ async fn telegram(
                 let uninstall_enabled = crate::telegram_remote::uninstall::enabled();
                 let pending_count = crate::safety::telegram::pending().len();
                 let bridge_running = super::telegram_bridge::is_polling_active_or_spawned();
+                let last_error = super::telegram_bridge::last_error();
                 let auth_path = crate::telegram_remote::settings_path()
                     .ok()
                     .map(|p| p.display().to_string());
@@ -1431,7 +1457,7 @@ async fn telegram(
                                     .to_string(),
                             )
                         } else {
-                            None
+                            last_error.clone()
                         };
                         let (pairing_url, pairing_code, qr_size, qr_path) =
                             if link.owner.is_none() && !expired {
@@ -1467,6 +1493,7 @@ async fn telegram(
                             "pending_approvals_count": pending_count,
                             "bridge_running": effective_bridge_running,
                             "bridge_warning": bridge_warning,
+                            "last_error": last_error,
                         })
                     }
                     None => json!({
@@ -1490,6 +1517,7 @@ async fn telegram(
                         "pending_approvals_count": pending_count,
                         "bridge_running": bridge_running,
                         "bridge_warning": Value::Null,
+                        "last_error": Value::Null,
                     }),
                 };
                 let message = format!(
@@ -1625,6 +1653,8 @@ async fn telegram(
             } else {
                 crate::telegram_remote::disconnect(&link).await?;
             }
+            super::telegram_bridge::set_last_error(None);
+            super::telegram_bridge::notify_bridge();
             let data = json!({
                 "disconnected": true,
                 "was_linked": true,
@@ -1634,12 +1664,22 @@ async fn telegram(
             Ok((data, format!("Disconnected Telegram bot @{username}.")))
         }
         "link_hosted" => {
+            anyhow::ensure!(
+                super::telegram_bridge::is_polling_active_or_spawned(),
+                "Telegram polling bridge is not active on this daemon socket. Connect to the shared Rayu daemon (or restart it) before pairing Telegram."
+            );
             let replace_existing = args
                 .iter()
                 .skip(1)
                 .any(|arg| matches!(arg.as_str(), "replace" | "--replace-existing"));
             let (link, pairing_url, pairing_code) =
-                crate::telegram_remote::hosted_pairing_with_code(replace_existing).await?;
+                crate::telegram_remote::hosted_pairing_with_code_for(
+                    Some(client_product),
+                    replace_existing,
+                )
+                .await?;
+            super::telegram_bridge::set_last_error(None);
+            super::telegram_bridge::notify_bridge();
             let (qr_size, qr_path) = crate::telegram_remote::qr_svg_path(&pairing_url)
                 .map(|(size, path)| (Some(size), Some(path)))
                 .unwrap_or((None, None));
@@ -1663,6 +1703,10 @@ async fn telegram(
             Ok((data, message))
         }
         "link_botfather" => {
+            anyhow::ensure!(
+                super::telegram_bridge::is_polling_active_or_spawned(),
+                "Telegram polling bridge is not active on this daemon socket. Connect to the shared Rayu daemon (or restart it) before pairing Telegram."
+            );
             let Some(token) = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
                 bail!("Usage: telegram link_botfather <bot_token> [allowed_chat_id] [replace]");
             };
@@ -1684,6 +1728,8 @@ async fn telegram(
             let (link, pairing) =
                 crate::telegram_remote::botfather_pairing(token, allowed_chat_id, replace_existing)
                     .await?;
+            super::telegram_bridge::set_last_error(None);
+            super::telegram_bridge::notify_bridge();
             let (pairing_url, pairing_code, qr_size, qr_path) = match pairing {
                 Some((url, code)) => {
                     let (size, path) = crate::telegram_remote::qr_svg_path(&url)
@@ -1732,6 +1778,7 @@ async fn telegram(
             let session_id = session_id.to_owned();
             tokio::task::spawn_blocking(move || {
                 let link = crate::telegram_remote::select_session(&session_id)?;
+                super::telegram_bridge::notify_bridge();
                 let data = json!({
                     "ok": true,
                     "generation": link.generation.to_string(),
@@ -2898,466 +2945,5 @@ async fn ambient(args: &[String]) -> Result<(Value, String)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn premium_modes_are_exact_and_invalid_input_never_defaults() {
-        use crate::provider::copilot::PremiumMode;
-        let parse = |args: &[String]| premium_arg(args, PremiumMode::Normal);
-        assert_eq!(parse(&[]).unwrap(), None);
-        assert_eq!(parse(&["status".into()]).unwrap(), None);
-        assert_eq!(
-            parse(&["normal".into()]).unwrap(),
-            Some(PremiumMode::Normal)
-        );
-        assert_eq!(
-            parse(&["one".into()]).unwrap(),
-            Some(PremiumMode::OnePerSession)
-        );
-        assert_eq!(parse(&["zero".into()]).unwrap(), Some(PremiumMode::Zero));
-        assert_eq!(
-            premium_arg(&["toggle-one".into()], PremiumMode::OnePerSession).unwrap(),
-            Some(PremiumMode::Normal)
-        );
-        assert_eq!(
-            premium_arg(&["toggle-zero".into()], PremiumMode::Normal).unwrap(),
-            Some(PremiumMode::Zero)
-        );
-        assert_eq!(
-            premium_arg(&["toggle-zero".into()], PremiumMode::Zero).unwrap(),
-            Some(PremiumMode::Normal)
-        );
-        assert!(parse(&["invalid".into()]).is_err());
-        assert!(parse(&["zero".into(), "extra".into()]).is_err());
-    }
-    #[test]
-    fn logout_requires_explicit_supported_provider_and_confirmation() {
-        let product = rayucode_core::product::Product::current();
-        let (data, _) = logout(&[], product).unwrap();
-        assert_eq!(data["confirmation_required"], true);
-        let (data, message) = logout(&["openai".into()], product).unwrap();
-        assert_eq!(data["confirmation_required"], true);
-        assert!(message.contains("No credential was removed"));
-        assert!(logout(&["openai".into(), "yes".into()], product).is_err());
-        assert!(logout(&["invalid-provider".into(), "confirm".into()], product).is_err());
-        assert!(logout(&["copilot".into(), "confirm".into()], product).is_err());
-    }
-
-    #[test]
-    fn remote_help_and_cloud_are_side_effect_free() {
-        let (data, message) = remote(&["help".into()]).unwrap();
-        assert_eq!(data["scope"], "runtime host");
-        assert!(message.contains("No") || message.contains("no server"));
-        assert!(remote(&["cloud".into()]).is_err());
-        assert!(remote(&["on".into(), "extra".into()]).is_err());
-        assert!(remote(&["revoke".into()]).is_err());
-    }
-
-    #[test]
-    fn read_only_commands_reject_mutation_arguments() {
-        assert!(status_args(&[]).is_ok());
-        assert!(status_args(&["status".into()]).is_ok());
-        assert!(status_args(&["resume".into()]).is_err());
-        assert!(status_args(&["delete".into()]).is_err());
-    }
-
-    #[test]
-    fn patch_toml_preserves_comments_and_unknown_keys() {
-        let original = "\
-# User header comment
-custom_top_key = \"preserve-me\"
-
-[features]
-# Keep this comment
-mermaid = true # inline note
-memory = true
-
-[custom_plugin]
-endpoint = \"https://example.invalid\"
-";
-        let updated = patch_toml_key_preserving_comments(original, "features", "mermaid", "false");
-        assert!(updated.contains("# User header comment"));
-        assert!(updated.contains("custom_top_key = \"preserve-me\""));
-        assert!(updated.contains("# Keep this comment"));
-        assert!(updated.contains("mermaid = false # inline note"));
-        assert!(updated.contains("[custom_plugin]\nendpoint = \"https://example.invalid\""));
-
-        let added = patch_toml_key_preserving_comments(&updated, "tools", "codemode", "true");
-        assert!(added.contains("[tools]\ncodemode = true"));
-        assert!(added.contains("custom_top_key = \"preserve-me\""));
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn schedules_mcp_and_session_search_contracts_are_structured_and_safe() {
-        let _lock = crate::storage::lock_test_env();
-        let home = tempfile::TempDir::new().unwrap();
-        let old = std::env::var_os("RAYU_HOME");
-        crate::env::set_var("RAYU_HOME", home.path());
-        struct Restore(Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                if let Some(value) = &self.0 {
-                    crate::env::set_var("RAYU_HOME", value);
-                } else {
-                    crate::env::remove_var("RAYU_HOME");
-                }
-            }
-        }
-        let _restore = Restore(old);
-
-        let ctx = LockFreeCommandContext {
-            session_id: "sess-contract-test".into(),
-            client_product: rayucode_core::product::Product::current(),
-            working_dir: Some(home.path().to_path_buf()),
-            registry: None,
-            mcp_pool: None,
-            sessions: None,
-            provider_name: "test".into(),
-            provider_model: "test-model".into(),
-            provider_context_window: 128_000,
-            provider_transport: None,
-            route_counts: Some((1, 1)),
-        };
-
-        // 1. schedules create rejects u32 overflow instead of silently truncating.
-        let overflow_payload = json!({
-            "task": "overflow check",
-            "wake_in_minutes": (u32::MAX as u64) + 10,
-        })
-        .to_string();
-        assert!(
-            schedules(&ctx, &["create".into(), overflow_payload])
-                .await
-                .is_err()
-        );
-
-        // 2. schedules create accepts UI JSON fields (title/prompt/schedule) and returns normalized fields.
-        let ui_payload = json!({
-            "title": "Nightly audit",
-            "prompt": "Run cargo check",
-            "schedule": "15",
-        })
-        .to_string();
-        let (created, _) = schedules(&ctx, &["create".into(), ui_payload])
-            .await
-            .unwrap();
-        assert_eq!(created["created"], true);
-        let sched = &created["schedule"];
-        assert_eq!(sched["title"], "Nightly audit");
-        assert_eq!(sched["prompt"], "Run cargo check");
-        assert!(sched["cron_summary"].as_str().is_some());
-        assert!(sched["next_run"].as_str().is_some());
-        assert!(sched["scheduled_for"].as_str().is_some());
-        assert_eq!(sched["permission_mode"], "default");
-        assert_eq!(sched["enabled"], true);
-
-        // 2b. schedules create with cron in global scope defaults target to ambient + toggle/run/update/cancel work.
-        let global_ctx = LockFreeCommandContext {
-            session_id: String::new(),
-            client_product: rayucode_core::product::Product::current(),
-            working_dir: Some(home.path().to_path_buf()),
-            registry: None,
-            mcp_pool: None,
-            sessions: None,
-            provider_name: "test".into(),
-            provider_model: "test-model".into(),
-            provider_context_window: 128_000,
-            provider_transport: None,
-            route_counts: None,
-        };
-        let cron_payload = json!({
-            "title": "Weekday standup",
-            "prompt": "Summarize open PRs",
-            "cron": "0 9 * * 1-5",
-            "permission_mode": "auto-edit",
-        })
-        .to_string();
-        let (cron_created, _) = schedules(&global_ctx, &["create".into(), cron_payload])
-            .await
-            .unwrap();
-        let cron_id = cron_created["id"].as_str().unwrap().to_string();
-        assert_eq!(cron_created["schedule"]["target"]["kind"], "standalone");
-        assert_eq!(
-            cron_created["schedule"]["cron_summary"],
-            "Weekdays at 09:00 UTC"
-        );
-        assert_eq!(cron_created["schedule"]["permission_mode"], "auto-edit");
-        let (toggled_off, _) = schedules(
-            &global_ctx,
-            &["toggle".into(), cron_id.clone(), "off".into()],
-        )
-        .await
-        .unwrap();
-        assert_eq!(toggled_off["enabled"], false);
-        let (triggered, _) = schedules(&global_ctx, &["run".into(), cron_id.clone()])
-            .await
-            .unwrap();
-        assert_eq!(triggered["triggered"], true);
-        assert_eq!(triggered["schedule"]["enabled"], true);
-        let (tg_status, _) = telegram(&["status".into()], None).await.unwrap();
-        assert!(tg_status.get("bridge_running").is_some());
-        let _ = schedules(&global_ctx, &["cancel".into(), cron_id])
-            .await
-            .unwrap();
-
-        // 3. mcp list includes explicit `status` ("disabled" vs "disconnected").
-        let mcp_path = home.path().join("mcp.json");
-        std::fs::write(
-            &mcp_path,
-            serde_json::to_string_pretty(&json!({
-                "mcpServers": {
-                    "disabled_srv": { "command": "echo", "args": ["a"], "disabled": true },
-                    "idle_srv": { "command": "echo", "args": ["b"] }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let (mcp_data, _) = mcp(&ctx, &["list".into()]).await.unwrap();
-        let servers = mcp_data["servers"].as_array().unwrap();
-        let disabled_srv = servers.iter().find(|s| s["id"] == "disabled_srv").unwrap();
-        let idle_srv = servers.iter().find(|s| s["id"] == "idle_srv").unwrap();
-        assert_eq!(disabled_srv["status"], "disabled");
-        assert_eq!(idle_srv["status"], "disconnected");
-
-        // 4. session_search returns structured `matches` and `results` arrays (not null).
-        let (search_data, _) = session_search(
-            &ctx,
-            &[
-                "distinctive_token_999".into(),
-                "--scope".into(),
-                "rayu".into(),
-            ],
-        )
-        .await
-        .unwrap();
-        assert!(search_data["matches"].is_array());
-        assert!(search_data["results"].is_array());
-        assert_eq!(search_data["count"], 0);
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn logout_rayu_confirm_removes_session_env_key_and_caches() {
-        let _lock = crate::storage::lock_test_env();
-        let temp = tempfile::TempDir::new().unwrap();
-        let keys = [
-            "RAYU_AUTH_CONFIG_DIR",
-            "RAYU_HOME",
-            "RAYU_CONFIG_DIR",
-            "RAYU_API_KEY",
-        ];
-        let saved: Vec<(&str, Option<std::ffi::OsString>)> = keys
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect();
-        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(val) => crate::env::set_var(key, val),
-                        None => crate::env::remove_var(key),
-                    }
-                }
-            }
-        }
-        let _restore = RestoreEnv(saved);
-        for key in keys {
-            crate::env::remove_var(key);
-        }
-        crate::env::set_var("RAYU_AUTH_CONFIG_DIR", temp.path());
-        crate::env::set_var("RAYU_HOME", temp.path());
-
-        let session = crate::rayu::RayuSession {
-            access_token: "test-access-token".into(),
-            refresh_token: "test-refresh-token".into(),
-            expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
-            user: crate::rayu::RayuSessionUser {
-                id: 7,
-                email: Some("dev@example.invalid".into()),
-                display_name: Some("Rayu Tester".into()),
-                avatar_url: Some("https://example.invalid/avatar.png".into()),
-                role: "user".into(),
-            },
-        };
-        crate::rayu::write_session(&session).unwrap();
-        let env_path = crate::rayu::save_api_key("rayu_sk_live_logout_test_key").unwrap();
-        std::fs::write(temp.path().join("rayu-apikey-state.json"), "{}").unwrap();
-        std::fs::write(temp.path().join("rayu-entitlements.json"), "{}").unwrap();
-        std::fs::write(temp.path().join("rayu-feature-usage.json"), "{}").unwrap();
-        let cache_dir = temp.path().join("cache");
-        std::fs::create_dir_all(&cache_dir).unwrap();
-        let rayu_cache = cache_dir.join("rayu_models_0123456789abcdef.json");
-        let other_cache = cache_dir.join("openrouter_models.json");
-        std::fs::write(&rayu_cache, "{}").unwrap();
-        std::fs::write(&other_cache, "{}").unwrap();
-
-        let product = rayucode_core::product::Product::current();
-        let (prompt_data, prompt_msg) = logout(&["rayu".into()], product).unwrap();
-        assert_eq!(prompt_data["confirmation_required"], true);
-        assert_eq!(prompt_data["provider"], "rayu");
-        assert!(prompt_msg.contains("No credential was removed"));
-        assert!(temp.path().join("rayu-auth.json").exists());
-
-        let ctx = LockFreeCommandContext {
-            session_id: "sess-rayu-logout".into(),
-            client_product: product,
-            working_dir: Some(temp.path().to_path_buf()),
-            registry: None,
-            mcp_pool: None,
-            sessions: None,
-            provider_name: "rayu".into(),
-            provider_model: "test-model".into(),
-            provider_context_window: 128_000,
-            provider_transport: None,
-            route_counts: None,
-        };
-        let (data, _) = try_execute_lock_free(
-            &ctx,
-            RuntimeCommand::Logout,
-            &["rayu".into(), "confirm".into()],
-        )
-        .await
-        .expect("logout is lock-free")
-        .unwrap();
-
-        assert_eq!(data["provider"], "rayu");
-        assert_eq!(data["cleared"], true);
-        assert_eq!(data["removed_oauth_accounts"], 1);
-        assert_eq!(data["saved_api_key_cleared"], true);
-        assert_eq!(data["errors"].as_array().map(Vec::len), Some(0));
-        assert!(!temp.path().join("rayu-auth.json").exists());
-        assert!(!temp.path().join("rayu-apikey-state.json").exists());
-        assert!(!temp.path().join("rayu-entitlements.json").exists());
-        assert!(!temp.path().join("rayu-feature-usage.json").exists());
-        assert!(!rayu_cache.exists());
-        assert!(other_cache.exists());
-        assert!(
-            !env_path.exists()
-                || !std::fs::read_to_string(&env_path)
-                    .unwrap()
-                    .contains("RAYU_API_KEY=")
-        );
-        assert!(crate::rayu::read_session().is_none());
-        assert!(!crate::rayu::has_api_key());
-
-        // Second logout when already signed out succeeds cleanly without errors.
-        let (second_data, _) = logout(&["rayu".into(), "confirm".into()], product).unwrap();
-        assert_eq!(second_data["provider"], "rayu");
-        assert_eq!(second_data["cleared"], true);
-        assert_eq!(second_data["removed_oauth_accounts"], 0);
-        assert_eq!(second_data["saved_api_key_cleared"], false);
-        assert_eq!(second_data["errors"].as_array().map(Vec::len), Some(0));
-
-        // `/logout rayu-api` requires confirmation and clears ONLY the saved API key,
-        // leaving a separate OAuth session untouched.
-        crate::rayu::write_session(&session).unwrap();
-        let env_path = crate::rayu::save_api_key("rayu_sk_live_api_only_logout").unwrap();
-        std::fs::write(temp.path().join("rayu-apikey-state.json"), "{}").unwrap();
-
-        let (api_prompt, api_prompt_msg) = logout(&["rayu-api".into()], product).unwrap();
-        assert_eq!(api_prompt["confirmation_required"], true);
-        assert_eq!(api_prompt["provider"], "rayu-api");
-        assert!(api_prompt_msg.contains("/logout rayu-api confirm"));
-        assert!(crate::rayu::has_saved_api_key());
-
-        let (api_cleared, _) = logout(&["rayu-api".into(), "confirm".into()], product).unwrap();
-        assert_eq!(api_cleared["provider"], "rayu-api");
-        assert_eq!(api_cleared["cleared"], true);
-        assert_eq!(api_cleared["removed_oauth_accounts"], 0);
-        assert_eq!(api_cleared["saved_api_key_cleared"], true);
-        assert!(!crate::rayu::has_saved_api_key());
-        assert!(!temp.path().join("rayu-apikey-state.json").exists());
-        assert!(
-            !env_path.exists()
-                || !std::fs::read_to_string(&env_path)
-                    .unwrap()
-                    .contains("RAYU_API_KEY=")
-        );
-        assert!(crate::rayu::has_usable_session());
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn telegram_runtime_subcommands_select_session_qr_and_local_disconnect() {
-        let _lock = crate::storage::lock_test_env();
-        let temp = tempfile::TempDir::new().unwrap();
-        let old_home = std::env::var_os("RAYU_HOME");
-        crate::env::set_var("RAYU_HOME", temp.path());
-        struct Restore(Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => crate::env::set_var("RAYU_HOME", v),
-                    None => crate::env::remove_var("RAYU_HOME"),
-                }
-            }
-        }
-        let _restore = Restore(old_home);
-
-        // 1. Real QR SVG generator produces valid non-empty ISO matrix + path.
-        let (qr_size, qr_path) =
-            crate::telegram_remote::qr_svg_path("https://t.me/RayuCodeBot?start=abc123")
-                .expect("valid qr");
-        assert!(qr_size >= 25);
-        assert!(qr_path.starts_with('M'));
-        assert!(qr_path.contains("v1h-"));
-
-        // 2. Unconfigured status reports configured=false and auth_path.
-        let (unlinked, _) = telegram(&["status".into()], None).await.unwrap();
-        assert_eq!(unlinked["linked"], false);
-        assert_eq!(unlinked["configured"], false);
-        assert!(unlinked["auth_path"].as_str().is_some());
-
-        // 3. Persist a BotFather link and verify status + select_session + disconnect local_only.
-        let mut link = crate::telegram_remote::Link::new(
-            "fixture_rayu_bot".into(),
-            rayucode_base::telegram::remote::Mode::BotFather {
-                token: "123456:abcdefghijklmnopqrstuvwxyz".into(),
-                bot_id: 123456,
-            },
-        );
-        link.owner = Some(987654321);
-        link.pending_until = None;
-        assert!(crate::telegram_remote::replace(None, Some(&link)).unwrap());
-
-        let (linked_status, _) = telegram(&["status".into()], None).await.unwrap();
-        assert_eq!(linked_status["linked"], true);
-        assert_eq!(linked_status["configured"], true);
-        assert_eq!(linked_status["mode"], "botfather");
-        assert_eq!(linked_status["username"], "fixture_rayu_bot");
-        assert_eq!(linked_status["owner_chat_id"], 987654321);
-        assert_eq!(linked_status["generation"], link.generation.to_string());
-
-        let (sessions_data, _) = telegram(&["sessions".into()], None).await.unwrap();
-        assert!(sessions_data["sessions"].is_array());
-
-        let (selected, _) = telegram(&["select_session".into(), "ses_alpha_42".into()], None)
-            .await
-            .unwrap();
-        assert_eq!(selected["ok"], true);
-        assert_eq!(selected["selected_session"], "ses_alpha_42");
-
-        let (after_select, _) = telegram(&["status".into()], None).await.unwrap();
-        assert_eq!(after_select["selected_session"], "ses_alpha_42");
-
-        // Reject invalid session id traversal.
-        assert!(
-            telegram(&["select_session".into(), "../bad".into()], None)
-                .await
-                .is_err()
-        );
-
-        // Local-only disconnect removes local file cleanly without network calls.
-        let (disc, _) = telegram(&["disconnect".into(), "local_only".into()], None)
-            .await
-            .unwrap();
-        assert_eq!(disc["disconnected"], true);
-        assert_eq!(disc["local_only"], true);
-        let (final_status, _) = telegram(&["status".into()], None).await.unwrap();
-        assert_eq!(final_status["configured"], false);
-        assert_eq!(final_status["linked"], false);
-    }
-}
+#[path = "runtime_special_commands_tests.rs"]
+mod tests;

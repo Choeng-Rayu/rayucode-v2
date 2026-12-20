@@ -17,10 +17,83 @@ fn structured_retry_after_seconds(error: &str) -> Option<u64> {
     })
 }
 
+/// Parse a duration following a `"retry"` or `"reset"` keyword, supporting both
+/// compact unit tokens (`30d 4h 29m`, `2h 5m`) and space-separated words
+/// (`in about 5 hours`, `in about 2 days`, `in about 1 minute`, `after 30 seconds`).
+fn parse_keyword_duration(after: &str) -> Option<Duration> {
+    let words: Vec<&str> = after.split_whitespace().take(10).collect();
+    let mut unit_total = Duration::ZERO;
+    let mut saw_unit = false;
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        let trimmed = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            i += 1;
+            continue;
+        }
+        let Ok(value) = digits.parse::<u64>() else {
+            i += 1;
+            continue;
+        };
+        let suffix = trimmed[digits.len()..].trim_matches(|c: char| !c.is_ascii_alphabetic());
+        let (unit, consumed_next) = if !suffix.is_empty() {
+            (suffix, false)
+        } else if let Some(next) = words.get(i + 1) {
+            let next_unit = next.trim_matches(|c: char| !c.is_ascii_alphabetic());
+            (next_unit, true)
+        } else {
+            ("", false)
+        };
+        let secs = match unit {
+            "d" | "day" | "days" => Some(value.saturating_mul(86_400)),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(value.saturating_mul(3_600)),
+            "m" | "min" | "mins" | "minute" | "minutes" => Some(value.saturating_mul(60)),
+            "s" | "sec" | "secs" | "second" | "seconds" => Some(value),
+            _ => None,
+        };
+        if let Some(secs) = secs {
+            unit_total += Duration::from_secs(secs);
+            saw_unit = true;
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    if saw_unit {
+        if unit_total > Duration::ZERO && unit_total < Duration::from_secs(86_400) {
+            return Some(unit_total);
+        }
+        return None;
+    }
+    for word in words {
+        if let Ok(secs) = word
+            .trim_matches(|c: char| !c.is_ascii_digit())
+            .parse::<u64>()
+            && secs > 0
+            && secs < 86_400
+        {
+            return Some(Duration::from_secs(secs));
+        }
+    }
+    None
+}
+
 /// Parse rate limit reset time from error message
-/// Returns the Duration until rate limit resets, if this is a rate limit error
+/// Returns the Duration until rate limit resets, if this is a transient rate limit error.
+/// Hard quota, pacing, daily turn, team pool, billing, and API-key credit limits
+/// return `None` so they are surfaced calmly instead of triggering an auto-retry loop.
 pub(crate) fn parse_rate_limit_error(error: &str) -> Option<Duration> {
     if crate::provider::parse_failover_prompt_message(error).is_some() {
+        return None;
+    }
+    if rayucode_provider_core::is_definitive_usage_exhaustion(error) {
+        return None;
+    }
+    if let Some(notice) = crate::rayu::extract_turn_notice_from_text(error)
+        && !notice.transient
+    {
         return None;
     }
     let error_lower = error.to_lowercase();
@@ -45,15 +118,8 @@ pub(crate) fn parse_rate_limit_error(error: &str) -> Option<Duration> {
 
     if let Some(idx) = error_lower.find("retry") {
         let after = &error_lower[idx..];
-        for word in after.split_whitespace() {
-            if let Ok(secs) = word
-                .trim_matches(|c: char| !c.is_ascii_digit())
-                .parse::<u64>()
-                && secs > 0
-                && secs < 86400
-            {
-                return Some(Duration::from_secs(secs));
-            }
+        if let Some(duration) = parse_keyword_duration(after) {
+            return Some(duration);
         }
     }
 
@@ -71,57 +137,12 @@ pub(crate) fn parse_rate_limit_error(error: &str) -> Option<Duration> {
 
     if let Some(idx) = error_lower.find("reset") {
         let after = &error_lower[idx..];
-        // Unit-suffixed durations like "resets in 30d 4h 29m" (OpenAI usage
-        // limit messages). Without this, "30d" would parse as 30 seconds and
-        // schedule a bogus 30s auto-retry against a limit that resets in days.
-        let mut unit_total = Duration::ZERO;
-        let mut saw_unit = false;
-        for word in after.split_whitespace().take(8) {
-            let digits: String = word.chars().take_while(|c| c.is_ascii_digit()).collect();
-            let rest = &word[digits.len()..];
-            if digits.is_empty() {
-                continue;
-            }
-            let value: u64 = match digits.parse() {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let secs = match rest.trim_matches(|c: char| !c.is_ascii_alphabetic()) {
-                "d" => Some(value * 86400),
-                "h" => Some(value * 3600),
-                "m" | "min" => Some(value * 60),
-                "s" | "sec" => Some(value),
-                _ => None,
-            };
-            if let Some(secs) = secs {
-                unit_total += Duration::from_secs(secs);
-                saw_unit = true;
-            }
-        }
-        if saw_unit {
-            // Only auto-retry within a day; longer windows should be treated
-            // as terminal by the caller (fallback offer / stop auto-poke).
-            if unit_total > Duration::ZERO && unit_total < Duration::from_secs(86400) {
-                return Some(unit_total);
-            }
-            return None;
-        }
-        for word in after.split_whitespace() {
-            if let Ok(secs) = word
-                .trim_matches(|c: char| !c.is_ascii_digit())
-                .parse::<u64>()
-                && secs > 0
-                && secs < 86400
-            {
-                return Some(Duration::from_secs(secs));
-            }
-        }
+        return parse_keyword_duration(after);
     }
 
     None
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod rate_limit_parse_tests {
     use super::parse_rate_limit_error;
@@ -152,6 +173,36 @@ mod rate_limit_parse_tests {
         let err = "Rate limited: The usage limit has been reached. Plan: team. \
                    Resets in 30d 4h 29m (2026-08-21 04:31 UTC).";
         assert_eq!(parse_rate_limit_error(err), None);
+    }
+
+    #[test]
+    fn rayu_hard_limits_with_spaced_hours_or_days_never_auto_retry_as_seconds() {
+        for err in [
+            "You've used this weekly credit allowance (HTTP 429). Resets in about 2 days.",
+            "You've used this session credit allowance (HTTP 429). Resets in about 5 hours.",
+            "You've reached your plan's daily turn limit (HTTP 429). It resets in about 5 hours.",
+            "Your team's credit pool is exhausted (HTTP 429). Resets in about 2 days.",
+            "You've reached your plan's credit limit for this billing period (HTTP 429). Renews in about 12 days.",
+            "Rayu API key credit limit (50 credits) reached for this billing period (HTTP 429).",
+            "Your team has no active credit plan (HTTP 402).",
+        ] {
+            assert_eq!(
+                parse_rate_limit_error(err),
+                None,
+                "hard Rayu limit must NEVER schedule an auto-retry: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn transient_spaced_minutes_parse_as_minutes_not_seconds() {
+        let err = "Too many requests in a short window (HTTP 429) — this is a rate limit, not your credit balance. Retry in about 1 minute.";
+        assert_eq!(parse_rate_limit_error(err), Some(Duration::from_secs(60)));
+        let err_hrs = "429 rate limit exceeded. Resets in about 2 hours.";
+        assert_eq!(
+            parse_rate_limit_error(err_hrs),
+            Some(Duration::from_secs(2 * 3_600))
+        );
     }
 
     #[test]

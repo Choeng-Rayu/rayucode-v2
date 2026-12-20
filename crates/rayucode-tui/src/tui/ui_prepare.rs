@@ -10,8 +10,9 @@ use rayucode_tui_messages::{PreparedFileLink, PreparedToolToggle};
 #[path = "ui_prepare/live_and_links.rs"]
 mod live_and_links;
 use live_and_links::{
-    extend_prepared_links_and_toggles, prepare_live_reasoning, prepare_streaming_cached,
-    prepend_prepared_links_and_toggles, remap_wrapped_links_and_toggles, resolve_working_dir,
+    empty_prepared_messages, extend_prepared_links_and_toggles, linkify_assistant_range_into,
+    prepare_live_reasoning, prepare_streaming_cached, prepend_prepared_links_and_toggles,
+    remap_wrapped_links_and_toggles, resolve_working_dir,
 };
 
 /// Memoized auxiliary render data for an assistant message (markdown line
@@ -149,119 +150,6 @@ pub(super) use copy_targets::{
     assistant_message_copy_targets, compute_image_regions, error_copy_target, offset_copy_target,
     tool_message_copy_target,
 };
-
-/// Build the inline "what changed" delta lines for a `todo` tool message, if it
-/// is a successful write. `messages` is the full transcript and `abs_idx` is the
-/// absolute index of the todo message, so the previous todo list can be found.
-fn todo_change_lines(
-    messages: &[DisplayMessage],
-    abs_idx: usize,
-    msg: &DisplayMessage,
-    width: u16,
-) -> Vec<Line<'static>> {
-    if tools_ui::tool_output_looks_failed(&msg.content) {
-        return Vec::new();
-    }
-    let Some(tc) = msg.tool_data.as_ref() else {
-        return Vec::new();
-    };
-    if tools_ui::canonical_tool_name(&tc.name) != "todo" {
-        return Vec::new();
-    }
-    let prev = super::todo_changes::previous_todos(messages, abs_idx);
-    let Some(next) = super::todo_changes::todos_from_tool_input(tc)
-        .or_else(|| super::todo_changes::apply_display_patch(prev.as_deref(), tc))
-    else {
-        return Vec::new();
-    };
-    super::todo_changes::render_todo_change_lines(prev.as_deref(), &next, width)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "User prompt rendering updates the prepared-line side tables together"
-)]
-fn push_user_prompt_lines(
-    lines: &mut Vec<Line<'static>>,
-    raw_plain_lines: &mut Vec<String>,
-    line_raw_overrides: &mut Vec<Option<WrappedLineMap>>,
-    line_copy_offsets: &mut Vec<usize>,
-    user_line_indices: &mut Vec<usize>,
-    prompt_num: usize,
-    num_color: Color,
-    content: &str,
-    align: ratatui::layout::Alignment,
-) {
-    let prefix_width = unicode_width::UnicodeWidthStr::width(prompt_num.to_string().as_str())
-        + unicode_width::UnicodeWidthStr::width("› ");
-    // Voice prompts carry <transcription> tags for the model. Show the spoken
-    // words with a mic marker instead, like RayuCode Desktop.
-    let (visible, transcribed) = rayucode_session_types::strip_transcription(content);
-    let content: &str = if transcribed {
-        &format!("🎙 {visible}")
-    } else {
-        content
-    };
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    for (line_idx, content_line) in normalized.split('\n').enumerate() {
-        let raw_line = raw_plain_lines.len();
-        raw_plain_lines.push(content_line.to_string());
-        let prompt_width = unicode_width::UnicodeWidthStr::width(content_line);
-        let rendered_line_idx = lines.len();
-        let is_first_line = line_idx == 0;
-        if is_first_line {
-            user_line_indices.push(rendered_line_idx);
-        }
-
-        let prefix_spans = if is_first_line {
-            vec![
-                Span::styled(
-                    format!("{}", prompt_num),
-                    user_prompt_number_style(num_color),
-                ),
-                Span::styled("› ", user_prompt_accent_style()),
-            ]
-        } else {
-            vec![Span::styled(
-                " ".repeat(prefix_width),
-                user_prompt_accent_style(),
-            )]
-        };
-        let mut spans = prefix_spans;
-        spans.push(Span::styled(
-            content_line.to_string(),
-            user_prompt_text_style(),
-        ));
-        lines.push(Line::from(spans).alignment(align));
-        line_raw_overrides.push(Some(WrappedLineMap {
-            raw_line,
-            start_col: 0,
-            end_col: prompt_width,
-        }));
-        line_copy_offsets.push(prefix_width);
-    }
-}
-
-fn empty_prepared_messages() -> PreparedMessages {
-    PreparedMessages {
-        wrapped_lines: Vec::new(),
-        wrapped_plain_lines: Arc::new(Vec::new()),
-        wrapped_copy_offsets: Arc::new(Vec::new()),
-        raw_plain_lines: Arc::new(Vec::new()),
-        wrapped_line_map: Arc::new(Vec::new()),
-        wrapped_user_indices: Vec::new(),
-        wrapped_user_prompt_starts: Vec::new(),
-        wrapped_user_prompt_ends: Vec::new(),
-        user_prompt_texts: Vec::new(),
-        image_regions: Vec::new(),
-        edit_tool_ranges: Vec::new(),
-        copy_targets: Vec::new(),
-        file_links: Vec::new(),
-        tool_toggles: Vec::new(),
-        message_boundaries: Vec::new(),
-        mermaid_pending_epoch: None,
-    }
-}
 
 /// Stamp `prepared` with the deferred-mermaid staleness marker: `Some(epoch)`
 /// when any wrapped line is the "rendering mermaid diagram..." placeholder
@@ -998,55 +886,9 @@ fn prepare_messages_inner(
     frame
 }
 
-fn prepare_todo_blockers(app: &dyn TuiState, width: u16, prefix_blank: bool) -> PreparedMessages {
-    let todo_prepared = wrap_lines(
-        messages::todo_blocker_notes(app.pinned_todos_payload()),
-        &[],
-        &[],
-        &[],
-        width,
-    );
-    let Some(snapshot) = app.file_changes().filter(|s| !s.is_empty()) else {
-        return todo_prepared;
-    };
-    let empty_expanded = std::collections::HashSet::new();
-    let expanded = app.expanded_file_change_paths().unwrap_or(&empty_expanded);
-    let card = super::file_changes_card::render_card_cached(
-        snapshot,
-        app.file_changes_version(),
-        expanded,
-        app.file_changes_card_expanded(),
-        app.is_processing(),
-        width,
-        app.centered_mode(),
-        prefix_blank,
-    );
-    if card.lines.is_empty() {
-        return todo_prepared;
-    }
-    let mut wrapped_lines = card.lines.clone();
-    wrapped_lines.extend(todo_prepared.wrapped_lines);
-    let count = wrapped_lines.len();
-    let wrapped_plain_lines = Arc::new(wrapped_lines.iter().map(ui::line_plain_text).collect());
-    PreparedMessages {
-        wrapped_lines,
-        wrapped_plain_lines,
-        wrapped_copy_offsets: Arc::new(vec![0; count]),
-        raw_plain_lines: Arc::new(Vec::new()),
-        wrapped_line_map: Arc::new(Vec::new()),
-        wrapped_user_indices: Vec::new(),
-        wrapped_user_prompt_starts: Vec::new(),
-        wrapped_user_prompt_ends: Vec::new(),
-        user_prompt_texts: Vec::new(),
-        image_regions: Vec::new(),
-        edit_tool_ranges: Vec::new(),
-        copy_targets: Vec::new(),
-        file_links: Vec::new(),
-        tool_toggles: Vec::new(),
-        message_boundaries: Vec::new(),
-        mermaid_pending_epoch: None,
-    }
-}
+#[path = "ui_prepare/todo_blockers.rs"]
+mod todo_blockers;
+use todo_blockers::{prepare_todo_blockers, push_user_prompt_lines, todo_change_lines};
 
 /// TTL + cheap-signature cache for the prepared (built + wrapped) header.
 ///
@@ -1536,6 +1378,7 @@ struct BodyAcc {
     file_links: Vec<PreparedFileLink>,
     tool_toggles: Vec<PreparedToolToggle>,
     assistant_line_ranges: Vec<std::ops::Range<usize>>,
+    session_paths_cache: std::cell::OnceCell<Vec<String>>,
     /// One entry per rendered message, in order: `(msg_hash, lines_len_after,
     /// raw_len_after, user_prompt_len_after)`. `lines_len_after` counts any
     /// separator blank pushed at the start of that message, so truncating the
@@ -1727,10 +1570,14 @@ fn render_message_into(
                     ));
                 }
             }
-            if acc.lines.len() > assistant_start_line {
-                acc.assistant_line_ranges
-                    .push(assistant_start_line..acc.lines.len());
-            }
+            linkify_assistant_range_into(
+                &mut acc.lines,
+                assistant_start_line,
+                ctx.working_dir.as_deref(),
+                ctx.messages,
+                &acc.session_paths_cache,
+                &mut acc.file_links,
+            );
         }
         "meta" => {
             let raw_line = acc.raw_plain_lines.len();
@@ -1991,6 +1838,75 @@ fn render_message_into(
                 acc.push_auto(align_if_unset(line, align));
             }
         }
+        "notice" => {
+            let notice_color = Color::Rgb(255, 193, 7);
+            let prefix = if centered { "◷ " } else { "  ◷ " };
+            let continuation = if centered { "  " } else { "    " };
+            let prefix_width = unicode_width::UnicodeWidthStr::width(prefix);
+            let mut rendered_header = false;
+            if let Some(title) = msg
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                rendered_header = true;
+                let raw_line = acc.raw_plain_lines.len();
+                acc.raw_plain_lines.push(title.to_string());
+                let raw_width = unicode_width::UnicodeWidthStr::width(title);
+                acc.lines.push(
+                    Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(notice_color).bold()),
+                        Span::styled(title.to_string(), Style::default().fg(notice_color).bold()),
+                    ])
+                    .alignment(align),
+                );
+                acc.line_raw_overrides.push(Some(WrappedLineMap {
+                    raw_line,
+                    start_col: 0,
+                    end_col: raw_width,
+                }));
+                acc.line_copy_offsets.push(prefix_width);
+            }
+            for (index, text) in msg.content.lines().enumerate() {
+                let raw_line = acc.raw_plain_lines.len();
+                acc.raw_plain_lines.push(text.to_string());
+                let raw_width = unicode_width::UnicodeWidthStr::width(text);
+                let is_first_without_title = !rendered_header && index == 0;
+                let is_hint = text.trim_start().starts_with("Run ")
+                    || text.trim_start().starts_with("Upgrade ")
+                    || text.trim_start().starts_with("Ask ")
+                    || text.trim_start().starts_with("Update ")
+                    || text.trim_start().starts_with("Purchase ")
+                    || text.trim_start().starts_with("Wait ")
+                    || text.trim_start().starts_with("https://");
+                let text_style = if is_hint {
+                    Style::default().fg(dim_color())
+                } else {
+                    Style::default()
+                };
+                acc.lines.push(
+                    Line::from(vec![
+                        Span::styled(
+                            if is_first_without_title {
+                                prefix
+                            } else {
+                                continuation
+                            },
+                            Style::default().fg(notice_color),
+                        ),
+                        Span::styled(text.to_string(), text_style),
+                    ])
+                    .alignment(align),
+                );
+                acc.line_raw_overrides.push(Some(WrappedLineMap {
+                    raw_line,
+                    start_col: 0,
+                    end_col: raw_width,
+                }));
+                acc.line_copy_offsets.push(prefix_width);
+            }
+        }
         "error" => {
             let error_start_line = acc.lines.len();
             if let Some(target) = error_copy_target(&msg.content, 1) {
@@ -2006,13 +1922,22 @@ fn render_message_into(
                 let raw_line = acc.raw_plain_lines.len();
                 acc.raw_plain_lines.push(text.to_string());
                 let raw_width = unicode_width::UnicodeWidthStr::width(text);
+                let is_diagnostic_meta = text
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("request_id:");
+                let text_style = if is_diagnostic_meta {
+                    Style::default().fg(dim_color())
+                } else {
+                    Style::default().fg(Color::Red)
+                };
                 acc.lines.push(
                     Line::from(vec![
                         Span::styled(
                             if index == 0 { prefix } else { continuation },
                             Style::default().fg(Color::Red),
                         ),
-                        Span::styled(text.to_string(), Style::default().fg(Color::Red)),
+                        Span::styled(text.to_string(), text_style),
                     ])
                     .alignment(align),
                 );

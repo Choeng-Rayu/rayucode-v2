@@ -63,7 +63,6 @@ members = [
     "crates/rayucode-codemode",
     "crates/rayucode-tool-core",
     "crates/rayucode-tool-types",
-    "crates/rayucode-tui-account-picker",
     "crates/rayucode-tui-anim",
     "crates/rayucode-tui-render",
     "crates/rayucode-tui-visual-debug",

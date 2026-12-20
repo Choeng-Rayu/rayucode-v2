@@ -82,18 +82,12 @@ pub(super) async fn run_replay(
     }
 
     Ok(RunResult {
-        reload_session: None,
-        rebuild_session: None,
-        update_session: None,
-        restart_session: None,
-        hibernate_session: None,
-        cloud_handoff: None,
-        exit_code: None,
         session_id: if app.is_remote {
             app.remote_session_id.clone()
         } else {
             Some(app.session.id.clone())
         },
+        ..RunResult::default()
     })
 }
 

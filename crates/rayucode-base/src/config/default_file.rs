@@ -482,6 +482,10 @@ mcp_tools_token_threshold = 8000
 # parallelize calls, and keep intermediate results out of the conversation.
 # Env override: RAYU_CODEMODE=0 to disable.
 codemode = true
+# Defer specialized built-in tool schemas behind `tool_search` to shrink the
+# static prompt prefix while keeping core coding tools immediately available.
+# Env override: RAYU_DEFERRED_BUILTINS=1 to enable.
+deferred_builtins = false
 
 [compaction]
 # Reactive uses fixed thresholds. Proactive predicts future growth.

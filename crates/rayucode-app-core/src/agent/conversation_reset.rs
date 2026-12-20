@@ -8,9 +8,11 @@ impl Agent {
         let preserve_debug = self.session.is_debug;
         let preserve_working_dir = self.session.working_dir.clone();
 
+        let old_session_id = self.session.id.clone();
         self.session.mark_closed();
         self.finish_concurrency_tracking();
         self.persist_session_best_effort("pre-clear session close state");
+        crate::tool::exposure_store::evict_session(&old_session_id);
 
         let mut new_session = Session::create(None, None);
         // begin_concurrency_tracking below writes the presence markers.
@@ -79,6 +81,7 @@ impl Agent {
         self.compaction_reinject_cache = None;
         self.locked_tools = None;
         self.reset_tool_output_tracking();
+        crate::tool::exposure_store::reset_for_rewind(&self.session.id);
         self.persist_session_best_effort("conversation rewind");
         Ok(removed)
     }
@@ -99,6 +102,7 @@ impl Agent {
         self.compaction_reinject_cache = None;
         self.locked_tools = None;
         self.reset_tool_output_tracking();
+        crate::tool::exposure_store::reset_for_rewind(&self.session.id);
         self.persist_session_best_effort("conversation rewind undo");
         Ok(restored)
     }

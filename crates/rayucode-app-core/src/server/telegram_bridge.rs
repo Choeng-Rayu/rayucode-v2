@@ -5,12 +5,48 @@ mod turn;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 static BRIDGE_TASK_SPAWNED: AtomicBool = AtomicBool::new(false);
 static BRIDGE_POLLING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BRIDGE_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+static BRIDGE_LAST_ERROR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+
+pub(super) fn mark_bridge_spawned() {
+    BRIDGE_TASK_SPAWNED.store(true, Ordering::Relaxed);
+}
+
+pub(super) fn clear_bridge_spawned() {
+    BRIDGE_TASK_SPAWNED.store(false, Ordering::Relaxed);
+    BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+pub(super) fn notify_bridge() {
+    BRIDGE_WAKE.notify_one();
+}
+
+pub(super) fn set_last_error(error: Option<String>) {
+    if let Ok(mut guard) = BRIDGE_LAST_ERROR.lock() {
+        *guard = error;
+    }
+}
+
+pub(super) fn last_error() -> Option<String> {
+    BRIDGE_LAST_ERROR
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+struct BridgeTaskGuard;
+
+impl Drop for BridgeTaskGuard {
+    fn drop(&mut self) {
+        clear_bridge_spawned();
+    }
+}
 
 use anyhow::{Result, ensure};
 use rayucode_base::telegram::remote::{Callback, Delivery, Message, Mode, PollFailure, Transport};
@@ -26,67 +62,9 @@ use turn::Control;
 const HELP: &str = "/sessions — choose a session\n/status — show the selected session\n/model — choose a model\n/provider — inspect providers\n/connect — set up a provider on the host\n/interrupt — cancel the current turn\n/disconnect — unlink Telegram from this host";
 const INBOUND_WAIT: Duration = Duration::from_secs(2);
 
-pub(super) async fn run(
-    socket: PathBuf,
-    sessions: SessionAgents,
-    client_connections: Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
-    swarm_members: Arc<RwLock<HashMap<String, SwarmMember>>>,
-    server_name: String,
-) {
-    BRIDGE_TASK_SPAWNED.store(true, Ordering::Relaxed);
-    loop {
-        let outcome = async {
-            let Some(link) = telegram_remote::load()? else {
-                BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
-                return Ok(());
-            };
-            if link.expired() || !link.active_account() {
-                // Never hold `telegram-remote.poll.lock` when this daemon
-                // cannot authenticate for the active link (or pairing expired),
-                // so a signed-in product daemon can take leadership promptly.
-                BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
-                return Ok(());
-            }
-            let Some(_leader) = telegram_remote::claim_polling()? else {
-                BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
-                return Ok(());
-            };
-            BRIDGE_POLLING_ACTIVE.store(true, Ordering::Relaxed);
-            let res = Bridge::run(
-                socket.clone(),
-                sessions.clone(),
-                client_connections.clone(),
-                swarm_members.clone(),
-                link,
-                server_name.clone(),
-            )
-            .await;
-            BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
-            res
-        }
-        .await;
-        if let Err(error) = outcome {
-            crate::logging::warn(&format!("Telegram remote: {error}"));
-        }
-        tokio::time::sleep(INBOUND_WAIT).await;
-    }
-}
-
-/// True when a Telegram polling loop is actively polling either inside this
-/// daemon process or in another daemon sharing the same `RAYU_HOME` (indicated
-/// by the advisory `telegram-remote.poll.lock` file being held).
-pub(super) fn is_polling_active_or_spawned() -> bool {
-    if BRIDGE_POLLING_ACTIVE.load(Ordering::Relaxed) {
-        return true;
-    }
-    if matches!(telegram_remote::claim_polling(), Ok(None)) {
-        return true;
-    }
-    // When no link is configured yet, report true if the background poller task
-    // is alive and ready to claim leadership as soon as pairing begins.
-    let has_configured_link = telegram_remote::load().ok().flatten().is_some();
-    !has_configured_link && BRIDGE_TASK_SPAWNED.load(Ordering::Relaxed)
-}
+mod poll_loop;
+pub(super) use poll_loop::{enabled, is_polling_active_or_spawned, keeps_daemon_alive, run};
+use poll_loop::{poll, resolve_device_hostname};
 
 struct Bridge {
     socket: PathBuf,
@@ -138,6 +116,12 @@ impl Bridge {
             // while waiting for the user to scan the QR code and tap Start in
             // Telegram. Dropping the lock every 2s caused `bridge_running` to
             // flap false during QR pairing and let another daemon race for it.
+            if link.owner.is_none() {
+                crate::logging::info(&format!(
+                    "Telegram hosted pairing watch active for @{}",
+                    link.username
+                ));
+            }
             let mut backoff_secs = 2u64;
             loop {
                 let Some(latest) = telegram_remote::load()?.filter(|current| {
@@ -151,6 +135,7 @@ impl Bridge {
                 match transport.link().await {
                     Ok(remote) => {
                         backoff_secs = 2;
+                        set_last_error(None);
                         let owner = remote
                             .chat_id
                             .as_deref()
@@ -164,6 +149,10 @@ impl Bridge {
                                 if !telegram_remote::replace(Some(link.generation), Some(&link))? {
                                     return Ok(());
                                 }
+                                crate::logging::info(&format!(
+                                    "Telegram hosted pairing completed for @{} (chat {owner})",
+                                    link.username
+                                ));
                                 let _ = transport
                                     .send(
                                         owner,
@@ -174,10 +163,17 @@ impl Bridge {
                                 break;
                             }
                             (None, None) => {
-                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                    _ = BRIDGE_WAKE.notified() => {}
+                                }
                             }
                             (Some(local), Some(remote)) if local == remote => break,
                             (Some(_), _) => {
+                                crate::logging::info(&format!(
+                                    "Telegram hosted link for @{} was disconnected remotely",
+                                    link.username
+                                ));
                                 telegram_remote::replace(Some(link.generation), None)?;
                                 return Ok(());
                             }
@@ -189,10 +185,13 @@ impl Bridge {
                             .and_then(|failure| failure.retry_after)
                             .unwrap_or(backoff_secs)
                             .clamp(2, 60);
-                        crate::logging::warn(&format!(
-                            "Telegram hosted link check paused: {error}"
-                        ));
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        let msg = format!("Telegram hosted link check paused: {error}");
+                        set_last_error(Some(msg.clone()));
+                        crate::logging::warn(&msg);
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                            _ = BRIDGE_WAKE.notified() => {}
+                        }
                         backoff_secs = (backoff_secs * 2).min(30);
                     }
                 }
@@ -768,14 +767,27 @@ impl Bridge {
             return Some(PathBuf::from(dir));
         }
         let id = session_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            crate::session::Session::load_startup_stub(&id)
-                .ok()
-                .and_then(|session| session.working_dir.map(PathBuf::from))
+        let join = tokio::task::spawn_blocking(move || {
+            match crate::session::Session::load_startup_stub(&id) {
+                Ok(session) => session.working_dir.map(PathBuf::from),
+                Err(err) => {
+                    crate::logging::debug(&format!(
+                        "telegram_bridge startup stub lookup failed for {id}: {err}"
+                    ));
+                    None
+                }
+            }
         })
-        .await
-        .ok()
-        .flatten()
+        .await;
+        match join {
+            Ok(dir) => dir,
+            Err(err) => {
+                crate::logging::debug(&format!(
+                    "telegram_bridge working_dir task join failed: {err}"
+                ));
+                None
+            }
+        }
     }
 
     async fn eligible(&self, id: &str) -> bool {
@@ -1310,10 +1322,9 @@ impl Bridge {
     }
 
     async fn snapshot(&self, registered: &mut bool) -> Result<()> {
-        let device = format!("rayu-{}", self.link.generation.simple());
+        let device = stable_device_id(&self.link);
         if !*registered {
-            let device_name = std::env::var("HOSTNAME").unwrap_or_else(|_| "RayuCode".into());
-            let device_name: String = device_name.chars().take(100).collect();
+            let device_name: String = resolve_device_hostname().chars().take(100).collect();
             self.transport
                 .device(&device_name, &device, env!("CARGO_PKG_VERSION"))
                 .await?;
@@ -1584,59 +1595,40 @@ struct Batch {
     ack: tokio::sync::oneshot::Sender<Cursor>,
 }
 
-async fn poll(transport: Transport, mut cursor: Cursor, send: mpsc::Sender<Batch>) -> Result<()> {
-    let mut backoff = 1;
-    loop {
-        cursor = cursor.for_poll(&transport.mode, chrono::Utc::now().timestamp());
-        match transport.updates(cursor.after, 18).await {
-            Ok((linked, mut updates)) => {
-                updates.sort_by_key(|update| update.id);
-                let (ack, received) = tokio::sync::oneshot::channel();
-                if send
-                    .send(Batch {
-                        linked,
-                        updates,
-                        cursor,
-                        ack,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return Ok(());
-                }
-                let Ok(next) = received.await else {
-                    return Ok(());
-                };
-                cursor = next;
-                backoff = 1;
-            }
-            Err(error) => {
-                let response = error.downcast_ref::<PollFailure>();
-                let wait = response
-                    .and_then(|response| response.retry_after)
-                    .unwrap_or_else(|| {
-                        if response.is_some_and(|error| error.status == 409) {
-                            60
-                        } else {
-                            backoff
-                        }
-                    });
-                crate::logging::warn(&format!("Telegram polling paused: {error}"));
-                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 300))).await;
-                backoff = (backoff * 2).min(30);
-            }
+/// Stable per-(host, account) device ID matching `^[A-Za-z0-9_-]{8,64}$`.
+/// Reusing the same ID across re-pairs prevents orphaned `RayuDevice` rows in
+/// `rayu-backend`, while scoping by Rayu account avoids 409 conflicts when two
+/// accounts sign in on the same machine.
+fn stable_device_id(link: &Link) -> String {
+    let host_token =
+        load_or_create_host_device_token().unwrap_or_else(|| link.generation.simple().to_string());
+    let suffix = match link.mode {
+        Mode::Hosted { account, .. } => format!("-u{account}"),
+        Mode::BotFather { .. } => String::new(),
+    };
+    let max_host_len = 64usize.saturating_sub("rayu-".len() + suffix.len());
+    let host_part: String = host_token.chars().take(max_host_len).collect();
+    format!("rayu-{host_part}{suffix}")
+}
+
+fn load_or_create_host_device_token() -> Option<String> {
+    let path = crate::storage::rayu_dir()
+        .ok()?
+        .join("telegram-remote.device-id");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 8
+            && trimmed.len() <= 40
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Some(trimmed.to_owned());
         }
     }
-}
-
-pub(super) fn keeps_daemon_alive() -> bool {
-    telegram_remote::load()
-        .is_ok_and(|link| link.is_some_and(|link| !link.expired() && link.active_account()))
-}
-
-pub(super) fn enabled(socket: &Path) -> bool {
-    super::socket::is_shared_socket(socket)
-        && super::lifecycle::temporary_server_policy_from_env().is_none()
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let _ = crate::storage::write_text_secret(&path, &token);
+    Some(token)
 }
 
 /// Telegram Bot API restricts inline-keyboard `callback_data` to 64 bytes.
@@ -1652,91 +1644,4 @@ fn session_picker_callback_data(index: usize, session_id: &str) -> String {
 }
 
 #[cfg(test)]
-mod picker_tests {
-    use super::*;
-
-    #[test]
-    fn session_picker_callback_data_respects_telegram_64_byte_limit() {
-        let normal = "session_hamster_1796203484821_2d5852c8925e051e";
-        assert_eq!(
-            session_picker_callback_data(0, normal),
-            format!("session:{normal}")
-        );
-        assert!(session_picker_callback_data(0, normal).len() <= 64);
-
-        let long_id = "s".repeat(128);
-        let fallback = session_picker_callback_data(3, &long_id);
-        assert_eq!(fallback, "session_idx:3");
-        assert!(fallback.len() <= 64);
-    }
-
-    #[test]
-    fn parse_pairing_command_handles_bot_mentions_and_whitespace() {
-        assert_eq!(parse_pairing_command("/start abc123"), Some("abc123"));
-        assert_eq!(
-            parse_pairing_command("  /start@my_bot   abc123  "),
-            Some("abc123")
-        );
-        assert_eq!(
-            parse_pairing_command("/link@my_bot\tcode_xyz"),
-            Some("code_xyz")
-        );
-        assert_eq!(parse_pairing_command("/start"), None);
-        assert_eq!(parse_pairing_command("/other abc"), None);
-    }
-
-    #[test]
-    fn recent_rows_skips_cross_product_subagents_and_debug_sessions() {
-        use rayucode_core::product::RAYU_PRODUCT_ENV;
-        let _guard = crate::storage::lock_test_env();
-        let temp = tempfile::tempdir().unwrap();
-        crate::env::set_var("RAYU_HOME", temp.path());
-
-        let me = std::process::id();
-
-        // Register three live sessions owned by Desktop while current product is CLI.
-        crate::env::set_var(RAYU_PRODUCT_ENV, "desktop");
-        let mut child_session = crate::session::Session::create_with_id(
-            "session_child_worker".into(),
-            Some("session_parent".into()),
-            Some("Worker".into()),
-        );
-        child_session.save().unwrap();
-        crate::storage::register_active_pid("session_child_worker", me);
-
-        let mut debug_session = crate::session::Session::create_with_id(
-            "session_debug_only".into(),
-            None,
-            Some("Debug".into()),
-        );
-        debug_session.is_debug = true;
-        debug_session.save().unwrap();
-        crate::storage::register_active_pid("session_debug_only", me);
-
-        // Brand-new unsaved Desktop session (not on disk yet) MUST appear.
-        crate::storage::register_active_pid("session_desktop_unsaved", me);
-
-        // Switch current product to CLI and inspect recent_rows.
-        crate::env::set_var(RAYU_PRODUCT_ENV, "cli");
-        let rows = recent_rows(Vec::new()).unwrap();
-        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-        assert!(
-            ids.contains(&"session_desktop_unsaved"),
-            "unsaved live Desktop user session must be listed: {ids:?}"
-        );
-        assert!(
-            !ids.contains(&"session_child_worker"),
-            "subagent session with parent_id must not leak into Telegram picker: {ids:?}"
-        );
-        assert!(
-            !ids.contains(&"session_debug_only"),
-            "debug session must not leak into Telegram picker: {ids:?}"
-        );
-
-        crate::storage::unregister_active_pid("session_child_worker");
-        crate::storage::unregister_active_pid("session_debug_only");
-        crate::storage::unregister_active_pid("session_desktop_unsaved");
-        crate::env::remove_var(RAYU_PRODUCT_ENV);
-        crate::env::remove_var("RAYU_HOME");
-    }
-}
+mod picker_tests;

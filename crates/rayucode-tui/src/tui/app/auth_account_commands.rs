@@ -1,8 +1,48 @@
 use super::*;
 
+pub(crate) fn handle_removed_account_command(app: &mut App, trimmed: &str) -> bool {
+    if crate::tui::is_ssh_remote() {
+        return false;
+    }
+    let is_account = trimmed == "/account"
+        || trimmed.starts_with("/account ")
+        || trimmed == "/accounts"
+        || trimmed.starts_with("/accounts ");
+    if !is_account {
+        return false;
+    }
+    app.push_display_message(DisplayMessage::system(
+        "The /account command has been removed. Use /auth to check status or /logout to switch between RayuCode Auth and a Rayu API key."
+            .to_string(),
+    ));
+    true
+}
+
+pub(crate) fn is_rayu_logout_reauth_command(trimmed: &str) -> bool {
+    if crate::rayu::other_providers_enabled() || crate::tui::is_ssh_remote() {
+        return false;
+    }
+    if trimmed == "/logout" {
+        return true;
+    }
+    trimmed.strip_prefix("/logout ").is_some_and(|rest| {
+        let target = rest.trim();
+        matches!(target, "all" | "*" | "rayu" | "rayucode")
+            || crate::rayu::is_rayu_api_key_alias(target)
+    })
+}
+
 pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
-    if trimmed == "/auth" {
-        app.show_auth_status();
+    if handle_removed_account_command(app, trimmed) {
+        return true;
+    }
+
+    if trimmed == "/auth" || trimmed == "/auth status" {
+        if !crate::rayu::other_providers_enabled() {
+            app.show_rayu_status();
+        } else {
+            app.show_auth_status();
+        }
         return true;
     }
 
@@ -14,13 +54,65 @@ pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
-    if trimmed == "/login" {
-        app.show_interactive_login();
+    if trimmed == "/logout" {
+        app.show_interactive_logout();
         return true;
     }
 
-    if trimmed == "/logout" {
-        app.show_interactive_logout();
+    if let Some(provider) = trimmed.strip_prefix("/logout ") {
+        let target = provider.trim();
+        if !crate::rayu::other_providers_enabled() {
+            if matches!(target, "all" | "*" | "rayu" | "rayucode")
+                || crate::rayu::is_rayu_api_key_alias(target)
+            {
+                app.trigger_rayu_logout_reauth();
+            } else if crate::provider_catalog::is_known_other_provider_id(target) {
+                app.push_display_message(DisplayMessage::error(
+                    crate::rayu::other_providers_disabled_message().to_string(),
+                ));
+            } else {
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Unknown provider '{}'. Use /logout to sign out of Rayu.",
+                    target
+                )));
+            }
+            return true;
+        }
+        if matches!(target, "all" | "*") {
+            app.start_logout_all();
+            return true;
+        }
+        if crate::rayu::is_rayu_api_key_alias(target) {
+            app.trigger_rayu_logout_reauth();
+            return true;
+        }
+        let providers = crate::provider_catalog::tui_login_providers();
+        if let Some(provider) = crate::provider_catalog::resolve_login_selection(target, &providers)
+        {
+            app.start_logout_provider(provider);
+        } else {
+            let valid = providers
+                .iter()
+                .map(|provider| provider.id)
+                .collect::<Vec<_>>()
+                .join(", ");
+            app.push_display_message(DisplayMessage::error(format!(
+                "Unknown provider '{}'. Use: {}",
+                target, valid
+            )));
+        }
+        return true;
+    }
+
+    if trimmed == "/login" {
+        if !crate::rayu::other_providers_enabled() && !crate::tui::is_ssh_remote() {
+            app.push_display_message(DisplayMessage::system(
+                "Rayu CLI uses one active sign-in at a time. Run /logout to sign out and choose RayuCode Auth or a Rayu API key."
+                    .to_string(),
+            ));
+            return true;
+        }
+        app.show_interactive_login();
         return true;
     }
 
@@ -28,6 +120,20 @@ pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
         .strip_prefix("/login ")
         .or_else(|| trimmed.strip_prefix("/auth "))
     {
+        if !crate::rayu::other_providers_enabled() && !crate::tui::is_ssh_remote() {
+            let target = provider.trim();
+            if crate::provider_catalog::is_known_other_provider_id(target) {
+                app.push_display_message(DisplayMessage::error(
+                    crate::rayu::other_providers_disabled_message().to_string(),
+                ));
+            } else {
+                app.push_display_message(DisplayMessage::system(
+                    "Rayu CLI uses one active sign-in at a time. Run /logout to sign out and choose RayuCode Auth or a Rayu API key."
+                        .to_string(),
+                ));
+            }
+            return true;
+        }
         if crate::rayu::is_rayu_api_key_alias(provider) {
             app.start_rayu_api_key_login();
             return true;
@@ -37,74 +143,17 @@ pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
             crate::provider_catalog::resolve_login_selection(provider, &providers)
         {
             app.start_login_provider(provider);
-        } else if !crate::rayu::other_providers_enabled()
-            && crate::provider_catalog::is_known_other_provider_id(provider.trim())
-        {
-            app.push_display_message(DisplayMessage::error(
-                crate::rayu::other_providers_disabled_message().to_string(),
-            ));
         } else {
-            let valid = if !crate::rayu::other_providers_enabled() {
-                "rayu, rayu-api".to_string()
-            } else {
-                providers
-                    .iter()
-                    .map(|provider| provider.id)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
+            let valid = providers
+                .iter()
+                .map(|provider| provider.id)
+                .collect::<Vec<_>>()
+                .join(", ");
             app.push_display_message(DisplayMessage::error(format!(
                 "Unknown provider '{}'. Use: {}",
                 provider.trim(),
                 valid
             )));
-        }
-        return true;
-    }
-
-    if let Some(provider) = trimmed.strip_prefix("/logout ") {
-        if matches!(provider.trim(), "all" | "*") {
-            app.start_logout_all();
-            return true;
-        }
-        if crate::rayu::is_rayu_api_key_alias(provider) {
-            app.start_rayu_api_key_logout();
-            return true;
-        }
-        let providers = crate::provider_catalog::tui_login_providers();
-        if let Some(provider) =
-            crate::provider_catalog::resolve_login_selection(provider, &providers)
-        {
-            app.start_logout_provider(provider);
-        } else if !crate::rayu::other_providers_enabled()
-            && crate::provider_catalog::is_known_other_provider_id(provider.trim())
-        {
-            app.push_display_message(DisplayMessage::error(
-                crate::rayu::other_providers_disabled_message().to_string(),
-            ));
-        } else {
-            let valid = if !crate::rayu::other_providers_enabled() {
-                "rayu, rayu-api".to_string()
-            } else {
-                providers
-                    .iter()
-                    .map(|provider| provider.id)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            app.push_display_message(DisplayMessage::error(format!(
-                "Unknown provider '{}'. Use: {}",
-                provider.trim(),
-                valid
-            )));
-        }
-        return true;
-    }
-
-    if let Some(parsed) = parse_account_command(trimmed) {
-        match parsed {
-            Ok(command) => execute_account_command_local(app, command),
-            Err(message) => app.push_display_message(DisplayMessage::error(message)),
         }
         return true;
     }
@@ -112,662 +161,22 @@ pub(crate) fn handle_auth_command(app: &mut App, trimmed: &str) -> bool {
     false
 }
 
-pub(crate) async fn handle_account_command_remote(
-    app: &mut App,
+pub(crate) async fn handle_ssh_auth_doctor_remote(
     trimmed: &str,
     remote: &mut crate::tui::backend::RemoteConnection,
 ) -> anyhow::Result<bool> {
-    if crate::tui::is_ssh_remote() {
-        let words: Vec<_> = trimmed.split_whitespace().collect();
-        if words.get(0..2) == Some(&["/auth", "doctor"][..]) {
-            let args = std::iter::once("doctor".to_string())
-                .chain(words[2..].iter().map(|word| word.to_string()))
-                .collect();
-            remote.runtime_command("ssh_account", args).await?;
-            return Ok(true);
-        }
-    }
-    let Some(parsed) = parse_account_command(trimmed) else {
+    if !crate::tui::is_ssh_remote() {
         return Ok(false);
-    };
-    match parsed {
-        Ok(AccountCommand::Remove { provider_id, label })
-            if crate::tui::is_ssh_remote() && label.ends_with(" confirm") =>
-        {
-            let target = label.strip_suffix(" confirm").unwrap_or(&label);
-            remote
-                .runtime_command(
-                    "ssh_account",
-                    vec![
-                        "remove".into(),
-                        provider_id,
-                        target.to_string(),
-                        "confirm".into(),
-                    ],
-                )
-                .await?;
-        }
-        Ok(command) => execute_account_command_remote(app, command, remote).await?,
-        Err(message) => app.push_display_message(DisplayMessage::error(message)),
     }
-    Ok(true)
-}
-
-fn parse_account_command(trimmed: &str) -> Option<Result<AccountCommand, String>> {
-    let rest = trimmed
-        .strip_prefix("/accounts")
-        .or_else(|| trimmed.strip_prefix("/account"))?;
-    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
-        return None;
+    let words: Vec<_> = trimmed.split_whitespace().collect();
+    if words.get(0..2) == Some(&["/auth", "doctor"][..]) {
+        let args = std::iter::once("doctor".to_string())
+            .chain(words[2..].iter().map(|word| word.to_string()))
+            .collect();
+        remote.runtime_command("ssh_account", args).await?;
+        return Ok(true);
     }
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return Some(Ok(AccountCommand::OpenOverlay {
-            provider_filter: None,
-        }));
-    }
-
-    let mut parts = rest.split_whitespace();
-    let first = parts.next()?;
-    let remainder = parts.collect::<Vec<_>>().join(" ");
-    let remainder = remainder.trim();
-
-    match first {
-        "doctor" => {
-            return Some(Ok(AccountCommand::Doctor { provider_id: None }));
-        }
-        "list" | "ls" => {
-            return Some(Ok(AccountCommand::OpenOverlay {
-                provider_filter: None,
-            }));
-        }
-        "switch" | "use" => {
-            if !crate::rayu::other_providers_enabled() {
-                return Some(Err(
-                    crate::rayu::other_providers_disabled_message().to_string()
-                ));
-            }
-            if remainder.is_empty() {
-                return Some(Err("Usage: /account switch <label>".to_string()));
-            }
-            return Some(Ok(AccountCommand::SwitchShorthand {
-                label: remainder.to_string(),
-            }));
-        }
-        "add" | "login" => {
-            if !crate::rayu::other_providers_enabled() {
-                return Some(Ok(AccountCommand::Login {
-                    provider_id: "rayu".to_string(),
-                }));
-            }
-            return Some(Ok(AccountCommand::Add {
-                provider_id: "claude".to_string(),
-                label: (!remainder.is_empty()).then(|| remainder.to_string()),
-            }));
-        }
-        "remove" | "rm" | "delete" => {
-            if !crate::rayu::other_providers_enabled() {
-                return Some(Err(
-                    crate::rayu::other_providers_disabled_message().to_string()
-                ));
-            }
-            if remainder.is_empty() {
-                return Some(Err("Usage: /account remove <label>".to_string()));
-            }
-            return Some(Ok(AccountCommand::Remove {
-                provider_id: "claude".to_string(),
-                label: remainder.to_string(),
-            }));
-        }
-        "default-provider" => {
-            if remainder.is_empty() {
-                let usage = if !crate::rayu::other_providers_enabled() {
-                    "Usage: /account default-provider <rayu|auto>"
-                } else {
-                    "Usage: /account default-provider <claude|openai|copilot|gemini|openrouter|auto>"
-                };
-                return Some(Err(usage.to_string()));
-            }
-            return Some(Ok(AccountCommand::SetDefaultProvider(
-                normalize_clearish_value(remainder),
-            )));
-        }
-        "default-model" => {
-            if remainder.is_empty() {
-                return Some(Err(
-                    "Usage: /account default-model <model|clear>".to_string()
-                ));
-            }
-            return Some(Ok(AccountCommand::SetDefaultModel(
-                normalize_clearish_value(remainder),
-            )));
-        }
-        _ => {}
-    }
-
-    if let Some(provider) = resolve_account_provider_descriptor(first) {
-        let provider_id = provider.id.to_string();
-        if remainder.is_empty() {
-            return Some(Ok(AccountCommand::OpenOverlay {
-                provider_filter: Some(provider_id),
-            }));
-        }
-
-        let mut provider_parts = remainder.split_whitespace();
-        let subcommand = provider_parts.next().unwrap_or_default();
-        let value = provider_parts.collect::<Vec<_>>().join(" ");
-        let value = value.trim();
-
-        let parsed = match subcommand {
-            "doctor" => AccountCommand::Doctor {
-                provider_id: Some(provider.id.to_string()),
-            },
-            "list" | "ls" => AccountCommand::OpenOverlay {
-                provider_filter: Some(provider.id.to_string()),
-            },
-            "settings" => AccountCommand::ShowSettings {
-                provider_id: provider.id.to_string(),
-            },
-            "login" if !value.is_empty() => AccountCommand::Add {
-                provider_id: provider.id.to_string(),
-                label: Some(value.to_string()),
-            },
-            "login" => AccountCommand::Login {
-                provider_id: provider.id.to_string(),
-            },
-            "status" if provider.id == "rayu" => AccountCommand::RayuStatus,
-            "api-key" | "apikey" | "key" if provider.id == "rayu" => AccountCommand::RayuApiKey,
-            "manage" if provider.id == "rayu" => AccountCommand::RayuManage,
-            "logout" if provider.id == "rayu" => AccountCommand::RayuLogout,
-            "add" => AccountCommand::Add {
-                provider_id: provider.id.to_string(),
-                label: (!value.is_empty()).then(|| value.to_string()),
-            },
-            "switch" | "use" => {
-                if value.is_empty() {
-                    return Some(Err(format!(
-                        "Usage: /account {} switch <label>",
-                        provider.id
-                    )));
-                }
-                AccountCommand::Switch {
-                    provider_id: provider.id.to_string(),
-                    label: value.to_string(),
-                }
-            }
-            "remove" | "rm" | "delete" => {
-                if value.is_empty() {
-                    return Some(Err(format!(
-                        "Usage: /account {} remove <label>",
-                        provider.id
-                    )));
-                }
-                AccountCommand::Remove {
-                    provider_id: provider.id.to_string(),
-                    label: value.to_string(),
-                }
-            }
-            "transport" if provider.id == "openai" => {
-                if value.is_empty() {
-                    return Some(Err(
-                        "Usage: /account openai transport <auto|https|websocket>".to_string(),
-                    ));
-                }
-                AccountCommand::SetOpenAiTransport(normalize_clearish_value(value))
-            }
-            "effort" if provider.id == "openai" => {
-                if value.is_empty() {
-                    return Some(Err(
-                        "Usage: /account openai effort <none|minimal|low|medium|high|xhigh|max|clear>"
-                            .to_string(),
-                    ));
-                }
-                AccountCommand::SetOpenAiEffort(normalize_clearish_value(value))
-            }
-            "fast" if provider.id == "openai" => match value.to_ascii_lowercase().as_str() {
-                "on" => AccountCommand::SetOpenAiFast(true),
-                "off" => AccountCommand::SetOpenAiFast(false),
-                _ => {
-                    return Some(Err("Usage: /account openai fast <on|off>".to_string()));
-                }
-            },
-            "premium" if provider.id == "copilot" => {
-                if value.is_empty() {
-                    return Some(Err(
-                        "Usage: /account copilot premium <normal|one|zero>".to_string()
-                    ));
-                }
-                AccountCommand::SetCopilotPremium(normalize_normal_mode_value(value))
-            }
-            "api-base" if provider.id == "openai-compatible" => {
-                if value.is_empty() {
-                    return Some(Err(
-                        "Usage: /account openai-compatible api-base <url|clear>".to_string(),
-                    ));
-                }
-                AccountCommand::SetOpenAiCompatApiBase(normalize_clearish_value(value))
-            }
-            "api-key-name" if provider.id == "openai-compatible" => {
-                if value.is_empty() {
-                    return Some(Err(
-                        "Usage: /account openai-compatible api-key-name <ENV_VAR|clear>"
-                            .to_string(),
-                    ));
-                }
-                AccountCommand::SetOpenAiCompatApiKeyName(normalize_clearish_value(value))
-            }
-            "env-file" if provider.id == "openai-compatible" => {
-                if value.is_empty() {
-                    return Some(Err(
-                        "Usage: /account openai-compatible env-file <file.env|clear>".to_string(),
-                    ));
-                }
-                AccountCommand::SetOpenAiCompatEnvFile(normalize_clearish_value(value))
-            }
-            "default-model" if provider.id == "openai-compatible" => {
-                if value.is_empty() {
-                    return Some(Err(
-                        "Usage: /account openai-compatible default-model <model|clear>".to_string(),
-                    ));
-                }
-                AccountCommand::SetOpenAiCompatDefaultModel(normalize_clearish_value(value))
-            }
-            other => {
-                if matches!(provider.id, "claude" | "openai") {
-                    return Some(Ok(AccountCommand::Switch {
-                        provider_id: provider.id.to_string(),
-                        label: other.to_string(),
-                    }));
-                }
-                return Some(Err(format!(
-                    "Unknown /account {} subcommand '{}'. Try /account {} settings or /account {} login.",
-                    provider.id, other, provider.id, provider.id
-                )));
-            }
-        };
-
-        return Some(Ok(parsed));
-    }
-
-    if !crate::rayu::other_providers_enabled() {
-        if crate::provider_catalog::is_known_other_provider_id(first)
-            || first.eq_ignore_ascii_case("openai-compatible")
-        {
-            return Some(Err(
-                crate::rayu::other_providers_disabled_message().to_string()
-            ));
-        }
-        return Some(Err(format!(
-            "Unknown /account command '{}'. Use /account, /account rayu status, /account rayu login, /account rayu api-key, /account rayu manage, or /account rayu logout.",
-            first
-        )));
-    }
-
-    Some(Ok(AccountCommand::SwitchShorthand {
-        label: first.to_string(),
-    }))
-}
-
-/// Translate typed account-picker commands directly into [`AccountCommand`]s.
-///
-/// This is the typed bridge for picker actions: it avoids rendering the
-/// action into a `/account ...` string and re-parsing it through the slash
-/// command grammar (which broke for labels containing spaces and coupled
-/// picker behavior to the CLI grammar). `SubmitInput` items still carry
-/// free-form command strings and are not handled here.
-pub(crate) fn account_command_from_picker(
-    command: &crate::tui::account_picker::AccountPickerCommand,
-) -> Option<AccountCommand> {
-    use crate::tui::account_picker::{AccountPickerCommand, AccountProviderKind};
-
-    fn provider_id(provider: &AccountProviderKind) -> String {
-        match provider {
-            AccountProviderKind::Anthropic => "claude".to_string(),
-            AccountProviderKind::OpenAi => "openai".to_string(),
-        }
-    }
-
-    match command {
-        AccountPickerCommand::Switch { provider, label } => Some(AccountCommand::Switch {
-            provider_id: provider_id(provider),
-            label: label.clone(),
-        }),
-        AccountPickerCommand::Login { provider, label } => Some(AccountCommand::Add {
-            provider_id: provider_id(provider),
-            label: Some(label.clone()),
-        }),
-        AccountPickerCommand::Remove { provider, label } => Some(AccountCommand::Remove {
-            provider_id: provider_id(provider),
-            label: label.clone(),
-        }),
-        AccountPickerCommand::SubmitInput(_)
-        | AccountPickerCommand::OpenAccountCenter { .. }
-        | AccountPickerCommand::OpenAddReplaceFlow { .. }
-        | AccountPickerCommand::PromptValue { .. }
-        | AccountPickerCommand::PromptNew { .. } => None,
-    }
-}
-
-fn reject_disabled_other_provider_account_command(app: &mut App, command: &AccountCommand) -> bool {
-    if crate::rayu::other_providers_enabled() {
-        return false;
-    }
-    let allowed = match command {
-        AccountCommand::OpenOverlay { provider_filter }
-        | AccountCommand::Doctor {
-            provider_id: provider_filter,
-        } => provider_filter
-            .as_deref()
-            .is_none_or(|p| p.eq_ignore_ascii_case("rayu")),
-        AccountCommand::ShowSettings { provider_id }
-        | AccountCommand::Login { provider_id }
-        | AccountCommand::Add { provider_id, .. } => provider_id.eq_ignore_ascii_case("rayu"),
-        AccountCommand::RayuStatus
-        | AccountCommand::RayuApiKey
-        | AccountCommand::RayuManage
-        | AccountCommand::RayuLogout
-        | AccountCommand::SetDefaultProvider(_)
-        | AccountCommand::SetDefaultModel(_) => true,
-        AccountCommand::Switch { .. }
-        | AccountCommand::SwitchShorthand { .. }
-        | AccountCommand::Remove { .. }
-        | AccountCommand::SetOpenAiTransport(_)
-        | AccountCommand::SetOpenAiEffort(_)
-        | AccountCommand::SetOpenAiFast(_)
-        | AccountCommand::SetCopilotPremium(_)
-        | AccountCommand::SetOpenAiCompatApiBase(_)
-        | AccountCommand::SetOpenAiCompatApiKeyName(_)
-        | AccountCommand::SetOpenAiCompatEnvFile(_)
-        | AccountCommand::SetOpenAiCompatDefaultModel(_) => false,
-    };
-    if !allowed {
-        app.push_display_message(DisplayMessage::error(
-            crate::rayu::other_providers_disabled_message().to_string(),
-        ));
-        return true;
-    }
-    false
-}
-
-pub(crate) fn execute_account_command_local(app: &mut App, command: AccountCommand) {
-    if reject_disabled_other_provider_account_command(app, &command) {
-        return;
-    }
-    if crate::tui::is_ssh_remote() {
-        match command {
-            AccountCommand::OpenOverlay { provider_filter } => {
-                app.open_remote_account_picker(provider_filter.as_deref())
-            }
-            _ => app.remote_account_management_notice(),
-        }
-        return;
-    }
-    match command {
-        AccountCommand::OpenOverlay { provider_filter } => {
-            if app.should_open_inline_account_picker(provider_filter.as_deref()) {
-                app.open_account_picker(provider_filter.as_deref())
-            } else {
-                app.open_account_center(provider_filter.as_deref())
-            }
-        }
-        AccountCommand::Doctor { provider_id } => app.push_display_message(DisplayMessage::system(
-            render_auth_doctor_markdown(provider_id.as_deref()),
-        )),
-        AccountCommand::ShowSettings { provider_id } => app.push_display_message(
-            DisplayMessage::system(render_provider_settings_markdown(app, &provider_id)),
-        ),
-        AccountCommand::Login { provider_id } => {
-            match resolve_account_provider_descriptor(&provider_id) {
-                Some(provider) => app.start_login_provider(provider),
-                None => app.push_display_message(DisplayMessage::error(format!(
-                    "Unknown provider {}.",
-                    provider_id
-                ))),
-            }
-        }
-        AccountCommand::RayuStatus => app.show_rayu_status(),
-        AccountCommand::RayuApiKey => app.start_rayu_api_key_login(),
-        AccountCommand::RayuManage => app.open_rayu_account_management(),
-        AccountCommand::RayuLogout => app.start_rayu_account_logout(),
-        AccountCommand::Add { provider_id, label } => {
-            execute_account_add_local(app, &provider_id, label.as_deref())
-        }
-        AccountCommand::Switch { provider_id, label } => match provider_id.as_str() {
-            "claude" => app.switch_account(&label),
-            "openai" => app.switch_openai_account(&label),
-            _ => app.push_display_message(DisplayMessage::error(format!(
-                "Provider {} does not support account switching.",
-                provider_id
-            ))),
-        },
-        AccountCommand::SwitchShorthand { label } => app.switch_account_by_label(&label),
-        AccountCommand::Remove { provider_id, label } => match provider_id.as_str() {
-            "claude" => app.remove_account(&label),
-            "openai" => app.remove_openai_account(&label),
-            _ => app.push_display_message(DisplayMessage::error(format!(
-                "Provider {} does not support account removal.",
-                provider_id
-            ))),
-        },
-        AccountCommand::SetDefaultProvider(provider) => {
-            save_default_provider_setting(app, provider.as_deref())
-        }
-        AccountCommand::SetDefaultModel(model) => save_default_model_setting(app, model.as_deref()),
-        AccountCommand::SetOpenAiTransport(value) => {
-            save_openai_transport_setting_local(app, value.as_deref())
-        }
-        AccountCommand::SetOpenAiEffort(value) => {
-            save_openai_effort_setting_local(app, value.as_deref())
-        }
-        AccountCommand::SetOpenAiFast(enabled) => save_openai_fast_setting_local(app, enabled),
-        AccountCommand::SetCopilotPremium(mode) => {
-            save_copilot_premium_setting(app, mode.as_deref())
-        }
-        AccountCommand::SetOpenAiCompatApiBase(value) => {
-            save_openai_compat_setting(app, OpenAiCompatSetting::ApiBase, value.as_deref())
-        }
-        AccountCommand::SetOpenAiCompatApiKeyName(value) => {
-            save_openai_compat_setting(app, OpenAiCompatSetting::ApiKeyName, value.as_deref())
-        }
-        AccountCommand::SetOpenAiCompatEnvFile(value) => {
-            save_openai_compat_setting(app, OpenAiCompatSetting::EnvFile, value.as_deref())
-        }
-        AccountCommand::SetOpenAiCompatDefaultModel(value) => {
-            save_openai_compat_setting(app, OpenAiCompatSetting::DefaultModel, value.as_deref())
-        }
-    }
-}
-
-/// SSH account commands execute on the runtime host without reading laptop
-/// auth/config. Normal local shared-daemon clients keep their local behavior.
-pub(crate) async fn execute_account_command_remote(
-    app: &mut App,
-    command: AccountCommand,
-    remote: &mut crate::tui::backend::RemoteConnection,
-) -> anyhow::Result<()> {
-    if reject_disabled_other_provider_account_command(app, &command) {
-        return Ok(());
-    }
-    // Ordinary shared-daemon clients run on the same host as their auth/config.
-    // is_remote means wire-connected, not SSH. Only SSH/cloud must isolate the
-    // laptop stores. Named switches remain daemon-only for every wire client.
-    if !crate::tui::is_ssh_remote()
-        && !matches!(
-            &command,
-            AccountCommand::Switch { .. } | AccountCommand::SwitchShorthand { .. }
-        )
-    {
-        match command {
-            AccountCommand::SetOpenAiTransport(value) => {
-                save_openai_transport_setting_local(app, value.as_deref());
-                remote
-                    .set_transport(value.as_deref().unwrap_or("auto"))
-                    .await?;
-            }
-            AccountCommand::SetOpenAiEffort(value) => {
-                save_openai_effort_setting_local(app, value.as_deref());
-                if let Some(value) = value.as_deref() {
-                    remote.set_reasoning_effort(value).await?;
-                }
-            }
-            AccountCommand::SetOpenAiFast(enabled) => {
-                save_openai_fast_setting_local(app, enabled);
-                remote
-                    .set_service_tier(if enabled { "priority" } else { "off" })
-                    .await?;
-            }
-            other => execute_account_command_local(app, other),
-        }
-        return Ok(());
-    }
-    match command {
-        AccountCommand::OpenOverlay { provider_filter } => {
-            app.open_remote_account_picker(provider_filter.as_deref());
-            remote.poll_account_usage().await?;
-        }
-        AccountCommand::Switch { provider_id, label } => {
-            match provider_id.as_str() {
-                "claude" => remote.switch_anthropic_account(&label).await?,
-                "openai" => remote.switch_openai_account(&label).await?,
-                _ => {
-                    app.remote_account_management_notice();
-                    return Ok(());
-                }
-            }
-            // Sending is not acknowledgement. The daemon publishes the actual
-            // account/provider state or an error asynchronously.
-            app.pending_account_switch_target = Some(crate::tui::AccountPickerAction::Switch {
-                provider_id,
-                label: label.clone(),
-            });
-            app.set_status_notice(format!("Account switch requested: {label}"));
-        }
-        AccountCommand::SwitchShorthand { label } => {
-            let inventory = if crate::tui::is_ssh_remote() {
-                crate::usage::remote_account_list().map(|(claude, openai)| {
-                    (
-                        claude.iter().any(|account| account.label == label),
-                        openai.iter().any(|account| account.label == label),
-                    )
-                })
-            } else {
-                Some((
-                    crate::auth::claude::list_accounts()
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|account| account.label == label),
-                    crate::auth::codex::list_accounts()
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|account| account.label == label),
-                ))
-            };
-            let Some((has_claude, has_openai)) = inventory else {
-                app.push_display_message(DisplayMessage::system(
-                    "Remote account inventory is not available yet. Retry /accounts, or use /account claude switch <label> or /account openai switch <label>.",
-                ));
-                remote.poll_account_usage().await?;
-                return Ok(());
-            };
-            match (has_claude, has_openai) {
-                (true, false) => remote.switch_anthropic_account(&label).await?,
-                (false, true) => remote.switch_openai_account(&label).await?,
-                _ => {
-                    app.push_display_message(DisplayMessage::error(
-                        "Remote account label is missing or ambiguous. Use /account claude switch <label> or /account openai switch <label>.",
-                    ));
-                    return Ok(());
-                }
-            }
-            app.set_status_notice(format!("Account switch requested: {label}"));
-        }
-        AccountCommand::Login { provider_id }
-        | AccountCommand::Add {
-            provider_id,
-            label: None,
-        } if crate::tui::is_ssh_remote() => {
-            app.handle_ssh_login_command(&format!("/login {provider_id}"));
-        }
-        AccountCommand::Add {
-            provider_id,
-            label: Some(label),
-        } if crate::tui::is_ssh_remote() => {
-            app.start_ssh_account_signin(&provider_id, &label);
-        }
-        other if crate::tui::is_ssh_remote() => {
-            if let Some(args) = ssh_account_runtime_args(&other) {
-                remote.runtime_command("ssh_account", args).await?;
-            } else {
-                app.remote_account_management_notice();
-            }
-        }
-        _ => app.remote_account_management_notice(),
-    }
-    Ok(())
-}
-
-fn ssh_account_runtime_args(command: &AccountCommand) -> Option<Vec<String>> {
-    let args = match command {
-        AccountCommand::Doctor { provider_id } => std::iter::once("doctor".to_string())
-            .chain(provider_id.clone())
-            .collect(),
-        AccountCommand::ShowSettings { provider_id } => {
-            vec!["settings".into(), provider_id.clone()]
-        }
-        AccountCommand::Remove { provider_id, label } => {
-            vec!["remove".into(), provider_id.clone(), label.clone()]
-        }
-        AccountCommand::SetDefaultProvider(v) => vec![
-            "default-provider".into(),
-            v.clone().unwrap_or_else(|| "clear".into()),
-        ],
-        AccountCommand::SetDefaultModel(v) => vec![
-            "default-model".into(),
-            v.clone().unwrap_or_else(|| "clear".into()),
-        ],
-        AccountCommand::SetOpenAiTransport(v) => vec![
-            "openai".into(),
-            "transport".into(),
-            v.clone().unwrap_or_else(|| "auto".into()),
-        ],
-        AccountCommand::SetOpenAiEffort(v) => vec![
-            "openai".into(),
-            "effort".into(),
-            v.clone().unwrap_or_else(|| "clear".into()),
-        ],
-        AccountCommand::SetOpenAiFast(v) => vec![
-            "openai".into(),
-            "fast".into(),
-            if *v { "on" } else { "off" }.into(),
-        ],
-        AccountCommand::SetCopilotPremium(v) => vec![
-            "copilot".into(),
-            "premium".into(),
-            v.clone().unwrap_or_else(|| "normal".into()),
-        ],
-        AccountCommand::SetOpenAiCompatApiBase(v) => vec![
-            "compat".into(),
-            "api-base".into(),
-            v.clone().unwrap_or_else(|| "clear".into()),
-        ],
-        AccountCommand::SetOpenAiCompatApiKeyName(v) => vec![
-            "compat".into(),
-            "api-key-name".into(),
-            v.clone().unwrap_or_else(|| "clear".into()),
-        ],
-        AccountCommand::SetOpenAiCompatEnvFile(v) => vec![
-            "compat".into(),
-            "env-file".into(),
-            v.clone().unwrap_or_else(|| "clear".into()),
-        ],
-        AccountCommand::SetOpenAiCompatDefaultModel(v) => vec![
-            "compat".into(),
-            "default-model".into(),
-            v.clone().unwrap_or_else(|| "clear".into()),
-        ],
-        _ => return None,
-    };
-    Some(args)
+    Ok(false)
 }
 
 pub(crate) async fn handle_ssh_usage_command_remote(
@@ -795,225 +204,10 @@ pub(crate) async fn handle_ssh_usage_command_remote(
     Ok(true)
 }
 
-fn execute_account_add_local(app: &mut App, provider_id: &str, label: Option<&str>) {
-    match provider_id {
-        "claude" => {
-            if app.rayu_gate_blocks_provider_login(
-                crate::provider_catalog::LoginProviderTarget::Claude,
-            ) {
-                return;
-            }
-            let target = match label.map(str::trim).filter(|label| !label.is_empty()) {
-                Some(existing) => existing.to_string(),
-                None => match crate::auth::claude::next_account_label() {
-                    Ok(label) => label,
-                    Err(e) => {
-                        app.push_display_message(DisplayMessage::error(format!(
-                            "Failed to prepare Claude account: {}",
-                            e
-                        )));
-                        return;
-                    }
-                },
-            };
-            app.start_claude_login_for_account(&target)
-        }
-        "openai" => {
-            if app.rayu_gate_blocks_provider_login(
-                crate::provider_catalog::LoginProviderTarget::OpenAi,
-            ) {
-                return;
-            }
-            let target = match label.map(str::trim).filter(|label| !label.is_empty()) {
-                Some(existing) => existing.to_string(),
-                None => match crate::auth::codex::next_account_label() {
-                    Ok(label) => label,
-                    Err(e) => {
-                        app.push_display_message(DisplayMessage::error(format!(
-                            "Failed to prepare OpenAI account: {}",
-                            e
-                        )));
-                        return;
-                    }
-                },
-            };
-            app.start_openai_login_for_account(&target)
-        }
-        other => match resolve_account_provider_descriptor(other) {
-            Some(provider) => app.start_login_provider(provider),
-            None => app.push_display_message(DisplayMessage::error(format!(
-                "Unknown provider {}.",
-                other
-            ))),
-        },
-    }
-}
-
 pub(crate) fn resolve_account_provider_descriptor(
     input: &str,
 ) -> Option<crate::provider_catalog::LoginProviderDescriptor> {
     crate::provider_catalog::resolve_login_provider(input)
-}
-
-fn normalize_clearish_value(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || matches!(trimmed, "clear" | "unset" | "none" | "auto") {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-fn normalize_normal_mode_value(value: &str) -> Option<String> {
-    let trimmed = value.trim().to_ascii_lowercase();
-    match trimmed.as_str() {
-        "" | "normal" | "clear" | "unset" => None,
-        "one" | "zero" => Some(trimmed),
-        _ => Some(trimmed),
-    }
-}
-
-fn save_default_provider_setting(app: &mut App, provider: Option<&str>) {
-    let normalized = provider.map(|provider| provider.trim().to_ascii_lowercase());
-    if !crate::rayu::other_providers_enabled() {
-        let provider = match normalized.as_deref() {
-            None | Some("auto") => None,
-            Some("rayu" | "rayucode") => Some("rayu".to_string()),
-            Some(_) => {
-                app.push_display_message(DisplayMessage::error(
-                    crate::rayu::other_providers_disabled_message().to_string(),
-                ));
-                return;
-            }
-        };
-        match crate::config::Config::set_default_provider(provider.as_deref()) {
-            Ok(()) => {
-                let label = provider.as_deref().unwrap_or("auto");
-                app.set_status_notice(format!("Default provider: {}", label));
-                app.push_display_message(DisplayMessage::system(format!(
-                    "Saved default provider: {}. This affects future sessions.",
-                    label
-                )));
-            }
-            Err(err) => app.push_display_message(DisplayMessage::error(format!(
-                "Failed to save default provider: {}",
-                err
-            ))),
-        }
-        return;
-    }
-    let provider = match normalized.as_deref() {
-        None => None,
-        Some("auto") => None,
-        Some("rayu" | "claude" | "openai" | "copilot" | "gemini" | "openrouter") => normalized,
-        // Accept the dual-auth credential spellings too (`anthropic-api`,
-        // `claude-api`, `openai-api`, `claude-oauth`, ...). These are the same
-        // values the model picker's "set default" path writes, and startup now
-        // honors them as a routing + OAuth-vs-API decision. Rejecting them here
-        // was itself an inconsistency: the picker could save a default the
-        // `/account` command refused to set.
-        Some(other) if rayucode_provider_core::AuthRoute::parse(other).is_some() => normalized,
-        Some(other) => {
-            app.push_display_message(DisplayMessage::error(format!(
-                "Unsupported default provider {}. Use claude, openai, anthropic-api, openai-api, copilot, gemini, openrouter, or auto.",
-                other
-            )));
-            return;
-        }
-    };
-    match crate::config::Config::set_default_provider(provider.as_deref()) {
-        Ok(()) => {
-            let label = provider.as_deref().unwrap_or("auto");
-            app.set_status_notice(format!("Default provider: {}", label));
-            app.push_display_message(DisplayMessage::system(format!(
-                "Saved default provider: {}. This affects future sessions.",
-                label
-            )));
-        }
-        Err(err) => app.push_display_message(DisplayMessage::error(format!(
-            "Failed to save default provider: {}",
-            err
-        ))),
-    }
-}
-
-fn save_default_model_setting(app: &mut App, model: Option<&str>) {
-    match crate::config::Config::set_default_model_only(model) {
-        Ok(()) => {
-            let label = model.unwrap_or("(provider default)");
-            app.set_status_notice(format!("Default model: {}", label));
-            app.push_display_message(DisplayMessage::system(format!(
-                "Saved default model: {}. This affects future sessions.",
-                label
-            )));
-        }
-        Err(err) => app.push_display_message(DisplayMessage::error(format!(
-            "Failed to save default model: {}",
-            err
-        ))),
-    }
-}
-
-fn save_openai_transport_setting_local(app: &mut App, value: Option<&str>) {
-    let value = value.unwrap_or("auto");
-    if !matches!(value, "auto" | "https" | "websocket") {
-        app.push_display_message(DisplayMessage::error(
-            "OpenAI transport must be auto, https, or websocket.".to_string(),
-        ));
-        return;
-    }
-    match crate::config::Config::set_openai_transport(Some(value)) {
-        Ok(()) => {
-            let _ = app.provider.set_transport(value);
-            app.set_status_notice(format!("Transport: {}", value));
-            app.push_display_message(DisplayMessage::system(format!(
-                "Saved OpenAI transport preference: {}.",
-                value
-            )));
-        }
-        Err(err) => app.push_display_message(DisplayMessage::error(format!(
-            "Failed to save OpenAI transport: {}",
-            err
-        ))),
-    }
-}
-
-fn save_openai_effort_setting_local(app: &mut App, value: Option<&str>) {
-    if let Some(value) = value
-        && !matches!(
-            value,
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-        )
-    {
-        app.push_display_message(DisplayMessage::error(
-            "OpenAI effort must be one of none, minimal, low, medium, high, xhigh, or max."
-                .to_string(),
-        ));
-        return;
-    }
-    if let Some(value) = value
-        && let Err(err) = app.provider.set_reasoning_effort(value)
-    {
-        app.push_display_message(DisplayMessage::error(format!(
-            "Failed to set OpenAI effort: {}",
-            err
-        )));
-        return;
-    }
-    match crate::config::Config::set_openai_reasoning_effort(value) {
-        Ok(()) => {
-            let label = value.unwrap_or("(provider default)");
-            app.set_status_notice(format!("Effort: {}", label));
-            app.push_display_message(DisplayMessage::system(format!(
-                "Saved OpenAI reasoning effort: {}.",
-                label
-            )));
-        }
-        Err(err) => app.push_display_message(DisplayMessage::error(format!(
-            "Failed to save OpenAI effort: {}",
-            err
-        ))),
-    }
 }
 
 pub(crate) fn save_openai_fast_setting_local(app: &mut App, enabled: bool) {
@@ -1024,7 +218,9 @@ pub(crate) fn save_openai_fast_setting_local(app: &mut App, enabled: bool) {
     let value = if enabled { "priority" } else { "off" };
     match crate::config::Config::set_openai_service_tier(Some(value)) {
         Ok(()) => {
-            let _ = app.provider.set_service_tier(value);
+            if let Err(err) = app.provider.set_service_tier(value) {
+                crate::logging::warn(&format!("Failed to apply OpenAI service tier: {err}"));
+            }
             let label = if enabled { "on" } else { "off" };
             app.set_status_notice(format!("Fast mode: {}", label));
             app.push_display_message(DisplayMessage::system(format!(
@@ -1039,250 +235,86 @@ pub(crate) fn save_openai_fast_setting_local(app: &mut App, enabled: bool) {
     }
 }
 
-fn save_copilot_premium_setting(app: &mut App, mode: Option<&str>) {
-    use crate::provider::copilot::PremiumMode;
-
-    let premium_mode = match mode.unwrap_or("normal") {
-        "normal" => PremiumMode::Normal,
-        "one" => PremiumMode::OnePerSession,
-        "zero" => PremiumMode::Zero,
-        other => {
-            app.push_display_message(DisplayMessage::error(format!(
-                "Copilot premium mode must be normal, one, or zero (got {}).",
-                other
-            )));
-            return;
-        }
-    };
-    app.provider.set_premium_mode(premium_mode);
-    let result = match mode {
-        None | Some("normal") => crate::config::Config::set_copilot_premium(None),
-        Some(value) => crate::config::Config::set_copilot_premium(Some(value)),
-    };
-    match result {
-        Ok(()) => {
-            let label = match premium_mode {
-                PremiumMode::Normal => "normal",
-                PremiumMode::OnePerSession => "one premium per session",
-                PremiumMode::Zero => "zero premium requests",
-            };
-            app.set_status_notice(format!("Premium: {}", label));
-            app.push_display_message(DisplayMessage::system(format!(
-                "Saved Copilot premium mode: {}.",
-                label
-            )));
-        }
-        Err(err) => app.push_display_message(DisplayMessage::error(format!(
-            "Failed to save Copilot premium mode: {}",
-            err
-        ))),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum OpenAiCompatSetting {
-    ApiBase,
-    ApiKeyName,
-    EnvFile,
-    DefaultModel,
-}
-
-fn save_openai_compat_setting(app: &mut App, setting: OpenAiCompatSetting, value: Option<&str>) {
-    let old = crate::provider_catalog::resolve_openai_compatible_profile(
-        crate::provider_catalog::OPENAI_COMPAT_PROFILE,
-    );
-    let current_key =
-        crate::provider_catalog::load_api_key_from_env_or_config(&old.api_key_env, &old.env_file);
-    let (env_key, normalized_value) = match setting {
-        OpenAiCompatSetting::ApiBase => {
-            let normalized = match value {
-                Some(value) => match crate::provider_catalog::normalize_api_base(value) {
-                    Some(value) => Some(value),
-                    None => {
-                        app.push_display_message(DisplayMessage::error(
-                            "OpenAI-compatible API base must be https://..., or http:// with a localhost/.local name or a bare IP address."
-                                .to_string(),
-                        ));
-                        return;
-                    }
-                },
-                None => None,
-            };
-            ("RAYU_OPENAI_COMPAT_API_BASE", normalized)
-        }
-        OpenAiCompatSetting::ApiKeyName => {
-            if let Some(value) = value
-                && !crate::provider_catalog::is_safe_env_key_name(value)
-            {
-                app.push_display_message(DisplayMessage::error(
-                    "API key variable must be uppercase letters, digits, and underscores only."
-                        .to_string(),
-                ));
-                return;
-            }
-            (
-                "RAYU_OPENAI_COMPAT_API_KEY_NAME",
-                value.map(ToString::to_string),
-            )
-        }
-        OpenAiCompatSetting::EnvFile => {
-            if let Some(value) = value
-                && !crate::provider_catalog::is_safe_env_file_name(value)
-            {
-                app.push_display_message(DisplayMessage::error(
-                    "Env file must be a simple file name like groq.env.".to_string(),
-                ));
-                return;
-            }
-            (
-                "RAYU_OPENAI_COMPAT_ENV_FILE",
-                value.map(ToString::to_string),
-            )
-        }
-        OpenAiCompatSetting::DefaultModel => (
-            "RAYU_OPENAI_COMPAT_DEFAULT_MODEL",
-            value.map(ToString::to_string),
-        ),
-    };
-
-    if let Err(err) = crate::provider_catalog::save_env_value_to_env_file(
-        env_key,
-        crate::provider_catalog::OPENAI_COMPAT_PROFILE.env_file,
-        normalized_value.as_deref(),
-    ) {
-        app.push_display_message(DisplayMessage::error(format!(
-            "Failed to save OpenAI-compatible setting: {}",
-            err
-        )));
-        return;
-    }
-
-    let new = crate::provider_catalog::resolve_openai_compatible_profile(
-        crate::provider_catalog::OPENAI_COMPAT_PROFILE,
-    );
-    if let Some(key) = current_key
-        && (old.api_key_env != new.api_key_env || old.env_file != new.env_file)
-        && crate::provider_catalog::save_named_api_key(&new.env_file, &new.api_key_env, &key)
-            .is_err()
-    {
-        crate::logging::warn("Failed to migrate OpenAI-compatible API key to new source");
-    }
-    crate::auth::AuthStatus::invalidate_cache();
-    let label = match setting {
-        OpenAiCompatSetting::ApiBase => format!("API base → {}", new.api_base),
-        OpenAiCompatSetting::ApiKeyName => format!("API key variable → {}", new.api_key_env),
-        OpenAiCompatSetting::EnvFile => format!("Env file → {}", new.env_file),
-        OpenAiCompatSetting::DefaultModel => format!(
-            "Default model hint → {}",
-            new.default_model.as_deref().unwrap_or("(unset)")
-        ),
-    };
-    app.set_status_notice(label.clone());
-    app.push_display_message(DisplayMessage::system(format!(
-        "Saved OpenAI-compatible setting: {}.",
-        label
-    )));
-}
-
 #[path = "auth_account_commands/diagnostics.rs"]
 mod diagnostics;
-use diagnostics::render_auth_doctor_markdown;
-use diagnostics::render_provider_settings_markdown;
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) use diagnostics::render_auth_doctor_markdown;
 
-    #[test]
-    fn parse_account_doctor_subcommands() {
-        assert!(matches!(
-            parse_account_command("/account doctor"),
-            Some(Ok(AccountCommand::Doctor { provider_id: None }))
-        ));
-        assert!(matches!(
-            parse_account_command("/account openai doctor"),
-            Some(Ok(AccountCommand::Doctor { provider_id: Some(provider_id) })) if provider_id == "openai"
-        ));
+impl App {
+    pub(crate) fn handle_login_picker_key(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) -> anyhow::Result<()> {
+        use crate::tui::login_picker::OverlayAction;
+
+        let action = {
+            let Some(picker_cell) = self.login_picker_overlay.as_ref() else {
+                return Ok(());
+            };
+            let mut picker = picker_cell.borrow_mut();
+            picker.handle_overlay_key(code, modifiers)?
+        };
+
+        match action {
+            OverlayAction::Continue => {}
+            OverlayAction::Close => {
+                self.login_picker_overlay = None;
+            }
+            OverlayAction::Execute(provider) => {
+                self.login_picker_overlay = None;
+                if !crate::rayu::other_providers_enabled()
+                    && !matches!(
+                        provider.target,
+                        crate::provider_catalog::LoginProviderTarget::Rayu
+                    )
+                {
+                    self.push_display_message(DisplayMessage::error(
+                        crate::rayu::other_providers_disabled_message().to_string(),
+                    ));
+                    return Ok(());
+                }
+                self.start_login_provider(provider);
+            }
+        }
+        Ok(())
     }
 
-    #[test]
-    fn parse_native_rayu_account_actions() {
-        assert!(matches!(
-            parse_account_command("/account rayu login"),
-            Some(Ok(AccountCommand::Login { provider_id })) if provider_id == "rayu"
-        ));
-        assert!(matches!(
-            parse_account_command("/account rayu status"),
-            Some(Ok(AccountCommand::RayuStatus))
-        ));
-        assert!(matches!(
-            parse_account_command("/account rayu manage"),
-            Some(Ok(AccountCommand::RayuManage))
-        ));
-        assert!(matches!(
-            parse_account_command("/account rayu logout"),
-            Some(Ok(AccountCommand::RayuLogout))
-        ));
+    pub(in crate::tui::app) fn cancel_cancellable_pending_login(&mut self) -> bool {
+        let cancellable = matches!(
+            self.pending_login.as_ref(),
+            Some(pending)
+                if !matches!(
+                    pending,
+                    PendingLogin::Exchanging { .. }
+                        | PendingLogin::RayuApiKeyValidating
+                        | PendingLogin::Remote
+                )
+        );
+        if !cancellable {
+            return false;
+        }
+        if let Some(pending) = self.pending_login.take() {
+            self.handle_login_input(pending, "/cancel".to_string());
+        }
+        true
     }
 
-    #[test]
-    fn parse_account_command_requires_a_token_boundary() {
-        assert!(
-            parse_account_command("/accounting").is_none(),
-            "/accounting must not be parsed as /account with label `ing`"
-        );
-        assert!(matches!(
-            parse_account_command("/accounts"),
-            Some(Ok(AccountCommand::OpenOverlay {
-                provider_filter: None
-            }))
-        ));
+    pub(in crate::tui::app) fn rayu_api_key_pending_login() -> PendingLogin {
+        PendingLogin::ApiKeyProfile {
+            provider_id: "rayu".to_string(),
+            provider: "Rayu".to_string(),
+            auth_method: "api_key".to_string(),
+            docs_url: crate::rayu::api_keys_url(),
+            env_file: "rayu.env".to_string(),
+            key_name: crate::rayu::RAYU_API_KEY_ENV.to_string(),
+            default_model: None,
+            endpoint: None,
+            api_key_optional: false,
+            openai_compatible_profile: None,
+        }
     }
 
-    #[test]
-    fn named_provider_login_does_not_discard_label() {
-        assert!(
-            matches!(parse_account_command("/account openai login work team"), Some(Ok(AccountCommand::Add { provider_id, label: Some(label) })) if provider_id == "openai" && label == "work team")
-        );
-    }
-
-    #[test]
-    fn ssh_account_runtime_arguments_preserve_labels_and_clear_values() {
-        assert_eq!(
-            ssh_account_runtime_args(&AccountCommand::Remove {
-                provider_id: "openai".into(),
-                label: "work confirm".into()
-            })
-            .unwrap(),
-            vec!["remove", "openai", "work confirm"]
-        );
-        assert_eq!(
-            ssh_account_runtime_args(&AccountCommand::SetDefaultModel(None)).unwrap(),
-            vec!["default-model", "clear"]
-        );
-        assert_eq!(
-            ssh_account_runtime_args(&AccountCommand::SetOpenAiFast(true)).unwrap(),
-            vec!["openai", "fast", "on"]
-        );
-        assert_eq!(
-            ssh_account_runtime_args(&AccountCommand::Doctor { provider_id: None }).unwrap(),
-            vec!["doctor"]
-        );
-        assert!(
-            ssh_account_runtime_args(&AccountCommand::Add {
-                provider_id: "openai".into(),
-                label: Some("work".into())
-            })
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn render_auth_doctor_markdown_includes_recovery_steps() {
-        let _guard = crate::storage::lock_test_env();
-        let markdown = render_auth_doctor_markdown(Some("openai"));
-        assert!(markdown.contains("OpenAI (openai)"));
-        assert!(markdown.contains("Next steps"));
-        assert!(markdown.contains("rayu login --provider openai"));
-        assert!(markdown.contains("Review current state: rayu auth status --json"));
+    pub(in crate::tui::app) fn rearm_rayu_api_key_pending_login(&mut self) {
+        self.pending_login = Some(Self::rayu_api_key_pending_login());
     }
 }

@@ -2,10 +2,7 @@
 mod cache_signature;
 use super::*;
 use crate::tui::session_picker::{self, OverlayAction, PickerResult, ResumeTarget, SessionPicker};
-use crate::tui::{
-    AccountPickerAction, InlineInteractiveState, PickerAction, PickerEntry, PickerKind,
-    PickerOption,
-};
+use crate::tui::{InlineInteractiveState, PickerAction, PickerEntry, PickerKind, PickerOption};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,9 +17,15 @@ mod preview;
 mod preview_request;
 use helpers::{
     agent_model_default_summary, agent_model_target_label, agent_model_target_slug,
-    catchup_candidates, catchup_queue_position, model_entry_base_name, model_entry_saved_spec,
-    openrouter_route_model_id, picker_route_model_spec, picker_route_selection,
+    catchup_candidates, catchup_queue_position, format_subagent_decision_short,
+    model_entry_base_name, model_entry_saved_spec, openrouter_route_model_id,
+    picker_route_model_spec, picker_route_selection, resolve_tui_subagent_model_decision,
     save_agent_model_override,
+};
+pub(in crate::tui::app) use helpers::{
+    format_subagent_decision_short as format_tui_subagent_decision_short,
+    format_subagent_decision_status as format_tui_subagent_decision_status,
+    resolve_tui_subagent_model_decision as resolve_tui_subagent_decision,
 };
 
 pub(super) fn subagent_picker_model_spec(entry: &PickerEntry) -> String {
@@ -683,58 +686,6 @@ fn model_picker_route_is_default(
 }
 
 impl App {
-    fn configure_subagent_model_picker(
-        picker: &mut InlineInteractiveState,
-        configured: Option<&str>,
-    ) {
-        picker.entries.retain(|entry| {
-            !matches!(
-                entry.action,
-                PickerAction::SubagentModelChoice { inherit: true }
-            )
-        });
-        for entry in &mut picker.entries {
-            let spec = model_entry_saved_spec(entry);
-            entry.action = PickerAction::SubagentModelChoice { inherit: false };
-            entry.is_current = configured
-                .is_some_and(|saved| saved == spec || saved == model_entry_base_name(entry));
-            entry.is_default = false;
-        }
-        picker.entries.insert(
-            0,
-            PickerEntry {
-                name: "inherit (current active model)".to_string(),
-                options: vec![PickerOption {
-                    provider: "session".to_string(),
-                    api_method: "subagent_model".to_string(),
-                    available: true,
-                    presentation: None,
-                    detail: "use the current active model".to_string(),
-                    estimated_reference_cost_micros: None,
-                    access: None,
-                }],
-                action: PickerAction::SubagentModelChoice { inherit: true },
-                selected_option: 0,
-                is_current: configured.is_none(),
-                is_default: false,
-                is_favorite: false,
-                recommended: false,
-                recommendation_rank: usize::MAX,
-                usage_score: 0,
-                old: false,
-                created_date: None,
-                effort: None,
-            },
-        );
-        picker.filtered = (0..picker.entries.len()).collect();
-        picker.selected = picker
-            .entries
-            .iter()
-            .position(|entry| entry.is_current)
-            .unwrap_or(0);
-        picker.column = 0;
-    }
-
     pub(super) fn remote_model_catalog_snapshot(
         &self,
     ) -> rayucode_provider_core::ModelCatalogSnapshot {
@@ -2239,17 +2190,20 @@ impl App {
         });
 
         if let Some(previous) = previous_picker
-            && let Some(ref mut picker) = self.inline_interactive_state
+            && let Some(mut picker) = self.inline_interactive_state.take()
         {
-            if previous
+            if let Some(target) = previous
                 .entries
                 .iter()
-                .any(|entry| matches!(entry.action, PickerAction::SubagentModelChoice { .. }))
+                .find_map(|entry| match entry.action {
+                    PickerAction::AgentModelChoice { target, .. } => Some(target),
+                    PickerAction::SubagentModelChoice { .. } => {
+                        Some(crate::tui::AgentModelTarget::Swarm)
+                    }
+                    _ => None,
+                })
             {
-                Self::configure_subagent_model_picker(
-                    picker,
-                    self.session.subagent_model.as_deref(),
-                );
+                self.configure_agent_model_picker(&mut picker, target);
             }
             // Catalog order can change while the picker is open. Restore the
             // original model and route before filtering on the active option.
@@ -2278,12 +2232,13 @@ impl App {
             picker.filter = previous.filter;
             picker.selected = previous.selected;
             picker.column = previous.column.min(picker.max_navigable_column());
-            Self::apply_inline_interactive_filter(picker);
+            Self::apply_inline_interactive_filter(&mut picker);
             if let Some(index) = selected_entry_index
                 && let Some(row) = picker.filtered.iter().position(|&entry| entry == index)
             {
                 picker.selected = row;
             }
+            self.inline_interactive_state = Some(picker);
         }
 
         if !preserve_input {
@@ -2491,6 +2446,17 @@ impl App {
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> Result<bool> {
+        let is_agent_preview = self
+            .inline_interactive_state
+            .as_ref()
+            .is_some_and(|picker| picker.preview && agent_models_picker_view(picker).is_some());
+        if is_agent_preview
+            && modifiers.contains(KeyModifiers::CONTROL)
+            && key_char_eq_ignore_ascii_case(code, 'g')
+        {
+            self.handle_inline_interactive_key(code, modifiers)?;
+            return Ok(true);
+        }
         let active = self
             .inline_interactive_state
             .as_ref()
@@ -2627,77 +2593,6 @@ impl App {
                 Ok(true)
             }
             _ => Ok(false),
-        }
-    }
-
-    pub(super) fn handle_account_picker_selection(&mut self, action: AccountPickerAction) {
-        if (self.is_remote || crate::tui::is_ssh_remote())
-            && matches!(&action, AccountPickerAction::Switch { .. })
-        {
-            if let AccountPickerAction::Switch { provider_id, label } = action {
-                self.set_status_notice(format!(
-                    "Account switch queued: {} ({})",
-                    label, provider_id
-                ));
-                self.pending_account_picker_action =
-                    Some(AccountPickerAction::Switch { provider_id, label });
-            }
-            return;
-        }
-        if super::commands_dispatch::ssh_local_action_blocked(self, "Local account selection") {
-            return;
-        }
-        match action {
-            AccountPickerAction::RayuStatus => self.show_rayu_status(),
-            AccountPickerAction::RayuManage => self.open_rayu_account_management(),
-            AccountPickerAction::Switch { .. }
-            | AccountPickerAction::Add { .. }
-            | AccountPickerAction::Replace { .. }
-                if !crate::rayu::other_providers_enabled() =>
-            {
-                self.push_display_message(DisplayMessage::error(
-                    crate::rayu::other_providers_disabled_message().to_string(),
-                ));
-            }
-            AccountPickerAction::Switch { provider_id, label } => match provider_id.as_str() {
-                "claude" => self.switch_account(&label),
-                "openai" => self.switch_openai_account(&label),
-                _ => self.push_display_message(DisplayMessage::error(format!(
-                    "Provider `{}` does not support account switching.",
-                    provider_id
-                ))),
-            },
-            AccountPickerAction::Add { provider_id } => match provider_id.as_str() {
-                "claude" => match crate::auth::claude::next_account_label() {
-                    Ok(label) => self.start_claude_login_for_account(&label),
-                    Err(e) => self.push_display_message(DisplayMessage::error(format!(
-                        "Failed to prepare Claude account: {}",
-                        e
-                    ))),
-                },
-                "openai" => match crate::auth::codex::next_account_label() {
-                    Ok(label) => self.start_openai_login_for_account(&label),
-                    Err(e) => self.push_display_message(DisplayMessage::error(format!(
-                        "Failed to prepare OpenAI account: {}",
-                        e
-                    ))),
-                },
-                _ => self.push_display_message(DisplayMessage::error(format!(
-                    "Provider `{}` does not support multiple accounts.",
-                    provider_id
-                ))),
-            },
-            AccountPickerAction::Replace { provider_id, label } => match provider_id.as_str() {
-                "claude" => self.start_claude_login_for_account(&label),
-                "openai" => self.start_openai_login_for_account(&label),
-                _ => self.push_display_message(DisplayMessage::error(format!(
-                    "Provider `{}` does not support account replacement.",
-                    provider_id
-                ))),
-            },
-            AccountPickerAction::OpenCenter { provider_filter } => {
-                self.open_account_center(provider_filter.as_deref())
-            }
         }
     }
 
@@ -3662,17 +3557,6 @@ impl App {
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> Result<()> {
-        if self
-            .inline_interactive_state
-            .as_ref()
-            .is_some_and(|picker| picker.kind == PickerKind::Account)
-            && (matches!(code, KeyCode::Char('[' | ']'))
-                || (modifiers.contains(KeyModifiers::CONTROL)
-                    && key_char_eq_ignore_ascii_case(code, 'r')))
-        {
-            self.edit_selected_account_priority(code)?;
-            return Ok(());
-        }
         // `/agents` pickers: Ctrl+G switches between editing this session and
         // the global default, then reopens the same view in the other scope.
         if modifiers.contains(KeyModifiers::CONTROL)
@@ -3706,14 +3590,7 @@ impl App {
                 self.inline_interactive_state = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                let vim_nav = self
-                    .inline_interactive_state
-                    .as_ref()
-                    .map(|picker| picker.uses_compact_navigation())
-                    .unwrap_or(false);
-                if matches!(code, KeyCode::Char('k'))
-                    && !modifiers.contains(KeyModifiers::CONTROL)
-                    && !vim_nav
+                if matches!(code, KeyCode::Char('k')) && !modifiers.contains(KeyModifiers::CONTROL)
                 {
                     if let Some(ref mut picker) = self.inline_interactive_state {
                         picker.filter.push('k');
@@ -3731,14 +3608,7 @@ impl App {
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let vim_nav = self
-                    .inline_interactive_state
-                    .as_ref()
-                    .map(|picker| picker.uses_compact_navigation())
-                    .unwrap_or(false);
-                if matches!(code, KeyCode::Char('j'))
-                    && !modifiers.contains(KeyModifiers::CONTROL)
-                    && !vim_nav
+                if matches!(code, KeyCode::Char('j')) && !modifiers.contains(KeyModifiers::CONTROL)
                 {
                     if let Some(ref mut picker) = self.inline_interactive_state {
                         picker.filter.push('j');
@@ -3758,16 +3628,12 @@ impl App {
                 }
             }
             KeyCode::Right => {
-                if let Some(ref mut picker) = self.inline_interactive_state {
-                    if picker.uses_compact_navigation() {
-                        return Ok(());
-                    }
-                    if picker.column < picker.max_navigable_column()
-                        && let Some(&idx) = picker.filtered.get(picker.selected)
-                        && (picker.entries[idx].options.len() > 1 || picker.column > 0)
-                    {
-                        picker.column += 1;
-                    }
+                if let Some(ref mut picker) = self.inline_interactive_state
+                    && picker.column < picker.max_navigable_column()
+                    && let Some(&idx) = picker.filtered.get(picker.selected)
+                    && (picker.entries[idx].options.len() > 1 || picker.column > 0)
+                {
+                    picker.column += 1;
                 }
             }
             KeyCode::BackTab => {
@@ -3780,30 +3646,21 @@ impl App {
                     self.cycle_selected_model_favorite();
                     return Ok(());
                 }
-                if let Some(ref mut picker) = self.inline_interactive_state {
-                    if picker.uses_compact_navigation() {
-                        return Ok(());
-                    }
-                    if picker.column > 0 {
-                        picker.column -= 1;
-                    }
+                if let Some(ref mut picker) = self.inline_interactive_state
+                    && picker.column > 0
+                {
+                    picker.column -= 1;
                 }
             }
             KeyCode::Left => {
-                if let Some(ref mut picker) = self.inline_interactive_state {
-                    if picker.uses_compact_navigation() {
-                        return Ok(());
-                    }
-                    if picker.column > 0 {
-                        picker.column -= 1;
-                    }
+                if let Some(ref mut picker) = self.inline_interactive_state
+                    && picker.column > 0
+                {
+                    picker.column -= 1;
                 }
             }
             KeyCode::Tab => {
                 if let Some(ref mut picker) = self.inline_interactive_state {
-                    if picker.uses_compact_navigation() {
-                        return Ok(());
-                    }
                     if picker.column == 0 && !picker.filter.is_empty() {
                         Self::tab_complete_inline_interactive_filter(picker);
                     } else if picker.column < picker.max_navigable_column()
@@ -3927,7 +3784,6 @@ impl App {
                     && !matches!(
                         entry.action,
                         PickerAction::Model
-                            | PickerAction::Account(AccountPickerAction::Switch { .. })
                             | PickerAction::Usage { .. }
                             | PickerAction::RemoteLogin { .. }
                             | PickerAction::RemoteImportDecision { .. }
@@ -3966,10 +3822,6 @@ impl App {
                 }
 
                 match entry.action {
-                    PickerAction::Account(selection) => {
-                        self.inline_interactive_state = None;
-                        self.handle_account_picker_selection(selection);
-                    }
                     PickerAction::Login(provider) => {
                         self.inline_interactive_state = None;
                         if !crate::rayu::other_providers_enabled()
@@ -3999,10 +3851,6 @@ impl App {
                     PickerAction::Logout(provider) => {
                         self.inline_interactive_state = None;
                         self.start_logout_provider(provider);
-                    }
-                    PickerAction::LogoutRayuApiKey => {
-                        self.inline_interactive_state = None;
-                        self.start_rayu_api_key_logout();
                     }
                     PickerAction::LogoutAll => {
                         self.inline_interactive_state = None;
@@ -4061,19 +3909,46 @@ impl App {
                                     }
                                 );
                                 if clear_override {
-                                    self.push_display_message(DisplayMessage::system(format!(
-                                        "{} model override cleared. Using default `{}`.",
-                                        label,
+                                    let effective = if target == crate::tui::AgentModelTarget::Swarm
+                                    {
+                                        resolve_tui_subagent_model_decision(
+                                            self,
+                                            self.agent_models_global_scope,
+                                            false,
+                                        )
+                                        .0
+                                        .map(|d| format_subagent_decision_short(&d))
+                                        .unwrap_or_else(|e| format!("invalid ({e})"))
+                                    } else {
                                         agent_model_default_summary(target, self)
+                                    };
+                                    self.push_display_message(DisplayMessage::system(format!(
+                                        "{} override cleared. Using `{}`.",
+                                        label, effective
                                     )));
-                                    self.set_status_notice(format!("{} model: inherit", label));
+                                    self.set_status_notice(format!("{} → default", label));
                                 } else {
                                     let spec = model_entry_saved_spec(&entry);
-                                    self.push_display_message(DisplayMessage::system(format!(
-                                        "Saved {} model override: `{}`.",
-                                        label, spec
-                                    )));
-                                    self.set_status_notice(format!("{} model → {}", label, spec));
+                                    if target == crate::tui::AgentModelTarget::Swarm {
+                                        let effective = resolve_tui_subagent_model_decision(
+                                            self,
+                                            self.agent_models_global_scope,
+                                            false,
+                                        )
+                                        .0
+                                        .map(|d| format_subagent_decision_short(&d))
+                                        .unwrap_or_else(|e| format!("invalid ({e})"));
+                                        self.push_display_message(DisplayMessage::system(format!(
+                                            "Saved {} choice `{}` → {}.",
+                                            label, spec, effective
+                                        )));
+                                    } else {
+                                        self.push_display_message(DisplayMessage::system(format!(
+                                            "Saved {} model override: `{}`.",
+                                            label, spec
+                                        )));
+                                    }
+                                    self.set_status_notice(format!("{} → {}", label, spec));
                                 }
                             }
                             Err(error) => {
@@ -4332,9 +4207,7 @@ impl App {
                 .filter_map(|(i, m)| {
                     if is_rayu_api_alias {
                         return match m.action {
-                            PickerAction::LoginRayuApiKey | PickerAction::LogoutRayuApiKey => {
-                                Some((i, true, 10_000, false))
-                            }
+                            PickerAction::LoginRayuApiKey => Some((i, true, 10_000, false)),
                             _ => None,
                         };
                     }

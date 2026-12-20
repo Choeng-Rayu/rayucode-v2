@@ -116,7 +116,7 @@ fn curated_commands() -> Vec<CommandDescriptor> {
         },
         CommandDescriptor {
             name: "orchestrator".into(),
-            description: "Enter Orchestrator mode so the main agent delegates edits and commands to swarm workers".into(),
+            description: "Enter Orchestrator mode so the main agent delegates workspace edits to swarm workers".into(),
             category: CommandCategory::Tools,
             arg_hint: Some("[task]".into()),
             requires_session: false,
@@ -186,6 +186,16 @@ fn curated_commands() -> Vec<CommandDescriptor> {
             },
         },
         CommandDescriptor {
+            name: "init".into(),
+            description: "Initialize or refresh RAYU.md project context from repository manifests".into(),
+            category: CommandCategory::Session,
+            arg_hint: Some("[--deep|--refresh|--force|--dry-run|--status]".into()),
+            requires_session: true,
+            dispatch: CommandDispatch::RuntimeCommand {
+                command: "init".into(),
+            },
+        },
+        CommandDescriptor {
             name: "memory".into(),
             description: "Inspect or manage semantic session memory".into(),
             category: CommandCategory::Tools,
@@ -203,6 +213,16 @@ fn curated_commands() -> Vec<CommandDescriptor> {
             requires_session: false,
             dispatch: CommandDispatch::RuntimeCommand {
                 command: "mcp".into(),
+            },
+        },
+        CommandDescriptor {
+            name: "agent".into(),
+            description: "Configure agent models, optional profiles, and worker defaults".into(),
+            category: CommandCategory::Runtime,
+            arg_hint: Some("[global] [role|profile ...]".into()),
+            requires_session: false,
+            dispatch: CommandDispatch::RuntimeCommand {
+                command: "agents".into(),
             },
         },
         CommandDescriptor {
@@ -237,7 +257,7 @@ fn curated_commands() -> Vec<CommandDescriptor> {
         },
         CommandDescriptor {
             name: "subagent-model".into(),
-            description: "Inspect or set the default subagent/swarm model".into(),
+            description: "Pick, inspect, or set the subagent worker model".into(),
             category: CommandCategory::Model,
             arg_hint: Some("[global] [show|inherit|default|<model>]".into()),
             requires_session: false,
@@ -428,7 +448,7 @@ fn curated_permission_modes() -> Vec<PermissionModeDescriptor> {
                 ),
                 PermissionMode::Orchestrator => (
                     "Orchestrator",
-                    "The main agent only reads and coordinates. Swarm workers it spawns make the changes with full access.",
+                    "The main agent reads, runs bash commands, and coordinates. Swarm workers it spawns make file edits with full access.",
                     false,
                 ),
             };
@@ -639,6 +659,10 @@ pub fn classify_daemon_error(message: &str, default: ErrorCode) -> ErrorCode {
     if lower.contains("authentication required")
         || lower.contains("no configured ai provider is ready")
         || lower.contains("rayu login")
+        || lower.contains("/login rayu")
+        || lower.contains("rayu session expired")
+        || lower.contains("rayu api key rejected")
+        || lower.contains("not signed in to rayu")
     {
         return ErrorCode::AuthRequired;
     }

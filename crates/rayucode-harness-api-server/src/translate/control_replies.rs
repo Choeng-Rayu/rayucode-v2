@@ -73,6 +73,8 @@ impl BridgeState {
                 detail_code: None,
                 model_code: None,
                 request_url: None,
+                retry_after_secs: None,
+                notice: None,
             },
         ))
     }

@@ -49,6 +49,14 @@ mod debug_testers;
 mod durable_state;
 mod group_transfer;
 mod headless;
+pub use comm_session::{
+    CoordinatorSpawnIdentity, LegacySubagentModelConflict, SubagentModelDecision,
+    SubagentModelFallbackReason, SubagentModelResolutionInput, SubagentModelSource,
+    hosted_default_subagent_model_for_provider, is_clear_default_sentinel, is_inherit_sentinel,
+    is_rayu_hosted_route, provider_is_rayu_hosted, resolve_agent_subagent_model_decision,
+    resolve_global_subagent_model_decision, resolve_requested_profile,
+    resolve_session_subagent_model_decision, resolve_subagent_model_decision,
+};
 pub use group_transfer::{GroupTransferBundle, GroupTransferSelection, GroupTransferSession};
 pub use swarm_persistence::{PersistedSwarmMember, PersistedSwarmState, PersistedVersionedPlan};
 mod idle_hibernation;
@@ -1228,7 +1236,8 @@ impl Server {
             crate::storage::register_product_socket(&self.socket_path);
         }
         if telegram_bridge::enabled(&self.socket_path) {
-            let _ = runtime
+            telegram_bridge::mark_bridge_spawned();
+            if !runtime
                 .spawn_background_task(telegram_bridge::run(
                     self.socket_path.clone(),
                     Arc::clone(&self.sessions),
@@ -1236,7 +1245,10 @@ impl Server {
                     Arc::clone(&self.swarm_state.members),
                     self.identity.name.clone(),
                 ))
-                .await;
+                .await
+            {
+                telegram_bridge::clear_bridge_spawned();
+            }
         }
 
         // Startup recovery can be expensive in multi-session reloads. Run it
@@ -2431,6 +2443,7 @@ impl Server {
         if let Some(binary) = self::util::running_server_binary() {
             crate::logging::info(&format!("Server binary: {}", binary.display()));
         }
+        crate::rayu::record_daemon_startup_saved_api_key();
         // Ensure socket directory exists (for named sockets like /run/user/1000/rayu/)
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;

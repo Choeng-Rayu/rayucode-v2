@@ -2,7 +2,9 @@
 
 use crate::agent::Agent;
 use crate::auth::lifecycle::{AuthActivationRequest, AuthActivationResult};
-use crate::protocol::{AuthChanged, NotificationType, ServerEvent};
+#[cfg(test)]
+use crate::protocol::NotificationType;
+use crate::protocol::{AuthChanged, ServerEvent};
 use crate::provider::{ModelCatalogRefreshSummary, ModelRoute, Provider, RouteSelection};
 use rayucode_provider_core::ModelCatalogSnapshot;
 use std::collections::HashMap;
@@ -14,6 +16,67 @@ use tokio::sync::{Mutex, mpsc};
 use super::SessionAgents;
 static AUTH_REFRESH_GENERATIONS: OnceLock<StdMutex<HashMap<String, u64>>> = OnceLock::new();
 static NEXT_AUTH_REFRESH_GENERATION: AtomicU64 = AtomicU64::new(1);
+type RayuAuthNotifyMap = HashMap<(rayucode_core::product::Product, String), (u64, Instant)>;
+static RECENT_RAYU_AUTH_NOTIFICATIONS: OnceLock<StdMutex<RayuAuthNotifyMap>> = OnceLock::new();
+const RAYU_AUTH_NOTIFY_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Secret-free fingerprint of `product`'s current Rayu auth state (session token,
+/// user id, and configured API key). Used strictly to coalesce duplicate
+/// unsolicited `notify_auth_changed("rayu")` storms within a short window when
+/// credentials did not actually change.
+fn rayu_auth_state_fingerprint(product: rayucode_core::product::Product) -> u64 {
+    let mut parts = String::new();
+    if let Some(session) = crate::rayu::read_session_for(product) {
+        parts.push_str("session:");
+        parts.push_str(&session.user.id.to_string());
+        parts.push('|');
+        parts.push_str(&session.expires_at.to_string());
+        parts.push('|');
+        parts.push_str(&session.access_token);
+        parts.push('|');
+        parts.push_str(&session.refresh_token);
+    } else {
+        parts.push_str("session:none");
+    }
+    parts.push('|');
+    if let Some(key) = crate::rayu::configured_api_key() {
+        parts.push_str("key:");
+        parts.push_str(&key);
+    } else {
+        parts.push_str("key:none");
+    }
+    rayucode_provider_core::stable_hash_str(&parts)
+}
+
+/// Returns `true` when an unsolicited product-scoped Rayu `notify_auth_changed`
+/// repeats the exact same credential state for `(product, scope_key)` within
+/// [`RAYU_AUTH_NOTIFY_COALESCE_WINDOW`], so the daemon can coalesce storm
+/// duplicates without delaying genuine logins, logouts, or token rotations.
+fn should_coalesce_duplicate_rayu_auth_notify(
+    product: rayucode_core::product::Product,
+    scope_key: &str,
+) -> bool {
+    let fingerprint = rayu_auth_state_fingerprint(product);
+    let now = Instant::now();
+    let mut map = RECENT_RAYU_AUTH_NOTIFICATIONS
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (product, scope_key.to_string());
+    if let Some(&(prev_fp, prev_at)) = map.get(&key)
+        && prev_fp == fingerprint
+        && now.saturating_duration_since(prev_at) < RAYU_AUTH_NOTIFY_COALESCE_WINDOW
+    {
+        return true;
+    }
+    if map.len() >= 256 {
+        map.retain(|_, (_, at)| {
+            now.saturating_duration_since(*at) < RAYU_AUTH_NOTIFY_COALESCE_WINDOW
+        });
+    }
+    map.insert(key, (fingerprint, now));
+    false
+}
 
 struct AuthRefreshTargets {
     providers: Vec<Arc<dyn Provider>>,
@@ -90,7 +153,7 @@ pub(super) async fn try_available_models_catalog_offloaded(
 
 #[path = "provider_control/catalog_activity.rs"]
 mod catalog_activity;
-use catalog_activity::format_auth_catalog_refresh_complete;
+use catalog_activity::{format_auth_catalog_refresh_complete, send_catalog_activity};
 
 #[path = "provider_control/deferred_operations.rs"]
 mod deferred_operations;
@@ -304,229 +367,10 @@ pub(super) async fn handle_set_premium_mode(
     }
 }
 
-fn apply_set_model(
-    id: u64,
-    model: String,
-    agent: &mut Agent,
-    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
-) {
-    crate::logging::event_info(
-        "server_set_model_request",
-        vec![
-            ("id", id.to_string()),
-            ("requested_model", model.clone()),
-            ("current_model", agent.provider_model()),
-            ("current_provider", agent.provider_name()),
-        ],
-    );
-
-    let current = agent.provider_model();
-    let result = {
-        let result = agent.set_model(&model);
-        if result.is_ok() {
-            agent.reset_provider_session();
-        }
-        result.map(|_| {
-            (
-                agent.provider_model(),
-                agent.provider_name(),
-                agent.active_resolved_credential(),
-                agent.provider_reasoning_effort(),
-            )
-        })
-    };
-    send_model_changed_result(id, result, current, agent, client_event_tx);
-}
-
-pub(super) fn automatic_failover_source_is_pool_member(agent: &Agent) -> bool {
-    if !crate::rayu::other_providers_enabled() {
-        return false;
-    }
-    let provider = agent.provider_handle();
-    let name = provider.name().to_ascii_lowercase();
-    let name = match name.as_str() {
-        "anthropic" | "claude" => "claude",
-        "openai" => "openai",
-        "copilot" | "gemini" | "cursor" | "antigravity" | "bedrock" | "openrouter" => name.as_str(),
-        _ => return false,
-    };
-    let key = match (name, provider.active_resolved_credential()) {
-        ("claude" | "openai", Some(rayucode_provider_core::ResolvedCredential::Oauth)) => {
-            // Unpinned sessions run on the global active login, which is
-            // exactly the account the router just proposed leaving.
-            let Some(label) = provider.oauth_account_label().or_else(|| {
-                if name == "openai" {
-                    crate::auth::codex::active_account_label()
-                } else {
-                    crate::auth::claude::active_account_label()
-                }
-            }) else {
-                return false;
-            };
-            let exists = if name == "openai" {
-                crate::auth::codex::list_accounts()
-                    .unwrap_or_else(|error| {
-                        crate::logging::warn(&format!(
-                            "Failed to inspect OpenAI accounts for pool routing: {error}"
-                        ));
-                        Vec::new()
-                    })
-                    .iter()
-                    .any(|account| account.label == label)
-            } else {
-                crate::auth::claude::list_accounts()
-                    .unwrap_or_else(|error| {
-                        crate::logging::warn(&format!(
-                            "Failed to inspect Claude accounts for pool routing: {error}"
-                        ));
-                        Vec::new()
-                    })
-                    .iter()
-                    .any(|account| account.label == label)
-            };
-            if !exists {
-                return false;
-            }
-            crate::auth::account_pool::account_key(name, Some(&label))
-        }
-        ("claude", Some(rayucode_provider_core::ResolvedCredential::ApiKey)) => {
-            "anthropic-api".to_string()
-        }
-        ("openai", Some(rayucode_provider_core::ResolvedCredential::ApiKey)) => {
-            "openai-api".to_string()
-        }
-        ("claude" | "openai", _) => return false,
-        _ => name.to_string(),
-    };
-    let api_key = key.ends_with("-api")
-        || provider.active_resolved_credential()
-            == Some(rayucode_provider_core::ResolvedCredential::ApiKey)
-        || crate::provider_catalog::login_providers()
-            .iter()
-            .any(|login| {
-                login.id == key
-                    && login.auth_kind == crate::provider_catalog::LoginProviderAuthKind::ApiKey
-            });
-    let pool = crate::auth::account_pool::AccountPool::load();
-    !pool.excluded.contains(&key)
-        && pool.is_member(
-            &key,
-            crate::auth::account_pool::default_member(&key, api_key),
-        )
-}
-
-fn apply_set_route(
-    id: u64,
-    selection: crate::provider::RouteSelection,
-    automatic_failover: bool,
-    agent: &mut Agent,
-    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
-) {
-    crate::logging::event_info(
-        "server_set_route_request",
-        vec![
-            ("id", id.to_string()),
-            ("requested_model", selection.model.clone()),
-            ("requested_provider", selection.provider_label.clone()),
-            ("requested_api_method", selection.api_method.clone()),
-            ("current_model", agent.provider_model()),
-            ("current_provider", agent.provider_name()),
-        ],
-    );
-
-    let current = agent.provider_model();
-    let result = {
-        let ineligible = if !automatic_failover {
-            None
-        } else if crate::config::Config::load()
-            .provider
-            .cross_provider_failover
-            != crate::config::CrossProviderFailoverMode::Countdown
-        {
-            Some("countdown auto-switch is disabled")
-        } else if !automatic_failover_source_is_pool_member(agent) {
-            Some("source account is not in the auto-switch group")
-        } else if !crate::provider::MultiProvider::is_failover_route_pool_approved(
-            &selection.routed_model_spec(),
-        ) {
-            Some("target account is not eligible in the auto-switch group")
-        } else {
-            None
-        };
-        let result = if let Some(why) = ineligible {
-            Err(anyhow::anyhow!("Auto-switch canceled: {why}."))
-        } else {
-            agent.set_route_selection(&selection)
-        };
-        if result.is_ok() {
-            agent.reset_provider_session();
-        }
-        result.map(|_| {
-            (
-                agent.provider_model(),
-                agent.provider_name(),
-                agent.active_resolved_credential(),
-                agent.provider_reasoning_effort(),
-            )
-        })
-    };
-    send_model_changed_result(id, result, current, agent, client_event_tx);
-}
-
-pub(super) async fn handle_set_model(
-    id: u64,
-    model: String,
-    agent: &Arc<Mutex<Agent>>,
-    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
-) {
-    if let Ok(mut agent_guard) = agent.try_lock() {
-        apply_set_model(id, model, &mut agent_guard, client_event_tx);
-    } else {
-        spawn_deferred_agent_mutation(
-            "set_model",
-            id,
-            Arc::clone(agent),
-            client_event_tx.clone(),
-            move |agent_guard, client_event_tx| {
-                apply_set_model(id, model, agent_guard, client_event_tx);
-            },
-        );
-    }
-}
-
-pub(super) async fn handle_set_route(
-    id: u64,
-    selection: crate::provider::RouteSelection,
-    automatic_failover: bool,
-    agent: &Arc<Mutex<Agent>>,
-    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
-) {
-    if let Ok(mut agent_guard) = agent.try_lock() {
-        apply_set_route(
-            id,
-            selection,
-            automatic_failover,
-            &mut agent_guard,
-            client_event_tx,
-        );
-    } else {
-        spawn_deferred_agent_mutation(
-            "set_route",
-            id,
-            Arc::clone(agent),
-            client_event_tx.clone(),
-            move |agent_guard, client_event_tx| {
-                apply_set_route(
-                    id,
-                    selection,
-                    automatic_failover,
-                    agent_guard,
-                    client_event_tx,
-                );
-            },
-        );
-    }
-}
+mod route_switch;
+pub(super) use route_switch::{
+    automatic_failover_source_is_pool_member, handle_set_model, handle_set_route,
+};
 
 pub(super) async fn handle_refresh_models(
     id: u64,
@@ -578,9 +422,12 @@ pub(super) async fn handle_refresh_models(
         // for other providers. Send the current snapshot on both paths.
         crate::bus::Bus::global().publish_models_updated();
         if let Some(agent_arc) = agent_weak.upgrade() {
-            let same_product = agent_arc.try_lock().ok().is_none_or(|guard| {
-                guard.provider_handle().client_product() == provider_clone.client_product()
-            });
+            let same_product = match agent_arc.try_lock() {
+                Ok(guard) => {
+                    guard.provider_handle().client_product() == provider_clone.client_product()
+                }
+                Err(_) => true,
+            };
             let event = if same_product {
                 available_models_updated_event(&agent_arc).await
             } else {
@@ -627,19 +474,6 @@ pub(super) async fn handle_refresh_models(
         }
     });
     let _ = client_event_tx.send(ServerEvent::Done { id });
-}
-
-fn send_catalog_activity(client_event_tx: &mpsc::UnboundedSender<ServerEvent>, message: &str) {
-    let _ = client_event_tx.send(ServerEvent::Notification {
-        from_session: "rayu".to_string(),
-        from_name: Some("Rayu".to_string()),
-        notification_type: NotificationType::Message {
-            scope: Some("catalog_activity".to_string()),
-            channel: None,
-            tldr: None,
-        },
-        message: message.to_string(),
-    });
 }
 
 /// Apply at a turn boundary, without blocking the connection's request reader.
@@ -964,8 +798,35 @@ pub(super) async fn handle_notify_auth_changed(
     let refresh_started = Instant::now();
     let product_scoped =
         is_product_scoped_rayu_auth_change(provider_hint.as_deref(), auth.as_ref());
-    let product_filter = product_scoped.then_some(client_product);
-    if product_scoped {
+    let (suppress_logout_catalog_card, shared_env_changed) =
+        catalog_activity::prepare_rayu_auth_sync(product_scoped, client_product);
+    let shared_api_key_change = shared_env_changed
+        || auth
+            .as_ref()
+            .and_then(|a| a.credential_source.as_ref())
+            .is_some_and(|src| {
+                matches!(
+                    src,
+                    crate::protocol::AuthCredentialSource::ApiKeyFile
+                        | crate::protocol::AuthCredentialSource::ProcessEnv
+                )
+            });
+    let effective_product_scoped = product_scoped && !shared_api_key_change;
+    let product_filter = effective_product_scoped.then_some(client_product);
+    if effective_product_scoped
+        && auth.is_none()
+        && !prefer_strongest
+        && should_coalesce_duplicate_rayu_auth_notify(client_product, client_session_id)
+    {
+        crate::logging::debug(&format!(
+            "Coalesced duplicate Rayu notify_auth_changed (product={}, session_id={})",
+            client_product.as_str(),
+            client_session_id
+        ));
+        let _ = client_event_tx.send(ServerEvent::Done { id });
+        return;
+    }
+    if effective_product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);
     } else {
         crate::auth::AuthStatus::invalidate_cache();
@@ -994,13 +855,14 @@ pub(super) async fn handle_notify_auth_changed(
     };
     let auth_refresh_generation = begin_auth_refresh(&session_id);
     let activation_request = AuthActivationRequest::new(provider_hint, auth);
-    crate::bus::Bus::global().publish(crate::bus::BusEvent::UiActivity(
-        crate::bus::UiActivity::auth(
+    if !suppress_logout_catalog_card {
+        let activity = crate::bus::UiActivity::auth(
             Some(session_id.clone()),
             "",
             Some("Auth: refreshing providers..."),
-        ),
-    ));
+        );
+        crate::bus::Bus::global().publish(crate::bus::BusEvent::UiActivity(activity));
+    }
     let targets =
         auth_refresh_targets(provider_template, provider, agent, sessions, product_filter).await;
     let client_event_tx_clone = client_event_tx.clone();
@@ -1012,7 +874,8 @@ pub(super) async fn handle_notify_auth_changed(
         if !auth_refresh_is_current(&session_id, auth_refresh_generation) {
             return;
         }
-        let activation = crate::auth::lifecycle::activate_auth_change(&activation_request);
+        let activation =
+            crate::auth::lifecycle::activate_auth_change_for(&activation_request, product_filter);
         super::account_usage::request_after_auth_change(id, client_event_tx_clone.clone());
         if let Some(provider_id) = activation.provider_id.as_deref() {
             // A renewed login must get a real request instead of inheriting the
@@ -1070,13 +933,14 @@ pub(super) async fn handle_notify_auth_changed(
         };
 
         crate::bus::Bus::global().publish_models_updated();
-        crate::bus::Bus::global().publish(crate::bus::BusEvent::UiActivity(
-            crate::bus::UiActivity::catalog(
+        if !suppress_logout_catalog_card {
+            let activity = crate::bus::UiActivity::catalog(
                 Some(session_id.clone()),
                 "",
                 Some("Auth: model routes updating..."),
-            ),
-        ));
+            );
+            crate::bus::Bus::global().publish(crate::bus::BusEvent::UiActivity(activity));
+        }
 
         // Hot-initializing providers is synchronous, while dynamic catalogs may
         // continue refreshing in the background. Push an immediate snapshot so
@@ -1232,7 +1096,9 @@ pub(super) async fn handle_notify_auth_changed(
                 ("timed_out", refresh_timed_out.to_string()),
             ],
         );
-        send_catalog_activity(&client_event_tx_clone, &catalog_message);
+        if !suppress_logout_catalog_card {
+            send_catalog_activity(&client_event_tx_clone, &catalog_message);
+        }
         finish_auth_refresh(&session_id, auth_refresh_generation);
     });
     let _ = client_event_tx.send(ServerEvent::Done { id });
@@ -1254,16 +1120,40 @@ pub(super) async fn handle_unbound_notify_auth_changed(
 ) {
     let product_scoped =
         is_product_scoped_rayu_auth_change(provider_hint.as_deref(), auth.as_ref());
-    let product_filter = product_scoped.then_some(client_product);
-    if product_scoped {
+    let shared_env_changed = catalog_activity::sync_rayu_env_if_relevant(product_scoped);
+    let shared_api_key_change = shared_env_changed
+        || auth
+            .as_ref()
+            .and_then(|a| a.credential_source.as_ref())
+            .is_some_and(|src| {
+                matches!(
+                    src,
+                    crate::protocol::AuthCredentialSource::ApiKeyFile
+                        | crate::protocol::AuthCredentialSource::ProcessEnv
+                )
+            });
+    let effective_product_scoped = product_scoped && !shared_api_key_change;
+    let product_filter = effective_product_scoped.then_some(client_product);
+    if effective_product_scoped
+        && auth.is_none()
+        && should_coalesce_duplicate_rayu_auth_notify(client_product, "__unbound__")
+    {
+        crate::logging::debug(&format!(
+            "Coalesced duplicate unbound Rayu notify_auth_changed (product={})",
+            client_product.as_str()
+        ));
+        let _ = client_event_tx.send(ServerEvent::Done { id });
+        return;
+    }
+    if effective_product_scoped {
         crate::auth::AuthStatus::invalidate_cache_for(client_product);
     } else {
         crate::auth::AuthStatus::invalidate_cache();
     }
-    let activation = crate::auth::lifecycle::activate_auth_change(&AuthActivationRequest::new(
-        provider_hint,
-        auth,
-    ));
+    let activation = crate::auth::lifecycle::activate_auth_change_for(
+        &AuthActivationRequest::new(provider_hint, auth),
+        product_filter,
+    );
     super::account_usage::request_after_auth_change(id, client_event_tx.clone());
     if let Some(provider_id) = activation.provider_id.as_deref() {
         crate::provider::clear_provider_unavailable_for_account(provider_id);

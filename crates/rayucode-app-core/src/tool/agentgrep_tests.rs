@@ -984,19 +984,11 @@ fn bash_exposure_collects_file_and_line_hits() {
     };
     let mut focus = HashSet::new();
     let mut file_mtime_cache = HashMap::new();
-    let tool = ToolCall {
-        id: "tool-1".to_string(),
-        name: "bash".to_string(),
-        input: json!({
-            "command": "cat src/tool/lsp.rs && rg -n auth_status src/tool/lsp.rs"
-        }),
-        intent: None,
-        thought_signature: None,
-    };
+    let input = json!({"command": "cat src/tool/lsp.rs && rg -n auth_status src/tool/lsp.rs"});
     let content = "src/tool/lsp.rs:42:let status = auth_status();\n";
 
     collect_bash_exposure(
-        &tool,
+        &input,
         content,
         Path::new("/repo"),
         &ctx,
@@ -1184,3 +1176,6 @@ async fn trace_file_bytes_limit_names_oversized_file_and_narrowing_hint() {
         "expected narrowing hint in error: {text}"
     );
 }
+
+#[path = "agentgrep_tests/part_02.rs"]
+mod part_02;

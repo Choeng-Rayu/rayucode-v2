@@ -25,6 +25,7 @@ mod tools;
 mod turn_execution;
 mod turn_loops;
 mod turn_ownership;
+mod turn_policy;
 pub(crate) use turn_ownership::{
     RuntimeMutationLease, TurnLease, TurnObserver, TurnPublicationPin,
 };
@@ -85,168 +86,7 @@ const STREAM_KEEPALIVE_PONG_ID: u64 = 0;
 mod cache_request;
 use cache_request::kv_cache_request_event;
 
-impl Agent {
-    /// Provider identity used for cache retention lookups. Generic OpenAI is
-    /// only refined when the credential mode is explicitly pinned.
-    fn kv_cache_provider_identity(&self) -> String {
-        let name = self.provider.name().to_string();
-        if !name.eq_ignore_ascii_case("openai") {
-            return name;
-        }
-        match self.provider.active_explicit_credential() {
-            Some(rayucode_provider_core::ResolvedCredential::ApiKey) => "openai-api".into(),
-            Some(rayucode_provider_core::ResolvedCredential::Oauth) => "openai-oauth".into(),
-            None => name,
-        }
-    }
-
-    /// OAuth account serving this request. Prompt caches are per account, so
-    /// a failover between accounts must be attributed, not reported as an
-    /// unexplained provider eviction.
-    fn kv_cache_account_identity(&self) -> Option<String> {
-        if self.provider.active_resolved_credential()
-            != Some(rayucode_provider_core::ResolvedCredential::Oauth)
-        {
-            return None;
-        }
-        // An unbound runtime authenticates with the globally active account.
-        self.provider.oauth_account_label().or_else(|| {
-            match rayucode_provider_core::parse_provider_hint(self.provider.name()) {
-                Some(rayucode_provider_core::ActiveProvider::Claude) => {
-                    crate::auth::claude::active_account_label()
-                }
-                Some(rayucode_provider_core::ActiveProvider::OpenAI) => {
-                    crate::auth::codex::active_account_label()
-                }
-                _ => None,
-            }
-        })
-    }
-
-    fn begin_kv_cache_monitor_request(&mut self, event: &ServerEvent, model: &str) {
-        let ServerEvent::KvCacheRequest {
-            system_static_hash,
-            tools_hash,
-            messages_hash,
-            message_hashes,
-            message_count,
-            tool_count,
-            ..
-        } = event
-        else {
-            return;
-        };
-        let provider = self.kv_cache_provider_identity();
-        let route = crate::kv_cache_monitor::RequestRoute {
-            cache_ttl_secs: crate::provider::cache_ttl_for_provider_model(&provider, Some(model)),
-            ttl_is_estimate: crate::provider::cache_ttl_is_estimate(&provider),
-            provider,
-            model: model.to_string(),
-            upstream_provider: self.last_upstream_provider.clone(),
-            account: self.kv_cache_account_identity(),
-        };
-        let signature = crate::kv_cache_monitor::RequestSignature {
-            system_static_hash: *system_static_hash,
-            tools_hash: *tools_hash,
-            tool_count: *tool_count,
-            messages_hash: *messages_hash,
-            message_hashes: message_hashes.clone(),
-            message_count: *message_count,
-        };
-        self.kv_cache_monitor.begin_request(route, signature);
-    }
-
-    /// Classify the completed request's usage. Returns the event to send when
-    /// the request missed the KV cache.
-    fn finish_kv_cache_monitor_request(
-        &mut self,
-        input: u64,
-        cache_read: Option<u64>,
-        cache_creation: Option<u64>,
-    ) -> Option<ServerEvent> {
-        let reusable = crate::compaction::reusable_cache_tokens_from_usage(
-            self.provider.name(),
-            input,
-            cache_read,
-            cache_creation,
-        );
-        let miss = self.kv_cache_monitor.finish_request(reusable, cache_read)?;
-        let expected_refresh = matches!(
-            miss.reason,
-            crate::kv_cache_monitor::MissReason::Compaction
-                | crate::kv_cache_monitor::MissReason::DailyRollover
-        );
-        let label = if expected_refresh {
-            "KV_CACHE_REFRESH"
-        } else {
-            "KV_CACHE_MISS"
-        };
-        let diagnostic = format!(
-            "{label} session={} reason={} harness_caused={} missed={} expected={} read={} documented={:?} detail={:?}",
-            self.session.id,
-            miss.reason.id(),
-            miss.reason.harness_caused(),
-            miss.missed_tokens,
-            miss.expected_tokens,
-            miss.read_tokens,
-            miss.documented_cause,
-            miss.detail,
-        );
-        if expected_refresh {
-            logging::info(&diagnostic);
-        } else {
-            logging::warn(&diagnostic);
-        }
-        Some(ServerEvent::KvCacheMiss {
-            reason: miss.reason.id().to_string(),
-            harness_caused: miss.reason.harness_caused(),
-            missed_tokens: miss.missed_tokens,
-            expected_tokens: miss.expected_tokens,
-            read_tokens: miss.read_tokens,
-            message: miss.message(),
-            documented_cause: miss.documented_cause,
-        })
-    }
-}
-
-fn log_agent_provider_stream_lifecycle(
-    level: logging::LogLevel,
-    agent: &Agent,
-    phase: &str,
-    api_start: Instant,
-    fields: Vec<(&str, String)>,
-) {
-    let mut owned = vec![
-        ("phase".to_string(), phase.to_string()),
-        ("provider".to_string(), agent.provider.name().to_string()),
-        ("model".to_string(), agent.provider.model()),
-        ("session_id".to_string(), agent.session.id.clone()),
-        (
-            "provider_session_id".to_string(),
-            agent
-                .provider_session_id
-                .clone()
-                .unwrap_or_else(|| "none".to_string()),
-        ),
-        (
-            "connection_type".to_string(),
-            agent
-                .last_connection_type
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string()),
-        ),
-        (
-            "elapsed_ms".to_string(),
-            api_start.elapsed().as_millis().to_string(),
-        ),
-    ];
-    owned.extend(
-        fields
-            .into_iter()
-            .map(|(key, value)| (key.to_string(), value)),
-    );
-    logging::event(level, "AGENT_PROVIDER_STREAM_LIFECYCLE", owned);
-}
+use cache_request::log_agent_provider_stream_lifecycle;
 
 /// Token usage from the last API request
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -278,6 +118,8 @@ pub struct Agent {
     _tool_policy_registration: crate::tool::SessionToolPolicyRegistration,
     /// MCP top-level definition exposure policy captured when the session starts.
     mcp_tools_mode: crate::config::McpToolsMode,
+    /// Whether specialized built-in tool schemas are deferred behind `tool_search`.
+    deferred_builtins: bool,
     /// Provider-specific session ID for conversation resume (e.g., Claude Code CLI session)
     provider_session_id: Option<String>,
     /// Last upstream provider (OpenRouter) observed for this session
@@ -432,6 +274,7 @@ impl Agent {
             .map(|skill| crate::prompt::SkillInfo {
                 name: skill.name.clone(),
                 description: skill.description.clone(),
+                is_project_local: skill.is_project_local,
             })
             .collect()
     }
@@ -488,6 +331,7 @@ impl Agent {
             disabled_tools,
             _tool_policy_registration: tool_policy_registration,
             mcp_tools_mode: tool_config.mcp_tools,
+            deferred_builtins: tool_config.deferred_builtins,
             provider_session_id: None,
             last_upstream_provider: None,
             last_connection_type: None,
@@ -530,6 +374,19 @@ impl Agent {
         };
         let t = Instant::now();
         agent.refresh_prompt_skills_snapshot();
+        if agent.memory_enabled
+            && crate::memory::local_auto_recall_enabled()
+            && let Some(ref wd) = agent.session.working_dir
+        {
+            crate::memory::warm_project_graph_async(wd);
+        }
+        if !agent.session.messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        }) {
+            crate::tool::exposure_store::mark_fresh_session(&agent.session.id);
+        }
         logging::info(&format!(
             "[TIMING] agent build_base: skills={skills_ms}ms, agents_md={agents_md_ms}ms, prompt_skills={}ms",
             t.elapsed().as_millis()
@@ -828,6 +685,61 @@ impl Agent {
         }
     }
 
+    pub(super) fn record_delivered_tool_exposure(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        output: &crate::tool::ToolOutput,
+        is_error: bool,
+    ) {
+        let working_dir = self
+            .session
+            .working_dir
+            .as_deref()
+            .map(std::path::Path::new);
+        let compaction_gen = self.compaction_generation();
+        if tool_name == "batch" {
+            if !is_error {
+                crate::tool::exposure_store::record_delivered_batch_exposures(
+                    &self.session.id,
+                    output,
+                    working_dir,
+                    self.session.messages.len(),
+                    compaction_gen,
+                );
+            }
+            crate::tool::nested_instructions::confirm_delivered_nested_instructions(
+                &self.session.id,
+                output,
+                is_error,
+                compaction_gen,
+            );
+            return;
+        }
+        crate::tool::exposure_store::record_delivered_tool_output(
+            &self.session.id,
+            tool_name,
+            input,
+            &output.output,
+            is_error,
+            working_dir,
+            self.session.messages.len(),
+            compaction_gen,
+        );
+        if tool_name == "read" {
+            crate::tool::nested_instructions::confirm_delivered_nested_instructions(
+                &self.session.id,
+                output,
+                is_error,
+                compaction_gen,
+            );
+        }
+    }
+
+    pub(super) fn release_in_flight_nested_instructions(&self) {
+        crate::tool::exposure_store::release_in_flight_nested_instructions(&self.session.id);
+    }
+
     fn reset_runtime_state_for_session_change(&mut self) {
         self.active_skill = None;
         self.auto_activated_skills.clear();
@@ -838,6 +750,15 @@ impl Agent {
         self.last_status_detail = None;
         self.pending_alerts.clear();
         self.reset_tool_output_tracking();
+        if self.session.messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        }) {
+            crate::tool::exposure_store::reset_for_rewind(&self.session.id);
+        } else {
+            crate::tool::exposure_store::mark_fresh_session(&self.session.id);
+        }
         if let Ok(mut queue) = self.soft_interrupt_queue.lock() {
             queue.clear();
         }
@@ -966,6 +887,11 @@ impl Agent {
         self.locked_mcp_revision = None;
         self.provider_session_id = None;
         self.session.provider_session_id = None;
+        crate::tool::exposure_store::advance_compaction(
+            &self.session.id,
+            compacted_count,
+            self.compaction_generation(),
+        );
         self.session.save()?;
         crate::runtime_memory_log::emit_event(
             crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
@@ -1037,10 +963,17 @@ impl Agent {
                 crate::util::truncate_str(&body, MAX_REINJECT_CHARS)
             );
         }
+        let mut text = format!("<system-reminder>\n{body}\n</system-reminder>");
+        if let Some(readme) =
+            working_dir.and_then(crate::project_map::render_session_untrusted_readme)
+        {
+            text.push_str("\n\n");
+            text.push_str(&readme);
+        }
         let msg = Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
-                text: format!("<system-reminder>\n{body}\n</system-reminder>"),
+                text,
                 cache_control: None,
             }],
             timestamp: None,
@@ -1460,6 +1393,12 @@ impl Agent {
             self.sync_session_tool_policy();
             self.unlock_tools();
             self.session.refresh_initial_session_context_message();
+            if self.memory_enabled
+                && crate::memory::local_auto_recall_enabled()
+                && let Some(ref wd) = self.session.working_dir
+            {
+                crate::memory::warm_project_graph_async(wd);
+            }
         }
     }
 

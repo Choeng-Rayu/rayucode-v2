@@ -3,61 +3,8 @@ mod system_reminder;
 use super::*;
 use crate::message::ToolDefinition;
 
-/// Keep raw JSON separate for every in-flight call. Unkeyed providers address
-/// the most recently started call, preserving the legacy sequential behavior.
-#[derive(Default)]
-struct PendingStreamingTools {
-    calls: Vec<(ToolCall, String)>,
-}
-
-impl PendingStreamingTools {
-    fn start(&mut self, tool: ToolCall) {
-        self.calls.push((tool, String::new()));
-    }
-
-    fn input(&mut self, id: Option<&str>, delta: &str) {
-        let call = match id {
-            Some(id) => self.calls.iter_mut().find(|(tool, _)| tool.id == id),
-            None => self.calls.last_mut(),
-        };
-        if let Some((_, input)) = call {
-            input.push_str(delta);
-        }
-    }
-
-    fn finish(&mut self, id: Option<&str>) -> Option<ToolCall> {
-        let index = match id {
-            Some(id) => self.calls.iter().position(|(tool, _)| tool.id == id)?,
-            None => self.calls.len().checked_sub(1)?,
-        };
-        let (mut tool, input) = self.calls.remove(index);
-        tool.input = ToolCall::parse_streamed_input_to_object(&input);
-        tool.refresh_intent_from_input();
-        Some(tool)
-    }
-
-    fn signature(&mut self, id: &str, signature: &str) {
-        if let Some((tool, _)) = self.calls.iter_mut().find(|(tool, _)| tool.id == id) {
-            tool.thought_signature = Some(signature.to_owned());
-        }
-    }
-
-    fn drain(&mut self) -> impl Iterator<Item = ToolCall> + '_ {
-        self.calls.drain(..).map(|(mut tool, input)| {
-            tool.input = ToolCall::parse_streamed_input_to_object(&input);
-            tool.refresh_intent_from_input();
-            tool
-        })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.calls.is_empty()
-    }
-
-    fn clear(&mut self) {
-        self.calls.clear();
-    }
-}
+mod pending_tools;
+use pending_tools::PendingStreamingTools;
 
 impl App {
     fn apply_local_gate_event(&mut self, event: crate::protocol::ServerEvent) -> bool {
@@ -208,8 +155,8 @@ impl App {
                 self.permission_mode,
                 &mut tools,
             );
-            // Non-blocking memory: uses pending result from last turn, spawns check for next turn
-            let memory_pending = self.build_memory_prompt_nonblocking(&provider_messages);
+            // Bounded non-blocking turn-1 local project BM25 memory recall + extraction hook
+            let memory_pending = self.build_memory_prompt_for_turn(&provider_messages).await;
             // Use split prompt for better caching - static content cached, dynamic not.
             // Memory rides as an ephemeral tail message, never in the system
             // prompt, so recalled memories cannot invalidate the cached history.
@@ -978,7 +925,11 @@ impl App {
                                             break;
                                         }
                                     }
-                                    StreamEvent::Error { message, .. } => {
+                                    StreamEvent::Error {
+                                        message,
+                                        retry_after_secs,
+                                        notice,
+                                    } => {
                                         let no_partial_output = text_content.is_empty()
                                             && tool_calls.is_empty()
                                             && pending_tools.is_empty()
@@ -1002,7 +953,14 @@ impl App {
                                             ));
                                             continue 'turn_loop;
                                         }
-                                        return Err(anyhow::anyhow!("Stream error: {}", message));
+                                        return Err(
+                                            crate::agent::StreamError::with_notice(
+                                                message,
+                                                retry_after_secs,
+                                                notice,
+                                            )
+                                            .into(),
+                                        );
                                     }
                                     StreamEvent::ThinkingStart => {
                                         let start = Instant::now();

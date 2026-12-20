@@ -61,10 +61,10 @@ pub use rayucode_provider_core::cli_provider_arg_for_session_key;
 pub use rayucode_provider_core::{
     ALL_CLAUDE_MODELS, ALL_OPENAI_MODELS, CHATGPT_WEB_MODEL, CHEAPNESS_REFERENCE_INPUT_TOKENS,
     CHEAPNESS_REFERENCE_OUTPUT_TOKENS, CredentialMode, DEFAULT_CONTEXT_LIMIT, EventStream,
-    ModelCapabilities, ModelCatalogRefreshSummary, ModelRoute, ModelRouteApiMethod,
-    NativeCompactionResult, NativeToolResult, NativeToolResultSender, PremiumMode, Provider,
-    RAYU_USER_AGENT, RouteBillingKind, RouteCheapnessEstimate, RouteCostConfidence,
-    RouteCostSource, RouteSelection, RuntimeKey, dedupe_model_routes,
+    HostedDefaultSubagentModel, ModelCapabilities, ModelCatalogRefreshSummary, ModelRoute,
+    ModelRouteApiMethod, NativeCompactionResult, NativeToolResult, NativeToolResultSender,
+    PremiumMode, Provider, RAYU_USER_AGENT, RouteBillingKind, RouteCheapnessEstimate,
+    RouteCostConfidence, RouteCostSource, RouteSelection, RuntimeKey, dedupe_model_routes,
     explicit_model_provider_prefix, fresh_transport_client, grok_build_model_spec,
     inferred_reasoning_efforts, model_name_for_provider, normalize_copilot_model_name,
     oauth_account_label, provider_from_model_key, shared_http_client,
@@ -448,6 +448,14 @@ impl MultiProvider {
             .client_product
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_rayu_provider_for_tests(&self, provider: Arc<dyn Provider>) {
+        let registry = ProviderRegistry::new(self);
+        registry.install_compatible_profile(RAYU_PROFILE_ID, provider);
+        registry.set_active_compatible_profile(RAYU_PROFILE_ID);
+        self.set_active_provider(ActiveProvider::OpenRouter);
     }
 
     pub(super) fn resolved_client_product(&self) -> rayucode_core::product::Product {
@@ -1894,6 +1902,12 @@ impl Provider for MultiProvider {
         if crate::rayu::has_credentials_for(product) {
             if let Some(existing) = registry.compatible_profile(RAYU_PROFILE_ID) {
                 existing.set_client_product(product);
+                if !crate::rayu::other_providers_enabled()
+                    || !self.provider_is_configured(self.active_provider())
+                {
+                    registry.set_active_compatible_profile(RAYU_PROFILE_ID);
+                    self.set_active_provider(ActiveProvider::OpenRouter);
+                }
             } else if let Some(rayu) =
                 external::instantiate_expected_external_provider(external::RAYU_RUNTIME)
             {
@@ -2624,6 +2638,23 @@ impl Provider for MultiProvider {
         )
     }
 
+    fn hosted_default_subagent_model(&self) -> rayucode_provider_core::HostedDefaultSubagentModel {
+        ProviderRegistry::new(self)
+            .compatible_profile(RAYU_PROFILE_ID)
+            .map(|rayu| rayu.hosted_default_subagent_model())
+            .unwrap_or(rayucode_provider_core::HostedDefaultSubagentModel::NotApplicable)
+    }
+
+    fn hosted_default_subagent_model_for(
+        &self,
+        product: rayucode_core::product::Product,
+    ) -> rayucode_provider_core::HostedDefaultSubagentModel {
+        ProviderRegistry::new(self)
+            .compatible_profile(RAYU_PROFILE_ID)
+            .map(|rayu| rayu.hosted_default_subagent_model_for(product))
+            .unwrap_or(rayucode_provider_core::HostedDefaultSubagentModel::NotApplicable)
+    }
+
     fn model_routes(&self) -> Vec<ModelRoute> {
         self.fresh_routes_memo_entry().routes.clone()
     }
@@ -2666,7 +2697,7 @@ impl Provider for MultiProvider {
     }
 
     fn turn_readiness_error(&self) -> Option<String> {
-        if crate::rayu::auth_gate_active() {
+        if crate::rayu::auth_gate_active_for(self.resolved_client_product()) {
             return Some(crate::rayu::auth_gate_error_message().to_string());
         }
         if self.has_any_initialized_provider() {
@@ -2677,6 +2708,8 @@ impl Provider for MultiProvider {
         }
         if self.has_any_initialized_provider() {
             None
+        } else if !crate::rayu::other_providers_enabled() {
+            Some(crate::rayu::auth_gate_error_message().to_string())
         } else {
             Some(
                 "No configured AI provider is ready. Sign in or configure a provider API key before sending messages."
@@ -2691,6 +2724,9 @@ impl Provider for MultiProvider {
         }
         if let Some(openai) = self.openai_provider() {
             openai.invalidate_credentials().await;
+        }
+        if let Some(rayu) = ProviderRegistry::new(self).compatible_profile(RAYU_PROFILE_ID) {
+            rayu.invalidate_credentials().await;
         }
     }
 
@@ -3399,72 +3435,4 @@ pub fn cache_ttl_for_provider_model(provider: &str, model: Option<&str>) -> Opti
 mod tests;
 
 #[cfg(test)]
-mod bedrock_placeholder_default_tests {
-    use super::*;
-
-    fn route(model: &str, available: bool) -> ModelRoute {
-        ModelRoute {
-            model: model.to_string(),
-            provider: "AWS Bedrock".to_string(),
-            api_method: "bedrock".to_string(),
-            available,
-            presentation: None,
-            detail: String::new(),
-            usage: None,
-            cheapness: None,
-            access: None,
-        }
-    }
-
-    #[test]
-    fn bedrock_placeholder_promotes_to_newest_usable_claude() {
-        let routes = vec![
-            route(bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL, true),
-            route("anthropic.claude-sonnet-4-20250514-v1:0", true),
-            route("us.anthropic.claude-opus-6-v1", true),
-            route("amazon.nova-pro-v1:0", true),
-        ];
-        assert_eq!(
-            bedrock_promoted_default(bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL, &routes)
-                .as_deref(),
-            Some("us.anthropic.claude-opus-6-v1")
-        );
-    }
-
-    #[test]
-    fn bedrock_placeholder_skips_unusable_routes() {
-        // A newer Opus that needs a missing inference profile is unavailable
-        // and must not become the default.
-        let routes = vec![
-            route("anthropic.claude-opus-5-20260101-v1:0", false),
-            route("anthropic.claude-sonnet-4-20250514-v1:0", true),
-        ];
-        assert_eq!(
-            bedrock_promoted_default(bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL, &routes)
-                .as_deref(),
-            Some("anthropic.claude-sonnet-4-20250514-v1:0")
-        );
-    }
-
-    /// AWS Bedrock is disconnected in the Rayu-only build: `new_bedrock_provider`
-    /// keeps the stub placeholder, exposes no catalog, and reports no credentials.
-    #[test]
-    fn new_bedrock_provider_is_disconnected_stub() {
-        let fresh = new_bedrock_provider();
-        assert_eq!(
-            fresh.model(),
-            bedrock::BedrockProvider::PLACEHOLDER_DEFAULT_MODEL
-        );
-        assert!(!fresh.has_catalog());
-        assert!(!bedrock::BedrockProvider::has_credentials());
-    }
-
-    #[test]
-    fn bedrock_explicit_model_is_never_replaced() {
-        let routes = vec![route("us.anthropic.claude-opus-6-v1", true)];
-        assert_eq!(
-            bedrock_promoted_default("anthropic.claude-sonnet-4-20250514-v1:0", &routes),
-            None
-        );
-    }
-}
+mod bedrock_placeholder_default_tests;

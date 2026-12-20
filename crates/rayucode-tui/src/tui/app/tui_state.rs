@@ -735,9 +735,7 @@ impl crate::tui::TuiState for App {
     }
 
     fn question_active(&self) -> bool {
-        self.permission_dialog.is_some()
-            || self.question_dialog.is_some()
-            || self.model_access_dialog.is_some()
+        self.has_bottom_panel_dialog()
     }
 
     fn permission_prompt_active(&self) -> bool {
@@ -884,17 +882,13 @@ impl crate::tui::TuiState for App {
     }
 
     fn login_input_hint(&self) -> Option<&'static str> {
-        match self.pending_login.as_ref()? {
-            PendingLogin::Exchanging { .. } => {
-                Some("Login only: exchanging credentials · not sent to AI · please wait")
-            }
-            PendingLogin::OpenAiAccount { .. }
-            | PendingLogin::Gemini { .. }
-            | PendingLogin::Antigravity { .. } => {
-                Some("Login only: paste callback URL · not sent to AI · /cancel")
-            }
-            _ => Some("Login only: authentication input · not sent to AI · /cancel"),
-        }
+        self.pending_login
+            .as_ref()
+            .map(super::auth::pending_login_input_hint)
+    }
+
+    fn mask_composer_input(&self) -> bool {
+        super::auth::pending_login_masks_composer(self.pending_login.as_ref())
     }
 
     fn input(&self) -> &str {
@@ -1341,6 +1335,10 @@ impl crate::tui::TuiState for App {
 
     fn remote_startup_phase_active(&self) -> bool {
         self.remote_startup_phase.is_some()
+    }
+
+    fn telegram_pairing_active(&self) -> bool {
+        self.telegram_pairing.is_some() || self.pending_telegram.is_some()
     }
 
     fn dictation_key_label(&self) -> Option<String> {
@@ -2372,12 +2370,6 @@ impl crate::tui::TuiState for App {
 
     fn login_picker_overlay(&self) -> Option<&RefCell<crate::tui::login_picker::LoginPicker>> {
         self.login_picker_overlay.as_ref()
-    }
-
-    fn account_picker_overlay(
-        &self,
-    ) -> Option<&RefCell<crate::tui::account_picker::AccountPicker>> {
-        self.account_picker_overlay.as_ref()
     }
 
     fn usage_overlay(&self) -> Option<&RefCell<crate::tui::usage_overlay::UsageOverlay>> {

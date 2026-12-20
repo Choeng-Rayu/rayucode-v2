@@ -1,5 +1,6 @@
 #[path = "model_context_commands.rs"]
 mod model_commands;
+mod turn_notice;
 pub(super) use model_commands::*;
 
 use super::*;
@@ -1423,88 +1424,6 @@ impl App {
         self.set_status_notice("Prompt restored to input after error");
     }
 
-    pub(super) fn handle_turn_error(&mut self, error: impl Into<String>) {
-        let error = error.into();
-        self.refresh_openai_usage_after_quota_error(&error);
-        self.last_stream_error = Some(error.clone());
-
-        if let Some(prompt) = crate::provider::parse_failover_prompt_message(&error) {
-            self.handle_provider_failover_prompt(prompt);
-            self.restore_failed_input_to_box();
-            return;
-        }
-        self.restore_failed_input_to_box();
-
-        let visible_error = Self::compact_provider_failure(&error);
-        if self.maybe_open_model_access_dialog_from_error(&error) {
-            self.push_display_message(DisplayMessage::error(visible_error));
-            self.set_status_notice("Model access action required");
-            return;
-        }
-        if is_request_payload_too_large_error(&error) {
-            // 413 is a request body-size rejection driven by inline images.
-            // Strip oversized images now so a manual resubmit (or auto-poke
-            // retry) goes through, and keep auto-poke alive.
-            let stripped = self
-                .session
-                .strip_oversized_images_adaptively(crate::compaction::PAYLOAD_IMAGE_CHAR_BUDGET);
-            if stripped > 0 {
-                self.messages.clear();
-                self.reseed_compaction_from_provider_messages();
-                self.push_display_message(DisplayMessage::error(format!(
-                    "Error: {} Dropped {} oversized image(s); you can retry.",
-                    visible_error, stripped
-                )));
-            } else {
-                self.push_display_message(DisplayMessage::error(format!(
-                    "Error: {} Request body was too large but no inline images could be dropped. Run /fix to try manual recovery.",
-                    visible_error
-                )));
-                super::commands::stop_auto_poke_for_non_retryable_error(self, &error);
-                self.stop_overnight_auto_poke_for_non_retryable_error(&error);
-            }
-            return;
-        }
-
-        if is_context_limit_error(&error) {
-            let recovery = self.auto_recover_context_limit();
-            let should_stop_auto_poke = recovery.is_none();
-            let hint = match recovery {
-                Some(msg) => format!(" {}", msg),
-                None => " Context limit exceeded but auto-recovery failed. Run /fix to try manual recovery.".to_string(),
-            };
-            self.push_display_message(DisplayMessage::error(format!(
-                "Error: {}{}",
-                visible_error, hint
-            )));
-            if should_stop_auto_poke {
-                super::commands::stop_auto_poke_for_non_retryable_error(self, &error);
-                self.stop_overnight_auto_poke_for_non_retryable_error(&error);
-            }
-        } else {
-            // Offer a one-keypress switch to the next best model/auth-method
-            // (e.g. broken API key -> working OAuth login) before giving up. The
-            // offer is informational; auto-poke still stops so an unattended loop
-            // does not silently keep retrying a path that needs a human decision.
-            let offered = self.offer_fallback_after_error(&error);
-            if offered && self.pending_provider_failover.is_some() {
-                // The countdown notice already includes the compact cause.
-            } else if offered || crate::rayu::is_self_contained_rayu_guidance(&error) {
-                self.push_display_message(DisplayMessage::error(format!(
-                    "Error: {}",
-                    visible_error
-                )));
-            } else {
-                self.push_display_message(DisplayMessage::error(format!(
-                    "Error: {} Run /fix to attempt recovery.",
-                    visible_error
-                )));
-            }
-            super::commands::stop_auto_poke_for_non_retryable_error(self, &error);
-            self.stop_overnight_auto_poke_for_non_retryable_error(&error);
-        }
-    }
-
     pub(super) fn auto_recover_context_limit(&mut self) -> Option<String> {
         if self.is_remote || !self.provider.supports_compaction() {
             return None;
@@ -1935,7 +1854,7 @@ impl App {
                 Some(filter) => format!(
                     "*none\tno match\n- No connected provider matches \"{filter}\".\n- Run `/usage` to see every connected provider."
                 ),
-                None if !crate::rayu::other_providers_enabled() => "*none\tnot connected\n- Rayu is not connected yet.\n- Run `/login rayu` or `/login rayu-api`, then `/usage` again.".to_string(),
+                None if !crate::rayu::other_providers_enabled() => "*none\tnot connected\n- Rayu is not connected yet.\n- Run `/logout` to sign in to Rayu, then `/usage` again.".to_string(),
                 None => "*none\tnot connected\n- No providers are connected yet.\n- Run `/login claude` or `/login openai`, then `/usage` again.".to_string(),
             };
             return vec![(title, content)];

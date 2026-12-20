@@ -3,8 +3,31 @@
 
 use super::*;
 use rayucode_tui_messages::{PreparedFileLink, PreparedToolToggle};
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+
+pub(super) fn empty_prepared_messages() -> PreparedMessages {
+    PreparedMessages {
+        wrapped_lines: Vec::new(),
+        wrapped_plain_lines: Arc::new(Vec::new()),
+        wrapped_copy_offsets: Arc::new(Vec::new()),
+        raw_plain_lines: Arc::new(Vec::new()),
+        wrapped_line_map: Arc::new(Vec::new()),
+        wrapped_user_indices: Vec::new(),
+        wrapped_user_prompt_starts: Vec::new(),
+        wrapped_user_prompt_ends: Vec::new(),
+        user_prompt_texts: Vec::new(),
+        image_regions: Vec::new(),
+        edit_tool_ranges: Vec::new(),
+        copy_targets: Vec::new(),
+        file_links: Vec::new(),
+        tool_toggles: Vec::new(),
+        message_boundaries: Vec::new(),
+        mermaid_pending_epoch: None,
+    }
+}
 
 pub(super) fn resolve_working_dir(app: &dyn TuiState) -> Option<PathBuf> {
     app.working_dir()
@@ -18,6 +41,36 @@ pub(super) fn resolve_working_dir(app: &dyn TuiState) -> Option<PathBuf> {
         })
 }
 
+/// Linkify an unwrapped assistant message range in-place BEFORE line wrapping so
+/// long file paths that split across multiple visual rows keep their styling and
+/// remain clickable on every wrapped segment.
+pub(super) fn linkify_assistant_range_into(
+    lines: &mut [Line<'static>],
+    start_line: usize,
+    working_dir: Option<&Path>,
+    messages: &[DisplayMessage],
+    session_paths_cache: &OnceCell<Vec<String>>,
+    out_links: &mut Vec<PreparedFileLink>,
+) {
+    let Some(dir) = working_dir else {
+        return;
+    };
+    if start_line >= lines.len() {
+        return;
+    }
+    let session_paths = session_paths_cache
+        .get_or_init(|| crate::tui::ui_file_links::collect_session_file_paths(messages));
+    let found = crate::tui::ui_file_links::linkify_rendered_lines_with_context(
+        &mut lines[start_line..],
+        dir,
+        session_paths,
+    );
+    out_links.extend(found.into_iter().map(|mut link| {
+        link.abs_line += start_line;
+        link
+    }));
+}
+
 pub(super) fn remap_wrapped_links_and_toggles(
     raw_file_links: &[PreparedFileLink],
     raw_tool_toggles: &[PreparedToolToggle],
@@ -26,19 +79,32 @@ pub(super) fn remap_wrapped_links_and_toggles(
     assistant_line_ranges: &[Range<usize>],
     working_dir: Option<&Path>,
 ) -> (Vec<PreparedFileLink>, Vec<PreparedToolToggle>) {
-    let mut file_links: Vec<PreparedFileLink> = raw_file_links
-        .iter()
-        .filter_map(|link| {
-            let abs_line = raw_to_wrapped.get(link.abs_line).copied()?;
-            Some(PreparedFileLink {
-                abs_line,
-                col_start: link.col_start,
-                col_width: link.col_width,
-                path: link.path.clone(),
-                line_number: link.line_number,
-            })
-        })
-        .collect();
+    let mut by_raw_line: BTreeMap<usize, Vec<PreparedFileLink>> = BTreeMap::new();
+    for link in raw_file_links {
+        by_raw_line
+            .entry(link.abs_line)
+            .or_default()
+            .push(link.clone());
+    }
+
+    let mut file_links: Vec<PreparedFileLink> = Vec::with_capacity(raw_file_links.len());
+    for (orig_line, links_on_line) in by_raw_line {
+        let Some(&w_start) = raw_to_wrapped.get(orig_line) else {
+            continue;
+        };
+        let w_end = raw_to_wrapped
+            .get(orig_line + 1)
+            .copied()
+            .unwrap_or(wrapped_lines.len())
+            .min(wrapped_lines.len());
+        if w_start < w_end {
+            file_links.extend(crate::tui::ui_file_links::remap_wrapped_links_for_line(
+                &links_on_line,
+                &wrapped_lines[w_start..w_end],
+                w_start,
+            ));
+        }
+    }
 
     let tool_toggles: Vec<PreparedToolToggle> = raw_tool_toggles
         .iter()
@@ -203,12 +269,34 @@ pub(super) fn prepare_streaming_cached(
         lines.push(align_if_unset(line, align));
     }
 
-    let mut prepared = wrap_lines(lines, &[], &[], &[], width);
-    if let Some(dir) = resolve_working_dir(app) {
-        let links =
-            crate::tui::ui_file_links::linkify_rendered_lines(&mut prepared.wrapped_lines, &dir);
-        prepared.file_links = links;
-    }
+    let raw_links = if let Some(dir) = resolve_working_dir(app) {
+        let session_paths =
+            crate::tui::ui_file_links::collect_session_file_paths(app.display_messages());
+        crate::tui::ui_file_links::linkify_rendered_lines_with_context(
+            &mut lines,
+            &dir,
+            &session_paths,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let mut prepared = wrap_lines_with_map(
+        lines,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        width,
+        &[],
+        &[],
+        &raw_links,
+        &[],
+        &[],
+        None,
+        &[],
+    );
     stamp_mermaid_pending(&mut prepared, mermaid_epoch_before);
     prepared
 }

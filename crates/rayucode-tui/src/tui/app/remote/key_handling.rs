@@ -23,10 +23,11 @@ fn ssh_runtime_command(input: &str) -> Option<(&'static str, Vec<String>)> {
         "/fix" => "fix",
         "/skills" => "skills",
         "/refresh-model-list" => "refresh_model_list",
+        "/init" => "init",
         "/context" => "context",
         "/info" => "info",
         "/cache" => "cache",
-        "/agents" => "agents",
+        "/agent" | "/agents" => "agents",
         "/subagent-model" => "subagent_model",
         "/autoreview" => "autoreview",
         "/autojudge" => "autojudge",
@@ -69,6 +70,18 @@ mod ssh_runtime_routing_tests {
             ),
             ("/wrapped status", "productivity", vec!["status"]),
             ("/goals", "initiatives", vec![]),
+            ("/agent", "agents", vec![]),
+            (
+                "/agent global swarm default",
+                "agents",
+                vec!["global", "swarm", "default"],
+            ),
+            ("/agents profile list", "agents", vec!["profile", "list"]),
+            (
+                "/subagent-model global default",
+                "subagent_model",
+                vec!["global", "default"],
+            ),
             ("/model-status", "provider_test_coverage", vec![]),
             ("/z", "premium", vec!["normal"]),
             ("/zz", "premium", vec!["toggle-one"]),
@@ -221,42 +234,6 @@ async fn apply_remote_effort_direction(
     Ok(())
 }
 
-impl App {
-    pub(super) async fn handle_account_picker_command_remote(
-        &mut self,
-        remote: &mut RemoteConnection,
-        command: crate::tui::account_picker::AccountPickerCommand,
-    ) -> Result<()> {
-        match command {
-            crate::tui::account_picker::AccountPickerCommand::OpenAccountCenter {
-                provider_filter,
-            } => self.open_account_center(provider_filter.as_deref()),
-            crate::tui::account_picker::AccountPickerCommand::OpenAddReplaceFlow {
-                provider_filter,
-            } => self.open_account_add_replace_flow(provider_filter.as_deref()),
-            crate::tui::account_picker::AccountPickerCommand::SubmitInput(input) => {
-                crate::tui::app::auth::handle_account_command_remote(self, &input, remote).await?;
-            }
-            crate::tui::account_picker::AccountPickerCommand::PromptValue {
-                prompt,
-                command_prefix,
-                empty_value,
-                status_notice,
-            } => self.prompt_account_value(prompt, command_prefix, empty_value, status_notice),
-            crate::tui::account_picker::AccountPickerCommand::PromptNew { provider } => {
-                self.prompt_new_account_label(provider)
-            }
-            other => {
-                if let Some(command) = crate::tui::app::auth::account_command_from_picker(&other) {
-                    crate::tui::app::auth::execute_account_command_remote(self, command, remote)
-                        .await?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 pub(in crate::tui::app) async fn handle_remote_key(
     app: &mut App,
     code: KeyCode,
@@ -278,6 +255,10 @@ pub(in crate::tui::app) async fn submit_remote_enter_input(
     remote: &mut RemoteConnection,
 ) -> Result<()> {
     if app.activate_picker_from_preview() {
+        return Ok(());
+    }
+    if app.pending_login.is_some() && app.input.is_empty() {
+        app.submit_input();
         return Ok(());
     }
     if !app.input.is_empty() {
@@ -305,6 +286,13 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
         let trimmed = prepared.expanded.trim();
+
+        if app.pending_login.is_some() {
+            app.input = trimmed.to_string();
+            app.cursor_pos = app.input.len();
+            app.submit_input();
+            return Ok(());
+        }
 
         if app_mod::auth::handle_ssh_usage_command_remote(app, trimmed, remote).await? {
             return Ok(());
@@ -558,61 +546,30 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
 
-        if trimmed.starts_with("/subagent-model") {
-            let rest = trimmed
-                .strip_prefix("/subagent-model")
-                .unwrap_or_default()
-                .trim();
-            if rest.is_empty() || matches!(rest, "show" | "status") {
-                let current_model = app
-                    .remote_provider_model
-                    .clone()
-                    .unwrap_or_else(|| app.provider.model());
-                let summary = match app.session.subagent_model.as_deref() {
-                    Some(model) => format!("fixed {}", model),
-                    None => format!("inherit current ({})", current_model),
-                };
-                app.push_display_message(DisplayMessage::system(format!(
-                            "Subagent model for this session: {}\n\nUse /subagent-model <name> to pin a model, or /subagent-model inherit to use the current model.",
-                            summary
-                        )));
+        if let Some(rest) = trimmed
+            .strip_prefix("/subagent-model")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let rest = rest.trim();
+            let (global, tail) = match rest.split_once(char::is_whitespace) {
+                Some((scope, tail)) if scope.eq_ignore_ascii_case("global") => (true, tail.trim()),
+                _ if rest.eq_ignore_ascii_case("global") => (true, ""),
+                _ => (false, rest),
+            };
+            if tail.is_empty() {
+                app.agent_models_global_scope = global;
+                app.open_agent_model_picker(crate::tui::AgentModelTarget::Swarm);
                 return Ok(());
             }
-            if matches!(rest, "inherit" | "reset" | "clear") {
-                if app.is_processing {
-                    app.push_display_message(DisplayMessage::error(
-                        "Cannot change subagent model while a turn is processing. Wait for the turn to finish or press Esc.".to_string(),
-                    ));
-                    app.set_status_notice("Turn in progress");
-                    return Ok(());
-                }
-                let current_model = app
-                    .remote_provider_model
-                    .clone()
-                    .unwrap_or_else(|| app.provider.model());
-                remote.set_subagent_model(None).await?;
-                app.session.subagent_model = None;
-                app.push_display_message(DisplayMessage::system(format!(
-                    "Subagent model reset to inherit the current model ({}).",
-                    current_model
-                )));
-                app.set_status_notice("Subagent model: inherit");
-                return Ok(());
-            }
-            if app.is_processing {
-                app.push_display_message(DisplayMessage::error(
-                    "Cannot change subagent model while a turn is processing. Wait for the turn to finish or press Esc.".to_string(),
-                ));
-                app.set_status_notice("Turn in progress");
-                return Ok(());
-            }
-            remote.set_subagent_model(Some(rest.to_string())).await?;
-            app.session.subagent_model = Some(rest.to_string());
-            app.push_display_message(DisplayMessage::system(format!(
-                "Subagent model pinned to {} for this session.",
-                rest
-            )));
-            app.set_status_notice(format!("Subagent model → {}", rest));
+            let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+            remote.runtime_command("subagent_model", args).await?;
+            app.set_status_notice(
+                if tail.eq_ignore_ascii_case("show") || tail.eq_ignore_ascii_case("status") {
+                    "Inspecting subagent model…"
+                } else {
+                    "Updating subagent model…"
+                },
+            );
             return Ok(());
         }
 
@@ -857,7 +814,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
 
-        if crate::tui::app::auth::handle_account_command_remote(app, trimmed, remote).await? {
+        if crate::tui::app::auth::handle_ssh_auth_doctor_remote(trimmed, remote).await? {
             return Ok(());
         }
 
@@ -1324,6 +1281,22 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
 
+        if app_mod::auth::handle_removed_account_command(app, trimmed) {
+            return Ok(());
+        }
+
+        if app_mod::auth::is_rayu_logout_reauth_command(trimmed) {
+            if app.is_processing
+                && let Err(err) = remote.cancel_with_reason("logout").await
+            {
+                crate::logging::warn(&format!(
+                    "Could not cancel active remote turn before /logout: {err}"
+                ));
+            }
+            app.trigger_rayu_logout_reauth();
+            return Ok(());
+        }
+
         if app_mod::commands::handle_goals_command(app, trimmed) {
             return Ok(());
         }
@@ -1641,13 +1614,6 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
                 return Ok(());
             };
             remote.set_compaction_mode(mode).await?;
-            return Ok(());
-        }
-
-        if app.pending_login.is_some() {
-            app.input = trimmed.to_string();
-            app.cursor_pos = app.input.len();
-            app.submit_input();
             return Ok(());
         }
 

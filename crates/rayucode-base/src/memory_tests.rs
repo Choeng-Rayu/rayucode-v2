@@ -1064,3 +1064,6 @@ fn jev_recall_prefilter_leaves_small_stores_untouched() {
         10
     );
 }
+
+#[path = "memory_tests/part_02.rs"]
+mod part_02;

@@ -97,6 +97,7 @@ fn classify_exact(name: &str) -> Option<ToolPermissionClass> {
         // in Ask mode and hide read-only batches in Plan/Orchestrator.
         | "batch"
         | "codemode"
+        | "tool_search"
         // Manages the agent's own background tasks; spawning them still
         // requires the gated `bash` tool.
         | "bg" => Some(ToolPermissionClass::Coordinate),
@@ -125,6 +126,12 @@ fn is_plan_blocked_delegation_tool(name: &str) -> bool {
         || matches!(resolved, "swarm" | "communicate" | "subagent" | "task")
 }
 
+fn is_orchestrator_allowed_bash_tool(name: &str) -> bool {
+    let unqualified = name.strip_prefix("functions.").unwrap_or(name);
+    let resolved = super::Registry::resolve_tool_name(unqualified);
+    matches!(resolved, "bash" | "shell" | "run_command")
+}
+
 /// Whether `name` should be hidden from the model's tool definitions under `mode`.
 pub(crate) fn is_tool_hidden_for_mode(mode: PermissionMode, name: &str) -> bool {
     match mode {
@@ -134,10 +141,12 @@ pub(crate) fn is_tool_hidden_for_mode(mode: PermissionMode, name: &str) -> bool 
                 ToolPermissionClass::Edit | ToolPermissionClass::Command
             ) || is_plan_blocked_delegation_tool(name)
         }
-        PermissionMode::Orchestrator => matches!(
-            classify_tool(name),
-            ToolPermissionClass::Edit | ToolPermissionClass::Command
-        ),
+        PermissionMode::Orchestrator => {
+            matches!(
+                classify_tool(name),
+                ToolPermissionClass::Edit | ToolPermissionClass::Command
+            ) && !is_orchestrator_allowed_bash_tool(name)
+        }
         PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::FullManage => false,
     }
 }
@@ -289,13 +298,15 @@ pub(crate) fn apply_mode_change(
 }
 
 const ORCHESTRATOR_SWARM_TOOL_OVERRIDE: &str = "\
-Orchestrator Mode is active: you are strictly a Swarm Orchestrator and direct file edit and \
-shell/command tools are disabled on this session. You MUST use this `swarm` tool \
-(`action: \"spawn\"`, with a clear `label` and self-contained brief) to delegate ALL actionable \
-work — workspace edits, file creation/deletion, shell commands, builds, tests, git operations, \
-active skill execution, debugging, refactoring, and multi-file investigations — to swarm workers \
-(which run with Full Manage access). Ignore any inline-edit, single-file-shortcut, or \
-avoid-verifiers guidance below while Orchestrator Mode is active.\n\n";
+Orchestrator Mode is active: you are a Swarm Orchestrator and direct file-edit tools are \
+disabled on this session (while `bash` remains enabled on the main agent for direct shell \
+commands, inspections, and verification). You MUST use this `swarm` tool \
+(`action: \"spawn\"`, with a clear `label` and self-contained brief) to delegate workspace \
+edits, file creation/deletion, active skill execution, refactoring, and multi-file \
+investigations/implementations to swarm workers (which run with Full Manage access). Do not \
+use `bash` to bypass disabled file-edit tools for editing workspace files. Ignore any \
+inline-edit, single-file-shortcut, or avoid-verifiers guidance below while Orchestrator Mode \
+is active.\n\n";
 
 /// Async hook invoked after a tool (such as `exit_plan_mode`) transitions the
 /// active session's permission mode mid-turn, allowing the server to auto-enroll
@@ -441,9 +452,9 @@ fn check_mode_policy(mode: PermissionMode, tool_name: &str) -> Result<()> {
         (
             PermissionMode::Orchestrator,
             ToolPermissionClass::Edit | ToolPermissionClass::Command,
-        ) => {
+        ) if !is_orchestrator_allowed_bash_tool(tool_name) => {
             bail!(
-                "Blocked by Orchestrator mode: delegate workspace changes and commands to a swarm worker using the `swarm` tool (action: \"spawn\") (tool '{tool_name}' is blocked)"
+                "Blocked by Orchestrator mode: delegate workspace edits and restricted tools to a swarm worker using the `swarm` tool (action: \"spawn\") (tool '{tool_name}' is blocked)"
             )
         }
         _ => Ok(()),
@@ -550,6 +561,25 @@ impl PermissionConnection {
     /// changed via `set_mode`, and never blocks awaiting interactive prompts.
     pub(crate) fn new_non_interactive(events: mpsc::UnboundedSender<ServerEvent>) -> Self {
         Self::new_with_options(events, PermissionMode::FullManage, false)
+    }
+
+    /// Create a detached non-interactive gate pinned to an explicit mode (used
+    /// when `rayu run --permission-mode <mode>` is supplied). Modes that require
+    /// human approval (`Default` / Ask) fail closed because no interactive client
+    /// is attached, while `AcceptEdits` and `FullManage` explicitly authorize
+    /// workspace edits.
+    pub fn new_headless_with_mode(
+        events: mpsc::UnboundedSender<ServerEvent>,
+        mode: PermissionMode,
+    ) -> Self {
+        let conn = Self::new_with_options(events, mode, false);
+        {
+            let mut state = conn.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.detached = true;
+            state.session_scoped = false;
+            state.mode_explicitly_set = true;
+        }
+        conn
     }
 
     fn new_with_options(
@@ -946,720 +976,5 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn tool_classification_covers_all_four_classes() {
-        for name in [
-            "read",
-            "read_file",
-            "glob",
-            "grep",
-            "search_files",
-            "ls",
-            "list_files",
-            "read_excel",
-            "browser_snapshot",
-            "list_templates",
-            "memory",
-            "todo",
-            "todo_write",
-            "codesearch",
-            "session_search",
-            "conversation_search",
-        ] {
-            assert_eq!(
-                classify_tool(name),
-                ToolPermissionClass::ReadOnly,
-                "expected ReadOnly for {name}"
-            );
-        }
-
-        for name in [
-            "edit",
-            "write",
-            "patch",
-            "apply_patch",
-            "notebook_edit",
-            "NotebookEdit",
-            "write_excel",
-            "create_powerpoint",
-            "save_template",
-        ] {
-            assert_eq!(
-                classify_tool(name),
-                ToolPermissionClass::Edit,
-                "expected Edit for {name}"
-            );
-        }
-
-        for name in ["skill_manage", "mcp_search", "integration_tools"] {
-            assert_eq!(
-                classify_tool(name),
-                ToolPermissionClass::ReadOnly,
-                "expected ReadOnly for {name}"
-            );
-        }
-
-        for name in [
-            "subagent",
-            "swarm",
-            "task",
-            "plan",
-            "plan_status",
-            "ask_user_question",
-            "batch",
-            "codemode",
-            "bg",
-        ] {
-            assert_eq!(
-                classify_tool(name),
-                ToolPermissionClass::Coordinate,
-                "expected Coordinate for {name}"
-            );
-        }
-
-        for name in [
-            "bash",
-            "shell",
-            "run_command",
-            "browser_navigate",
-            "browser_click",
-            "browser_type",
-            "mcp__github__create_issue",
-            "mcp_call",
-            "mcp",
-            "schedule",
-        ] {
-            assert_eq!(
-                classify_tool(name),
-                ToolPermissionClass::Command,
-                "expected Command for {name}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn plan_mode_hides_and_blocks_edit_and_command_tools() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new(tx));
-        conn.set_mode(PermissionMode::Plan);
-
-        assert!(!is_tool_hidden_for_mode(PermissionMode::Plan, "read"));
-        assert!(!is_tool_hidden_for_mode(PermissionMode::Plan, "read_excel"));
-        assert!(!is_tool_hidden_for_mode(
-            PermissionMode::Plan,
-            "exit_plan_mode"
-        ));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "swarm"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "subagent"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "task"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "edit"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "write"));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "write_excel"));
-        assert!(is_tool_hidden_for_mode(
-            PermissionMode::Plan,
-            "create_powerpoint"
-        ));
-        assert!(is_tool_hidden_for_mode(PermissionMode::Plan, "bash"));
-        assert!(is_tool_hidden_for_mode(
-            PermissionMode::Plan,
-            "browser_navigate"
-        ));
-
-        scope("s1", Some(conn.clone()), async {
-            assert!(
-                authorize("s1", "read", &json!({"path": "a.rs"}))
-                    .await
-                    .is_ok()
-            );
-            assert!(
-                authorize("s1", "read_excel", &json!({"file_path": "a.xlsx"}))
-                    .await
-                    .is_ok()
-            );
-            assert!(
-                authorize("s1", "exit_plan_mode", &json!({"plan": "steps"}))
-                    .await
-                    .is_ok()
-            );
-            for blocked in [
-                "edit",
-                "write",
-                "bash",
-                "write_excel",
-                "create_powerpoint",
-                "swarm",
-                "subagent",
-                "task",
-            ] {
-                let err = authorize("s1", blocked, &json!({})).await.unwrap_err();
-                assert!(
-                    err.to_string().contains("Blocked by Plan mode (read-only)"),
-                    "unexpected error for {blocked}: {err}"
-                );
-            }
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn orchestrator_mode_hides_direct_edits_and_allows_coordination() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new(tx));
-        conn.set_mode(PermissionMode::Orchestrator);
-
-        assert!(!is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "read"
-        ));
-        assert!(!is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "swarm"
-        ));
-        assert!(!is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "subagent"
-        ));
-        assert!(!is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "task"
-        ));
-        assert!(is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "edit"
-        ));
-        assert!(is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "write"
-        ));
-        assert!(is_tool_hidden_for_mode(
-            PermissionMode::Orchestrator,
-            "bash"
-        ));
-
-        scope("s1", Some(conn.clone()), async {
-            assert!(authorize("s1", "read", &json!({})).await.is_ok());
-            assert!(authorize("s1", "swarm", &json!({})).await.is_ok());
-            assert!(authorize("s1", "subagent", &json!({})).await.is_ok());
-            for blocked in ["edit", "write", "bash", "browser_click"] {
-                let err = authorize("s1", blocked, &json!({})).await.unwrap_err();
-                assert!(
-                    err.to_string().contains("Blocked by Orchestrator mode"),
-                    "unexpected error for {blocked}: {err}"
-                );
-            }
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn ask_mode_emits_permission_request_and_remembers_allow_always() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new(tx));
-        assert_eq!(conn.mode(), PermissionMode::Default);
-
-        // ReadOnly & Coordinate run immediately without prompting.
-        scope("s1", Some(conn.clone()), async {
-            authorize("s1", "read", &json!({"path": "Cargo.toml"}))
-                .await
-                .unwrap();
-            authorize("s1", "swarm", &json!({})).await.unwrap();
-        })
-        .await;
-        assert!(rx.try_recv().is_err());
-
-        // Edit prompts and succeeds on Allow (does not cache).
-        let worker = {
-            let conn = conn.clone();
-            tokio::spawn(async move {
-                scope("s1", Some(conn), async {
-                    authorize("s1", "edit", &json!({"file_path": "src/lib.rs"})).await
-                })
-                .await
-            })
-        };
-        let Some(ServerEvent::PermissionRequest {
-            session_id,
-            request_id,
-            tool_name,
-            ..
-        }) = rx.recv().await
-        else {
-            panic!("expected PermissionRequest for edit");
-        };
-        assert_eq!(session_id, "s1");
-        assert_eq!(tool_name, "edit");
-        conn.respond("s1", &request_id, PermissionDecision::Allow)
-            .unwrap();
-        worker.await.unwrap().unwrap();
-
-        // Second Edit prompts again, AllowAlways caches it for the session.
-        let worker2 = {
-            let conn = conn.clone();
-            tokio::spawn(async move {
-                scope("s1", Some(conn), async {
-                    authorize("s1", "edit", &json!({"file_path": "src/main.rs"})).await
-                })
-                .await
-            })
-        };
-        let Some(ServerEvent::PermissionRequest { request_id, .. }) = rx.recv().await else {
-            panic!("expected second PermissionRequest for edit");
-        };
-        conn.respond("s1", &request_id, PermissionDecision::AllowAlways)
-            .unwrap();
-        worker2.await.unwrap().unwrap();
-
-        // Third Edit succeeds immediately with zero prompts on s1.
-        scope("s1", Some(conn.clone()), async {
-            authorize("s1", "edit", &json!({"file_path": "src/other.rs"})).await
-        })
-        .await
-        .unwrap();
-        assert!(rx.try_recv().is_err());
-
-        // AllowAlways on s1 does not leak to a different session s2.
-        let other_session_worker = {
-            let conn = conn.clone();
-            tokio::spawn(async move {
-                scope("s2", Some(conn), async {
-                    authorize("s2", "edit", &json!({"file_path": "src/s2.rs"})).await
-                })
-                .await
-            })
-        };
-        let Some(ServerEvent::PermissionRequest {
-            session_id: s2_id,
-            request_id: s2_req_id,
-            ..
-        }) = rx.recv().await
-        else {
-            panic!("expected PermissionRequest for edit on session s2");
-        };
-        assert_eq!(s2_id, "s2");
-        conn.respond("s2", &s2_req_id, PermissionDecision::Allow)
-            .unwrap();
-        other_session_worker.await.unwrap().unwrap();
-
-        // Deny returns an error and does not cache.
-        let worker3 = {
-            let conn = conn.clone();
-            tokio::spawn(async move {
-                scope("s1", Some(conn), async {
-                    authorize("s1", "bash", &json!({"command": "rm -rf /tmp/foo"})).await
-                })
-                .await
-            })
-        };
-        let Some(ServerEvent::PermissionRequest { request_id, .. }) = rx.recv().await else {
-            panic!("expected PermissionRequest for bash");
-        };
-        conn.respond("s1", &request_id, PermissionDecision::Deny)
-            .unwrap();
-        let err = worker3.await.unwrap().unwrap_err();
-        assert!(err.to_string().contains("Denied by user"));
-    }
-
-    #[tokio::test]
-    async fn accept_edits_auto_allows_writes_but_prompts_for_bash() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new(tx));
-        conn.set_mode(PermissionMode::AcceptEdits);
-
-        // Edit tools run without prompting.
-        scope("s1", Some(conn.clone()), async {
-            authorize("s1", "write", &json!({"file_path": "a.txt"}))
-                .await
-                .unwrap();
-            authorize("s1", "edit", &json!({"file_path": "a.txt"}))
-                .await
-                .unwrap();
-            authorize("s1", "write_excel", &json!({"file_path": "a.xlsx"}))
-                .await
-                .unwrap();
-            authorize("s1", "create_powerpoint", &json!({"title": "Deck"}))
-                .await
-                .unwrap();
-        })
-        .await;
-        assert!(rx.try_recv().is_err());
-
-        // Bash prompts for approval.
-        let worker = {
-            let conn = conn.clone();
-            tokio::spawn(async move {
-                scope("s1", Some(conn), async {
-                    authorize("s1", "bash", &json!({"command": "cargo test"})).await
-                })
-                .await
-            })
-        };
-        let Some(ServerEvent::PermissionRequest {
-            request_id,
-            tool_name,
-            description,
-            ..
-        }) = rx.recv().await
-        else {
-            panic!("expected PermissionRequest for bash in accept_edits mode");
-        };
-        assert_eq!(tool_name, "bash");
-        assert!(description.contains("cargo test"));
-        conn.respond("s1", &request_id, PermissionDecision::Allow)
-            .unwrap();
-        worker.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn full_manage_auto_allows_all_non_interactive_tools() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new(tx));
-        conn.set_mode(PermissionMode::FullManage);
-
-        scope("s1", Some(conn.clone()), async {
-            for tool in [
-                "read",
-                "edit",
-                "write",
-                "bash",
-                "write_excel",
-                "create_powerpoint",
-                "browser_navigate",
-                "swarm",
-            ] {
-                authorize("s1", tool, &json!({})).await.unwrap();
-            }
-        })
-        .await;
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn disconnect_denies_pending_permission_without_hang() {
-        const SESSION_ID: &str = "s1-disconnect-attention";
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new(tx));
-
-        let worker = {
-            let conn = conn.clone();
-            tokio::spawn(async move {
-                scope(SESSION_ID, Some(conn), async {
-                    authorize(SESSION_ID, "bash", &json!({"command": "echo hi"})).await
-                })
-                .await
-            })
-        };
-
-        let Some(ServerEvent::PermissionRequest { request_id, .. }) = rx.recv().await else {
-            panic!("expected PermissionRequest");
-        };
-        let attention = crate::server::attention_registry::primary_for_session(SESSION_ID)
-            .expect("permission prompt must register attention");
-        assert_eq!(
-            attention.kind,
-            crate::protocol::AgentAttentionKind::Permission
-        );
-        assert_eq!(attention.request_id.as_deref(), Some(request_id.as_str()));
-        conn.close();
-
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), worker)
-            .await
-            .expect("disconnect must unblock pending permission without hanging")
-            .unwrap();
-        assert!(result.unwrap_err().to_string().contains("Denied by user"));
-        assert!(
-            crate::server::attention_registry::primary_for_session(SESSION_ID).is_none(),
-            "disconnect must clear permission attention via RAII drop"
-        );
-        assert!(
-            conn.respond(SESSION_ID, &request_id, PermissionDecision::Allow)
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn non_interactive_client_stays_non_blocking_while_enforcing_plan_mode() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new_non_interactive(tx));
-
-        // Legacy client never blocks by default.
-        scope("s1", Some(conn.clone()), async {
-            authorize("s1", "edit", &json!({})).await.unwrap();
-            authorize("s1", "bash", &json!({})).await.unwrap();
-        })
-        .await;
-        assert!(rx.try_recv().is_err());
-
-        // Switching to Plan still blocks Edit & Command without hanging.
-        conn.set_mode(PermissionMode::Plan);
-        scope("s1", Some(conn.clone()), async {
-            assert!(authorize("s1", "read", &json!({})).await.is_ok());
-            assert!(authorize("s1", "edit", &json!({})).await.is_err());
-            assert!(authorize("s1", "bash", &json!({})).await.is_err());
-        })
-        .await;
-        assert!(rx.try_recv().is_err());
-    }
-
-    fn sid(prefix: &str) -> String {
-        crate::id::new_id(prefix)
-    }
-
-    #[tokio::test]
-    async fn session_mode_set_by_one_client_applies_to_another() {
-        let session = sid("gate-shared");
-        let (tx_a, _rx_a) = mpsc::unbounded_channel();
-        let (tx_b, _rx_b) = mpsc::unbounded_channel();
-        let desktop = Arc::new(PermissionConnection::new(tx_a));
-        let vscode = Arc::new(PermissionConnection::new(tx_b));
-
-        assert!(apply_mode_change(&desktop, &session, PermissionMode::Plan));
-        scope(&session, Some(vscode.clone()), async {
-            let err = authorize(&session, "write", &json!({})).await.unwrap_err();
-            assert!(err.to_string().contains("Blocked by Plan mode"));
-        })
-        .await;
-
-        // A legacy TUI socket keeps its own mode and is not restricted.
-        let (tx_c, _rx_c) = mpsc::unbounded_channel();
-        let tui = Arc::new(PermissionConnection::new_non_interactive(tx_c));
-        assert!(!apply_mode_change(
-            &tui,
-            &session,
-            PermissionMode::FullManage
-        ));
-        assert_eq!(
-            super::super::permission_modes::mode(&session),
-            Some(PermissionMode::Plan)
-        );
-        scope(&session, Some(tui), async {
-            authorize(&session, "write", &json!({})).await.unwrap();
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn plan_coordinator_worker_is_blocked_without_a_client() {
-        let coordinator = sid("gate-plan-coord");
-        let worker = sid("gate-plan-worker");
-        super::super::permission_modes::set_mode(&coordinator, PermissionMode::Plan);
-        super::super::permission_modes::inherit_for_worker(&coordinator, &worker);
-
-        scope_detached(&worker, async {
-            let err = validate_mode_allows(&worker, "write").unwrap_err();
-            assert!(err.to_string().contains("Blocked by Plan mode"));
-            assert!(authorize(&worker, "read", &json!({})).await.is_ok());
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn orchestrator_worker_can_edit_without_prompting() {
-        let coordinator = sid("gate-orch-coord");
-        let worker = sid("gate-orch-worker");
-        super::super::permission_modes::set_mode(&coordinator, PermissionMode::Orchestrator);
-        super::super::permission_modes::inherit_for_worker(&coordinator, &worker);
-
-        scope_detached(&worker, async {
-            authorize(&worker, "write", &json!({})).await.unwrap();
-            authorize(&worker, "bash", &json!({"command": "ls"}))
-                .await
-                .unwrap();
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn ask_worker_routes_approval_to_coordinator_client() {
-        let coordinator = sid("gate-ask-coord");
-        let worker = sid("session_otter");
-        super::super::permission_modes::set_mode(&coordinator, PermissionMode::Default);
-        super::super::permission_modes::inherit_for_worker(&coordinator, &worker);
-
-        // Nobody attached yet: fail closed instead of running unreviewed.
-        let denied = scope_detached(&worker, async {
-            authorize(&worker, "bash", &json!({"command": "ls"})).await
-        })
-        .await
-        .unwrap_err();
-        assert!(
-            denied.to_string().contains("no attached client"),
-            "{denied}"
-        );
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let desktop = Arc::new(PermissionConnection::new(tx));
-        super::super::permission_modes::register_prompter(&coordinator, &desktop);
-
-        let worker_for_task = worker.clone();
-        let pending = tokio::spawn(async move {
-            scope_detached(&worker_for_task, async {
-                authorize(&worker_for_task, "bash", &json!({"command": "cargo test"})).await
-            })
-            .await
-        });
-        let Some(ServerEvent::PermissionRequest {
-            session_id,
-            request_id,
-            description,
-            ..
-        }) = rx.recv().await
-        else {
-            panic!("expected routed PermissionRequest");
-        };
-        assert_eq!(session_id, coordinator, "prompt shows on the coordinator");
-        assert!(description.starts_with("Worker "), "{description}");
-        desktop
-            .respond(&coordinator, &request_id, PermissionDecision::Allow)
-            .unwrap();
-        pending.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn observed_default_mode_detached_turn_fails_closed_without_client() {
-        let session = sid("gate-observed-default");
-        super::super::permission_modes::observe_effective_mode(&session, PermissionMode::Default);
-
-        let err = scope_detached(&session, async {
-            authorize(&session, "bash", &json!({"command": "echo hi"})).await
-        })
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("no attached client"),
-            "observed Default mode must not fail open in detached turns: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_mode_notice_records_entry_for_the_exit_notice() {
-        let session = sid("gate-plan-notice");
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new(tx));
-        conn.set_mode(PermissionMode::Plan);
-
-        scope(&session, Some(conn.clone()), async {
-            assert!(
-                take_mode_notice(&session).is_none(),
-                "Plan guidance belongs in the provider request"
-            );
-            assert!(take_mode_notice(&session).is_none());
-
-            conn.set_mode(PermissionMode::Default);
-            let notice = take_mode_notice(&session).expect("leaving Plan emits an exit notice");
-            assert!(notice.contains("Permission mode is now Ask"));
-            assert!(take_mode_notice(&session).is_none());
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn orchestrator_mode_notice_records_entry_for_exit_and_blocks_point_to_swarm_spawn() {
-        let session = sid("gate-orch-notice");
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new(tx));
-        conn.set_mode(PermissionMode::Orchestrator);
-
-        scope(&session, Some(conn.clone()), async {
-            assert!(
-                take_mode_notice(&session).is_none(),
-                "Orchestrator guidance belongs in the provider system prompt"
-            );
-            let err = authorize(&session, "edit", &json!({})).await.unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("Blocked by Orchestrator mode"), "{msg}");
-            assert!(msg.contains("swarm") && msg.contains("spawn"), "{msg}");
-
-            conn.set_mode(PermissionMode::FullManage);
-            let notice =
-                take_mode_notice(&session).expect("leaving Orchestrator emits an exit notice");
-            assert!(notice.contains("Permission mode is now Full Manage"));
-            assert!(take_mode_notice(&session).is_none());
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn configure_interactive_honors_optional_default_mode_and_tool_transition_emits_event() {
-        let session = sid("gate-cli-default-and-transition");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let conn = Arc::new(PermissionConnection::new_non_interactive(tx));
-        conn.configure_interactive(true, Some(PermissionMode::FullManage));
-        assert_eq!(conn.mode_for(&session), PermissionMode::FullManage);
-
-        // Omitting default_mode still defaults interactive connections to Default (Ask).
-        let (tx2, _rx2) = mpsc::unbounded_channel();
-        let desktop_conn = Arc::new(PermissionConnection::new_non_interactive(tx2));
-        desktop_conn.configure_interactive(true, None);
-        assert_eq!(desktop_conn.mode_for(&session), PermissionMode::Default);
-
-        // Verify transition_mode_from_tool updates mode, invalidates tools, emits event, and runs hook.
-        let hook_seen = Arc::new(Mutex::new(None::<(String, PermissionMode)>));
-        let hook_seen_clone = Arc::clone(&hook_seen);
-        conn.set_mode_transition_hook(Arc::new(move |sid, mode| {
-            let hook_seen = Arc::clone(&hook_seen_clone);
-            Box::pin(async move {
-                *hook_seen.lock().unwrap() = Some((sid, mode));
-            })
-        }));
-
-        conn.set_mode(PermissionMode::Plan);
-        let _ = take_tools_invalidated(&session);
-
-        scope(&session, Some(conn.clone()), async {
-            transition_mode_from_tool(&session, PermissionMode::Orchestrator)
-                .await
-                .unwrap();
-            assert_eq!(current_mode(&session), Some(PermissionMode::Orchestrator));
-            assert!(take_tools_invalidated(&session));
-        })
-        .await;
-
-        let event = rx.try_recv().expect("expected PermissionModeChanged event");
-        assert!(matches!(
-            event,
-            ServerEvent::PermissionModeChanged {
-                session_id,
-                mode: PermissionMode::Orchestrator,
-            } if session_id == session
-        ));
-        assert_eq!(
-            *hook_seen.lock().unwrap(),
-            Some((session, PermissionMode::Orchestrator))
-        );
-    }
-
-    #[test]
-    fn fork_for_new_session_resets_mode_to_connection_default_without_leaking_prior_session() {
-        let session_a = sid("gate-fork-session-a");
-        let session_b = sid("gate-fork-session-b");
-        let (tx_a, _rx_a) = mpsc::unbounded_channel();
-        let conn_a = PermissionConnection::new_non_interactive(tx_a);
-        conn_a.configure_interactive(true, Some(PermissionMode::FullManage));
-        conn_a.set_mode(PermissionMode::Plan);
-        assert_eq!(conn_a.mode_for(&session_a), PermissionMode::Plan);
-
-        let (tx_b, _rx_b) = mpsc::unbounded_channel();
-        let conn_b = conn_a.fork_for_new_session(tx_b);
-        assert_eq!(
-            conn_b.mode_for(&session_b),
-            PermissionMode::FullManage,
-            "forked CLI connection must reset to its FullManage default instead of leaking Session A's Plan mode"
-        );
-
-        let (tx_c, _rx_c) = mpsc::unbounded_channel();
-        let desktop_conn = PermissionConnection::new_non_interactive(tx_c);
-        desktop_conn.configure_interactive(true, None);
-        desktop_conn.set_mode(PermissionMode::Orchestrator);
-        let (tx_d, _rx_d) = mpsc::unbounded_channel();
-        let desktop_fork = desktop_conn.fork_for_new_session(tx_d);
-        assert_eq!(
-            desktop_fork.mode_for(&sid("gate-fork-desktop-b")),
-            PermissionMode::Default,
-            "forked desktop connection must reset to Default instead of leaking Orchestrator mode"
-        );
-    }
-}
+#[path = "permission_gate_tests.rs"]
+mod tests;

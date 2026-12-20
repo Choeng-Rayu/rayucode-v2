@@ -1101,6 +1101,81 @@ async fn test_context_guard_returns_truncated_output_when_caller_accepts() {
 }
 
 #[tokio::test]
+async fn context_guard_tracks_only_the_read_lines_that_reach_the_model() {
+    let registry = Registry::empty();
+    *registry.compaction.write().await = CompactionManager::new().with_budget(1_000);
+    let text: String = (11..=310).map(|i| format!("{i:>5}\trow-{i}\n")).collect();
+    let output = ToolOutput::new(text).with_metadata(serde_json::json!({
+        "read_range": {"start_line":11, "end_line":310, "has_more":false, "style":"offset"},
+        "other": true,
+    }));
+    let refused = registry
+        .guard_context_overflow("read", output.clone(), false)
+        .await;
+    assert!(refused.output.contains("OUTPUT WITHHELD"));
+    let meta = refused.metadata.unwrap();
+    assert!(meta.get("read_range").is_none());
+    assert_eq!(meta["other"], true);
+
+    let shorter = registry.guard_context_overflow("read", output, true).await;
+    let (start, end) = read::delivered_read_range_from_output(&shorter.output).unwrap();
+    assert_eq!(start, 11);
+    assert!(end < 310);
+    assert!(shorter.output.contains(&format!("row-{end}\n")));
+    assert!(
+        shorter
+            .output
+            .contains(&format!("use offset={end} to continue"))
+    );
+    let meta = shorter.metadata.unwrap();
+    assert_eq!(meta["read_range"]["end_line"], end);
+    assert_eq!(meta["read_range"]["has_more"], true);
+    assert!(shorter.output.len() <= 1_200);
+}
+
+#[tokio::test]
+async fn context_guard_distinguishes_a_partial_first_line_from_clipped_hook_feedback() {
+    let registry = Registry::empty();
+    *registry.compaction.write().await = CompactionManager::new().with_budget(1_000);
+    let meta = serde_json::json!({
+        "read_range": {"start_line":41, "end_line":41, "has_more":false, "style":"offset"}
+    });
+    let long = "x".repeat(1_500);
+    let first = ToolOutput::new(format!("   41\t{long}\n")).with_metadata(meta.clone());
+    let clipped = registry.guard_context_overflow("read", first, true).await;
+    assert!(clipped.output.contains("offset=40"));
+    assert!(clipped.metadata.unwrap().get("read_range").is_none());
+    assert!(read::delivered_read_range_from_output(&clipped.output).is_none());
+
+    let feedback = ToolOutput::new(format!("   41\tlast\n\n[post_tool_feedback]\n{long}"))
+        .with_metadata(meta.clone());
+    let clipped = registry
+        .guard_context_overflow("read", feedback, true)
+        .await;
+    assert_eq!(clipped.metadata.unwrap(), meta);
+    assert!(clipped.output.starts_with("   41\tlast\n"));
+    assert!(!clipped.output.contains("offset=41"));
+}
+
+#[tokio::test]
+async fn context_guard_drops_unverifiable_batch_ranges_after_clipping() {
+    let registry = Registry::empty();
+    *registry.compaction.write().await = CompactionManager::new().with_budget(1_000);
+    let output = ToolOutput::new("x".repeat(8_000)).with_metadata(serde_json::json!({
+        "delivered_reads": [{"index": 1, "read_range": {"start_line": 1, "end_line": 100}}],
+        "unrelated": 7
+    }));
+    for accept in [false, true] {
+        let guarded = registry
+            .guard_context_overflow("batch", output.clone(), accept)
+            .await;
+        let meta = guarded.metadata.unwrap();
+        assert!(meta.get("delivered_reads").is_none());
+        assert_eq!(meta["unrelated"], 7);
+    }
+}
+
+#[tokio::test]
 async fn test_context_guard_reports_the_real_cost_and_affordable_size() {
     // 200k budget, 40k already used. A 90k-token result is over the 30%
     // single-output ceiling (60k), so it is withheld. The quoted numbers must
@@ -1966,116 +2041,10 @@ fn the_dialect_sweep_catches_the_issue_754_schema() {
     );
 }
 
-/// Failing strict eligibility closed for #711/#713 must not quietly cost rayu's
-/// own tools their strict mode, since that would drop the structured-output
-/// guarantees on every OpenAI-route tool call with nothing to notice.
-///
-/// The tools listed below were already non-strict before that change, for
-/// reasons unrelated to it (`batch` declares `additionalProperties: true` so its
-/// sub-call payloads stay open-world; the others carry open maps or untyped
-/// action payloads). Pinning the exact set is what makes this a regression
-/// detector: a new name appearing means a stricter rule went too far, and a
-/// name disappearing means a tool became strict-eligible and the list is stale.
-#[tokio::test]
-async fn only_the_known_open_world_tools_are_ineligible_for_openai_strict_mode() {
-    /// Built-ins that legitimately cannot be strict. Verified against master
-    /// before the #711/#713 eligibility changes, so this is pre-existing.
-    // applet and swarm used to be ineligible only because of a root combiner;
-    // root combiners are now flattened (OpenAI rejects them outright).
-    const KNOWN_OPEN_WORLD_TOOLS: &[&str] = &["batch", "browser"];
-
-    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
-    let registry = Registry::new(provider).await;
-    let defs = registry.definitions(None).await;
-    assert!(!defs.is_empty(), "the sweep must not pass vacuously");
-
-    let mut ineligible: Vec<String> = Vec::new();
-    for def in &defs {
-        let compatible =
-            rayucode_provider_core::openai_schema::openai_compatible_schema(&def.input_schema);
-        if !rayucode_provider_core::openai_schema::schema_supports_strict(&compatible) {
-            ineligible.push(def.name.clone());
-        }
-    }
-    ineligible.sort();
-
-    let expected: Vec<String> = KNOWN_OPEN_WORLD_TOOLS
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(
-        ineligible, expected,
-        "the set of strict-ineligible built-in tools changed; a new name means an \
-         eligibility rule is too aggressive, a missing name means this list is stale"
-    );
-}
-
 #[path = "tests/mcp_collision.rs"]
 mod mcp_collision;
 
 #[path = "tests/sdk.rs"]
 mod sdk_tests;
 
-#[test]
-fn touched_paths_include_patch_headers_and_path_keys() {
-    let ctx = mcp_test_context(std::path::Path::new("/work"));
-    let input = serde_json::json!({
-        "file_path": "notes.md",
-        "patch_text": "*** Begin Patch\n*** Update File: docs/a.md\n@@\n-x\n+y\n*** Add File: /abs/b.txt\n+hi\n*** Update File: notes.md\n*** End Patch",
-    });
-    let paths: Vec<String> = Registry::touched_paths(&input, &ctx)
-        .into_iter()
-        .map(|(key, path)| format!("{key}:{}", path.display()))
-        .collect();
-    assert_eq!(
-        paths,
-        vec![
-            "file_path:/work/notes.md",
-            "patch:/work/docs/a.md",
-            "patch:/abs/b.txt",
-        ]
-    );
-
-    let diff = "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/new.md\n";
-    assert_eq!(Registry::patch_paths(diff), vec!["src/x.rs", "new.md"]);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn post_tool_feedback_hook_appends_stdout_to_tool_result() {
-    use std::os::unix::fs::PermissionsExt;
-    let _env_lock = crate::storage::lock_test_env();
-    let dir = tempfile::tempdir().expect("temp dir");
-    let target = dir.path().join("prose.md");
-    std::fs::write(&target, "hello\n").expect("write target");
-    let script = dir.path().join("feedback.sh");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\ninput=$(cat)\necho \"call=$RAYU_HOOK_TOOL_CALL_ID tool=$RAYU_HOOK_TOOL_NAME\"\necho \"paths=$RAYU_HOOK_TOUCHED_PATHS\"\ncase \"$input\" in *prose.md*) echo stdin-ok ;; esac\nexit 1\n",
-    )
-    .expect("write script");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let previous = std::env::var_os("RAYU_HOOK_POST_TOOL_FEEDBACK");
-    crate::env::set_var("RAYU_HOOK_POST_TOOL_FEEDBACK", &script);
-    crate::config::invalidate_config_cache();
-    let registry = Registry::new(Arc::new(MockProvider) as Arc<dyn Provider>).await;
-    let mut ctx = mcp_test_context(dir.path());
-    ctx.tool_call_id = "call_feedback".to_string();
-    let result = registry
-        .execute("read", serde_json::json!({"file_path": "prose.md"}), ctx)
-        .await;
-    match previous {
-        Some(value) => crate::env::set_var("RAYU_HOOK_POST_TOOL_FEEDBACK", value),
-        None => crate::env::remove_var("RAYU_HOOK_POST_TOOL_FEEDBACK"),
-    }
-    crate::config::invalidate_config_cache();
-    let output = result.expect("read should succeed").output;
-    assert!(output.contains("hello"), "{output}");
-    assert!(output.contains("[post_tool_feedback]"), "{output}");
-    assert!(output.contains("call=call_feedback tool=read"), "{output}");
-    assert!(
-        output.contains(&format!("paths={}", target.display())),
-        "{output}"
-    );
-    assert!(output.contains("stdin-ok"), "{output}");
-}
+mod part_02;

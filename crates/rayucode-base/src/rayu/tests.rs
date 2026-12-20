@@ -633,6 +633,7 @@ async fn fetch_me_and_entitlements_use_the_session_jwt() {
             {"code": "rayu-future-model-9"},
             {"code": "rayu-basic-1", "creditMultiplier": 1.0}
         ],
+        "defaultSubagentModel": "rayu-future-model-9",
         "subagentTiers": {"fast": "rayu-basic-1"}
     });
     let (base, requests) = mock_server(vec![
@@ -660,6 +661,10 @@ async fn fetch_me_and_entitlements_use_the_session_jwt() {
     assert_eq!(model.supports_reasoning, Some(true));
     assert_eq!(model.credit_multiplier, Some(2.5));
     assert_eq!(entitlements.hosted_models.as_ref().unwrap().len(), 2);
+    assert_eq!(
+        entitlements.default_subagent_model.as_deref(),
+        Some("rayu-future-model-9")
+    );
     assert!(entitlements.subagent_tiers.is_some());
     let request = requests.recv().unwrap();
     assert!(request.starts_with("GET /me/entitlements "));
@@ -1298,60 +1303,4 @@ async fn fetch_me_and_credits_refresh_jwt_once_on_401_and_respect_client_product
     drop(env);
 }
 
-#[tokio::test]
-async fn activate_api_key_clears_prior_oauth_session_caches_and_updates_env_var() {
-    let env = RayuTestEnv::new();
-    write_stored_session(&env, future_ms());
-    assert!(has_usable_session());
-    assert_eq!(gateway_credential().await.as_deref(), Some("access-fresh"));
-
-    // Seed stale account caches + a pre-existing env RAYU_API_KEY that would otherwise shadow.
-    std::fs::write(env.path().join("rayu-entitlements.json"), "{}").unwrap();
-    std::fs::write(env.path().join("rayu-feature-usage.json"), "{}").unwrap();
-    let cache_dir = env.path().join("cache");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    let model_cache = cache_dir.join("rayu_models_old_oauth.json");
-    std::fs::write(&model_cache, "{}").unwrap();
-    crate::env::set_var(RAYU_API_KEY_ENV, "rayu_sk_live_stale_env_key");
-
-    let new_key = "rayu_sk_live_fresh_activated_key";
-    let env_path = activate_api_key(new_key).unwrap();
-    assert!(env_path.exists());
-    assert!(!has_usable_session());
-    assert!(read_session().is_none());
-    assert!(!env.path().join("rayu-entitlements.json").exists());
-    assert!(!env.path().join("rayu-feature-usage.json").exists());
-    assert!(!model_cache.exists());
-    assert_eq!(configured_api_key().as_deref(), Some(new_key));
-    assert_eq!(gateway_credential().await.as_deref(), Some(new_key));
-    assert!(has_saved_api_key());
-    assert!(has_env_api_key());
-
-    drop(env);
-}
-
-#[tokio::test]
-async fn logout_api_key_clears_saved_key_without_removing_oauth_session() {
-    let env = RayuTestEnv::new();
-    write_stored_session(&env, future_ms());
-    let env_path = save_api_key("rayu_sk_live_only_key_logout").unwrap();
-    std::fs::write(env.path().join("rayu-apikey-state.json"), "{}").unwrap();
-    assert!(has_saved_api_key());
-    assert!(has_usable_session());
-
-    logout_api_key().unwrap();
-
-    assert!(!has_saved_api_key());
-    assert!(!env.path().join("rayu-apikey-state.json").exists());
-    assert!(
-        !env_path.exists()
-            || !std::fs::read_to_string(&env_path)
-                .unwrap()
-                .contains("RAYU_API_KEY=")
-    );
-    // OAuth session stays intact when only clearing the saved API key.
-    assert!(has_usable_session());
-    assert_eq!(gateway_credential().await.as_deref(), Some("access-fresh"));
-
-    drop(env);
-}
+mod part_02;

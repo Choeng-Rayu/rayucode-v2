@@ -16,8 +16,7 @@ use crate::{
 };
 
 use super::{
-    account, acp, commands, debug, hot_exec, login, output, provider_init, selfdev, terminal,
-    tui_launch,
+    acp, commands, debug, hot_exec, login, output, provider_init, selfdev, terminal, tui_launch,
 };
 use provider_init::ProviderChoice;
 
@@ -261,6 +260,48 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         };
         return super::skills::run(action).await;
     }
+    if matches!(args.command, Some(Command::Init { .. })) {
+        let Some(Command::Init {
+            deep,
+            refresh,
+            force,
+            dry_run,
+            status,
+            json,
+            path,
+        }) = args.command
+        else {
+            unreachable!("Init command checked above");
+        };
+        let mut init_args = Vec::new();
+        if deep {
+            init_args.push("--deep".to_string());
+        }
+        if refresh {
+            init_args.push("--refresh".to_string());
+        }
+        if force {
+            init_args.push("--force".to_string());
+        }
+        if dry_run {
+            init_args.push("--dry-run".to_string());
+        }
+        if status {
+            init_args.push("--status".to_string());
+        }
+        let opts = crate::project_init::parse_init_args(&init_args)?;
+        let root = match path {
+            Some(dir) => dir,
+            None => std::env::current_dir()?,
+        };
+        let outcome = crate::project_init::run_init(&root, opts)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        } else {
+            println!("{}", outcome.summary_message());
+        }
+        return Ok(());
+    }
     // The standalone picker is the entire command, not a resume ID lookup.
     // In particular, cancelling it must not continue into provider/agent startup
     // with an empty session ID.
@@ -325,6 +366,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         }
         Some(Command::Mcp { action }) => super::mcp::run(action).await?,
         Some(Command::Skills { action }) => super::skills::run(action).await?,
+        Some(Command::Init { .. }) => unreachable!("Init command handled before provider startup"),
         Some(Command::Serve {
             temporary_server,
             owner_pid,
@@ -495,6 +537,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             message,
             json,
             ndjson,
+            permission_mode,
         }) => {
             // Headless `rayu run` defaults to the focused `coding` tool profile
             // unless the caller or config explicitly chose another profile/list.
@@ -540,6 +583,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
                 &message,
                 json,
                 ndjson,
+                permission_mode.as_deref(),
             )
             .await?;
         }
@@ -589,29 +633,20 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         }) => {
             let target = logout_provider.unwrap_or(args.provider);
             match target {
-                ProviderChoice::Auto | ProviderChoice::Rayu => account::run_logout().await?,
-                ProviderChoice::RayuApi => account::run_logout_api_key().await?,
+                ProviderChoice::Auto | ProviderChoice::Rayu | ProviderChoice::RayuApi => {
+                    super::startup::run_rayu_logout_cli().await?;
+                }
                 _ => {
                     if !crate::rayu::other_providers_enabled() {
                         anyhow::bail!("{}", crate::rayu::other_providers_disabled_message());
                     }
                     anyhow::bail!(
-                        "CLI `rayu logout` supports `rayu` or `rayu-api`. Use `/logout {}` in the TUI for other providers.",
+                        "CLI `rayu logout` supports `rayu`. Use `/logout {}` in the TUI for other providers.",
                         target.as_arg_value()
                     );
                 }
             }
         }
-        Some(Command::Account { action }) => match action {
-            super::args::AccountCommand::Login {
-                no_browser,
-                print_auth_url,
-                callback_url,
-            } => account::run_login(no_browser, print_auth_url, callback_url).await?,
-            super::args::AccountCommand::Status { json } => account::run_status(json).await?,
-            super::args::AccountCommand::Manage => account::run_manage()?,
-            super::args::AccountCommand::Logout => account::run_logout().await?,
-        },
         Some(Command::Repl) => {
             super::startup::require_cli_auth_gate()?;
             let (provider, registry) =
@@ -1848,68 +1883,8 @@ async fn keepalive_server_answers_ping() -> bool {
     .is_ok_and(|result| result.unwrap_or(false))
 }
 
-async fn run_server_keepalive(
-    provider_choice: &ProviderChoice,
-    model: Option<&str>,
-    provider_profile: Option<&str>,
-) -> Result<()> {
-    let mut owner_closed = tokio::task::spawn_blocking(|| {
-        let mut stdin = std::io::stdin();
-        let mut buffer = [0u8; 256];
-        loop {
-            match std::io::Read::read(&mut stdin, &mut buffer) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            }
-        }
-    });
-    let mut client: Option<server::Client> = None;
-    let mut first_attempt = true;
-    let mut unhealthy_server_hold_skip = false;
-
-    loop {
-        let delay = if first_attempt {
-            first_attempt = false;
-            std::time::Duration::ZERO
-        } else if client.is_some() {
-            std::time::Duration::from_secs(30)
-        } else {
-            std::time::Duration::from_secs(1)
-        };
-        tokio::select! {
-            _ = &mut owner_closed => return Ok(()),
-            _ = tokio::time::sleep(delay) => {
-                if client.is_some() {
-                    if keepalive_server_answers_ping().await {
-                        continue;
-                    }
-                    // Release the hold before anything else. A server that has
-                    // a listener but no longer answers must not be pinned: the
-                    // held connection is what kept such zombies alive for days
-                    // (issue #1887). Without it the server's idle exit can run.
-                    client = None;
-                    unhealthy_server_hold_skip = true;
-                }
-                if !server::has_live_listener(&server::socket_path()).await {
-                    unhealthy_server_hold_skip = false;
-                    if spawn_server(provider_choice, model, provider_profile).await.is_err() {
-                        continue;
-                    }
-                } else if unhealthy_server_hold_skip {
-                    // Give the unresponsive server one full interval with no
-                    // hold so it can idle-exit before we probe it again.
-                    unhealthy_server_hold_skip = false;
-                    continue;
-                }
-                if keepalive_server_answers_ping().await
-                    && let Ok(connected) = server::Client::connect().await
-                {
-                    client = Some(connected);
-                }
-            }
-        }
-    }
-}
+mod keepalive;
+use keepalive::run_server_keepalive;
 
 #[cfg(test)]
 #[path = "dispatch_tests.rs"]

@@ -304,27 +304,27 @@ impl Transport {
     }
 
     async fn request(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        // Reqwest errors contain the request URL, which can contain a bot token.
+        // Strip the URL from reqwest errors because BotFather URLs contain the bot token,
+        // while preserving the underlying transport failure (DNS, TLS, timeout, refused).
         request
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("Telegram connection failed"))
+            .map_err(|err| anyhow::anyhow!("Telegram connection failed: {}", err.without_url()))
     }
 
     async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T> {
         const MAX_BODY: usize = 16 * 1024 * 1024;
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| anyhow::anyhow!("Telegram response was interrupted"))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            anyhow::anyhow!("Telegram response was interrupted: {}", err.without_url())
+        })? {
             if body.len() + chunk.len() > MAX_BODY {
                 bail!("Telegram response exceeded its size limit");
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("Invalid Telegram response"))
+        serde_json::from_slice(&body)
+            .map_err(|err| anyhow::anyhow!("Invalid Telegram response: {err}"))
     }
 
     async fn plain<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
@@ -812,5 +812,33 @@ mod tests {
             description: Some("Bad Request: message to edit not found".into()),
         };
         assert!(!other_400.is_message_not_modified());
+    }
+
+    #[tokio::test]
+    async fn transport_connection_error_preserves_cause_without_leaking_bot_token() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let unused_addr = listener.local_addr()?;
+        drop(listener);
+
+        let secret_token = "123456:SuperSecretBotFatherToken987654321";
+        let mut transport = Transport::new(Mode::BotFather {
+            token: secret_token.into(),
+            bot_id: 123456,
+        })?;
+        transport.bot_origin = format!("http://{unused_addr}");
+
+        let Err(err) = transport.get_bot().await else {
+            panic!("closed port must fail");
+        };
+        let message = err.to_string();
+        assert!(
+            !message.contains("SuperSecretBotFatherToken987654321"),
+            "error must never leak bot token: {message}"
+        );
+        assert!(
+            message.contains("Telegram connection failed:"),
+            "error should include underlying transport cause for diagnostics, got: {message}"
+        );
+        Ok(())
     }
 }

@@ -183,14 +183,20 @@ fn spawn_visible_session_window_with_context(
 
 #[path = "spawn_model_selection.rs"]
 mod spawn_model_selection;
-pub(super) use spawn_model_selection::resolve_requested_profile;
-use spawn_model_selection::{
-    CoordinatorSpawnIdentity, SwarmSpawnSelection, provider_key_for_spawn_model,
-    resolve_coordinator_spawn_identity, resolve_swarm_spawn_selection, session_swarm_model,
+pub use spawn_model_selection::{
+    CoordinatorSpawnIdentity, LegacySubagentModelConflict, SubagentModelDecision,
+    SubagentModelFallbackReason, SubagentModelResolutionInput, SubagentModelSource,
+    hosted_default_subagent_model_for_provider, is_rayu_hosted_route, provider_is_rayu_hosted,
+    resolve_agent_subagent_model_decision, resolve_global_subagent_model_decision,
+    resolve_requested_profile, resolve_session_subagent_model_decision,
+    resolve_subagent_model_decision,
 };
-pub(super) use spawn_model_selection::{
-    CoordinatorSpawnIdentity as TaskCoordinatorIdentity,
-    resolve_swarm_spawn_selection as resolve_task_spawn_selection,
+use spawn_model_selection::{
+    SwarmSpawnSelection, provider_key_for_spawn_model, resolve_coordinator_routing_context,
+};
+#[cfg(test)]
+use spawn_model_selection::{
+    resolve_coordinator_spawn_identity, resolve_swarm_spawn_selection, session_swarm_model,
 };
 
 fn persist_headed_startup_message(session_id: &str, message: &str) {
@@ -219,210 +225,11 @@ fn clear_headed_startup_message(session_id: &str) {
     }
 }
 
-fn validate_agent_spawn_working_dir(
-    requested: &str,
-    coordinator_dir: Option<&str>,
-) -> anyhow::Result<String> {
-    let trimmed = requested.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("working_dir must not be empty");
-    }
-    if trimmed.contains(['\0', '\r', '\n']) {
-        anyhow::bail!("working_dir contains invalid control characters");
-    }
-    let canonical_target = std::fs::canonicalize(trimmed).map_err(|error| {
-        anyhow::anyhow!(
-            "working_dir '{}' does not exist or cannot be resolved: {error}",
-            trimmed
-        )
-    })?;
-    if !canonical_target.is_dir() {
-        anyhow::bail!("working_dir '{}' is not a directory", trimmed);
-    }
-
-    let mut allowed_roots: Vec<PathBuf> = Vec::new();
-    if let Some(coord) = coordinator_dir.map(str::trim).filter(|dir| !dir.is_empty())
-        && let Ok(coord_canon) = std::fs::canonicalize(coord)
-    {
-        if let Some(git_common) = super::git_common_dir_for(&coord_canon)
-            && let Some(repo_parent) = git_common.parent()
-            && let Ok(repo_canon) = std::fs::canonicalize(repo_parent)
-        {
-            allowed_roots.push(repo_canon);
-        }
-        allowed_roots.push(coord_canon);
-    }
-    if let Ok(rayu_dir) = crate::storage::rayu_dir() {
-        let worktrees_root = rayu_dir.join("worktrees");
-        if let Ok(worktrees_canon) = std::fs::canonicalize(&worktrees_root) {
-            allowed_roots.push(worktrees_canon);
-        } else if let Ok(rayu_canon) = std::fs::canonicalize(&rayu_dir) {
-            allowed_roots.push(rayu_canon.join("worktrees"));
-        }
-    }
-
-    if allowed_roots.is_empty()
-        || !allowed_roots
-            .iter()
-            .any(|root| canonical_target.starts_with(root))
-    {
-        anyhow::bail!(
-            "Refusing to spawn worker outside the coordinator workspace or ~/.rayu/worktrees: '{}'",
-            canonical_target.display()
-        );
-    }
-
-    Ok(canonical_target.display().to_string())
-}
-
-fn cleanup_prepared_visible_spawn_session(session_id: &str) {
-    crate::session_env::remove_session_env(session_id);
-    crate::tool::permission_modes::forget(session_id);
-    clear_headed_startup_message(session_id);
-    if let Ok(path) = crate::session::session_path(session_id)
-        && let Err(error) = std::fs::remove_file(&path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::logging::warn(&format!(
-            "Failed to clean prepared session file {}: {error}",
-            path.display()
-        ));
-    }
-    if let Ok(path) = crate::session::session_journal_path(session_id)
-        && let Err(error) = std::fs::remove_file(&path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        crate::logging::warn(&format!(
-            "Failed to clean prepared session file {}: {error}",
-            path.display()
-        ));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare_visible_spawn_session<F>(
-    working_dir: Option<&str>,
-    model_override: Option<&str>,
-    provider_key_override: Option<&str>,
-    route_api_method_override: Option<&str>,
-    effort_override: Option<&str>,
-    selfdev_requested: bool,
-    startup_message: Option<&str>,
-    launch_visible: F,
-) -> anyhow::Result<(String, bool)>
-where
-    F: FnOnce(&str, &std::path::Path, bool, Option<&str>) -> anyhow::Result<bool>,
-{
-    let provider_key = provider_key_for_spawn_model(model_override, provider_key_override);
-    let (new_session_id, cwd) = create_visible_spawn_session(
-        working_dir,
-        model_override,
-        provider_key.as_deref(),
-        route_api_method_override,
-        effort_override,
-        selfdev_requested,
-    )?;
-
-    if let Some(message) = startup_message {
-        persist_headed_startup_message(&new_session_id, message);
-    }
-
-    match launch_visible(
-        &new_session_id,
-        &cwd,
-        selfdev_requested,
-        provider_key.as_deref(),
-    ) {
-        Ok(launched) => {
-            if !launched {
-                cleanup_prepared_visible_spawn_session(&new_session_id);
-            }
-            Ok((new_session_id, launched))
-        }
-        Err(error) => {
-            cleanup_prepared_visible_spawn_session(&new_session_id);
-            Err(error)
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "visible spawn registration updates swarm state, event history, and UI delivery metadata together"
-)]
-async fn register_visible_spawned_member(
-    session_id: &str,
-    swarm_id: &str,
-    working_dir: Option<&str>,
-    has_startup_message: bool,
-    report_back_to_session_id: Option<&str>,
-    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
-    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
-    event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
-    event_counter: &Arc<std::sync::atomic::AtomicU64>,
-    swarm_event_tx: &broadcast::Sender<SwarmEvent>,
-) {
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    let now = Instant::now();
-    let friendly_name = crate::id::extract_session_name(session_id)
-        .map(|name| name.to_string())
-        .unwrap_or_else(|| session_id.to_string());
-    let (status, detail) = if has_startup_message {
-        ("running".to_string(), Some("startup queued".to_string()))
-    } else {
-        ("spawned".to_string(), Some("launching client".to_string()))
-    };
-
-    {
-        let mut members = swarm_members.write().await;
-        members.insert(
-            session_id.to_string(),
-            SwarmMember {
-                session_id: session_id.to_string(),
-                event_tx,
-                event_txs: HashMap::new(),
-                working_dir: working_dir.map(PathBuf::from),
-                swarm_id: Some(swarm_id.to_string()),
-                swarm_enabled: true,
-                status,
-                detail,
-                task_label: None,
-                friendly_name: Some(friendly_name),
-                report_back_to_session_id: report_back_to_session_id.map(str::to_string),
-                latest_completion_report: None,
-                role: "agent".to_string(),
-                joined_at: now,
-                last_status_change: now,
-                is_headless: false,
-                output_tail: None,
-                todo_progress: None,
-                todo_items: Vec::new(),
-                runtime: crate::protocol::SwarmMemberRuntime::default(),
-            },
-        );
-    }
-
-    {
-        let mut swarms = swarms_by_id.write().await;
-        swarms
-            .entry(swarm_id.to_string())
-            .or_insert_with(HashSet::new)
-            .insert(session_id.to_string());
-    }
-
-    record_swarm_event_for_session(
-        session_id,
-        SwarmEventType::MemberChange {
-            action: "joined".to_string(),
-        },
-        swarm_members,
-        event_history,
-        event_counter,
-        swarm_event_tx,
-    )
-    .await;
-    broadcast_swarm_status(swarm_id, swarm_members, swarms_by_id).await;
-}
+mod visible_spawn;
+use visible_spawn::{
+    prepare_visible_spawn_session, register_visible_spawned_member,
+    validate_agent_spawn_working_dir,
+};
 
 /// Resolve the reasoning effort for a spawned swarm worker (#1165).
 ///
@@ -433,9 +240,8 @@ async fn register_visible_spawned_member(
 #[path = "spawn_policy.rs"]
 mod spawn_policy;
 use spawn_policy::inherit_coordinator_selection;
-pub(super) use spawn_policy::{
-    is_inherit_sentinel, resolve_swarm_spawn_effort, resolve_swarm_spawn_mode,
-};
+pub use spawn_policy::{is_clear_default_sentinel, is_inherit_sentinel};
+pub(super) use spawn_policy::{resolve_swarm_spawn_effort, resolve_swarm_spawn_mode};
 #[expect(
     clippy::too_many_arguments,
     reason = "server-side swarm spawning needs session, swarm state, provider, and event sinks together"
@@ -634,19 +440,30 @@ async fn spawn_swarm_agent_with_policy(
     client_connections: &ClientConnections,
 ) -> anyhow::Result<String> {
     let agents_config = &crate::config::config().agents;
-    // A profile reference (`profile:<name>` or a bare profile name) is a
-    // user-approved choice: map it to the profile's model and effort before
-    // the raw-model policy check, which only governs agent-invented models.
-    // Explicit human UI `/swarm spawn` requests set `enforce_agent_model_policy = false`.
     let profiles = crate::session::effective_agent_profiles_for(req_session_id);
-    let (requested_model, profile_effort, profile_name) =
-        resolve_requested_profile(requested_model, &profiles)?;
-    if enforce_agent_model_policy && profile_name.is_none() {
-        agents_config
-            .validate_swarm_model_request(requested_model.as_deref())
-            .map_err(anyhow::Error::msg)?;
-    }
-    let requested_effort = requested_effort.or(profile_effort);
+    // Enforce who may override on the server regardless of cached prompts, old
+    // clients, alternative task routes, or legacy `swarm_model_autoselect`:
+    // agent-initiated spawns (`enforce_agent_model_policy = true`) cannot supply
+    // a raw model, suggested profile, or effort to beat the effective worker
+    // policy. Authenticated human launches (`enforce_agent_model_policy = false`)
+    // and user-selected session/global pins or profiles remain honored.
+    let (effective_requested_model, effective_requested_effort) = if enforce_agent_model_policy {
+        if requested_model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+            || requested_effort
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+        {
+            crate::logging::info(&format!(
+                "Ignoring agent-supplied swarm worker override (model={:?}, effort={:?}) for coordinator {}; worker model follows user/admin policy",
+                requested_model, requested_effort, req_session_id
+            ));
+        }
+        (None, None)
+    } else {
+        (requested_model, requested_effort)
+    };
     let explicit_working_dir = working_dir
         .as_deref()
         .map(str::trim)
@@ -669,53 +486,55 @@ async fn spawn_swarm_agent_with_policy(
     } else {
         coordinator_working_dir
     };
-    let coordinator = resolve_coordinator_spawn_identity(req_session_id, sessions).await;
+    let routing_ctx = resolve_coordinator_routing_context(
+        req_session_id,
+        sessions,
+        provider_template,
+        client_connections,
+    )
+    .await;
+    let coordinator = routing_ctx.coordinator;
     let coordinator_is_canary = coordinator.is_canary;
     // Capture the requesting client's terminal env so spawn hooks place the new
     // window in the terminal the user is attached to, not the server's stale
     // startup env (#405).
     let client_terminal_env =
         client_terminal_env_for_session(req_session_id, client_connections).await;
-    let configured_swarm_model =
-        session_swarm_model(req_session_id, sessions, agents_config.swarm_model.clone()).await;
-    // A configured swarm default naming a profile also carries its effort,
-    // unless this spawn picked its own model or profile.
-    let requested_effort = requested_effort.or_else(|| {
-        if requested_model.is_some() {
-            return None;
-        }
-        let raw = crate::session::Session::read_agent_model_overrides(req_session_id)
-            .get("swarm")
-            .cloned()
-            .or_else(|| agents_config.swarm_model.clone())?;
-        crate::config::find_agent_profile(&profiles, &raw).and_then(|p| p.effort.clone())
-    });
     let resolved_spawn_mode = resolve_swarm_spawn_mode(spawn_mode, agents_config.swarm_spawn_mode);
-    let selection = resolve_swarm_spawn_selection(
-        requested_model.clone(),
-        configured_swarm_model.clone(),
-        &coordinator,
-    );
-    let spawn_model = selection.model.clone();
-    let spawn_provider_key = selection.provider_key.clone();
-    let spawn_route_api_method = selection.route_api_method.clone();
-    let spawn_effort = resolve_swarm_spawn_effort(
-        requested_effort.as_deref(),
-        agents_config.swarm_effort.as_deref(),
-    );
+    let decision = resolve_subagent_model_decision(&SubagentModelResolutionInput {
+        explicit_human_model: effective_requested_model.as_deref(),
+        explicit_effort: effective_requested_effort.as_deref(),
+        session_swarm_override: routing_ctx.session_swarm_override.as_deref(),
+        legacy_session_subagent_model: routing_ctx.legacy_session_subagent_model.as_deref(),
+        global_swarm_model: agents_config.swarm_model.as_deref(),
+        configured_swarm_effort: agents_config.swarm_effort.as_deref(),
+        profiles: &profiles,
+        coordinator: &coordinator,
+        rayu_admin_default: routing_ctx.rayu_admin_default,
+    })?;
+    let spawn_model = decision.model.clone();
+    let spawn_provider_key = decision.provider_key.clone();
+    let spawn_route_api_method = decision.route_api_method.clone();
+    let spawn_effort = decision.effort.clone();
+    let allow_stale_credential_fallback = !decision.is_explicit_user_pin()
+        && decision.source != SubagentModelSource::RayuAdminDefault;
     crate::logging::info(&format!(
-        "Swarm spawn model resolution: profile={:?} requested_model={:?} requested_effort={:?} configured_swarm_effort={:?} configured_swarm_model={:?} coordinator_model={:?} coordinator_provider_key={:?} coordinator_route={:?} -> spawn_model={:?} spawn_provider_key={:?} spawn_route={:?}",
-        profile_name,
-        requested_model,
-        requested_effort,
+        "Swarm spawn model resolution: source={:?} fallback={:?} profile={:?} requested_model={:?} requested_effort={:?} configured_swarm_effort={:?} coordinator_model={:?} coordinator_provider_key={:?} coordinator_route={:?} product={} rayu={} -> spawn_model={:?} spawn_provider_key={:?} spawn_route={:?} spawn_effort={:?}",
+        decision.source,
+        decision.fallback_reason,
+        decision.profile_name,
+        effective_requested_model,
+        effective_requested_effort,
         agents_config.swarm_effort,
-        configured_swarm_model,
         coordinator.model,
         coordinator.provider_key,
         coordinator.route_api_method,
+        coordinator.client_product.as_str(),
+        coordinator.is_rayu_hosted,
         spawn_model,
         spawn_provider_key,
         spawn_route_api_method,
+        spawn_effort,
     ));
 
     // Validate the explicit lane (open tasks, no blockers, and no conflicting
@@ -812,6 +631,8 @@ async fn spawn_swarm_agent_with_policy(
                 Some(req_session_id.to_string()),
                 super::headless::HeadlessMemoryScope::RealProject,
                 Some(resolved_spawn_mode),
+                Some(coordinator.client_product),
+                allow_stale_credential_fallback,
             )
             .await
             .and_then(|result_json| {
@@ -1005,16 +826,31 @@ async fn spawn_swarm_agent_with_policy(
                         let _ = events.sender().send(ServerEvent::Done { id: 0 });
                     }
                     Err(error) => {
+                        let notice = crate::rayu::extract_turn_notice_from_anyhow(&error);
+                        let effective_stop_reason = if stop_reason
+                            != crate::protocol::TurnStopReason::Crash
+                            && notice.as_ref().is_some_and(|n| {
+                                n.severity == crate::protocol::TurnNoticeSeverity::Limit
+                            }) {
+                            crate::protocol::TurnStopReason::LimitReached
+                        } else {
+                            stop_reason
+                        };
+                        let retry_after_secs = notice
+                            .as_ref()
+                            .filter(|n| n.transient)
+                            .and_then(|n| n.reset_seconds);
                         let message = crate::util::format_error_chain(&error);
                         let _ = events.sender().send(ServerEvent::TurnStopped {
-                            reason: stop_reason,
+                            reason: effective_stop_reason,
                             message: message.clone(),
                             provider_stop_reason: None,
+                            notice: notice.map(Box::new),
                         });
                         let _ = events.sender().send(ServerEvent::Error {
                             id: 0,
                             message,
-                            retry_after_secs: None,
+                            retry_after_secs,
                         });
                     }
                 }
@@ -1093,6 +929,113 @@ pub(super) async fn handle_comm_spawn(
         client_connections,
     )
     .await;
+}
+
+/// Outcome of a direct server-side human worker launch (`/subagent`, `/review`,
+/// `/judge`, `Request::RunSubagent`).
+pub(super) struct HumanSubagentSpawnOutcome {
+    pub(super) session_id: String,
+}
+
+/// Authenticated human worker spawn invoked directly from server-owned UI /
+/// runtime-command handlers (`Request::RunSubagent`, `RuntimeCommand::Subagent`,
+/// `RuntimeCommand::Review`, `RuntimeCommand::Judge`).
+///
+/// Passing `explicit_human_model = None` delegates cleanly to the shared
+/// resolver (`session override > legacy pin > global > Rayu admin default >
+/// inherit parent`) without turning defaults into one-run overrides. Passing
+/// `Some(model)` honors the human's explicit one-run override (or role model for
+/// `/review` / `/judge`), including profile effort, without going through the
+/// agent-facing `Request::CommSpawn` boundary.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn spawn_human_subagent_direct(
+    req_session_id: &str,
+    label: &str,
+    prompt: &str,
+    working_dir: Option<String>,
+    explicit_human_model: Option<String>,
+    permission_mode_override: Option<crate::protocol::PermissionMode>,
+    sessions: &SessionAgents,
+    global_session_id: &Arc<RwLock<String>>,
+    provider_template: &Arc<dyn Provider>,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_coordinators: &Arc<RwLock<HashMap<String, String>>>,
+    swarm_plans: &Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    channel_subscriptions: &ChannelSubscriptions,
+    channel_subscriptions_by_session: &ChannelSubscriptions,
+    event_history: &Arc<RwLock<std::collections::VecDeque<SwarmEvent>>>,
+    event_counter: &Arc<std::sync::atomic::AtomicU64>,
+    swarm_event_tx: &broadcast::Sender<SwarmEvent>,
+    mcp_pool: &Arc<crate::mcp::SharedMcpPool>,
+    soft_interrupt_queues: &SessionInterruptQueues,
+    swarm_mutation_runtime: &SwarmMutationRuntime,
+    client_connections: &ClientConnections,
+) -> anyhow::Result<HumanSubagentSpawnOutcome> {
+    let label = label.trim();
+    let label = if label.is_empty() { "subagent" } else { label };
+    let prompt_opt = (!prompt.trim().is_empty()).then(|| prompt.to_string());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let nonce = Some(crate::id::new_id("human_subagent"));
+    let explicit_human_model = explicit_human_model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+
+    handle_comm_spawn_with_policy(
+        0,
+        req_session_id.to_string(),
+        None,
+        false,
+        working_dir,
+        prompt_opt,
+        nonce,
+        None,
+        explicit_human_model,
+        None,
+        Some(label.to_string()),
+        None,
+        permission_mode_override,
+        false,
+        &tx,
+        sessions,
+        global_session_id,
+        provider_template,
+        swarm_members,
+        swarms_by_id,
+        swarm_coordinators,
+        swarm_plans,
+        channel_subscriptions,
+        channel_subscriptions_by_session,
+        event_history,
+        event_counter,
+        swarm_event_tx,
+        mcp_pool,
+        soft_interrupt_queues,
+        swarm_mutation_runtime,
+        client_connections,
+    )
+    .await;
+
+    let mut spawned_id: Option<String> = None;
+    let mut spawn_error: Option<String> = None;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            ServerEvent::CommSpawnResponse { new_session_id, .. } if !new_session_id.is_empty() => {
+                spawned_id = Some(new_session_id);
+            }
+            ServerEvent::Error { message, .. } => {
+                spawn_error = Some(message);
+            }
+            _ => {}
+        }
+    }
+    if let Some(error) = spawn_error {
+        anyhow::bail!(error);
+    }
+    let session_id = spawned_id
+        .ok_or_else(|| anyhow::anyhow!("Spawn succeeded but new session ID was not returned."))?;
+    Ok(HumanSubagentSpawnOutcome { session_id })
 }
 
 /// User-initiated `/swarm spawn` from Desktop/VS Code/TUI bypasses the
@@ -1334,15 +1277,52 @@ pub(super) async fn handle_comm_list_models(
     req_session_id: &str,
     sessions: &SessionAgents,
     provider_template: &Arc<dyn Provider>,
+    client_connections: &ClientConnections,
     send_event: impl FnOnce(ServerEvent),
 ) {
-    let coordinator = resolve_coordinator_spawn_identity(req_session_id, sessions).await;
+    let routing_ctx = resolve_coordinator_routing_context(
+        req_session_id,
+        sessions,
+        provider_template,
+        client_connections,
+    )
+    .await;
+    let config = crate::config::Config::load();
+    let profiles = crate::session::effective_agent_profiles_for(req_session_id);
+    let effective_worker_model = resolve_subagent_model_decision(&SubagentModelResolutionInput {
+        explicit_human_model: None,
+        explicit_effort: None,
+        session_swarm_override: routing_ctx.session_swarm_override.as_deref(),
+        legacy_session_subagent_model: routing_ctx.legacy_session_subagent_model.as_deref(),
+        global_swarm_model: config.agents.swarm_model.as_deref(),
+        configured_swarm_effort: config.agents.swarm_effort.as_deref(),
+        profiles: &profiles,
+        coordinator: &routing_ctx.coordinator,
+        rayu_admin_default: routing_ctx.rayu_admin_default,
+    })
+    .ok()
+    .and_then(|decision| {
+        if decision.source == SubagentModelSource::InheritParent {
+            None
+        } else {
+            decision
+                .model
+                .as_deref()
+                .map(|model| format!("{model} ({})", decision.source_summary()))
+        }
+    });
 
     let agent = {
         let agent_sessions = sessions.read().await;
         agent_sessions.get(req_session_id).cloned()
     };
-    let model_routes = match agent.as_ref().and_then(|agent| agent.try_lock().ok()) {
+    let model_routes = match agent.as_ref().and_then(|agent| match agent.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            crate::logging::debug(&format!("comm_session model_routes try_lock busy: {err}"));
+            None
+        }
+    }) {
         Some(agent_guard) => agent_guard.model_routes(),
         // Agent busy (mid-turn, the common case for tool calls) or not
         // resident: the provider template exposes the same route catalog.
@@ -1351,13 +1331,8 @@ pub(super) async fn handle_comm_list_models(
 
     send_event(ServerEvent::CommListModelsResponse {
         id,
-        current_model: coordinator.model,
-        configured_swarm_model: session_swarm_model(
-            req_session_id,
-            sessions,
-            crate::config::Config::load().agents.swarm_model,
-        )
-        .await,
+        current_model: routing_ctx.coordinator.model,
+        configured_swarm_model: effective_worker_model,
         model_routes,
     });
 }
@@ -1490,6 +1465,7 @@ pub(super) async fn handle_comm_stop(
                 reason: crate::protocol::TurnStopReason::Interrupted,
                 message: format!("Stopped by coordinator {req_session_id}"),
                 provider_stop_reason: None,
+                notice: None,
             },
         )
         .await;

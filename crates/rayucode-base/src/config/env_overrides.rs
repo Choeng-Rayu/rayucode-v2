@@ -163,6 +163,11 @@ impl Config {
         {
             self.tools.codemode = parsed;
         }
+        if let Ok(v) = std::env::var("RAYU_DEFERRED_BUILTINS")
+            && let Some(parsed) = parse_env_bool(&v)
+        {
+            self.tools.deferred_builtins = parsed;
+        }
 
         // ACP adapter
         if let Ok(v) = std::env::var("RAYU_ACP_PROFILE") {

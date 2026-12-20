@@ -827,16 +827,22 @@ impl App {
 
         self.extract_session_memories().await;
 
-        Ok(RunResult {
+        Ok(self.build_run_result(Some(self.session.id.clone())))
+    }
+
+    fn build_run_result(&mut self, session_id: Option<String>) -> RunResult {
+        RunResult {
             reload_session: self.reload_requested.take(),
             rebuild_session: self.rebuild_requested.take(),
             update_session: self.update_requested.take(),
             restart_session: self.restart_requested.take(),
             hibernate_session: self.hibernate_exit_requested.take(),
             cloud_handoff: self.cloud_handoff_requested.take(),
+            logout_reauth: self.logout_reauth_requested,
+            logout_reauth_notice: self.logout_reauth_notice.take(),
             exit_code: self.requested_exit_code,
-            session_id: Some(self.session.id.clone()),
-        })
+            session_id,
+        }
     }
 
     /// Run the TUI in remote mode, connecting to a server
@@ -1172,20 +1178,12 @@ impl App {
             }
         }
 
-        Ok(RunResult {
-            reload_session: self.reload_requested.take(),
-            rebuild_session: self.rebuild_requested.take(),
-            update_session: self.update_requested.take(),
-            restart_session: self.restart_requested.take(),
-            hibernate_session: self.hibernate_exit_requested.take(),
-            cloud_handoff: self.cloud_handoff_requested.take(),
-            exit_code: self.requested_exit_code,
-            session_id: if self.is_remote {
-                self.remote_session_id.clone()
-            } else {
-                Some(self.session.id.clone())
-            },
-        })
+        let session_id = if self.is_remote {
+            self.remote_session_id.clone()
+        } else {
+            Some(self.session.id.clone())
+        };
+        Ok(self.build_run_result(session_id))
     }
 
     /// Run the TUI in replay mode, playing back a timeline of events.

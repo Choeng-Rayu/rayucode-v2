@@ -45,7 +45,7 @@ pub use project_activity::*;
 pub use rayucode_session_types::{
     FileChangeActionKind, FileChangeActionResponse, FileChangeConflict, FileChangeDiffPayload,
     FileChangeEntrySummary, FileChangeHunk, FileChangeKind, FileChangeStatus, FileChangesSnapshot,
-    TurnStopReason,
+    TurnNotice, TurnNoticeSeverity, TurnStopReason,
 };
 
 use rayucode_batch_types::BatchProgress;

@@ -1322,9 +1322,7 @@ impl App {
         }
 
         // An active permission, question, or model-access modal hides full-screen overlays and replaces the composer.
-        let question_active = self.permission_dialog.is_some()
-            || self.question_dialog.is_some()
-            || self.model_access_dialog.is_some();
+        let question_active = self.has_bottom_panel_dialog();
         if !question_active && self.panel_image_preview.is_some() {
             if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
                 self.close_panel_image_preview();
@@ -1453,10 +1451,6 @@ impl App {
             picker_cell.borrow_mut().handle_overlay_mouse(mouse);
             finish_mouse_event!(false, "login_picker_overlay");
         }
-        if !question_active && let Some(ref picker_cell) = self.account_picker_overlay {
-            picker_cell.borrow_mut().handle_overlay_mouse(mouse);
-            finish_mouse_event!(false, "account_picker_overlay");
-        }
         if !question_active && let Some(view) = crate::tui::TuiState::transcript_view(self) {
             let editing = view.editing.is_some();
             if self.copy_selection_mode
@@ -1468,6 +1462,7 @@ impl App {
                 if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
                     && (self.try_cycle_image_expand_at(mouse.column, mouse.row)
                         || self.try_toggle_swarm_expand_at(mouse.column, mouse.row)
+                        || self.try_handle_rich_chat_click(mouse, false).is_some()
                         || self.try_open_link_at(mouse.column, mouse.row))
                 {
                     finish_mouse_event!(false, "transcript_detail_click");
@@ -1988,10 +1983,7 @@ impl App {
         };
         self.scroll_offset = self.scroll_offset.saturating_add(amount);
         let changed = if self.scroll_offset >= bottom_threshold
-            && (self.transcript_view.is_none()
-                || self.permission_dialog.is_some()
-                || self.question_dialog.is_some()
-                || self.model_access_dialog.is_some())
+            && (self.transcript_view.is_none() || self.has_bottom_panel_dialog())
         {
             self.follow_chat_bottom();
             true

@@ -6,9 +6,10 @@ RayuCode is published directly from the **public** repository `Choeng-Rayu/rayuc
 
 | Component | Visibility | Purpose |
 |---|---|---|
-| `Choeng-Rayu/rayucode-v2` | **Public** | Rust source code, GitHub Actions release pipeline (`.github/workflows/release.yml`), official GitHub Releases (`.tar.gz`, `.exe`, `SHA256SUMS`), `release-metadata` branch (`releases/` fallback metadata), and canonical `scripts/install.{sh,ps1}` |
-| `Choeng-Rayu/rayu-web` (`rayucode.com`) | **Private** (site public) | Serves `/install`, `/install.sh`, `/install.ps1` (Rust v3) and `/install-rayu-legacy.{sh,ps1}` (Node v2) |
-| `Choeng-Rayu/rayu-cli` | **Public** | Legacy Node v2 repo — hosts the one-time `rayu-v3-migrator` release & `@rayu-dev/rayu-cli@2.6.0` npm bridge so existing Node users upgrade on `rayu update` |
+| `Choeng-Rayu/rayucode-v2` | **Public** | Rust engine source code, GitHub Actions release pipeline (`.github/workflows/release.yml`), official GitHub Releases (`.tar.gz`, `.exe`, `zstd` deltas, `SHA256SUMS`), `release-metadata` branch, and canonical `scripts/install.{sh,ps1}` |
+| `Choeng-Rayu/rayucode-app` | **Public** | RayuCode Desktop (Electron) & VS Code extension; notified via `engine-released` `repository_dispatch` and syncs engine assets via `scripts/sync-engine.mjs` / `stage-rayu-binary.mjs` |
+| `Choeng-Rayu/rayu-web` (`rayucode.com`) | **Private** (site public) | Serves `/install`, `/install.sh`, `/install.ps1` (CLI), `/desktop`, `/install-desktop.{sh,ps1}` (Desktop), and `/docs` (synced from `Rayu-Code/RayuCode-Docs`) |
+| `Choeng-Rayu/rayu-cli` | **Public** | Historical legacy Node v2 repo (`rayu-v3-migrator` bridge for `@rayu-dev/rayu-cli@2.6.0` upgrades) |
 
 ## Zero-Secret Setup
 
@@ -17,9 +18,11 @@ Because `Choeng-Rayu/rayucode-v2` is **public**, no external Personal Access Tok
 - Standard GitHub-hosted runners (`ubuntu-22.04`, `ubuntu-24.04-arm`, `macos-latest`, `macos-15-intel`, `windows-latest`, `windows-11-arm`) are **free and unlimited** on public repositories.
 - `.github/workflows/release.yml` grants `permissions: contents: write` only on the `publish-public-release` job and uses the built-in `${{ github.token }}` to publish releases and update the dedicated `release-metadata` orphan branch (so `main` history is never polluted with bot commits).
 
-### Optional Build Variables in `Choeng-Rayu/rayucode-v2`
-Under **Settings → Secrets and variables → Actions → Variables**:
-- `RAYU_FALLBACK_MODEL` — defaults to `deepseek-v4.1-flash-1017-cloud`
+### Optional Variables & Secrets in `Choeng-Rayu/rayucode-v2`
+Under **Settings → Secrets and variables → Actions**:
+- Variable `RAYU_FALLBACK_MODEL` — defaults to `deepseek-v4.1-flash-1017-cloud`
+- Secret `RAYUCODE_APP_DISPATCH_TOKEN` — optional PAT for `notify-desktop-repo` (`engine-released` `repository_dispatch` to `Choeng-Rayu/rayucode-app`)
+- Windows Authenticode signing (`sign-windows` job, optional unless `WINDOWS_SIGNING_REQUIRED=true`): `SIGNPATH_API_TOKEN` / `SIGNPATH_ORGANIZATION_ID`, or Azure (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` or `AZURE_CLIENT_SECRET`, `WINDOWS_SIGNING_*` / `AZURE_SIGNING_*`), or `WIN_CSC_LINK` / `WIN_CSC_KEY_PASSWORD` (see [`WINDOWS.md`](./WINDOWS.md))
 
 ## Supported Release Matrix (6 Native Targets)
 
@@ -48,20 +51,19 @@ GitHub Actions (`.github/workflows/release.yml`) automatically:
    - If you manually bump `version` in `Cargo.toml` higher than the latest tag (e.g. `3.1.0` or `4.0.0`), it releases that exact minor/major version instead.
    - To push a non-release commit (like a quick README fix) to `main` without building, include `[skip release]` in the commit message.
 2. Validates `Cargo.lock`, `install.sh` syntax, conversion tests, legacy migration tests, and setup friction tests, and auto-generates release notes (using `changelog/v<VERSION>.json` if present, or commit history since the previous tag).
-3. Compiles and natively smoke-tests all 6 Linux, macOS, and Windows targets in parallel (with `RAYU_BUILD_SEMVER` pinned to the new version, so `rayu --version` and `rayu update` report the exact new release without bot commits back to `main`).
-4. **Only after all 6 builds succeed**: creates tag `v<VERSION>` on the validated commit, generates unified `SHA256SUMS`, updates the `release-metadata` branch (`releases/latest/version`, `releases/v<VERSION>/{SHA256SUMS,download-bases}`), and publishes the public GitHub Release on `Choeng-Rayu/rayucode-v2`.
-5. Runs an anonymous (`GITHUB_TOKEN` & `GH_TOKEN` unset) verification job downloading every asset, verifying `sha256sum -c SHA256SUMS`, and smoke-testing `scripts/install.sh` in a sandboxed `$HOME`.
+3. Compiles and natively smoke-tests all 6 Linux, macOS, and Windows targets in parallel using **`RAYU_USE_PLAIN_CARGO: "1"`** and **`dtolnay/rust-toolchain@stable`** (with `RAYU_BUILD_SEMVER` pinned to the new version, so `rayu --version` and `rayu update` report the exact new release without bot commits back to `main`).
+4. Runs **`sign-windows`** on `windows-latest` to optionally Authenticode-sign both Windows `.exe` binaries (`SignPath`, `Azure Artifact Signing`, or `WIN_CSC_LINK`, enforced when `WINDOWS_SIGNING_REQUIRED=true`), verify PE signatures (`scripts/verify_public_release.py`), and package `.tar.gz` archives.
+5. **Only after all 6 builds (8 assets) succeed** (`publish-public-release`): builds `zstd` binary deltas (`scripts/build_release_deltas.py`), generates unified `SHA256SUMS`, creates tag `v<VERSION>` on the validated commit, updates the `release-metadata` branch (`releases/latest/version`, `releases/v<VERSION>/{SHA256SUMS,download-bases}`), and publishes the public GitHub Release on `Choeng-Rayu/rayucode-v2`.
+6. Runs **`verify-public-release`** (anonymous download with `GITHUB_TOKEN` & `GH_TOKEN` unset, verifying `sha256sum -c SHA256SUMS` and `scripts/install.sh`) and **`notify-desktop-repo`** (dispatches `engine-released` to `Choeng-Rayu/rayucode-app` when `RAYUCODE_APP_DISPATCH_TOKEN` is set).
 
 > You can also rebuild any existing tag or trigger a release manually via **Actions → Release → Run workflow** (leave `tag` blank to auto-release `main`, or enter a tag like `v3.0.1` to rebuild it). Manual `git tag vX.Y.Z && git push origin vX.Y.Z` still works too.
 
-## Verifying `rayu-web` and `rayu-cli` Installer Sync
+## Verifying `rayu-web` Installer Sync
 
-Whenever `scripts/install.sh` or `scripts/install.ps1` changes in `rayucode-v2`, sync them to `rayu-web` and `rayu-cli` and verify:
+Whenever `scripts/install.sh` or `scripts/install.ps1` changes in `rayucode-v2` (or `scripts/install-desktop.{sh,ps1}` changes in `rayucode-app`), sync them to `rayu-web` and verify:
 ```bash
 cp ../rayucode-v2/scripts/install.sh ../rayu-web/public/install.sh
 cp ../rayucode-v2/scripts/install.ps1 ../rayu-web/public/install.ps1
-cp ../rayucode-v2/scripts/install.sh ../rayu-cli/rayu/install.sh
-cp ../rayucode-v2/scripts/install.ps1 ../rayu-cli/rayu/install.ps1
 bash ../rayu-web/scripts/check-installer-sync.sh
 ```
 

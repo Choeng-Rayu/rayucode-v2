@@ -15,7 +15,6 @@ use crate::protocol::{
 use anyhow::Result;
 use async_trait::async_trait;
 use rayucode_swarm_core::validate_swarm_tldr;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -234,7 +233,7 @@ async fn spawn_assignment_session(ctx: &ToolContext, params: &CommunicateInput) 
         initial_message: None,
         request_nonce: Some(fresh_spawn_request_nonce(ctx)),
         spawn_mode: params.spawn_mode.clone(),
-        model: params.spawn_model(),
+        model: effective_tool_spawn_model(ctx.execution_mode, params),
         // Worker effort is not agent-controlled: the server applies
         // `agents.swarm_effort` (default "low").
         effort: None,
@@ -494,26 +493,24 @@ fn format_swarm_model_list_inner(
     ));
     match configured_swarm_model {
         Some(pin) if !pin.trim().is_empty() => {
-            out.push_str(&format!("Configured agents.swarm_model default: {pin}\n"));
+            out.push_str(&format!(
+                "Effective subagent worker model: {pin} (governed by user/admin policy; coordinator cannot override)\n"
+            ));
         }
         _ => out.push_str(
-            "No agents.swarm_model default configured. Choose a profile or model per task; omitting both inherits the coordinator's model.\n",
+            "Subagent worker model follows user/admin policy (inherits coordinator when unpinned; coordinator cannot override).\n",
         ),
     }
     if model_routes.is_empty() {
-        out.push_str("\nNo model routes reported. Omit model to use the configured default.");
+        out.push_str(
+            "\nNo model routes reported. Worker models follow user/admin subagent policy.",
+        );
         return out;
     }
-    let agents = &crate::config::config().agents;
-    let header = if agents.strict_swarm_model_allowlist() {
-        "Model routes (only exact agents.swarm_model_allowlist entries may be passed as model):"
-    } else if agents.swarm_model_autoselect {
-        "Model routes (pass `model` as `<model>` or `<provider>:<model>` to pick per task):"
-    } else {
-        "Model routes (informational only, raw model selection is disabled; use a profile):"
-    };
     out.push('\n');
-    out.push_str(header);
+    out.push_str(
+        "Model routes (informational only; worker models follow user/admin policy and cannot be overridden by the coordinator):",
+    );
     out.push('\n');
     for route in model_routes {
         let availability = if route.available {
@@ -584,145 +581,8 @@ const ADVERTISED_SWARM_ACTIONS: &[&str] = &[
     "list_swarms",
 ];
 
-#[derive(Clone, Deserialize)]
-struct CommunicateInput {
-    action: String,
-    #[serde(default)]
-    key: Option<String>,
-    #[serde(default)]
-    value: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    to_session: Option<String>,
-    /// Cross-swarm DM target: swarm label or id (see list_swarms).
-    #[serde(default)]
-    to_swarm: Option<String>,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    proposer_session: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    target_session: Option<String>,
-    #[serde(default)]
-    role: Option<String>,
-    #[serde(default)]
-    working_dir: Option<String>,
-    #[serde(default)]
-    initial_message: Option<String>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    task_id: Option<String>,
-    #[serde(default)]
-    spawn_if_needed: Option<bool>,
-    #[serde(default)]
-    prefer_spawn: Option<bool>,
-    #[serde(default)]
-    plan_items: Option<Vec<PlanItem>>,
-    #[serde(default)]
-    target_status: Option<Vec<String>>,
-    #[serde(default)]
-    session_ids: Option<Vec<String>>,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    timeout_minutes: Option<u64>,
-    #[serde(default)]
-    wake: Option<bool>,
-    #[serde(default)]
-    background: Option<bool>,
-    #[serde(default)]
-    notify: Option<bool>,
-    #[serde(default)]
-    delivery: Option<CommDeliveryMode>,
-    #[serde(default)]
-    force: Option<bool>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    validation: Option<String>,
-    #[serde(default)]
-    follow_up: Option<String>,
-    #[serde(default)]
-    spawn_mode: Option<String>,
-    /// One-line summary shown collapsed in the recipient's UI for long
-    /// message/report bodies. Required when the body exceeds the collapse
-    /// threshold.
-    #[serde(default)]
-    tldr: Option<String>,
-    /// Optional model override. Under a strict allowlist only exact entries
-    /// pass. Otherwise the coordinator may choose (`swarm_model_autoselect`).
-    #[serde(default)]
-    model: Option<String>,
-    /// User agent profile name. Resolves to the profile's model and effort.
-    #[serde(default)]
-    profile: Option<String>,
-    /// Short human-readable label for a spawned agent shown in swarm UI.
-    /// Required and nonblank for the explicit `spawn` action.
-    #[serde(default)]
-    label: Option<String>,
-    /// Phase (todo `stage`) a spawned worker's lane joins. Defaults to the
-    /// active phase.
-    #[serde(default, alias = "stage")]
-    phase: Option<u32>,
-    /// Explicitly reassign a lane already owned by another live worker.
-    #[serde(default)]
-    reassign: Option<bool>,
-    /// Internal-only worker permission mode pin (honored only under
-    /// `ToolExecutionMode::Direct`, e.g. `/review` and `/judge` read-only workers).
-    #[serde(default)]
-    permission_mode: Option<crate::protocol::PermissionMode>,
-}
-
-impl CommunicateInput {
-    /// The model field forwarded to the server: a profile wins and travels as
-    /// `profile:<name>` so the server resolves it with session profiles.
-    fn spawn_model(&self) -> Option<String> {
-        self.profile
-            .as_deref()
-            .map(str::trim)
-            .filter(|profile| !profile.is_empty())
-            .map(|profile| {
-                format!(
-                    "profile:{}",
-                    profile.strip_prefix("profile:").unwrap_or(profile).trim()
-                )
-            })
-            .or_else(|| self.model.clone())
-    }
-
-    fn spawn_initial_message(&self) -> Option<String> {
-        self.initial_message
-            .as_ref()
-            .filter(|message| !message.trim().is_empty())
-            .cloned()
-            .or_else(|| {
-                self.prompt
-                    .as_ref()
-                    .filter(|prompt| !prompt.trim().is_empty())
-                    .cloned()
-            })
-    }
-
-    fn required_spawn_label(&self) -> anyhow::Result<String> {
-        let label = self
-            .label
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("'label' is required for spawn action"))?
-            .trim();
-        if label.is_empty() {
-            return Err(anyhow::anyhow!(
-                "'label' must not be blank for spawn action"
-            ));
-        }
-        Ok(label.to_string())
-    }
-}
+mod input;
+use input::CommunicateInput;
 
 /// Map common action synonyms/typos to the canonical swarm action name. Models
 /// frequently invent near-miss verbs (e.g. `inbox` for reading messages, `send`
@@ -744,6 +604,28 @@ fn canonical_swarm_action(action: &str) -> &str {
         "assign" => "assign_task",
         "kill" | "terminate" => "stop",
         _ => action,
+    }
+}
+
+/// Strip coordinator-supplied `model`/`profile` arguments for agent-initiated
+/// tool calls so stale/cached prompts cannot override the effective subagent
+/// worker policy. The server also enforces this independently for every
+/// agent-facing socket request (`Request::CommSpawn`, `Request::CommAssignNext`).
+fn effective_tool_spawn_model(
+    execution_mode: super::ToolExecutionMode,
+    params: &CommunicateInput,
+) -> Option<String> {
+    let requested = params.spawn_model();
+    if execution_mode == super::ToolExecutionMode::Direct {
+        requested
+    } else {
+        if let Some(ignored) = requested.as_deref() {
+            crate::logging::info(&format!(
+                "Ignoring coordinator-supplied swarm worker model/profile '{ignored}' on action='{}'; worker models follow user/admin policy",
+                params.action
+            ));
+        }
+        None
     }
 }
 
@@ -911,25 +793,10 @@ impl Tool for CommunicateTool {
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         let mut params: CommunicateInput = serde_json::from_value(input)?;
-        // Profiles are user-approved and resolved server-side, so only a raw
-        // model (with no profile) goes through the model policy here.
-        if params
-            .profile
-            .as_deref()
-            .is_none_or(|profile| profile.trim().is_empty())
-        {
-            let profiles = crate::session::effective_agent_profiles_for(&ctx.session_id);
-            let names_profile = params
-                .model
-                .as_deref()
-                .is_some_and(|model| crate::config::find_agent_profile(&profiles, model).is_some());
-            if !names_profile {
-                crate::config::config()
-                    .agents
-                    .validate_swarm_model_request(params.model.as_deref())
-                    .map_err(anyhow::Error::msg)?;
-            }
-        }
+        // Coordinator tool calls cannot override worker models (neither raw
+        // `model` nor `profile`). Legacy inputs still deserialize cleanly so
+        // cached prompts do not crash; `effective_tool_spawn_model` strips them
+        // here and the server enforces the same policy on every agent route.
 
         // `to_session` and `target_session` both name a single session id. Historically
         // different actions required different field names (e.g. `dm` wanted `to_session`
@@ -1420,7 +1287,7 @@ impl Tool for CommunicateTool {
                     initial_message: params.spawn_initial_message(),
                     request_nonce: Some(fresh_spawn_request_nonce(&ctx)),
                     spawn_mode: params.spawn_mode.clone(),
-                    model: params.spawn_model(),
+                    model: effective_tool_spawn_model(ctx.execution_mode, &params),
                     // Worker effort is not agent-controlled: the server applies
                     // `agents.swarm_effort` (default "low").
                     effort: None,
@@ -1745,7 +1612,7 @@ impl Tool for CommunicateTool {
                     prefer_spawn: params.prefer_spawn,
                     spawn_if_needed: params.spawn_if_needed,
                     message: params.message.clone(),
-                    model: params.spawn_model(),
+                    model: effective_tool_spawn_model(ctx.execution_mode, &params),
                     // Worker effort is not agent-controlled: the server applies
                     // `agents.swarm_effort` (default "low").
                     effort: None,

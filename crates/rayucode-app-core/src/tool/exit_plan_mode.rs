@@ -68,9 +68,10 @@ fn handoff_message(mode: PermissionMode, notes: Option<&str>) -> String {
     let base = match mode {
         PermissionMode::Orchestrator => {
             "User approved your plan and switched the session to Orchestrator Mode. \
-             Direct edits and commands remain disabled on this coordinator session — \
-             immediately delegate the plan's workstreams to swarm workers using `swarm` \
-             (`action: \"spawn\"`), coordinate via `await_members`, and verify the results."
+             Direct file edits remain disabled on this coordinator session (while `bash` is \
+             available for commands and verification) — immediately delegate the plan's \
+             workstreams to swarm workers using `swarm` (`action: \"spawn\"`), coordinate via \
+             `await_members`, and verify the results."
         }
         PermissionMode::FullManage => {
             "User approved your plan and switched the session to Full Manage Mode. \

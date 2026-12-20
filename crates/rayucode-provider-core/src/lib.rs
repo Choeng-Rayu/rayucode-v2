@@ -76,6 +76,35 @@ use std::time::Duration;
 /// Stream of events from a provider.
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
 
+/// Status of the provider-managed (admin) default subagent model from the live
+/// catalog, resolved without performing a synchronous network fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "model", rename_all = "snake_case")]
+pub enum HostedDefaultSubagentModel {
+    /// Catalog loaded for the active product/endpoint/credential and published
+    /// an eligible (enabled, tool-capable, usable) default subagent model code.
+    Configured(String),
+    /// Catalog loaded for the active product/endpoint/credential, and no
+    /// eligible default subagent model was published (unset, restricted, or
+    /// legacy endpoint without `defaultSubagentModel`).
+    Unset,
+    /// Hosted credentials are configured, but no catalog has been fetched or
+    /// cached for the active product/endpoint/credential yet.
+    CatalogCold,
+    /// Provider does not publish a hosted admin default (or has no credentials).
+    NotApplicable,
+}
+
+impl HostedDefaultSubagentModel {
+    /// Returns the configured public model code if available.
+    pub fn configured_model(&self) -> Option<&str> {
+        match self {
+            Self::Configured(model) => Some(model.as_str()),
+            Self::Unset | Self::CatalogCold | Self::NotApplicable => None,
+        }
+    }
+}
+
 /// Provider trait for LLM backends.
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -310,6 +339,22 @@ pub trait Provider: Send + Sync {
             self.available_models_display(),
             self.model_routes(),
         )
+    }
+
+    /// Cached provider-managed (admin) default subagent model status for the
+    /// active product and credential scope. Never blocks on network I/O.
+    fn hosted_default_subagent_model(&self) -> HostedDefaultSubagentModel {
+        HostedDefaultSubagentModel::NotApplicable
+    }
+
+    /// Cached provider-managed (admin) default subagent model status for an
+    /// explicit initiating product (CLI, Desktop, VS Code) without mutating
+    /// this provider handle or taking session locks. Never blocks on network I/O.
+    fn hosted_default_subagent_model_for(
+        &self,
+        _product: rayucode_core::product::Product,
+    ) -> HostedDefaultSubagentModel {
+        self.hosted_default_subagent_model()
     }
 
     /// Prefetch any dynamic model lists (default: no-op).
@@ -1634,90 +1679,7 @@ pub struct RouteCheapnessEstimate {
     pub note: Option<String>,
 }
 
-impl RouteCheapnessEstimate {
-    pub fn metered(
-        source: RouteCostSource,
-        confidence: RouteCostConfidence,
-        input_price_per_mtok_micros: u64,
-        output_price_per_mtok_micros: u64,
-        cache_read_price_per_mtok_micros: Option<u64>,
-        note: impl Into<Option<String>>,
-    ) -> Self {
-        Self {
-            billing_kind: RouteBillingKind::Metered,
-            source,
-            confidence,
-            monthly_price_micros: None,
-            input_price_per_mtok_micros: Some(input_price_per_mtok_micros),
-            output_price_per_mtok_micros: Some(output_price_per_mtok_micros),
-            cache_read_price_per_mtok_micros,
-            included_requests_per_month: None,
-            reference_input_tokens: CHEAPNESS_REFERENCE_INPUT_TOKENS,
-            reference_output_tokens: CHEAPNESS_REFERENCE_OUTPUT_TOKENS,
-            estimated_reference_cost_micros: Some(reference_request_cost_micros(
-                input_price_per_mtok_micros,
-                output_price_per_mtok_micros,
-            )),
-            note: note.into(),
-        }
-    }
-
-    pub fn subscription(
-        source: RouteCostSource,
-        confidence: RouteCostConfidence,
-        monthly_price_micros: u64,
-        included_requests_per_month: Option<u64>,
-        note: impl Into<Option<String>>,
-    ) -> Self {
-        Self {
-            billing_kind: RouteBillingKind::Subscription,
-            source,
-            confidence,
-            monthly_price_micros: Some(monthly_price_micros),
-            input_price_per_mtok_micros: None,
-            output_price_per_mtok_micros: None,
-            cache_read_price_per_mtok_micros: None,
-            included_requests_per_month,
-            reference_input_tokens: CHEAPNESS_REFERENCE_INPUT_TOKENS,
-            reference_output_tokens: CHEAPNESS_REFERENCE_OUTPUT_TOKENS,
-            estimated_reference_cost_micros: included_requests_per_month
-                .map(|count| monthly_price_micros / count.max(1)),
-            note: note.into(),
-        }
-    }
-
-    pub fn included_quota(
-        source: RouteCostSource,
-        confidence: RouteCostConfidence,
-        monthly_price_micros: u64,
-        included_requests_per_month: Option<u64>,
-        estimated_reference_cost_micros: Option<u64>,
-        note: impl Into<Option<String>>,
-    ) -> Self {
-        Self {
-            billing_kind: RouteBillingKind::IncludedQuota,
-            source,
-            confidence,
-            monthly_price_micros: Some(monthly_price_micros),
-            input_price_per_mtok_micros: None,
-            output_price_per_mtok_micros: None,
-            cache_read_price_per_mtok_micros: None,
-            included_requests_per_month,
-            reference_input_tokens: CHEAPNESS_REFERENCE_INPUT_TOKENS,
-            reference_output_tokens: CHEAPNESS_REFERENCE_OUTPUT_TOKENS,
-            estimated_reference_cost_micros,
-            note: note.into(),
-        }
-    }
-}
-
-fn reference_request_cost_micros(
-    input_price_per_mtok_micros: u64,
-    output_price_per_mtok_micros: u64,
-) -> u64 {
-    input_price_per_mtok_micros.saturating_mul(CHEAPNESS_REFERENCE_INPUT_TOKENS) / 1_000_000
-        + output_price_per_mtok_micros.saturating_mul(CHEAPNESS_REFERENCE_OUTPUT_TOKENS) / 1_000_000
-}
+mod cheapness;
 
 #[cfg(test)]
 #[path = "saved_account_route_tests.rs"]

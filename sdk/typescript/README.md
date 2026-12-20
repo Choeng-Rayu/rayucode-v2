@@ -8,7 +8,7 @@ Unix socket. Schema drift is guarded from both sides: a Rust test fails if a
 variant is added without mirroring it here, and a Node test fails if the tag
 sets diverge.
 
-Full documentation: **[rayucode.com/sdk](https://rayucode.com/sdk)**
+Full documentation: **[rayucode.com/docs](https://rayucode.com/docs)** ([`sdk/typescript`](https://github.com/Choeng-Rayu/rayucode-v2/tree/main/sdk/typescript))
 
 ## Install
 
@@ -92,7 +92,7 @@ Swap `launch` for `connect` to drive the user's own rayu instead of a private
 instance; everything after that line is identical.
 
 A complete runnable application is available in
-[`examples/demo-app`](https://github.com/Choeng-Rayu/rayucode/tree/master/sdk/typescript/examples/demo-app).
+[`examples/demo-app`](https://github.com/Choeng-Rayu/rayucode-v2/tree/main/sdk/typescript/examples/demo-app).
 
 ```ts
 import { RayucodeClient } from "@rayu-dev/rayucode-sdk";
@@ -599,6 +599,7 @@ try {
 | `unsupported` | The runtime does not advertise `session_tools`. | Update both the rayu daemon and API bridge before using tool controls. |
 | `auth_required` | Authentication or an initialized AI provider is required before running an inference turn. | Prompt the user to sign in or configure a provider API key before retrying, preserving any user draft. |
 | `busy` | Another tool configuration request is in flight for this session. | Await the previous configuration before submitting another. |
+| `limit_reached` | The turn stopped due to a Rayu usage, pacing, plan, or model-access limit before completion. | Inspect `error.notice` for category, reset ETA, and billing/access links; do not blindly retry non-transient limits. |
 | `internal` | The bridge or daemon failed unexpectedly while handling a valid request. | Preserve the message and rayu logs, retry once if safe, then report it if reproducible. |
 
 ### Streaming and structured-output errors

@@ -21,6 +21,9 @@ pub struct Skill {
     pub allowed_tools: Option<Vec<String>>,
     pub content: String,
     pub path: PathBuf,
+    /// True when loaded from workspace-local skill dirs (`.rayu/skills`,
+    /// `.rayu/commands`, `.agents/skills`, `.claude/skills`).
+    pub is_project_local: bool,
     /// Optional auto-activation metadata from frontmatter. Absent fields keep
     /// today's behavior (skill is eligible, no extra trigger words).
     pub activation: SkillActivation,
@@ -366,15 +369,101 @@ impl SkillRegistry {
     /// Load only the project-local skill overlay for a workspace root:
     /// `./.rayu/skills/`, `./.agents/skills/`, and `./.claude/skills/`.
     ///
-    /// Loaded fresh from disk on access so edits are visible without daemon
-    /// restarts and two sessions in different repositories never see each
-    /// other's project skills. `working_dir = None` resolves against the
-    /// process cwd (single-process CLI mode).
+    /// Cached by workspace root and directory/file mtime stamps (+ disabled
+    /// config list) so repeated calls within a turn avoid redundant disk reads
+    /// while edits, additions, or removals apply immediately without daemon
+    /// restarts. `working_dir = None` resolves against the process cwd.
     pub fn load_project_overlay(working_dir: Option<&Path>) -> Result<Self> {
+        let root_key = working_dir
+            .map(Path::to_path_buf)
+            .or_else(|| match std::env::current_dir() {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    crate::logging::debug(&format!(
+                        "skill project overlay cwd lookup failed: {err}"
+                    ));
+                    None
+                }
+            })
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stamp = Self::compute_project_overlay_stamp(working_dir);
+        if let Some(cached) = cached_project_overlay(&root_key, &stamp) {
+            return Ok(cached);
+        }
+
         let mut overlay = Self::default();
         overlay.load_project_local_dirs(working_dir)?;
+        for skill in overlay.skills.values_mut() {
+            skill.is_project_local = true;
+        }
         overlay.apply_disabled_filter();
+        store_project_overlay(root_key, stamp, overlay.clone());
         Ok(overlay)
+    }
+
+    fn compute_project_overlay_stamp(working_dir: Option<&Path>) -> ProjectOverlayStamp {
+        let disabled = crate::config::config().skills.disabled.clone();
+        let dirs = [
+            Self::project_local_path(working_dir, ".claude", "skills"),
+            Self::project_local_path(working_dir, ".agents", "skills"),
+            Self::project_local_path(working_dir, ".rayu", "commands"),
+            Self::project_local_path(working_dir, ".rayu", "skills"),
+        ];
+        let mut entries = Vec::new();
+        for dir in dirs {
+            let dir_mtime = match std::fs::metadata(&dir).and_then(|m| m.modified()) {
+                Ok(ts) => Some(ts),
+                Err(err) => {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        crate::logging::debug(&format!(
+                            "skill dir metadata failed for {}: {err}",
+                            dir.display()
+                        ));
+                    }
+                    None
+                }
+            };
+            let mut children = Vec::new();
+            if let Ok(read_dir) = std::fs::read_dir(&dir) {
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let meta_res = if path.is_dir() {
+                        std::fs::metadata(path.join("SKILL.md"))
+                            .or_else(|_| std::fs::metadata(&path))
+                    } else {
+                        std::fs::metadata(&path)
+                    };
+                    let stamp = match meta_res {
+                        Ok(m) => {
+                            let modified = match m.modified() {
+                                Ok(ts) => Some(ts),
+                                Err(err) => {
+                                    crate::logging::debug(&format!(
+                                        "skill entry mtime failed for {}: {err}",
+                                        path.display()
+                                    ));
+                                    None
+                                }
+                            };
+                            Some((modified, m.len()))
+                        }
+                        Err(err) => {
+                            crate::logging::debug(&format!(
+                                "skill entry metadata failed for {}: {err}",
+                                path.display()
+                            ));
+                            None
+                        }
+                    };
+                    children.push((name, stamp));
+                }
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            entries.push((dir_mtime, children));
+        }
+        ProjectOverlayStamp { entries, disabled }
     }
 
     /// Load ALL global + optional project-local skills including those disabled
@@ -684,6 +773,7 @@ impl SkillRegistry {
             allowed_tools,
             content: body,
             path: path.to_path_buf(),
+            is_project_local: false,
             activation: SkillActivation {
                 disable_model_invocation,
                 auto_activate,
@@ -764,6 +854,7 @@ impl SkillRegistry {
             allowed_tools: Self::convert_allowed_tools(fm.allowed_tools),
             content: body,
             path: path.to_path_buf(),
+            is_project_local: false,
             // Legacy commands are user-invoked slash commands by nature.
             activation: SkillActivation {
                 disable_model_invocation: true,
@@ -1064,249 +1155,8 @@ pub struct EndorsedSkill {
     pub install: Option<&'static str>,
 }
 
-/// Curated list of skills endorsed by rayu. Used by the `/skills` command to
-/// show users which recommended skills they have installed and which they are
-/// missing. This is the single source of truth for endorsed skills.
-///
-/// The NVIDIA CUDA-X entries mirror the official NVIDIA-verified catalog at
-/// <https://github.com/NVIDIA/skills>; install them with
-/// `npx skills add nvidia/skills --skill <name> --yes`.
-pub const ENDORSED_SKILLS: &[EndorsedSkill] = &[
-    EndorsedSkill {
-        name: "optimization",
-        description: "Improve performance, latency, throughput, memory usage, or general efficiency by defining metrics, measuring, attributing bottlenecks, and prioritizing macro-optimizations.",
-        category: "rayu",
-        source: "bundled in rayu repo (.rayu/skills/optimization)",
-        install: None,
-    },
-    EndorsedSkill {
-        name: "todo-planning-skill",
-        description: "Create thorough, well-structured todo lists for long tasks, including reflection, static analysis, verification, and next-step updates.",
-        category: "rayu",
-        source: "bundled with rayu / Claude Code skills",
-        install: None,
-    },
-    EndorsedSkill {
-        name: "firefox-browser",
-        description: "Control the user's Firefox browser with their logins and cookies intact to browse, fill forms, click, screenshot, and read authenticated pages.",
-        category: "rayu",
-        source: "bundled with rayu / Claude Code skills",
-        install: None,
-    },
-    // Anthropic official skills (github.com/anthropics/skills, Apache-2.0).
-    EndorsedSkill {
-        name: "frontend-design",
-        description: "Create distinctive, production-grade frontend interfaces with high design quality (web components, pages, apps). Generates creative, polished code that avoids generic AI aesthetics.",
-        category: "Anthropic Design",
-        source: "anthropics/skills (official Anthropic catalog)",
-        install: Some(
-            "npx skills add anthropics/skills --skill frontend-design --yes (or Claude Code: /plugin marketplace add anthropics/skills)",
-        ),
-    },
-    // Obsidian Connectors official skills (github.com/obsidianmd/obsidian-skills, MIT; https://obsidian.md/help/connectors).
-    EndorsedSkill {
-        name: "obsidian-markdown",
-        description: "Create and edit Obsidian Flavored Markdown (.md) notes with wikilinks, embeds, callouts, properties, and Obsidian-specific syntax.",
-        category: "Obsidian Connectors",
-        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
-        install: Some(
-            "rayu skills install obsidian-markdown (or install all 7: rayu skills install obsidian)",
-        ),
-    },
-    EndorsedSkill {
-        name: "obsidian-bases",
-        description: "Create and edit Obsidian Bases (.base) with views, filters, formulas, and summaries.",
-        category: "Obsidian Connectors",
-        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
-        install: Some(
-            "rayu skills install obsidian-bases (or install all 7: rayu skills install obsidian)",
-        ),
-    },
-    EndorsedSkill {
-        name: "json-canvas",
-        description: "Create and edit Obsidian Canvas (.canvas) files using the JSON Canvas format with nodes, edges, groups, and connections.",
-        category: "Obsidian Connectors",
-        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
-        install: Some(
-            "rayu skills install json-canvas (or install all 7: rayu skills install obsidian)",
-        ),
-    },
-    EndorsedSkill {
-        name: "obsidian-cli",
-        description: "Interact with local Obsidian vaults via the Obsidian CLI, including searching, reading, managing notes, and plugin/theme development.",
-        category: "Obsidian Connectors",
-        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
-        install: Some(
-            "rayu skills install obsidian-cli (or install all 7: rayu skills install obsidian)",
-        ),
-    },
-    EndorsedSkill {
-        name: "obsidian-headless",
-        description: "Sync and publish Obsidian vaults from the command line using Obsidian Headless (ob) without the desktop app.",
-        category: "Obsidian Connectors",
-        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
-        install: Some(
-            "rayu skills install obsidian-headless (or install all 7: rayu skills install obsidian)",
-        ),
-    },
-    EndorsedSkill {
-        name: "defuddle",
-        description: "Extract clean Markdown from web pages using Defuddle, removing clutter to save tokens.",
-        category: "Obsidian Connectors",
-        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
-        install: Some(
-            "rayu skills install defuddle (or install all 7: rayu skills install obsidian)",
-        ),
-    },
-    EndorsedSkill {
-        name: "knap",
-        description: "Render Markdown templates from JSON or CSV data using Knap, including batch file generation.",
-        category: "Obsidian Connectors",
-        source: "obsidianmd/obsidian-skills (https://obsidian.md/help/connectors)",
-        install: Some("rayu skills install knap (or install all 7: rayu skills install obsidian)"),
-    },
-    // NVIDIA CUDA-X / GPU accelerated-computing skills from the official
-    // NVIDIA-verified catalog (github.com/NVIDIA/skills).
-    EndorsedSkill {
-        name: "cuopt-developer",
-        description: "Modify, build, test, debug, and contribute to NVIDIA cuOpt (C++/CUDA, Python, server, CI) — solver internals, PRs, DCO, and code conventions.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cuopt-developer --yes"),
-    },
-    EndorsedSkill {
-        name: "cuopt-install",
-        description: "Install NVIDIA cuOpt for Python, C, or server via pip, conda, or Docker, and verify the install.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cuopt-install --yes"),
-    },
-    EndorsedSkill {
-        name: "cuopt-numerical-optimization-api-c",
-        description: "Solve LP, MILP, and QP (beta) with the cuOpt C API for embedding optimization in C/C++.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some(
-            "npx skills add nvidia/skills --skill cuopt-numerical-optimization-api-c --yes",
-        ),
-    },
-    EndorsedSkill {
-        name: "cuopt-numerical-optimization-api-cli",
-        description: "Solve LP, MILP, and QP (beta) with cuOpt from MPS files via the cuopt_cli command line.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some(
-            "npx skills add nvidia/skills --skill cuopt-numerical-optimization-api-cli --yes",
-        ),
-    },
-    EndorsedSkill {
-        name: "cuopt-numerical-optimization-api-python",
-        description: "Solve LP, MILP, and QP (beta) with the cuOpt Python API — linear/quadratic objectives, integer variables, scheduling, portfolio, and least squares.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some(
-            "npx skills add nvidia/skills --skill cuopt-numerical-optimization-api-python --yes",
-        ),
-    },
-    EndorsedSkill {
-        name: "cuopt-numerical-optimization-formulation",
-        description: "LP, MILP, and QP concepts and formulation patterns (parameters, constraints, decisions, objective). Concepts only; no API.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some(
-            "npx skills add nvidia/skills --skill cuopt-numerical-optimization-formulation --yes",
-        ),
-    },
-    EndorsedSkill {
-        name: "cuopt-routing-api-python",
-        description: "Solve vehicle routing (VRP, TSP, PDP) with the cuOpt Python API.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cuopt-routing-api-python --yes"),
-    },
-    EndorsedSkill {
-        name: "cuopt-routing-formulation",
-        description: "Vehicle routing (VRP, TSP, PDP) problem types and data requirements. Domain concepts; no API or interface.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cuopt-routing-formulation --yes"),
-    },
-    EndorsedSkill {
-        name: "cuopt-server-api-python",
-        description: "Run the cuOpt REST server — start it, call endpoints, and use Python/curl client examples.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cuopt-server-api-python --yes"),
-    },
-    EndorsedSkill {
-        name: "cuopt-server-common",
-        description: "Understand what the cuOpt REST server does and how requests flow. Concepts only; no deploy or client code.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cuopt-server-common --yes"),
-    },
-    EndorsedSkill {
-        name: "cuopt-user-rules",
-        description: "Base rules for end users calling NVIDIA cuOpt (routing/LP/MILP/QP/install/server).",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cuopt-user-rules --yes"),
-    },
-    EndorsedSkill {
-        name: "cupynumeric-install",
-        description: "Install and verify NVIDIA cuPyNumeric (NumPy/SciPy on multi-node multi-GPU) for Python — requirements, commands, and verification.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cupynumeric-install --yes"),
-    },
-    EndorsedSkill {
-        name: "cupynumeric-migration-readiness",
-        description: "Assess NumPy code before porting to cuPyNumeric — which patterns scale on GPU, what must be refactored, and a READY/REFACTOR/NOT-RECOMMENDED verdict.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cupynumeric-migration-readiness --yes"),
-    },
-    EndorsedSkill {
-        name: "cupynumeric-hdf5",
-        description: "Read and write large cuPyNumeric arrays to HDF5 with Legate's parallel, distributed HDF5 I/O (legate.io.hdf5), including GPUDirect Storage.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cupynumeric-hdf5 --yes"),
-    },
-    EndorsedSkill {
-        name: "cupynumeric-parallel-data-load",
-        description: "Load sharded on-disk datasets (.npy, Parquet/Arrow, raw binary, sharded HDF5) into a distributed cuPyNumeric ndarray via manual partition + leaf task launch.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cupynumeric-parallel-data-load --yes"),
-    },
-    EndorsedSkill {
-        name: "accelerated-computing-cudf",
-        description: "Official NVIDIA guidance for cuDF GPU DataFrames, pandas acceleration, dask-cuDF, ETL, joins, groupby, CSV/Parquet I/O, and multi-GPU DataFrame workloads.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill accelerated-computing-cudf --yes"),
-    },
-    EndorsedSkill {
-        name: "cudaq-guide",
-        description: "NVIDIA CUDA-Q (CUDA Quantum) onboarding guide for installation, test programs, GPU simulation, QPU hardware, and quantum applications.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill cudaq-guide --yes"),
-    },
-    EndorsedSkill {
-        name: "tilegym-adding-cutile-kernel",
-        description: "Add a new cuTile GPU kernel operator to NVIDIA TileGym — dispatch registration, cuTile backend implementation, exports, tests, and benchmarks.",
-        category: "NVIDIA CUDA-X",
-        source: "NVIDIA/skills (official NVIDIA-verified catalog)",
-        install: Some("npx skills add nvidia/skills --skill tilegym-adding-cutile-kernel --yes"),
-    },
-];
-
-/// Return the curated list of skills endorsed by rayu.
-pub fn endorsed_skills() -> &'static [EndorsedSkill] {
-    ENDORSED_SKILLS
-}
+mod endorsed;
+pub use endorsed::{ENDORSED_SKILLS, endorsed_skills};
 
 impl Skill {
     /// Get the full prompt content for this skill
@@ -1372,6 +1222,50 @@ fn normalize_skill_search_text(text: &str) -> String {
         }
     }
     out
+}
+
+type FileMtimeStamp = Option<(Option<std::time::SystemTime>, u64)>;
+type DirChildStamp = (String, FileMtimeStamp);
+type DirOverlayStamp = (Option<std::time::SystemTime>, Vec<DirChildStamp>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectOverlayStamp {
+    entries: Vec<DirOverlayStamp>,
+    disabled: Vec<String>,
+}
+
+struct CachedProjectOverlay {
+    stamp: ProjectOverlayStamp,
+    registry: SkillRegistry,
+}
+
+static PROJECT_SKILL_OVERLAY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, CachedProjectOverlay>>,
+> = std::sync::OnceLock::new();
+
+fn project_overlay_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, CachedProjectOverlay>> {
+    PROJECT_SKILL_OVERLAY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn cached_project_overlay(root: &Path, stamp: &ProjectOverlayStamp) -> Option<SkillRegistry> {
+    let Ok(cache) = project_overlay_cache().lock() else {
+        return None;
+    };
+    let entry = cache.get(root)?;
+    if &entry.stamp == stamp {
+        Some(entry.registry.clone())
+    } else {
+        None
+    }
+}
+
+fn store_project_overlay(root: PathBuf, stamp: ProjectOverlayStamp, registry: SkillRegistry) {
+    if let Ok(mut cache) = project_overlay_cache().lock() {
+        if cache.len() >= 64 && !cache.contains_key(&root) {
+            cache.clear();
+        }
+        cache.insert(root, CachedProjectOverlay { stamp, registry });
+    }
 }
 
 #[cfg(test)]

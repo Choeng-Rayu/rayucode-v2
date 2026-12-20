@@ -131,6 +131,7 @@ pub(super) fn ssh_unsupported_command(input: &str) -> bool {
             | "/disconnect-telegram"
             | "/telegram-remote-uninstall"
             | "/permission"
+            | "/agent"
             | "/agents"
             | "/swarm-prompt"
             | "/telemetry"
@@ -431,6 +432,7 @@ mod tests {
             "/client-reload",
             "/rebuild",
             "/fast default on",
+            "/agent",
             "/agents",
             "/subagent-model",
             "/transcript path",

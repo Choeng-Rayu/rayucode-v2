@@ -3,7 +3,8 @@
 //! Chat goes to the Rayu gateway's Anthropic Messages surface
 //! (`{gateway_base()}/anthropic/v1/messages`) with a Bearer credential from
 //! [`rayucode_base::rayu::gateway_credential`] — the signed-in JWT wins over
-//! `RAYU_API_KEY`. Requests carry `anthropic-version` and `x-rayu-client: cli`
+//! `RAYU_API_KEY`. Requests carry `anthropic-version` and `x-rayu-client`
+//! (`cli`, `rayucode`, `studio`, or `api` via `client_product_for(...)`)
 //! and NEVER `x-api-key`; redirects are rejected so a credential can never be
 //! moved off the vetted gateway URL. Model ids on the wire are BARE (the
 //! `rayu:` routing prefix is stripped before sending).
@@ -24,7 +25,7 @@ mod sse;
 
 pub use catalog::{
     BridgeCatalog, BridgeTiers, CatalogRoute, RayuCatalogModel, bridge_catalog,
-    small_fast_model_for,
+    default_subagent_model_for, small_fast_model_for,
 };
 
 use anyhow::{Context, Result, bail};
@@ -105,9 +106,16 @@ impl RayuProvider {
         }
     }
 
-    /// Whether any Rayu credential (usable session or API key) is configured.
+    /// Whether any Rayu credential (usable session or API key) is configured
+    /// for the running process product.
     pub fn has_credentials() -> bool {
         rayucode_base::rayu::has_credentials()
+    }
+
+    /// Whether any Rayu credential (usable session or API key) is configured
+    /// for `product` on a shared multi-product daemon.
+    pub fn has_credentials_for(product: Product) -> bool {
+        rayucode_base::rayu::has_credentials_for(product)
     }
 
     fn lock_model(&self) -> std::sync::MutexGuard<'_, String> {
@@ -159,6 +167,7 @@ impl RayuProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_once(
         &self,
         credential: &str,
@@ -167,6 +176,7 @@ impl RayuProvider {
         system_static: &str,
         system_dynamic: &str,
         logical_request_id: &str,
+        transport_mode: retry::RetryTransportMode,
     ) -> Result<EventStream> {
         let model = self.model();
         let url = format!(
@@ -220,7 +230,7 @@ impl RayuProvider {
         let idle_timeout =
             rayucode_base::provider::stream_idle_timeout_for_effort(stored_effort.as_deref());
         let client_header = rayucode_base::rayu::client_product_for(self.resolved_client_product());
-        let mut req_builder = http_client()
+        let mut req_builder = chat_http_client_for_mode(transport_mode)
             .post(&url)
             .bearer_auth(credential)
             .header(
@@ -254,19 +264,42 @@ impl RayuProvider {
             // the wait it expects in `Retry-After` and the machine-readable
             // denial tag in `X-Rayu-Limit`.
             let retry_after = rayucode_provider_core::retry_after::retry_after(response.headers());
-            let retry_after_secs = retry_after
-                .map(|r| {
-                    let d = r.remaining();
-                    let secs = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
-                    secs.min(i64::MAX as u64) as i64
-                })
-                .filter(|&s| s > 0);
-            let limit_header = rayucode_base::rayu::extract_rayu_limit_header(response.headers());
-            let should_retry = response
+            // Keep the raw unclamped Retry-After seconds for quota/reset ETA
+            // formatting (days/hours), while `retry_after` remains capped at
+            // `MAX_RETRY_AFTER` for short transient retry sleeps.
+            let raw_retry_after_secs = response
                 .headers()
-                .get("x-should-retry")
-                .and_then(|v| v.to_str().ok())
-                .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| match v.to_str() {
+                    Ok(s) => match s.trim().parse::<i64>() {
+                        Ok(secs) if secs > 0 => Some(secs),
+                        _ => None,
+                    },
+                    Err(err) => {
+                        rayucode_base::logging::debug(&format!(
+                            "Rayu gateway Retry-After header non-UTF-8: {err}"
+                        ));
+                        None
+                    }
+                });
+            let retry_after_secs = raw_retry_after_secs.or_else(|| {
+                retry_after
+                    .map(|r| {
+                        let d = r.remaining();
+                        let secs = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
+                        secs.min(i64::MAX as u64) as i64
+                    })
+                    .filter(|&s| s > 0)
+            });
+            let limit_header = rayucode_base::rayu::extract_rayu_limit_header(response.headers());
+            let should_retry =
+                response
+                    .headers()
+                    .get("x-should-retry")
+                    .is_none_or(|v| match v.to_str() {
+                        Ok(s) => !s.eq_ignore_ascii_case("false"),
+                        Err(_) => true,
+                    });
             let body = rayucode_provider_core::http_error_body(response, "Rayu gateway").await;
             rayucode_base::logging::warn(&format!(
                 "Rayu gateway request failed (HTTP {status}, endpoint={url}, request_id={request_id}, x_rayu_limit={limit_header:?}, retry_after={retry_after_secs:?}, should_retry={should_retry}): {}",
@@ -287,12 +320,12 @@ impl RayuProvider {
                 && retry::is_transient_capacity_for_parsed(
                     status.as_u16(),
                     &gateway_error.parsed,
-                    retry_after.map(|r| r.remaining()),
+                    raw_retry_after_secs
+                        .map(|s| std::time::Duration::from_secs(s as u64))
+                        .or_else(|| retry_after.map(|r| r.remaining())),
                 )
             {
-                return Err(
-                    retry::CapacityError::new(gateway_error.to_string(), retry_after).into(),
-                );
+                return Err(retry::CapacityError::from_gateway(gateway_error, retry_after).into());
             }
             if should_retry
                 && retry::is_transient_gateway_status(status.as_u16(), &gateway_error.parsed)
@@ -320,13 +353,32 @@ impl RayuProvider {
         system_static: Arc<String>,
         system_dynamic: Arc<String>,
         logical_request_id: Arc<String>,
+        transport_mode: retry::RetryTransportMode,
     ) -> Result<EventStream> {
         let product = self.resolved_client_product();
-        let credential = rayucode_base::rayu::gateway_credential_for(product)
-            .await
-            .context(
-                "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY",
-            )?;
+        let credential = match rayucode_base::rayu::gateway_credential_result_for(product).await {
+            Ok(credential) => credential,
+            Err(rayucode_base::rayu::GatewayCredentialError::NotConfigured) => {
+                bail!(
+                    "No Rayu credentials available: sign in with /login rayu or set RAYU_API_KEY"
+                );
+            }
+            Err(rayucode_base::rayu::GatewayCredentialError::SessionExpired { detail }) => {
+                return Err(rayucode_base::rayu::RayuGatewayError::session_expired(detail).into());
+            }
+            Err(
+                err @ rayucode_base::rayu::GatewayCredentialError::TransientRefreshFailed {
+                    retry_after_secs,
+                    ..
+                },
+            ) => {
+                return Err(retry::TransientCredentialRefreshError::new(
+                    err.to_string(),
+                    retry_after_secs.map(Duration::from_secs),
+                )
+                .into());
+            }
+        };
         let auth_kind = rayucode_base::rayu::RayuAuthKind::from_credential(&credential);
         let first = self
             .complete_once(
@@ -336,6 +388,7 @@ impl RayuProvider {
                 &system_static,
                 &system_dynamic,
                 &logical_request_id,
+                transport_mode,
             )
             .await;
         // Only a JWT session can be refreshed; an API-key 401 surfaces as-is.
@@ -347,21 +400,35 @@ impl RayuProvider {
         let provider = self.clone();
         let retry = move || -> RetryFuture {
             Box::pin(async move {
-                let Some(fresh) =
-                    rayucode_base::rayu::refresh_access_token_for(product, Some(&credential)).await
-                else {
-                    if !rayucode_base::rayu::has_usable_session_for(product) {
-                        // Refresh token was definitively rejected (400/401) and cleared.
+                let fresh = match rayucode_base::rayu::refresh_access_token_result_for(
+                    product,
+                    Some(&credential),
+                )
+                .await
+                {
+                    Ok(fresh) => fresh,
+                    Err(rayucode_base::rayu::GatewayCredentialError::SessionExpired { detail }) => {
+                        return Err(
+                            rayucode_base::rayu::RayuGatewayError::session_expired(detail).into(),
+                        );
+                    }
+                    Err(rayucode_base::rayu::GatewayCredentialError::NotConfigured) => {
                         return Err(rayucode_base::rayu::RayuGatewayError::session_expired(
                             "Your Rayu session has expired (HTTP 401). Sign in again with /login rayu.",
                         )
                         .into());
                     }
-                    // Session file survived -> renewal failed due to a transient backend
-                    // or network error. Do not misreport it as an expired session.
-                    bail!(
-                        "Could not renew your Rayu session (account service temporarily unreachable). Check your connection and try again."
-                    );
+                    Err(
+                        err @ rayucode_base::rayu::GatewayCredentialError::TransientRefreshFailed {
+                            ..
+                        },
+                    ) => {
+                        // The gateway already rejected `credential` with 401 and
+                        // `refresh_access_token_result_for` already ran its bounded
+                        // retry. Surface the transient renewal error directly rather
+                        // than re-sending the rejected JWT to the gateway.
+                        return Err(anyhow::Error::new(err));
+                    }
                 };
                 match provider
                     .complete_once(
@@ -371,6 +438,7 @@ impl RayuProvider {
                         &system_static,
                         &system_dynamic,
                         &logical_request_id,
+                        retry::RetryTransportMode::Fresh,
                     )
                     .await
                 {
@@ -423,7 +491,8 @@ impl RayuProvider {
         let system_static = Arc::new(system_static.to_string());
         let system_dynamic = Arc::new(system_dynamic.to_string());
         let logical_request_id = Arc::new(new_request_id());
-        let open: retry::OpenFn = Arc::new(move || -> RetryFuture {
+        let session_id = self.lock_session_id().clone().filter(|s| !s.is_empty());
+        let open: retry::OpenFn = Arc::new(move |transport_mode| -> RetryFuture {
             let provider = provider.clone();
             let (messages, tools, system_static, system_dynamic, logical_request_id) = (
                 Arc::clone(&messages),
@@ -440,244 +509,21 @@ impl RayuProvider {
                         system_static,
                         system_dynamic,
                         logical_request_id,
+                        transport_mode,
                     )
                     .await
             })
         });
-        let (inner, attempt) = retry::open_with_retry(&open).await?;
+        let (inner, attempt) = retry::open_with_retry(&open, session_id.as_deref()).await?;
         Ok(retry::transport_retry_stream(inner, open, attempt))
     }
 }
 
-fn rayu_max_output_tokens(model: &str, catalog_max: Option<u32>) -> u32 {
-    if let Some(tokens) = catalog_max.filter(|t| *t > 0) {
-        return tokens;
-    }
-    let m = model.to_ascii_lowercase();
-    if (m.contains("deepseek-chat") && !m.contains("reason"))
-        || m.contains("claude-3-5-")
-        || m.contains("claude-3.5-")
-    {
-        8_192
-    } else if m.contains("claude-3-haiku")
-        || m.contains("claude-3-sonnet")
-        || m.contains("claude-3-opus")
-    {
-        4_096
-    } else if m.contains("gpt-4o") || m.contains("gpt-4-turbo") {
-        16_384
-    } else if m.contains("claude-")
-        || m.contains("gpt-5")
-        || m.contains("gemini-2.5")
-        || m.contains("gemini-3")
-        || m.contains("deepseek-reason")
-        || m.contains("deepseek-r1")
-        || m.contains("deepseek-v4")
-    {
-        64_000
-    } else {
-        32_768
-    }
-}
-
-fn normalize_rayu_effort(effort: &str) -> Option<&'static str> {
-    match effort.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" | "disabled" => Some("none"),
-        "minimal" => Some("minimal"),
-        "low" => Some("low"),
-        "medium" | "med" => Some("medium"),
-        "high" => Some("high"),
-        "xhigh" => Some("xhigh"),
-        "max" => Some("max"),
-        "swarm" => Some("swarm"),
-        _ => None,
-    }
-}
-
-fn build_thinking_and_effort(
-    model: &str,
-    stored_effort: Option<&str>,
-    supports_reasoning: Option<bool>,
-    max_tokens: u32,
-) -> (Option<ApiThinking>, Option<ApiOutputConfig>) {
-    if supports_reasoning == Some(false) {
-        return (None, None);
-    }
-    let Some(raw) = stored_effort else {
-        return (None, None);
-    };
-    let resolved = if raw.eq_ignore_ascii_case("swarm") {
-        rayucode_base::prompt::swarm_root_reasoning_effort("swarm").unwrap_or("high")
-    } else {
-        raw
-    };
-    let Some(effort) = normalize_rayu_effort(resolved) else {
-        return (None, None);
-    };
-    if effort == "none" {
-        // Send only `thinking: {type: "disabled"}` (never `output_config.effort: "none"`,
-        // which first-party Anthropic and Bedrock reject with HTTP 400). Every gateway
-        // adapter recognizes `thinking.type == "disabled"` as explicit reasoning-off.
-        return (Some(ApiThinking::Disabled), None);
-    }
-
-    let is_claude = model.to_ascii_lowercase().contains("claude-");
-    if is_claude {
-        let caps = rayucode_provider_core::anthropic_reasoning_caps(model);
-        if caps.adaptive_thinking {
-            let wire_effort = match effort {
-                "minimal" => "low",
-                "xhigh" if !caps.xhigh_effort => "high",
-                "max" if !caps.max_effort => "high",
-                other => other,
-            };
-            return (
-                Some(ApiThinking::Adaptive {
-                    display: Some("summarized"),
-                    block_binding: None,
-                }),
-                Some(ApiOutputConfig {
-                    effort: wire_effort.to_string(),
-                }),
-            );
-        }
-        let raw_budget: u32 = match effort {
-            "minimal" => 1_024,
-            "low" => 2_048,
-            "medium" => 8_192,
-            "high" => 16_384,
-            "xhigh" => 24_576,
-            "max" => 32_768,
-            _ => 8_192,
-        };
-        let ceiling = max_tokens.saturating_sub(1_024).max(1_024);
-        let budget_tokens = raw_budget.min(ceiling);
-        let output_config = if caps.output_effort {
-            let wire_effort = match effort {
-                "minimal" => "low",
-                "xhigh" if !caps.xhigh_effort => "high",
-                "max" if !caps.max_effort => "high",
-                other => other,
-            };
-            Some(ApiOutputConfig {
-                effort: wire_effort.to_string(),
-            })
-        } else {
-            None
-        };
-        return (Some(ApiThinking::Enabled { budget_tokens }), output_config);
-    }
-
-    let raw_budget: u32 = match effort {
-        "minimal" => 1_024,
-        "low" => 2_048,
-        "medium" => 8_192,
-        "high" => 16_384,
-        "xhigh" => 24_576,
-        "max" => 32_768,
-        _ => 8_192,
-    };
-    // Anthropic/Bedrock/DeepSeek require `max_tokens > thinking.budget_tokens`.
-    let ceiling = max_tokens.saturating_sub(1_024).max(1_024);
-    let budget_tokens = raw_budget.min(ceiling);
-    (
-        Some(ApiThinking::Enabled { budget_tokens }),
-        Some(ApiOutputConfig {
-            effort: effort.to_string(),
-        }),
-    )
-}
-
-fn format_credit_multiplier(mult: f64) -> String {
-    let rounded = (mult * 100.0).round() / 100.0;
-    if (rounded - rounded.round()).abs() < 1e-6 {
-        format!("{}", rounded.round() as i64)
-    } else {
-        let s = format!("{rounded:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    }
-}
-
-fn format_context_tokens(ctx: u64) -> String {
-    if ctx >= 1_000_000 {
-        if ctx.is_multiple_of(1_000_000) || (1_000_000..=1_060_000).contains(&ctx) {
-            format!("{}M ctx", (ctx as f64 / 1_000_000.0).round() as u64)
-        } else {
-            let m = ctx as f64 / 1_000_000.0;
-            let s = format!("{m:.1}");
-            format!("{}M ctx", s.trim_end_matches(".0"))
-        }
-    } else if ctx >= 1_000 {
-        format!("{}K ctx", ctx / 1_000)
-    } else {
-        format!("{ctx} ctx")
-    }
-}
-
-/// Build the legacy detail and the picker copy from the same catalog fields.
-fn format_rayu_route_details(
-    model: &catalog::RayuCatalogModel,
-) -> (String, rayucode_provider_core::ModelRoutePresentation) {
-    let mut parts = Vec::new();
-    if let Some(desc) = model
-        .description
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        parts.push(desc.trim().to_string());
-    } else if let Some(mult) = model
-        .credit_multiplier
-        .filter(|m| m.is_finite() && *m > 0.0)
-    {
-        parts.push(format!("Credits x{}", format_credit_multiplier(mult)));
-    }
-    let label = model
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut legacy = parts.clone();
-    legacy.push("rayu-hosted".to_string());
-    legacy.extend(label.map(str::to_string));
-    if let Some(ctx) = model
-        .context_window
-        .or(model.max_input_tokens)
-        .filter(|w| *w > 0)
-    {
-        let context = format_context_tokens(ctx);
-        legacy.push(context.clone());
-        parts.push(context);
-    }
-    if model.supports_tools == Some(false) {
-        legacy.push("no tools".to_string());
-        parts.push("no tools".to_string());
-    }
-    let mut detail = parts.join(" · ");
-    let mut legacy = legacy.join(" · ");
-    if !model.usable {
-        let status = match model.access_status.as_deref() {
-            Some("request_required") | Some("request_rejected") => {
-                "(no permission — request RayuCode team)"
-            }
-            Some("request_pending") => "(access request pending RayuCode team review)",
-            Some("policy_acceptance_required") => "(accept Terms & Conditions before first use)",
-            Some("permission_required") | Some("denied") => {
-                "(no permission — contact RayuCode team)"
-            }
-            _ => "(visible, not included in your plan)",
-        };
-        for text in [&mut legacy, &mut detail] {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(status);
-        }
-    }
-    (
-        legacy,
-        rayucode_provider_core::ModelRoutePresentation::rayu(&model.id, label, &detail),
-    )
-}
+mod thinking;
+use thinking::{
+    build_thinking_and_effort, format_rayu_route_details, normalize_rayu_effort,
+    rayu_max_output_tokens,
+};
 
 impl Default for RayuProvider {
     fn default() -> Self {
@@ -694,10 +540,10 @@ fn normalize_model(model: &str) -> Option<&str> {
     (!model.is_empty()).then_some(model)
 }
 
-/// Shared HTTPS client for every Rayu request. Redirects are never followed
-/// (`Policy::none()` returns the 3xx response, which the status check turns
-/// into an error): following one could move the Bearer credential off the
-/// vetted gateway/api host.
+/// Shared pooled HTTPS client for initial Rayu chat requests. Redirects are
+/// never followed (`Policy::none()` returns the 3xx response, which the status
+/// check turns into an error): following one could move the Bearer credential
+/// off the vetted gateway/api host.
 pub(crate) fn http_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
@@ -707,7 +553,7 @@ pub(crate) fn http_client() -> reqwest::Client {
                 .connect_timeout(Duration::from_secs(15))
                 .tcp_keepalive(Some(Duration::from_secs(30)))
                 .http2_keep_alive_interval(Some(Duration::from_secs(30)))
-                .http2_keep_alive_timeout(Duration::from_secs(15))
+                .http2_keep_alive_timeout(Duration::from_secs(30))
                 .http2_keep_alive_while_idle(true)
                 .pool_idle_timeout(Duration::from_secs(90))
                 .redirect(reqwest::redirect::Policy::none())
@@ -715,6 +561,54 @@ pub(crate) fn http_client() -> reqwest::Client {
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
         .clone()
+}
+
+/// Dedicated HTTPS client for Rayu model catalog fetches (`GET /v1/models`).
+/// Isolated from [`http_client`] so catalog traffic never shares or poisons the
+/// HTTP/2 connection carrying large chat inference streams.
+pub(crate) fn catalog_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(rayucode_provider_core::RAYU_USER_AGENT)
+                .connect_timeout(Duration::from_secs(15))
+                .tcp_keepalive(Some(Duration::from_secs(30)))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+/// Select the HTTP client for a chat attempt based on [`retry::RetryTransportMode`].
+/// Retries bypass the shared idle pool (`pool_max_idle_per_host(0)`), and retries
+/// following an HTTP/2 stream/protocol/keep-alive error fall back to HTTP/1.1.
+pub(crate) fn chat_http_client_for_mode(mode: retry::RetryTransportMode) -> reqwest::Client {
+    match mode {
+        retry::RetryTransportMode::Pooled => http_client(),
+        retry::RetryTransportMode::Fresh => reqwest::Client::builder()
+            .user_agent(rayucode_provider_core::RAYU_USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(30))
+            .http2_keep_alive_while_idle(true)
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| http_client()),
+        retry::RetryTransportMode::FreshHttp1 => reqwest::Client::builder()
+            .user_agent(rayucode_provider_core::RAYU_USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| http_client()),
+    }
 }
 
 /// Defense in depth at the send boundary: `rayucode_base::rayu` already validates
@@ -1009,6 +903,17 @@ impl Provider for RayuProvider {
             .collect()
     }
 
+    fn hosted_default_subagent_model(&self) -> rayucode_provider_core::HostedDefaultSubagentModel {
+        self.hosted_default_subagent_model_for(self.resolved_client_product())
+    }
+
+    fn hosted_default_subagent_model_for(
+        &self,
+        product: rayucode_core::product::Product,
+    ) -> rayucode_provider_core::HostedDefaultSubagentModel {
+        self.catalog.default_subagent_model_for(product)
+    }
+
     async fn prefetch_models(&self) -> Result<()> {
         let product = self.resolved_client_product();
         self.catalog.prefetch_for(product).await?;
@@ -1034,15 +939,14 @@ impl Provider for RayuProvider {
     }
 
     fn on_auth_changed(&self) {
-        // Drop this product's memory catalog so the next prefetch re-fetches
-        // with the new credential/endpoint without evicting other products.
-        self.catalog
-            .clear_memory_for(self.resolved_client_product());
+        // Mark this product's catalog stale so the next prefetch fetches live
+        // while preserving last-good models/disk cache on 429/outages; when
+        // signed out, evicts stale entries without touching other products.
+        self.catalog.mark_stale_for(self.resolved_client_product());
     }
 
     async fn invalidate_credentials(&self) {
-        self.catalog
-            .clear_memory_for(self.resolved_client_product());
+        self.catalog.clear_cache_for(self.resolved_client_product());
     }
 
     fn active_auth_method_label(&self) -> Option<&'static str> {

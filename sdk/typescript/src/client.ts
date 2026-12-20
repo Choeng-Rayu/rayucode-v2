@@ -50,6 +50,7 @@ import {
   type TextMatch,
   type TodoEffects,
   type TodoSnapshot,
+  type TurnNotice,
   type TurnStopReason,
 } from "./protocol.js";
 
@@ -483,7 +484,13 @@ export class RayucodeClient extends EventEmitter {
   private async requestOk(request: ApiRequest): Promise<ServerFrame> {
     const frame = await this.request(request);
     if (frame.ev === "error") {
-      throw new HarnessError(String(frame.code), String(frame.message));
+      throw new HarnessError(String(frame.code), String(frame.message), {
+        detailCode: typeof frame.detail_code === "string" ? frame.detail_code : undefined,
+        modelCode: typeof frame.model_code === "string" ? frame.model_code : undefined,
+        requestUrl: typeof frame.request_url === "string" ? frame.request_url : undefined,
+        retryAfterSecs: typeof frame.retry_after_secs === "number" ? frame.retry_after_secs : undefined,
+        notice: frame.notice && typeof frame.notice === "object" ? (frame.notice as TurnNotice) : undefined,
+      });
     }
     return frame;
   }
@@ -795,9 +802,30 @@ export class RayucodeClient extends EventEmitter {
         ) {
           finish();
         } else if (frame.ev === "error" && (frame.reply_to === undefined || frame.reply_to === id)) {
-          finish(new HarnessError(String(frame.code ?? "internal"), String(frame.message ?? "Prompt failed")));
-        } else if (sameSession && frame.ev === "turn_stopped" && frame.reason === "failure") {
-          finish(new HarnessError("internal", String(frame.message ?? "Turn failed before acceptance")));
+          finish(
+            new HarnessError(String(frame.code ?? "internal"), String(frame.message ?? "Prompt failed"), {
+              detailCode: typeof frame.detail_code === "string" ? frame.detail_code : undefined,
+              modelCode: typeof frame.model_code === "string" ? frame.model_code : undefined,
+              requestUrl: typeof frame.request_url === "string" ? frame.request_url : undefined,
+              retryAfterSecs:
+                typeof frame.retry_after_secs === "number" ? frame.retry_after_secs : undefined,
+              notice: frame.notice && typeof frame.notice === "object" ? (frame.notice as TurnNotice) : undefined,
+            }),
+          );
+        } else if (
+          sameSession &&
+          frame.ev === "turn_stopped" &&
+          (frame.reason === "failure" || frame.reason === "limit_reached")
+        ) {
+          finish(
+            new HarnessError(
+              frame.reason === "limit_reached" ? "limit_reached" : "internal",
+              String(frame.message ?? "Turn stopped before acceptance"),
+              {
+                notice: frame.notice && typeof frame.notice === "object" ? (frame.notice as TurnNotice) : undefined,
+              },
+            ),
+          );
         }
       };
       const onClose = () => finish(strict

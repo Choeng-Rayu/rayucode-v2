@@ -20,6 +20,15 @@ fn path(id: &str) -> Result<std::path::PathBuf> {
     Ok(super::storage_paths::session_path(id)?.with_file_name(format!("{id}.agent-models.meta")))
 }
 
+/// Companion marker written once `"swarm"` is updated or cleared through the
+/// canonical override path. Its presence tells loaders and in-flight turns that
+/// `agent_model_overrides["swarm"]` is authoritative over any legacy
+/// `Session.subagent_model` value from an older snapshot/journal, preventing a
+/// stale pin from being resurrected on save, reset, or resume.
+fn swarm_sync_marker_path(id: &str) -> Result<std::path::PathBuf> {
+    Ok(path(id)?.with_file_name(format!("{id}.swarm-model.synced")))
+}
+
 /// Read saved overrides. Unreadable metadata degrades to "no override" with a
 /// warning, so a damaged preference never blocks transcript load or save.
 fn read_saved(path: &std::path::Path) -> Option<AgentModelOverrides> {
@@ -42,16 +51,72 @@ impl Session {
     /// Read a session's saved overrides from the sidecar file only, without
     /// parsing the (possibly huge) transcript snapshot.
     pub fn read_agent_model_overrides(id: &str) -> AgentModelOverrides {
-        path(id)
-            .ok()
-            .and_then(|path| read_saved(&path))
-            .unwrap_or_default()
+        match path(id) {
+            Ok(p) => {
+                if let Some(saved) = read_saved(&p) {
+                    return saved;
+                }
+                AgentModelOverrides::new()
+            }
+            Err(err) => {
+                crate::logging::debug(&format!("agent_models path failed for {id}: {err}"));
+                AgentModelOverrides::new()
+            }
+        }
+    }
+
+    /// Return the session's current overrides, preferring the sidecar file
+    /// (including an explicit empty `{}` clear) over the in-memory copy.
+    pub fn current_agent_model_overrides(&self) -> AgentModelOverrides {
+        match path(&self.id) {
+            Ok(p) => read_saved(&p).unwrap_or_else(|| self.agent_model_overrides.clone()),
+            Err(_) => self.agent_model_overrides.clone(),
+        }
+    }
+
+    /// True once `"swarm"` has been written or cleared via the canonical
+    /// override store so legacy `Session.subagent_model` values cannot override
+    /// or resurrect a cleared pin.
+    pub fn swarm_override_is_synced(id: &str) -> bool {
+        matches!(swarm_sync_marker_path(id), Ok(marker) if marker.exists())
+    }
+
+    /// Read the session's effective saved worker choice (`agent_model_overrides["swarm"]`
+    /// first, falling back to legacy `Session.subagent_model` only while unsynced).
+    pub fn effective_subagent_model(&self) -> Option<String> {
+        let current = match path(&self.id) {
+            Ok(p) => read_saved(&p).unwrap_or_else(|| self.agent_model_overrides.clone()),
+            Err(_) => self.agent_model_overrides.clone(),
+        };
+        if let Some(canonical) = current
+            .get("swarm")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            return Some(canonical.to_string());
+        }
+        if Self::swarm_override_is_synced(&self.id) {
+            return None;
+        }
+        self.subagent_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Unify legacy `subagent_model` writes onto canonical `agent_model_overrides["swarm"]`.
+    pub fn set_subagent_model(&mut self, model: Option<String>) -> Result<()> {
+        self.set_agent_model_override("swarm", model)
     }
 
     /// Reload lock-independent routing metadata, including explicit clears.
     pub fn refresh_agent_model_overrides(&mut self) -> Result<()> {
         if let Some(saved) = read_saved(&path(&self.id)?) {
             self.agent_model_overrides = saved;
+        }
+        if Self::swarm_override_is_synced(&self.id) {
+            self.subagent_model = self.agent_model_overrides.get("swarm").cloned();
         }
         Ok(())
     }
@@ -79,6 +144,14 @@ impl Session {
             }
         }
         crate::storage::write_json(&path(&self.id)?, &overrides)?;
+        if target == "swarm" {
+            let marker = swarm_sync_marker_path(&self.id)?;
+            if let Some(parent) = marker.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&marker, b"1")?;
+            self.subagent_model = overrides.get("swarm").cloned();
+        }
         self.agent_model_overrides = overrides;
         Ok(())
     }
@@ -99,6 +172,33 @@ impl Session {
         ))
     }
 
+    /// Read the raw saved override for `target` in `session_id` without
+    /// pre-resolving `profile:<name>` references. Prefers the sidecar file
+    /// (including an explicit empty `{}` clear) over `self.agent_model_overrides`.
+    pub fn raw_agent_model_override_for(&self, session_id: &str, target: &str) -> Option<String> {
+        let target_id = if session_id == self.id {
+            &self.id
+        } else {
+            session_id
+        };
+        let saved = match path(target_id) {
+            Ok(p) => read_saved(&p),
+            Err(err) => {
+                crate::logging::debug(&format!(
+                    "agent_models override path failed for {target_id}: {err}"
+                ));
+                None
+            }
+        };
+        saved
+            .as_ref()
+            .unwrap_or(&self.agent_model_overrides)
+            .get(target)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+
     /// Resolve for a client that mirrors another process's session (the
     /// remote TUI). Overrides come from the daemon's metadata for
     /// `session_id`, falling back to this mirror's synced copy, and profiles
@@ -112,12 +212,8 @@ impl Session {
         if session_id == self.id {
             return self.effective_agent_model(target, global);
         }
-        let saved = path(session_id).ok().and_then(|path| read_saved(&path));
-        let raw = saved
-            .as_ref()
-            .unwrap_or(&self.agent_model_overrides)
-            .get(target)
-            .cloned()
+        let raw = self
+            .raw_agent_model_override_for(session_id, target)
             .or(global)?;
         Some(resolve_profile_reference(
             &effective_agent_profiles_for(session_id),
@@ -485,5 +581,80 @@ mod tests {
         } else {
             crate::env::remove_var("RAYU_HOME");
         }
+    }
+
+    #[test]
+    fn swarm_override_unifies_and_never_resurrects_legacy_subagent_model() {
+        with_temp_home(|_| {
+            // 1. Legacy-only session (no sidecar or sync marker yet).
+            let mut legacy = Session::create_with_id("legacy_unify".into(), None, None);
+            legacy.subagent_model = Some("legacy-pin".into());
+            legacy.save_prepared().unwrap();
+
+            let loaded = Session::load("legacy_unify").unwrap();
+            assert_eq!(
+                loaded.effective_subagent_model().as_deref(),
+                Some("legacy-pin")
+            );
+            assert!(!Session::swarm_override_is_synced("legacy_unify"));
+
+            // Editing another role (review) must preserve the legacy-only swarm pin.
+            let mut review_only = Session::load("legacy_unify").unwrap();
+            review_only
+                .set_agent_model_override("review", Some("claude-opus".into()))
+                .unwrap();
+            assert_eq!(
+                review_only.effective_subagent_model().as_deref(),
+                Some("legacy-pin")
+            );
+            assert!(!Session::swarm_override_is_synced("legacy_unify"));
+
+            // Hold a stale in-memory copy simulating a turn running while swarm is cleared.
+            let mut stale_turn = Session::load("legacy_unify").unwrap();
+            assert_eq!(stale_turn.subagent_model.as_deref(), Some("legacy-pin"));
+
+            // 2. Migrate via canonical set_agent_model_override("swarm", ...) -> syncs subagent_model.
+            let mut editor = Session::load_startup_stub("legacy_unify").unwrap();
+            editor
+                .set_agent_model_override("swarm", Some("rayu:new-worker".into()))
+                .unwrap();
+            assert!(Session::swarm_override_is_synced("legacy_unify"));
+            assert_eq!(editor.subagent_model.as_deref(), Some("rayu:new-worker"));
+            assert_eq!(
+                Session::load("legacy_unify")
+                    .unwrap()
+                    .effective_subagent_model()
+                    .as_deref(),
+                Some("rayu:new-worker")
+            );
+
+            // 3. Explicit inherit stays distinct from clear.
+            editor.set_subagent_model(Some("inherit".into())).unwrap();
+            assert_eq!(editor.subagent_model.as_deref(), Some("inherit"));
+            assert_eq!(
+                Session::load_startup_stub("legacy_unify")
+                    .unwrap()
+                    .effective_subagent_model()
+                    .as_deref(),
+                Some("inherit")
+            );
+
+            // 4. Clearing removes both canonical and legacy, and a stale turn saving afterwards
+            //    cannot resurrect the old `legacy-pin`!
+            editor.set_agent_model_override("swarm", None).unwrap();
+            assert_eq!(editor.subagent_model, None);
+            assert_eq!(editor.effective_subagent_model(), None);
+
+            stale_turn.save_prepared().unwrap();
+            for restored in [
+                Session::load("legacy_unify").unwrap(),
+                Session::load_startup_stub("legacy_unify").unwrap(),
+                Session::load_for_remote_startup("legacy_unify").unwrap(),
+            ] {
+                assert_eq!(restored.agent_model_overrides.get("swarm"), None);
+                assert_eq!(restored.subagent_model, None);
+                assert_eq!(restored.effective_subagent_model(), None);
+            }
+        });
     }
 }

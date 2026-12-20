@@ -924,6 +924,12 @@ fn turn_footer_line(
             rayucode_tui_style::theme::success_color(),
         ),
         Interrupted => ("◼", "Rayu interrupted".into(), "Ra stop", rgb(225, 165, 90)),
+        LimitReached => (
+            "◷",
+            "Usage limit reached".into(),
+            "Ra limit",
+            rgb(255, 193, 7),
+        ),
         Failed => (
             "✗",
             "Rayu failed".into(),
@@ -3198,9 +3204,15 @@ pub(super) fn draw_input(
     }
 
     let voice_preview = app.voice_composer_preview();
+    let mask_secret = app.mask_composer_input();
+    let masked_pair =
+        mask_secret.then(|| crate::rayu::mask_secret_input_with_cursor(input_text, cursor_pos));
+    let (display_input_text, display_cursor_pos) = masked_pair
+        .as_ref()
+        .map_or((input_text, cursor_pos), |(s, c)| (s.as_str(), *c));
     let (all_lines, cursor_line, cursor_col) = wrap_input_text_with_ghost(
-        input_text,
-        cursor_pos,
+        display_input_text,
+        display_cursor_pos,
         line_width,
         &num_str,
         prompt_char,
@@ -3261,7 +3273,11 @@ pub(super) fn draw_input(
     }
 
     if let Some(capture) = debug_capture {
-        capture.rendered_text.input_area = input_text.to_string();
+        capture.rendered_text.input_area = if mask_secret {
+            "[redacted]".into()
+        } else {
+            input_text.to_string()
+        };
         if let Some(hint) = &hint_line {
             capture.rendered_text.input_hint = Some(hint.clone());
         }
@@ -3302,12 +3318,8 @@ pub(super) fn draw_input(
 
     let centered = app.centered_mode();
 
-    // Register the composer's visible rows with the shared copy-selection
-    // machinery so mouse drags can select and copy the text being typed
-    // (issue #430). The prompt prefix / continuation indent is excluded via
-    // per-row left margins, so hit-testing and the copied text only ever
-    // cover the typed text, never the prompt decoration.
-    if visible_input_rows > 0 {
+    // Register visible composer rows with copy-selection (skipped when masked).
+    if visible_input_rows > 0 && !mask_secret {
         let (wrapped_plain, raw_plain, line_map) =
             input_copy_snapshot_parts(input_text, line_width);
         let left_margins: Vec<u16> = (0..visible_input_rows)
@@ -3920,122 +3932,9 @@ fn voice_level_height(level: f32) -> f32 {
     (level.max(0.0) * 4.0).sqrt().min(1.0)
 }
 
-/// Header row above the composer while voice input is active:
-/// `● 0:07 ▁▂▅▇▆▃▂▁▂▄… · Ctrl+Space send · Esc cancel`. The waveform fills the
-/// width left after the label and hint, newest sample on the right, colored
-/// by loudness. Never wraps: the hint is dropped first, then the waveform
-/// shrinks.
-fn voice_waveform_line(preview: &crate::tui::VoiceComposerPreview, width: usize) -> Line<'static> {
-    use unicode_width::UnicodeWidthStr;
-    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    if !preview.recording {
-        let dots = ["◌", "◍", "●", "◍"];
-        let phase = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() / 250)
-            .unwrap_or(0)
-            % dots.len() as u128) as usize;
-        let mut text = format!("  {} Transcribing…", dots[phase]);
-        if !preview.hint.is_empty() {
-            text.push_str(" · ");
-            text.push_str(&preview.hint);
-        }
-        let text = truncate_cells(&text, width);
-        spans.push(Span::styled(
-            text,
-            Style::default().fg(rgb(140, 200, 255)).bold(),
-        ));
-        return Line::from(spans);
-    }
-    let label = format!(
-        "  ● {}:{:02} ",
-        preview.elapsed_secs / 60,
-        preview.elapsed_secs % 60
-    );
-    let hint = if preview.hint.is_empty() {
-        String::new()
-    } else {
-        format!("  {}", preview.hint)
-    };
-    let label_w = label.width();
-    let mut hint_w = hint.width();
-    if label_w + hint_w + 8 > width {
-        hint_w = 0;
-    }
-    let wave_w = width.saturating_sub(label_w + hint_w).min(48);
-    spans.push(Span::styled(
-        truncate_cells(&label, width),
-        Style::default().fg(rgb(255, 110, 110)).bold(),
-    ));
-    if wave_w > 0 {
-        let levels = &preview.levels;
-        let start = levels.len().saturating_sub(wave_w);
-        let pad = wave_w.saturating_sub(levels.len() - start);
-        if pad > 0 {
-            spans.push(Span::styled(
-                "·".repeat(pad),
-                Style::default().fg(rgb(70, 70, 80)),
-            ));
-        }
-        for level in &levels[start..] {
-            let h = voice_level_height(*level);
-            let glyph = BARS[(h * 7.0).round() as usize];
-            // Quiet bars recede, loud bars glow warm.
-            let color = rgb(
-                (110.0 + 145.0 * h) as u8,
-                (150.0 - 40.0 * h) as u8,
-                (190.0 - 80.0 * h) as u8,
-            );
-            spans.push(Span::styled(glyph.to_string(), Style::default().fg(color)));
-        }
-    }
-    if hint_w > 0 {
-        spans.push(Span::styled(hint, Style::default().fg(dim_color())));
-    }
-    Line::from(spans)
-}
-
-fn send_mode_indicator(app: &dyn TuiState) -> (&'static str, Color) {
-    let mode = composer_mode(app.input(), app.is_remote_mode());
-    if mode.is_shell() {
-        ("$", shell_mode_color())
-    } else if app.next_prompt_new_session_armed() {
-        ("↗", rgb(120, 200, 255))
-    } else if app.queue_mode() {
-        ("⏳", queued_color())
-    } else if let Some(ref conn) = app.connection_type() {
-        let lower = conn.to_lowercase();
-        if lower.contains("websocket") {
-            ("󰌘", rgb(100, 200, 180))
-        } else if lower.contains("subprocess") || lower.contains("cli") {
-            ("󰆍", rgb(180, 160, 220))
-        } else {
-            ("󰖟", rgb(140, 180, 255))
-        }
-    } else {
-        ("", asap_color())
-    }
-}
-
-fn draw_send_mode_indicator(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let indicator_area = Rect {
-        x: area.x,
-        y: area.y + area.height.saturating_sub(1),
-        width: area.width,
-        height: 1,
-    };
-
-    let (icon, color) = send_mode_indicator(app);
-    if !icon.is_empty() {
-        let line = Line::from(Span::styled(icon, Style::default().fg(color)));
-        let paragraph = Paragraph::new(line).alignment(Alignment::Right);
-        frame.render_widget(paragraph, indicator_area);
-    }
-}
+#[path = "ui_input/voice_indicator.rs"]
+mod voice_indicator;
+use voice_indicator::{draw_send_mode_indicator, send_mode_indicator, voice_waveform_line};
 
 #[derive(Clone, Copy)]
 enum QueuedMsgType {

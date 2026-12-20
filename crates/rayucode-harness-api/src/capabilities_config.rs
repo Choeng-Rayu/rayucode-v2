@@ -29,6 +29,14 @@ pub const MULTI_PRODUCT_SESSIONS_CAPABILITY: &str = "multi_product_sessions";
 /// Local API bridge supports idle-only safe `upgrade_runtime` against verified
 /// binaries inside the shared builds store.
 pub const UPGRADE_RUNTIME_CAPABILITY: &str = "upgrade_runtime_v1";
+/// Daemon uses the unified single subagent default resolver (`decision`,
+/// `source`, `fallback_reason`, `legacy_conflict` in `agents`/`subagent_model`
+/// runtime command outputs), enforces server-side coordinator override policy,
+/// and exposes the `/agent` command alias.
+pub const SUBAGENT_DEFAULT_CAPABILITY: &str = "subagent_default_v1";
+/// Daemon supports explicit deterministic `/init` (`RuntimeCommand::Init`) with
+/// `--deep`, `--refresh`, `--force`, `--dry-run`, and `--status`.
+pub const PROJECT_INIT_CAPABILITY: &str = "project_init_v1";
 
 /// Capability string naming `product` (`cli`, `vscode` or `desktop`).
 pub fn product_capability(product: &str) -> String {

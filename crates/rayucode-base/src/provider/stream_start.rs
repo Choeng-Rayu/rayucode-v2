@@ -35,9 +35,15 @@ async fn await_stream_start(mut stream: EventStream) -> Result<EventStream> {
         if let StreamEvent::Error {
             message,
             retry_after_secs,
+            notice,
         } = event
         {
-            return Err(rayucode_agent_runtime::StreamError::new(message, retry_after_secs).into());
+            return Err(rayucode_agent_runtime::StreamError::with_notice(
+                message,
+                retry_after_secs,
+                notice,
+            )
+            .into());
         }
         let accepted = match &event {
             StreamEvent::ConnectionPhase { phase } => matches!(
@@ -93,6 +99,7 @@ mod tests {
         let stream: EventStream = Box::pin(futures::stream::iter(vec![Ok(StreamEvent::Error {
             message: "rate limit exceeded".into(),
             retry_after_secs: Some(60),
+            notice: None,
         })]));
         let err = await_stream_start(stream)
             .await

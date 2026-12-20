@@ -514,10 +514,26 @@ fn test_subagent_model_large_catalog_uses_cached_searchable_picker() {
         .as_ref()
         .expect("subagent model picker should be open");
     assert!(picker.preview);
-    assert_eq!(picker.entries.len(), 401, "400 models plus inherit");
+    assert_eq!(
+        picker.entries.len(),
+        402,
+        "400 models plus Use default and Inherit main model"
+    );
+    assert_eq!(picker.entries[0].name, "Use default");
     assert!(matches!(
         picker.entries[0].action,
-        crate::tui::PickerAction::SubagentModelChoice { inherit: true }
+        crate::tui::PickerAction::AgentModelChoice {
+            target: crate::tui::AgentModelTarget::Swarm,
+            clear_override: true,
+        }
+    ));
+    assert_eq!(picker.entries[1].name, "Inherit main model");
+    assert!(matches!(
+        picker.entries[1].action,
+        crate::tui::PickerAction::AgentModelChoice {
+            target: crate::tui::AgentModelTarget::Swarm,
+            clear_override: false,
+        }
     ));
     let calls_after_load = calls.load(Ordering::SeqCst);
 
@@ -544,7 +560,17 @@ fn test_subagent_model_large_catalog_uses_cached_searchable_picker() {
         .unwrap();
     app.handle_key(KeyCode::Enter, KeyModifiers::empty())
         .unwrap();
-    assert!(app.session.subagent_model.is_some());
+    let saved = app
+        .session
+        .agent_model_overrides
+        .get("swarm")
+        .cloned()
+        .expect("selection must save to canonical agent_model_overrides[\"swarm\"]");
+    assert_eq!(
+        app.session.subagent_model.as_deref(),
+        Some(saved.as_str()),
+        "legacy session.subagent_model must stay synchronized with canonical write"
+    );
     assert_eq!(app.provider.model(), "counting-a");
 }
 
@@ -1396,8 +1422,8 @@ fn test_local_model_picker_selection_failure_keeps_picker_open_and_shows_next_st
     assert_eq!(last.role, "error");
     assert!(last.content.contains("credentials expired"));
     assert!(last.content.contains("/model"));
-    assert!(last.content.contains("/login"));
-    assert!(last.content.contains("/account"));
+    assert!(last.content.contains("/auth"));
+    assert!(last.content.contains("/logout"));
 }
 
 #[test]
@@ -2241,19 +2267,57 @@ fn test_login_preview_enter_after_navigation_starts_selected_login() {
 
 #[test]
 fn test_subagent_model_command_sets_and_resets_session_preference() {
-    let mut app = create_test_app();
+    with_temp_rayu_home(|| {
+        let mut app = create_test_app();
 
-    assert!(super::commands::handle_session_command(
-        &mut app,
-        "/subagent-model gpt-5.4"
-    ));
-    assert_eq!(app.session.subagent_model.as_deref(), Some("gpt-5.4"));
+        // Pin writes canonical `agent_model_overrides["swarm"]` and synchronizes legacy `subagent_model`.
+        app.session.subagent_model = Some("stale-legacy".into());
+        assert!(super::commands::handle_session_command(
+            &mut app,
+            "/subagent-model gpt-5.4"
+        ));
+        assert_eq!(
+            app.session
+                .agent_model_overrides
+                .get("swarm")
+                .map(String::as_str),
+            Some("gpt-5.4")
+        );
+        assert_eq!(app.session.subagent_model.as_deref(), Some("gpt-5.4"));
 
-    assert!(super::commands::handle_session_command(
-        &mut app,
-        "/subagent-model inherit"
-    ));
-    assert_eq!(app.session.subagent_model, None);
+        // `inherit` is an explicit choice (distinct from clearing to default).
+        assert!(super::commands::handle_session_command(
+            &mut app,
+            "/subagent-model inherit"
+        ));
+        assert_eq!(
+            app.session
+                .agent_model_overrides
+                .get("swarm")
+                .map(String::as_str),
+            Some("inherit")
+        );
+        assert_eq!(app.session.subagent_model.as_deref(), Some("inherit"));
+
+        // `default` clears the session override completely.
+        assert!(super::commands::handle_session_command(
+            &mut app,
+            "/subagent-model default"
+        ));
+        assert_eq!(app.session.agent_model_overrides.get("swarm"), None);
+        assert_eq!(app.session.subagent_model, None);
+
+        // `show` displays the effective subagent model and its source.
+        assert!(super::commands::handle_session_command(
+            &mut app,
+            "/subagent-model show"
+        ));
+        let shown = &app.display_messages.last().unwrap().content;
+        assert!(
+            shown.contains("Effective subagent model [session]:"),
+            "{shown}"
+        );
+    });
 }
 
 #[test]
@@ -3022,88 +3086,8 @@ fn test_finish_turn_auto_poke_preserves_visible_turn_started() {
 
 include!("overnight_commands.rs");
 
-#[test]
-fn test_finish_turn_does_not_challenge_moderate_or_unrecorded_confidence_jumps() {
-    use crate::todo::ConfidenceState;
-    with_temp_rayu_home(|| {
-        for (planning, completion, history) in [
-            (
-                ConfidenceState::Plausible,
-                ConfidenceState::Verified,
-                vec![ConfidenceState::Plausible, ConfidenceState::Verified],
-            ),
-            (
-                ConfidenceState::Speculative,
-                ConfidenceState::Validated,
-                vec![ConfidenceState::Speculative, ConfidenceState::Validated],
-            ),
-            // Legacy planning/completion disagreement is not a recorded jump.
-            (
-                ConfidenceState::Speculative,
-                ConfidenceState::Verified,
-                vec![],
-            ),
-            (
-                ConfidenceState::Speculative,
-                ConfidenceState::Verified,
-                vec![ConfidenceState::Verified],
-            ),
-            // Stale history must end at the current completion confidence.
-            (
-                ConfidenceState::Speculative,
-                ConfidenceState::Validated,
-                vec![ConfidenceState::Speculative, ConfidenceState::Verified],
-            ),
-        ] {
-            let mut app = create_test_app();
-            app.is_remote = false;
-            app.auto_poke_incomplete_todos = true;
-            app.auto_poke_default_on = false;
-            crate::todo::save_todos(
-                &app.session.id,
-                &[crate::todo::TodoItem {
-                    id: "validated-result".into(),
-                    content: "Validate the requested result".into(),
-                    status: "completed".into(),
-                    confidence: Some(planning),
-                    completion_confidence: Some(completion),
-                    external_blocker: None,
-                    completely_blocked: None,
-                    waiting_on: Vec::new(),
-                    confidence_history: history,
-                    ..Default::default()
-                }],
-            )
-            .unwrap();
-            // Missing goal metadata is not unfinished ownership work either.
-            crate::todo::save_goals(&app.session.id, &[]).unwrap();
-            for id in 42..44 {
-                app.is_processing = true;
-                super::local::finish_turn(&mut app);
-                assert!(!app.todo_confidence_spike_challenged);
-                if id == 42 {
-                    assert_eq!(
-                        app.queued_messages,
-                        vec![crate::todo::TODO_FINAL_RESPONSE_CONTINUATION_MESSAGE.to_string()]
-                    );
-                    assert!(app.pending_queued_dispatch);
-                } else {
-                    assert!(app.queued_messages.is_empty());
-                    assert!(!app.pending_queued_dispatch);
-                }
-                app.queued_messages.clear();
-                app.pending_queued_dispatch = false;
-            }
-            assert!(!app.auto_poke_incomplete_todos);
-            assert!(app.hidden_queued_system_messages.is_empty());
-            assert!(
-                !app.display_messages()
-                    .iter()
-                    .any(|message| message.content.contains("Double-checking confidence jumps"))
-            );
-        }
-    });
-}
+
+include!("state_model_poke_03_part_02.rs");
 
 #[path = "state_model_poke_03/prompt_history_keys.rs"]
 mod prompt_history_keys;

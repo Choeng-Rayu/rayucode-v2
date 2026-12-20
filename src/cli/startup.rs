@@ -575,7 +575,7 @@ pub(super) async fn rayu_gate_auto_provider(
             crate::rayu::auth_gate_error_message()
         ));
     }
-    super::login::run_rayu_login(false, false, None).await?;
+    run_rayu_login_cli(&super::login::LoginOptions::default()).await?;
     let provider = crate::provider::external::instantiate_external_provider(
         crate::provider::external::RAYU_RUNTIME,
     )
@@ -616,23 +616,22 @@ pub(super) async fn login_rayu_api_key_cli(
                 );
             }
             eprintln!("Setting up Rayu API key...");
-            eprintln!(
-                "Create a key at: {}/dashboard/api-keys\n",
-                crate::rayu::web_base()
-            );
+            eprintln!("Create a key at: {}\n", crate::rayu::api_keys_url());
             eprint!("Paste your Rayu API key (rayu_sk_live_...): ");
             std::io::Write::flush(&mut std::io::stderr())?;
             rayucode_terminal_prompt::read_secret_line()?
         }
     };
-    let trimmed = key.trim();
+    let normalized = crate::rayu::normalize_api_key_input(&key);
+    let trimmed = normalized.as_str();
     if trimmed.is_empty() {
         anyhow::bail!("No Rayu API key provided.");
     }
-    if !trimmed.starts_with("rayu_sk_live_") {
+    if !trimmed.starts_with(crate::rayu::RAYU_API_KEY_PREFIX) {
         anyhow::bail!(
-            "Invalid Rayu API key format (keys start with 'rayu_sk_live_'). Get one at {}/dashboard/api-keys.",
-            crate::rayu::web_base()
+            "Invalid Rayu API key format (keys start with '{}'). Get one at {}.",
+            crate::rayu::RAYU_API_KEY_PREFIX,
+            crate::rayu::api_keys_url()
         );
     }
     if !no_validate {
@@ -762,6 +761,33 @@ pub(super) async fn run_rayu_login_cli(options: &super::login::LoginOptions) -> 
             .or(user.display_name.as_deref())
             .unwrap_or("your Rayu account");
         eprintln!("Signed in to Rayu as {id}.");
+    }
+    Ok(())
+}
+
+/// CLI `rayu logout` entry point: unconditionally clears both local Rayu
+/// session and saved `RAYU_API_KEY` plus caches, and notifies the daemon.
+pub(crate) async fn run_rayu_logout_cli() -> Result<()> {
+    let had_credential = crate::rayu::has_credentials()
+        || crate::rayu::read_session().is_some()
+        || crate::rayu::has_saved_api_key();
+    anyhow::Context::context(
+        crate::rayu::logout(),
+        "Failed to securely clear local Rayu credentials",
+    )?;
+    crate::auth::AuthStatus::invalidate_cache();
+    super::login::notify_running_server_auth_changed_best_effort(Some("rayu")).await;
+    if had_credential {
+        println!("Rayu session, saved API key, and cached catalogs were securely cleared.");
+    } else {
+        println!("No local Rayu credential was present. Local account cache is clear.");
+    }
+    if crate::rayu::has_env_api_key() {
+        println!("Note: RAYU_API_KEY is still set in the environment; unset it to stop using it.");
+    } else if crate::rayu::has_api_key() {
+        println!(
+            "Note: RAYU_API_KEY is still present in read-only ~/.rayu/providers.json; remove it there to stop using it."
+        );
     }
     Ok(())
 }

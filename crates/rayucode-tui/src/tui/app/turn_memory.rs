@@ -24,6 +24,7 @@ impl App {
             .map(|s| crate::prompt::SkillInfo {
                 name: s.name.clone(),
                 description: s.description.clone(),
+                is_project_local: s.is_project_local,
             })
             .collect();
         let (split, context_info) = crate::prompt::build_system_prompt_split(
@@ -91,8 +92,53 @@ impl App {
         self.set_status_notice(notice);
     }
 
+    /// Bounded non-blocking turn-1 local project BM25 recall + extraction hook.
+    pub(in crate::tui::app) async fn build_memory_prompt_for_turn(
+        &self,
+        messages: &[Message],
+    ) -> Option<crate::memory::PendingMemory> {
+        if self.is_remote || !self.memory_enabled {
+            return None;
+        }
+
+        let fresh_user_turn = crate::message::ends_with_fresh_user_turn(messages);
+        let mut pending = if fresh_user_turn {
+            crate::memory::take_pending_memory_for_project(
+                &self.session.id,
+                self.session.working_dir.as_deref(),
+            )
+        } else {
+            None
+        };
+
+        if pending.is_none()
+            && fresh_user_turn
+            && crate::memory::local_auto_recall_enabled()
+            && let Some(ref working_dir) = self.session.working_dir
+            && let Some(query) = crate::memory::latest_fresh_user_query(messages)
+        {
+            let manager = crate::memory::MemoryManager::new().with_project_dir(working_dir);
+            pending = manager
+                .recall_project_local_bounded(&self.session.id, &query)
+                .await;
+        }
+
+        if fresh_user_turn {
+            let shared_messages: std::sync::Arc<[crate::message::Message]> =
+                messages.to_vec().into();
+            crate::memory_agent::update_context_sync_with_dir(
+                &self.session.id,
+                shared_messages,
+                self.session.working_dir.clone(),
+            );
+        }
+
+        pending
+    }
+
     /// Get memory prompt using async non-blocking approach
     /// Takes any pending memory from background check and sends context to memory agent for next turn
+    #[allow(dead_code)]
     pub(in crate::tui::app) fn build_memory_prompt_nonblocking(
         &self,
         messages: &[Message],

@@ -121,26 +121,31 @@ pub(super) async fn connection_presence_pong(
         .map(|info| (info.client_id.clone(), info))
         .collect();
     let session_active_products = session_active_products_map(&conn_map, &members_guard);
+    let mut capabilities: Vec<String> = vec![
+        "session_tools".into(),
+        rayucode_tool_types::questions::QUESTION_CAPABILITY.into(),
+        "soft_interrupt_ids".into(),
+        "runtime_commands".into(),
+        "session_connections".into(),
+        "permissions".into(),
+        "permission_modes".into(),
+        "global_runtime_commands".into(),
+        "exact_session_fork".into(),
+        rayucode_session_types::MODEL_ROUTE_PRESENTATION_CAPABILITY.into(),
+        "persistent_control_stream".into(),
+        "history_pagination".into(),
+        "shared_daemon_v1".into(),
+        "multi_product_sessions".into(),
+        "subagent_default_v1".into(),
+        rayucode_harness_api::PROJECT_INIT_CAPABILITY.into(),
+    ];
+    if super::telegram_bridge::is_polling_active_or_spawned() {
+        capabilities.push(crate::telegram_remote::DAEMON_CAPABILITY.into());
+    }
     ServerEvent::Pong {
         id,
         native_ssh_protocol: Some(1),
-        capabilities: vec![
-            "session_tools".into(),
-            rayucode_tool_types::questions::QUESTION_CAPABILITY.into(),
-            "soft_interrupt_ids".into(),
-            "runtime_commands".into(),
-            "session_connections".into(),
-            "permissions".into(),
-            "permission_modes".into(),
-            "global_runtime_commands".into(),
-            "exact_session_fork".into(),
-            rayucode_session_types::MODEL_ROUTE_PRESENTATION_CAPABILITY.into(),
-            crate::telegram_remote::DAEMON_CAPABILITY.into(),
-            "persistent_control_stream".into(),
-            "history_pagination".into(),
-            "shared_daemon_v1".into(),
-            "multi_product_sessions".into(),
-        ],
+        capabilities,
         user_connected_session_ids: Some(user_connected_session_ids),
         session_active_products: Some(session_active_products),
     }
@@ -200,5 +205,30 @@ mod tests {
             vec!["idle", "ram"]
         );
         assert!(connected_user_ids(Vec::new(), &HashMap::new()).is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn connection_presence_pong_gates_telegram_remote_on_active_bridge() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let connections = Arc::new(RwLock::new(HashMap::new()));
+        let members = Arc::new(RwLock::new(HashMap::new()));
+
+        let ServerEvent::Pong { capabilities, .. } =
+            connection_presence_pong(1, &connections, &members).await
+        else {
+            panic!("expected Pong event");
+        };
+        assert!(
+            !capabilities
+                .iter()
+                .any(|cap| cap == crate::telegram_remote::DAEMON_CAPABILITY),
+            "daemon without active telegram_bridge must not advertise telegram_remote: {capabilities:?}"
+        );
+
+        crate::env::remove_var("RAYU_HOME");
     }
 }

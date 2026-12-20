@@ -77,6 +77,7 @@ mod onboarding;
 mod pop_messages;
 mod refresh;
 mod session;
+mod snapshot;
 mod urls;
 
 pub use api::{
@@ -85,20 +86,26 @@ pub use api::{
     RayuModelPolicyDetail, RayuTeamCredits, accept_model_policy, accept_model_policy_for,
     cancel_model_access_request, cancel_model_access_request_for, fetch_credits, fetch_credits_for,
     fetch_entitlements, fetch_entitlements_for, fetch_me, fetch_me_for, fetch_model_access_detail,
-    fetch_model_access_detail_for, gateway_credential, gateway_credential_for, has_credentials,
-    has_credentials_for, model_request_url,
+    fetch_model_access_detail_for, gateway_credential, gateway_credential_for,
+    gateway_credential_result, gateway_credential_result_for, has_credentials, has_credentials_for,
+    model_request_url,
 };
 pub use apikey::{
-    ApiKeyVerdict, activate_api_key, api_key_verdict_message, clear_apikey_state,
-    clear_saved_api_key, configured_api_key, ensure_api_key_validated_once, has_api_key,
-    has_env_api_key, has_saved_api_key, has_validated_api_key, logout_api_key,
-    relaunch_api_key_issue, save_api_key, sync_after_api_key_file_update, validate_api_key,
+    ApiKeyVerdict, RAYU_API_KEY_PREFIX, activate_api_key, api_key_verdict_message,
+    clear_apikey_state, clear_saved_api_key, configured_api_key, ensure_api_key_validated_once,
+    has_api_key, has_env_api_key, has_saved_api_key, has_validated_api_key, logout_api_key,
+    mask_api_key_preview, mask_secret_input, mask_secret_input_with_cursor,
+    normalize_api_key_input, record_daemon_startup_saved_api_key, relaunch_api_key_issue,
+    save_api_key, sync_after_api_key_file_update, sync_after_api_key_file_update_for,
+    sync_daemon_env_key_from_saved_file, validate_api_key, validate_api_key_for,
 };
 pub use error::{
     ModelAccessErrorInfo, ParsedRayuError, RAYU_LIMIT_HEADER, RayuAuthKind, RayuErrorContext,
-    RayuErrorKind, RayuGatewayError, extract_model_access_error_from_anyhow,
-    extract_model_access_error_from_text, extract_rayu_limit_header, format_reset_eta,
-    is_rayu_account_wide_failure, is_self_contained_rayu_guidance, sanitize_custom_error_message,
+    RayuErrorKind, RayuGatewayError, TurnNotice, TurnNoticeSeverity,
+    extract_model_access_error_from_anyhow, extract_model_access_error_from_text,
+    extract_rayu_limit_header, extract_turn_notice_from_anyhow, extract_turn_notice_from_text,
+    format_reset_eta, is_rayu_account_wide_failure, is_self_contained_rayu_guidance,
+    sanitize_custom_error_message,
 };
 pub use login::{
     PreparedRayuLogin, RayuLoginOptions, exchange_callback_url, exchange_callback_url_for, login,
@@ -120,15 +127,21 @@ pub use rayucode_build_meta::{
     scoped_default_fallback_model_for_tests, scoped_other_providers_enabled_for_tests,
 };
 pub(crate) use refresh::telegram_access_token;
-pub use refresh::{access_token, access_token_for, refresh_access_token, refresh_access_token_for};
+pub use refresh::{
+    GatewayCredentialError, access_token, access_token_for, access_token_result,
+    access_token_result_for, refresh_access_token, refresh_access_token_for,
+    refresh_access_token_result, refresh_access_token_result_for,
+};
 pub use session::{
     RayuSession, RayuSessionUser, clear_session, clear_session_for, find_session_for_account,
-    has_usable_session, has_usable_session_for, logout, logout_for, read_session, read_session_for,
-    session_path, session_path_display, session_path_display_for, session_path_for, write_session,
-    write_session_for,
+    has_usable_session, has_usable_session_for, logout, logout_for, logout_session_only,
+    logout_session_only_for, read_session, read_session_for, session_path, session_path_display,
+    session_path_display_for, session_path_for, write_session, write_session_for,
 };
+pub use snapshot::{ActiveRayuCredential, ApiKeySource, RayuAuthSnapshot};
 pub use urls::{
-    account_url, api_base, api_keys_url, config_dir, gateway_base, pricing_url, web_base,
+    account_url, api_base, api_keys_url, config_dir, credits_url, gateway_base, plan_url,
+    pricing_url, settings_url, team_url, usage_url, web_base,
 };
 
 /// Whether a login/logout provider argument explicitly targets the Rayu API
@@ -143,7 +156,7 @@ pub fn is_rayu_api_key_alias(arg: &str) -> bool {
 /// Error guidance shown whenever a non-Rayu provider is requested in this
 /// Rayu-only build.
 pub fn other_providers_disabled_message() -> &'static str {
-    "Only the Rayu provider is supported in this build. Use Rayu authentication ('rayu login --provider rayu' / '/login rayu') or set RAYU_API_KEY."
+    "Only the Rayu provider is supported in this build. Use RayuCode Auth ('rayu login') or a Rayu API key (RAYU_API_KEY)."
 }
 
 /// Returns `Err` when third-party / non-Rayu providers are disabled.
@@ -237,9 +250,9 @@ pub fn auth_gate_active_for(product: rayucode_core::product::Product) -> bool {
 /// on Rayu authentication.
 pub fn auth_gate_error_message() -> &'static str {
     if !other_providers_enabled() {
-        "Rayu authentication required. Run 'rayu login --provider rayu' (or '/login rayu' in TUI), or set RAYU_API_KEY."
+        "Rayu authentication required. Launch 'rayu', run 'rayu login', or set RAYU_API_KEY."
     } else {
-        "Rayu authentication required before using Rayu or third-party providers. Run 'rayu login --provider rayu' (or '/login rayu' in TUI), or set RAYU_API_KEY."
+        "Rayu authentication required before using Rayu or third-party providers. Run 'rayu login --provider rayu', or set RAYU_API_KEY."
     }
 }
 
