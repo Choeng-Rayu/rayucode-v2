@@ -43,9 +43,24 @@ struct EditOperation {
 
 impl EditInput {
     /// Accept either the `edits` array or the single-edit shorthand, never both.
+    ///
+    /// Strict-schema providers (such as OpenAI structured tool calls) often emit
+    /// empty `""` placeholders for `old_string`/`new_string` alongside a
+    /// non-empty `edits` array. Ignore those empty placeholders so strict-schema
+    /// models do not waste rounds retrying valid edits, while still rejecting
+    /// empty `edits: []` combined with `old_string`/`new_string` or conflicting
+    /// non-empty inputs.
     fn operations(&self) -> Result<Vec<EditOperation>> {
         let single = self.old_string.is_some() || self.new_string.is_some();
+        let single_is_empty_placeholder = self
+            .old_string
+            .as_deref()
+            .is_none_or(str::is_empty)
+            && self.new_string.as_deref().is_none_or(str::is_empty);
         match (&self.edits, single) {
+            (Some(edits), true) if !edits.is_empty() && single_is_empty_placeholder => {
+                Ok(edits.clone())
+            }
             (Some(_), true) => Err(anyhow::anyhow!(
                 "Use either `edits` or `old_string`/`new_string`, not both."
             )),
@@ -839,5 +854,32 @@ mod tests {
             )
             .await
             .expect("broken ipynb should still be editable with edit");
+    }
+
+    #[test]
+    fn edit_input_accepts_strict_schema_empty_placeholders_without_allowing_real_conflicts() {
+        // Strict-schema OpenAI calls pass empty old_string/new_string alongside edits.
+        let with_empty_single: EditInput = serde_json::from_value(json!({
+            "file_path": "src/lib.rs",
+            "edits": [{"old_string": "a", "new_string": "b", "replace_all": false}],
+            "old_string": "",
+            "new_string": "",
+            "replace_all": false
+        }))
+        .unwrap();
+        let ops = with_empty_single.operations().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].old_string, "a");
+        assert_eq!(ops[0].new_string, "b");
+
+        // Genuine conflict (both non-empty) still fails cleanly.
+        let conflict: EditInput = serde_json::from_value(json!({
+            "file_path": "src/lib.rs",
+            "edits": [{"old_string": "a", "new_string": "b"}],
+            "old_string": "x",
+            "new_string": "y"
+        }))
+        .unwrap();
+        assert!(conflict.operations().is_err());
     }
 }
