@@ -15,7 +15,6 @@ use crate::protocol::{
 use anyhow::Result;
 use async_trait::async_trait;
 use rayucode_swarm_core::validate_swarm_tldr;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -582,145 +581,8 @@ const ADVERTISED_SWARM_ACTIONS: &[&str] = &[
     "list_swarms",
 ];
 
-#[derive(Clone, Deserialize)]
-struct CommunicateInput {
-    action: String,
-    #[serde(default)]
-    key: Option<String>,
-    #[serde(default)]
-    value: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    to_session: Option<String>,
-    /// Cross-swarm DM target: swarm label or id (see list_swarms).
-    #[serde(default)]
-    to_swarm: Option<String>,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    proposer_session: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    target_session: Option<String>,
-    #[serde(default)]
-    role: Option<String>,
-    #[serde(default)]
-    working_dir: Option<String>,
-    #[serde(default)]
-    initial_message: Option<String>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    task_id: Option<String>,
-    #[serde(default)]
-    spawn_if_needed: Option<bool>,
-    #[serde(default)]
-    prefer_spawn: Option<bool>,
-    #[serde(default)]
-    plan_items: Option<Vec<PlanItem>>,
-    #[serde(default)]
-    target_status: Option<Vec<String>>,
-    #[serde(default)]
-    session_ids: Option<Vec<String>>,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    timeout_minutes: Option<u64>,
-    #[serde(default)]
-    wake: Option<bool>,
-    #[serde(default)]
-    background: Option<bool>,
-    #[serde(default)]
-    notify: Option<bool>,
-    #[serde(default)]
-    delivery: Option<CommDeliveryMode>,
-    #[serde(default)]
-    force: Option<bool>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    validation: Option<String>,
-    #[serde(default)]
-    follow_up: Option<String>,
-    #[serde(default)]
-    spawn_mode: Option<String>,
-    /// One-line summary shown collapsed in the recipient's UI for long
-    /// message/report bodies. Required when the body exceeds the collapse
-    /// threshold.
-    #[serde(default)]
-    tldr: Option<String>,
-    /// Optional model override. Under a strict allowlist only exact entries
-    /// pass. Otherwise the coordinator may choose (`swarm_model_autoselect`).
-    #[serde(default)]
-    model: Option<String>,
-    /// User agent profile name. Resolves to the profile's model and effort.
-    #[serde(default)]
-    profile: Option<String>,
-    /// Short human-readable label for a spawned agent shown in swarm UI.
-    /// Required and nonblank for the explicit `spawn` action.
-    #[serde(default)]
-    label: Option<String>,
-    /// Phase (todo `stage`) a spawned worker's lane joins. Defaults to the
-    /// active phase.
-    #[serde(default, alias = "stage")]
-    phase: Option<u32>,
-    /// Explicitly reassign a lane already owned by another live worker.
-    #[serde(default)]
-    reassign: Option<bool>,
-    /// Internal-only worker permission mode pin (honored only under
-    /// `ToolExecutionMode::Direct`, e.g. `/review` and `/judge` read-only workers).
-    #[serde(default)]
-    permission_mode: Option<crate::protocol::PermissionMode>,
-}
-
-impl CommunicateInput {
-    /// The model field forwarded to the server: a profile wins and travels as
-    /// `profile:<name>` so the server resolves it with session profiles.
-    fn spawn_model(&self) -> Option<String> {
-        self.profile
-            .as_deref()
-            .map(str::trim)
-            .filter(|profile| !profile.is_empty())
-            .map(|profile| {
-                format!(
-                    "profile:{}",
-                    profile.strip_prefix("profile:").unwrap_or(profile).trim()
-                )
-            })
-            .or_else(|| self.model.clone())
-    }
-
-    fn spawn_initial_message(&self) -> Option<String> {
-        self.initial_message
-            .as_ref()
-            .filter(|message| !message.trim().is_empty())
-            .cloned()
-            .or_else(|| {
-                self.prompt
-                    .as_ref()
-                    .filter(|prompt| !prompt.trim().is_empty())
-                    .cloned()
-            })
-    }
-
-    fn required_spawn_label(&self) -> anyhow::Result<String> {
-        let label = self
-            .label
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("'label' is required for spawn action"))?
-            .trim();
-        if label.is_empty() {
-            return Err(anyhow::anyhow!(
-                "'label' must not be blank for spawn action"
-            ));
-        }
-        Ok(label.to_string())
-    }
-}
+mod input;
+use input::CommunicateInput;
 
 /// Map common action synonyms/typos to the canonical swarm action name. Models
 /// frequently invent near-miss verbs (e.g. `inbox` for reading messages, `send`

@@ -13,8 +13,6 @@
 //! **Rayu Auth (account JWT)** from **Rayu API Key (`rayu_sk_live_…`)**.
 
 mod turn_notice;
-#[cfg(test)]
-use turn_notice::extract_reset_seconds_from_text;
 use turn_notice::{
     custom_model_notice_title, fill_parsed_model_code, strip_trailing_http_status_suffix,
 };

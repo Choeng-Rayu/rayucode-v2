@@ -144,7 +144,7 @@ async fn unified_subagent_model_handles_legacy_conflict_restart_and_two_clients(
     let agent_arc = Arc::new(tokio::sync::Mutex::new(agent));
     let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
     let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
-    let mut member = super::super::SwarmMember {
+    let mut member = crate::server::SwarmMember {
         session_id: "unify_clients".into(),
         event_tx: tx1.clone(),
         event_txs: std::collections::HashMap::from([
@@ -174,7 +174,7 @@ async fn unified_subagent_model_handles_legacy_conflict_restart_and_two_clients(
         ("unify_clients".to_string(), member),
     ])));
 
-    super::super::client_actions::handle_set_subagent_model(
+    crate::server::client_actions::handle_set_subagent_model(
         77,
         "unify_clients",
         Some("rayu:shared-worker".into()),
@@ -221,7 +221,7 @@ async fn unified_subagent_model_handles_legacy_conflict_restart_and_two_clients(
     assert_eq!(sub_after_migrate["model"], "rayu:shared-worker");
 
     // 4. Legacy reset (None) clears both canonical and legacy even across restart/reload.
-    super::super::client_actions::handle_set_subagent_model(
+    crate::server::client_actions::handle_set_subagent_model(
         78,
         "unify_clients",
         None,

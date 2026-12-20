@@ -1,3 +1,4 @@
+use super::part_02::RecordingCompleteRayuProvider;
 use super::*;
 
 #[tokio::test]
@@ -81,7 +82,7 @@ async fn all_four_launch_paths_agree_and_one_run_override_does_not_stick() {
     let mutation_runtime = crate::server::SwarmMutationRuntime::default();
 
     // 1. Coordinator autonomous spawn (omitted model) -> picks Rayu admin default `admin-b`.
-    let coord_spawn_id = super::spawn_swarm_agent_with_policy(
+    let coord_spawn_id = super::super::spawn_swarm_agent_with_policy(
         "four_paths_coord",
         "swarm-four",
         None,
@@ -122,7 +123,7 @@ async fn all_four_launch_paths_agree_and_one_run_override_does_not_stick() {
     assert_eq!(coord_worker_model, "admin-b");
 
     // 2. Manual human `/subagent` (no `--model`) -> agrees and picks `admin-b`.
-    let manual_default = super::spawn_human_subagent_direct(
+    let manual_default = super::super::spawn_human_subagent_direct(
         "four_paths_coord",
         "manual-default",
         "",
@@ -246,7 +247,7 @@ async fn all_four_launch_paths_agree_and_one_run_override_does_not_stick() {
     }
     // Session preference was NOT mutated by the one-run override; next spawn returns to `admin-b`.
     assert_eq!(coord_agent.lock().await.subagent_model(), None);
-    let after_override = super::spawn_human_subagent_direct(
+    let after_override = super::super::spawn_human_subagent_direct(
         "four_paths_coord",
         "after-override",
         "",
@@ -510,7 +511,7 @@ async fn server_ignores_agent_supplied_model_and_profile_while_preserving_user_p
     .into_iter()
     .enumerate()
     {
-        let worker_id = super::spawn_swarm_agent_with_policy(
+        let worker_id = super::super::spawn_swarm_agent_with_policy(
             "policy_enforce_coord",
             "swarm-policy",
             None,
@@ -561,7 +562,7 @@ async fn server_ignores_agent_supplied_model_and_profile_while_preserving_user_p
 
     // 2. `handle_comm_list_models` reports the effective worker model including Rayu default.
     let mut list_models_response = None;
-    super::handle_comm_list_models(
+    super::super::handle_comm_list_models(
         77,
         "policy_enforce_coord",
         &sessions,
@@ -586,7 +587,7 @@ async fn server_ignores_agent_supplied_model_and_profile_while_preserving_user_p
     }
 
     // 3. Existing workspace confinement restriction on agent spawns remains enforced.
-    let escape_err = super::spawn_swarm_agent_with_policy(
+    let escape_err = super::super::spawn_swarm_agent_with_policy(
         "policy_enforce_coord",
         "swarm-policy",
         None,
@@ -630,7 +631,7 @@ async fn server_ignores_agent_supplied_model_and_profile_while_preserving_user_p
         .await
         .set_agent_model_override("swarm", Some("profile:architect".into()))
         .unwrap();
-    let user_profile_worker = super::spawn_swarm_agent_with_policy(
+    let user_profile_worker = super::super::spawn_swarm_agent_with_policy(
         "policy_enforce_coord",
         "swarm-policy",
         None,

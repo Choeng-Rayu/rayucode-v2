@@ -181,70 +181,19 @@ impl Agent {
             // wait and response stream.
             self.session.release_provider_messages_cache();
 
-            let mut cache_signature_messages =
-                if crate::config::config().features.message_timestamps {
-                    Message::with_timestamps(&messages)
-                } else {
-                    messages.iter().cloned().collect()
-                };
-            let mut ephemeral_signature_messages = Vec::new();
-
-            // Inject memory as a user message at the end (preserves cache prefix)
-            let mut messages_with_memory: Vec<Message> = messages.iter().cloned().collect();
-            if let Some(memory) = memory_pending.as_ref() {
-                let memory_count = memory.count.max(1);
-                let computed_age_ms = memory.computed_at.elapsed().as_millis() as u64;
-                crate::memory::record_injected_prompt(
-                    &memory.prompt,
-                    memory_count,
-                    computed_age_ms,
+            let (cache_signature_messages, ephemeral_signature_messages, messages_with_memory) =
+                self.assemble_turn_request_suffix(
+                    &messages,
+                    memory_pending.as_ref(),
+                    &tools,
+                    &event_tx,
+                    &mut batch_nudge_pending,
+                    &mut sequential_single_tool_rounds,
+                    &mut todo_nudge_sent,
+                    turn_tool_calls,
+                    &mut stuck_loop_nudge_pending,
+                    &mut repeated_failures,
                 );
-                self.record_memory_injection_in_session(memory);
-                let _ = event_tx.send(ServerEvent::MemoryInjected {
-                    count: memory_count,
-                    prompt: memory.prompt.clone(),
-                    display_prompt: memory.display_prompt.clone(),
-                    prompt_chars: memory.prompt.chars().count(),
-                    computed_age_ms,
-                });
-                let (memory_msg, persisted) = self.prepare_memory_injection_message(memory);
-                if !persisted {
-                    ephemeral_signature_messages.push(memory_msg.clone());
-                } else {
-                    cache_signature_messages.push(memory_msg.clone());
-                }
-                messages_with_memory.push(memory_msg);
-            }
-            if Self::should_inject_batch_nudge(
-                batch_nudge_pending,
-                tools.iter().any(|tool| tool.name == "batch"),
-            ) {
-                let nudge = Message::user(Self::BATCH_NUDGE);
-                ephemeral_signature_messages.push(nudge.clone());
-                messages_with_memory.push(nudge);
-                batch_nudge_pending = false;
-                sequential_single_tool_rounds = 0;
-            }
-            if Self::should_inject_todo_nudge(
-                todo_nudge_sent,
-                turn_tool_calls,
-                tools.iter().any(|tool| tool.name == "todo"),
-                crate::todo::load_todos(&self.session.id)
-                    .map(|t| t.is_empty())
-                    .unwrap_or(false),
-            ) {
-                let nudge = Message::user(Self::TODO_NUDGE);
-                ephemeral_signature_messages.push(nudge.clone());
-                messages_with_memory.push(nudge);
-                todo_nudge_sent = true;
-            }
-            if stuck_loop_nudge_pending {
-                let nudge = Message::user(Self::REPEATED_FAILURE_NUDGE);
-                ephemeral_signature_messages.push(nudge.clone());
-                messages_with_memory.push(nudge);
-                stuck_loop_nudge_pending = false;
-                repeated_failures.reset();
-            }
             logging::info(&format!(
                 "API call starting: {} messages, {} tools",
                 messages_with_memory.len(),

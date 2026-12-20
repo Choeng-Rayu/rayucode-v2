@@ -13,15 +13,17 @@ fn validate_agent_spawn_working_dir_confines_to_workspace_and_rejects_escapes() 
     let outside = tempfile::TempDir::new().expect("outside dir");
     let coord_str = workspace.path().to_str().expect("utf8");
 
-    let ok =
-        super::validate_agent_spawn_working_dir(nested.to_str().expect("utf8"), Some(coord_str))
-            .expect("subdir inside coordinator workspace must be allowed");
+    let ok = super::super::validate_agent_spawn_working_dir(
+        nested.to_str().expect("utf8"),
+        Some(coord_str),
+    )
+    .expect("subdir inside coordinator workspace must be allowed");
     assert_eq!(
         std::path::PathBuf::from(ok),
         std::fs::canonicalize(&nested).expect("canonical nested")
     );
 
-    let err_outside = super::validate_agent_spawn_working_dir(
+    let err_outside = super::super::validate_agent_spawn_working_dir(
         outside.path().to_str().expect("utf8"),
         Some(coord_str),
     )
@@ -32,16 +34,18 @@ fn validate_agent_spawn_working_dir_confines_to_workspace_and_rejects_escapes() 
             .contains("Refusing to spawn worker outside")
     );
 
-    let err_no_coord =
-        super::validate_agent_spawn_working_dir(outside.path().to_str().expect("utf8"), None)
-            .expect_err("validation must fail closed when coordinator working_dir is absent");
+    let err_no_coord = super::super::validate_agent_spawn_working_dir(
+        outside.path().to_str().expect("utf8"),
+        None,
+    )
+    .expect_err("validation must fail closed when coordinator working_dir is absent");
     assert!(
         err_no_coord
             .to_string()
             .contains("Refusing to spawn worker outside")
     );
 
-    let err_ctrl = super::validate_agent_spawn_working_dir("/tmp\n/etc", Some(coord_str))
+    let err_ctrl = super::super::validate_agent_spawn_working_dir("/tmp\n/etc", Some(coord_str))
         .expect_err("control characters must be refused");
     assert!(err_ctrl.to_string().contains("control characters"));
 
@@ -50,7 +54,7 @@ fn validate_agent_spawn_working_dir_confines_to_workspace_and_rejects_escapes() 
 
 #[test]
 fn subagent_model_decision_follows_full_five_step_precedence_and_sources() {
-    use super::{
+    use super::super::{
         LegacySubagentModelConflict, SubagentModelFallbackReason, SubagentModelResolutionInput,
         SubagentModelSource, resolve_subagent_model_decision,
     };
@@ -399,7 +403,7 @@ async fn busy_rayu_coordinator_spawn_uses_initiating_products_catalog_without_bl
     let (disconnect_tx, _disconnect_rx) = mpsc::unbounded_channel();
     let client_connections = Arc::new(RwLock::new(HashMap::from([(
         "client-desktop".to_string(),
-        super::ClientConnectionInfo {
+        super::super::ClientConnectionInfo {
             client_id: "client-desktop".to_string(),
             session_id: "rayu_busy".to_string(),
             client_instance_id: None,
@@ -440,7 +444,7 @@ async fn busy_rayu_coordinator_spawn_uses_initiating_products_catalog_without_bl
 
     let child_id = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        super::spawn_swarm_agent_with_policy(
+        super::super::spawn_swarm_agent_with_policy(
             "rayu_busy",
             "swarm-rayu-busy",
             None,
@@ -498,11 +502,11 @@ async fn busy_rayu_coordinator_spawn_uses_initiating_products_catalog_without_bl
     crate::config::Config::invalidate_cache();
 }
 
-struct RecordingCompleteRayuProvider {
-    model: std::sync::Mutex<String>,
-    effort: std::sync::Mutex<Option<String>>,
-    admin_default: Option<String>,
-    completed_models: Arc<std::sync::Mutex<Vec<String>>>,
+pub(super) struct RecordingCompleteRayuProvider {
+    pub(super) model: std::sync::Mutex<String>,
+    pub(super) effort: std::sync::Mutex<Option<String>>,
+    pub(super) admin_default: Option<String>,
+    pub(super) completed_models: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 #[async_trait]
