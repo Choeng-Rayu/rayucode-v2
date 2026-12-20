@@ -74,13 +74,14 @@ fn arm_debug_client_parent_death_signal() {}
 /// Bounded wait for a replaced `rayu` process to exit during an idle runtime
 /// upgrade handoff (`SEC-9`). Always caps total wait at 5s and on Windows
 /// verifies the target PID is a same-session `rayu.exe` image before waiting.
-fn wait_for_replaced_pid(pid: u32) {
+/// A PID that already exited is not an error; open/wait failures are propagated.
+fn wait_for_replaced_pid(pid: u32) -> Result<()> {
     if pid <= 1 || pid == std::process::id() {
-        return;
+        return Ok(());
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, HANDLE};
         use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -94,7 +95,7 @@ fn wait_for_replaced_pid(pid: u32) {
                 && my_session == target_session
         };
         if !same_session {
-            return;
+            return Ok(());
         }
         let handle: HANDLE = unsafe {
             OpenProcess(
@@ -104,7 +105,12 @@ fn wait_for_replaced_pid(pid: u32) {
             )
         };
         if handle.is_null() {
-            return;
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(());
+            }
+            return Err(anyhow::Error::new(err))
+                .with_context(|| format!("failed to open replaced rayu process {pid}"));
         }
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
@@ -119,12 +125,16 @@ fn wait_for_replaced_pid(pid: u32) {
                         lower == "rayu.exe" || lower.starts_with("rayu-") && lower.ends_with(".exe")
                     })
             };
-        if is_rayu_exe {
-            let _ = unsafe { WaitForSingleObject(handle, 5_000) == WAIT_OBJECT_0 };
-        }
+        let wait_result = if is_rayu_exe {
+            let status = unsafe { WaitForSingleObject(handle, 5_000) };
+            classify_wait_status(status, pid)
+        } else {
+            Ok(())
+        };
         unsafe {
             CloseHandle(handle);
         }
+        return wait_result;
     }
     #[cfg(unix)]
     {
@@ -137,6 +147,59 @@ fn wait_for_replaced_pid(pid: u32) {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn classify_wait_status(status: u32, pid: u32) -> Result<()> {
+    use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    match status {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => {
+            anyhow::bail!("timed out after 5s waiting for replaced rayu process {pid} to exit")
+        }
+        WAIT_FAILED => {
+            let err = std::io::Error::last_os_error();
+            Err(anyhow::Error::new(err)).with_context(|| {
+                format!("WaitForSingleObject failed for replaced rayu process {pid}")
+            })
+        }
+        other => anyhow::bail!(
+            "WaitForSingleObject returned unexpected status {other:#x} for replaced rayu process {pid}"
+        ),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod replaced_pid_wait_tests {
+    use super::{classify_wait_status, wait_for_replaced_pid};
+    use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+    #[test]
+    fn classify_wait_status_accepts_signaled() {
+        assert!(classify_wait_status(WAIT_OBJECT_0, 42).is_ok());
+    }
+
+    #[test]
+    fn classify_wait_status_rejects_timeout_and_failure() {
+        let timeout = classify_wait_status(WAIT_TIMEOUT, 42).unwrap_err();
+        assert!(timeout.to_string().contains("timed out"));
+        let failed = classify_wait_status(WAIT_FAILED, 42).unwrap_err();
+        assert!(failed.to_string().contains("WaitForSingleObject failed"));
+        let unexpected = classify_wait_status(0x80, 42).unwrap_err();
+        assert!(unexpected.to_string().contains("unexpected status"));
+    }
+
+    #[test]
+    fn skips_invalid_and_self_pid() {
+        assert!(wait_for_replaced_pid(0).is_ok());
+        assert!(wait_for_replaced_pid(1).is_ok());
+        assert!(wait_for_replaced_pid(std::process::id()).is_ok());
     }
 }
 
@@ -271,7 +334,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             ..
         }) => {
             if let Some(old_pid) = wait_for_pid {
-                wait_for_replaced_pid(old_pid);
+                wait_for_replaced_pid(old_pid)?;
             }
             let serve_start = Instant::now();
             crate::env::set_var("RAYU_NON_INTERACTIVE", "1");
@@ -318,7 +381,7 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             ..
         }) => {
             if let Some(old_pid) = wait_for_pid {
-                wait_for_replaced_pid(old_pid);
+                wait_for_replaced_pid(old_pid)?;
             }
             // IDE and headless clients launch api-bridge with RAYU_DEFERRED_AUTH_BOOTSTRAP=1
             // so users on fresh machines can reach onboarding/login in the UI first.

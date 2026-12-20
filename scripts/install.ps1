@@ -42,6 +42,10 @@
     Deprecated compatibility switch. Alacritty setup is opt-in by default.
 .PARAMETER SkipHotkeySetup
     Deprecated compatibility switch. Hotkey setup is opt-in by default.
+.PARAMETER Channel
+    Force an install channel: Auto (default), Release (GitHub .exe), or Store
+    (Microsoft-signed package via winget msstore). Auto picks a channel that
+    Windows Smart App Control will allow on this device.
 #>
 param(
     [Alias('Dir')]
@@ -59,7 +63,9 @@ param(
     [switch]$ConfigureAlacritty,
     [switch]$ConfigureHotkey,
     [switch]$SkipAlacrittySetup,
-    [switch]$SkipHotkeySetup
+    [switch]$SkipHotkeySetup,
+    [ValidateSet('Auto', 'Release', 'Store')]
+    [string]$Channel = 'Auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -477,13 +483,69 @@ function Set-RayuProcessPath([string]$InstallDir) {
     return $update
 }
 
-function Remove-RayuStaleLauncherBackups {
+function Remove-RayuStaleReplacementBackups {
     param(
-        [Parameter(Mandatory = $true)][string]$LauncherDir
+        [Parameter(Mandatory = $true)][string]$Directory
     )
 
-    Get-ChildItem -LiteralPath $LauncherDir -Filter '.rayu-launcher-old-*.exe' -File -Force -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $Directory -Filter '.rayu-launcher-old-*.exe' -File -Force -ErrorAction SilentlyContinue |
         Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+function Install-RayuExecutable {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [scriptblock]$ValidateStaged
+    )
+
+    $destinationDir = Split-Path -Parent $DestinationPath
+    New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
+
+    $operationId = [guid]::NewGuid().ToString('N')
+    $tempExecutable = Join-Path $destinationDir (".rayu-launcher-{0}.tmp.exe" -f $operationId)
+    $oldExecutable = Join-Path $destinationDir (".rayu-launcher-old-{0}.exe" -f $operationId)
+    $movedExistingExecutable = $false
+    try {
+        Copy-Item -Path $SourcePath -Destination $tempExecutable -Force
+        if ($ValidateStaged) {
+            & $ValidateStaged $tempExecutable
+        }
+        if (Test-Path -LiteralPath $DestinationPath) {
+            # Windows will not overwrite a loaded executable, but it does allow
+            # the directory entry to be renamed while the process keeps running
+            # from its existing file handle. Move the old executable aside first,
+            # then atomically put the new binary at the stable location.
+            Move-Item -LiteralPath $DestinationPath -Destination $oldExecutable
+            $movedExistingExecutable = $true
+        }
+
+        try {
+            Move-Item -LiteralPath $tempExecutable -Destination $DestinationPath
+        } catch {
+            if ($movedExistingExecutable -and -not (Test-Path -LiteralPath $DestinationPath)) {
+                Move-Item -LiteralPath $oldExecutable -Destination $DestinationPath
+                $movedExistingExecutable = $false
+            }
+            throw
+        }
+
+        if ($movedExistingExecutable) {
+            # Removal succeeds immediately for an idle executable. If an older
+            # rayu process still has the renamed executable loaded, Windows
+            # keeps it until that process exits and the next install cleans it.
+            Remove-Item -LiteralPath $oldExecutable -Force -ErrorAction SilentlyContinue
+        }
+
+        # Only prune backups after the stable path contains the new executable.
+        # Doing this before replacement could delete another concurrent
+        # installer's rollback file during its short rename window.
+        Remove-RayuStaleReplacementBackups -Directory $destinationDir
+    } finally {
+        Remove-Item -LiteralPath $tempExecutable -Force -ErrorAction SilentlyContinue
+    }
+
+    return $DestinationPath
 }
 
 function Install-RayuLauncher {
@@ -492,50 +554,7 @@ function Install-RayuLauncher {
         [Parameter(Mandatory = $true)][string]$LauncherPath
     )
 
-    $launcherDir = Split-Path -Parent $LauncherPath
-    New-Item -ItemType Directory -Path $launcherDir -Force | Out-Null
-
-    $operationId = [guid]::NewGuid().ToString('N')
-    $tempLauncher = Join-Path $launcherDir (".rayu-launcher-{0}.tmp.exe" -f $operationId)
-    $oldLauncher = Join-Path $launcherDir (".rayu-launcher-old-{0}.exe" -f $operationId)
-    $movedExistingLauncher = $false
-    try {
-        Copy-Item -Path $SourcePath -Destination $tempLauncher -Force
-        if (Test-Path -LiteralPath $LauncherPath) {
-            # Windows will not overwrite a loaded executable, but it does allow
-            # the directory entry to be renamed while the process keeps running
-            # from its existing file handle. Move the old launcher aside first,
-            # then atomically put the new binary at the stable PATH location.
-            Move-Item -LiteralPath $LauncherPath -Destination $oldLauncher
-            $movedExistingLauncher = $true
-        }
-
-        try {
-            Move-Item -LiteralPath $tempLauncher -Destination $LauncherPath
-        } catch {
-            if ($movedExistingLauncher -and -not (Test-Path -LiteralPath $LauncherPath)) {
-                Move-Item -LiteralPath $oldLauncher -Destination $LauncherPath
-                $movedExistingLauncher = $false
-            }
-            throw
-        }
-
-        if ($movedExistingLauncher) {
-            # Removal succeeds immediately for an idle launcher. If an older
-            # rayu process still has the renamed executable loaded, Windows
-            # keeps it until that process exits and the next install cleans it.
-            Remove-Item -LiteralPath $oldLauncher -Force -ErrorAction SilentlyContinue
-        }
-
-        # Only prune backups after the stable path contains the new launcher.
-        # Doing this before replacement could delete another concurrent
-        # installer's rollback file during its short rename window.
-        Remove-RayuStaleLauncherBackups -LauncherDir $launcherDir
-    } finally {
-        Remove-Item -LiteralPath $tempLauncher -Force -ErrorAction SilentlyContinue
-    }
-
-    return $LauncherPath
+    return (Install-RayuExecutable -SourcePath $SourcePath -DestinationPath $LauncherPath)
 }
 
 function Resolve-OptionalPath([string]$PathValue) {
@@ -745,6 +764,126 @@ function Format-RayuExitCode($ExitCode) {
     return [string]$code
 }
 
+function Get-RayuSmartAppControlState {
+    # VerifiedAndReputablePolicyState is the Code Integrity value Smart App
+    # Control enforces from: 0 = Off, 1 = Enforcement, 2 = Evaluation. Reading
+    # it needs no elevation and matches what Windows Security displays.
+    try {
+        $state = Get-ItemPropertyValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -ErrorAction Stop
+        switch ([int]$state) {
+            1 { return 'Enforcement' }
+            2 { return 'Evaluation' }
+            default { return 'Off' }
+        }
+    } catch {
+        return 'Off'
+    }
+}
+
+function Test-RayuSmartAppControlActive {
+    # Only Enforcement blocks unsigned binaries. Evaluation mode observes and
+    # reports without blocking, so those users must keep the normal fast path
+    # instead of being diverted to a fallback channel they do not need.
+    return ((Get-RayuSmartAppControlState) -eq 'Enforcement')
+}
+
+function Get-RayuMicrosoftStoreProductId {
+    if ($env:RAYU_MS_STORE_PRODUCT_ID) {
+        return $env:RAYU_MS_STORE_PRODUCT_ID.Trim()
+    }
+    return ''
+}
+
+function Test-RayuMicrosoftStoreAvailable {
+    if (-not (Get-RayuMicrosoftStoreProductId)) { return $false }
+    return [bool](Get-Command winget.exe -ErrorAction SilentlyContinue)
+}
+
+function Test-RayuSourceBuildAvailable {
+    return ([bool](Get-Command git -ErrorAction SilentlyContinue) -and
+        [bool](Get-Command cargo -ErrorAction SilentlyContinue) -and
+        [bool](Get-Command rustc -ErrorAction SilentlyContinue))
+}
+
+function Test-RayuReleaseBinarySigned([string]$ReleaseTag) {
+    # Smart App Control only runs PEs signed by a CA Microsoft trusts. The
+    # certificate chain cannot be checked before download, so consult the
+    # marker the release pipeline publishes beside SHA256SUMS once signing
+    # has been verified. Absence of the marker means "treat as unsigned".
+    try {
+        $response = Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseMetadataBase/$ReleaseTag/windows-signed"
+        $marker = (ConvertFrom-RayuWebContent -Content $response.Content).Trim().ToLowerInvariant()
+        return ($marker -eq 'true' -or $marker -eq 'yes' -or $marker -eq '1')
+    } catch {
+        return $false
+    }
+}
+
+function Install-RayuFromMicrosoftStore {
+    $productId = Get-RayuMicrosoftStoreProductId
+    if (-not $productId) {
+        Write-Err "The Microsoft Store channel needs a published RayuCode Store product. Set RAYU_MS_STORE_PRODUCT_ID or use -Channel Release."
+    }
+    Write-Info "Installing the Microsoft-signed RayuCode package from the Microsoft Store (trusted by Smart App Control)..."
+    $wingetArgs = @(
+        'install', '--id', $productId, '--source', 'msstore',
+        '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'
+    )
+    $result = Invoke-ProcessWithTimeout -FilePath 'winget.exe' -ArgumentList $wingetArgs -TimeoutSeconds 900 -FriendlyName 'winget-msstore'
+    if ($result.TimedOut) {
+        Write-Err "winget Microsoft Store install timed out after 900 seconds. Open the Store page directly: https://apps.microsoft.com/detail/$productId"
+    }
+    # winget reports these as non-zero even though the end state is correct:
+    # PACKAGE_ALREADY_INSTALLED (-1978335135) and INSTALL_ALREADY_INSTALLED
+    # (-1978334963) mean RayuCode is present; INSTALL_DOWNGRADE (-1978334962)
+    # means a newer build is already installed. All three are success here.
+    $wingetCode = [int]$result.ExitCode
+    $alreadyInstalled = @(-1978335135, -1978334963, -1978334962) -contains $wingetCode
+    if ($wingetCode -ne 0 -and -not $alreadyInstalled) {
+        Write-Err "winget Microsoft Store install failed (exit code $wingetCode). Open the Store page directly: https://apps.microsoft.com/detail/$productId"
+    }
+    if ($alreadyInstalled) {
+        Write-Ok "RayuCode from the Microsoft Store is already installed (Microsoft-signed; trusted by Smart App Control)."
+    } else {
+        Write-Ok "Installed RayuCode from the Microsoft Store (Microsoft-signed; trusted by Smart App Control)."
+    }
+    Write-Info "Open a new terminal window, then run 'rayu'. Desktop app: irm https://rayucode.com/install-desktop.ps1 | iex"
+}
+
+function Write-RayuSmartAppControlBlockedGuidance {
+    param(
+        [string]$BinaryPath,
+        [string]$ReleaseTag
+    )
+
+    $sacState = Get-RayuSmartAppControlState
+    $productId = Get-RayuMicrosoftStoreProductId
+    $canBuild = Test-RayuSourceBuildAvailable
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("Windows Smart App Control ($sacState mode) blocked '$BinaryPath': the $ReleaseTag release binary is not Authenticode-signed.")
+    $lines.Add("")
+    $lines.Add("Smart App Control has no per-app exception and no install command can bypass it. It only runs binaries that are signed by a certificate Microsoft trusts or delivered by the Microsoft Store. Turning it off is NOT recommended: it removes OS-wide protection and is difficult to re-enable.")
+    $lines.Add("")
+    $lines.Add("What you can do instead:")
+    $n = 1
+    $lines.Add("  $n. Install RayuCode Desktop, which ships SignPath-signed and passes Smart App Control:")
+    $lines.Add("       irm https://rayucode.com/install-desktop.ps1 | iex")
+    if ($productId) {
+        $n++
+        $lines.Add("  $n. Install the Microsoft-signed CLI from the Microsoft Store:")
+        $lines.Add("       winget install --id $productId --source msstore")
+    }
+    if ($canBuild) {
+        $n++
+        $lines.Add("  $n. Build the CLI locally from source (local builds run under Smart App Control):")
+        $lines.Add("       & ([scriptblock]::Create((irm https://rayucode.com/install.ps1))) -BuildFromSource")
+    }
+    $lines.Add("")
+    $lines.Add("RayuCode's release pipeline signs Windows binaries through the SignPath Foundation (free for open source); a signed CLI release is in progress.")
+    Write-Host ""
+    Write-Err ($lines -join "`n")
+}
 function Test-RayuApplicationControlException($Exception, [string]$ExtraText = "") {
     $walkEx = $Exception
     while ($walkEx) {
@@ -839,7 +978,7 @@ function Assert-RayuBinaryCandidate {
 
         $combinedDiagnostic = @($probe.ErrorMessage, $probe.Output) -join " "
         if ($probe.IsApplicationControlBlocked -or ($probe.ExitCode -eq 4551) -or (Test-RayuApplicationControlException $null $combinedDiagnostic)) {
-            Write-Err "Windows Smart App Control (or an enterprise Application Control / WDAC policy) blocked '$BinaryPath' because this release binary is not Authenticode-signed yet. Unblock-File cannot bypass Smart App Control. Options: (1) on a personal Windows 11 PC, review Windows Security -> App & browser control -> Smart App Control; (2) build locally from source with: & ([scriptblock]::Create((irm https://rayucode.com/install.ps1))) -BuildFromSource; or (3) on a managed work PC, ask IT to allow RayuCode."
+            Write-RayuSmartAppControlBlockedGuidance -BinaryPath $BinaryPath -ReleaseTag $ExpectedVersion
         }
 
         $details = @()
@@ -1257,6 +1396,45 @@ function Invoke-RayuLegacyMigration([string]$LauncherPath, [string]$InstalledVer
     }
 }
 
+function Resolve-RayuInstallChannel {
+    param(
+        [string]$RequestedChannel,
+        [string]$ReleaseTag,
+        [bool]$HasLocalArtifact
+    )
+
+    # Explicit local artifacts and source builds are always allowed: a user
+    # who compiled or supplied the binary is vouching for it, and Smart App
+    # Control permits locally built code on the device that built it.
+    if ($HasLocalArtifact -or $BuildFromSource -or $RequestedChannel -eq 'Source') {
+        return 'Release'
+    }
+    if ($RequestedChannel -eq 'Store') {
+        if (-not (Test-RayuMicrosoftStoreAvailable)) {
+            Write-Err "-Channel Store needs a published RayuCode Microsoft Store product and winget. Use -Channel Release instead."
+        }
+        return 'Store'
+    }
+    if ($RequestedChannel -eq 'Release') {
+        return 'Release'
+    }
+
+    # Auto: only divert when Smart App Control would actually block the release
+    # binary. Signed releases pass SAC unchanged, so they keep the fast path.
+    if (-not (Test-RayuSmartAppControlActive)) {
+        return 'Release'
+    }
+    if (Test-RayuReleaseBinarySigned -ReleaseTag $ReleaseTag) {
+        return 'Release'
+    }
+    if (Test-RayuMicrosoftStoreAvailable) {
+        $state = Get-RayuSmartAppControlState
+        Write-Info "Smart App Control ($state) is active and the $ReleaseTag release binary is unsigned;"
+        Write-Info "using the Microsoft-signed Microsoft Store package instead."
+        return 'Store'
+    }
+    return 'Release'
+}
 function Invoke-RayuInstall {
 if ($Uninstall) {
     Invoke-RayuUninstall
@@ -1297,6 +1475,12 @@ if (-not $Version) {
 }
 
 if (-not $Version) { Write-Err "Failed to determine latest version" }
+
+$ResolvedChannel = Resolve-RayuInstallChannel -RequestedChannel $Channel -ReleaseTag $Version -HasLocalArtifact:([bool]($ResolvedArtifactExePath -or $ResolvedArtifactTgzPath))
+if ($ResolvedChannel -eq 'Store') {
+    Install-RayuFromMicrosoftStore
+    return
+}
 
 $VersionNum = $Version.TrimStart('v')
 $DownloadBases = Get-RayuReleaseDownloadBases $Version
@@ -1372,6 +1556,7 @@ if (-not $ResolvedArtifactExePath -and -not $ResolvedArtifactTgzPath -and $Downl
 
 $DestBin = Join-Path $VersionDir "rayu.exe"
 $NoticesSource = $null
+$VersionSource = $null
 
 if ($DownloadMode -eq "tar") {
     Write-Info "Extracting..."
@@ -1380,10 +1565,10 @@ if ($DownloadMode -eq "tar") {
     if (-not (Test-Path $SrcBin)) {
         Write-Err "Downloaded archive did not contain expected binary: $Artifact.exe"
     }
-    Move-Item -Path $SrcBin -Destination $DestBin -Force
+    $VersionSource = $SrcBin
     $NoticesSource = $TempDir
 } elseif ($DownloadMode -eq "bin") {
-    Move-Item -Path $DownloadPath -Destination $DestBin -Force
+    $VersionSource = $DownloadPath
 } else {
     if (-not $BuildFromSource) {
         $releaseUrl = "https://github.com/$Repo/releases/tag/$Version"
@@ -1434,15 +1619,20 @@ if ($DownloadMode -eq "tar") {
 
     $BuiltBin = Join-Path $SrcDir "target\release\rayu.exe"
     if (-not (Test-Path $BuiltBin)) { Write-Err "Built binary not found at $BuiltBin" }
-    Copy-Item -Path $BuiltBin -Destination $DestBin -Force
+    $VersionSource = $BuiltBin
     $NoticesSource = $SrcDir
 }
 
+$validateVersionStaged = {
+    param([string]$StagedPath)
+    Unblock-File -LiteralPath $StagedPath -ErrorAction SilentlyContinue
+    Assert-RayuBinaryCandidate -BinaryPath $StagedPath -ExpectedVersion $Version -Artifact $Artifact | Out-Null
+}
+Install-RayuExecutable -SourcePath $VersionSource -DestinationPath $DestBin -ValidateStaged $validateVersionStaged | Out-Null
 Unblock-File -LiteralPath $DestBin -ErrorAction SilentlyContinue
-Assert-RayuBinaryCandidate -BinaryPath $DestBin -ExpectedVersion $Version -Artifact $Artifact | Out-Null
 
 $StableBin = Join-Path $StableDir "rayu.exe"
-Copy-Item -Path $DestBin -Destination $StableBin -Force
+Install-RayuExecutable -SourcePath $DestBin -DestinationPath $StableBin | Out-Null
 if ($NoticesSource) {
     foreach ($notice in @("LICENSE", "THIRD_PARTY_NOTICES", "dependency-inventory.json")) {
         $noticePath = Join-Path $NoticesSource $notice

@@ -31,6 +31,10 @@ const CHECKPOINT_MARKER_PREFIX: &str = "RAYU_CHECKPOINT ";
 const BASH_TOOL_DESCRIPTION: &str = "Run non-interactive bash (120s default, 600s max). Prefer agentgrep/rg: use `agentgrep` first. Use `rg --hidden --no-ignore` for hidden/ignored files. Use `read` for files and `edit`/`apply_patch`/`write` for edits. Quote spaced paths and use `$RAYU_SCRATCH_DIR` for temp files. Set `run_in_background: true` and wait with `bg` for long commands. Get authorization for destructive shortcuts and `--no-verify`.";
 const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run a non-interactive Windows cmd.exe command (compatibility name `bash`; default timeout 120s, max 600s). Use cmd.exe syntax, not Bash. Prefer dedicated tools (`read`, `agentgrep`, `edit`, `apply_patch`, `write`) over shell file manipulation, and use `run_in_background: true` with `bg action=\"wait\"` instead of sleep loops.";
 
+#[cfg(windows)]
+#[path = "bash_windows_decode.rs"]
+mod windows_decode;
+
 #[cfg(unix)]
 fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
@@ -678,6 +682,11 @@ fn configure_tool_scratch(command: &mut TokioCommand) {
     if let Some(dir) = tool_scratch_dir() {
         #[cfg(not(windows))]
         command.env("TMPDIR", &dir);
+        #[cfg(windows)]
+        {
+            command.env("TEMP", &dir);
+            command.env("TMP", &dir);
+        }
         command.env("RAYU_SCRATCH_DIR", dir);
     }
 }
@@ -1085,14 +1094,22 @@ impl BashTool {
         let stdin_handle = child.stdin.take();
         use super::bash_progress::{BashPreview, PreviewReader};
         let preview = BashPreview::new(&ctx.tool_call_id);
-        let stdout_handle = child
+        #[cfg(windows)]
+        let child_stdout = child
             .stdout
             .take()
-            .map(|reader| PreviewReader::new(reader, preview.as_ref()));
-        let stderr_handle = child
+            .map(windows_decode::WindowsDecodingReader::new);
+        #[cfg(not(windows))]
+        let child_stdout = child.stdout.take();
+        #[cfg(windows)]
+        let child_stderr = child
             .stderr
             .take()
-            .map(|reader| PreviewReader::new(reader, preview.as_ref()));
+            .map(windows_decode::WindowsDecodingReader::new);
+        #[cfg(not(windows))]
+        let child_stderr = child.stderr.take();
+        let stdout_handle = child_stdout.map(|reader| PreviewReader::new(reader, preview.as_ref()));
+        let stderr_handle = child_stderr.map(|reader| PreviewReader::new(reader, preview.as_ref()));
 
         // Owned copies so the work can outlive this call if it is promoted to a
         // background task on timeout.
@@ -1527,6 +1544,10 @@ impl BashTool {
                     // or deadlock a noisy child) and `select!` remains cancel-safe.
                     let stdout = child.stdout.take();
                     let stderr = child.stderr.take();
+                    #[cfg(windows)]
+                    let stdout = stdout.map(windows_decode::WindowsDecodingReader::new);
+                    #[cfg(windows)]
+                    let stderr = stderr.map(windows_decode::WindowsDecodingReader::new);
 
                     let mut stdout_reader = stdout.map(BufReader::new);
                     let mut stderr_reader = stderr.map(BufReader::new);

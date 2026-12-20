@@ -524,11 +524,24 @@ fn spawn_command_with_candidates(
 
 /// Parse an external spawn-hook command line into argv parts.
 ///
-/// Supports basic POSIX-style word splitting: whitespace separates arguments,
-/// single and double quotes group words, and backslash escapes the next
-/// character (outside single quotes). Errors on empty input, unterminated
-/// quotes, and trailing escapes.
+/// On Unix this supports basic POSIX-style word splitting: whitespace separates
+/// arguments, single and double quotes group words, and backslash escapes the
+/// next character (outside single quotes). Errors on empty input, unterminated
+/// quotes, and trailing escapes. On Windows it follows `CommandLineToArgvW`
+/// rules instead, so backslashes in native paths are preserved.
 pub fn parse_hook_command(raw: &str) -> Result<Vec<String>> {
+    #[cfg(windows)]
+    {
+        parse_windows_hook_command(raw)
+    }
+    #[cfg(not(windows))]
+    {
+        parse_posix_hook_command(raw)
+    }
+}
+
+#[cfg(not(windows))]
+fn parse_posix_hook_command(raw: &str) -> Result<Vec<String>> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -593,13 +606,77 @@ pub fn parse_hook_command(raw: &str) -> Result<Vec<String>> {
     Ok(parts)
 }
 
+/// Split a configured hook command with the native Windows
+/// `CommandLineToArgvW` parser. Leading whitespace is trimmed because
+/// `CommandLineToArgvW` yields an empty program for it, while the parser
+/// itself is the authority for quotes, backslashes, and Unicode paths.
+#[cfg(windows)]
+fn parse_windows_hook_command(raw: &str) -> Result<Vec<String>> {
+    if raw.contains('\0') {
+        anyhow::bail!("spawn hook command contains a NUL character");
+    }
+    let trimmed = raw.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    if trimmed.is_empty() {
+        anyhow::bail!("spawn hook command is empty");
+    }
+
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut argc = 0i32;
+    let argv =
+        unsafe { windows_sys::Win32::UI::Shell::CommandLineToArgvW(wide.as_ptr(), &mut argc) };
+    if argv.is_null() {
+        anyhow::bail!("spawn hook command could not be parsed");
+    }
+    let result = (|| {
+        let mut parts = Vec::with_capacity(argc.max(0) as usize);
+        for index in 0..argc.max(0) as isize {
+            let ptr = unsafe { *argv.offset(index) };
+            if ptr.is_null() {
+                anyhow::bail!("spawn hook command could not be parsed");
+            }
+            let len = unsafe {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                len
+            };
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            parts.push(String::from_utf16(slice)?);
+        }
+        if parts.first().is_none_or(|part| part.is_empty()) {
+            anyhow::bail!("spawn hook command has no executable");
+        }
+        Ok(parts)
+    })();
+    unsafe {
+        windows_sys::Win32::Foundation::LocalFree(argv as *mut std::ffi::c_void);
+    }
+    result
+}
+
 /// Expand a leading `~/` in a hook program path to the user's home directory,
-/// since the hook is executed directly (no shell) and would otherwise fail.
+/// plus `~\` on Windows, since the hook is executed directly (no shell) and
+/// would otherwise fail.
 pub fn expand_home(program: &str) -> PathBuf {
+    expand_home_with_home(program, dirs::home_dir().as_deref(), cfg!(windows))
+}
+
+fn expand_home_with_home(program: &str, home: Option<&Path>, windows: bool) -> PathBuf {
     if let Some(rest) = program.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
+        && let Some(home) = home
     {
         return home.join(rest);
+    }
+    if windows
+        && let Some(rest) = program.strip_prefix("~\\")
+        && let Some(home) = home
+    {
+        let mut path = home.to_path_buf();
+        for part in rest.split(['/', '\\']).filter(|part| !part.is_empty()) {
+            path.push(part);
+        }
+        return path;
     }
     PathBuf::from(program)
 }
@@ -1696,6 +1773,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn parse_hook_command_splits_words_and_quotes() {
         assert_eq!(
             parse_hook_command("tmux new-window --").unwrap(),
@@ -1712,6 +1790,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn parse_hook_command_rejects_bad_input() {
         assert!(parse_hook_command("").is_err());
         assert!(parse_hook_command("   ").is_err());

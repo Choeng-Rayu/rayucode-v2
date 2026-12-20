@@ -27,6 +27,9 @@ russh = { version = "0.65", default-features = false, features = ["ring"], optio
 rand = { version = "0.10", optional = true }
 tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "macros"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+rayucode-core = { path = "../rayucode-core" }
+
 [features]
 default = []
 # Pure-Rust SSH transport with pinned host keys.

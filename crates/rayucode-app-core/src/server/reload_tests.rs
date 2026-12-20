@@ -9,6 +9,37 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
+#[cfg(windows)]
+#[test]
+fn windows_reload_handoff_passes_wait_pid_and_marker_identity() {
+    use super::configure_windows_reload_handoff;
+    use std::ffi::OsStr;
+
+    let current_pid = std::process::id().to_string();
+    let mut cmd = std::process::Command::new("rayu.exe");
+    configure_windows_reload_handoff(&mut cmd, "reload-abc");
+
+    let args: Vec<_> = cmd.get_args().collect();
+    assert_eq!(
+        args,
+        [
+            OsStr::new("--wait-for-pid"),
+            OsStr::new(current_pid.as_str()),
+        ]
+    );
+    let envs: HashMap<_, _> = cmd.get_envs().collect();
+    assert_eq!(
+        envs.get(OsStr::new("RAYU_RELOAD_PREDECESSOR_PID"))
+            .and_then(|value| *value),
+        Some(OsStr::new(current_pid.as_str()))
+    );
+    assert_eq!(
+        envs.get(OsStr::new("RAYU_RELOAD_REQUEST_ID"))
+            .and_then(|value| *value),
+        Some(OsStr::new("reload-abc"))
+    );
+}
+
 fn set_member_status(members: &mut HashMap<String, SwarmMember>, session_id: &str, status: &str) {
     assert!(
         members.contains_key(session_id),

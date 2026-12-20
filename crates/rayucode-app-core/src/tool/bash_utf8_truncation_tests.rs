@@ -123,7 +123,7 @@ fn non_interactive_env_excludes_posix_binaries_on_windows() {
 #[tokio::test]
 async fn build_shell_command_sets_non_interactive_env_and_scratch_on_windows() {
     let output = build_shell_command(
-        "echo prompt=%GIT_TERMINAL_PROMPT% gcm=%GCM_INTERACTIVE% askpass=%GIT_ASKPASS% scratch=%RAYU_SCRATCH_DIR%",
+        "echo prompt=%GIT_TERMINAL_PROMPT% gcm=%GCM_INTERACTIVE% askpass=%GIT_ASKPASS% scratch=%RAYU_SCRATCH_DIR% temp=%TEMP% tmp=%TMP%",
     )
     .output()
     .await
@@ -139,5 +139,37 @@ async fn build_shell_command_sets_non_interactive_env_and_scratch_on_windows() {
     assert!(
         !stdout.contains("scratch=%RAYU_SCRATCH_DIR%"),
         "RAYU_SCRATCH_DIR should be populated on Windows; stdout={stdout:?}"
+    );
+    let expected = super::tool_scratch_dir().expect("rayu scratch directory");
+    let expected = expected.to_string_lossy();
+    assert!(
+        stdout.contains(&format!("temp={expected}")),
+        "TEMP should point at the scratch dir on Windows; stdout={stdout:?}"
+    );
+    assert!(
+        stdout.contains(&format!("tmp={expected}")),
+        "TMP should point at the scratch dir on Windows; stdout={stdout:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn build_shell_command_redirection_keeps_native_encoding() {
+    let probe_path =
+        std::env::temp_dir().join(format!("rayu-cmd-redirect-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&probe_path);
+    let command = format!("echo plain-native>\"{}\"", probe_path.display());
+    let output = build_shell_command(&command)
+        .output()
+        .await
+        .expect("run cmd redirect");
+    assert!(output.status.success(), "cmd redirect should succeed");
+    let bytes = std::fs::read(&probe_path).expect("read redirected file");
+    let _ = std::fs::remove_file(&probe_path);
+    assert!(
+        bytes.windows(12).any(|window| window == b"plain-native")
+            && bytes.ends_with(b"\r\n")
+            && !bytes.contains(&0),
+        "cmd redirection must stay in native single-byte encoding, not implicit UTF-16LE: {bytes:?}"
     );
 }
