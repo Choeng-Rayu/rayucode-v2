@@ -334,6 +334,438 @@ try {
     Assert-Equal 2 $removeUpdate.RemovedManagedEntries 'uninstall path cleanup should remove all rayu launcher dir variants'
     Assert-PathCount $removeUpdate.Path $installDir 0 'uninstall path cleanup should leave no rayu launcher dir entries'
 
+    Write-Host 'test_sac_channel_routing_matrix'
+    $script:mockSacState = 'Off'
+    $script:mockBinarySigned = $false
+    $script:mockStoreAvailable = $false
+    function Get-RayuSmartAppControlState { return $script:mockSacState }
+    function Test-RayuReleaseBinarySigned([string]$ReleaseTag) { return $script:mockBinarySigned }
+    function Test-RayuMicrosoftStoreAvailable { return $script:mockStoreAvailable }
+    try {
+        $script:BuildFromSource = $false
+        $script:mockSacState = 'Off'
+        $script:mockBinarySigned = $false
+        $script:mockStoreAvailable = $false
+        Assert-Equal 'Release' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'SAC Off should keep the native Release fast path'
+
+        $script:mockSacState = 'Evaluation'
+        Assert-Equal 'Release' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'SAC Evaluation does not block and should keep the native Release fast path'
+
+        $script:mockSacState = 'Enforcement'
+        $script:mockBinarySigned = $true
+        Assert-Equal 'Release' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'SAC Enforcement with a signed release should keep the native Release fast path'
+
+        $script:mockBinarySigned = $false
+        $script:mockStoreAvailable = $true
+        Assert-Equal 'Store' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'SAC Enforcement with unsigned release and Store product should choose Store'
+
+        $script:mockStoreAvailable = $false
+        Assert-Equal 'Node' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'SAC Enforcement with unsigned release and no Store product should automatically fall back to Node'
+
+        Assert-Equal 'Release' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $true) 'Explicit local artifact should stay on Release path'
+        $script:BuildFromSource = $true
+        Assert-Equal 'Release' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'Explicit -BuildFromSource should stay on Release path'
+        $script:BuildFromSource = $false
+
+        Assert-Equal 'Release' (Resolve-RayuInstallChannel -RequestedChannel 'Release' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'Explicit -Channel Release should stay on Release'
+        $script:mockSacState = 'Off'
+        Assert-Equal 'Node' (Resolve-RayuInstallChannel -RequestedChannel 'Node' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'Explicit -Channel Node should choose Node even when SAC is Off'
+
+        $storeErr = ''
+        try {
+            Resolve-RayuInstallChannel -RequestedChannel 'Store' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false | Out-Null
+        } catch {
+            $storeErr = [string]$_
+        }
+        Assert-True ($storeErr -match '-Channel Node') "Unavailable -Channel Store should mention -Channel Node (got: $storeErr)"
+
+        $script:mockStoreAvailable = $true
+        Assert-Equal 'Store' (Resolve-RayuInstallChannel -RequestedChannel 'Store' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'Explicit -Channel Store should choose Store when available'
+    } finally {
+        Remove-Item Function:\Get-RayuSmartAppControlState -ErrorAction SilentlyContinue
+        Remove-Item Function:\Test-RayuReleaseBinarySigned -ErrorAction SilentlyContinue
+        Remove-Item Function:\Test-RayuMicrosoftStoreAvailable -ErrorAction SilentlyContinue
+        . $installScript
+    }
+
+    Write-Host 'test_sac_blocked_guidance_is_accurate'
+    $script:mockSacGuidanceState = 'Enforcement'
+    function Get-RayuSmartAppControlState { return $script:mockSacGuidanceState }
+    try {
+        $guidanceMsg = ''
+        try {
+            Write-RayuSmartAppControlBlockedGuidance -BinaryPath 'C:\test\rayu.exe' -ReleaseTag 'v3.0.112'
+        } catch {
+            $guidanceMsg = [string]$_
+        }
+        Assert-True ($guidanceMsg -match 'Smart App Control \(Enforcement mode\)') "SAC Enforcement guidance should report Enforcement mode (got: $guidanceMsg)"
+        Assert-True ($guidanceMsg -match '-Channel Node') "SAC guidance should recommend -Channel Node (got: $guidanceMsg)"
+        Assert-True ($guidanceMsg -match 'install-rayu-legacy\.ps1') "SAC guidance should include the direct Node installer URL (got: $guidanceMsg)"
+        Assert-True ($guidanceMsg -match 'NOT recommended') "SAC guidance should warn against disabling Smart App Control (got: $guidanceMsg)"
+        Assert-True ($guidanceMsg -notmatch 'SignPath-signed') "SAC guidance must not falsely claim RayuCode Desktop ships SignPath-signed (got: $guidanceMsg)"
+        Assert-True ($guidanceMsg -notmatch 'install-desktop\.ps1') "SAC guidance must not point SAC users to the unsigned Desktop installer (got: $guidanceMsg)"
+        Assert-True ($guidanceMsg -notmatch 'local builds run under Smart App Control') "SAC guidance must not falsely claim local builds bypass Smart App Control (got: $guidanceMsg)"
+        Assert-True ($guidanceMsg -notmatch '-BuildFromSource') "SAC guidance must not recommend -BuildFromSource under SAC (got: $guidanceMsg)"
+
+        $script:mockSacGuidanceState = 'Off'
+        $wdacMsg = ''
+        try {
+            Write-RayuSmartAppControlBlockedGuidance -BinaryPath 'C:\test\rayu.exe' -ReleaseTag 'v3.0.112'
+        } catch {
+            $wdacMsg = [string]$_
+        }
+        Assert-True ($wdacMsg -match 'Windows Application Control policy blocked') "Non-SAC 4551 block should describe Application Control policy rather than 'Off mode' (got: $wdacMsg)"
+        Assert-True ($wdacMsg -notmatch 'Off mode') "Non-SAC 4551 block must not say '(Off mode)' (got: $wdacMsg)"
+    } finally {
+        Remove-Item Function:\Get-RayuSmartAppControlState -ErrorAction SilentlyContinue
+        . $installScript
+    }
+
+    Write-Host 'test_node_channel_invokes_scriptblock_with_npm_tarball_and_strips_bom'
+    $script:capturedNodeArgs = $null
+    $mockLegacyScript = ([char]0xFEFF) + @'
+param(
+    [string]$Version,
+    [string]$Dir,
+    [switch]$NoModifyPath,
+    [switch]$NpmTarball,
+    [switch]$Quiet
+)
+$script:capturedNodeArgs = @{
+    Version = $Version
+    Dir = $Dir
+    NoModifyPath = [bool]$NoModifyPath
+    NpmTarball = [bool]$NpmTarball
+    Quiet = [bool]$Quiet
+    EnvInstallerUrl = $env:RAYU_INSTALLER_URL
+}
+'@
+    function Invoke-WebRequest {
+        param(
+            [switch]$UseBasicParsing,
+            [Parameter(Mandatory = $true)][string]$Uri
+        )
+        return [pscustomobject]@{ Content = [System.Text.Encoding]::UTF8.GetBytes($mockLegacyScript) }
+    }
+    $savedRayuInstallerUrl = [Environment]::GetEnvironmentVariable('RAYU_INSTALLER_URL', 'Process')
+    [Environment]::SetEnvironmentVariable('RAYU_INSTALLER_URL', $null, 'Process')
+    $savedNoModifyPath = $script:NoModifyPath
+    $savedQuiet = $script:Quiet
+    try {
+        $script:NoModifyPath = $true
+        $script:Quiet = $true
+        Install-RayuFromNodeChannel -Reason 'Smart App Control Enforcement active' -NodeVersion '' -TargetDir ''
+        Assert-True ($null -ne $script:capturedNodeArgs) 'Node channel should execute the downloaded installer scriptblock'
+        Assert-Equal $true $script:capturedNodeArgs.NpmTarball 'Node channel must always pass -NpmTarball so it never attempts an unsigned native .exe'
+        Assert-Equal '' $script:capturedNodeArgs.Version 'Auto fallback must pass an empty -Version so a v3 tag never leaks into npm'
+        Assert-Equal $true $script:capturedNodeArgs.NoModifyPath 'Node channel should forward -NoModifyPath'
+        Assert-Equal $true $script:capturedNodeArgs.Quiet 'Node channel should forward -Quiet'
+        Assert-Equal $LegacyInstallerUrl $script:capturedNodeArgs.EnvInstallerUrl 'Node channel should expose LegacyInstallerUrl to the child installer'
+        Assert-Equal $null ([Environment]::GetEnvironmentVariable('RAYU_INSTALLER_URL', 'Process')) 'Node channel should restore RAYU_INSTALLER_URL after finishing'
+        Assert-Equal 0 $global:LASTEXITCODE 'Node channel should leave LASTEXITCODE at 0'
+    } finally {
+        $script:NoModifyPath = $savedNoModifyPath
+        $script:Quiet = $savedQuiet
+        [Environment]::SetEnvironmentVariable('RAYU_INSTALLER_URL', $savedRayuInstallerUrl, 'Process')
+        Remove-Item Function:\Invoke-WebRequest -ErrorAction SilentlyContinue
+    }
+
+    Write-Host 'test_node_shadowing_removes_sac_blocked_exe_and_keeps_working_exe'
+    $shadowRoot = Join-Path $testRoot 'shadow-check'
+    $shadowV3Dir = Join-Path $shadowRoot 'v3bin'
+    $shadowNodeDir = Join-Path $shadowRoot 'nodebin'
+    New-Item -ItemType Directory -Path $shadowV3Dir, $shadowNodeDir -Force | Out-Null
+    $shadowV3Exe = Join-Path $shadowV3Dir 'rayu.exe'
+    $shadowV3Alias = Join-Path $shadowV3Dir 'rayucode.exe'
+    $shadowNodeCmd = Join-Path $shadowNodeDir 'rayu.cmd'
+    Set-Content -LiteralPath $shadowV3Exe -Value 'blocked-exe' -NoNewline
+    Set-Content -LiteralPath $shadowV3Alias -Value 'blocked-alias' -NoNewline
+    Set-Content -LiteralPath $shadowNodeCmd -Value '@echo 2.6.4' -NoNewline
+
+    $savedInstallDir = $script:InstallDir
+    $script:mockProbeBlocked = $true
+    function Invoke-RayuVersionProbe([string]$BinaryPath) {
+        if ($script:mockProbeBlocked) {
+            return [pscustomobject]@{
+                Version = $null
+                ExitCode = 4551
+                Output = ''
+                ErrorMessage = 'An Application Control policy has blocked this file'
+                IsApplicationControlBlocked = $true
+            }
+        }
+        return [pscustomobject]@{
+            Version = 'v3.0.110'
+            ExitCode = 0
+            Output = 'rayu v3.0.110'
+            ErrorMessage = $null
+            IsApplicationControlBlocked = $false
+        }
+    }
+    try {
+        $script:InstallDir = $shadowV3Dir
+        Repair-RayuNodeShadowing -TargetDir $shadowNodeDir
+        Assert-Equal $false (Test-Path -LiteralPath $shadowV3Exe) 'SAC-blocked v3 rayu.exe should be removed so rayu resolves to rayu.cmd'
+        Assert-Equal $false (Test-Path -LiteralPath $shadowV3Alias) 'SAC-blocked v3 rayucode.exe should be removed alongside rayu.exe'
+        Assert-Equal $true (Test-Path -LiteralPath $shadowNodeCmd) 'Node rayu.cmd launcher should remain intact'
+
+        Set-Content -LiteralPath $shadowV3Exe -Value 'working-exe' -NoNewline
+        $script:mockProbeBlocked = $false
+        Repair-RayuNodeShadowing -TargetDir $shadowNodeDir
+        Assert-Equal $true (Test-Path -LiteralPath $shadowV3Exe) 'Working (non-blocked) v3 rayu.exe must not be deleted silently'
+    } finally {
+        $script:InstallDir = $savedInstallDir
+        Remove-Item Function:\Invoke-RayuVersionProbe -ErrorAction SilentlyContinue
+        . $installScript
+    }
+
+    Write-Host 'test_invoke_install_auto_sac_and_explicit_node_channel'
+    $script:nodeChannelCalls = @()
+    $script:latestLookupCalls = 0
+    function Get-LatestRayuReleaseTag {
+        $script:latestLookupCalls += 1
+        return 'v3.0.112'
+    }
+    function Get-RayuSmartAppControlState { return 'Enforcement' }
+    function Test-RayuReleaseBinarySigned([string]$ReleaseTag) { return $false }
+    function Test-RayuMicrosoftStoreAvailable { return $false }
+    function Install-RayuFromNodeChannel {
+        param([string]$Reason = '', [string]$NodeVersion = '', [string]$TargetDir = '')
+        $script:nodeChannelCalls += [pscustomobject]@{
+            Reason = $Reason
+            NodeVersion = $NodeVersion
+            TargetDir = $TargetDir
+        }
+    }
+    $savedChannel = $script:Channel
+    $savedVersion = $script:Version
+    $savedArtifactExe = $script:ArtifactExePath
+    $savedArtifactTgz = $script:ArtifactTgzPath
+    $savedInstallDir2 = $script:InstallDir
+    try {
+        $script:ArtifactExePath = ''
+        $script:ArtifactTgzPath = ''
+        $script:InstallDir = Get-DefaultRayuInstallDir
+
+        # Explicit -Channel Node skips GitHub latest release lookup and preserves explicit version
+        $script:Channel = 'Node'
+        $script:Version = '2.6.4'
+        Invoke-RayuInstall
+        Assert-Equal 0 $script:latestLookupCalls 'Explicit -Channel Node should not call GitHub Get-LatestRayuReleaseTag'
+        Assert-Equal 1 $script:nodeChannelCalls.Count 'Explicit -Channel Node should invoke Install-RayuFromNodeChannel once'
+        Assert-Equal '2.6.4' $script:nodeChannelCalls[0].NodeVersion 'Explicit -Channel Node should forward user -Version'
+        Assert-Equal '' $script:nodeChannelCalls[0].TargetDir 'Default InstallDir should let Node channel install into its standard ~/.rayu/bin'
+
+        # Auto under SAC Enforcement + unsigned release diverts to Node without passing v3 version
+        $script:Channel = 'Auto'
+        $script:Version = ''
+        Invoke-RayuInstall
+        Assert-Equal 1 $script:latestLookupCalls 'Auto mode should resolve latest release tag to check signing status'
+        Assert-Equal 2 $script:nodeChannelCalls.Count 'Auto mode under SAC Enforcement + unsigned release should invoke Install-RayuFromNodeChannel'
+        Assert-Equal '' $script:nodeChannelCalls[1].NodeVersion 'Auto SAC fallback must not pass the Rust v3 tag to the Node installer'
+        Assert-True ($script:nodeChannelCalls[1].Reason -match 'Smart App Control \(Enforcement mode\)') 'Auto SAC fallback should explain why it diverted to Node'
+    } finally {
+        $script:Channel = $savedChannel
+        $script:Version = $savedVersion
+        $script:ArtifactExePath = $savedArtifactExe
+        $script:ArtifactTgzPath = $savedArtifactTgz
+        $script:InstallDir = $savedInstallDir2
+        Remove-Item Function:\Get-LatestRayuReleaseTag -ErrorAction SilentlyContinue
+        Remove-Item Function:\Get-RayuSmartAppControlState -ErrorAction SilentlyContinue
+        Remove-Item Function:\Test-RayuReleaseBinarySigned -ErrorAction SilentlyContinue
+        Remove-Item Function:\Test-RayuMicrosoftStoreAvailable -ErrorAction SilentlyContinue
+        Remove-Item Function:\Install-RayuFromNodeChannel -ErrorAction SilentlyContinue
+        . $installScript
+    }
+
+    Write-Host 'test_runtime_app_control_block_fallback_in_auto_vs_release'
+    $runtimeTestRoot = Join-Path $testRoot 'runtime-4551'
+    New-Item -ItemType Directory -Path $runtimeTestRoot -Force | Out-Null
+    $fakePayload = 'fake-unsigned-pe-bytes'
+    $fakePayloadPath = Join-Path $runtimeTestRoot 'payload.bin'
+    Set-Content -LiteralPath $fakePayloadPath -Value $fakePayload -NoNewline
+    $fakePayloadSha = (Get-FileHash -LiteralPath $fakePayloadPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    $script:runtimeNodeFallbackCalls = @()
+    function Get-RayuSmartAppControlState { return 'Off' }
+    function Get-LatestRayuReleaseTag { return 'v3.0.112' }
+    function Get-RayuReleaseDownloadBases([string]$ReleaseTag) { return @('https://example.invalid/releases/v3.0.112') }
+    function Get-ReleaseChecksum([string]$ReleaseTag, [string]$AssetName) { return $fakePayloadSha }
+    function Invoke-WebRequest {
+        param(
+            [switch]$UseBasicParsing,
+            [Parameter(Mandatory = $true)][string]$Uri,
+            [string]$OutFile
+        )
+        if ($OutFile) {
+            Copy-Item -LiteralPath $fakePayloadPath -Destination $OutFile -Force
+            return
+        }
+        return [pscustomobject]@{ Content = '' }
+    }
+    function Invoke-RayuVersionProbe([string]$BinaryPath) {
+        return [pscustomobject]@{
+            Version = $null
+            ExitCode = 4551
+            Output = ''
+            ErrorMessage = 'An Application Control policy has blocked this file'
+            IsApplicationControlBlocked = $true
+        }
+    }
+    function Install-RayuFromNodeChannel {
+        param([string]$Reason = '', [string]$NodeVersion = '', [string]$TargetDir = '')
+        $script:runtimeNodeFallbackCalls += [pscustomobject]@{
+            Reason = $Reason
+            NodeVersion = $NodeVersion
+            TargetDir = $TargetDir
+        }
+    }
+
+    $savedChannelRt = $script:Channel
+    $savedVersionRt = $script:Version
+    $savedArtifactExeRt = $script:ArtifactExePath
+    $savedArtifactTgzRt = $script:ArtifactTgzPath
+    $savedSkipValidationRt = [Environment]::GetEnvironmentVariable('RAYU_INSTALL_SKIP_BINARY_VALIDATION', 'Process')
+    [Environment]::SetEnvironmentVariable('RAYU_INSTALL_SKIP_BINARY_VALIDATION', $null, 'Process')
+    try {
+        $script:ArtifactExePath = ''
+        $script:ArtifactTgzPath = ''
+        $script:Version = ''
+
+        # Auto mode: unexpected 4551 at staged validation falls back to Node cleanly
+        $script:Channel = 'Auto'
+        Invoke-RayuInstall
+        Assert-Equal 1 $script:runtimeNodeFallbackCalls.Count 'Auto mode should fall back to Node when staged validation hits error 4551'
+        Assert-Equal '' $script:runtimeNodeFallbackCalls[0].NodeVersion 'Runtime 4551 fallback must not pass the Rust v3 version to npm'
+
+        # Explicit -Channel Release: must NOT silently switch to Node; should throw accurate guidance
+        $script:Channel = 'Release'
+        $script:Version = ''
+        $releaseErr = ''
+        try {
+            Invoke-RayuInstall
+        } catch {
+            $releaseErr = [string]$_
+        }
+        Assert-Equal 1 $script:runtimeNodeFallbackCalls.Count 'Explicit -Channel Release must not silently switch to Node on 4551'
+        Assert-True ($releaseErr -match '-Channel Node') "Explicit -Channel Release 4551 error should point to -Channel Node (got: $releaseErr)"
+    } finally {
+        $script:Channel = $savedChannelRt
+        $script:Version = $savedVersionRt
+        $script:ArtifactExePath = $savedArtifactExeRt
+        $script:ArtifactTgzPath = $savedArtifactTgzRt
+        [Environment]::SetEnvironmentVariable('RAYU_INSTALL_SKIP_BINARY_VALIDATION', $savedSkipValidationRt, 'Process')
+        Remove-Item Function:\Get-RayuSmartAppControlState -ErrorAction SilentlyContinue
+        Remove-Item Function:\Get-LatestRayuReleaseTag -ErrorAction SilentlyContinue
+        Remove-Item Function:\Get-RayuReleaseDownloadBases -ErrorAction SilentlyContinue
+        Remove-Item Function:\Get-ReleaseChecksum -ErrorAction SilentlyContinue
+        Remove-Item Function:\Invoke-WebRequest -ErrorAction SilentlyContinue
+        Remove-Item Function:\Invoke-RayuVersionProbe -ErrorAction SilentlyContinue
+        Remove-Item Function:\Install-RayuFromNodeChannel -ErrorAction SilentlyContinue
+        . $installScript
+    }
+
+    Write-Host 'test_sac_audit_edge_cases'
+    # 1. Nested real Win32Exception(4551) detection under StrictMode
+    $win32Blocked = New-Object System.ComponentModel.Win32Exception(4551)
+    $wrappedBlocked = New-Object System.Exception('Program failed to run', $win32Blocked)
+    Assert-Equal $true (Test-RayuApplicationControlException $wrappedBlocked) 'Nested Win32Exception(4551) should be detected as an Application Control block'
+    Assert-Equal $false (Test-RayuReleaseBinarySigned '') 'Empty release tag should return false without requesting metadata'
+
+    # 2. Explicit -Channel Node rejects v3+ Rust release tags clearly
+    $v3NodeErr = ''
+    try {
+        Install-RayuFromNodeChannel -NodeVersion 'v3.0.112'
+    } catch {
+        $v3NodeErr = [string]$_
+    }
+    Assert-True ($v3NodeErr -match 'Rust v3\+ release tag') "Node channel should clearly reject v3+ version tags (got: $v3NodeErr)"
+
+    # 3. Repair-RayuNodeShadowing covers RAYU_INSTALL_DIR, custom InstallDir vs default LOCALAPPDATA\rayu\bin, and same-dir rayucode.exe
+    $auditShadowRoot = Join-Path $testRoot 'audit-shadow'
+    $customNodeDir = Join-Path $auditShadowRoot 'custom-node'
+    $defaultV3Dir = Get-DefaultRayuInstallDir
+    New-Item -ItemType Directory -Path $customNodeDir, $defaultV3Dir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $customNodeDir 'rayu.cmd') -Value '@echo 2.6.4' -NoNewline
+    Set-Content -LiteralPath (Join-Path $customNodeDir 'rayucode.exe') -Value 'blocked-same-dir-alias' -NoNewline
+    Set-Content -LiteralPath (Join-Path $defaultV3Dir 'rayu.exe') -Value 'blocked-default-v3' -NoNewline
+    $savedInstallDirAudit = $script:InstallDir
+    $savedRayuInstallDirEnv = [Environment]::GetEnvironmentVariable('RAYU_INSTALL_DIR', 'Process')
+    function Invoke-RayuVersionProbe([string]$BinaryPath) {
+        return [pscustomobject]@{
+            Version = $null
+            ExitCode = 4551
+            Output = ''
+            ErrorMessage = 'An Application Control policy has blocked this file'
+            IsApplicationControlBlocked = $true
+        }
+    }
+    try {
+        $script:InstallDir = $customNodeDir
+        [Environment]::SetEnvironmentVariable('RAYU_INSTALL_DIR', $customNodeDir, 'Process')
+        Repair-RayuNodeShadowing -TargetDir ''
+        Assert-Equal $false (Test-Path -LiteralPath (Join-Path $defaultV3Dir 'rayu.exe')) 'Shadow cleanup should still remove SAC-blocked default LOCALAPPDATA\rayu\bin\rayu.exe when using a custom InstallDir/RAYU_INSTALL_DIR'
+        Assert-Equal $false (Test-Path -LiteralPath (Join-Path $customNodeDir 'rayucode.exe')) 'Shadow cleanup should remove SAC-blocked same-dir rayucode.exe'
+        Assert-Equal $true (Test-Path -LiteralPath (Join-Path $customNodeDir 'rayu.cmd')) 'Shadow cleanup must keep rayu.cmd intact'
+    } finally {
+        $script:InstallDir = $savedInstallDirAudit
+        [Environment]::SetEnvironmentVariable('RAYU_INSTALL_DIR', $savedRayuInstallDirEnv, 'Process')
+        Remove-Item Function:\Invoke-RayuVersionProbe -ErrorAction SilentlyContinue
+        . $installScript
+    }
+
+    # 4. Under SAC Enforcement, Auto mode still falls back to Node even if GitHub release lookup fails
+    $script:githubOutageNodeCalls = @()
+    function Get-RayuSmartAppControlState { return 'Enforcement' }
+    function Test-RayuMicrosoftStoreAvailable { return $false }
+    function Get-LatestRayuReleaseTag { throw 'simulated GitHub outage' }
+    function Install-RayuFromNodeChannel {
+        param([string]$Reason = '', [string]$NodeVersion = '', [string]$TargetDir = '')
+        $script:githubOutageNodeCalls += [pscustomobject]@{
+            Reason = $Reason
+            NodeVersion = $NodeVersion
+            TargetDir = $TargetDir
+        }
+    }
+    $savedChannelOutage = $script:Channel
+    $savedVersionOutage = $script:Version
+    $savedArtifactExeOutage = $script:ArtifactExePath
+    $savedArtifactTgzOutage = $script:ArtifactTgzPath
+    $savedBuildFromSourceOutage = $script:BuildFromSource
+    try {
+        $script:Channel = 'Auto'
+        $script:Version = ''
+        $script:ArtifactExePath = ''
+        $script:ArtifactTgzPath = ''
+        $script:BuildFromSource = $false
+        Invoke-RayuInstall
+        Assert-Equal 1 $script:githubOutageNodeCalls.Count 'SAC Auto fallback should succeed even if GitHub release lookup fails'
+        Assert-Equal '' $script:githubOutageNodeCalls[0].NodeVersion 'GitHub outage SAC fallback should pass empty NodeVersion'
+        Assert-True ($script:githubOutageNodeCalls[0].Reason -notmatch '  ') "Reason message must not contain a double space when Version is empty (got: $($script:githubOutageNodeCalls[0].Reason))"
+
+        # Conflicting -Channel Store + -BuildFromSource should error cleanly
+        $script:Channel = 'Store'
+        $script:BuildFromSource = $true
+        $storeConflictErr = ''
+        try {
+            Invoke-RayuInstall
+        } catch {
+            $storeConflictErr = [string]$_
+        }
+        Assert-True ($storeConflictErr -match '-Channel Store cannot be combined with -BuildFromSource') "Conflicting -Channel Store + -BuildFromSource should error clearly (got: $storeConflictErr)"
+    } finally {
+        $script:Channel = $savedChannelOutage
+        $script:Version = $savedVersionOutage
+        $script:ArtifactExePath = $savedArtifactExeOutage
+        $script:ArtifactTgzPath = $savedArtifactTgzOutage
+        $script:BuildFromSource = $savedBuildFromSourceOutage
+        Remove-Item Function:\Get-RayuSmartAppControlState -ErrorAction SilentlyContinue
+        Remove-Item Function:\Test-RayuMicrosoftStoreAvailable -ErrorAction SilentlyContinue
+        Remove-Item Function:\Get-LatestRayuReleaseTag -ErrorAction SilentlyContinue
+        Remove-Item Function:\Install-RayuFromNodeChannel -ErrorAction SilentlyContinue
+        . $installScript
+    }
+
     Write-Host 'All Windows launcher install tests passed.' -ForegroundColor Green
 } finally {
     if ($null -eq $originalLocalAppData) { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $originalLocalAppData }

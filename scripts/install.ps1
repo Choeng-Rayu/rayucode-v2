@@ -43,9 +43,10 @@
 .PARAMETER SkipHotkeySetup
     Deprecated compatibility switch. Hotkey setup is opt-in by default.
 .PARAMETER Channel
-    Force an install channel: Auto (default), Release (GitHub .exe), or Store
-    (Microsoft-signed package via winget msstore). Auto picks a channel that
-    Windows Smart App Control will allow on this device.
+    Force an install channel: Auto (default), Release (GitHub .exe), Store
+    (Microsoft-signed package via winget msstore), or Node (JavaScript CLI
+    running on the Microsoft-trusted signed Node.js runtime). Auto picks a
+    channel that Windows Smart App Control will allow on this device.
 #>
 param(
     [Alias('Dir')]
@@ -64,7 +65,7 @@ param(
     [switch]$ConfigureHotkey,
     [switch]$SkipAlacrittySetup,
     [switch]$SkipHotkeySetup,
-    [ValidateSet('Auto', 'Release', 'Store')]
+    [ValidateSet('Auto', 'Release', 'Store', 'Node')]
     [string]$Channel = 'Auto'
 )
 
@@ -74,6 +75,11 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
     Write-Host "error: PowerShell 5.1 or later is required" -ForegroundColor Red
     exit 1
 }
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 
 $Repo = if ($env:RAYU_RELEASE_REPO) {
     $env:RAYU_RELEASE_REPO
@@ -799,17 +805,14 @@ function Test-RayuMicrosoftStoreAvailable {
     return [bool](Get-Command winget.exe -ErrorAction SilentlyContinue)
 }
 
-function Test-RayuSourceBuildAvailable {
-    return ([bool](Get-Command git -ErrorAction SilentlyContinue) -and
-        [bool](Get-Command cargo -ErrorAction SilentlyContinue) -and
-        [bool](Get-Command rustc -ErrorAction SilentlyContinue))
-}
-
 function Test-RayuReleaseBinarySigned([string]$ReleaseTag) {
     # Smart App Control only runs PEs signed by a CA Microsoft trusts. The
     # certificate chain cannot be checked before download, so consult the
     # marker the release pipeline publishes beside SHA256SUMS once signing
     # has been verified. Absence of the marker means "treat as unsigned".
+    if (-not $ReleaseTag) {
+        return $false
+    }
     try {
         $response = Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseMetadataBase/$ReleaseTag/windows-signed"
         $marker = (ConvertFrom-RayuWebContent -Content $response.Content).Trim().ToLowerInvariant()
@@ -819,10 +822,158 @@ function Test-RayuReleaseBinarySigned([string]$ReleaseTag) {
     }
 }
 
+function Invoke-RayuNodeInstallerScript {
+    param(
+        [Parameter(Mandatory = $true)][string]$ScriptContent,
+        [hashtable]$Arguments = @{}
+    )
+
+    if ($ScriptContent.Length -gt 0 -and $ScriptContent[0] -eq [char]0xFEFF) {
+        $ScriptContent = $ScriptContent.Substring(1)
+    }
+
+    # Invoke in-memory as a scriptblock rather than running a temp .ps1 file so
+    # it works under Windows' default Restricted ExecutionPolicy (just like
+    # `irm ... | iex`) and propagates $env:Path updates into this shell.
+    $scriptBlock = [scriptblock]::Create($ScriptContent)
+    & $scriptBlock @Arguments
+}
+
+function Repair-RayuNodeShadowing {
+    param(
+        [string]$TargetDir = ""
+    )
+
+    $nodeBinDir = if ($TargetDir) {
+        $TargetDir
+    } elseif ($env:RAYU_INSTALL_DIR) {
+        $env:RAYU_INSTALL_DIR
+    } else {
+        Join-Path $RayuHome 'bin'
+    }
+    $nodeCmdPath = Join-Path $nodeBinDir 'rayu.cmd'
+    if (-not (Test-Path -LiteralPath $nodeCmdPath)) {
+        return
+    }
+
+    $nodeBinKey = ConvertTo-RayuPathKey $nodeBinDir
+    $checkedDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $candidateV3Launchers = New-Object System.Collections.Generic.List[string]
+
+    foreach ($candidateDir in @($InstallDir, (Get-DefaultRayuInstallDir))) {
+        if (-not $candidateDir) { continue }
+        $dirKey = ConvertTo-RayuPathKey $candidateDir
+        if (-not $dirKey -or -not $checkedDirs.Add($dirKey)) { continue }
+
+        if ($dirKey -eq $nodeBinKey) {
+            # install-rayu-legacy.ps1 removes rayu.exe in its own $BinDir,
+            # but leaves any stale rayucode.exe behind.
+            $sameDirAlias = Join-Path $candidateDir 'rayucode.exe'
+            if (Test-Path -LiteralPath $sameDirAlias) {
+                $aliasProbe = Invoke-RayuVersionProbe $sameDirAlias
+                if ($aliasProbe.IsApplicationControlBlocked -or ($aliasProbe.ExitCode -eq 4551)) {
+                    Remove-Item -LiteralPath $sameDirAlias -Force -ErrorAction SilentlyContinue
+                    Write-Info "Removed Smart App Control-blocked launcher '$sameDirAlias'."
+                }
+            }
+            continue
+        }
+
+        $v3Launcher = Join-Path $candidateDir 'rayu.exe'
+        if (Test-Path -LiteralPath $v3Launcher) {
+            $probe = Invoke-RayuVersionProbe $v3Launcher
+            if ($probe.IsApplicationControlBlocked -or ($probe.ExitCode -eq 4551)) {
+                foreach ($blockedExe in @('rayu.exe', 'rayucode.exe')) {
+                    $blockedPath = Join-Path $candidateDir $blockedExe
+                    if (Test-Path -LiteralPath $blockedPath) {
+                        Remove-Item -LiteralPath $blockedPath -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                Write-Info "Removed Smart App Control-blocked launcher '$v3Launcher' so 'rayu' resolves to '$nodeCmdPath'."
+            } else {
+                $candidateV3Launchers.Add((ConvertTo-RayuPathKey $v3Launcher))
+            }
+        }
+    }
+
+    $resolvedCmd = Get-Command rayu -ErrorAction SilentlyContinue
+    if ($resolvedCmd -and $resolvedCmd.Source) {
+        $resolvedKey = ConvertTo-RayuPathKey $resolvedCmd.Source
+        if ($resolvedKey -ne (ConvertTo-RayuPathKey $nodeCmdPath) -and $candidateV3Launchers.Contains($resolvedKey)) {
+            Write-Warn "An existing '$($resolvedCmd.Source)' is earlier on your PATH than '$nodeCmdPath'."
+            Write-Info "  Run it directly with: & '$nodeCmdPath'"
+            Write-Info "  Or remove the native launcher with: irm https://rayucode.com/install.ps1 -OutFile install.ps1; .\install.ps1 -Uninstall"
+        }
+    }
+}
+
+function Install-RayuFromNodeChannel {
+    param(
+        [string]$Reason = "",
+        [string]$NodeVersion = "",
+        [string]$TargetDir = ""
+    )
+
+    if ($NodeVersion -and ($NodeVersion -match '^v?([3-9]|[1-9][0-9]+)\.')) {
+        Write-Err "-Version $NodeVersion is a Rust v3+ release tag and is not published on the Node channel. Omit -Version to install the latest Node CLI, or specify a 2.x version."
+    }
+
+    if ($Reason) {
+        Write-Warn $Reason
+    }
+    Write-Info "Installing the Node-based RayuCode CLI (uses the Microsoft-trusted signed Node.js runtime)..."
+
+    $scriptContent = $null
+    $prevProgress = $ProgressPreference
+    try {
+        $ProgressPreference = 'SilentlyContinue'
+        $response = Invoke-WebRequest -UseBasicParsing -Uri $LegacyInstallerUrl
+        $scriptContent = ConvertFrom-RayuWebContent -Content $response.Content
+    } catch {
+        Write-Err "Failed to download the Node CLI installer from ${LegacyInstallerUrl}: $_`nYou can also install directly with: irm $LegacyInstallerUrl | iex"
+    } finally {
+        $ProgressPreference = $prevProgress
+    }
+
+    if (-not $scriptContent -or -not $scriptContent.Trim()) {
+        Write-Err "Downloaded Node CLI installer from $LegacyInstallerUrl was empty."
+    }
+
+    # Always pass -NpmTarball so the Node installer skips any unsigned native
+    # .exe lookup and uses the signed Node.js runtime + JavaScript bundle.
+    # Pass Version explicitly ("" for latest) so any v3 RAYU_VERSION env var
+    # does not leak into the npm package lookup.
+    $nodeArgs = @{
+        NpmTarball = $true
+        Version = $NodeVersion
+    }
+    if ($TargetDir) { $nodeArgs.Dir = $TargetDir }
+    if ($NoModifyPath) { $nodeArgs.NoModifyPath = $true }
+    if ($Quiet) { $nodeArgs.Quiet = $true }
+
+    $hadInstallerUrl = Test-Path Env:RAYU_INSTALLER_URL
+    $prevInstallerUrl = if ($hadInstallerUrl) { $env:RAYU_INSTALLER_URL } else { $null }
+    try {
+        if (-not $hadInstallerUrl -and $LegacyInstallerUrl) {
+            $env:RAYU_INSTALLER_URL = $LegacyInstallerUrl
+        }
+        Invoke-RayuNodeInstallerScript -ScriptContent $scriptContent -Arguments $nodeArgs
+    } finally {
+        if ($hadInstallerUrl) {
+            $env:RAYU_INSTALLER_URL = $prevInstallerUrl
+        } else {
+            Remove-Item Env:RAYU_INSTALLER_URL -ErrorAction SilentlyContinue
+        }
+    }
+
+    Repair-RayuNodeShadowing -TargetDir $TargetDir
+    $global:LASTEXITCODE = 0
+}
+
 function Install-RayuFromMicrosoftStore {
     $productId = Get-RayuMicrosoftStoreProductId
     if (-not $productId) {
-        Write-Err "The Microsoft Store channel needs a published RayuCode Store product. Set RAYU_MS_STORE_PRODUCT_ID or use -Channel Release."
+        Write-Err "The Microsoft Store channel needs a published RayuCode Store product. Set RAYU_MS_STORE_PRODUCT_ID, or use -Channel Node (works under Smart App Control) or -Channel Release."
     }
     Write-Info "Installing the Microsoft-signed RayuCode package from the Microsoft Store (trusted by Smart App Control)..."
     $wingetArgs = @(
@@ -847,7 +998,7 @@ function Install-RayuFromMicrosoftStore {
     } else {
         Write-Ok "Installed RayuCode from the Microsoft Store (Microsoft-signed; trusted by Smart App Control)."
     }
-    Write-Info "Open a new terminal window, then run 'rayu'. Desktop app: irm https://rayucode.com/install-desktop.ps1 | iex"
+    Write-Info "Open a new terminal window, then run 'rayu'."
 }
 
 function Write-RayuSmartAppControlBlockedGuidance {
@@ -858,29 +1009,29 @@ function Write-RayuSmartAppControlBlockedGuidance {
 
     $sacState = Get-RayuSmartAppControlState
     $productId = Get-RayuMicrosoftStoreProductId
-    $canBuild = Test-RayuSourceBuildAvailable
 
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add("Windows Smart App Control ($sacState mode) blocked '$BinaryPath': the $ReleaseTag release binary is not Authenticode-signed.")
+    if ($sacState -eq 'Enforcement' -or $sacState -eq 'Evaluation') {
+        $lines.Add("Windows Smart App Control ($sacState mode) blocked '$BinaryPath': the $ReleaseTag release binary is not Authenticode-signed.")
+    } else {
+        $lines.Add("Windows Application Control policy blocked '$BinaryPath' (error 4551 / 0x800711C7): the $ReleaseTag release binary is not Authenticode-signed.")
+    }
     $lines.Add("")
-    $lines.Add("Smart App Control has no per-app exception and no install command can bypass it. It only runs binaries that are signed by a certificate Microsoft trusts or delivered by the Microsoft Store. Turning it off is NOT recommended: it removes OS-wide protection and is difficult to re-enable.")
+    $lines.Add("Smart App Control has no per-app allowlist and blocks unsigned .exe binaries (including self-signed builds, locally built binaries, and the currently unsigned RayuCode Desktop installer). Turning it off is NOT recommended: it removes OS-wide protection and is difficult to re-enable.")
     $lines.Add("")
-    $lines.Add("What you can do instead:")
+    $lines.Add("What works today under Smart App Control:")
     $n = 1
-    $lines.Add("  $n. Install RayuCode Desktop, which ships SignPath-signed and passes Smart App Control:")
-    $lines.Add("       irm https://rayucode.com/install-desktop.ps1 | iex")
+    $lines.Add("  $n. Install the Node-based RayuCode CLI (runs on the Microsoft-trusted signed Node.js runtime):")
+    $lines.Add("       & ([scriptblock]::Create((irm https://rayucode.com/install.ps1))) -Channel Node")
+    $lines.Add("     Or directly:")
+    $lines.Add("       irm $LegacyInstallerUrl | iex")
     if ($productId) {
         $n++
         $lines.Add("  $n. Install the Microsoft-signed CLI from the Microsoft Store:")
         $lines.Add("       winget install --id $productId --source msstore")
     }
-    if ($canBuild) {
-        $n++
-        $lines.Add("  $n. Build the CLI locally from source (local builds run under Smart App Control):")
-        $lines.Add("       & ([scriptblock]::Create((irm https://rayucode.com/install.ps1))) -BuildFromSource")
-    }
     $lines.Add("")
-    $lines.Add("RayuCode's release pipeline signs Windows binaries through the SignPath Foundation (free for open source); a signed CLI release is in progress.")
+    $lines.Add("Tip: running with the default -Channel Auto automatically falls back to the Node-based CLI when Smart App Control is enforced.")
     Write-Host ""
     Write-Err ($lines -join "`n")
 }
@@ -960,6 +1111,8 @@ function Assert-RayuBinaryCandidate {
         [string]$Artifact = ""
     )
 
+    $script:LastBinaryProbeBlockedByAppControl = $false
+
     if ($env:RAYU_INSTALL_SKIP_BINARY_VALIDATION -eq "1") {
         return $null
     }
@@ -978,6 +1131,7 @@ function Assert-RayuBinaryCandidate {
 
         $combinedDiagnostic = @($probe.ErrorMessage, $probe.Output) -join " "
         if ($probe.IsApplicationControlBlocked -or ($probe.ExitCode -eq 4551) -or (Test-RayuApplicationControlException $null $combinedDiagnostic)) {
+            $script:LastBinaryProbeBlockedByAppControl = $true
             Write-RayuSmartAppControlBlockedGuidance -BinaryPath $BinaryPath -ReleaseTag $ExpectedVersion
         }
 
@@ -1193,6 +1347,18 @@ function Invoke-RayuUninstall {
         Remove-RayuUserPath -InstallDir $InstallDir | Out-Null
     }
     Write-Ok "RayuCode binaries uninstalled. Your settings and sessions in $RayuHome were kept."
+    $nodeBinDir = Join-Path $RayuHome "bin"
+    $nodeCmd = Join-Path $nodeBinDir "rayu.cmd"
+    if (Test-Path -LiteralPath $nodeCmd) {
+        $nodeInstallerCopy = Join-Path $nodeBinDir ".rayu-installer.ps1"
+        if (Test-Path -LiteralPath $nodeInstallerCopy) {
+            Write-Info "Note: a Node-based Rayu CLI install is still present at '$nodeCmd'. To remove it too, run:"
+            Write-Info "  powershell -NoProfile -ExecutionPolicy Bypass -File `"$nodeInstallerCopy`" -Uninstall"
+        } else {
+            Write-Info "Note: a Node-based Rayu CLI install is still present at '$nodeCmd'. To remove it too, run:"
+            Write-Info "  irm $LegacyInstallerUrl -OutFile install-rayu-legacy.ps1; .\install-rayu-legacy.ps1 -Uninstall"
+        }
+    }
 }
 
 function Write-GuardedLegacyCmdLauncher([string]$TargetPath, [string]$NodeExe, [string]$EntryPath) {
@@ -1403,19 +1569,23 @@ function Resolve-RayuInstallChannel {
         [bool]$HasLocalArtifact
     )
 
-    # Explicit local artifacts and source builds are always allowed: a user
-    # who compiled or supplied the binary is vouching for it, and Smart App
-    # Control permits locally built code on the device that built it.
-    if ($HasLocalArtifact -or $BuildFromSource -or $RequestedChannel -eq 'Source') {
-        return 'Release'
+    if ($RequestedChannel -eq 'Node') {
+        return 'Node'
     }
     if ($RequestedChannel -eq 'Store') {
         if (-not (Test-RayuMicrosoftStoreAvailable)) {
-            Write-Err "-Channel Store needs a published RayuCode Microsoft Store product and winget. Use -Channel Release instead."
+            Write-Err "-Channel Store needs a published RayuCode Microsoft Store product and winget. Use -Channel Node (works under Smart App Control) or -Channel Release instead."
         }
         return 'Store'
     }
     if ($RequestedChannel -eq 'Release') {
+        return 'Release'
+    }
+
+    # Explicit local artifacts and -BuildFromSource always stay on the Release
+    # path (note: Smart App Control Enforcement still blocks unsigned local
+    # binaries; use -Channel Node on SAC-enforced PCs).
+    if ($HasLocalArtifact -or $BuildFromSource) {
         return 'Release'
     }
 
@@ -1429,11 +1599,12 @@ function Resolve-RayuInstallChannel {
     }
     if (Test-RayuMicrosoftStoreAvailable) {
         $state = Get-RayuSmartAppControlState
-        Write-Info "Smart App Control ($state) is active and the $ReleaseTag release binary is unsigned;"
+        $tagLabel = if ($ReleaseTag) { "the $ReleaseTag release binary" } else { "the native release binary" }
+        Write-Info "Smart App Control ($state) is active and $tagLabel is unsigned;"
         Write-Info "using the Microsoft-signed Microsoft Store package instead."
         return 'Store'
     }
-    return 'Release'
+    return 'Node'
 }
 function Invoke-RayuInstall {
 if ($Uninstall) {
@@ -1450,6 +1621,36 @@ if ($ResolvedArtifactExePath -and $ResolvedArtifactTgzPath) {
     Write-Err "Provide only one of -ArtifactExePath or -ArtifactTgzPath"
 }
 
+$customNodeInstallDir = ""
+if ($InstallDir -and ((ConvertTo-RayuPathKey $InstallDir) -ne (ConvertTo-RayuPathKey (Get-DefaultRayuInstallDir)))) {
+    $customNodeInstallDir = $InstallDir
+}
+
+if ($Channel -eq 'Node') {
+    if ($ResolvedArtifactExePath -or $ResolvedArtifactTgzPath) {
+        Write-Err "-Channel Node cannot be combined with -ArtifactExePath or -ArtifactTgzPath"
+    }
+    if ($BuildFromSource) {
+        Write-Err "-Channel Node cannot be combined with -BuildFromSource"
+    }
+    Install-RayuFromNodeChannel -NodeVersion $Version -TargetDir $customNodeInstallDir
+    return
+}
+
+if ($Channel -eq 'Store') {
+    if ($ResolvedArtifactExePath -or $ResolvedArtifactTgzPath) {
+        Write-Err "-Channel Store cannot be combined with -ArtifactExePath or -ArtifactTgzPath"
+    }
+    if ($BuildFromSource) {
+        Write-Err "-Channel Store cannot be combined with -BuildFromSource"
+    }
+    $ResolvedChannel = Resolve-RayuInstallChannel -RequestedChannel $Channel -ReleaseTag $Version -HasLocalArtifact:([bool]($ResolvedArtifactExePath -or $ResolvedArtifactTgzPath))
+    if ($ResolvedChannel -eq 'Store') {
+        Install-RayuFromMicrosoftStore
+        return
+    }
+}
+
 if ($Version -and -not $ResolvedArtifactExePath -and -not $ResolvedArtifactTgzPath) {
     if (-not $Version.StartsWith('v')) { $Version = "v$Version" }
     if ($env:RAYU_ALLOW_LEGACY_TAG -ne "1" -and $Version -match '^v([012])\.') {
@@ -1458,6 +1659,8 @@ if ($Version -and -not $ResolvedArtifactExePath -and -not $ResolvedArtifactTgzPa
         $Version = ""
     }
 }
+
+$sacAutoFallbackReady = ($Channel -eq 'Auto' -and -not $ResolvedArtifactExePath -and -not $ResolvedArtifactTgzPath -and -not $BuildFromSource -and (Test-RayuSmartAppControlActive))
 
 if (-not $Version) {
     if ($ResolvedArtifactExePath) {
@@ -1470,17 +1673,32 @@ if (-not $Version) {
         Write-Err "-Version is required when using -ArtifactTgzPath"
     } else {
         Write-Info "Fetching latest release..."
-        $Version = Get-LatestRayuReleaseTag
+        if ($sacAutoFallbackReady) {
+            try {
+                $Version = Get-LatestRayuReleaseTag
+            } catch {
+                Write-Warn "Could not look up the latest native release while Smart App Control is enforced; continuing with a Smart App Control-compatible channel."
+                $Version = ""
+            }
+        } else {
+            $Version = Get-LatestRayuReleaseTag
+        }
     }
 }
-
-if (-not $Version) { Write-Err "Failed to determine latest version" }
 
 $ResolvedChannel = Resolve-RayuInstallChannel -RequestedChannel $Channel -ReleaseTag $Version -HasLocalArtifact:([bool]($ResolvedArtifactExePath -or $ResolvedArtifactTgzPath))
 if ($ResolvedChannel -eq 'Store') {
     Install-RayuFromMicrosoftStore
     return
 }
+if ($ResolvedChannel -eq 'Node') {
+    $sacState = Get-RayuSmartAppControlState
+    $releaseLabel = if ($Version) { "RayuCode $Version" } else { "the native RayuCode release" }
+    Install-RayuFromNodeChannel -Reason "Windows Smart App Control ($sacState mode) blocks unsigned .exe binaries, and $releaseLabel is not Authenticode-signed yet." -TargetDir $customNodeInstallDir
+    return
+}
+
+if (-not $Version) { Write-Err "Failed to determine latest version" }
 
 $VersionNum = $Version.TrimStart('v')
 $DownloadBases = Get-RayuReleaseDownloadBases $Version
@@ -1517,6 +1735,7 @@ foreach ($d in @($InstallDir, $StableDir, $VersionDir)) {
 $TempDir = Join-Path $env:TEMP "rayu-install-$(Get-Random)"
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 
+$fallbackToNodeAfterBlock = $false
 try {
 $DownloadMode = ""
 $DownloadPath = Join-Path $TempDir "rayu.download"
@@ -1623,12 +1842,26 @@ if ($DownloadMode -eq "tar") {
     $NoticesSource = $SrcDir
 }
 
+$script:LastBinaryProbeBlockedByAppControl = $false
 $validateVersionStaged = {
     param([string]$StagedPath)
     Unblock-File -LiteralPath $StagedPath -ErrorAction SilentlyContinue
     Assert-RayuBinaryCandidate -BinaryPath $StagedPath -ExpectedVersion $Version -Artifact $Artifact | Out-Null
 }
-Install-RayuExecutable -SourcePath $VersionSource -DestinationPath $DestBin -ValidateStaged $validateVersionStaged | Out-Null
+try {
+    Install-RayuExecutable -SourcePath $VersionSource -DestinationPath $DestBin -ValidateStaged $validateVersionStaged | Out-Null
+} catch {
+    if ($script:LastBinaryProbeBlockedByAppControl -and
+        $Channel -eq 'Auto' -and
+        -not $ResolvedArtifactExePath -and
+        -not $ResolvedArtifactTgzPath -and
+        -not $BuildFromSource) {
+        $fallbackToNodeAfterBlock = $true
+    } else {
+        throw
+    }
+}
+if (-not $fallbackToNodeAfterBlock) {
 Unblock-File -LiteralPath $DestBin -ErrorAction SilentlyContinue
 
 $StableBin = Join-Path $StableDir "rayu.exe"
@@ -1662,9 +1895,15 @@ if ($NoticesSource) {
 Set-Content -Path (Join-Path $BuildsDir "stable-version") -Value $VersionNum
 Install-RayuLauncher -SourcePath $StableBin -LauncherPath $LauncherPath | Out-Null
 Install-RayuLauncher -SourcePath $StableBin -LauncherPath $AliasLauncherPath | Out-Null
+}
 } finally {
     Get-Item -LiteralPath $TempDir -ErrorAction SilentlyContinue |
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+if ($fallbackToNodeAfterBlock) {
+    Install-RayuFromNodeChannel -Reason "Windows Application Control blocked the unsigned $Version binary (error 4551 / 0x800711C7)." -TargetDir $customNodeInstallDir
+    return
 }
 
 # Gracefully reload any running background server onto the freshly installed
