@@ -3,11 +3,17 @@ use anyhow::Result;
 use rayucode_storage as storage;
 use std::path::PathBuf;
 
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|value| !value.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
+
 /// Get path to builds directory
 pub fn builds_dir() -> Result<PathBuf> {
     let dir = resolve_builds_dir(
-        std::env::var_os("RAYU_HOME").map(PathBuf::from),
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        non_empty_env_path("RAYU_HOME"),
+        non_empty_env_path("LOCALAPPDATA"),
         storage::rayu_dir()?,
         cfg!(windows),
     );
@@ -21,11 +27,14 @@ fn resolve_builds_dir(
     default_rayu_dir: PathBuf,
     is_windows: bool,
 ) -> PathBuf {
-    if let Some(rayu_home) = rayu_home {
+    if let Some(rayu_home) = rayu_home.filter(|p| !p.to_string_lossy().trim().is_empty()) {
         return rayu_home.join("builds");
     }
 
-    if is_windows && let Some(local_app_data) = local_app_data {
+    if is_windows
+        && let Some(local_app_data) =
+            local_app_data.filter(|p| !p.to_string_lossy().trim().is_empty())
+    {
         // Keep runtime channel discovery aligned with scripts/install.ps1 and
         // the supported Windows layout under %LOCALAPPDATA%\rayu\builds.
         // Durable user state and logs still live under ~/.rayu.
@@ -276,6 +285,18 @@ mod tests {
             Some(PathBuf::from("/ignored/local-app-data")),
             PathBuf::from("/home/test/.rayu"),
             false,
+        );
+
+        assert_eq!(resolved, PathBuf::from("/home/test/.rayu/builds"));
+    }
+
+    #[test]
+    fn empty_env_overrides_are_ignored_on_windows() {
+        let resolved = resolve_builds_dir(
+            Some(PathBuf::from("   ")),
+            Some(PathBuf::from("")),
+            PathBuf::from("/home/test/.rayu"),
+            true,
         );
 
         assert_eq!(resolved, PathBuf::from("/home/test/.rayu/builds"));

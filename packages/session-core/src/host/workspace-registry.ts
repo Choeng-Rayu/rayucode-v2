@@ -285,16 +285,40 @@ export class WorkspaceRegistry {
     const serialized = `${JSON.stringify(ledger, null, 2)}\n`;
     const nonce = crypto.randomBytes(6).toString("hex");
     const tmpPath = `${this.filePath}.${process.pid}.${nonce}.tmp`;
-    fs.writeFileSync(tmpPath, serialized, { mode: 0o600 });
-    fs.renameSync(tmpPath, this.filePath);
-    if (process.platform !== "win32") {
+    try {
+      fs.writeFileSync(tmpPath, serialized, { mode: 0o600 });
       try {
-        fs.chmodSync(this.filePath, 0o600);
+        fs.renameSync(tmpPath, this.filePath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (
+          process.platform === "win32" &&
+          (code === "EPERM" || code === "EBUSY" || code === "EACCES")
+        ) {
+          // Windows Defender or concurrent readers can transiently block renameSync;
+          // fall back to direct overwrite so ledger saves do not fail or leak .tmp files.
+          fs.writeFileSync(this.filePath, serialized, { mode: 0o600 });
+        } else {
+          throw err;
+        }
+      }
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(this.filePath, 0o600);
+        } catch {
+          // ignore chmod errors
+        }
+      }
+      this.lastWrittenHash = hashContent(serialized);
+    } finally {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
       } catch {
-        // ignore chmod errors
+        // ignore temp cleanup failure
       }
     }
-    this.lastWrittenHash = hashContent(serialized);
   }
 
   private isLockStale(): boolean {
@@ -400,7 +424,14 @@ export class WorkspaceRegistry {
     };
     try {
       this.watcher = fs.watch(path.dirname(this.filePath), (_event, filename) => {
-        if (filename && filename.toString() !== targetName) return;
+        if (filename) {
+          const observed = filename.toString();
+          const matches =
+            process.platform === "win32"
+              ? observed.toLowerCase() === targetName.toLowerCase()
+              : observed === targetName;
+          if (!matches) return;
+        }
         scheduleCheck();
       });
       this.watcher.on("error", () => {

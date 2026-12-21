@@ -262,7 +262,7 @@ pub(super) fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> anyhow::
             crate::logging::debug(&format!("rayu session sync_all failed: {err}"));
         }
         drop(file);
-        std::fs::rename(&tmp_path, path)?;
+        crate::storage::rename_replace_with_retry(&tmp_path, path)?;
         // Re-harden even if the platform did not preserve permissions across rename.
         crate::storage::harden_secret_file_permissions(path);
         Ok(())

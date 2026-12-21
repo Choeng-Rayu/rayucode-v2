@@ -465,6 +465,38 @@ export async function waitForDaemonPidForTest(
  * long makes the SDK feel broken. The registry is scoped to this instance's
  * socket path, so this can never signal the server the user is running.
  */
+function killProcessTreeSync(pid: number, sig: NodeJS.Signals): void {
+  if (process.platform === "win32") {
+    try {
+      execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        timeout: 3000,
+        windowsHide: true,
+      });
+      return;
+    } catch {
+      // Fall back to direct handle termination if taskkill failed or raced.
+    }
+    try {
+      process.kill(pid, sig);
+    } catch {
+      // Already gone.
+    }
+    return;
+  }
+  try {
+    // Negative pid: the daemon leads its own group after setsid(), and its
+    // helper children have to go too or they keep writing into the home.
+    process.kill(-pid, sig);
+  } catch {
+    try {
+      process.kill(pid, sig);
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
 async function stopInstanceDaemon(
   _binary: string,
   rayuHome: string,
@@ -478,37 +510,7 @@ async function stopInstanceDaemon(
   if (pid === undefined) return;
 
   const daemonSocket = path.join(runtimeDir, "rayu.sock");
-  const signal = (sig: NodeJS.Signals) => {
-    if (process.platform === "win32") {
-      try {
-        execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
-          stdio: "ignore",
-          timeout: 3000,
-          windowsHide: true,
-        });
-        return;
-      } catch {
-        // Fall back to direct handle termination if taskkill failed or raced.
-      }
-      try {
-        process.kill(pid, sig);
-      } catch {
-        // Already gone.
-      }
-      return;
-    }
-    try {
-      // Negative pid: the daemon leads its own group after setsid(), and its
-      // helper children have to go too or they keep writing into the home.
-      process.kill(-pid, sig);
-    } catch {
-      try {
-        process.kill(pid, sig);
-      } catch {
-        // Already gone.
-      }
-    }
-  };
+  const signal = (sig: NodeJS.Signals) => killProcessTreeSync(pid, sig);
 
   signal("SIGTERM");
 
@@ -576,9 +578,15 @@ function readLinuxProcArgv(pid: number): string[] | undefined {
 }
 
 function findOrphanedBridgePidsForSocket(socketPath: string): number[] {
-  if (process.platform === "win32") return [];
-  const resolvedTarget = path.resolve(socketPath);
   const found = new Set<number>();
+  if (process.platform === "win32") {
+    const lockPid = readBridgeLockPidSync(socketPath);
+    if (lockPid !== undefined && processExists(lockPid)) {
+      found.add(lockPid);
+    }
+    return Array.from(found);
+  }
+  const resolvedTarget = path.resolve(socketPath);
 
   const matchesSocketArgv = (argv: string[]): boolean => {
     const hasApiBridge = argv.includes("api-bridge");
@@ -955,16 +963,7 @@ export async function launchInstance(options: LaunchOptions = {}): Promise<Launc
         // still be flushing when this process is gone, recreating the very
         // directory being removed below. Skip hard-kill when overnight jobs or
         // an active Telegram remote link exist on a persistent home.
-        try {
-          // Negative pid: the daemon leads a group, so its helpers go with it.
-          process.kill(-pid, "SIGKILL");
-        } catch {
-          try {
-            process.kill(pid, "SIGKILL");
-          } catch {
-            // Already gone.
-          }
-        }
+        killProcessTreeSync(pid, "SIGKILL");
       }
 
       // Remove the home too. Reaping the daemon alone still leaves a temp

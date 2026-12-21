@@ -748,8 +748,35 @@ async fn run_bridge_with_watchdog(
         return Ok(());
     }
     #[cfg(windows)]
-    let mut listener = Listener::bind(&api_socket)
-        .with_context(|| format!("bind API socket {}", api_socket.display()))?;
+    let mut listener = match Listener::bind(&api_socket) {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Another bridge instance may have won the bind race (`first_pipe_instance(true)`
+            // returns ERROR_ACCESS_DENIED / os error 5). Poll briefly to confirm
+            // the live owner is accepting connections, mirroring Unix flock contention.
+            let mut reachable = false;
+            for attempt in 0..5 {
+                if pipe_is_connectable(&api_socket).await {
+                    reachable = true;
+                    break;
+                }
+                if attempt < 4 {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                }
+            }
+            if reachable {
+                eprintln!(
+                    "harness API bridge: another bridge already owns {}; exiting",
+                    api_socket.display()
+                );
+                return Ok(());
+            }
+            return Err(err).with_context(|| format!("bind API socket {}", api_socket.display()));
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("bind API socket {}", api_socket.display()));
+        }
+    };
     #[cfg(windows)]
     let _win_pid_file = WindowsBridgePidFile::create(&api_socket);
     #[cfg(unix)]

@@ -53,6 +53,22 @@ export function runtimeDir(product?: RayuProduct): string {
   return subdir ? path.join(base, subdir) : base;
 }
 
+function windowsTempDir(): string {
+  // Match Rust `std::env::temp_dir()` (Win32 `GetTempPathW`): TMP first, then
+  // TEMP, then USERPROFILE, before falling back to Node's `os.tmpdir()` (which
+  // checks TEMP before TMP and would diverge when TEMP != TMP).
+  const candidate =
+    process.env.TMP?.trim() ||
+    process.env.TEMP?.trim() ||
+    process.env.USERPROFILE?.trim();
+  if (candidate) {
+    return candidate.replace(/[\\/]+$/, (m, offset) =>
+      offset === 2 && /^[A-Za-z]:/.test(candidate) ? "\\" : "",
+    );
+  }
+  return os.tmpdir();
+}
+
 function baseRuntimeDir(): string {
   const xdg = process.env.XDG_RUNTIME_DIR;
   if (xdg) return xdg;
@@ -69,7 +85,8 @@ function baseRuntimeDir(): string {
   if (process.platform === "darwin" && process.env.TMPDIR) {
     return process.env.TMPDIR;
   }
-  return path.join(os.tmpdir(), `rayu-${userDiscriminator()}`);
+  const tmpDir = process.platform === "win32" ? windowsTempDir() : os.tmpdir();
+  return path.join(tmpDir, `rayu-${userDiscriminator()}`);
 }
 
 function userDiscriminator(): string {

@@ -745,7 +745,7 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
 /// destination open, making the atomic rename fail with a sharing or lock
 /// violation even though the destination is replaceable. Retry transient
 /// errors while keeping the previous file visible to concurrent readers.
-pub(crate) fn rename_replace_with_retry(tmp: &Path, target: &Path) -> std::io::Result<()> {
+pub fn rename_replace_with_retry(tmp: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         const ATTEMPTS: u32 = 6;

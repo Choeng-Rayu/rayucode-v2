@@ -2,7 +2,9 @@ use super::*;
 
 impl BridgeState {
     pub(super) fn app_config_dir() -> Option<std::path::PathBuf> {
-        if let Some(home) = std::env::var_os("RAYU_HOME") {
+        if let Some(home) = std::env::var_os("RAYU_HOME")
+            .filter(|value| !value.to_string_lossy().trim().is_empty())
+        {
             return Some(std::path::Path::new(&home).join("config/rayucode"));
         }
         #[cfg(target_os = "macos")]
@@ -11,10 +13,25 @@ impl BridgeState {
                 .join("Library/Application Support/rayucode"),
         );
         #[cfg(target_os = "windows")]
-        return Some(std::path::Path::new(&std::env::var_os("APPDATA")?).join("rayucode"));
+        {
+            if let Some(app_data) = std::env::var_os("APPDATA")
+                .filter(|value| !value.to_string_lossy().trim().is_empty())
+            {
+                return Some(std::path::Path::new(&app_data).join("rayucode"));
+            }
+            return std::env::var_os("USERPROFILE")
+                .filter(|value| !value.to_string_lossy().trim().is_empty())
+                .map(|profile| {
+                    std::path::Path::new(&profile)
+                        .join("AppData")
+                        .join("Roaming")
+                        .join("rayucode")
+                });
+        }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         Some(
             std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.to_string_lossy().trim().is_empty())
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| {
                     std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default())
@@ -49,17 +66,30 @@ impl BridgeState {
                 "path must be a non-empty relative path".into(),
             ));
         }
-        if std::path::Path::new(relative)
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
-            return Err((
-                ErrorCode::InvalidRequest,
-                "path may not contain `..`".into(),
-            ));
+        // Rebuild the relative path component-by-component so forward slashes
+        // become native separators before joining onto a canonicalized Windows
+        // `\\?\` verbatim root (where Win32 disables `/` -> `\` translation).
+        let mut normalized_relative = std::path::PathBuf::new();
+        for part in std::path::Path::new(relative).components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    return Err((
+                        ErrorCode::InvalidRequest,
+                        "path may not contain `..`".into(),
+                    ));
+                }
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    return Err((
+                        ErrorCode::InvalidRequest,
+                        "path must be a non-empty relative path".into(),
+                    ));
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(segment) => normalized_relative.push(segment),
+            }
         }
         let root = Self::session_root(session_id)?;
-        let candidate = root.join(relative);
+        let candidate = root.join(&normalized_relative);
         if candidate.exists() {
             let canonical = std::fs::canonicalize(&candidate)
                 .map_err(|error| (ErrorCode::InvalidRequest, error.to_string()))?;

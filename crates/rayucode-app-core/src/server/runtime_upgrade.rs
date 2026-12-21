@@ -3,8 +3,8 @@ use crate::protocol::ServerEvent;
 use crate::runtime_activity::ActivityGate;
 use anyhow::{Context, Result, bail, ensure};
 use rayucode_build_support::{
-    VerifiedUpgradeCandidate, apply_verified_candidate_runtime_env, parse_strict_semver,
-    reverify_managed_upgrade_candidate, strip_runtime_identity_env,
+    VerifiedUpgradeCandidate, apply_verified_candidate_runtime_env, configure_no_window,
+    parse_strict_semver, reverify_managed_upgrade_candidate, strip_runtime_identity_env,
     verify_managed_upgrade_candidate,
 };
 use std::path::Path;
@@ -28,6 +28,7 @@ fn strict_version(value: &str) -> Result<(u64, u64, u64)> {
 async fn probe_version(path: &Path) -> Result<String> {
     let mut command = std::process::Command::new(path);
     strip_runtime_identity_env(&mut command);
+    configure_no_window(&mut command);
     command
         .args(["--no-update", "version", "--json"])
         .stdin(Stdio::null())
@@ -287,10 +288,13 @@ fn build_upgrade_serve_command(
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Do NOT combine `DETACHED_PROCESS` with `CREATE_NO_WINDOW`:
+        // Windows ignores `CREATE_NO_WINDOW` when `DETACHED_PROCESS` is set,
+        // leaving the daemon with no console so console-subsystem grandchildren
+        // allocate visible console windows.
         super::reload::configure_windows_reload_handoff(&mut command, request_id);
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     apply_verified_candidate_runtime_env(&mut command, verified);
     command

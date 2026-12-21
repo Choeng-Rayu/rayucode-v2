@@ -1806,7 +1806,9 @@ async fn spawn_server_with_lifetime(
         cmd.arg("--model").arg(model);
     }
     cmd.args(serve_subcommand_args(lifetime, std::process::id()));
-    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
     #[cfg(unix)]
     {
@@ -1824,7 +1826,36 @@ async fn spawn_server_with_lifetime(
     {
         use std::io::Read;
 
-        let mut child = crate::platform::spawn_without_new_console_window(&mut cmd)?;
+        // Detach the long-lived daemon into its own hidden console and process
+        // group (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) even when
+        // launched from an interactive CLI console. Sharing the CLI console
+        // lets Ctrl+C or closing the terminal tab kill the shared daemon and
+        // leaks console handles.
+        let mut child = crate::platform::spawn_detached_without_console_window(&mut cmd)?;
+        // Continuously drain child stderr on a background thread so:
+        // 1. >4 KiB of startup diagnostics never deadlocks the child before bind.
+        // 2. Returning Ok(()) does not close the pipe read end while `rayu serve`
+        //    is running (which would cause `eprintln!` in the daemon to panic
+        //    with ERROR_BROKEN_PIPE).
+        let captured_stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stderr_drain_handle = child.stderr.take().map(|mut pipe| {
+            let captured = std::sync::Arc::clone(&captured_stderr);
+            std::thread::spawn(move || {
+                const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut guard) = captured.lock()
+                        && guard.len() < MAX_CAPTURE_BYTES
+                    {
+                        let remaining = MAX_CAPTURE_BYTES - guard.len();
+                        guard.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+            })
+        });
         let start = std::time::Instant::now();
         // Windows server bootstrap can legitimately take tens of seconds on
         // slow hosts (auth preflights + provider init were observed at 15-60s
@@ -1840,10 +1871,14 @@ async fn spawn_server_with_lifetime(
             }
 
             if let Some(status) = child.try_wait()? {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
+                if let Some(handle) = stderr_drain_handle {
+                    let _ = handle.join();
                 }
+                let stderr_bytes = captured_stderr
+                    .lock()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default();
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
                 let detail = stderr.trim();
                 if detail.is_empty() {
                     anyhow::bail!("Server exited before becoming ready (status: {})", status);

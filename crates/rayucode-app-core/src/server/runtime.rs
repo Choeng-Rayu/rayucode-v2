@@ -214,6 +214,7 @@ impl ServerRuntime {
                     }
                     Err(e) => {
                         crate::logging::error(&format!("Main accept error: {}", e));
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
             }
@@ -251,6 +252,7 @@ impl ServerRuntime {
                     }
                     Err(e) => {
                         crate::logging::error(&format!("Debug accept error: {}", e));
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
             }

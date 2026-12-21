@@ -229,7 +229,16 @@ pub fn install_binary_at_version(source: &std::path::Path, version: &str) -> Res
     let dest = dest_dir.join(binary_name());
 
     // Remove existing file first to avoid ETXTBSY when replacing a running binary.
+    // On Windows a running executable cannot be deleted, so fall back to the
+    // shared rename-aside swap helper in `platform_support`.
     if dest.exists() {
+        #[cfg(windows)]
+        if std::fs::remove_file(&dest).is_err() {
+            let temp = dest_dir.join(format!(".{}-install-{}", binary_stem(), std::process::id()));
+            crate::platform_support::atomic_symlink_swap(source, &dest, &temp)?;
+            return Ok(dest);
+        }
+        #[cfg(not(windows))]
         std::fs::remove_file(&dest)?;
     }
 
@@ -267,8 +276,23 @@ pub fn write_current_dev_binary_source_metadata(
     write_dev_binary_source_metadata(&binary, source)
 }
 
+/// Prevent short-lived Windows probe subprocesses from flashing a console window
+/// when spawned from a GUI host or a detached daemon.
+pub fn configure_no_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
 fn read_binary_version_report(binary: &Path) -> Result<BinaryVersionReport> {
-    let output = Command::new(binary)
+    let mut command = Command::new(binary);
+    configure_no_window(&mut command);
+    let output = command
         .args(["version", "--json"])
         .env("RAYU_NON_INTERACTIVE", "1")
         .output()?;

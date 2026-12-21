@@ -4486,10 +4486,7 @@ impl BridgeState {
         {
             return None;
         }
-        let home = match std::env::var_os("RAYU_HOME") {
-            Some(home) => std::path::PathBuf::from(home),
-            None => std::path::Path::new(&std::env::var_os("HOME")?).join(".rayu"),
-        };
+        let home = Self::rayu_home()?;
         Some(home.join("sessions").join(format!("{session_id}.json")))
     }
 
