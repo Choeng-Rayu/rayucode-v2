@@ -584,6 +584,51 @@ fn reload_wait_status_message_uses_waiting_language() {
 }
 
 #[test]
+fn set_disconnect_status_message_reports_whether_content_changed() {
+    let mut app = create_test_app();
+    let mut state = RemoteRunState::default();
+
+    assert!(
+        reconnect::set_disconnect_status_message(
+            &mut app,
+            &mut state,
+            "⚡ Server reload in progress - waiting for handoff (0s)".to_string(),
+        ),
+        "first status message must trigger a redraw"
+    );
+    assert!(
+        !reconnect::set_disconnect_status_message(
+            &mut app,
+            &mut state,
+            "⚡ Server reload in progress - waiting for handoff (0s)".to_string(),
+        ),
+        "identical status message during 100ms Windows poll must not trigger a redraw"
+    );
+    assert!(
+        reconnect::set_disconnect_status_message(
+            &mut app,
+            &mut state,
+            "⚡ Server reload in progress - waiting for handoff (1s)".to_string(),
+        ),
+        "updated elapsed text must trigger a redraw"
+    );
+}
+
+#[tokio::test]
+async fn disconnected_redraw_interval_defers_first_tick() {
+    let state = RemoteRunState::default();
+    let mut interval = reconnect::disconnected_redraw_interval(false, &state);
+    // Must not fire immediately at t=0ms (which doubled redraws on Windows's
+    // 100ms reload handoff polling loop).
+    let immediate =
+        tokio::time::timeout(std::time::Duration::from_millis(20), interval.tick()).await;
+    assert!(
+        immediate.is_err(),
+        "first disconnected redraw tick must be deferred by the full period"
+    );
+}
+
+#[test]
 fn submit_prepared_remote_input_defers_until_history_loads() {
     // Regression for the intermittent "first prompt vanishes / weird render"
     // bug: when a manual submit lands before the bootstrap History payload is

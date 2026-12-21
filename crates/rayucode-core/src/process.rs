@@ -119,6 +119,67 @@ pub fn is_process_running(pid: u32) -> bool {
     process_info(pid).liveness == ProcessLiveness::Running
 }
 
+/// Query the live on-disk image path of a Windows process handle via
+/// `QueryFullProcessImageNameW`.
+///
+/// Unlike `std::env::current_exe()` (`GetModuleFileNameW`), which caches the
+/// launch path, `QueryFullProcessImageNameW` reflects NTFS renames of a running
+/// executable (such as `atomic_symlink_swap` renaming `builds/shared-server/rayu.exe`
+/// aside to `.rayu-launcher-old-*.exe` during a Windows update).
+pub fn current_process_image_path() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let handle = unsafe { GetCurrentProcess() };
+    query_process_image_path(handle)
+}
+
+/// Query the live on-disk image path for `pid`.
+pub fn process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let path = query_process_image_path(handle);
+    unsafe {
+        CloseHandle(handle);
+    }
+    path
+}
+
+fn query_process_image_path(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+
+    let mut capacity = 1024usize;
+    loop {
+        let mut buf = vec![0u16; capacity];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+        if ok != 0 {
+            return Some(std::path::PathBuf::from(OsString::from_wide(
+                &buf[..len as usize],
+            )));
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            && capacity < 32_768
+        {
+            capacity *= 2;
+            continue;
+        }
+        return None;
+    }
+}
+
 fn classify_windows_open_error(code: Option<i32>) -> ProcessLiveness {
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
 
@@ -216,5 +277,68 @@ mod tests {
         // remains queryable while its exit code equals `STILL_ACTIVE`.
         assert_eq!(process_info(pid).liveness, ProcessLiveness::Exited);
         assert!(!is_process_running(pid));
+    }
+
+    #[test]
+    fn current_process_image_path_matches_current_exe() {
+        let queried = current_process_image_path().expect("current process image path");
+        let expected = std::env::current_exe().expect("current_exe");
+        assert_eq!(
+            std::fs::canonicalize(&queried).expect("canonical queried"),
+            std::fs::canonicalize(&expected).expect("canonical expected")
+        );
+    }
+
+    #[test]
+    fn process_image_path_tracks_renamed_running_executable() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rayu-core-img-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let orig = dir.join("rayu-probe.exe");
+        let renamed = dir.join(".rayu-launcher-old-probe.exe");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let ping_exe = std::path::PathBuf::from(system_root)
+            .join("System32")
+            .join("PING.EXE");
+        std::fs::copy(&ping_exe, &orig).expect("copy probe executable");
+
+        let mut child = Command::new(&orig)
+            .args(["-n", "6", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn probe executable");
+        let pid = child.id();
+
+        let before = process_image_path(pid).expect("image path before rename");
+        assert_eq!(
+            std::fs::canonicalize(&before).expect("canonical before"),
+            std::fs::canonicalize(&orig).expect("canonical orig")
+        );
+
+        std::fs::rename(&orig, &renamed).expect("rename running executable aside");
+
+        let after = process_image_path(pid).expect("image path after rename");
+        assert_eq!(
+            std::fs::canonicalize(&after).expect("canonical after"),
+            std::fs::canonicalize(&renamed).expect("canonical renamed"),
+            "QueryFullProcessImageNameW must reflect rename-aside so server_has_newer_binary detects Windows channel updates"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

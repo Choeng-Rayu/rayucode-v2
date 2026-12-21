@@ -1,5 +1,6 @@
+use super::super::run_shell::{StatusSpinnerRenderer, redraw_timer, wait_for_deadline};
 use super::{
-    App, DisplayMessage, ProcessingStatus, handle_terminal_event_while_disconnected,
+    App, DisplayMessage, ProcessingStatus, apply_disconnected_terminal_event,
     process_remote_followups,
 };
 use crate::tool::selfdev::ReloadContext;
@@ -10,7 +11,6 @@ use anyhow::Result;
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use std::time::{Duration, Instant};
-use tokio::time::MissedTickBehavior;
 
 const RELOAD_MARKER_MAX_AGE: Duration = Duration::from_secs(30);
 
@@ -23,6 +23,7 @@ pub(in crate::tui::app) struct RemoteRunState {
     pub last_disconnect_reason: Option<String>,
     pub server_reload_in_progress: bool,
     pub reload_recovery_attempted: bool,
+    pub reload_wait_notice_drawn: bool,
     pub last_reload_pid: Option<u32>,
     /// When this client last tried to start a replacement for a server that
     /// vanished outside a reload. Throttles respawns (issue #1887).
@@ -40,6 +41,7 @@ impl RemoteRunState {
         self.disconnect_start = None;
         self.last_disconnect_reason = None;
         self.reload_recovery_attempted = false;
+        self.reload_wait_notice_drawn = false;
         self.last_reload_pid = None;
     }
 }
@@ -214,20 +216,40 @@ pub(super) fn reload_wait_status_message(
     )
 }
 
-fn set_disconnect_status_message(app: &mut App, state: &mut RemoteRunState, content: String) {
-    if let Some(idx) = state.disconnect_msg_idx {
+pub(super) fn set_disconnect_status_message(
+    app: &mut App,
+    state: &mut RemoteRunState,
+    content: String,
+) -> bool {
+    if let Some(idx) = state.disconnect_msg_idx
+        && idx < app.display_messages.len()
+    {
+        let before = app.display_messages_version;
         let _ = app.replace_display_message_content(idx, content);
-    } else {
-        app.push_display_message(DisplayMessage {
-            role: "system".to_string(),
-            content,
-            tool_calls: Vec::new(),
-            duration_secs: None,
-            title: None,
-            tool_data: None,
-        });
-        state.disconnect_msg_idx = Some(app.display_messages.len() - 1);
+        return app.display_messages_version != before;
     }
+    app.push_display_message(DisplayMessage {
+        role: "system".to_string(),
+        content,
+        tool_calls: Vec::new(),
+        duration_secs: None,
+        title: None,
+        tool_data: None,
+    });
+    state.disconnect_msg_idx = Some(app.display_messages.len() - 1);
+    true
+}
+
+fn handle_disconnected_event(
+    app: &mut App,
+    terminal: &mut DefaultTerminal,
+    renderer: &mut StatusSpinnerRenderer,
+    event: Option<std::result::Result<crossterm::event::Event, std::io::Error>>,
+) -> Result<bool> {
+    if apply_disconnected_terminal_event(app, event)? {
+        renderer.draw_full(app, terminal)?;
+    }
+    Ok(app.should_quit)
 }
 
 pub(in crate::tui::app) fn disconnected_redraw_period(
@@ -243,7 +265,7 @@ pub(in crate::tui::app) fn disconnected_redraw_period(
     }
 }
 
-fn disconnected_redraw_interval(
+pub(super) fn disconnected_redraw_interval(
     initial_connect: bool,
     state: &RemoteRunState,
 ) -> tokio::time::Interval {
@@ -251,9 +273,11 @@ fn disconnected_redraw_interval(
         initial_connect,
         state.disconnect_start.map(|start| start.elapsed()),
     );
-    let mut interval = tokio::time::interval(period);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    interval
+    // Defer the first tick by `period` (via `redraw_timer`) rather than firing
+    // immediately at t=0ms. On Windows, `wait_for_reload_handoff_event` polls
+    // every 100ms; an immediate first tick caused a second full-screen redraw on
+    // every 100ms retry iteration.
+    redraw_timer(period)
 }
 
 pub(in crate::tui::app) fn reload_handoff_active(state: &RemoteRunState) -> bool {
@@ -280,6 +304,7 @@ pub(in crate::tui::app) fn should_use_same_session_fast_path(
 async fn wait_for_reload_handoff_before_reconnect(
     app: &mut App,
     terminal: &mut DefaultTerminal,
+    renderer: &mut StatusSpinnerRenderer,
     event_stream: &mut EventStream,
     state: &mut RemoteRunState,
 ) -> Result<Option<ConnectOutcome>> {
@@ -305,8 +330,21 @@ async fn wait_for_reload_handoff_before_reconnect(
         .last_disconnect_reason
         .as_deref()
         .unwrap_or("server reload in progress");
-    set_disconnect_status_message(app, state, reload_wait_status_message(app, state, detail));
-    terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
+    let message_changed =
+        set_disconnect_status_message(app, state, reload_wait_status_message(app, state, detail));
+    // On non-Linux platforms (including Windows), `wait_for_reload_handoff_event`
+    // wakes every 100ms to re-inspect reload state. Only repaint when the
+    // displayed status actually changed, a full repaint/redraw was requested, or
+    // we haven't painted the waiting banner yet — and always through
+    // `StatusSpinnerRenderer::draw_full` so frames stay synchronized.
+    if message_changed
+        || !state.reload_wait_notice_drawn
+        || app.force_full_redraw
+        || app.force_full_repaint
+    {
+        renderer.draw_full(app, terminal)?;
+        state.reload_wait_notice_drawn = true;
+    }
 
     let socket_path = crate::server::socket_path();
     match crate::server::inspect_reload_wait_status(
@@ -317,6 +355,7 @@ async fn wait_for_reload_handoff_before_reconnect(
     .await
     {
         crate::server::ReloadWaitStatus::Ready => {
+            state.reload_wait_notice_drawn = false;
             crate::logging::info(&format!(
                 "Reconnect reload handoff: ready before next connect attempt (state={})",
                 crate::server::reload_state_summary(RELOAD_MARKER_MAX_AGE)
@@ -333,7 +372,7 @@ async fn wait_for_reload_handoff_before_reconnect(
                 "reload failed before the replacement server became ready; starting replacement server"
                     .to_string()
             });
-            if recover_reloading_server(app, terminal, state, &detail).await? {
+            if recover_reloading_server(app, terminal, renderer, state, &detail).await? {
                 Ok(Some(ConnectOutcome::Retry))
             } else {
                 Ok(None)
@@ -347,6 +386,7 @@ async fn wait_for_reload_handoff_before_reconnect(
             if recover_reloading_server(
                 app,
                 terminal,
+                renderer,
                 state,
                 "reload ended without a ready replacement server; starting replacement server",
             )
@@ -368,13 +408,21 @@ async fn wait_for_reload_handoff_before_reconnect(
             tokio::pin!(wait);
             let mut redraw = disconnected_redraw_interval(false, state);
             loop {
+                let resize_redraw_at = app
+                    .pending_resize_redraw_deadline()
+                    .map(tokio::time::Instant::from_std);
                 tokio::select! {
                     _ = &mut wait => break,
                     _ = redraw.tick() => {
-                        terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
+                        renderer.draw_full(app, terminal)?;
+                    }
+                    _ = wait_for_deadline(resize_redraw_at) => {
+                        if app.flush_pending_resize_redraw() {
+                            renderer.draw_full(app, terminal)?;
+                        }
                     }
                     event = event_stream.next() => {
-                        if handle_terminal_event_while_disconnected(app, terminal, event)? {
+                        if handle_disconnected_event(app, terminal, renderer, event)? {
                             return Ok(Some(ConnectOutcome::Quit));
                         }
                     }
@@ -388,6 +436,7 @@ async fn wait_for_reload_handoff_before_reconnect(
 async fn recover_reloading_server(
     app: &mut App,
     terminal: &mut DefaultTerminal,
+    renderer: &mut StatusSpinnerRenderer,
     state: &mut RemoteRunState,
     detail: &str,
 ) -> Result<bool> {
@@ -402,13 +451,8 @@ async fn recover_reloading_server(
     state.last_disconnect_reason = Some(detail.to_string());
 
     let content = reconnect_status_message(app, state, detail);
-    if let Some(idx) = state.disconnect_msg_idx {
-        let _ = app.replace_display_message_content(idx, content);
-    } else {
-        app.push_display_message(DisplayMessage::system(content));
-        state.disconnect_msg_idx = Some(app.display_messages.len() - 1);
-    }
-    terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
+    set_disconnect_status_message(app, state, content);
+    renderer.draw_full(app, terminal)?;
 
     crate::logging::warn(&format!(
         "Reload reconnect failed definitively ({}); spawning a replacement shared server",
@@ -418,8 +462,10 @@ async fn recover_reloading_server(
     match crate::server_spawn::spawn_default_server().await {
         Ok(()) => {
             state.initial_server_start = true;
+            state.reload_wait_notice_drawn = false;
             state.last_disconnect_reason =
                 Some("replacement server started; reconnecting".to_string());
+            app.request_full_redraw();
             crate::logging::info("Replacement shared server started after stalled reload");
             Ok(true)
         }
@@ -446,6 +492,7 @@ async fn recover_reloading_server(
 async fn respawn_dead_server(
     app: &mut App,
     terminal: &mut DefaultTerminal,
+    renderer: &mut StatusSpinnerRenderer,
     state: &mut RemoteRunState,
 ) -> Result<bool> {
     if !should_respawn_dead_server(state, crate::tui::is_ssh_remote(), Instant::now())
@@ -458,7 +505,7 @@ async fn respawn_dead_server(
 
     let detail = "server is not running; starting a replacement server";
     set_disconnect_status_message(app, state, reconnect_status_message(app, state, detail));
-    terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
+    renderer.draw_full(app, terminal)?;
     crate::logging::warn(&format!(
         "Reconnect: no live server after {} attempts; spawning a replacement shared server",
         state.reconnect_attempts
@@ -474,6 +521,7 @@ async fn respawn_dead_server(
             state.initial_server_start = true;
             state.last_disconnect_reason =
                 Some("replacement server started; reconnecting".to_string());
+            app.request_full_redraw();
             crate::logging::info("Replacement shared server started after server loss");
             Ok(true)
         }
@@ -491,13 +539,15 @@ async fn respawn_dead_server(
 pub(in crate::tui::app) async fn connect_with_retry(
     app: &mut App,
     terminal: &mut DefaultTerminal,
+    renderer: &mut StatusSpinnerRenderer,
     event_stream: &mut EventStream,
     state: &mut RemoteRunState,
     session_to_resume: Option<&str>,
     remote_working_dir: Option<&str>,
 ) -> Result<ConnectOutcome> {
     if let Some(outcome) =
-        wait_for_reload_handoff_before_reconnect(app, terminal, event_stream, state).await?
+        wait_for_reload_handoff_before_reconnect(app, terminal, renderer, event_stream, state)
+            .await?
     {
         return Ok(outcome);
     }
@@ -531,13 +581,21 @@ pub(in crate::tui::app) async fn connect_with_retry(
     let mut redraw = disconnected_redraw_interval(state.reconnect_attempts == 0, state);
 
     match loop {
+        let resize_redraw_at = app
+            .pending_resize_redraw_deadline()
+            .map(tokio::time::Instant::from_std);
         tokio::select! {
             result = &mut connect => break result,
             _ = redraw.tick() => {
-                terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
+                renderer.draw_full(app, terminal)?;
+            }
+            _ = wait_for_deadline(resize_redraw_at) => {
+                if app.flush_pending_resize_redraw() {
+                    renderer.draw_full(app, terminal)?;
+                }
             }
             event = event_stream.next() => {
-                if handle_terminal_event_while_disconnected(app, terminal, event)? {
+                if handle_disconnected_event(app, terminal, renderer, event)? {
                     return Ok(ConnectOutcome::Quit);
                 }
             }
@@ -603,7 +661,7 @@ pub(in crate::tui::app) async fn connect_with_retry(
             };
 
             set_disconnect_status_message(app, state, msg_content);
-            terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
+            renderer.draw_full(app, terminal)?;
 
             if reload_handoff_active(state) {
                 let socket_path = crate::server::socket_path();
@@ -615,6 +673,7 @@ pub(in crate::tui::app) async fn connect_with_retry(
                 .await
                 {
                     crate::server::ReloadWaitStatus::Ready => {
+                        state.reload_wait_notice_drawn = false;
                         crate::logging::info(&format!(
                             "Reconnect reload handoff: ready immediately (state={})",
                             crate::server::reload_state_summary(RELOAD_MARKER_MAX_AGE)
@@ -631,7 +690,8 @@ pub(in crate::tui::app) async fn connect_with_retry(
                             "reload failed before the replacement server became ready; starting replacement server"
                                 .to_string()
                         });
-                        if recover_reloading_server(app, terminal, state, &detail).await? {
+                        if recover_reloading_server(app, terminal, renderer, state, &detail).await?
+                        {
                             return Ok(ConnectOutcome::Retry);
                         }
                     }
@@ -643,6 +703,7 @@ pub(in crate::tui::app) async fn connect_with_retry(
                         if recover_reloading_server(
                             app,
                             terminal,
+                            renderer,
                             state,
                             "reload ended without a ready replacement server; starting replacement server",
                         )
@@ -662,15 +723,24 @@ pub(in crate::tui::app) async fn connect_with_retry(
                         tokio::pin!(wait);
                         let mut redraw = disconnected_redraw_interval(false, state);
                         loop {
+                            let resize_redraw_at = app
+                                .pending_resize_redraw_deadline()
+                                .map(tokio::time::Instant::from_std);
                             tokio::select! {
                                 _ = &mut wait => break,
                                 _ = redraw.tick() => {
-                                    terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
+                                    renderer.draw_full(app, terminal)?;
+                                }
+                                _ = wait_for_deadline(resize_redraw_at) => {
+                                    if app.flush_pending_resize_redraw() {
+                                        renderer.draw_full(app, terminal)?;
+                                    }
                                 }
                                 event = event_stream.next() => {
-                                    if handle_terminal_event_while_disconnected(
+                                    if handle_disconnected_event(
                                         app,
                                         terminal,
+                                        renderer,
                                         event,
                                     )? {
                                         return Ok(ConnectOutcome::Quit);
@@ -681,7 +751,7 @@ pub(in crate::tui::app) async fn connect_with_retry(
                         return Ok(ConnectOutcome::Retry);
                     }
                 }
-            } else if respawn_dead_server(app, terminal, state).await? {
+            } else if respawn_dead_server(app, terminal, renderer, state).await? {
                 return Ok(ConnectOutcome::Retry);
             }
 
@@ -700,15 +770,24 @@ pub(in crate::tui::app) async fn connect_with_retry(
             let mut redraw = disconnected_redraw_interval(false, state);
             let queued_before_wait = app.queued_messages.len();
             loop {
+                let resize_redraw_at = app
+                    .pending_resize_redraw_deadline()
+                    .map(tokio::time::Instant::from_std);
                 tokio::select! {
                     _ = &mut sleep => break,
                     _ = redraw.tick() => {
-                        terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
+                        renderer.draw_full(app, terminal)?;
+                    }
+                    _ = wait_for_deadline(resize_redraw_at) => {
+                        if app.flush_pending_resize_redraw() {
+                            renderer.draw_full(app, terminal)?;
+                        }
                     }
                     event = event_stream.next() => {
-                        if handle_terminal_event_while_disconnected(
+                        if handle_disconnected_event(
                             app,
                             terminal,
+                            renderer,
                             event,
                         )? {
                             return Ok(ConnectOutcome::Quit);
@@ -731,6 +810,21 @@ pub(super) fn submitted_during_backoff(before: usize, after: usize) -> bool {
     after > before
 }
 
+pub(in crate::tui::app) async fn handle_post_connect_with_renderer(
+    app: &mut App,
+    terminal: &mut DefaultTerminal,
+    renderer: &mut StatusSpinnerRenderer,
+    remote: &mut RemoteConnection,
+    state: &mut RemoteRunState,
+    session_to_resume: Option<&str>,
+) -> Result<PostConnectOutcome> {
+    handle_post_connect_inner(app, remote, state, session_to_resume, |app| {
+        renderer.draw_full(app, terminal)
+    })
+    .await
+}
+
+#[cfg(test)]
 pub(in crate::tui::app) async fn handle_post_connect<B: ratatui::backend::Backend>(
     app: &mut App,
     terminal: &mut ratatui::Terminal<B>,
@@ -738,6 +832,25 @@ pub(in crate::tui::app) async fn handle_post_connect<B: ratatui::backend::Backen
     state: &mut RemoteRunState,
     session_to_resume: Option<&str>,
 ) -> Result<PostConnectOutcome> {
+    handle_post_connect_inner(app, remote, state, session_to_resume, |app| {
+        terminal
+            .draw(|frame| crate::tui::ui::draw(frame, app))
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        Ok(())
+    })
+    .await
+}
+
+async fn handle_post_connect_inner<F>(
+    app: &mut App,
+    remote: &mut RemoteConnection,
+    state: &mut RemoteRunState,
+    session_to_resume: Option<&str>,
+    draw_reload_notice: F,
+) -> Result<PostConnectOutcome>
+where
+    F: FnOnce(&mut App) -> Result<()>,
+{
     crate::logging::info(&format!(
         "Reload check: session_to_resume={:?}, remote_session_id={:?}, reconnect_attempts={}",
         session_to_resume, app.remote_session_id, state.reconnect_attempts
@@ -768,9 +881,7 @@ pub(in crate::tui::app) async fn handle_post_connect<B: ratatui::backend::Backen
             app.push_display_message(DisplayMessage::system(
                 "Server reloaded. Reloading client binary...".to_string(),
             ));
-            terminal
-                .draw(|frame| crate::tui::ui::draw(frame, app))
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            draw_reload_notice(app)?;
             // Resolve the real session id (see `reload_handoff_session_id`):
             // prefer the live id, then a deferred-history id, then the launch
             // resume target, and only fabricate as a last resort. Fabricating

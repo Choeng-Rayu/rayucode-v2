@@ -85,6 +85,16 @@ fn install_panic_hook_with(restore: fn()) {
     }));
 }
 
+/// Install the terminal-restoring panic hook once per process.
+///
+/// Called by both [`init_terminal`] and the CLI exec-resume terminal path so
+/// reloaded TUI processes also restore the terminal on fatal panics while
+/// staying quiet for panics absorbed by [`catch_recoverable_panic`].
+pub fn install_terminal_panic_hook() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| install_panic_hook_with(restore_terminal_quietly));
+}
+
 /// Enter raw mode and the alternate screen, like `ratatui::init`.
 ///
 /// Always use this instead of `ratatui::init`, whose panic hook restores the
@@ -97,8 +107,7 @@ fn install_panic_hook_with(restore: fn()) {
 pub fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
     use ratatui::crossterm::{execute, terminal};
 
-    static HOOK: std::sync::Once = std::sync::Once::new();
-    HOOK.call_once(|| install_panic_hook_with(restore_terminal_quietly));
+    install_terminal_panic_hook();
 
     init_terminal_with(
         terminal::is_raw_mode_enabled,

@@ -39,15 +39,26 @@ const MAX_DISCOVERY_DETAIL_LINES: usize = 2;
 const MAX_DISCOVERY_SETUP_LINES: usize = 3;
 const TELEGRAM_PAIRING_TITLE: &str = "Telegram pairing";
 
+fn prefer_width_stable_system_glyphs_for(
+    is_windows: bool,
+    term_program: Option<&str>,
+    term: Option<&str>,
+) -> bool {
+    // Both Kitty and Windows console hosts (ConPTY / ConHost / Windows
+    // Terminal) can disagree with `unicode-width` on ambiguous emoji glyphs
+    // like `⚡`, `⏳`, and `⏰`, leaving ghost cells on diff repaints when
+    // reload/reconnect notices update in place.
+    is_windows
+        || term_program.is_some_and(|value| value.eq_ignore_ascii_case("kitty"))
+        || term.is_some_and(|value| value.to_ascii_lowercase().contains("kitty"))
+}
+
 fn prefer_width_stable_system_glyphs() -> bool {
-    std::env::var("TERM_PROGRAM")
-        .ok()
-        .map(|value| value.eq_ignore_ascii_case("kitty"))
-        .unwrap_or(false)
-        || std::env::var("TERM")
-            .ok()
-            .map(|value| value.to_ascii_lowercase().contains("kitty"))
-            .unwrap_or(false)
+    prefer_width_stable_system_glyphs_for(
+        cfg!(windows),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+    )
 }
 
 fn width_stable_system_title<'a>(normal: &'a str, stable: &'a str) -> &'a str {

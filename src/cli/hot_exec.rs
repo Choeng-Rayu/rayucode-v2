@@ -324,9 +324,12 @@ pub(super) fn check_for_updates_in(
 fn source_update_git(repo_dir: &std::path::Path, args: &[&str]) -> Result<String> {
     use anyhow::Context;
 
-    let output = ProcessCommand::new("git")
-        .args(args)
+    let mut cmd = ProcessCommand::new("git");
+    cmd.args(args)
         .current_dir(repo_dir)
+        .stdin(std::process::Stdio::null());
+    crate::platform::apply_no_console_window(&mut cmd);
+    let output = cmd
         .output()
         .with_context(|| format!("Could not run git {}", args.join(" ")))?;
     if !output.status.success() {
@@ -344,11 +347,12 @@ fn source_update_git(repo_dir: &std::path::Path, args: &[&str]) -> Result<String
 /// `None` when the repo or upstream cannot be inspected.
 pub fn local_commits_ahead_of_upstream() -> Option<bool> {
     let repo_dir = get_repo_dir()?;
-    let ahead = ProcessCommand::new("git")
-        .args(["rev-list", "--count", "@{u}..HEAD"])
+    let mut cmd = ProcessCommand::new("git");
+    cmd.args(["rev-list", "--count", "@{u}..HEAD"])
         .current_dir(&repo_dir)
-        .output()
-        .ok()?;
+        .stdin(std::process::Stdio::null());
+    crate::platform::apply_no_console_window(&mut cmd);
+    let ahead = cmd.output().ok()?;
     if !ahead.status.success() {
         return None;
     }
@@ -368,10 +372,13 @@ pub fn run_auto_update() -> Result<()> {
     update::run_git_pull_ff_only(&repo_dir, true)?;
 
     crate::logging::info("Building updated source version...");
-    let build_output = ProcessCommand::new("cargo")
+    let mut build_cmd = ProcessCommand::new("cargo");
+    build_cmd
         .args(["build", "--release"])
         .current_dir(&repo_dir)
-        .output()?;
+        .stdin(std::process::Stdio::null());
+    crate::platform::apply_no_console_window(&mut build_cmd);
+    let build_output = build_cmd.output()?;
 
     if !build_output.status.success() {
         let stderr = String::from_utf8_lossy(&build_output.stderr);
@@ -389,21 +396,62 @@ pub fn run_auto_update() -> Result<()> {
         crate::logging::warn(&format!("auto-update install failed: {}", e));
     }
 
-    let hash = ProcessCommand::new("git")
+    let mut hash_cmd = ProcessCommand::new("git");
+    hash_cmd
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(&repo_dir)
-        .output()?;
+        .stdin(std::process::Stdio::null());
+    crate::platform::apply_no_console_window(&mut hash_cmd);
+    let hash = hash_cmd.output()?;
     let hash = String::from_utf8_lossy(&hash.stdout);
     let version = format!("main-{}", hash.trim());
     Bus::global().publish(BusEvent::UpdateStatus(UpdateStatus::Installed {
         version: version.clone(),
     }));
 
-    // With a live TUI session, let the app reload gracefully (input line
-    // saved, current turn finished, session resumed) instead of exec-ing over
-    // the running interface, which visibly resets the screen.
+    hand_off_background_auto_update(version, None)
+}
+
+/// Hand off a completed background auto-update without corrupting a live
+/// interactive terminal.
+///
+/// When an interactive TUI session is active (or finishes attaching shortly
+/// after startup on Windows), publish `SessionUpdateStatus::ReadyToReload` so
+/// the main TUI event loop saves input, finishes the current turn, tears down
+/// the TUI, and reloads cleanly on the main thread.
+///
+/// On Windows, never call `replace_process` from a background thread: there is
+/// no in-place `exec()`, so spawning a replacement while the main thread still
+/// owns the console would run two interactive CLIs simultaneously (or exit the
+/// parent and wake PowerShell prematurely). If no session attaches, the update
+/// is already installed on disk and takes effect on the next launch.
+#[cfg(windows)]
+fn wait_for_background_update_session() -> Option<String> {
     if let Some(session_id) = crate::get_current_session() {
-        use crate::bus::{ClientMaintenanceAction, SessionUpdateStatus};
+        return Some(session_id);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(session_id) = crate::get_current_session() {
+            return Some(session_id);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn wait_for_background_update_session() -> Option<String> {
+    crate::get_current_session()
+}
+
+pub(crate) fn hand_off_background_auto_update(
+    version: String,
+    fallback_exe: Option<std::path::PathBuf>,
+) -> Result<()> {
+    use crate::bus::{Bus, BusEvent, ClientMaintenanceAction, SessionUpdateStatus};
+
+    if let Some(session_id) = wait_for_background_update_session() {
         crate::logging::info(&format!(
             "Updated to {}. Requesting graceful session reload...",
             version
@@ -418,23 +466,38 @@ pub fn run_auto_update() -> Result<()> {
         return Ok(());
     }
 
-    crate::logging::info(&format!("Updated to {}. Restarting...", version));
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    #[cfg(windows)]
+    {
+        let _ = fallback_exe;
+        crate::logging::info(&format!(
+            "Updated to {}. No active TUI session attached; update will take effect on next launch.",
+            version
+        ));
+        Ok(())
+    }
 
-    let exe = build::client_update_candidate(false)
-        .map(|(p, _)| p)
-        .or_else(|| std::env::current_exe().ok())
-        .ok_or_else(|| anyhow::anyhow!("No executable path found after update"))?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(not(windows))]
+    {
+        crate::logging::info(&format!("Updated to {}. Restarting...", version));
+        std::thread::sleep(std::time::Duration::from_millis(250));
 
-    let err =
-        crate::platform::replace_process(ProcessCommand::new(&exe).args(&args).arg("--no-update"));
+        let exe = build::client_update_candidate(false)
+            .map(|(p, _)| p)
+            .or(fallback_exe)
+            .or_else(|| std::env::current_exe().ok())
+            .ok_or_else(|| anyhow::anyhow!("No executable path found after update"))?;
+        let args: Vec<String> = std::env::args().skip(1).collect();
 
-    Err(anyhow::anyhow!(
-        "Failed to exec new binary {:?}: {}",
-        exe,
-        err
-    ))
+        let err = crate::platform::replace_process(
+            ProcessCommand::new(&exe).args(&args).arg("--no-update"),
+        );
+
+        Err(anyhow::anyhow!(
+            "Failed to exec new binary {:?}: {}",
+            exe,
+            err
+        ))
+    }
 }
 
 /// Explicit updates follow the configured channel for release and dev builds alike.
@@ -519,6 +582,14 @@ fn repair_stale_shared_server_after_update_check() -> bool {
     }
 }
 
+fn build_reload_server_command(exe: &std::path::Path) -> ProcessCommand {
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.args(["--no-update", "server", "reload", "--force"])
+        .stdin(std::process::Stdio::null());
+    crate::platform::apply_no_console_window(&mut cmd);
+    cmd
+}
+
 fn reload_server_after_update(reason: &str) {
     let exe = build::client_update_candidate(false)
         .map(|(path, _)| path)
@@ -528,9 +599,7 @@ fn reload_server_after_update(reason: &str) {
         return;
     };
 
-    let output = ProcessCommand::new(&exe)
-        .args(["--no-update", "server", "reload", "--force"])
-        .output();
+    let output = build_reload_server_command(&exe).output();
     match output {
         Ok(output) if output.status.success() => {
             crate::logging::info(&format!(
@@ -592,5 +661,12 @@ mod tests {
     #[test]
     fn blocking_update_work_runs_without_a_runtime() {
         assert_eq!(run_blocking_update_work(|| 7_u32), 7);
+    }
+
+    #[test]
+    fn reload_server_command_targets_forced_no_update_reload() {
+        let cmd = super::build_reload_server_command(std::path::Path::new("rayu"));
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, ["--no-update", "server", "reload", "--force"]);
     }
 }

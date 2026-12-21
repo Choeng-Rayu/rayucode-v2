@@ -4,13 +4,14 @@ use std::panic;
 
 use crate::{id, session, telemetry, tui};
 
+#[derive(Clone, Copy)]
 pub struct TuiRuntimeState {
     mouse_capture: bool,
     keyboard_enhanced: bool,
     focus_change: bool,
 }
 
-const INHERITED_MODES_ENV: &str = "RAYU_TUI_INHERITED_MODES";
+pub(super) const INHERITED_MODES_ENV: &str = "RAYU_TUI_INHERITED_MODES";
 const INHERITED_THEME_ENV: &str = "RAYU_TUI_INHERITED_THEME";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,12 +112,23 @@ impl TuiRuntimeGuard {
     /// Normal teardown for the interactive client: restore unless we are about
     /// to exec a follow-up process (reload/rebuild/update), in which case the
     /// next process inherits the terminal modes.
-    pub fn finish_for_run_result(mut self, run_result: &crate::tui::RunResult, extra_exec: bool) {
-        if run_result_will_exec(run_result, extra_exec) {
+    ///
+    /// When exec is expected, returns a fallback `TuiRuntimeGuard` that restores
+    /// the terminal if the follow-up exec fails and returns an error. On a
+    /// successful exec (`exec()` on Unix, `exit()` on Windows), `Drop` never
+    /// runs.
+    pub fn finish_for_run_result(
+        mut self,
+        run_result: &crate::tui::RunResult,
+        extra_exec: bool,
+    ) -> Option<TuiRuntimeGuard> {
+        let will_exec = run_result_will_exec(run_result, extra_exec);
+        if will_exec {
             export_tui_exec_handoff(&self.state);
         }
         cleanup_tui_runtime_for_run_result(&self.state, run_result, extra_exec);
         self.armed = false;
+        will_exec.then(|| TuiRuntimeGuard::new(self.state))
     }
 }
 
@@ -352,6 +364,7 @@ pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)>
         crate::tui::theme_detect::init_theme_mode();
     }
     let terminal = init_tui_terminal(inherited_terminal)?;
+    super::output::set_tui_stderr_suppressed(true);
     crate::tui::mermaid::install_rayu_mermaid_hooks();
     crate::tui::markdown::install_rayu_markdown_hooks();
     crate::tui::mermaid::init_picker();
@@ -465,6 +478,28 @@ fn cleanup_tui_runtime(state: &TuiRuntimeState, restore_terminal: bool) {
             tui::disable_keyboard_enhancement();
         }
         rayucode_tui_style::restore_terminal_quietly();
+        super::output::set_tui_stderr_suppressed(false);
+    } else if cfg!(windows) && state.mouse_capture {
+        #[cfg(windows)]
+        {
+            // Crossterm on Windows saves the current Win32 console input mode
+            // on the first `EnableMouseCapture` call and overwrites it with
+            // `ENABLE_MOUSE_MODE`. Leaving Win32 mouse capture armed across
+            // `replace_process` causes the child process to capture
+            // `ENABLE_MOUSE_MODE` as its "original" console mode, permanently
+            // losing QuickEdit / Insert / VT-input bits when the child later
+            // exits or spawns an editor. Disabling only the Win32 mouse input
+            // mode writes nothing to stdout (zero flicker; alternate screen and
+            // ConPTY VT mouse tracking stay armed) and restores the true
+            // pre-mouse-capture console input mode for the child.
+            if let Err(error) =
+                crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture)
+            {
+                crate::logging::warn(&format!(
+                    "failed to release Windows mouse console mode before exec handoff: {error}"
+                ));
+            }
+        }
     }
 }
 
@@ -525,15 +560,28 @@ fn write_session_resume_hint(mut writer: impl Write, session_id: &str) -> io::Re
 }
 
 fn init_tui_terminal_resume() -> Result<ratatui::DefaultTerminal> {
+    use crossterm::{cursor::MoveTo, execute, style::ResetColor};
     use ratatui::{Terminal, backend::CrosstermBackend};
+
+    rayucode_tui_style::install_terminal_panic_hook();
 
     crossterm::terminal::enable_raw_mode()
         .map_err(|e| anyhow::anyhow!("failed to enable raw mode on resume: {}", e))?;
+
+    #[cfg(windows)]
+    {
+        // Ensure Windows VT output processing is initialized on the inherited
+        // stdout handle before the first synchronized frame or clear sequence.
+        let _ = crossterm::ansi_support::supports_ansi();
+    }
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)
         .map_err(|e| anyhow::anyhow!("failed to create terminal on resume: {}", e))?;
 
+    // Reset any leftover SGR colors/attributes and home the cursor before
+    // clearing so the resumed alternate screen matches ratatui's clean buffer.
+    let _ = execute!(terminal.backend_mut(), ResetColor, MoveTo(0, 0));
     terminal
         .clear()
         .map_err(|e| anyhow::anyhow!("failed to clear terminal on resume: {}", e))?;
@@ -874,6 +922,30 @@ mod tests {
         assert_eq!(
             restores, 0,
             "finish() should disarm the guard so drop does not double-restore"
+        );
+    }
+
+    #[test]
+    fn finish_for_run_result_returns_fallback_guard_only_when_exec_is_pending() {
+        GUARD_DROP_RESTORES.with(|c| c.set(0));
+
+        // Normal exit: restored immediately, no fallback guard returned.
+        let normal = test_guard().finish_for_run_result(&crate::tui::RunResult::default(), false);
+        assert!(normal.is_none());
+        assert_eq!(GUARD_DROP_RESTORES.with(|c| c.get()), 0);
+
+        // Exec handoff that fails and unwinds: fallback guard restores once on drop.
+        let mut reload_result = crate::tui::RunResult::default();
+        reload_result.reload_session = Some("session_test".into());
+        {
+            let fallback = test_guard().finish_for_run_result(&reload_result, false);
+            assert!(fallback.is_some());
+            assert_eq!(GUARD_DROP_RESTORES.with(|c| c.get()), 0);
+        }
+        assert_eq!(
+            GUARD_DROP_RESTORES.with(|c| c.get()),
+            1,
+            "failed exec must restore the terminal via the fallback guard"
         );
     }
 

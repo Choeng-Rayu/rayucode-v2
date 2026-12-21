@@ -346,7 +346,22 @@ fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
 /// concluded the server already ran the newest build and `rayu server reload`
 /// was skipped forever. Resolve the path once, at first use (server startup),
 /// before any later install can move the link.
+///
+/// On Windows, channels are file copies updated via rename-aside
+/// (`atomic_symlink_swap` renames the running `builds/shared-server/rayu.exe`
+/// to `.rayu-launcher-old-*.exe` and moves the new copy into place). Caching
+/// the launch path would leave `running_server_binary()` pointing at the newly
+/// installed copy instead of our running executable, making
+/// `server_has_newer_binary()` compare the new copy against itself and return
+/// `false`. Querying `QueryFullProcessImageNameW` live returns the actual
+/// renamed on-disk path of this running image.
 pub(crate) fn running_server_binary() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(live) = rayucode_core::process::current_process_image_path() {
+            return Some(resolve_launch_path(live));
+        }
+    }
     static RUNNING: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     RUNNING
         .get_or_init(|| match std::env::current_exe() {

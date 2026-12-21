@@ -514,35 +514,127 @@ pub fn reap_detached(child: std::process::Child) {
     }
 }
 
-#[cfg(windows)]
-fn spawn_replacement_process(
-    cmd: &mut std::process::Command,
-) -> std::io::Result<std::process::Child> {
-    spawn_without_new_console_window(cmd)
+#[cfg(unix)]
+fn exec_replace_unix(cmd: &mut std::process::Command) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    let err = cmd.exec();
+    crate::logging::error(&format!(
+        "replace_process failed: {} ({})",
+        err,
+        crate::util::process_fd_diagnostic_snapshot()
+    ));
+    err
 }
 
-/// Replace the current process with a new command (exec on Unix).
+#[cfg(windows)]
+unsafe extern "system" fn ignore_console_ctrl_while_waiting(ctrl_type: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+        1
+    } else {
+        0
+    }
+}
+
+/// Temporarily ignore `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` in the parent
+/// wrapper while waiting for a foreground replacement child process on Windows.
 ///
-/// On Unix, this calls exec() which never returns on success.
-/// On Windows, this spawns the process and exits.
+/// Without this guard, Ctrl+C delivered to the shared console process group
+/// kills the waiting parent immediately, returning control to PowerShell /
+/// `cmd.exe` while the replacement child is still running in the same console.
+/// Note: registering a handler function (not `None`) is NOT inherited by child
+/// processes, so the replacement child receives normal Ctrl+C handling.
+#[cfg(windows)]
+struct ConsoleCtrlIgnoreGuard {
+    installed: bool,
+}
+
+#[cfg(windows)]
+impl ConsoleCtrlIgnoreGuard {
+    fn install() -> Self {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        let installed =
+            unsafe { SetConsoleCtrlHandler(Some(ignore_console_ctrl_while_waiting), 1) != 0 };
+        Self { installed }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleCtrlIgnoreGuard {
+    fn drop(&mut self) {
+        if self.installed {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(ignore_console_ctrl_while_waiting), 0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_foreground_replacement_process(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::ExitStatus> {
+    let _ctrl_guard = ConsoleCtrlIgnoreGuard::install();
+    let mut child = spawn_without_new_console_window(cmd)?;
+    child.wait()
+}
+
+#[cfg(windows)]
+fn spawn_background_replacement_process(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    spawn_detached_without_console_window(cmd)
+}
+
+/// Replace the current foreground process with a new command (exec on Unix).
 ///
-/// Returns an error only if the operation fails. On success (Unix exec),
-/// this function never returns.
+/// On Unix, this calls `exec()` which replaces the process image in place and
+/// never returns on success.
+/// On Windows, there is no in-place `exec()`, so exiting immediately after
+/// spawning a console-sharing child causes PowerShell / `cmd.exe` to resume
+/// and compete with the replacement TUI for the same console stdin/stdout.
+/// Instead, we spawn the replacement sharing the console, ignore console
+/// Ctrl+C/Ctrl+Break in the waiting wrapper so the child owns them, wait for
+/// the replacement to exit, and exit with the child's exit code.
+///
+/// For detached background daemons (whose successor waits on `--wait-for-pid`
+/// for the predecessor to exit), use [`replace_background_process`] instead.
+///
+/// Returns an error only if the operation fails. On success, this function
+/// never returns.
 pub fn replace_process(cmd: &mut std::process::Command) -> std::io::Error {
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        crate::logging::error(&format!(
-            "replace_process failed: {} ({})",
-            err,
-            crate::util::process_fd_diagnostic_snapshot()
-        ));
-        err
+        exec_replace_unix(cmd)
     }
     #[cfg(windows)]
     {
-        match spawn_replacement_process(cmd) {
+        match run_foreground_replacement_process(cmd) {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(e) => e,
+        }
+    }
+}
+
+/// Replace a background daemon process with a new command (exec on Unix).
+///
+/// On Unix, this calls `exec()` which never returns on success.
+/// On Windows, this spawns the replacement detached with a hidden console
+/// (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) and exits immediately so
+/// the replacement daemon's `--wait-for-pid` handoff unblocks without
+/// deadlocking or attaching to an interactive user console.
+///
+/// Returns an error only if the operation fails. On success, this function
+/// never returns.
+pub fn replace_background_process(cmd: &mut std::process::Command) -> std::io::Error {
+    #[cfg(unix)]
+    {
+        exec_replace_unix(cmd)
+    }
+    #[cfg(windows)]
+    {
+        match spawn_background_replacement_process(cmd) {
             Ok(_child) => std::process::exit(0),
             Err(e) => e,
         }

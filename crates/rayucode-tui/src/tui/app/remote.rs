@@ -41,10 +41,12 @@ use queue_recovery::{
 };
 // Re-export for sibling modules and tests that access reconnect state and helpers
 // through `super::remote::*` without reaching into private submodules directly.
+#[cfg(test)]
+pub(super) use reconnect::handle_post_connect;
 #[allow(unused_imports)]
 pub(super) use reconnect::{
     ConnectOutcome, PostConnectOutcome, ReloadReconnectHints, RemoteRunState, connect_with_retry,
-    finalize_reload_reconnect, handle_post_connect, queue_reload_continuation_once,
+    finalize_reload_reconnect, handle_post_connect_with_renderer, queue_reload_continuation_once,
     reload_handoff_active, should_allow_reconnect_takeover, should_use_same_session_fast_path,
 };
 use reconnect::{format_disconnect_reason, reconnect_status_message};
@@ -1271,14 +1273,10 @@ pub(super) async fn check_debug_command(
     None
 }
 
-fn handle_terminal_event_while_disconnected<B: Backend>(
+pub(super) fn apply_disconnected_terminal_event(
     app: &mut App,
-    terminal: &mut Terminal<B>,
     event: Option<std::result::Result<Event, std::io::Error>>,
-) -> Result<bool>
-where
-    B::Error: Send + Sync + 'static,
-{
+) -> Result<bool> {
     let mut needs_redraw = false;
 
     match event {
@@ -1329,7 +1327,19 @@ where
         _ => {}
     }
 
-    if needs_redraw {
+    Ok(needs_redraw)
+}
+
+#[cfg(test)]
+fn handle_terminal_event_while_disconnected<B: Backend>(
+    app: &mut App,
+    terminal: &mut Terminal<B>,
+    event: Option<std::result::Result<Event, std::io::Error>>,
+) -> Result<bool>
+where
+    B::Error: Send + Sync + 'static,
+{
+    if apply_disconnected_terminal_event(app, event)? {
         terminal.draw(|frame| crate::tui::ui::draw(frame, app))?;
     }
 

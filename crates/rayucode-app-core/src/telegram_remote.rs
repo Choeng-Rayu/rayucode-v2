@@ -72,7 +72,8 @@ pub async fn ensure_daemon() -> Result<()> {
             cmd.env("RAYU_DEFERRED_AUTH_BOOTSTRAP", "1");
             cmd.env_remove(rayucode_core::product::RAYU_PRODUCT_ENV);
             cmd.env_remove("RAYU_CLIENT_SELFDEV");
-            cmd.stdout(std::process::Stdio::null())
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             #[cfg(unix)]
             {
@@ -87,7 +88,7 @@ pub async fn ensure_daemon() -> Result<()> {
             }
             #[cfg(not(unix))]
             {
-                let _child = crate::platform::spawn_without_new_console_window(&mut cmd)?;
+                let _child = crate::platform::spawn_detached_without_console_window(&mut cmd)?;
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
                 while tokio::time::Instant::now() < deadline {
                     if crate::server::Client::connect().await.is_ok() {

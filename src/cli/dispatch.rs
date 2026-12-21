@@ -1442,6 +1442,7 @@ fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuar
 #[cfg(unix)]
 async fn acquire_spawn_lock_or_wait(
     socket_path: &std::path::Path,
+    emit_stderr: bool,
 ) -> Result<Option<SpawnLockGuard>> {
     let lock_path = spawn_lock_path(socket_path);
     let wait_start = std::time::Instant::now();
@@ -1458,7 +1459,11 @@ async fn acquire_spawn_lock_or_wait(
         }
 
         if !announced_wait {
-            output::stderr_info("Another client is starting the server, waiting...");
+            if emit_stderr {
+                output::stderr_info("Another client is starting the server, waiting...");
+            } else {
+                crate::logging::info("Another client is starting the server, waiting...");
+            }
             announced_wait = true;
         }
 
@@ -1573,6 +1578,26 @@ pub(crate) async fn spawn_server(
     spawn_server_with_executable(provider_choice, model, provider_profile, None).await
 }
 
+/// Spawn the shared daemon without writing progress banners to stderr.
+///
+/// Used by callbacks that may run while an interactive TUI owns the alternate
+/// screen (e.g., server reload/crash recovery in the reconnect loop).
+pub(crate) async fn spawn_server_quiet(
+    provider_choice: &ProviderChoice,
+    model: Option<&str>,
+    provider_profile: Option<&str>,
+) -> Result<()> {
+    spawn_server_with_lifetime(
+        provider_choice,
+        model,
+        provider_profile,
+        None,
+        ServerLifetime::Shared,
+        false,
+    )
+    .await
+}
+
 /// Lifecycle of a spawned `rayu serve` child.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ServerLifetime {
@@ -1598,6 +1623,7 @@ pub(super) async fn spawn_server_with_executable(
         provider_profile,
         executable,
         ServerLifetime::Shared,
+        true,
     )
     .await
 }
@@ -1626,6 +1652,7 @@ pub(crate) async fn spawn_owned_server(
         provider_profile,
         std::env::current_exe().ok(),
         ServerLifetime::OwnedByThisProcess,
+        true,
     )
     .await
 }
@@ -1745,6 +1772,7 @@ async fn spawn_server_with_lifetime(
     provider_profile: Option<&str>,
     executable: Option<std::path::PathBuf>,
     lifetime: ServerLifetime,
+    emit_stderr: bool,
 ) -> Result<()> {
     let socket_path = server::socket_path();
     if server_is_running_at(&socket_path).await {
@@ -1763,7 +1791,7 @@ async fn spawn_server_with_lifetime(
     }
 
     #[cfg(unix)]
-    let _spawn_lock = acquire_spawn_lock_or_wait(&socket_path).await?;
+    let _spawn_lock = acquire_spawn_lock_or_wait(&socket_path, emit_stderr).await?;
 
     if server_is_running_at(&socket_path).await {
         startup_profile::mark("server_ready");
@@ -1776,12 +1804,17 @@ async fn spawn_server_with_lifetime(
     }
 
     startup_profile::mark("server_spawn_start");
-    match lifetime {
-        ServerLifetime::Shared => output::stderr_info("Starting server..."),
-        ServerLifetime::OwnedByThisProcess => output::stderr_info(format!(
+    let start_notice = match lifetime {
+        ServerLifetime::Shared => "Starting server...".to_string(),
+        ServerLifetime::OwnedByThisProcess => format!(
             "Starting a temporary server on {} for this run...",
             socket_path.display()
-        )),
+        ),
+    };
+    if emit_stderr {
+        output::stderr_info(start_notice);
+    } else {
+        crate::logging::info(&start_notice);
     }
     let client_requested_selfdev = selfdev::client_selfdev_requested();
     let exe = resolve_spawn_server_executable(executable, client_requested_selfdev)

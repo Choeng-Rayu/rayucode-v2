@@ -49,10 +49,27 @@ pub(super) fn redraw_timer(period: Duration) -> tokio::time::Interval {
     interval
 }
 
-async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+pub(super) async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
         None => futures::future::pending::<()>().await,
+    }
+}
+
+fn synchronized_update_supported() -> bool {
+    #[cfg(windows)]
+    {
+        // Crossterm 0.29 hardcodes `is_ansi_code_supported() -> true` for
+        // Begin/EndSynchronizedUpdate without checking VT support. Gate on
+        // `supports_ansi()` so legacy Windows consoles without VT processing
+        // never print literal `[?2026h` / `[?2026l` sequences, while modern
+        // Windows Terminal / ConPTY consoles enable VT processing and stay
+        // synchronized.
+        crossterm::ansi_support::supports_ansi()
+    }
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 
@@ -483,14 +500,24 @@ impl StatusSpinnerRenderer {
         // Same protocol as the one-cell spinner fast path: keep ratatui's
         // virtual buffers authoritative, flush the diff inside a synchronized
         // update, and preserve the user's cursor position.
-        let begin_result = crossterm::queue!(
-            terminal.backend_mut(),
-            BeginSynchronizedUpdate,
-            SavePosition
-        );
+        let sync_supported = synchronized_update_supported();
+        let begin_result = if sync_supported {
+            crossterm::queue!(
+                terminal.backend_mut(),
+                BeginSynchronizedUpdate,
+                SavePosition
+            )
+        } else {
+            crossterm::queue!(terminal.backend_mut(), SavePosition)
+        };
         let saved = begin_result.is_ok();
         let result = begin_result.and_then(|()| terminal.flush());
-        finish_synchronized_update(terminal.backend_mut(), result, saved)?;
+        finish_synchronized_update_with_mode(
+            terminal.backend_mut(),
+            result,
+            saved,
+            sync_supported && saved,
+        )?;
         // Retain exactly the flushed cells. Re-rendering samples a later clock
         // and doubles scene work while potentially diverging from the screen.
         self.remember_partial_frame(terminal.current_buffer_mut(), area);
@@ -522,7 +549,8 @@ impl StatusSpinnerRenderer {
         // terminal applies every cell change atomically. Without this, ratatui's crossterm
         // backend streams cells one-by-one and eagerly-repainting terminals (and slow/remote or
         // multiplexed sessions) show visible flicker. See issue #282.
-        let sync = crossterm::execute!(terminal.backend_mut(), BeginSynchronizedUpdate).is_ok();
+        let sync = synchronized_update_supported()
+            && crossterm::execute!(terminal.backend_mut(), BeginSynchronizedUpdate).is_ok();
         let frame_result: std::io::Result<_> = (|| {
             match invalidation {
                 FullFrameInvalidation::HardClear => {
@@ -660,15 +688,25 @@ impl StatusSpinnerRenderer {
         // The only terminal mutation outside ratatui here is cursor save/restore; cell contents still
         // go through Terminal's retained-cell API so the next full-frame diff stays synchronized. Wrap the
         // single-cell update in a synchronized update so it applies atomically (see issue #282).
-        let begin = crossterm::queue!(
-            terminal.backend_mut(),
-            BeginSynchronizedUpdate,
-            SavePosition
-        );
+        let sync_supported = synchronized_update_supported();
+        let begin = if sync_supported {
+            crossterm::queue!(
+                terminal.backend_mut(),
+                BeginSynchronizedUpdate,
+                SavePosition
+            )
+        } else {
+            crossterm::queue!(terminal.backend_mut(), SavePosition)
+        };
         let saved = begin.is_ok();
         let result =
             begin.and_then(|()| terminal.draw_retained_cell((area.x, area.y).into(), cell.clone()));
-        let patched = finish_synchronized_update(terminal.backend_mut(), result, saved)?;
+        let patched = finish_synchronized_update_with_mode(
+            terminal.backend_mut(),
+            result,
+            saved,
+            sync_supported && saved,
+        )?;
         if patched && let Some(previous) = self.last_frame.as_mut() {
             previous[(area.x, area.y)] = cell;
         }
@@ -687,12 +725,25 @@ fn finish_synchronized_update<T>(
     result: std::io::Result<T>,
     saved: bool,
 ) -> std::io::Result<T> {
+    finish_synchronized_update_with_mode(writer, result, saved, true)
+}
+
+fn finish_synchronized_update_with_mode<T>(
+    writer: &mut impl Write,
+    result: std::io::Result<T>,
+    saved: bool,
+    end_sync: bool,
+) -> std::io::Result<T> {
     let restore = if saved {
         crossterm::queue!(writer, RestorePosition)
     } else {
         Ok(())
     };
-    let end = crossterm::queue!(writer, EndSynchronizedUpdate);
+    let end = if end_sync {
+        crossterm::queue!(writer, EndSynchronizedUpdate)
+    } else {
+        Ok(())
+    };
     let flushed = writer.flush();
     let value = result?;
     restore?;
@@ -952,6 +1003,7 @@ impl App {
             let mut remote_conn = match remote::connect_with_retry(
                 &mut self,
                 &mut terminal,
+                &mut status_spinner_renderer,
                 &mut event_stream,
                 &mut remote_state,
                 session_to_resume.as_deref(),
@@ -965,9 +1017,10 @@ impl App {
             };
             status_spinner_renderer.invalidate();
 
-            match remote::handle_post_connect(
+            match remote::handle_post_connect_with_renderer(
                 &mut self,
                 &mut terminal,
+                &mut status_spinner_renderer,
                 &mut remote_conn,
                 &mut remote_state,
                 session_to_resume.as_deref(),

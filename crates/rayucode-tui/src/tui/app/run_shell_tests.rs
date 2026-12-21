@@ -547,3 +547,22 @@ fn finish_synchronized_update_preserves_error_and_still_flushes() {
         "flush must be attempted after an error"
     );
 }
+
+#[test]
+fn finish_synchronized_update_omits_end_sequence_when_sync_disabled() {
+    let mut output = Vec::new();
+    super::finish_synchronized_update_with_mode(&mut output, Ok(()), false, false)
+        .expect("finish without sync should succeed");
+    assert!(
+        output.is_empty(),
+        "must not emit EndSynchronizedUpdate when synchronized updates are disabled: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+
+    super::finish_synchronized_update_with_mode(&mut output, Ok(()), false, true)
+        .expect("finish with sync should succeed");
+    assert!(
+        String::from_utf8_lossy(&output).contains("?2026l"),
+        "expected EndSynchronizedUpdate when sync is enabled"
+    );
+}

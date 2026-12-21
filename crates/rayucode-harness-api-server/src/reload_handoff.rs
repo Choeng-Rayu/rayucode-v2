@@ -551,11 +551,12 @@ pub(crate) fn build_bridge_self_upgrade_command(
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Do NOT combine `DETACHED_PROCESS` with `CREATE_NO_WINDOW`:
+        // Windows ignores `CREATE_NO_WINDOW` when `DETACHED_PROCESS` is set.
         command
             .args(["--wait-for-pid", &std::process::id().to_string()])
-            .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     command
 }

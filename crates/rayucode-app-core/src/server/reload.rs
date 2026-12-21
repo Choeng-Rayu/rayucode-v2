@@ -284,7 +284,7 @@ pub(super) async fn await_reload_signal(
                 #[cfg(windows)]
                 configure_windows_reload_handoff(&mut cmd, &signal.request_id);
                 prepare_server_exec(&mut cmd, &socket);
-                let err = crate::platform::replace_process(&mut cmd);
+                let err = crate::platform::replace_background_process(&mut cmd);
                 crate::server::write_reload_state(
                     &signal.request_id,
                     &signal.hash,

@@ -268,7 +268,9 @@ pub async fn run_tui_client(
         // A cloud handoff execs a fresh client that does not adopt the inherited
         // terminal (no RAYU_RESUMING) and prints SSH progress first. Restore fully
         // so it starts on a clean screen instead of drawing over the stale frame.
-        tui_runtime.finish_for_run_result(&run_result, false);
+        // Keep the fallback restore guard alive until `execute_requested_action`
+        // replaces the process so a failed exec still restores the terminal.
+        let _exec_restore_guard = tui_runtime.finish_for_run_result(&run_result, false);
 
         if run_result.logout_reauth {
             clear_current_session();

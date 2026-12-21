@@ -66,6 +66,26 @@ fn run_cargo_release_step(repo_dir: &Path, args: &[&str]) -> Result<ExitStatus> 
         .status()?)
 }
 
+fn run_background_cargo_release_step(repo_dir: &Path, args: &[&str]) -> Result<ExitStatus> {
+    let mut cmd = ProcessCommand::new("cargo");
+    cmd.args(args)
+        .current_dir(repo_dir)
+        .stdin(std::process::Stdio::null());
+    crate::platform::apply_no_console_window(&mut cmd);
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.trim().is_empty() {
+            crate::logging::warn(&format!(
+                "background cargo {} stderr:\n{}",
+                args.join(" "),
+                stderr.trim()
+            ));
+        }
+    }
+    Ok(output.status)
+}
+
 fn install_local_release_with_warning(repo_dir: &Path) {
     if let Err(e) = build::install_local_release(repo_dir) {
         eprintln!("Warning: install failed: {}", e);
@@ -166,7 +186,7 @@ fn background_pull_latest_changes(publisher: &BackgroundRebuildPublisher, repo_d
 
 fn background_release_build(publisher: &BackgroundRebuildPublisher, repo_dir: &Path) -> bool {
     publisher.status("Building release binary in the background...");
-    let status = match run_cargo_release_step(repo_dir, &["build", "--release"]) {
+    let status = match run_background_cargo_release_step(repo_dir, &["build", "--release"]) {
         Ok(status) => status,
         Err(error) => {
             publisher.error(format!(
@@ -186,14 +206,16 @@ fn background_release_build(publisher: &BackgroundRebuildPublisher, repo_dir: &P
 
 fn background_release_tests(publisher: &BackgroundRebuildPublisher, repo_dir: &Path) -> bool {
     publisher.status("Running release tests in the background...");
-    let status =
-        match run_cargo_release_step(repo_dir, &["test", "--release", "--", "--test-threads=1"]) {
-            Ok(status) => status,
-            Err(error) => {
-                publisher.error(format!("Rebuild failed while starting tests: {}", error));
-                return false;
-            }
-        };
+    let status = match run_background_cargo_release_step(
+        repo_dir,
+        &["test", "--release", "--", "--test-threads=1"],
+    ) {
+        Ok(status) => status,
+        Err(error) => {
+            publisher.error(format!("Rebuild failed while starting tests: {}", error));
+            return false;
+        }
+    };
 
     if !status.success() {
         publisher.error(
