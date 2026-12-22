@@ -596,6 +596,7 @@ fn init_tui_terminal_resume() -> Result<ratatui::DefaultTerminal> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)
         .map_err(|e| anyhow::anyhow!("failed to create terminal on resume: {}", e))?;
+    terminal.set_slides_joined_text(rayucode_tui_style::terminal_slides_joined_text());
 
     // Reset any leftover SGR colors/attributes and home the cursor before
     // clearing so the resumed alternate screen matches ratatui's clean buffer.

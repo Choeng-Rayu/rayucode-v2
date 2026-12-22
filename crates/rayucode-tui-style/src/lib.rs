@@ -172,8 +172,22 @@ pub fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
                 terminal::LeaveAlternateScreen
             ),
         },
-        || ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())),
+        || {
+            let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
+            let mut terminal = ratatui::Terminal::new(backend)?;
+            terminal.set_slides_joined_text(terminal_slides_joined_text());
+            Ok(terminal)
+        },
     )
+}
+
+/// Whether the terminal draws joined letters (Khmer) in fewer columns than it
+/// counts, so the rest of the row slides left. Measured in Apple Terminal. Inside
+/// `screen` the variable is inherited but another program lays out the rows.
+pub fn terminal_slides_joined_text() -> bool {
+    std::env::var("TERM_PROGRAM").is_ok_and(|name| name == "Apple_Terminal")
+        && std::env::var_os("STY").is_none()
+        && std::env::var_os("TMUX").is_none()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
