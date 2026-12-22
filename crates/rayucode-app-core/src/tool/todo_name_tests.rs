@@ -252,6 +252,46 @@ fn named_edits_accept_null_phases_singletons_and_stringified_arguments() {
 }
 
 #[test]
+fn unused_empty_lists_do_not_conflict_or_clear_anything() {
+    // A provider that fills every field: the plan arrives beside empty edits.
+    let mut full = hierarchy(vec![named("Implement"), named("Test")]);
+    for key in ["update", "add", "remove", "goals"] {
+        full[key] = json!([]);
+    }
+    let created = create(full);
+    assert!(created.get("goals").is_none());
+    assert_eq!(parsed(created.clone()).len(), 2);
+
+    // An edit beside empty phases/todos edits the stored plan.
+    let updated = patch(
+        json!({
+            "phases": [], "todos": [], "goals": [], "add": [], "remove": [],
+            "update": [{"name": "Implement", "status": "in_progress"}]
+        }),
+        &created,
+    );
+    let todos = parsed(updated);
+    assert_eq!(todos.len(), 2);
+    assert_eq!(todos[0].status, "in_progress");
+
+    // Every list empty is a read. It must never clear the plan or the goals.
+    let read = patch(
+        json!({"phases": [], "goals": [], "update": "[]", "add": [], "remove": []}),
+        &created,
+    );
+    for key in ["phases", "todos", "goals"] {
+        assert!(read.get(key).is_none(), "{key} must be dropped");
+    }
+
+    // Clearing on purpose and genuine conflicts keep their meaning.
+    assert_eq!(patch(json!({"phases": []}), &created)["todos"], json!([]));
+    let mut conflict = hierarchy(vec![named("Implement")]);
+    conflict["remove"] = json!(["Test"]);
+    let error = apply_todo_patch(conflict, || created["todos"].clone()).unwrap_err();
+    assert!(error.to_string().contains("not both"));
+}
+
+#[test]
 fn incremental_dependencies_can_reference_tasks_added_in_the_same_call() {
     let initial = create(json!({"phases": [
         {"phase": 1, "lanes": [{"lane": "base", "items": [named("Anchor")]}]},
