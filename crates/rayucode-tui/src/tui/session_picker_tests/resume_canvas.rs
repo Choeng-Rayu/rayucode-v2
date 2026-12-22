@@ -171,7 +171,7 @@ fn resume_canvas_uses_right_columns_below_search_card() {
         .map(|x| buffer[(x, panel.y)].symbol())
         .collect();
     assert!(
-        title.contains("1 session"),
+        title.contains("1 chat"),
         "the card starts with its list: {title}"
     );
 }

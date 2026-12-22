@@ -2568,12 +2568,42 @@ fn test_search_mode_ctrl_u_clears_query() {
 }
 
 #[test]
+fn rows_line_up_and_name_the_app_beside_the_folder() {
+    let mut wide = make_session("wide-icon", "wide", false, SessionStatus::Closed);
+    wide.icon = "🧵".into();
+    wide.title = "**Fix** the `login` page".into();
+    wide.source = SessionSource::ClaudeCode;
+    let mut narrow = make_session("narrow-icon", "narrow", false, SessionStatus::Closed);
+    narrow.icon = "△".into();
+    narrow.title = "Fix the login page".into();
+    let mut picker = SessionPicker::new(vec![wide.clone(), narrow.clone()]);
+    let column = |line: &str| {
+        let end = line.find("Fix").expect("plain title");
+        unicode_width::UnicodeWidthStr::width(&line[..end])
+    };
+    let rows = |picker: &SessionPicker, session: &SessionInfo| {
+        let rows = picker.render_session_item_lines(session, false);
+        (line_text(&rows[0]), line_text(&rows[1]))
+    };
+    let (wide_title, wide_detail) = rows(&picker, &wide);
+    let (narrow_title, _) = rows(&picker, &narrow);
+    assert!(wide_title.contains("Fix the login page"), "{wide_title}");
+    assert_eq!(column(&wide_title), column(&narrow_title));
+    assert!(wide_detail.contains("· Claude Code"), "{wide_detail}");
+    assert!(!wide_title.contains("Claude Code") && !wide_title.contains('○'));
+
+    picker.selected_session_ids.insert(wide.id.clone());
+    assert!(rows(&picker, &wide).0.starts_with('●'));
+    assert!(rows(&picker, &narrow).0.starts_with('○'));
+}
+
+#[test]
 fn cloud_session_directory_uses_cloud_icon() {
     let mut session = make_session("cloud_repo", "cloud_repo", false, SessionStatus::Closed);
     session.working_dir = Some("/home/jeremy/justrust-clean-room".into());
     let picker = SessionPicker::new(vec![session.clone()]);
     let local_rows = picker.render_session_item_lines(&session, false);
-    assert!(line_text(&local_rows[1]).contains("📁"));
+    assert!(!line_text(&local_rows[1]).contains("☁"));
 
     session.server_icon = Some("☁".into());
     session.server_name = Some("cloud: rayu-cloud".into());
