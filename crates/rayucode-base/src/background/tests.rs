@@ -1484,3 +1484,68 @@ async fn reload_abort_terms_process_groups_and_announces_completion() -> Result<
     assert_eq!(announced.task_id, info.task_id);
     Ok(())
 }
+
+/// Starting the same command again in the same session and folder is
+/// detectable while the first one still runs (and not once it has finished).
+#[tokio::test]
+async fn running_task_with_command_finds_a_live_duplicate() -> Result<()> {
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let signature = "/repo\nnpm run dev".to_string();
+    let recorded = signature.clone();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let info = manager
+        .spawn_with_notify(
+            "bash",
+            None,
+            "ses_dup",
+            false,
+            false,
+            move |output_path| async move {
+                std::fs::write(output_path.with_extension("cmd"), &recorded)?;
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                Ok(TaskResult::completed(Some(0)))
+            },
+        )
+        .await;
+    started_rx.await?;
+
+    assert_eq!(
+        manager
+            .running_task_with_command("ses_dup", &signature)
+            .await,
+        Some(info.task_id.clone())
+    );
+    assert_eq!(
+        manager
+            .running_task_with_command("ses_other", &signature)
+            .await,
+        None
+    );
+    assert_eq!(
+        manager
+            .running_task_with_command("ses_dup", "/repo\ncargo run")
+            .await,
+        None
+    );
+
+    let _ = release_tx.send(());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while manager
+        .running_task_with_command("ses_dup", &signature)
+        .await
+        .is_some()
+        && std::time::Instant::now() < deadline
+    {
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        manager
+            .running_task_with_command("ses_dup", &signature)
+            .await,
+        None
+    );
+    Ok(())
+}

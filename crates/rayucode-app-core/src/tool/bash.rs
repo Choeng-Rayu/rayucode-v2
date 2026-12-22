@@ -1,4 +1,4 @@
-use super::{BACKGROUND_WAIT_GUIDANCE, Tool, ToolContext, ToolOutput};
+use super::{BACKGROUND_SERVER_GUIDANCE, BACKGROUND_WAIT_GUIDANCE, Tool, ToolContext, ToolOutput};
 use crate::background::TaskResult;
 use crate::bus::{
     BackgroundTaskProgress, BackgroundTaskProgressKind, BackgroundTaskProgressSource,
@@ -1503,6 +1503,18 @@ impl BashTool {
 
         let wake = params.wake;
         let notify = params.notify || wake;
+        // Same command, same folder, same session, still running: a second
+        // `npm run dev` either fails with "address in use" or silently moves
+        // to another port, and the agent ends up with two "running" servers.
+        let command_signature = format!(
+            "{}\n{}",
+            task_working_dir.as_deref().unwrap_or_default(),
+            command.trim()
+        );
+        let duplicate_of = crate::background::global()
+            .running_task_with_command(&ctx.session_id, &command_signature)
+            .await;
+        let signature_for_task = command_signature.clone();
         let info = crate::background::global()
             .spawn_with_notify(
                 "bash",
@@ -1530,6 +1542,8 @@ impl BashTool {
                         .spawn()
                         .map_err(|e| anyhow::anyhow!("Failed to spawn command: {}", e))?;
                     let mut process_group_guard = ProcessGroupKillGuard::new(child.id());
+                    crate::background::global()
+                        .record_task_command(&output_path, &signature_for_task);
                     // The command runs in its own session/process group
                     // (setsid), led by this child: record it for graceful stop
                     // and for adoption if this process dies first.
@@ -1696,14 +1710,21 @@ impl BashTool {
             None => String::new(),
         };
 
+        let duplicate_msg = duplicate_of
+            .map(|existing| {
+                format!(
+                    "⚠ The same command is already running in this folder as task {existing}. If it is a server, this copy may fail with \"address already in use\" or move to another port; stop one of them with `bg cancel` unless you meant to run both.\n\n"
+                )
+            })
+            .unwrap_or_default();
         let output = format!(
-            "Command started in background as requested.\n\n\
+            "{duplicate_msg}Command started in background as requested.\n\n\
              Task ID: {}\n\
              Name: {}\n\
              Output file: {}\n\
              Status file: {}\n\n\
              {}\n{}\n\
-             {BACKGROUND_WAIT_GUIDANCE}",
+             {BACKGROUND_WAIT_GUIDANCE} {BACKGROUND_SERVER_GUIDANCE}",
             info.task_id,
             display_name,
             info.output_file.display(),

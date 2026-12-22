@@ -1457,6 +1457,33 @@ impl BackgroundTaskManager {
         let _ = std::fs::write(output_path.with_extension("pgid"), pgid.to_string());
     }
 
+    /// Remember what a task runs (`<task_id>.cmd`), so starting the same
+    /// command again in the same place can be flagged.
+    pub fn record_task_command(&self, output_path: &std::path::Path, signature: &str) {
+        let _ = std::fs::write(output_path.with_extension("cmd"), signature);
+    }
+
+    /// A task of `session_id` still running in this process whose recorded
+    /// command signature equals `signature`.
+    pub async fn running_task_with_command(
+        &self,
+        session_id: &str,
+        signature: &str,
+    ) -> Option<String> {
+        let candidates: Vec<String> = self
+            .tasks
+            .read()
+            .await
+            .values()
+            .filter(|task| task.session_id == session_id)
+            .map(|task| task.task_id.clone())
+            .collect();
+        candidates.into_iter().find(|task_id| {
+            std::fs::read_to_string(self.output_path_for(task_id).with_extension("cmd"))
+                .is_ok_and(|recorded| recorded == signature)
+        })
+    }
+
     fn read_process_group(&self, task_id: &str) -> Option<u32> {
         std::fs::read_to_string(self.output_path_for(task_id).with_extension("pgid"))
             .ok()?
