@@ -231,7 +231,7 @@ fn model_not_found_is_fatal_model_endpoint_error() {
 /// to a throwaway config rather than the developer's real one.
 mod colors {
     use crate::tui::app::commands_dispatch::dispatch_local_command;
-    use crate::tui::app::tests::create_test_app;
+    use crate::tui::app::tests::{create_test_app, ensure_test_rayu_home_if_unset};
 
     /// These tests write the config file and mutate the process-global palette,
     /// so they must serialize against *every* test touching shared config or
@@ -257,6 +257,8 @@ mod colors {
             }
         }
         let _lock = lock_shared_state();
+        // First of all, or this would rewrite the developer's own config.
+        ensure_test_rayu_home_if_unset();
         let _restore = Restore;
         {
             let mut config = crate::config::Config::load();
