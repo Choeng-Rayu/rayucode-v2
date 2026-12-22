@@ -303,6 +303,29 @@ impl App {
         self.record_api_key_spend(call_cost);
     }
 
+    /// Re-price a call that was already booked from an earlier usage snapshot:
+    /// adds `cost(now) - cost(booked)`, which is negative when the later
+    /// snapshot moves prompt tokens from full-price input to cheap cache reads.
+    /// Each tuple is `(input, output, cache_read, cache_creation)`.
+    pub(super) fn rebook_remote_call_cost(
+        &mut self,
+        booked: (u64, u64, u64, u64),
+        now: (u64, u64, u64, u64),
+    ) {
+        if booked == now {
+            return;
+        }
+        let Some(pricing) = self.resolve_remote_cost_pricing() else {
+            return;
+        };
+        let before = pricing.cost_for_usage(booked.0, booked.1, booked.2, booked.3);
+        let after = pricing.cost_for_usage(now.0, now.1, now.2, now.3);
+        let delta = after - before;
+        self.cost.total_cost = (self.cost.total_cost + delta).max(0.0);
+        // The spend ledger is append-only; record increases only.
+        self.record_api_key_spend(delta);
+    }
+
     /// Seed `cost.total_cost` from token totals restored when resuming a
     /// session, so the cost widget reflects prior spend instead of showing `$0`
     /// until a new call happens.

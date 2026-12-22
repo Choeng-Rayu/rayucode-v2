@@ -647,28 +647,36 @@ fn handle_server_event_inner(
                 );
                 app.last_turn_input_tokens = (effective > 0).then_some(effective);
             } else if was_recorded && app.kv_cache.current_api_usage_recorded {
+                // A later snapshot of the same call *replaces* what was booked
+                // for it. The first snapshot (message_start) reports the whole
+                // prompt as `input` with no cache split; the later one splits it
+                // into a small uncached `input` plus `cache_read`. Adding only
+                // increases kept the inflated first `input` and then counted
+                // the cached part again, so a session showed ~230k "input" when
+                // most of it was served from cache.
                 app.token_accounting.total_input_tokens = app
                     .token_accounting
                     .total_input_tokens
-                    .saturating_add(input.saturating_sub(previous_input));
+                    .saturating_sub(previous_input)
+                    .saturating_add(input);
                 app.token_accounting.total_output_tokens = app
                     .token_accounting
                     .total_output_tokens
-                    .saturating_add(output.saturating_sub(previous_output));
-                // Bill only the new tokens since the previous snapshot for this
-                // same call, so a call that reports usage multiple times while
-                // streaming is billed exactly once overall.
-                app.accrue_remote_call_cost(
-                    input.saturating_sub(previous_input),
-                    output.saturating_sub(previous_output),
-                    app.streaming
-                        .streaming_cache_read_tokens
-                        .unwrap_or(0)
-                        .saturating_sub(previous_cache_read.unwrap_or(0)),
-                    app.streaming
-                        .streaming_cache_creation_tokens
-                        .unwrap_or(0)
-                        .saturating_sub(previous_cache_creation.unwrap_or(0)),
+                    .saturating_sub(previous_output)
+                    .saturating_add(output);
+                app.rebook_remote_call_cost(
+                    (
+                        previous_input,
+                        previous_output,
+                        previous_cache_read.unwrap_or(0),
+                        previous_cache_creation.unwrap_or(0),
+                    ),
+                    (
+                        input,
+                        output,
+                        app.streaming.streaming_cache_read_tokens.unwrap_or(0),
+                        app.streaming.streaming_cache_creation_tokens.unwrap_or(0),
+                    ),
                 );
 
                 let had_cache_telemetry =
