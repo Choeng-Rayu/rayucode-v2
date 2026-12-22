@@ -1699,6 +1699,27 @@ impl BackgroundTaskManager {
         };
         let mut finalized = 0;
 
+        // Give every command's process group one shared chance to exit cleanly
+        // (dev servers, `docker compose up`) before the abort below SIGKILLs
+        // them, bounded so a reload never stalls on a stubborn task.
+        #[cfg(unix)]
+        {
+            let groups: Vec<u32> = tasks
+                .iter()
+                .filter_map(|task| self.read_process_group(&task.task_id))
+                .filter(|pgid| process_group_alive(*pgid))
+                .collect();
+            for pgid in &groups {
+                let _ = crate::platform::signal_detached_process_group(*pgid, libc::SIGTERM);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while groups.iter().any(|pgid| process_group_alive(*pgid))
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
         for task in tasks {
             task.handle.abort();
             // Wait (bounded) for the aborted future to actually drop, so
@@ -1754,6 +1775,29 @@ impl BackgroundTaskManager {
             );
             self.write_status_file(&task.status_path, &final_status)
                 .await;
+            // Announce it, as a normal completion would: the task's row stops
+            // showing "running" and an agent that asked to be notified learns
+            // its server is gone (it used to find out only by polling).
+            let output_path = self.output_path_for(&final_status.task_id);
+            let output = fs::read_to_string(&output_path).await.unwrap_or_default();
+            let output_preview = if output.len() > 500 {
+                format!("{}...", crate::util::truncate_str(&output, 500))
+            } else {
+                output
+            };
+            Bus::global().publish(BusEvent::BackgroundTaskCompleted(BackgroundTaskCompleted {
+                task_id: final_status.task_id.clone(),
+                tool_name: final_status.tool_name.clone(),
+                display_name: final_status.display_name.clone(),
+                session_id: final_status.session_id.clone(),
+                status: BackgroundTaskStatus::Failed,
+                exit_code: None,
+                output_preview,
+                output_file: output_path,
+                duration_secs: final_status.duration_secs.unwrap_or_default(),
+                notify: final_status.notify,
+                wake: final_status.wake,
+            }));
             finalized += 1;
         }
 

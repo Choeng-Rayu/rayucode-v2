@@ -1421,3 +1421,66 @@ async fn orphan_with_live_process_group_is_adopted_and_stoppable() -> Result<()>
     );
     Ok(())
 }
+
+/// A server reload stops running tasks gracefully (SIGTERM to their process
+/// group first) and announces each one as finished, instead of a silent kill.
+#[cfg(unix)]
+#[tokio::test]
+async fn reload_abort_terms_process_groups_and_announces_completion() -> Result<()> {
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let mut events = Bus::global().subscribe();
+    let marker = tmp.path().join("reload-term");
+    let marker_for_task = marker.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let info = manager
+        .spawn_with_notify(
+            "bash",
+            None,
+            "ses_reload_term",
+            true,
+            false,
+            move |output_path| async move {
+                let mut child = tokio::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!(
+                        "trap 'echo stopped > {}; exit 0' TERM; while :; do sleep 0.05; done",
+                        marker_for_task.display()
+                    ))
+                    .process_group(0)
+                    .kill_on_drop(true)
+                    .spawn()?;
+                std::fs::write(
+                    output_path.with_extension("pgid"),
+                    child.id().unwrap().to_string(),
+                )?;
+                let _ = started_tx.send(());
+                let _ = child.wait().await;
+                Ok(TaskResult::completed(Some(0)))
+            },
+        )
+        .await;
+    started_rx.await?;
+    sleep(Duration::from_millis(100)).await;
+
+    // A task that exits cleanly on SIGTERM finishes on its own (and publishes
+    // its own completion); one that does not is finalized as interrupted.
+    assert!(manager.abort_live_tasks_for_reload().await <= 1);
+    assert!(
+        marker.exists(),
+        "the task's process group got SIGTERM first"
+    );
+    let announced = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(BusEvent::BackgroundTaskCompleted(done)) = events.recv().await
+                && done.task_id == info.task_id
+            {
+                return done;
+            }
+        }
+    })
+    .await
+    .expect("a completion event is published for the task");
+    assert_eq!(announced.task_id, info.task_id);
+    Ok(())
+}
