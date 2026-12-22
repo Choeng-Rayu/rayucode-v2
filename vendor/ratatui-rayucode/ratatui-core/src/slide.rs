@@ -1,11 +1,16 @@
-//! ratatui-rayucode: keep rows straight in terminals that slide joined text.
+//! ratatui-rayucode: draw Khmer in terminals that slide joined text.
 //!
-//! Apple Terminal gives each Khmer letter a column of its own, but when a letter
-//! joins the one before it (written below it, or fused with it) only one column
-//! is drawn, and *everything* after it on the row slides left, wherever the
-//! cursor was placed. The slide is predictable, so a row with such text is laid
-//! out here with the lost columns added back right after the letters. The
-//! terminal's own cursor does not slide.
+//! Apple Terminal counts a column for each Khmer letter, but draws every part of
+//! the text at the start of the column its letter belongs to. A letter written
+//! below or around another one belongs to that other letter, so
+//! - it is drawn on top of it, even when it should stand beside it, and
+//! - its own column disappears and *everything* after it on the row slides left,
+//!   wherever the cursor was placed.
+//!
+//! Both are predictable. A row with such text is laid out here with the lost
+//! columns added back right after the letters, and letters that stand beside
+//! another one are given a blank to stand on. The terminal's cursor does not
+//! slide.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,26 +26,169 @@ fn is_khmer(ch: char) -> bool {
     ('\u{1780}'..='\u{17ff}').contains(&ch)
 }
 
-/// Columns the terminal counts for `text` but does not draw.
+/// Takes the place of the letter above for one that is drawn beside it.
+const BLANK_BASE: char = '\u{a0}';
+
+fn is_letter(ch: char) -> bool {
+    ('\u{1780}'..='\u{17b3}').contains(&ch)
+}
+
+/// Letters that, written below another one, reach up on its right side.
+fn stands_right(ch: char) -> bool {
+    matches!(ch, 'ឃ' | 'ឈ' | 'ឍ' | 'ប' | 'យ' | 'ឞ' | 'ស' | 'ឡ')
+}
+
+/// How a syllable is printed, and the columns that takes.
+struct Print {
+    text: String,
+    /// Columns the terminal counts.
+    counted: usize,
+    /// Columns it draws.
+    drawn: usize,
+    /// Columns the letters need so that they do not touch the next ones.
+    needed: usize,
+}
+
+/// Counted, drawn and needed columns of letters printed as they are.
 ///
-/// Checked against the macOS text engine for every consonant, letter below and
-/// vowel combination.
-pub fn lost_columns(text: &str) -> usize {
-    let mut lost = 0;
+/// The first two are checked against the macOS text engine for every consonant,
+/// letter below and vowel combination, and against real screenshots. The widths
+/// are hundredths of a column, measured with the Khmer font of macOS.
+fn measure(text: &str) -> (usize, usize, usize) {
+    let (mut counted, mut drawn) = (0, 0);
+    // Start of the column of the current letter, and the furthest right edge.
+    let (mut start, mut edge) = (0, 0);
+    let mut width = 0; // of the letter itself
     let mut below = false;
     for ch in text.chars() {
-        // These letters keep a part beside the one above them, so they are drawn.
-        let beside = matches!(ch, 'ឃ' | 'ឈ' | 'ឍ' | 'ប' | 'យ' | 'រ' | 'ឞ' | 'ស' | 'ឡ');
-        if below && ('\u{1780}'..='\u{17b3}').contains(&ch) && !beside {
-            lost += 1;
-        }
-        // The vowel aa fuses with its letter.
-        if ch == '\u{17b6}' {
-            lost += 1;
+        counted += ch.width().unwrap_or(0);
+        match ch {
+            _ if is_letter(ch) && below => {
+                let beside = stands_right(ch) || ch == 'រ';
+                edge = edge.max(start + if beside { 70 } else { 0 });
+            }
+            _ if is_letter(ch) => {
+                start = drawn * 100;
+                drawn += 1;
+                width = match ch {
+                    'ឈ' | 'ណ' => 216,
+                    'ឃ' | 'ញ' | 'ឍ' | 'យ' | 'ល' | 'ស' | 'ហ' | 'ឡ' | 'ឤ' | 'ឦ' => {
+                        158
+                    }
+                    'រ' | 'វ' => 58,
+                    _ => 100,
+                };
+                edge = edge.max(start + width);
+            }
+            // aa fuses with the letter.
+            '\u{17b6}' => edge = edge.max(start + width + 58),
+            // These have a part in front, which pushes the letter one column on.
+            '\u{17be}'..='\u{17c5}' => {
+                drawn += 1;
+                start += 100;
+                edge = edge.max(start + width);
+                match ch {
+                    '\u{17c4}' | '\u{17c5}' => edge = edge.max(start + width + 58),
+                    // And these a part behind, in a column of its own.
+                    '\u{17bf}' | '\u{17c0}' => {
+                        edge = edge.max(start + 157);
+                        drawn += 1;
+                    }
+                    '\u{17be}' => drawn += 1,
+                    _ => {}
+                }
+            }
+            '\u{17c7}' | '\u{17c8}' => {
+                edge = edge.max(drawn * 100 + 62);
+                drawn += 1;
+            }
+            '\u{17b4}'..='\u{17d3}' | '\u{17dd}' => {}
+            BLANK_BASE => {
+                start = drawn * 100;
+                width = 0;
+                drawn += 1;
+            }
+            _ => {
+                let width = match ch {
+                    '៣' => 146,
+                    '៚' => 195,
+                    '៘' => 303,
+                    _ => 100,
+                };
+                edge = edge.max(drawn * 100 + width);
+                drawn += ch.width().unwrap_or(0);
+            }
         }
         below = ch == COENG;
     }
-    lost
+    // Columns are rounded down to whole pixels, so letters are a little wider
+    // than measured. Up to a fifth of a column may lean into the next one.
+    let needed = (edge * 106 / 100 + 79) / 100;
+    (counted, drawn, needed.max(drawn))
+}
+
+fn print(syllable: &str) -> Print {
+    let text = separate(syllable);
+    let (counted, drawn, needed) = measure(&text);
+    Print {
+        // More columns than needed only when the terminal counts them anyway.
+        needed,
+        text,
+        counted,
+        drawn,
+    }
+}
+
+/// Give a letter that stands beside the one above it a column of its own.
+///
+/// Not possible with a vowel that must be drawn around both: without a letter,
+/// fonts put a dotted circle in it.
+fn separate(syllable: &str) -> String {
+    let around = |ch| matches!(ch, '\u{17be}'..='\u{17c5}');
+    let mut chars = syllable.chars();
+    if !chars.next().is_some_and(is_letter) || !syllable.contains(COENG) {
+        return String::from(syllable);
+    }
+    let has_around = syllable.contains(around);
+    let has_behind = syllable.contains([
+        '\u{17b6}', '\u{17bf}', '\u{17c0}', '\u{17c4}', '\u{17c5}', '\u{17c7}', '\u{17c8}',
+    ]);
+    let mut front = String::new();
+    let mut rest = String::new();
+    let mut behind = String::new();
+    let mut below = false;
+    for ch in syllable.chars() {
+        let part = if below && ch == 'រ' && !has_around && front.is_empty() {
+            Some(&mut front)
+        } else if below && stands_right(ch) && !has_behind && behind.is_empty() {
+            Some(&mut behind)
+        } else {
+            None
+        };
+        if let Some(part) = part {
+            rest.pop(); // the sign
+            part.push(BLANK_BASE);
+            part.push(COENG);
+            part.push(ch);
+        } else {
+            rest.push(ch);
+        }
+        below = ch == COENG;
+    }
+    front + &rest + &behind
+}
+
+/// Columns `syllable` needs on screen in a terminal that slides joined text.
+pub fn sliding_columns(syllable: &str) -> usize {
+    // A buffer cell covers the cells its symbol is measured to be wide.
+    print(syllable).needed.max(crate::fast::symbol_width(syllable))
+}
+
+/// Columns the terminal counts for `syllable` but does not draw. That many
+/// columns at the end of the row cannot be reached.
+pub fn lost_columns(syllable: &str) -> usize {
+    let print = print(syllable);
+    print.counted.saturating_sub(print.drawn)
 }
 
 /// One printed piece: its first column as the terminal counts, and its content.
@@ -108,12 +256,13 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
             drawn += 1;
         } else {
             let khmer = text.starts_with(is_khmer);
-            let counted = if khmer {
-                text.chars().map(|ch| ch.width().unwrap_or(0)).sum()
+            let (counted, columns) = if khmer {
+                let print = print(&text);
+                text = print.text;
+                (print.counted, print.drawn)
             } else {
-                width
+                (width, width)
             };
-            let lost = if khmer { lost_columns(&text) } else { 0 };
             let mut cell = row[i].clone();
             cell.set_symbol(&text);
             units.push(Unit {
@@ -121,8 +270,8 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
                 counted,
                 blank: false,
             });
-            drawn += counted.saturating_sub(lost);
-            if lost > 0 {
+            drawn += columns;
+            if counted > columns {
                 after_text = units.len();
             }
         }
@@ -158,6 +307,11 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
         pieces.push((column as u16, unit.cell));
         column += unit.counted;
     }
+    // Letters drawn in more columns than counted leave cells to clear.
+    while column < row.len() {
+        pieces.push((column as u16, blank_like(&row[row.len() - 1]).cell));
+        column += 1;
+    }
     pieces
 }
 
@@ -176,9 +330,13 @@ mod tests {
         let mut out = vec![];
         for (_, cell) in pieces {
             let text = cell.symbol();
-            let counted: usize = text.chars().map(|ch| ch.width().unwrap_or(0)).sum();
+            let drawn = if text.contains(is_khmer) {
+                measure(text).1
+            } else {
+                crate::fast::symbol_width(text)
+            };
             out.push(text.to_string());
-            for _ in 1..counted - lost_columns(text) {
+            for _ in 1..drawn {
                 out.push(String::new());
             }
         }
@@ -195,21 +353,71 @@ mod tests {
 
     #[test]
     fn matches_the_columns_seen_in_apple_terminal() {
-        for (text, lost) in [
-            ("ម្ម", 1),
-            ("ខ្ញុំ", 1),
-            ("ស្ដី", 1),
-            ("ខ្មែ", 1),
-            ("ឲ្យ", 0),
-            ("ស្រុ", 0),
-            ("នេះ", 0),
-            ("ហើ", 0),
-            ("គ្រឿ", 0),
-            ("ណា", 1),
-            ("ន្ត្រា", 2),
-            ("abc", 0),
+        for (text, counted, drawn) in [
+            ("ម្ម", 2, 1),
+            ("ខ្ញុំ", 2, 1),
+            ("ស្ដី", 2, 1),
+            ("ខ្មែ", 3, 2),
+            ("ឲ្យ", 2, 1),
+            ("ប្រា", 3, 1),
+            ("ល្បី", 2, 1),
+            ("ល្បា", 3, 1),
+            ("ដោ", 2, 2),
+            ("នេះ", 3, 3),
+            ("ហើ", 2, 3),
+            ("លៀ", 2, 3),
+            ("គ្រឿ", 3, 3),
+            ("ន្ត្រា", 4, 1),
         ] {
-            assert_eq!(lost_columns(text), lost, "{text}");
+            let (c, d, _) = measure(text);
+            assert_eq!((c, d), (counted, drawn), "{text}");
+        }
+    }
+
+    #[test]
+    fn letters_beside_another_get_their_own_column() {
+        for (text, printed) in [
+            ("ប្រា", "\u{a0}្របា"),
+            ("ព្រះ", "\u{a0}្រពះ"),
+            ("ស្ត្រី", "\u{a0}្រស្តី"),
+            ("ល្បី", "លី\u{a0}្ប"),
+            ("ទ្យ", "ទ\u{a0}្យ"),
+            // Left alone: the vowel goes around both, or behind.
+            ("ប្រើ", "ប្រើ"),
+            ("ទ្យា", "ទ្យា"),
+            ("ខ្មែ", "ខ្មែ"),
+            ("ក", "ក"),
+            ("្រ", "្រ"),
+        ] {
+            assert_eq!(separate(text), printed, "{text}");
+        }
+    }
+
+    /// Every consonant with every letter below and every vowel.
+    #[test]
+    fn every_syllable_has_room_and_keeps_the_row_straight() {
+        let letters = || ('\u{1780}'..='\u{17a2}').chain('\u{17a5}'..='\u{17b3}');
+        let vowels = || core::iter::once(None).chain(('\u{17b6}'..='\u{17c8}').map(Some));
+        for base in letters() {
+            for low in core::iter::once(None).chain(letters().map(Some)) {
+                for vowel in vowels() {
+                    let mut text = String::from(base);
+                    if let Some(low) = low {
+                        text.push(COENG);
+                        text.push(low);
+                    }
+                    text.extend(vowel);
+                    let print = print(&text);
+                    assert!(print.needed >= print.drawn, "{text}");
+                    assert!(lost_columns(&text) <= 3, "{text}");
+                    let mut row = vec![Cell::EMPTY; 16];
+                    row[0].set_symbol(&text);
+                    let next = sliding_columns(&text);
+                    row[next].set_symbol("|");
+                    let shown = screen(&arrange(&row), 16);
+                    assert_eq!(shown[next], "|", "{text}: {shown:?}");
+                }
+            }
         }
     }
 

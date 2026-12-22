@@ -2735,7 +2735,7 @@ pub(crate) fn link_target_from_screen_with_state(
         } if point.pane == crate::tui::CopySelectionPane::SidePane => {
             app.side_panel().focused_page().and_then(|page| {
                 rayucode_tui_markdown::markdown_link_target(
-                    &page.content,
+                    &crate::tui::khmer_text::pack(&page.content),
                     lines,
                     point.abs_line,
                     point.column,

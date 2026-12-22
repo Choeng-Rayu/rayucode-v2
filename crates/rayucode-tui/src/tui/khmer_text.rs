@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+use ratatui::{buffer::Buffer, layout::Rect, style::Style, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -50,6 +50,9 @@ fn columns(syllable: &str) -> usize {
     let counted = syllable.width();
     if !is_khmer(syllable) {
         return counted;
+    }
+    if terminal_slides() {
+        return ratatui::buffer::sliding_columns(syllable).max(1);
     }
     let mut total = 0;
     let mut below = false;
@@ -177,6 +180,16 @@ pub(crate) fn pack(text: &str) -> String {
         }
     }
     out
+}
+
+/// Like [`pack`], for every part of a line.
+pub(crate) fn pack_line(mut line: Line<'static>) -> Line<'static> {
+    for span in &mut line.spans {
+        if has_khmer(&span.content) {
+            span.content = pack(&span.content).into();
+        }
+    }
+    line
 }
 
 /// The typed text behind a packed one.
@@ -359,6 +372,8 @@ mod tests {
             ("ខ្មែ", 2),
             ("ស្រុ", 3),
             ("ខ្ញុំ", 1),
+            ("ប្រា", 3),
+            ("លោក", 5),
             ("ឃ្លៀ", 3),
         ] {
             assert_eq!(draw(text, 20).1, expected, "{text}");

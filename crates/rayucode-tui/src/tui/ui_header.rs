@@ -979,7 +979,8 @@ fn recent_activity_rows(current_session_id: Option<&str>) -> Vec<Line<'static>> 
                     style,
                 ));
             }
-            row.spans.push(Span::raw(title.to_owned()));
+            row.spans
+                .push(Span::raw(crate::tui::khmer_text::pack(title)));
             rows.push(row);
             if rows.len() == 2 {
                 break;

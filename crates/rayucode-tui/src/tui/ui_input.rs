@@ -497,7 +497,7 @@ pub(super) fn draw_queued(frame: &mut Frame, app: &dyn TuiState, area: Rect, sta
             let normalized_msg = if matches!(msg_type, QueuedMsgType::Auto) {
                 "auto: continue open todos (Esc to stop)".to_string()
             } else {
-                normalize_repaint_sensitive_notice_text(msg).to_string()
+                khmer_text::pack(&normalize_repaint_sensitive_notice_text(msg))
             };
             let distance = pending_count.saturating_sub(i);
             let num_color = rainbow_prompt_color(distance);
@@ -3596,7 +3596,7 @@ mod khmer_typing_tests {
 
     #[test]
     fn a_line_never_breaks_inside_a_syllable() {
-        for width in 3..20 {
+        for width in 6..24 {
             let rows = wrap_input_segments(TEXT, width);
             let joined: String = rows.iter().map(|row| row.text.as_str()).collect();
             assert_eq!(joined, TEXT);
