@@ -489,7 +489,17 @@ impl App {
     }
 
     pub(crate) fn set_remote_startup_phase(&mut self, phase: super::RemoteStartupPhase) {
-        let changed = self.remote_startup_phase.as_ref() != Some(&phase);
+        // A new reconnect attempt is the same phase to the user: keep the
+        // header timer counting from the first attempt so it agrees with the
+        // transcript's "Connection lost - retrying (attempt n, Ys)" line.
+        let same_reconnect = matches!(
+            (&self.remote_startup_phase, &phase),
+            (
+                Some(super::RemoteStartupPhase::Reconnecting { .. }),
+                super::RemoteStartupPhase::Reconnecting { .. }
+            )
+        );
+        let changed = !same_reconnect && self.remote_startup_phase.as_ref() != Some(&phase);
         self.remote_startup_phase = Some(phase);
         if changed || self.remote_startup_phase_started.is_none() {
             self.remote_startup_phase_started = Some(Instant::now());

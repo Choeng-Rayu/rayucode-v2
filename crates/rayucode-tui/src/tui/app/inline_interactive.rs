@@ -2612,7 +2612,6 @@ impl App {
         picker.activate_search();
         self.session_picker_overlay = Some(RefCell::new(picker));
         self.session_picker_mode = SessionPickerMode::Resume;
-        self.set_status_notice("Loading sessions...");
         self.start_session_picker_load();
     }
 

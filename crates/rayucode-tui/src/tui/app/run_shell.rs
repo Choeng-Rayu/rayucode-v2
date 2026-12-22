@@ -153,6 +153,20 @@ pub(super) fn status_spinner_only_symbol(app: &App) -> Option<&'static str> {
         || app.centered_mode()
         || app.has_pending_mouse_scroll_animation()
         || app.remote_startup_phase_active()
+        // A permission/question prompt replaces the spinner with static text
+        // ("Waiting for permission approval"). The one-cell patch then always
+        // fails its cell guard and every 80 ms tick fell back to a full frame
+        // of an unchanged screen while the user was reading the prompt.
+        || crate::tui::TuiState::question_active(app)
+        // Waiting/retrying states are drawn amber by the full status line; the
+        // patch always paints the normal AI color, so the glyph flipped
+        // between amber and green. Let the full frame own those states.
+        || crate::tui::TuiState::rate_limit_remaining(app).is_some()
+        || matches!(
+            app.status,
+            ProcessingStatus::WaitingForNetwork { .. }
+                | ProcessingStatus::Connecting(crate::message::ConnectionPhase::Retrying { .. })
+        )
     {
         return None;
     }

@@ -939,7 +939,15 @@ fn turn_footer_line(
         ("crafting", "crafted"),
     ];
     let (present, past) = VERBS[stats.verb % VERBS.len()];
-    let spinner = super::activity_indicator(app.animation_elapsed(), 12.5);
+    // Same clock as the one-cell fast path (`status_spinner_only_symbol`): the
+    // turn's own elapsed time. Using the app-lifetime clock here made every
+    // full frame jump the glyph to a different phase than the patched frames.
+    let spinner = super::activity_indicator(
+        app.elapsed()
+            .map(|elapsed| elapsed.as_secs_f32())
+            .unwrap_or(0.0),
+        12.5,
+    );
     let (glyph, phrase, short, color) = match stats.outcome {
         Running => {
             let (activity, color) = if app.rate_limit_remaining().is_some()
@@ -954,7 +962,14 @@ fn turn_footer_line(
             } else {
                 (present, ai_color())
             };
-            (spinner, format!("Rayu’s {activity}…"), "Ra", color)
+            // Waits tick once a second; an animated glyph would jump to a
+            // random frame each repaint, so show a static clock instead.
+            let glyph = if activity == "waiting" || activity == "retrying" {
+                "◷"
+            } else {
+                spinner
+            };
+            (glyph, format!("Rayu’s {activity}…"), "Ra", color)
         }
         Completed => (
             "✓",
