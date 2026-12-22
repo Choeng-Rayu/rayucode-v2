@@ -23,7 +23,7 @@ fn shared_previous_prompt_band_fits_terminal_cells_without_splitting_graphemes()
 }
 
 #[test]
-fn resumed_long_session_matches_live_transcript_and_numbered_composer() {
+fn resumed_long_session_matches_live_transcript_and_searches_in_its_composer() {
     let _guard = viewport_snapshot_test_lock();
     struct RestoreWidgets(bool);
     impl Drop for RestoreWidgets {
@@ -130,13 +130,14 @@ fn resumed_long_session_matches_live_transcript_and_numbered_composer() {
         let mut picker = SessionPicker::new(vec![session.clone()]);
         preview.draw(|f| picker.render(f)).unwrap();
         // The compact card is confined to the right half. Compare all visible
-        // conversation cells on the left, including top sticky prompt and input.
+        // conversation cells on the left, including the top sticky prompt. The
+        // message box line belongs to the search.
         // The final two rows hold live-only shortcuts and turn status.
         let card_width = ((u32::from(width) * 36 / 100) as u16)
             .clamp(30, 52)
             .min(width.saturating_sub(12).max(1));
         let safe_width = width.saturating_sub(card_width + 2).min(width / 2);
-        for y in 0..height - 2 {
+        for y in (0..height - 2).filter(|y| *y != height - 4) {
             for x in 0..safe_width {
                 assert_eq!(
                     preview.backend().buffer()[(x, y)],
@@ -151,7 +152,7 @@ fn resumed_long_session_matches_live_transcript_and_numbered_composer() {
                 .collect::<String>()
         };
         assert!(preview_row(height - 5).contains("Fixture Model ──"));
-        assert!(preview_row(height - 4).starts_with("61❯"));
+        assert!(preview_row(height - 4).starts_with("/ Search chats"));
         assert!(!preview_row(height - 1).contains("? for shortcuts"));
     }
 }

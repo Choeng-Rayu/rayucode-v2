@@ -3327,9 +3327,10 @@ pub(super) fn draw_input(
         && let Some(placeholder) =
             composer_placeholder(app.is_processing(), app.queue_mode(), line_width)
     {
-        first
-            .spans
-            .push(Span::styled(placeholder, Style::default().fg(dim_color())));
+        first.spans.push(Span::styled(
+            placeholder,
+            Style::default().fg(rgb(130, 130, 145)),
+        ));
     }
 
     let mut lines: Vec<Line> = Vec::new();
