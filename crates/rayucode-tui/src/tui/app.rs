@@ -1249,6 +1249,8 @@ pub struct App {
     /// run into the same error out of order. Cleared by the user's next
     /// message (or an accepted fallback).
     queue_paused_after_error: bool,
+    /// Agent armed for stopping from the agent panel, awaiting the second Alt+X.
+    swarm_panel_stop_armed: Option<(String, Instant)>,
     /// Last queue-dispatch failure shown to the user, to avoid repeating it on
     /// every retry; and the current retry backoff.
     last_queue_send_error: Option<String>,

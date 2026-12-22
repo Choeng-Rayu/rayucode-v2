@@ -2578,6 +2578,10 @@ impl App {
                 super::commands::handle_swarm_prompt_command(self, "/swarm-prompt");
                 true
             }
+            Some(SwarmPanelAction::Stop) => {
+                self.stop_selected_swarm_agent();
+                true
+            }
             Some(SwarmPanelAction::Exit) => {
                 self.swarm_panel_focused = false;
                 self.swarm_panel_full_page = false;
@@ -2678,6 +2682,52 @@ impl App {
                     Some(format!("Failed to open {label}: {e}"));
             }
         }
+    }
+
+    /// Alt+X in the focused agent panel: stop the selected agent, like `x` in
+    /// Claude Code's background-task list. The first press names the agent
+    /// and asks; a second press within a few seconds queues the stop (the same
+    /// `CommStop` the /activity dashboard sends after its confirmation).
+    pub(crate) fn stop_selected_swarm_agent(&mut self) {
+        const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+        let members = self.inline_swarm_members();
+        let order = crate::tui::info_widget::swarm_gallery::members_display_order(&members);
+        let idx = self.swarm_panel_selected.min(order.len().saturating_sub(1));
+        let Some(session_id) = order.get(idx).cloned() else {
+            self.set_status_notice("No agent selected");
+            return;
+        };
+        let label = members
+            .iter()
+            .find(|m| m.session_id == session_id)
+            .and_then(|m| m.friendly_name.clone())
+            .unwrap_or_else(|| session_id.chars().take(8).collect());
+        if !self.is_remote {
+            self.set_status_notice("Stopping agents requires a connected daemon session");
+            return;
+        }
+        let now = std::time::Instant::now();
+        let confirmed = self
+            .swarm_panel_stop_armed
+            .as_ref()
+            .is_some_and(|(armed, at)| {
+                armed == &session_id && now.saturating_duration_since(*at) <= CONFIRM_WINDOW
+            });
+        if !confirmed {
+            self.swarm_panel_stop_armed = Some((session_id, now));
+            self.set_status_notice(format!("Stop {label}? Press Alt+X again to stop it"));
+            return;
+        }
+        self.swarm_panel_stop_armed = None;
+        let from = self.current_activity_session_id();
+        self.activity_dashboard.pending_actions.push_back(
+            super::activity_dashboard::DashboardRemoteAction::CommStop {
+                session_id: from,
+                target_session_id: session_id,
+                label: label.clone(),
+            },
+        );
+        self.set_status_notice(format!("Stopping {label}…"));
     }
 
     fn pop_out_selected_swarm_agent_with_launcher(
@@ -2865,6 +2915,8 @@ pub(crate) enum SwarmPanelAction {
     SelectPrev,
     PopOut,
     OpenPrompt,
+    /// Stop the selected agent (asks for a second press first).
+    Stop,
     Exit,
 }
 
@@ -2898,6 +2950,7 @@ pub(crate) fn swarm_panel_action_for_key(
         KeyCode::Down | KeyCode::Char('j') if alt => Some(SwarmPanelAction::SelectNext),
         KeyCode::Up | KeyCode::Char('k') if alt => Some(SwarmPanelAction::SelectPrev),
         KeyCode::Char('o') | KeyCode::Enter if alt => Some(SwarmPanelAction::PopOut),
+        KeyCode::Char('x') if alt => Some(SwarmPanelAction::Stop),
         KeyCode::Char('P') if alt => Some(SwarmPanelAction::OpenPrompt),
         KeyCode::Char('p') if alt && modifiers.contains(KeyModifiers::SHIFT) => {
             Some(SwarmPanelAction::OpenPrompt)
@@ -2906,6 +2959,7 @@ pub(crate) fn swarm_panel_action_for_key(
             Some('j') => Some(SwarmPanelAction::SelectNext),
             Some('k') => Some(SwarmPanelAction::SelectPrev),
             Some('o') => Some(SwarmPanelAction::PopOut),
+            Some('x') => Some(SwarmPanelAction::Stop),
             _ => None,
         },
     }
