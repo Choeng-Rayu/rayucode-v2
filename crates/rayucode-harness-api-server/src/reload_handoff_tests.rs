@@ -412,3 +412,32 @@ fn invalidate_daemon_caches_clears_cached_capabilities_immediately() {
     invalidate_daemon_caches(&sock);
     assert!(cached_daemon_capabilities_entry(&sock).is_none());
 }
+
+/// An automatic catch-up probe that makes an older idle daemon start upgrading
+/// itself must not also move the bridge: only "unchanged" (daemon already
+/// newer) schedules a bridge upgrade.
+#[tokio::test(flavor = "multi_thread")]
+async fn catchup_bridge_upgrade_ignores_upgrading_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let builds_root = dir.path().join("builds");
+    let verified = make_verified_candidate(&builds_root, "99.0.2");
+    let legacy_path = dir.path().join("rayu-upgrading.sock");
+    let listener = UnixListener::bind(&legacy_path).unwrap();
+    let daemon = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        write_json_line(
+            reader.get_mut(),
+            &json!({"type":"reload_progress","step":"upgrading","message":"upgrading"}),
+        )
+        .await
+        .unwrap();
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let ctl = BridgeUpgradeController::new(tx);
+    assert!(!run_catchup_bridge_upgrade_with_candidate(&legacy_path, verified, &ctl).await);
+    assert!(rx.try_recv().is_err());
+    daemon.await.unwrap();
+}

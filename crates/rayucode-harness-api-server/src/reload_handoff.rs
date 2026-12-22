@@ -622,6 +622,14 @@ pub(crate) fn spawn_catchup_bridge_upgrade_if_needed(
         };
         let reload_active = inspect_reload_marker(&legacy_socket, RELOAD_MARKER_MAX_AGE)
             == ReloadMarkerStatus::Starting;
+        // Catch-up exists to follow a daemon that was just reloaded onto a
+        // newer build (`rayu update` / `rayu server reload`). Any other EOF
+        // (idle restart, broken pipe) is not evidence of that, and the probe
+        // below asks the daemon to upgrade itself: an older idle daemon would
+        // accept and move to whatever newer build is staged, unrequested.
+        if !reload_active && !reload_marker_recent(&legacy_socket) {
+            return;
+        }
         let current_semver = rayucode_build_meta::update_semver().to_string();
         let initial_candidate = match tokio::task::spawn_blocking({
             let current = current_semver.clone();
@@ -696,8 +704,8 @@ pub(crate) fn spawn_catchup_bridge_upgrade_if_needed(
 }
 
 /// Probe the reloaded daemon with `verified` and trigger bridge self-upgrade
-/// when the daemon reports `"unchanged"` (already on `>= verified.version` and
-/// idle) or `"upgrading"` (accepted idle upgrade). Never interrupts active
+/// only when the daemon reports `"unchanged"` (already on `>= verified.version`
+/// and idle). Never interrupts active
 /// turns (`"busy"`) and never trips external failure cooldowns.
 pub(crate) async fn run_catchup_bridge_upgrade_with_candidate(
     legacy_socket: &Path,
@@ -708,8 +716,25 @@ pub(crate) async fn run_catchup_bridge_upgrade_with_candidate(
     else {
         return false;
     };
-    if matches!(step.as_str(), "unchanged" | "upgrading") {
+    // Only "unchanged" means the daemon already runs >= the candidate, which is
+    // the situation catch-up is for. "upgrading" means this automatic probe
+    // just started an upgrade of the daemon itself; do not treat that as a
+    // reason to move the bridge as well.
+    if step.as_str() == "unchanged" {
         return controller.upgrade_tx.try_send(verified).is_ok();
     }
     false
+}
+
+/// A reload marker (any phase but failed) written within the marker window:
+/// the daemon really was reloaded just now.
+fn reload_marker_recent(legacy_socket: &Path) -> bool {
+    if inspect_reload_marker(legacy_socket, RELOAD_MARKER_MAX_AGE) == ReloadMarkerStatus::Failed {
+        return false;
+    }
+    reload_marker_path_for(legacy_socket)
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age <= RELOAD_MARKER_MAX_AGE)
 }
