@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Paragraph, Wrap};
-use rayucode_tui_style::theme::{ai_text, brand_color, dim_color, warning_color};
+use rayucode_tui_style::theme::{ai_text, brand_color, warning_color};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderTrustPrompt {
@@ -99,7 +99,7 @@ fn render(frame: &mut Frame, prompt: &FolderTrustPrompt, selected: usize) {
 
 fn lines(prompt: &FolderTrustPrompt, selected: usize) -> Vec<Line<'static>> {
     let text = Style::default().fg(ai_text());
-    let muted = Style::default().fg(dim_color());
+    let muted = Style::default().fg(rayucode_tui_style::color::rgb(130, 130, 145));
     let brand = Style::default()
         .fg(brand_color())
         .add_modifier(Modifier::BOLD);
