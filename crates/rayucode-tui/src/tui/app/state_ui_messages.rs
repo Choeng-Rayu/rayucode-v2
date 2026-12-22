@@ -666,20 +666,18 @@ impl App {
             return false;
         }
         self.background_liveness_checked_at = Some(now);
-        let dead: Vec<(String, String)> = self
+        let finished: Vec<(String, String, crate::tui::BackgroundTaskRowStatus)> = self
             .background_task_rows
             .iter()
             .filter(|row| row.status == crate::tui::BackgroundTaskRowStatus::Running)
-            .filter(|row| background_task_process_dead(&row.task_id))
-            .map(|row| (row.task_id.clone(), row.label.clone()))
+            .filter_map(|row| {
+                background_task_finished_status(&row.task_id)
+                    .map(|status| (row.task_id.clone(), row.label.clone(), status))
+            })
             .collect();
-        let changed = !dead.is_empty();
-        for (task_id, label) in dead {
-            self.finish_background_task(
-                task_id,
-                label,
-                crate::tui::BackgroundTaskRowStatus::Failed,
-            );
+        let changed = !finished.is_empty();
+        for (task_id, label, status) in finished {
+            self.finish_background_task(task_id, label, status);
         }
         changed
     }
@@ -1649,24 +1647,30 @@ mod tool_activity_tests {
     }
 }
 
-/// True only with positive evidence that a background task is no longer
-/// running: its status file says it finished, or its owner process is gone.
-fn background_task_process_dead(task_id: &str) -> bool {
-    let Ok(bytes) = std::fs::read(crate::background::global().status_path_for(task_id)) else {
-        return false;
-    };
-    let Ok(status) = serde_json::from_slice::<crate::background::TaskStatusFile>(&bytes) else {
-        return false;
-    };
-    if status.status != crate::bus::BackgroundTaskStatus::Running {
-        return true;
+/// How a task shown as running actually ended, when there is positive
+/// evidence: the status file's own terminal state (a completed or superseded
+/// task is a success, not a failure), or Failed when the file still says
+/// Running but its owner process is gone. `None` means "still running, or
+/// unknown".
+fn background_task_finished_status(task_id: &str) -> Option<crate::tui::BackgroundTaskRowStatus> {
+    let bytes = std::fs::read(crate::background::global().status_path_for(task_id)).ok()?;
+    let status = serde_json::from_slice::<crate::background::TaskStatusFile>(&bytes).ok()?;
+    match status.status {
+        crate::bus::BackgroundTaskStatus::Completed
+        | crate::bus::BackgroundTaskStatus::Superseded => {
+            return Some(crate::tui::BackgroundTaskRowStatus::Completed);
+        }
+        crate::bus::BackgroundTaskStatus::Running => {}
+        _ => return Some(crate::tui::BackgroundTaskRowStatus::Failed),
     }
     let owner = if status.detached {
         status.pid
     } else {
         status.owner_pid.or(status.pid)
     };
-    owner.is_some_and(|pid| {
-        pid != 0 && pid <= i32::MAX as u32 && !crate::platform::is_process_running(pid)
-    })
+    owner
+        .is_some_and(|pid| {
+            pid != 0 && pid <= i32::MAX as u32 && !crate::platform::is_process_running(pid)
+        })
+        .then_some(crate::tui::BackgroundTaskRowStatus::Failed)
 }

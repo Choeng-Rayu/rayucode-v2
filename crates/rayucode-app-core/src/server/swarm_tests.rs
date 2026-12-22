@@ -1119,3 +1119,43 @@ async fn departing_sole_owner_keeps_its_workers_owned() {
 
 #[path = "swarm_owner_tests.rs"]
 mod owner_notifications;
+
+/// Sibling workers of one coordinator are in the same spawn tree (they may
+/// message each other under `swarm_incoming = refuse`); two independent
+/// top-level sessions are not.
+#[test]
+fn same_spawn_tree_includes_siblings_but_not_unrelated_roots() {
+    let members: HashMap<String, SwarmMember> = [
+        member_with_parent("coord", None),
+        member_with_parent("worker_a", Some("coord")),
+        member_with_parent("worker_b", Some("coord")),
+        member_with_parent("grandchild", Some("worker_a")),
+        member_with_parent("other_root", None),
+    ]
+    .into_iter()
+    .map(|member| (member.session_id.clone(), member))
+    .collect();
+    assert!(super::swarm_same_spawn_tree(
+        &members, "worker_a", "worker_b"
+    ));
+    assert!(super::swarm_same_spawn_tree(
+        &members,
+        "grandchild",
+        "worker_b"
+    ));
+    assert!(super::swarm_same_spawn_tree(
+        &members,
+        "coord",
+        "grandchild"
+    ));
+    assert!(!super::swarm_same_spawn_tree(
+        &members,
+        "worker_a",
+        "other_root"
+    ));
+    assert!(!super::swarm_same_spawn_tree(
+        &members,
+        "coord",
+        "other_root"
+    ));
+}

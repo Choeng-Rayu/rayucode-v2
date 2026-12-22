@@ -372,12 +372,12 @@ pub(super) async fn handle_comm_message(
             if !swarm_session_ids.contains(session_id) {
                 continue;
             }
-            // A session and its own subagents/workers can always talk; the
-            // user's incoming policy covers messages from unrelated sessions.
+            // A session and its own subagents/workers (and those workers with
+            // each other) can always talk; the user's incoming policy covers
+            // messages from unrelated sessions.
             let related = {
                 let members = swarm_members.read().await;
-                super::swarm_is_self_or_ancestor(&members, &from_session, session_id)
-                    || super::swarm_is_self_or_ancestor(&members, session_id, &from_session)
+                super::swarm_same_spawn_tree(&members, &from_session, session_id)
             };
             if !related && incoming_policy == crate::config::SwarmIncomingPolicy::Refuse {
                 refused_targets += 1;

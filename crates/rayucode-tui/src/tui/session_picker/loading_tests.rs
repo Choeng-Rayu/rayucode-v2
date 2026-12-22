@@ -1732,3 +1732,15 @@ fn claude_code_preview_hides_signatures_tool_ids_and_tool_results() {
         assert!(!all.contains(leaked), "preview leaked {leaked:?}: {all}");
     }
 }
+
+/// Legacy OpenCode sessions pass a summary object to the same extractor; its
+/// title and body must still show in the preview.
+#[test]
+fn preview_text_extractor_reads_summary_objects() {
+    let summary =
+        serde_json::json!({"title": "Fix login", "body": "Token refresh failed", "id": "x1"});
+    assert_eq!(
+        extract_text_from_value(&summary),
+        "Fix login\nToken refresh failed"
+    );
+}

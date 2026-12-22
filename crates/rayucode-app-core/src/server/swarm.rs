@@ -82,6 +82,24 @@ pub(super) fn swarm_is_self_or_ancestor(
             .any(|candidate| candidate == ancestor)
 }
 
+/// True when both sessions belong to the same spawn tree: one spawned the
+/// other, or they share a spawner (sibling workers of one coordinator). Used to
+/// exempt a session's own agents from the user's policy on messages from
+/// unrelated sessions (`agents.swarm_incoming`).
+pub(super) fn swarm_same_spawn_tree(
+    members: &HashMap<String, SwarmMember>,
+    a: &str,
+    b: &str,
+) -> bool {
+    let root = |id: &str| {
+        swarm_ancestors(members, id)
+            .last()
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
+    };
+    a == b || root(a) == root(b)
+}
+
 /// Members spawned by `session_id`, directly or transitively.
 pub(super) fn swarm_descendants(
     members: &HashMap<String, SwarmMember>,
@@ -1855,6 +1873,22 @@ pub(super) async fn update_member_status_with_report_tldr(
     event_counter: Option<&Arc<std::sync::atomic::AtomicU64>>,
     swarm_event_tx: Option<&broadcast::Sender<SwarmEvent>>,
 ) {
+    // A user/coordinator cancel marks the worker `stopped` before its turn
+    // unwinds. The cancelled turn then completes Ok on whichever path ran it
+    // (live turn, client-attached processing, headless), and each of those
+    // writes `ready` with a completion report, which reports to the idle
+    // coordinator and restarts coordination right after Esc. A stopped worker
+    // only becomes active again through `running` (a new turn), so ignore a
+    // direct stopped -> ready here, for every caller.
+    if status == "ready"
+        && swarm_members
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|member| member.status == "stopped")
+    {
+        return;
+    }
     let mut completion_report = normalize_completion_report(completion_report);
     let detail_present = detail.is_some();
     let (

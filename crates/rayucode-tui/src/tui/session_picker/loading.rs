@@ -851,6 +851,17 @@ fn extract_text_from_value(value: &serde_json::Value) -> String {
     let blocks = match value {
         serde_json::Value::String(text) => return text.trim().to_string(),
         serde_json::Value::Array(blocks) => blocks,
+        // A single summary object (legacy OpenCode `summary: {title, body}`):
+        // its readable fields only, never ids or signatures.
+        serde_json::Value::Object(map) => {
+            return ["title", "text", "body"]
+                .iter()
+                .filter_map(|key| map.get(*key).and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         _ => return String::new(),
     };
     let mut out: Vec<String> = Vec::new();
