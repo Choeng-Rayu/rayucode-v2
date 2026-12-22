@@ -590,10 +590,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
                     app.set_status_notice("Running subagent");
                 }
                 Err(error) => {
-                    app.push_display_message(DisplayMessage::error(format!(
-                                "{}\nUsage: /subagent [--type <kind>] [--model <name>] [--continue <session_id>] <prompt>",
-                                error
-                            )));
+                    app_mod::commands::report_subagent_spec_error(app, trimmed, &error);
                 }
             }
             return Ok(());

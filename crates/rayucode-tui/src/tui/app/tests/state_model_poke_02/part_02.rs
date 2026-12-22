@@ -350,6 +350,64 @@ fn test_model_command_trailing_space_shows_model_suggestions() {
 }
 
 #[test]
+fn test_subagent_model_flag_suggests_models_until_the_value_is_complete() {
+    let mut app = create_test_app();
+    configure_test_remote_models(&mut app);
+    let commands = |input: &str| -> Vec<String> {
+        app.get_suggestions_for(input)
+            .into_iter()
+            .map(|(cmd, _)| cmd)
+            .collect()
+    };
+
+    assert!(commands("/subagent --model ").contains(&"/subagent --model gpt-5.3-codex ".into()));
+    assert_eq!(
+        commands("/subagent --type research --model g52c").first(),
+        Some(&"/subagent --type research --model gpt-5.2-codex ".to_string())
+    );
+    // The value is complete, so Enter must submit instead of picking a row.
+    for done in [
+        "/subagent --model gpt-5.3-codex ",
+        "/subagent --model gpt-5.3-codex fix the --model",
+        "/subagent explain --model ",
+    ] {
+        assert!(
+            !commands(done).iter().any(|cmd| cmd.contains("gpt-5.2-codex")),
+            "{done}"
+        );
+    }
+
+    let policy = commands("/subagent-model ");
+    assert!(policy.contains(&"/subagent-model gpt-5.3-codex".into()));
+    let inherit = policy.iter().position(|cmd| cmd == "/subagent-model inherit");
+    let model = policy.iter().position(|cmd| cmd == "/subagent-model gpt-5.3-codex");
+    assert!(inherit < model, "settings stay above models");
+}
+
+#[test]
+fn test_unfinished_subagent_command_returns_to_the_composer() {
+    let mut app = create_test_app();
+    let before = app.display_messages.len();
+    crate::tui::app::commands::report_subagent_spec_error(
+        &mut app,
+        "/subagent --model",
+        "Missing value for --model.",
+    );
+    assert_eq!(app.input, "/subagent --model ");
+    assert_eq!(app.cursor_pos, app.input.len());
+    assert_eq!(app.display_messages.len(), before);
+
+    app.input.clear();
+    crate::tui::app::commands::report_subagent_spec_error(
+        &mut app,
+        "/subagent --bad x",
+        "Unknown flag --bad.",
+    );
+    assert!(app.input.is_empty());
+    assert_eq!(app.display_messages.len(), before + 1);
+}
+
+#[test]
 fn test_model_command_provider_suggestions_include_openrouter_routes() {
     let mut app = create_test_app();
     configure_test_remote_openrouter_provider_routes(&mut app);
