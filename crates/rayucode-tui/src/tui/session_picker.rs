@@ -295,7 +295,9 @@ pub struct SessionPicker {
     crashed_session_ids: HashSet<String>,
     last_list_area: Option<Rect>,
     last_preview_area: Option<Rect>,
-    /// Positive-space reservation for the compact session/search panel.
+    /// The preview's message box. `/resume` search takes over this line.
+    search_row: Option<Rect>,
+    /// Positive-space reservation for the compact session panel.
     reserved_panel_area: Option<Rect>,
     /// Whether to show debug/test/canary sessions
     show_test_sessions: bool,
@@ -430,6 +432,7 @@ impl SessionPicker {
             crashed_session_ids,
             last_list_area: None,
             last_preview_area: None,
+            search_row: None,
             reserved_panel_area: None,
             show_test_sessions: false,
             filter_mode: SessionFilterMode::All,
@@ -500,6 +503,7 @@ impl SessionPicker {
             crashed_session_ids: HashSet::new(),
             last_list_area: None,
             last_preview_area: None,
+            search_row: None,
             reserved_panel_area: None,
             show_test_sessions: false,
             filter_mode: SessionFilterMode::All,
@@ -602,6 +606,7 @@ impl SessionPicker {
             crashed_session_ids,
             last_list_area: None,
             last_preview_area: None,
+            search_row: None,
             reserved_panel_area: None,
             show_test_sessions: false,
             filter_mode: SessionFilterMode::All,
@@ -1976,6 +1981,9 @@ impl SessionPicker {
                 .map_or(0, |d| d.as_millis() as u64),
         };
         let (geometry, prepared) = session_view::draw_session_view(frame, area, &view);
+        if geometry.composer.height > 0 {
+            self.search_row = Some(geometry.composer);
+        }
         if let (Some(prepared), Some(cache)) = (prepared, self.preview_cache.as_mut())
             && cache.wrapped_lines.is_empty()
         {
