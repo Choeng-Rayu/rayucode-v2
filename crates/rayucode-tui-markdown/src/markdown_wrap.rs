@@ -279,9 +279,9 @@ fn tokenize_wrap_words(spans: &[Span<'static>]) -> Vec<WrapToken> {
                 if in_spaces {
                     // A new word begins after whitespace: close the previous token.
                     tokens.push(WrapToken {
+                        word_width: pieces_display_width(&word, word_width),
                         word: std::mem::take(&mut word),
                         spaces: std::mem::take(&mut spaces),
-                        word_width,
                         space_width,
                     });
                     word_width = 0;
@@ -297,9 +297,9 @@ fn tokenize_wrap_words(spans: &[Span<'static>]) -> Vec<WrapToken> {
 
     if have_token {
         tokens.push(WrapToken {
+            word_width: pieces_display_width(&word, word_width),
             word,
             spaces,
-            word_width,
             space_width,
         });
     }
@@ -401,9 +401,9 @@ fn tokenize_balanced_wrap(line: &Line<'static>) -> Option<Vec<WrapToken>> {
             } else {
                 if in_spaces {
                     tokens.push(WrapToken {
+                        word_width: pieces_display_width(&word, word_width),
                         word: std::mem::take(&mut word),
                         spaces: std::mem::take(&mut spaces),
-                        word_width,
                         space_width,
                     });
                     word_width = 0;
@@ -422,9 +422,9 @@ fn tokenize_balanced_wrap(line: &Line<'static>) -> Option<Vec<WrapToken>> {
     }
 
     tokens.push(WrapToken {
+        word_width: pieces_display_width(&word, word_width),
         word,
         spaces,
-        word_width,
         space_width,
     });
     Some(tokens)
@@ -441,6 +441,21 @@ fn push_merged_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
         return;
     }
     spans.push(Span::styled(text.to_string(), style));
+}
+
+/// Display width of a word as the renderer measures it: over the whole string
+/// (grapheme-aware), not as a sum of per-code-point widths. They differ for
+/// emoji with a variation selector (`⚠️`: 1 per char, 2 as a cluster), ZWJ
+/// sequences (`👩‍💻`: 4 per char, 2 as a cluster) and some combining marks, and
+/// the mismatch made wrapped-line counts, composer height and scroll math
+/// drift from what is drawn. `per_char` is the running per-char sum, kept as
+/// the fast path for plain ASCII.
+fn pieces_display_width(pieces: &[StyledPiece], per_char: usize) -> usize {
+    if pieces.iter().all(|piece| piece.text.is_ascii()) {
+        return per_char;
+    }
+    let text: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
+    unicode_width::UnicodeWidthStr::width(text.as_str())
 }
 
 fn push_piece_char(pieces: &mut Vec<StyledPiece>, ch: char, style: Style) {
@@ -567,4 +582,35 @@ pub fn progress_line(label: &str, progress: f32, width: usize) -> Line<'static> 
         Span::styled(bar, Style::default().fg(rgb(129, 199, 132))),
         Span::styled(format!(" {}%", pct), Style::default().dim()),
     ])
+}
+
+#[cfg(test)]
+mod grapheme_width_tests {
+    use super::*;
+
+    /// Words made of emoji with a variation selector (`⚠️`: 1 cell per code
+    /// point, 2 cells as drawn) must be wrapped by their drawn width, so no
+    /// wrapped line is wider than the limit when the terminal draws it.
+    #[test]
+    fn wrapped_lines_fit_when_measured_like_the_renderer() {
+        let text = "⚠️warn ⚠️warn ⚠️warn ⚠️warn ⚠️warn ⚠️warn ⚠️warn ⚠️warn";
+        // Per code point each word is 5 cells, as drawn it is 6. Counting
+        // trailing spaces, the old math fit three words in 18 (6+6+6) on a
+        // line that draws 20 cells wide.
+        let width = 18;
+        let lines = wrap_line(Line::from(text.to_string()), width, |_| None);
+        assert!(lines.len() > 1, "text must wrap at width {width}");
+        for line in &lines {
+            let drawn: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            let drawn_width = unicode_width::UnicodeWidthStr::width(drawn.trim_end());
+            assert!(
+                drawn_width <= width,
+                "line {drawn:?} is {drawn_width} cells wide, over {width}"
+            );
+        }
+    }
 }
