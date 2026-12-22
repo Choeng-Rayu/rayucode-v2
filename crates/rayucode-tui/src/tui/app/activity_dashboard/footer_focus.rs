@@ -48,7 +48,7 @@ impl App {
             || self.login_picker_overlay.is_some()
             || self.copy_selection_mode
             || self.transcript_view.is_some()
-            || self.theme_picker_selected().is_some()
+            || self.setting_picker_open()
             || self.panel_image_preview.is_some()
             || self.login_input_hint().is_some()
             || self.inline_interactive_state.is_some()

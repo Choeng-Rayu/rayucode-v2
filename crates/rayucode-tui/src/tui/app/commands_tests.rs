@@ -251,6 +251,7 @@ mod colors {
             fn drop(&mut self) {
                 let mut config = crate::config::Config::load();
                 config.display.colors.clear();
+                config.display.khmer_font.clear();
                 let _ = config.save();
                 rayucode_tui_style::set_palette(rayucode_tui_style::Palette::default());
             }
@@ -260,6 +261,7 @@ mod colors {
         {
             let mut config = crate::config::Config::load();
             config.display.colors.clear();
+            config.display.khmer_font.clear();
             let _ = config.save();
         }
         body();
@@ -342,6 +344,92 @@ mod colors {
         assert!(last_message(&app).contains("Active TUI theme: light-ansi"));
         assert!(dispatch_local_command(&mut app, "/theme dark"));
         assert_eq!(crate::config::Config::load().display.theme, "dark");
+    }
+
+    #[test]
+    fn font_picker_shows_both_letters_and_saves_the_chosen_ones() {
+        use crate::tui::khmer_text::{has_khmer, own_letters};
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        with_clean_config(|| {
+            let mut app = create_test_app();
+            crate::config::Config::set_display_khmer_font("terminal").unwrap();
+            let screen = |app: &crate::tui::app::App, width: u16| {
+                let backend = ratatui::backend::TestBackend::new(width, 24);
+                let mut terminal = ratatui::Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|frame| crate::tui::ui::draw(frame, app))
+                    .unwrap();
+                let buffer = terminal.backend().buffer().clone();
+                let rows = buffer.content.chunks(width.into());
+                rows.map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+            };
+            let has_pieces =
+                |row: &str| row.contains(|ch| ('\u{f4000}'..'\u{fffff}').contains(&ch));
+            app.set_input_for_test("keep this");
+
+            assert!(dispatch_local_command(&mut app, "/config-font"));
+            for width in [100, 40] {
+                let rows = screen(&app, width);
+                let row_of = |text: &str| rows.iter().position(|row| row.contains(text)).unwrap();
+                let (rayu, own) = (row_of("Rayu's letters"), row_of("Your terminal's letters"));
+                let below = usize::from(width == 40);
+                assert!(has_pieces(&rows[rayu + below]), "{width}: {rows:#?}");
+                assert!(has_khmer(&rows[own + below]), "{width}: {rows:#?}");
+                assert!(
+                    rows[own].contains("❯ Your terminal's letters"),
+                    "the saved choice"
+                );
+            }
+
+            // Cancelling changes nothing.
+            app.handle_key(KeyCode::Up, KeyModifiers::NONE).unwrap();
+            app.handle_key(KeyCode::Esc, KeyModifiers::NONE).unwrap();
+            assert!(app.khmer_font.picker().is_none());
+            assert!(!own_letters());
+            let saved = || crate::config::Config::load().display.khmer_font;
+            assert_eq!(saved(), "terminal");
+
+            for (key, letters, own) in [
+                (KeyCode::Up, "rayu", true),
+                (KeyCode::Down, "terminal", false),
+            ] {
+                assert!(dispatch_local_command(&mut app, "/config-font"));
+                app.handle_key(key, KeyModifiers::NONE).unwrap();
+                app.handle_key(KeyCode::Enter, KeyModifiers::NONE).unwrap();
+                assert!(app.khmer_font.picker().is_none());
+                assert_eq!(saved(), letters);
+                assert_eq!(own_letters(), own);
+                assert!(last_message(&app).starts_with("Khmer now has"));
+                let rows = screen(&app, 100).concat();
+                assert!(
+                    !has_pieces(&rows) && !has_khmer(&rows),
+                    "the samples are gone"
+                );
+            }
+            assert_eq!(app.input(), "keep this");
+        });
+    }
+
+    #[test]
+    fn typing_khmer_points_at_the_font_command_until_the_user_has_chosen() {
+        with_clean_config(|| {
+            let mut app = create_test_app();
+            let tip = |app: &crate::tui::app::App| {
+                crate::tui::TuiState::status_notice(app)
+                    .is_some_and(|notice| notice.contains("/config-font"))
+            };
+            app.set_input_for_test("hello");
+            assert!(!app.poll_khmer_font() && !tip(&app));
+            app.set_input_for_test("សួស្ដី");
+            assert!(app.poll_khmer_font() && tip(&app));
+
+            crate::config::Config::set_display_khmer_font("terminal").unwrap();
+            let mut app = create_test_app();
+            app.set_input_for_test("សួស្ដី");
+            assert!(!app.poll_khmer_font() && !tip(&app));
+        });
     }
 
     #[test]

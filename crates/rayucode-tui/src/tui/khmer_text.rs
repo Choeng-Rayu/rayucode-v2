@@ -1,12 +1,23 @@
-//! Room for Khmer letters on a line the user is typing.
+//! Khmer text in terminal columns.
 //!
-//! A terminal gives most Khmer letters one column, but many are drawn wider than
-//! that, so the letters pile up. Here each syllable gets as many columns as it
-//! needs, and stays in one cell so the terminal joins its parts.
+//! There are two ways to draw it, and `/config-font` chooses:
+//! - with Rayu's own letters, which are one column wide each and need the font
+//!   Rayu Khmer (see [`khmer_pieces`]), or
+//! - with the letters of the terminal. It gives most of them one column, but many
+//!   are drawn wider than that, so the letters pile up. Here each syllable gets as
+//!   many columns as it needs, and stays in one cell so the terminal joins its
+//!   parts.
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use ratatui::{buffer::Buffer, layout::Rect, style::Style, text::Line};
+use super::khmer_pieces;
+use ratatui::{
+    buffer::{Buffer, Cell},
+    layout::Rect,
+    style::Style,
+    text::Line,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -16,6 +27,39 @@ const COENG: char = '\u{17d2}';
 /// it is not drawn together with the text around it, so what follows starts in
 /// its exact column.
 const FILLER: &str = "\u{a0}";
+
+/// Decided when the first Khmer letter is drawn, so that it costs nothing before.
+#[cfg(not(test))]
+static OWN_LETTERS: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(super::khmer_font::start_with_rayu_letters()));
+#[cfg(test)]
+thread_local! {
+    static OWN_LETTERS: AtomicBool = const { AtomicBool::new(false) };
+}
+
+fn with_own_letters_flag<T>(run: impl FnOnce(&AtomicBool) -> T) -> T {
+    #[cfg(not(test))]
+    return run(&OWN_LETTERS);
+    #[cfg(test)]
+    return OWN_LETTERS.with(run);
+}
+
+/// Whether Khmer is drawn with Rayu's own letters.
+pub(crate) fn own_letters() -> bool {
+    with_own_letters_flag(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Choose the letters. Text that is already laid out has to be laid out again.
+pub(crate) fn set_own_letters(own: bool) {
+    with_own_letters_flag(|flag| flag.store(own, Ordering::Relaxed));
+}
+
+/// `syllable` in Rayu's own letters, if they are in use and have it.
+fn own_pieces(syllable: &str) -> Option<String> {
+    (is_khmer(syllable) && own_letters())
+        .then(|| khmer_pieces::pieces(syllable))
+        .flatten()
+}
 
 fn is_consonant(ch: char) -> bool {
     ('\u{1780}'..='\u{17b3}').contains(&ch)
@@ -43,13 +87,20 @@ fn syllables(text: &str) -> Vec<String> {
     out
 }
 
-/// Columns a syllable needs. The widths are hundredths of a column, measured
-/// with the Khmer font macOS uses in terminals; other Khmer fonts have about the
-/// same proportions.
+/// Columns a syllable needs.
 fn columns(syllable: &str) -> usize {
-    let counted = syllable.width();
+    match own_pieces(syllable) {
+        Some(pieces) => pieces.chars().count(),
+        None => terminal_columns(syllable),
+    }
+}
+
+/// The same with the letters of the terminal. The widths are hundredths of a
+/// column, measured with the Khmer font macOS uses in terminals; other Khmer fonts
+/// have about the same proportions.
+fn terminal_columns(syllable: &str) -> usize {
     if !is_khmer(syllable) {
-        return counted;
+        return syllable.width();
     }
     if terminal_slides() {
         return ratatui::buffer::sliding_columns(syllable).max(1);
@@ -126,10 +177,17 @@ pub(crate) fn char_lost_columns(text: &str) -> Vec<usize> {
     }
     let mut out = Vec::with_capacity(text.len());
     for syllable in syllables(text) {
-        out.push(ratatui::buffer::lost_columns(&syllable));
+        out.push(lost_columns(&syllable));
         out.extend(syllable.chars().skip(1).map(|_| 0));
     }
     out
+}
+
+fn lost_columns(syllable: &str) -> usize {
+    if !terminal_slides() || own_pieces(syllable).is_some() {
+        return 0;
+    }
+    ratatui::buffer::lost_columns(syllable)
 }
 
 fn terminal_slides() -> bool {
@@ -152,27 +210,26 @@ static STAND_INS: LazyLock<Mutex<StandIns>> = LazyLock::new(Mutex::default);
 #[derive(Default)]
 struct StandIns {
     syllables: Vec<String>,
-    chars: HashMap<String, char>,
+    numbers: HashMap<String, usize>,
 }
 
 fn stand_in(syllable: &str) -> Option<char> {
     let mut known = STAND_INS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ch) = known.chars.get(syllable) {
-        return Some(*ch);
-    }
-    let index = known.syllables.len();
-    if index >= MAX_STAND_INS {
-        return None;
-    }
-    let lost = if terminal_slides() {
-        ratatui::buffer::lost_columns(syllable).min(3) as u32
-    } else {
-        0
+    let number = match known.numbers.get(syllable) {
+        Some(number) => *number,
+        None => {
+            let number = known.syllables.len();
+            if number >= MAX_STAND_INS {
+                return None;
+            }
+            known.syllables.push(syllable.to_string());
+            known.numbers.insert(syllable.to_string(), number);
+            number
+        }
     };
-    let ch = char::from_u32(FIRST_STAND_IN + lost * QUARTER + index as u32)?;
-    known.syllables.push(syllable.to_string());
-    known.chars.insert(syllable.to_string(), ch);
-    Some(ch)
+    drop(known);
+    let lost = lost_columns(syllable).min(3) as u32;
+    char::from_u32(FIRST_STAND_IN + lost * QUARTER + number as u32)
 }
 
 fn syllable_for(ch: char) -> Option<String> {
@@ -230,11 +287,19 @@ pub(crate) fn unpack(text: &str) -> String {
 }
 
 /// What goes into the cells of `syllable`, one text per column.
+fn cell_texts(syllable: &str) -> Vec<String> {
+    match own_pieces(syllable) {
+        Some(pieces) => pieces.chars().map(String::from).collect(),
+        None => terminal_cell_texts(syllable, terminal_slides()),
+    }
+}
+
+/// The same with the letters of the terminal.
 ///
-/// Apple Terminal gets it whole; the drawing code lays it out. Other terminals
-/// count a column for each letter, so each gets its own cell. A filler there
-/// would erase it.
-fn cell_texts(syllable: &str, slides: bool) -> Vec<String> {
+/// Apple Terminal gets a syllable whole; the drawing code lays it out. Other
+/// terminals count a column for each letter, so each gets its own cell. A filler
+/// there would erase it.
+fn terminal_cell_texts(syllable: &str, slides: bool) -> Vec<String> {
     if slides || !is_khmer(syllable) {
         return vec![syllable.to_string()];
     }
@@ -246,6 +311,57 @@ fn cell_texts(syllable: &str, slides: bool) -> Vec<String> {
         }
     }
     out
+}
+
+thread_local! {
+    /// The row of the frame that shows the letters of the terminal although Rayu's
+    /// own are in use: the sample of `/config-font`.
+    static PLAIN_ROW: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+/// Last step of every frame: put the syllables back, and give Khmer from panels
+/// that do not pack their text the same letters.
+pub(crate) fn finish_frame(buf: &mut Buffer, area: Rect) {
+    unpack_cells(buf, area);
+    let plain_row = PLAIN_ROW.take();
+    let area = area.intersection(buf.area);
+    for y in area.rows().map(|row| row.y) {
+        let khmer = |x| is_khmer(buf[(x, y)].symbol());
+        if Some(y) != plain_row && (area.left()..area.right()).any(khmer) && own_letters() {
+            draw_plain_khmer(buf, area, y);
+        }
+    }
+}
+
+/// Draw `text` with one of the two kinds of letters, whichever is in use.
+pub(crate) fn draw_sample(
+    buf: &mut Buffer,
+    at: (u16, u16),
+    width: u16,
+    text: &str,
+    style: Style,
+    own: bool,
+) {
+    if !own && own_letters() {
+        PLAIN_ROW.set(Some(at.1));
+    }
+    let letters = |syllable: &str| {
+        let pieces = (own && is_khmer(syllable))
+            .then(|| khmer_pieces::pieces(syllable))
+            .flatten();
+        match pieces {
+            Some(pieces) => pieces.chars().map(String::from).collect(),
+            None => {
+                let mut cells = terminal_cell_texts(syllable, terminal_slides());
+                cells.resize(
+                    terminal_columns(syllable).max(cells.len()),
+                    FILLER.to_string(),
+                );
+                cells
+            }
+        }
+    };
+    draw_with(buf, at, width, text, style, letters);
 }
 
 /// Put the syllables back into cells drawn from packed text.
@@ -275,7 +391,9 @@ pub(crate) fn unpack_cells(buf: &mut Buffer, area: Rect) {
             if ch == PADDING {
                 cell.set_symbol(FILLER);
             } else if let Some(syllable) = syllable_for(ch) {
-                for text in cell_texts(&syllable, terminal_slides()) {
+                let texts = cell_texts(&syllable);
+                after_khmer = texts.iter().any(|text| is_khmer(text));
+                for text in texts {
                     // Only into its own columns: text drawn over it may be next.
                     let own = filled <= x
                         || filled >= area.right()
@@ -287,10 +405,115 @@ pub(crate) fn unpack_cells(buf: &mut Buffer, area: Rect) {
                     buf[(filled, y)].set_symbol(&text);
                     filled += 1;
                 }
-                after_khmer = true;
             }
         }
     }
+}
+
+/// A gap this wide separates texts. A single space only separates words.
+const GAP: usize = 2;
+
+/// Draw plain Khmer in row `y` with Rayu's own letters.
+///
+/// Panels that do not pack their text give each letter a column, which is not the
+/// room its pieces need. So every text is laid out again from where it starts, and
+/// the gap after it takes up the difference: what follows stays in place.
+fn draw_plain_khmer(buf: &mut Buffer, area: Rect, y: u16) {
+    let mut x = area.left();
+    while x < area.right() {
+        let symbol = buf[(x, y)].symbol();
+        if !is_khmer(symbol) {
+            x += symbol.width().max(1) as u16;
+            continue;
+        }
+        let start = x;
+        let (parts, end) = plain_text_from(buf, area, (start, y));
+        x = end;
+        // The next text, or the edge of a box, which may touch this one.
+        let next = (end..area.right()).find(|&x| !is_blank(buf[(x, y)].symbol()));
+        let limit = match next {
+            Some(next) if next > end => next - 1,
+            Some(next) => next,
+            None => area.right(),
+        };
+        // Letters without pieces keep the whole text as it is.
+        let Some(parts) = parts
+            .into_iter()
+            .map(|(text, cell)| {
+                if is_khmer(&text) {
+                    let pieces = khmer_pieces::pieces(&text)?;
+                    return Some((pieces.chars().map(String::from).collect(), cell));
+                }
+                let mut columns = vec![text];
+                columns.resize(columns[0].width().max(1), String::new());
+                Some((columns, cell))
+            })
+            .collect::<Option<Vec<(Vec<String>, Cell)>>>()
+        else {
+            continue;
+        };
+        let mut at = start;
+        for (columns, mut cell) in parts {
+            if at + columns.len() as u16 > limit {
+                break;
+            }
+            for text in &columns {
+                cell.set_symbol(if text.is_empty() { " " } else { text });
+                buf[(at, y)] = cell.clone();
+                at += 1;
+            }
+        }
+        for x in at..end {
+            buf[(x, y)].set_symbol(" ");
+        }
+        x = x.max(at);
+    }
+}
+
+fn is_blank(symbol: &str) -> bool {
+    symbol == " " || symbol == FILLER || symbol.is_empty()
+}
+
+/// Part of a box or a scrollbar.
+fn is_line(symbol: &str) -> bool {
+    symbol.starts_with(|ch| ('\u{2500}'..='\u{259f}').contains(&ch))
+}
+
+/// The syllables and other characters from `at` up to the next gap or line, each
+/// with the cell it was in, and the column after them.
+fn plain_text_from(buf: &Buffer, area: Rect, at: (u16, u16)) -> (Vec<(String, Cell)>, u16) {
+    let (mut x, y) = at;
+    let mut parts: Vec<(String, Cell)> = Vec::new();
+    let (mut end, mut gap) = (x, 0);
+    while x < area.right() {
+        let cell = &buf[(x, y)];
+        let symbol = cell.symbol();
+        if is_blank(symbol) {
+            gap += 1;
+            if gap == GAP {
+                break;
+            }
+            x += 1;
+            continue;
+        }
+        if is_line(symbol) {
+            break;
+        }
+        if gap > 0 {
+            parts.push((" ".to_string(), buf[(x - 1, y)].clone()));
+            gap = 0;
+        }
+        x += symbol.width().max(1) as u16;
+        match parts.last_mut() {
+            // A letter written below was put into a cell of its own.
+            Some((last, _)) if last.ends_with(COENG) && symbol.starts_with(is_consonant) => {
+                last.push_str(symbol);
+            }
+            _ => parts.push((symbol.to_string(), cell.clone())),
+        }
+        end = x.min(area.right());
+    }
+    (parts, end)
 }
 
 /// Shorten the text left of `panel` where its Khmer would push the panel's own
@@ -326,7 +549,7 @@ fn fits(buf: &Buffer, y: u16) -> bool {
         // The text may or may not be unpacked yet.
         lost += rayucode_tui_markdown::lost_columns(symbol);
         if is_khmer(symbol) {
-            lost += ratatui::buffer::lost_columns(symbol);
+            lost += lost_columns(symbol);
         }
     }
     lost <= won
@@ -394,48 +617,52 @@ pub(crate) fn whole_letters(text: &str, start: usize, end: usize) -> (usize, usi
 /// stays in view.
 pub(crate) fn draw_typed_text(
     buf: &mut Buffer,
-    (x, y): (u16, u16),
+    at: (u16, u16),
     width: u16,
     text: &str,
     style: Style,
 ) -> u16 {
+    draw_with(buf, at, width, text, style, |syllable| {
+        let mut cells = cell_texts(syllable);
+        cells.resize(columns(syllable), FILLER.to_string());
+        cells
+    })
+}
+
+/// [`draw_typed_text`] with the cells of each syllable from `letters`.
+fn draw_with(
+    buf: &mut Buffer,
+    (x, y): (u16, u16),
+    width: u16,
+    text: &str,
+    style: Style,
+    letters: impl Fn(&str) -> Vec<String>,
+) -> u16 {
     let width = usize::from(width);
-    let parts: Vec<(String, usize)> = syllables(text)
-        .into_iter()
+    let parts: Vec<Vec<String>> = syllables(text)
+        .iter()
         .filter(|part| !part.contains(char::is_control))
-        .map(|part| {
-            let columns = columns(&part);
-            (part, columns)
-        })
-        .filter(|(_, columns)| *columns > 0)
+        .map(|part| letters(part))
+        .filter(|cells| !cells.is_empty())
         .collect();
-    let mut used: usize = parts.iter().map(|(_, columns)| columns).sum();
+    let mut used: usize = parts.iter().map(Vec::len).sum();
     let mut first = 0;
     let cut = used > width;
     if cut {
         while first < parts.len() && used + 1 > width {
-            used -= parts[first].1;
+            used -= parts[first].len();
             first += 1;
         }
     }
+    let ellipsis = (cut && width > 0).then(|| vec!["…".to_string()]);
     let mut at = x;
-    let mut put = |symbol: &str, columns: usize| {
-        let texts = cell_texts(symbol, terminal_slides());
-        for i in 0..columns {
-            let Some(cell) = buf.cell_mut((at + i as u16, y)) else {
-                break;
-            };
-            cell.set_symbol(texts.get(i).map_or(FILLER, String::as_str))
+    for symbol in ellipsis.iter().chain(&parts[first..]).flatten() {
+        if let Some(cell) = buf.cell_mut((at, y)) {
+            // A plain space would join the words into one run; see FILLER.
+            cell.set_symbol(if symbol == " " { FILLER } else { symbol })
                 .set_style(style);
         }
-        at += columns as u16;
-    };
-    if cut && width > 0 {
-        put("…", 1);
-    }
-    for (part, columns) in &parts[first..] {
-        // A plain space would join the words into one run; see FILLER.
-        put(if part == " " { FILLER } else { part }, *columns);
+        at += 1;
     }
     at
 }
@@ -450,6 +677,144 @@ mod tests {
         let end = draw_typed_text(&mut buf, (0, 0), width, text, Style::default());
         let row = (0..end).map(|x| buf[(x, 0)].symbol().replace(FILLER, " "));
         (row.collect(), end)
+    }
+
+    /// Rayu's own letters while it lives.
+    struct OwnLetters;
+
+    impl OwnLetters {
+        fn on() -> Self {
+            set_own_letters(true);
+            Self
+        }
+    }
+
+    impl Drop for OwnLetters {
+        fn drop(&mut self) {
+            set_own_letters(false);
+        }
+    }
+
+    fn row(buf: &Buffer, y: u16) -> String {
+        let cells = buf.area.left()..buf.area.right();
+        cells.map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    fn pieces(text: &str) -> String {
+        let shown = |syllable: &String| khmer_pieces::pieces(syllable).unwrap_or(syllable.clone());
+        syllables(text).iter().map(shown).collect()
+    }
+
+    #[test]
+    fn own_letters_take_one_column_each() {
+        let _own = OwnLetters::on();
+        for (text, expected) in [
+            ("ដ", 1),
+            ("ស", 1),
+            ("សា", 2),
+            ("ខ្មែរ", 3),
+            ("ស្ត្រី", 2),
+            ("ហើយ", 3),
+        ] {
+            let (cells, end) = draw(text, 20);
+            assert_eq!(end, expected, "{text}");
+            assert_eq!(cells.concat(), pieces(text));
+            assert_eq!(
+                char_columns(text).iter().sum::<usize>(),
+                usize::from(expected)
+            );
+            assert_eq!(char_lost_columns(text).iter().sum::<usize>(), 0);
+        }
+    }
+
+    #[test]
+    fn own_letters_survive_packing() {
+        let _own = OwnLetters::on();
+        for text in [
+            "ខ្មែរ ហើយ ដុណា",
+            "fix ស្រុក in a.rs, ខ្ញុំ  ok",
+            "ថ្ា ្ ា នែើ",
+            "日本 ខ្មែរ é",
+        ] {
+            let packed = pack(text);
+            assert_eq!(unpack(&packed), text);
+            assert_eq!(packed.width(), char_columns(text).iter().sum::<usize>());
+            if text.starts_with("ថ្ា") {
+                continue; // drawn with the letters of the terminal
+            }
+            let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
+            buf.set_string(0, 0, &packed, Style::default());
+            finish_frame(&mut buf, Rect::new(0, 0, 40, 1));
+            // A wide letter leaves the cell after it empty.
+            let shown = row(&buf, 0).replace(' ', "");
+            assert_eq!(shown, pieces(text).replace(' ', ""), "{text}");
+            assert_eq!(rayucode_tui_markdown::lost_columns(&packed), 0);
+        }
+    }
+
+    #[test]
+    fn plain_text_of_panels_gets_own_letters_and_moves_nothing() {
+        let _own = OwnLetters::on();
+        let area = Rect::new(0, 0, 40, 4);
+        let mut buf = Buffer::empty(area);
+        let lines = [
+            "│ ភាសាខ្មែរ ខ្ញុំ a.rs    12m │",
+            "│ no Khmer      here    12m │",
+            "ស្រុក│ប្រាសាទ│",
+            "នែើ ខ្មែរ",
+        ];
+        for (y, line) in (0..).zip(lines) {
+            buf.set_string(0, y, line, Style::default());
+        }
+        let before = buf.clone();
+        finish_frame(&mut buf, area);
+        assert_eq!(row(&buf, 1), row(&before, 1));
+        assert_eq!(row(&buf, 3), row(&before, 3), "one syllable has no pieces");
+        for (y, texts) in [(0, vec!["ភាសាខ្មែរ ខ្ញុំ a.rs"]), (2, vec!["ស្រុក", "ប្រាសាទ"])]
+        {
+            let shown = row(&buf, y);
+            for text in texts {
+                assert!(shown.contains(&pieces(text)), "{shown}");
+            }
+            assert!(!has_khmer(&shown), "{shown}");
+            for x in (0..40).filter(|&x| ["│", "1", "2", "m"].contains(&before[(x, y)].symbol()))
+            {
+                assert_eq!(buf[(x, y)], before[(x, y)], "column {x} of {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_text_without_room_is_cut_and_not_what_follows() {
+        let _own = OwnLetters::on();
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        // Two columns as plain text, but ណ alone needs two.
+        buf.set_string(0, 0, "ណដ│x", Style::default());
+        finish_frame(&mut buf, area);
+        assert_eq!(row(&buf, 0), format!("{}│x", pieces("ណ")));
+    }
+
+    #[test]
+    fn samples_show_both_kinds_of_letters_at_once() {
+        const TEXT: &str = "ខ្មែរ";
+        let area = Rect::new(0, 0, 20, 2);
+        for own in [false, true] {
+            set_own_letters(own);
+            let mut buf = Buffer::empty(area);
+            for (y, own) in [(0, true), (1, false)] {
+                draw_sample(&mut buf, (2, y), 18, TEXT, Style::default(), own);
+            }
+            finish_frame(&mut buf, area);
+            assert_eq!(row(&buf, 0).trim(), pieces(TEXT));
+            assert_eq!(row(&buf, 1).replace(FILLER, "").trim(), TEXT);
+            // The next frame has no sample in that row.
+            let mut buf = Buffer::empty(area);
+            buf.set_string(0, 1, TEXT, Style::default());
+            finish_frame(&mut buf, area);
+            assert_eq!(has_khmer(&row(&buf, 1)), !own);
+        }
+        set_own_letters(false);
     }
 
     #[test]
@@ -501,9 +866,9 @@ mod tests {
             ("កី", vec!["កី"]),
             ("a", vec!["a"]),
         ] {
-            assert_eq!(cell_texts(text, false), cells);
+            assert_eq!(terminal_cell_texts(text, false), cells);
             assert!(cells.len() <= columns_elsewhere(text, true).max(1));
-            assert_eq!(cell_texts(text, true), [text]);
+            assert_eq!(terminal_cell_texts(text, true), [text]);
         }
     }
 
@@ -547,6 +912,14 @@ mod tests {
             "្",
             "a sign with no letter stays visible"
         );
+    }
+
+    #[test]
+    fn own_letters_show_no_waiting_sign() {
+        let _own = OwnLetters::on();
+        for typed in ["សួស", "សួស្"] {
+            assert_eq!(draw(typed, 20).0.concat(), pieces("សួស"));
+        }
     }
 
     #[test]

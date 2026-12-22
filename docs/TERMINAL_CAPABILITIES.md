@@ -121,6 +121,18 @@ tmux is the most common source of rendering issues in TUI apps because it interp
 - **TERM mismatch**: If the inner `TERM` doesn't match tmux's advertised capabilities (e.g., app sees `xterm-256color` but tmux only passes `screen-256color`), color/capability negotiation fails silently.
 - **Clipboard**: OSC 52 clipboard support works but must be explicitly enabled (`set -g set-clipboard on`).
 
+### Khmer letters
+
+Terminals draw joined Khmer letters in different ways, mostly badly: letters
+overlap, or the rest of the row moves. `/config-font` installs a small font with
+ready-made letter groups, cut into pieces of one column, and shows a line with these
+and one with the letters of the terminal to choose from. Rayu prints the pieces as
+private characters from U+F4000, behind those of Nerd Fonts, so columns, highlights
+and the cursor stay exact in every terminal that can show icon fonts.
+
+The choice is saved as `display.khmer_font = "rayu"` or `"terminal"`. See
+[Rayu Khmer](../assets/fonts/rayu-khmer/README.md) for what each terminal needs.
+
 ### Adaptive terminal theme
 
 With `display.theme = "auto"` (the default), rayu queries the terminal's

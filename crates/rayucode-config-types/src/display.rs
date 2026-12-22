@@ -106,6 +106,12 @@ pub struct DisplayConfig {
     /// when the terminal switches light/dark mode. Default: auto.
     #[serde(default)]
     pub theme: String,
+    /// Which letters Khmer text is drawn with: "rayu" for Rayu's own, which need
+    /// its font, or "terminal" for those of the terminal. Empty until the user
+    /// chooses with `/config-font`, which also installs the font; until then as
+    /// "terminal".
+    #[serde(default)]
+    pub khmer_font: String,
     /// Per-role color overrides, e.g. `user = "#8ab4f8"`. Any TUI color can be
     /// configured: the named roles are substituted directly, and ad hoc shades
     /// used by widgets follow the role they belong to. Run `/colors` to list
@@ -242,6 +248,7 @@ impl Default for DisplayConfig {
             native_scrollbars: NativeScrollbarConfig::default(),
             keybinding_hints: true,
             theme: String::new(),
+            khmer_font: String::new(),
             colors: std::collections::BTreeMap::new(),
             active_sessions_manager: false,
             external_sessions: true,

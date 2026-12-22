@@ -451,6 +451,10 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
     lines.push(help_entry("/config edit", "Open config in $EDITOR"));
     lines.push(help_entry("/theme", "Preview and save a terminal theme"));
     lines.push(help_entry(
+        "/config-font",
+        "Choose the letters for Khmer text",
+    ));
+    lines.push(help_entry(
         "/transcript view",
         "Read and search the current transcript",
     ));

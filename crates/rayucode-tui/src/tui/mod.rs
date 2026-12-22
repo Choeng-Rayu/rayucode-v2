@@ -47,7 +47,10 @@ mod info_widget_layout;
 mod info_widget_overview;
 mod info_widget_settle;
 pub mod info_widget_stability;
+mod jsonc;
 pub mod keybind;
+mod khmer_font;
+mod khmer_pieces;
 mod khmer_text;
 mod layout_utils;
 pub mod login_picker;
@@ -1178,6 +1181,13 @@ pub trait TuiState {
     }
     fn theme_picker_selected(&self) -> Option<usize> {
         None
+    }
+    /// The open `/config-font` picker: its selected choice and a note.
+    fn font_picker(&self) -> Option<(usize, &str)> {
+        None
+    }
+    fn setting_picker_open(&self) -> bool {
+        self.theme_picker_selected().is_some() || self.font_picker().is_some()
     }
     /// Whether the screen is currently in the terminal-style cleared state
     /// produced by Ctrl+L / Cmd+L: the transcript ends in a blank spacer, the

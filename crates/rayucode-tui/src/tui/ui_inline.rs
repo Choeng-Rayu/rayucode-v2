@@ -6,11 +6,166 @@ fn inline_view_display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-pub(super) fn draw_theme_picker(frame: &mut Frame, area: Rect, selected: usize) {
-    let presets = rayucode_tui_style::ALL_THEME_PRESETS;
-    if area.is_empty() {
+/// A list of choices for one setting, above the message box.
+pub(super) enum SettingPicker<'a> {
+    Theme(usize),
+    KhmerFont { selected: usize, note: &'a str },
+}
+
+/// Joined letters, letters below and vowels in front: what terminals get wrong.
+const KHMER_SAMPLE: &str = "ភាសាខ្មែរ ខ្ញុំ ស្រុក ប្រាសាទ ហើយ";
+/// Columns of the names of the letters, before the sample.
+const LETTERS_NAME_WIDTH: u16 = 23;
+/// Room for a name and its sample on one row.
+const SAMPLE_ON_ROW_WIDTH: u16 = LETTERS_NAME_WIDTH + 34;
+
+impl<'a> SettingPicker<'a> {
+    pub(super) fn open(app: &'a dyn TuiState) -> Option<Self> {
+        if let Some((selected, note)) = app.font_picker() {
+            return Some(Self::KhmerFont { selected, note });
+        }
+        app.theme_picker_selected().map(Self::Theme)
+    }
+
+    pub(super) fn rows(&self, width: u16) -> u16 {
+        match self {
+            Self::Theme(_) => rayucode_tui_style::ALL_THEME_PRESETS.len() as u16 + 1,
+            Self::KhmerFont { note, .. } => {
+                let rows_each = 1 + u16::from(width < SAMPLE_ON_ROW_WIDTH);
+                1 + 2 * rows_each + note_lines(note, width).len() as u16
+            }
+        }
+    }
+
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect) {
+        if area.is_empty() {
+            return;
+        }
+        match *self {
+            Self::Theme(selected) => draw_theme_picker(frame, area, selected),
+            Self::KhmerFont { selected, note } => {
+                draw_khmer_font_picker(frame, area, selected, note)
+            }
+        }
+    }
+}
+
+fn note_lines(note: &str, width: u16) -> Vec<Line<'static>> {
+    if note.is_empty() {
+        return Vec::new();
+    }
+    let line = Line::styled(note.to_string(), Style::default().fg(dim_color()));
+    crate::tui::markdown::wrap_line(line, width.into())
+}
+
+fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, selected: usize, note: &str) {
+    use crate::tui::app::commands_font::CHOICES;
+    use crate::tui::khmer_font::Letters;
+    use crate::tui::khmer_text::draw_sample;
+
+    let name = |letters: Letters| match letters {
+        Letters::Rayu => "Rayu's letters",
+        Letters::Terminal => "Your terminal's letters",
+    };
+    let selected_style = Style::default().fg(accent_color()).bold();
+    let dim = Style::default().fg(dim_color());
+    let put = |frame: &mut Frame, row: u16, text: String, style: Style| {
+        let line =
+            truncate_line_with_ellipsis_to_width(&Line::styled(text, style), area.width.into());
+        let row = Rect::new(area.x, area.y + row, area.width, 1);
+        frame.render_widget(Paragraph::new(line), row);
+    };
+    if area.height == 1 {
+        put(
+            frame,
+            0,
+            format!("Khmer › {}", name(CHOICES[selected])),
+            selected_style,
+        );
         return;
     }
+    let hint = if area.width >= 62 {
+        "Khmer · Which line looks right? · ↑↓ · Enter save · Esc cancel"
+    } else {
+        "Khmer · ↑↓ · Enter save · Esc"
+    };
+    put(frame, 0, hint.to_string(), dim);
+
+    let on_one_row = area.width >= SAMPLE_ON_ROW_WIDTH;
+    let rows_each = if on_one_row { 1 } else { 2 };
+    let visible = usize::from((area.height - 1) / rows_each).clamp(1, CHOICES.len());
+    let start = selected.saturating_sub(visible - 1);
+    let mut row = 1;
+    for (index, letters) in CHOICES.iter().enumerate().skip(start).take(visible) {
+        let (marker, style) = if index == selected {
+            ("❯", selected_style)
+        } else {
+            (" ", dim)
+        };
+        put(frame, row, format!("{marker} {}", name(*letters)), style);
+        let (x, y) = if on_one_row {
+            (area.x + 2 + LETTERS_NAME_WIDTH + 2, area.y + row)
+        } else {
+            (area.x + 2, area.y + row + 1)
+        };
+        if y < area.bottom() {
+            let own = *letters == Letters::Rayu;
+            let width = area.right().saturating_sub(x);
+            draw_sample(
+                frame.buffer_mut(),
+                (x, y),
+                width,
+                KHMER_SAMPLE,
+                Style::default(),
+                own,
+            );
+        }
+        row += rows_each;
+    }
+    if row < area.height {
+        let below = Rect::new(area.x, area.y + row, area.width, area.height - row);
+        frame.render_widget(Paragraph::new(note_lines(note, area.width)), below);
+    }
+}
+
+#[cfg(test)]
+mod setting_picker_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_note_is_shown_whole() {
+        const NOTE: &str = "You are connected to another computer. If the first line shows \
+                            boxes, run /config-font once in Rayu on your own computer.";
+        for width in [30, 60, 100, 200] {
+            let picker = SettingPicker::KhmerFont {
+                selected: 1,
+                note: NOTE,
+            };
+            let area = Rect::new(0, 0, width, picker.rows(width));
+            let backend = ratatui::backend::TestBackend::new(area.width, area.height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|frame| picker.draw(frame, area)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = buffer.content.chunks(width.into());
+            let text: Vec<String> = rows
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect();
+            let text = text
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(text.ends_with(NOTE), "{width}: {text}");
+            assert!(
+                text.contains("❯ Your terminal's letters"),
+                "{width}: {text}"
+            );
+        }
+    }
+}
+
+fn draw_theme_picker(frame: &mut Frame, area: Rect, selected: usize) {
+    let presets = rayucode_tui_style::ALL_THEME_PRESETS;
     let selected_style = Style::default().fg(accent_color()).bold();
     let mut lines = Vec::new();
     if area.height == 1 {

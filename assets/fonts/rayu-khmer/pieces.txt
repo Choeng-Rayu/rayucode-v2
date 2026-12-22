@@ -1,0 +1,67 @@
+# The Khmer letter groups that Rayu Khmer has ready-made pieces for.
+#
+# Read by build/make_font.py, which draws the pieces, and by the terminal UI,
+# which prints them. Both number the pieces in the order that follows from these
+# lists. Once released, a number must keep its piece: add new lists of pieces only
+# at the end of both programs.
+#
+# In the lists of signs, a space separates the entries and "-" is "no sign". Signs
+# are in the order the programs sort them: register sign, ៌, vowels, others.
+
+bases      = កខគឃងចឆជឈញដឋឌឍណតថទធនបផពភមយរលវឝឞសហឡអ
+# Vowels that stand alone, and the few signs they take.
+vowels     = ឥឦឧឨឩឪឫឬឭឮឯឰឱឲឳ
+vowel_signs = - ិ ុ ំ ់ ័ ៍ ៌ ៎ ៉ ៊
+# Bases that are two columns wide: always, or only with ា or ៅ.
+wide       = ឈណ
+wide_aa    = ឃញឍយលសហឡអ
+# Signs on a base alone, or on a letter beside it. "្" is the visible sign for a
+# letter that has no small form, such as ឡ.
+signs      = - ិ ី ឹ ឺ ុ ូ ួ ា ៅ ឿ ៀ ំ ់ ័ ៏ ៍ ៌ ៎ ៑ ៝ ្ ិំ ុំ ាំ ុាំ ា់ ិ់ ី់ ឹ់ ុ់ ូ់ ៀ់ ា័ ុ័ ូ័ ិ៍ ី៍ ុ៍ ូ៍ ា៍ ា៎ ី៎ ុ៎ ូ៎ ួ៎ ិ៏ ា៏ ៌ិ ៌ុ ៌ូ ៌ា ុិ ុី ុឹ ុឺ ៉ ៉ិ ៉ី ៉ឹ ៉ឺ ៉ុ ៉ូ ៉ួ ៉ា ៉ៅ ៉ឿ ៉ៀ ៉ំ ៉់ ៉័ ៉ុំ ៉ាំ ៉ា់ ៉ិ៍ ៊ ៊ិ ៊ី ៊ឹ ៊ឺ ៊ុ ៊ូ ៊ួ ៊ា ៊ៅ ៊ឿ ៊ៀ ៊ំ ៊់ ៊័ ៊ុំ ៊ាំ ៊ា់ ៊ុី
+# The same on a base with a letter below.
+low_signs  = - ិ ី ឹ ឺ ុ ូ ួ ា ៅ ឿ ៀ ំ ់ ័ ៏ ៍ ៌ ៎ ៑ ិំ ុំ ាំ ុាំ ា់ ិ៍ ី៍ ុ៍ ា៎ ិ៏ ៌ា
+# And on the pairs that loan words use with a register sign.
+shift_signs = ៉ ៉ិ ៉ី ៉ឹ ៉ឺ ៉ុ ៉ូ ៉ួ ៉ា ៉ៅ ៉ឿ ៉ៀ ៉ំ ៉័ ៉ុំ ៉ាំ ៊ ៊ិ ៊ី ៊ឹ ៊ឺ ៊ុ ៊ូ ៊ួ ៊ា ៊ៅ ៊ឿ ៊ៀ ៊ំ ៊័ ៊ុំ ៊ាំ
+loans      = កម កល កវ ងង ងវ ងហ ឈហ ញញ តត ទម នល បត បល បវ បអ មង មច មញ មត មភ មម មល មហ មអ យវ យអ រក រដ រត រម រវ រហ លម លល វល វវ ឝវ សក សខ សគ សញ សត សថ សទ សន សព សម សល សវ សហ សអ ហក ហគ ហឆ ហជ ហត ហទ ហន ហម ហល ហវ ហហ ហអ អវ អហ
+# Letters written below: under the base, or beside it on the right.
+below      = កខគងចឆជញដឋឌណតថទធនផពភមលវឝហអ
+beside     = ឃឈឍបយឞស
+# The pairs that have a piece: which letters stand below which base. They are all
+# the pairs of the ICU word list and of Khmer Wikipedia, without one-time typing
+# mistakes. A letter below any other base gets a column of its own.
+below.ក    = កខគងចញដឌណតទនភមលវឝអ
+below.ខ    = ខងចជញដតថទនផពមលវ
+below.គ    = កគតធនពមលវហអ
+below.ឃ    = ជញនមលវ
+below.ង    = កខគងដតទធនពមលវឝហអ
+below.ច    = ចឆជឋតទនផមវអ
+below.ឆ    = កគងឆដតនពមលវហអ
+below.ជ    = ចជញឋតនផមលវ
+below.ឈ    = ងនមលវហ
+below.ញ    = ចឆជញទនផពភលវហ
+below.ដ    = កខចជដឋឌតថធនផមលវ
+below.ឋ    = ឋ
+below.ឌ    = គដឌនលវហ
+below.ណ    = កខចដឋឌណតថទធនមលវហ
+below.ត    = កខគងចឆដណតថទធនមលវហអ
+below.ថ    = កគងញដតថនពមលវអ
+below.ទ    = គងចជឋតថទធនភមលវ
+below.ធ    = ងចណធនមលវ
+below.ន    = កខគងចជដឋឌតថទធនពមលវហអ
+below.ប    = កចឆជញដណតថទនផពមលវហអ
+below.ផ    = កគងចជញដតទធនផលវហអ
+below.ព    = កងចឆជញដឋតទធនពភលវអ
+below.ភ    = ងចជញនពភមលវហ
+below.ម    = កខគងចជញដតថទនផពភមលវហអ
+below.យ    = ចវហអ
+below.រ    = កចដណតថទពភមវហ
+below.ល    = កខគងចដតទពមលវហអ
+below.វ    = នមលវហ
+below.ឝ    = កចឋណតមលវឝ
+below.ឞ    = កដឋណតមវ
+below.ស    = កខគងចឆជញដឋណតថទធនផពភមលវហអ
+below.ហ    = កខគងចឆជតថទធនផពមលវហអ
+below.ឡ    = នលហ
+below.អ    = ងចនមវហអ
+# Single characters. ៚ takes two columns and ៘ four.
+alone      = ះៈ០១២៣៤៥៦៧៨៩។៕៖ៗ៘៙៚៛ៜ

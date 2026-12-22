@@ -35,6 +35,16 @@ impl Config {
         config.save()
     }
 
+    /// Persist the letters that Khmer text is drawn with.
+    pub fn set_display_khmer_font(letters: &str) -> anyhow::Result<()> {
+        if !matches!(letters, "rayu" | "terminal") {
+            anyhow::bail!("Unsupported Khmer letters '{letters}'.");
+        }
+        let mut config = Self::load_for_update()?;
+        config.display.khmer_font = letters.to_string();
+        config.save()
+    }
+
     /// Get the config file path
     pub fn path() -> Option<PathBuf> {
         rayu_dir().ok().map(|d| d.join("config.toml"))
@@ -1110,5 +1120,20 @@ reasoning_effort = "max"
         assert_eq!(Config::load_strict().unwrap().display.theme, "light-ansi");
 
         assert!(Config::set_display_theme("solarized").is_err());
+    }
+
+    #[test]
+    fn set_display_khmer_font_keeps_the_other_settings() {
+        let _lock = crate::storage::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("RAYU_HOME", home.path());
+
+        Config::set_display_theme("light").unwrap();
+        assert_eq!(Config::load_strict().unwrap().display.khmer_font, "");
+        Config::set_display_khmer_font("rayu").unwrap();
+        let parsed = Config::load_strict().unwrap();
+        assert_eq!(parsed.display.khmer_font, "rayu");
+        assert_eq!(parsed.display.theme, "light");
+        assert!(Config::set_display_khmer_font("comic").is_err());
     }
 }

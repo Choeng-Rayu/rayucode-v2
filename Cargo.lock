@@ -6092,6 +6092,8 @@ dependencies = [
  "hex",
  "image",
  "libc",
+ "objc2-core-foundation",
+ "objc2-core-text",
  "open",
  "rand 0.9.3",
  "ratatui",
@@ -6134,6 +6136,7 @@ dependencies = [
  "unicode-width",
  "url",
  "urlencoding",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
