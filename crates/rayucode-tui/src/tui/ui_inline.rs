@@ -54,8 +54,9 @@ fn note_lines(note: &str, width: u16) -> Vec<Line<'static>> {
     if note.is_empty() {
         return Vec::new();
     }
-    let line = Line::styled(note.to_string(), Style::default().fg(dim_color()));
-    crate::tui::markdown::wrap_line(line, width.into())
+    // Wrapping keeps the style of the text, not that of the line.
+    let note = Span::styled(note.to_string(), Style::default().fg(dim_color()));
+    crate::tui::markdown::wrap_line(Line::from(note), width.into())
 }
 
 fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, selected: usize, note: &str) {
@@ -156,6 +157,7 @@ mod setting_picker_tests {
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(text.ends_with(NOTE), "{width}: {text}");
+            assert_eq!(buffer[(0, area.height - 1)].fg, dim_color());
             assert!(
                 text.contains("❯ Your terminal's letters"),
                 "{width}: {text}"
