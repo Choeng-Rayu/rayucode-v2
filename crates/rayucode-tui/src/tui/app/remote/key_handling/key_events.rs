@@ -780,6 +780,7 @@ pub(super) async fn handle_remote_key_internal(
                 SendAction::Submit => submit_prepared_remote_input(app, remote, prepared).await?,
                 SendAction::Queue => {
                     app.queued_messages.push(prepared.expanded);
+                    app.queued_message_images.extend(prepared.images);
                 }
                 SendAction::Interleave => {
                     app.send_interleave_now(prepared.expanded, prepared.images, remote)

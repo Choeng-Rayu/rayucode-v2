@@ -39,7 +39,10 @@ pub fn restore_terminal_quietly() {
     // Undo the `DisableLineWrap` from setup first: DECAWM is a terminal-wide
     // mode, not per-screen, so leaving it off would stop the user's shell from
     // wrapping long lines after rayu exits.
-    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::EnableLineWrap);
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::terminal::EnableLineWrap
+    );
     if let Err(error) = ratatui::try_restore() {
         rayucode_logging::warn(&format!("failed to restore terminal: {error}"));
     }

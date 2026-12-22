@@ -647,9 +647,15 @@ impl App {
 
     fn retain_latest_background_tasks(&mut self) {
         const MAX_TRACKED_BACKGROUND_TASKS: usize = 8;
-        if self.background_task_rows.len() > MAX_TRACKED_BACKGROUND_TASKS {
-            let stale = self.background_task_rows.len() - MAX_TRACKED_BACKGROUND_TASKS;
-            self.background_task_rows.drain(..stale);
+        // Evict finished rows (oldest first) before ever dropping a running
+        // task: a quiet long-running task must stay visible and counted.
+        while self.background_task_rows.len() > MAX_TRACKED_BACKGROUND_TASKS {
+            let victim = self
+                .background_task_rows
+                .iter()
+                .position(|task| task.status != crate::tui::BackgroundTaskRowStatus::Running)
+                .unwrap_or(0);
+            self.background_task_rows.remove(victim);
         }
     }
 

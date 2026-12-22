@@ -1125,6 +1125,9 @@ pub struct App {
     /// Last incomplete state and its bounded automatic continuation budget.
     last_auto_poke_fingerprint: Option<String>,
     auto_poke_attempts: u8,
+    /// Automatic follow-ups sent since the user's last message; capped by
+    /// `AUTO_POKE_MAX_PER_USER_INPUT`.
+    auto_pokes_since_user_input: u16,
     /// Set when the current turn ended with a provider guardrail/refusal stop
     /// (ServerEvent::ProviderGuardrail). Consumed by the Done handler to
     /// update `consecutive_guardrail_stops`.
@@ -1233,6 +1236,10 @@ pub struct App {
     pasted_contents: Vec<String>,
     // Pending pasted images (media_type, base64_data) attached to next message
     pending_images: Vec<(String, String)>,
+    /// Images attached to messages waiting in `queued_messages`. The queue is
+    /// always sent as one combined turn, so they travel with that turn.
+    /// Previously queueing dropped them and the model got "[image 1]" text only.
+    queued_message_images: Vec<(String, String)>,
     question_dialog: Option<question::QuestionDialog>,
     permission_dialog: Option<permission_dialog::PermissionDialog>,
     pub(super) permission_mode: crate::protocol::PermissionMode,

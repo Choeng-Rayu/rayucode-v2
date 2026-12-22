@@ -287,7 +287,12 @@ pub(in crate::tui::app) fn handle_server_event(
     if terminal && identity.is_none() {
         if let ServerEvent::Done { id } = &event {
             remote.finish_split_request(*id);
-            remote.finish_subagent_request(*id);
+            if remote.finish_subagent_request(*id) {
+                // The success path must clear the "starting subagent" status
+                // just like the error path does; otherwise the dashboard keeps a
+                // phantom running subagent and the footer over-counts agents.
+                app.subagent_status = None;
+            }
             if remote.finish_clear_request(*id) {
                 // `/clear` replaces the session with a brand-new empty session
                 // via `SessionId` + `Done` (no `History` frame). Unblock the

@@ -450,7 +450,12 @@ pub(super) fn draw_queued(frame: &mut Frame, app: &dyn TuiState, area: Rect, sta
         items.push((QueuedMsgType::Queued, msg.as_str()));
     }
     for msg in app.queued_messages() {
-        items.push((QueuedMsgType::Queued, msg.as_str()));
+        let kind = if crate::todo::is_auto_poke_message(msg) {
+            QueuedMsgType::Auto
+        } else {
+            QueuedMsgType::Queued
+        };
+        items.push((kind, msg.as_str()));
     }
 
     let pending_count = items.len();
@@ -459,13 +464,20 @@ pub(super) fn draw_queued(frame: &mut Frame, app: &dyn TuiState, area: Rect, sta
         .take(3)
         .enumerate()
         .map(|(i, (msg_type, msg))| {
-            let normalized_msg = normalize_repaint_sensitive_notice_text(msg);
+            // Auto follow-ups are long system prompts; show a short label so
+            // the user can tell rayu queued it, not them.
+            let normalized_msg = if matches!(msg_type, QueuedMsgType::Auto) {
+                "auto: continue open todos (Esc to stop)".to_string()
+            } else {
+                normalize_repaint_sensitive_notice_text(msg).to_string()
+            };
             let distance = pending_count.saturating_sub(i);
             let num_color = rainbow_prompt_color(distance);
             let (indicator, indicator_color, msg_color, dim) = match msg_type {
                 QueuedMsgType::Pending => ("↻", pending_color(), pending_color(), false),
                 QueuedMsgType::Interleave => ("⚡", asap_color(), asap_color(), false),
                 QueuedMsgType::Queued => ("⏳", queued_color(), queued_color(), true),
+                QueuedMsgType::Auto => ("↻", pending_color(), queued_color(), true),
             };
             let mut msg_style = Style::default().fg(msg_color);
             if dim {
@@ -3960,6 +3972,8 @@ enum QueuedMsgType {
     Pending,
     Interleave,
     Queued,
+    /// Automatic follow-up (auto-poke) queued by rayu, not typed by the user.
+    Auto,
 }
 
 /// The usable text width of one composer row, i.e. the width used by

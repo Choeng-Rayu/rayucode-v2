@@ -609,56 +609,14 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
             && !app.queued_messages.is_empty()
             && !app.reload_recovery_blocks_queue()
         {
-            let mut queued_messages = std::mem::take(&mut app.queued_messages);
-            super::commands::drop_stale_incomplete_todo_pokes(app, &mut queued_messages);
-            let hidden_reminders = std::mem::take(&mut app.hidden_queued_system_messages);
-            let (messages, reminder, display_system_messages) =
-                super::helpers::partition_queued_messages(queued_messages, hidden_reminders);
-            let combined = messages.join("\n\n");
-            let auto_retry = reminder.is_some() && messages.is_empty();
-            crate::logging::info(&format!(
-                "Sending queued continuation message ({} chars)",
-                combined.len()
-            ));
-            for msg in display_system_messages {
-                app.push_display_message(DisplayMessage::system(msg));
-            }
-            for msg in &messages {
-                // Synthetic continuations are for the model, not user prompts.
-                let display = match crate::todo::auto_poke_display_summary(msg) {
-                    Some(summary) => DisplayMessage::system(summary.to_string()),
-                    None => DisplayMessage::user(msg.clone()),
-                };
-                app.push_display_message(display);
-            }
-            if (!messages.is_empty() || reminder.is_some())
-                && begin_remote_send(
-                    app,
-                    remote,
-                    combined.clone(),
-                    vec![],
-                    true,
-                    reminder.clone(),
-                    auto_retry,
-                    0,
-                )
-                .await
-                .is_err()
-            {
-                // The send never reached the server (e.g. the socket died under a
-                // reload handoff). Dropping the dequeued messages here would lose
-                // them permanently (issue #391); put them back so the queue
-                // re-dispatches after reconnect.
-                crate::logging::error(
-                    "Failed to send queued continuation message; restoring it to the queue",
-                );
-                if let Some(reminder) = reminder {
-                    app.hidden_queued_system_messages.insert(0, reminder);
-                }
-                if !combined.is_empty() {
-                    app.queued_messages.insert(0, combined);
-                }
-            }
+            // Hand queued prompts to the single follow-up dispatcher
+            // (`process_remote_followups`) instead of sending them here. This
+            // tick path used to send directly and skipped the dispatcher's
+            // holds (soft-interrupt recovery in flight, staged interleave,
+            // prompts held for history/model switch, fallback resend, cloud
+            // handoff, pending reload), so a queued message could overtake a
+            // steer the server was about to hand back, or a held prompt.
+            app.pending_queued_dispatch = true;
             needs_redraw = true;
         }
 
@@ -2122,11 +2080,16 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
                 app.visible_turn_started = Some(Instant::now());
             }
         }
+        let queued_images = if messages.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut app.queued_message_images)
+        };
         if begin_remote_send(
             app,
             remote,
             combined.clone(),
-            vec![],
+            queued_images.clone(),
             true,
             reminder.clone(),
             auto_retry,
@@ -2146,6 +2109,7 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
             if !combined.is_empty() {
                 app.queued_messages.insert(0, combined);
             }
+            restore_queued_images(app, queued_images);
         }
     } else if !app.hidden_queued_system_messages.is_empty() {
         let reminders = std::mem::take(&mut app.hidden_queued_system_messages);
@@ -2786,3 +2750,13 @@ async fn handle_remote_model_access_action(
 #[cfg(test)]
 #[path = "remote_stall_guard_tests.rs"]
 mod stall_guard_tests;
+
+/// Put the images of a queued send that never reached the server back in
+/// front of any queued since, so the re-dispatched turn still carries them.
+fn restore_queued_images(app: &mut App, mut images: Vec<(String, String)>) {
+    if images.is_empty() {
+        return;
+    }
+    images.append(&mut app.queued_message_images);
+    app.queued_message_images = images;
+}
