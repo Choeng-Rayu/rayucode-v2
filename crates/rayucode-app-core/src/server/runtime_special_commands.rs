@@ -1434,7 +1434,11 @@ async fn telegram(
             };
             build_telegram_status(mode, client_product).await
         }
-        "sync" => build_telegram_status(TelegramStatusSync::Force, client_product).await,
+        "sync" => {
+            // Explicit sync on this host ends a `disconnect local_only` opt-out.
+            crate::telegram_remote::clear_local_auto_link_opt_out();
+            build_telegram_status(TelegramStatusSync::Force, client_product).await
+        }
         "sessions" => {
             let rows = super::telegram_bridge::eligible_sessions(sessions).await?;
             let entries: Vec<Value> = rows
@@ -1579,6 +1583,7 @@ async fn telegram(
             Ok((data, format!("Disconnected Telegram bot @{username}.")))
         }
         "link_hosted" => {
+            crate::telegram_remote::clear_local_auto_link_opt_out();
             anyhow::ensure!(
                 super::telegram_bridge::is_polling_active_or_spawned(),
                 "Telegram polling bridge is not active on this daemon socket. Connect to the shared Rayu daemon (or restart it) before pairing Telegram."
@@ -1653,6 +1658,7 @@ async fn telegram(
             }
         }
         "link_botfather" => {
+            crate::telegram_remote::clear_local_auto_link_opt_out();
             anyhow::ensure!(
                 super::telegram_bridge::is_polling_active_or_spawned(),
                 "Telegram polling bridge is not active on this daemon socket. Connect to the shared Rayu daemon (or restart it) before pairing Telegram."
@@ -1800,7 +1806,9 @@ fn should_auto_sync_telegram(
             _ => return false,
         },
         None => {
-            if crate::telegram_remote::select_hosted_session_for(Some(client_product)).is_some() {
+            if !crate::telegram_remote::local_auto_link_disabled()
+                && crate::telegram_remote::select_hosted_session_for(Some(client_product)).is_some()
+            {
                 10_000
             } else {
                 return false;

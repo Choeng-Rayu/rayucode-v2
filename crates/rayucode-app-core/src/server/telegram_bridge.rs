@@ -201,17 +201,24 @@ impl Bridge {
                                 break;
                             }
                             (Some(local), true, Some(remote_owner)) => {
-                                set_last_error(None);
-                                link.owner = Some(remote_owner);
-                                link.clear_pending_pairing();
-                                if !telegram_remote::replace(Some(link.generation), Some(&link))? {
+                                // The account is now paired to a different chat.
+                                // Never hand this host's sessions (and tool
+                                // approvals) to that chat without a local
+                                // pairing step: unlink here instead, and let
+                                // the user pair this host again explicitly.
+                                if telegram_remote::is_setup_active() {
                                     return Ok(());
                                 }
-                                crate::logging::info(&format!(
-                                    "Telegram hosted owner updated for @{} ({local} -> {remote_owner})",
+                                let msg = format!(
+                                    "Telegram for @{} was paired to a different chat elsewhere; this host was unlinked. Run `rayu telegram link` here to pair it again.",
                                     link.username
+                                );
+                                crate::logging::warn(&format!(
+                                    "Telegram hosted owner changed remotely ({local} -> {remote_owner}); unlinking this host"
                                 ));
-                                break;
+                                telegram_remote::replace(Some(link.generation), None)?;
+                                set_last_error(Some(msg));
+                                return Ok(());
                             }
                             (Some(_), false, _) => {
                                 set_last_error(None);

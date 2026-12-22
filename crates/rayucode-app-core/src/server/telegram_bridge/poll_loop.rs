@@ -19,7 +19,9 @@ pub(in crate::server) async fn run(
         let outcome = async {
             let mut link = telegram_remote::load()?;
             let should_probe_backend = match link.as_ref() {
-                None => true,
+                // No local link: adopt the account's hosted link, unless the
+                // user disconnected this host on purpose (local_only).
+                None => !telegram_remote::local_auto_link_disabled(),
                 Some(existing) => {
                     matches!(existing.mode, Mode::Hosted { .. })
                         && existing.owner.is_none()
