@@ -2677,6 +2677,7 @@ pub(crate) fn link_target_from_screen(column: u16, row: u16) -> Option<String> {
     }
     let snapshot = copy_snapshot_for_pane(point.pane)?;
     link_target_from_snapshot(&snapshot, point)
+        .map(|target| crate::tui::khmer_text::unpack(&target))
 }
 
 /// Resolve styled markdown labels against their owning source before falling
@@ -2722,7 +2723,7 @@ pub(crate) fn link_target_from_screen_with_state(
                 _ => return None,
             };
             rayucode_tui_markdown::markdown_link_target(
-                source,
+                &crate::tui::khmer_text::pack(source),
                 section.prepared.wrapped_lines.get(start..end)?,
                 local - start,
                 point.column,
@@ -2743,7 +2744,9 @@ pub(crate) fn link_target_from_screen_with_state(
         }
         _ => None,
     };
-    target.or_else(|| link_target_from_screen(column, row))
+    target
+        .map(|target| crate::tui::khmer_text::unpack(&target))
+        .or_else(|| link_target_from_screen(column, row))
 }
 
 /// Short OAuth link labels resolve against the source card, not a printed URL.
@@ -2980,6 +2983,8 @@ pub fn draw(frame: &mut Frame, app: &dyn TuiState) {
     // follows the same policy. User-configured colors remain exact.
     // Attribute explicit palette overrides before light-theme contrast repair
     // can make distinct muted source grays converge to the same rendered ink.
+    let area = frame.area();
+    crate::tui::khmer_text::unpack_cells(frame.buffer_mut(), area);
     rayucode_tui_style::adapt_buffer_for_display(frame.buffer_mut());
     adapt_buffer_for_emoji_preference(frame.buffer_mut());
     // Classic Kitty placements must follow all text writes. Unlike Unicode

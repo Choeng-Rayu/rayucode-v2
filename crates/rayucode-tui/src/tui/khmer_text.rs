@@ -3,6 +3,7 @@
 //! A terminal gives most Khmer letters one column, but many are drawn wider than
 //! that, so the letters pile up. Here each syllable gets as many columns as it
 //! needs, and stays in one cell so the terminal joins its parts.
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
@@ -71,8 +72,9 @@ fn columns(syllable: &str) -> usize {
         };
         below = ch == COENG;
     }
-    // Up to a fifth of a column may lean into the next one.
-    let needed: usize = (total + 79) / 100;
+    // Terminals round the column width down, so letters are a little wider than
+    // measured. Up to a fifth of a column may still lean into the next one.
+    let needed: usize = (total * 106 / 100 + 79) / 100;
     needed.max(counted).max(1)
 }
 
@@ -94,32 +96,67 @@ pub(crate) fn char_columns(text: &str) -> Vec<usize> {
     out
 }
 
-/// Stand-ins from a private Unicode range, each exactly one column wide.
-const FIRST_STAND_IN: u32 = 0x10_0000;
-const MAX_STAND_INS: usize = 0xf000;
+/// Columns at the end of the row that each char of `text` makes unreachable, in
+/// a terminal that slides joined letters. Aligned with [`char_columns`].
+pub(crate) fn char_lost_columns(text: &str) -> Vec<usize> {
+    if !has_khmer(text) || !terminal_slides() {
+        return vec![0; text.chars().count()];
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for syllable in syllables(text) {
+        out.push(ratatui::buffer::lost_columns(&syllable));
+        out.extend(syllable.chars().skip(1).map(|_| 0));
+    }
+    out
+}
+
+fn terminal_slides() -> bool {
+    static SLIDES: LazyLock<bool> = LazyLock::new(rayucode_tui_style::terminal_slides_joined_text);
+    cfg!(test) || *SLIDES
+}
+
+/// Stand-ins from a private Unicode range, each exactly one column wide. Which
+/// quarter of the range a stand-in is in says how many columns its syllable
+/// loses; see [`rayucode_tui_markdown::lost_columns`].
+const FIRST_STAND_IN: u32 = rayucode_tui_markdown::FIRST_STAND_IN;
+const QUARTER: u32 = rayucode_tui_markdown::STAND_IN_QUARTER;
+const MAX_STAND_INS: usize = 0x3f00;
 /// Stands for a column that belongs to the syllable before it.
-const PADDING: char = '\u{10fff0}';
-/// Stands for a typed space next to Khmer.
-const SPACE: char = '\u{10fff1}';
+const PADDING: char = rayucode_tui_markdown::SYLLABLE_PADDING;
 
 /// Syllables that have a stand-in; the position is the stand-in's number.
-static STAND_INS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Mutex::default);
+static STAND_INS: LazyLock<Mutex<StandIns>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct StandIns {
+    syllables: Vec<String>,
+    chars: HashMap<String, char>,
+}
 
 fn stand_in(syllable: &str) -> Option<char> {
     let mut known = STAND_INS.lock().unwrap_or_else(|e| e.into_inner());
-    let index = known.iter().position(|s| s == syllable).or_else(|| {
-        (known.len() < MAX_STAND_INS).then(|| {
-            known.push(syllable.to_string());
-            known.len() - 1
-        })
-    })?;
-    char::from_u32(FIRST_STAND_IN + index as u32)
+    if let Some(ch) = known.chars.get(syllable) {
+        return Some(*ch);
+    }
+    let index = known.syllables.len();
+    if index >= MAX_STAND_INS {
+        return None;
+    }
+    let lost = if terminal_slides() {
+        ratatui::buffer::lost_columns(syllable).min(3) as u32
+    } else {
+        0
+    };
+    let ch = char::from_u32(FIRST_STAND_IN + lost * QUARTER + index as u32)?;
+    known.syllables.push(syllable.to_string());
+    known.chars.insert(syllable.to_string(), ch);
+    Some(ch)
 }
 
 fn syllable_for(ch: char) -> Option<String> {
-    let index = (ch as u32).checked_sub(FIRST_STAND_IN)? as usize;
+    let index = (ch as u32).checked_sub(FIRST_STAND_IN)? % QUARTER;
     let known = STAND_INS.lock().unwrap_or_else(|e| e.into_inner());
-    known.get(index).cloned()
+    known.syllables.get(index as usize).cloned()
 }
 
 /// Replace each Khmer syllable with a stand-in plus padding, so that any code
@@ -130,30 +167,27 @@ pub(crate) fn pack(text: &str) -> String {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
-    let mut after_khmer = false;
     for syllable in syllables(text) {
-        let khmer = is_khmer(&syllable);
-        match khmer.then(|| stand_in(&syllable)).flatten() {
+        match is_khmer(&syllable).then(|| stand_in(&syllable)).flatten() {
             Some(ch) => {
                 out.push(ch);
                 out.extend(std::iter::repeat_n(PADDING, columns(&syllable) - 1));
             }
-            // A plain space would join the words into one run; see FILLER.
-            None if after_khmer && syllable == " " => out.push(SPACE),
             None => out.push_str(&syllable),
         }
-        after_khmer = khmer;
     }
     out
 }
 
 /// The typed text behind a packed one.
 pub(crate) fn unpack(text: &str) -> String {
+    if !text.contains(|ch| ch as u32 >= FIRST_STAND_IN) {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
             PADDING => {}
-            SPACE => out.push(' '),
             _ => match syllable_for(ch) {
                 Some(syllable) => out.push_str(&syllable),
                 None => out.push(ch),
@@ -165,22 +199,51 @@ pub(crate) fn unpack(text: &str) -> String {
 
 /// Put the syllables back into cells drawn from packed text.
 pub(crate) fn unpack_cells(buf: &mut Buffer, area: Rect) {
-    for position in area.intersection(buf.area).positions() {
-        let cell = &mut buf[position];
-        let Some(ch) = cell
-            .symbol()
-            .chars()
-            .next()
-            .filter(|ch| *ch as u32 >= FIRST_STAND_IN)
-        else {
-            continue;
-        };
-        if ch == PADDING || ch == SPACE {
-            cell.set_symbol(FILLER);
-        } else if let Some(syllable) = syllable_for(ch) {
-            cell.set_symbol(&syllable);
+    let area = area.intersection(buf.area);
+    for y in area.rows().map(|row| row.y) {
+        let mut after_khmer = false;
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            let symbol = cell.symbol();
+            // A plain space would join the words into one run; see FILLER.
+            if symbol == " " && after_khmer {
+                cell.set_symbol(FILLER);
+                after_khmer = false;
+                continue;
+            }
+            // Stand-ins are the only text here that starts with this byte.
+            if symbol.as_bytes().first() != Some(&0xf4) {
+                after_khmer = false;
+                continue;
+            }
+            let ch = symbol.chars().next().unwrap_or(' ');
+            if ch == PADDING {
+                cell.set_symbol(FILLER);
+            } else if let Some(syllable) = syllable_for(ch) {
+                cell.set_symbol(&syllable);
+                after_khmer = true;
+            }
         }
     }
+}
+
+/// `message` with its text packed, or `None` when it has no Khmer.
+///
+/// Tool results stay as they are: their cards compare the text with the call.
+pub(crate) fn pack_message(
+    message: &crate::tui::DisplayMessage,
+) -> Option<crate::tui::DisplayMessage> {
+    use crate::tui::core::DisplayMessageRoleExt;
+    let tool = matches!(
+        message.effective_role(),
+        "tool" | crate::tui::core::PENDING_TOOL_ROLE
+    );
+    if tool || !has_khmer(&message.content) {
+        return None;
+    }
+    let mut packed = message.clone();
+    packed.content = pack(&message.content);
+    Some(packed)
 }
 
 /// Hide the "next letter goes below" sign right before the caret at `caret`.
@@ -290,7 +353,7 @@ mod tests {
             ("រ", 1),
             ("ស", 2),
             ("យ", 2),
-            ("ណ", 2),
+            ("ណ", 3),
             ("ណា", 3),
             ("ហើ", 3),
             ("ខ្មែ", 2),
@@ -375,6 +438,35 @@ mod tests {
     fn unfinished_typing_is_safe() {
         for text in ["្", "ខ្", "ថ្ា", "ា", "\u{200b}", ""] {
             draw(text, 10);
+        }
+    }
+
+    #[test]
+    fn chat_text_wraps_between_syllables_and_comes_back_whole() {
+        let text = "ប្រាសាទអង្គរវត្តមានភាពល្បីល្បាញដោយសារជាបូជនីយស្ថានសាសនាដ៏ធំបំផុតក្នុងពិភពលោក";
+        let messages = [
+            crate::tui::DisplayMessage::user(text),
+            crate::tui::DisplayMessage::assistant(format!("**{text}** ខ្មែរ\n\n- `a.rs` ស្រុក\n")),
+        ];
+        for width in [30, 47, 80] {
+            let prepared = crate::tui::ui::prepare::prepare_history_preview(
+                &messages,
+                0,
+                width,
+                crate::config::DiffDisplayMode::Off,
+            );
+            let mut shown = String::new();
+            for line in prepared.wrapped_plain_lines.iter() {
+                assert!(!has_khmer(line), "every letter gets its room: {line}");
+                assert!(!line.trim_start().starts_with(PADDING), "{width}");
+                let lost = rayucode_tui_markdown::lost_columns(line);
+                assert!(
+                    line.width() + lost <= usize::from(width),
+                    "end cut off: {line}"
+                );
+                shown.push_str(unpack(line).trim());
+            }
+            assert_eq!(shown.matches(text).count(), 2, "{width}: {shown}");
         }
     }
 }

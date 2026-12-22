@@ -25,7 +25,7 @@ fn is_khmer(ch: char) -> bool {
 ///
 /// Checked against the macOS text engine for every consonant, letter below and
 /// vowel combination.
-pub(crate) fn lost_columns(text: &str) -> usize {
+pub fn lost_columns(text: &str) -> usize {
     let mut lost = 0;
     let mut below = false;
     for ch in text.chars() {

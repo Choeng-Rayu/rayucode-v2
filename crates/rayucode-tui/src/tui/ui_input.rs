@@ -3693,6 +3693,7 @@ fn input_copy_snapshot_parts(
 fn wrap_input_segments(input: &str, line_width: usize) -> Vec<WrappedInputSegment> {
     let chars: Vec<char> = input.chars().collect();
     let columns = khmer_text::char_columns(input);
+    let lost = khmer_text::char_lost_columns(input);
     if chars.is_empty() {
         return vec![WrappedInputSegment {
             text: String::new(),
@@ -3715,16 +3716,19 @@ fn wrap_input_segments(input: &str, line_width: usize) -> Vec<WrappedInputSegmen
 
         let segment = &chars[pos..segment_end];
         let columns = &columns[pos..segment_end];
+        let lost = &lost[pos..segment_end];
         let mut seg_pos = 0;
         loop {
             let mut display_width = 0;
+            let mut unreachable = 0;
             let mut end = seg_pos;
             while end < segment.len() {
                 let cw = columns[end];
-                if display_width + cw > line_width {
+                if display_width + cw + unreachable + lost[end] > line_width {
                     break;
                 }
                 display_width += cw;
+                unreachable += lost[end];
                 end += 1;
             }
             if end == seg_pos && seg_pos < segment.len() {

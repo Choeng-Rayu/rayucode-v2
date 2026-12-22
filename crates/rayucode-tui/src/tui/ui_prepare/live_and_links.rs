@@ -207,7 +207,8 @@ pub(super) fn prepare_live_reasoning(text: &str, width: u16, compact: bool) -> P
     } else {
         text
     };
-    let rendered = markdown::render_markdown_with_width(text, Some(usize::from(cells)));
+    let text = crate::tui::khmer_text::pack(text);
+    let rendered = markdown::render_markdown_with_width(&text, Some(usize::from(cells)));
     let prepared = wrap_lines(rendered, &[], &[], &[], cells);
     let skip = if compact {
         prepared.wrapped_lines.len().saturating_sub(3)
@@ -250,7 +251,10 @@ pub(super) fn prepare_streaming_cached(
     let mut md_lines = if streaming.len() == app.streaming_text().len() {
         app.render_streaming_markdown(content_width)
     } else {
-        markdown::render_markdown_with_width(streaming, Some(content_width))
+        markdown::render_markdown_with_width(
+            &crate::tui::khmer_text::pack(streaming),
+            Some(content_width),
+        )
     };
     if centered {
         markdown::recenter_structured_blocks_for_display(&mut md_lines, display_width);

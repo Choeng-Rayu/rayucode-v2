@@ -173,6 +173,19 @@ pub(super) fn render_table_aligned(
     max_width: Option<usize>,
     alignments: &[rayucode_render_core::Alignment],
 ) -> Vec<Line<'static>> {
+    match max_width {
+        Some(width) => super::wrap::fit_lost_columns(width, |limit| {
+            render_table_within(rows, Some(limit), alignments)
+        }),
+        None => render_table_within(rows, None, alignments),
+    }
+}
+
+fn render_table_within(
+    rows: &[Vec<String>],
+    max_width: Option<usize>,
+    alignments: &[rayucode_render_core::Alignment],
+) -> Vec<Line<'static>> {
     if rows.is_empty() {
         return vec![];
     }
@@ -336,13 +349,16 @@ fn wrap_table_cell(cell: &str, width: usize) -> Vec<String> {
             current.push_str(word);
             current_width = word_width;
         } else {
-            for chunk in wrap_long_table_word(word, width) {
-                if UnicodeWidthStr::width(chunk.as_str()) == width {
-                    lines.push(chunk);
-                } else {
-                    current = chunk;
-                    current_width = UnicodeWidthStr::width(current.as_str());
-                }
+            let mut chunks = wrap_long_table_word(word, width);
+            // Only the last piece can take more text. Earlier ones may still be
+            // short, when a wide letter did not fit.
+            let last = chunks.pop().unwrap_or_default();
+            lines.extend(chunks);
+            if UnicodeWidthStr::width(last.as_str()) >= width {
+                lines.push(last);
+            } else {
+                current_width = UnicodeWidthStr::width(last.as_str());
+                current = last;
             }
         }
     }
@@ -359,9 +375,18 @@ fn wrap_long_table_word(word: &str, width: usize) -> Vec<String> {
     let mut current = String::new();
     let mut current_width = 0usize;
 
-    for ch in word.chars() {
+    let mut chars = word.chars();
+    while let Some(ch) = chars.next() {
         let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if current_width + ch_width > width && !current.is_empty() {
+        // A syllable and its padding stay on one line.
+        let padding = chars
+            .clone()
+            .take_while(|next| *next == SYLLABLE_PADDING)
+            .count();
+        if ch != SYLLABLE_PADDING
+            && current_width + ch_width + padding > width
+            && !current.is_empty()
+        {
             chunks.push(std::mem::take(&mut current));
             current_width = 0;
         }

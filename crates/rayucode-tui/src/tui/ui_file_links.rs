@@ -527,6 +527,7 @@ pub(crate) fn resolve_verified_file_path(
     candidate: &str,
     session_paths: &[String],
 ) -> Option<PathBuf> {
+    let candidate = &crate::tui::khmer_text::unpack(candidate);
     if !looks_like_file_path_candidate(candidate) {
         return None;
     }

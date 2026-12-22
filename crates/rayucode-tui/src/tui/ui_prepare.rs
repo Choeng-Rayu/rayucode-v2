@@ -1463,6 +1463,8 @@ fn render_message_into(
             displayed
         });
     let msg = projected.as_ref().unwrap_or(original);
+    let packed = crate::tui::khmer_text::pack_message(msg);
+    let msg = packed.as_ref().unwrap_or(msg);
 
     if (acc.body_has_content || !acc.lines.is_empty())
         && super::messages::needs_message_separator(msg)

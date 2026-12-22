@@ -221,11 +221,8 @@ pub(crate) fn copy_selection_text(range: crate::tui::CopySelectionRange) -> Opti
     }
 
     let text = copy_selection::copy_selection_text_any(&snapshot, start, end)?;
-    if start.pane == crate::tui::CopySelectionPane::Input {
-        // The message box records packed Khmer text.
-        return Some(crate::tui::khmer_text::unpack(&text));
-    }
-    Some(text)
+    // The message box and the chat record packed Khmer text.
+    Some(crate::tui::khmer_text::unpack(&text))
 }
 
 /// Compute `(char_count, line_count)` for the current copy selection without
