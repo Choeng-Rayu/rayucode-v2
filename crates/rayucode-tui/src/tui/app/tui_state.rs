@@ -1352,7 +1352,7 @@ impl crate::tui::TuiState for App {
     }
 
     fn animation_elapsed(&self) -> f32 {
-        self.app_started.elapsed().as_secs_f32()
+        animation_clock_secs(self.app_started.elapsed())
     }
 
     fn rate_limit_remaining(&self) -> Option<Duration> {
@@ -3158,5 +3158,37 @@ mod inline_swarm_subtree_tests {
             ids(filter_inline_swarm_subtree(&members, "me")),
             vec!["child"]
         );
+    }
+}
+
+/// Seconds for animations (spinner frames, rotating tips, idle animation),
+/// wrapped once a day and computed in f64. An f32 of seconds since start loses
+/// precision as uptime grows: after ~12 days its step is 0.125 s, coarser
+/// than a 12.5 fps spinner frame, so a client left open for weeks stuttered.
+/// Every consumer is periodic, so a daily wrap is invisible; within a day the
+/// step stays under 8 ms.
+pub(crate) fn animation_clock_secs(uptime: std::time::Duration) -> f32 {
+    (uptime.as_secs_f64() % 86_400.0) as f32
+}
+
+#[cfg(test)]
+mod animation_clock_tests {
+    use super::animation_clock_secs;
+    use std::time::Duration;
+
+    /// After a month of uptime, consecutive spinner frames (80 ms apart) are
+    /// still distinct.
+    #[test]
+    fn spinner_frames_stay_distinct_after_a_month_of_uptime() {
+        let month = Duration::from_secs(30 * 86_400) + Duration::from_millis(80_030_010);
+        let frame = |d: Duration| (animation_clock_secs(d) * 12.5) as u64;
+        // Ten consecutive 80 ms steps advance ten frames, as on day one.
+        let frames: Vec<u64> = (0..10)
+            .map(|step| frame(month + Duration::from_millis(80 * step)))
+            .collect();
+        for pair in frames.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1, "{frames:?}");
+        }
+        assert!(animation_clock_secs(month) < 86_400.0);
     }
 }

@@ -2523,6 +2523,7 @@ impl Server {
         crate::session::prewarm::spawn_prewarm(crate::session::prewarm::sessions_owned_by(
             std::process::id(),
         ));
+        spawn_long_uptime_maintenance();
         let (pruned_active_pids, failed_active_pids) =
             crate::storage::prune_active_pids_owned_by(std::process::id());
         if pruned_active_pids + failed_active_pids > 0 {
@@ -2674,4 +2675,33 @@ pub(crate) fn thread_cpu_ms() -> f64 {
         }
     }
     0.0
+}
+
+/// Housekeeping for a daemon that runs for weeks: once at startup and then
+/// hourly, remove product markers left by dead processes, and delete finished
+/// background-task output/status files older than three days (running tasks
+/// are never touched). Before this, both only ever grew while the daemon ran;
+/// on Linux servers with a persistent /tmp the task files were never removed.
+fn spawn_long_uptime_maintenance() {
+    const INTERVAL: Duration = Duration::from_secs(3600);
+    const BACKGROUND_FILE_MAX_AGE_HOURS: u64 = 72;
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let markers = tokio::task::spawn_blocking(crate::storage::prune_dead_active_products)
+                .await
+                .unwrap_or(0);
+            let task_files = crate::background::global()
+                .cleanup(BACKGROUND_FILE_MAX_AGE_HOURS)
+                .await
+                .unwrap_or(0);
+            if markers + task_files > 0 {
+                crate::logging::info(&format!(
+                    "Maintenance: removed {markers} dead session marker(s) and {task_files} old background task file(s)"
+                ));
+            }
+        }
+    });
 }

@@ -85,8 +85,13 @@ pub(super) async fn handle_comm_share(
     if let Some(swarm_id) = swarm_id {
         let friendly_name = friendly_name_for_session(&req_session_id, swarm_members).await;
 
+        // Swarms that have ended keep no members; drop their shared context
+        // (up to 256 keys x 256 KB each) instead of holding it for the life of
+        // a daemon that may run for weeks.
+        let live_swarms: HashSet<String> = swarms_by_id.read().await.keys().cloned().collect();
         let write_result: Result<(), String> = {
             let mut ctx = shared_context.write().await;
+            ctx.retain(|id, _| id == &swarm_id || live_swarms.contains(id));
             let swarm_ctx = ctx.entry(swarm_id.clone()).or_insert_with(HashMap::new);
             let now = Instant::now();
             let is_new_key = !swarm_ctx.contains_key(&key);
