@@ -100,6 +100,7 @@ impl SessionPicker {
                 .add_modifier(Modifier::BOLD),
         );
         if self.search_active && end < row.right() {
+            crate::tui::khmer_text::hide_waiting_sign(frame.buffer_mut(), (end, row.y), start);
             frame.buffer_mut()[(end, row.y)]
                 .set_symbol("▎")
                 .set_style(accent);

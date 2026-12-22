@@ -3498,6 +3498,8 @@ pub(super) fn draw_input(
                 } else {
                     line.width()
                 };
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let (start_col, end_col) = khmer_text::whole_letters(&text, start_col, end_col);
                 *line = highlight_line_selection(line, start_col, end_col);
             }
         }
@@ -3532,6 +3534,11 @@ pub(super) fn draw_input(
     };
 
     let cursor = Position::new(cursor_x.min(area.right() - 1), cursor_y);
+    khmer_text::hide_waiting_sign(
+        frame.buffer_mut(),
+        cursor.into(),
+        cursor.x.saturating_sub(cursor_col as u16),
+    );
     draw_send_mode_indicator(frame, app, area);
     if app.input_drag_scroll_offset().is_some() {
         return None;

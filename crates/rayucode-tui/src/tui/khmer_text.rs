@@ -183,6 +183,44 @@ pub(crate) fn unpack_cells(buf: &mut Buffer, area: Rect) {
     }
 }
 
+/// Hide the "next letter goes below" sign right before the caret at `caret`.
+///
+/// Until that next letter is typed, fonts draw the sign as a dotted circle,
+/// half under the caret, which looks like a broken letter.
+pub(crate) fn hide_waiting_sign(buf: &mut Buffer, caret: (u16, u16), left: u16) {
+    let (x, y) = caret;
+    for x in (left..x).rev() {
+        let Some(cell) = buf.cell_mut((x, y)) else {
+            return;
+        };
+        if cell.symbol() == FILLER {
+            continue;
+        }
+        if let Some(letter) = cell.symbol().strip_suffix(COENG).filter(|s| !s.is_empty()) {
+            let letter = letter.to_string();
+            cell.set_symbol(&letter);
+        }
+        return;
+    }
+}
+
+/// Selected columns of packed `text`, without half letters: the same letters
+/// that copying takes.
+pub(crate) fn whole_letters(text: &str, start: usize, end: usize) -> (usize, usize) {
+    // Every packed letter is one column wide, but the text may hold others.
+    let mut padding = Vec::new();
+    for ch in text.chars() {
+        padding.extend(std::iter::repeat_n(ch == PADDING, ch.width().unwrap_or(0)));
+    }
+    let skip = |mut col: usize| {
+        while padding.get(col).copied().unwrap_or(false) {
+            col += 1;
+        }
+        col
+    };
+    (skip(start), skip(end))
+}
+
 /// Draw `text` from `x`, using at most `width` columns, and return the column
 /// after it. When it does not fit, the start is cut, so the end being typed
 /// stays in view.
@@ -283,6 +321,34 @@ mod tests {
         for width in 0..12 {
             assert!(draw("ខ្មែរ ហើយ ដុណា", width).1 <= width, "{width}");
         }
+    }
+
+    #[test]
+    fn a_waiting_sign_is_hidden_until_its_letter_comes() {
+        for (typed, shown) in [("សួស", "ស"), ("សួស្", "ស"), ("សួស្ដ", "ស្ដ"), ("សួស្ដី", "ស្ដី")]
+        {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+            let end = draw_typed_text(&mut buf, (0, 0), 20, typed, Style::default());
+            hide_waiting_sign(&mut buf, (end, 0), 0);
+            assert_eq!(end, 4, "the caret stays put: {typed}");
+            assert_eq!(buf[(0, 0)].symbol(), "សួ");
+            assert_eq!(buf[(2, 0)].symbol(), shown, "{typed}");
+        }
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+        let end = draw_typed_text(&mut buf, (0, 0), 20, "្", Style::default());
+        hide_waiting_sign(&mut buf, (end, 0), 0);
+        assert_eq!(
+            buf[(0, 0)].symbol(),
+            "្",
+            "a sign with no letter stays visible"
+        );
+    }
+
+    #[test]
+    fn a_selection_covers_whole_letters() {
+        let packed = pack("សa");
+        assert_eq!(whole_letters(&packed, 0, 1), (0, 2));
+        assert_eq!(whole_letters(&packed, 1, 3), (2, 3));
     }
 
     #[test]
