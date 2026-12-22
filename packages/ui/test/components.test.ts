@@ -227,6 +227,30 @@ test("TaskChecklistCard renders empty state, ordered tasks, activeForm, blockers
   assert.match(activeHtml, /data-todo-status="cancelled"/);
   assert.doesNotMatch(activeHtml, /data-testid="task-checklist-dismiss"/);
 
+  // Two stages, so the active one is named
+  assert.match(activeHtml, />Stage 1</);
+
+  // One stage and one lane: neither label says anything, so neither shows
+  const renderLanes = (lanes: string[]) =>
+    renderToStaticMarkup(
+      createElement(TaskChecklistCard, {
+        sessionId: "sess-lanes",
+        todos: lanes.map((group, i) => ({
+          id: String(i),
+          content: `Task ${i}`,
+          status: i === 0 ? ("in_progress" as const) : ("pending" as const),
+          stage: 1,
+          group,
+        })),
+      }),
+    );
+  const singleLaneHtml = renderLanes(["main", "main"]);
+  assert.doesNotMatch(singleLaneHtml, />main</);
+  assert.doesNotMatch(singleLaneHtml, />Stage 1</);
+  const multiLaneHtml = renderLanes(["api", "web"]);
+  assert.match(multiLaneHtml, />api</);
+  assert.match(multiLaneHtml, />web</);
+
   // Verify exact 1 -> N DOM order
   const pos1 = activeHtml.indexOf("Audit schema");
   const pos2 = activeHtml.indexOf("Build checklist UI");
