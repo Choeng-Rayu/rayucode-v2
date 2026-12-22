@@ -199,6 +199,9 @@ pub(super) fn draw_prompt_history_search_overlay(
 /// Called after the chunked layout (and info widgets) have rendered so the
 /// palette floats over existing rows instead of reserving layout height.
 pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
+    // Cleared every frame; set again below only when the palette is drawn, so
+    // a click can never land on a palette that is no longer on screen.
+    super::record_command_suggestions_area(None);
     let mut bounds = frame.area();
     if bounds.height <= 8 && !app.display_messages().is_empty() && area.y > bounds.y {
         // Keep a transcript row visible when the palette has only a few rows
@@ -256,6 +259,19 @@ pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiS
     }
     frame.render_widget(ratatui::widgets::Clear, rect);
     frame.render_widget(Paragraph::new(lines), rect);
+    // Centered mode shifts text inside the row but keeps one suggestion per
+    // row, so row -> index still holds.
+    let window_start = if suggestions.len() <= 1 {
+        0
+    } else {
+        command_suggestion_window_start(
+            app.command_suggestion_selected()
+                .min(suggestions.len().saturating_sub(1)),
+            suggestions.len(),
+            usize::from(rect.height),
+        )
+    };
+    super::record_command_suggestions_area(Some((rect, window_start)));
 }
 
 /// Extract the active slash-command or `@` file/folder mention query that

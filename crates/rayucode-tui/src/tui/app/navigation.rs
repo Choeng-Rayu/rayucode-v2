@@ -1493,6 +1493,31 @@ impl App {
         if !question_active && crate::tui::TuiState::theme_picker_selected(self).is_some() {
             finish_mouse_event!(false, "theme_picker");
         }
+        // `/` command and `@` mention palette: click a row to pick it (same as
+        // moving to it and pressing Enter); the wheel moves the selection.
+        if !question_active
+            && let Some(index) =
+                super::super::ui::command_suggestion_index_at(mouse.column, mouse.row)
+        {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.command_suggestion_selected = index;
+                    self.accept_selected_command_suggestion();
+                    finish_mouse_event!(false, "command_suggestion_click");
+                }
+                MouseEventKind::ScrollUp => {
+                    self.move_command_suggestion_selection(-1);
+                    finish_mouse_event!(false, "command_suggestion_scroll");
+                }
+                MouseEventKind::ScrollDown => {
+                    self.move_command_suggestion_selection(1);
+                    finish_mouse_event!(false, "command_suggestion_scroll");
+                }
+                // Swallow the matching release/drag so it does not start a
+                // transcript copy-selection under the palette.
+                _ => finish_mouse_event!(false, "command_suggestion_other"),
+            }
+        }
         if self.auto_scroll_paused
             && (question_active || !self.presentation_modal_blocked())
             && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))

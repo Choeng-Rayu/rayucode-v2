@@ -1678,6 +1678,27 @@ pub(crate) fn last_status_area() -> Option<Rect> {
 }
 
 thread_local! {
+    /// Where the `/` command (or `@` mention) palette was drawn last frame and
+    /// which suggestion its first row shows, so a mouse click can pick a row.
+    static COMMAND_SUGGESTIONS_AREA: std::cell::Cell<Option<(Rect, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn record_command_suggestions_area(area: Option<(Rect, usize)>) {
+    if secondary_render_active() {
+        return;
+    }
+    COMMAND_SUGGESTIONS_AREA.set(area);
+}
+
+/// The suggestion index under a screen cell, if the palette is showing there.
+pub(crate) fn command_suggestion_index_at(column: u16, row: u16) -> Option<usize> {
+    let (area, window_start) = COMMAND_SUGGESTIONS_AREA.get()?;
+    super::layout_utils::point_in_rect(column, row, area)
+        .then(|| window_start + usize::from(row - area.y))
+}
+
+thread_local! {
     static JUMP_TO_LATEST_AREA: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
 }
 
@@ -2938,6 +2959,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         panel_image_preview::clear_regions();
         file_changes_card::clear_hit_rects();
         crate::tui::file_review_overlay::clear_overlay_layout();
+        record_command_suggestions_area(None);
     }
     let area = frame.area().intersection(*frame.buffer_mut().area());
     if area.width == 0 || area.height == 0 {
