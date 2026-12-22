@@ -2080,11 +2080,13 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
         for msg in display_system_messages {
             app.push_display_message(DisplayMessage::system(msg));
         }
+        let first_user_bubble = app.display_messages.len();
         for msg in &messages {
             if !super::commands::is_poke_message(msg) {
                 app.push_display_message(DisplayMessage::user(msg.clone()));
             }
         }
+        let user_bubbles_end = app.display_messages.len();
         if !combined.is_empty() {
             if preserve_visible_turn {
                 app.visible_turn_started.get_or_insert_with(Instant::now);
@@ -2118,8 +2120,16 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
             if let Some(reminder) = reminder {
                 app.hidden_queued_system_messages.insert(0, reminder);
             }
-            if !combined.is_empty() {
-                app.queued_messages.insert(0, combined);
+            // Take back the bubbles drawn for this attempt (the retry draws
+            // them again) and restore each message on its own, so they stay
+            // separately editable/removable instead of one joined blob.
+            if user_bubbles_end <= app.display_messages.len() {
+                for index in (first_user_bubble..user_bubbles_end).rev() {
+                    app.remove_display_message(index);
+                }
+            }
+            for message in messages.into_iter().rev() {
+                app.queued_messages.insert(0, message);
             }
             restore_queued_images(app, queued_images);
         }

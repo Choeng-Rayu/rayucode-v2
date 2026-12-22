@@ -1088,3 +1088,38 @@ fn reload_save_keeps_held_prompt_and_merges_peer_window_queue() {
         );
     });
 }
+
+/// When a queued send never reaches the server, the user bubbles drawn for it
+/// are taken back and each message returns to the queue on its own, so the
+/// retry does not show them twice and they stay separately editable.
+#[test]
+fn failed_queued_send_takes_back_bubbles_and_keeps_messages_separate() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    remote.mark_history_loaded();
+    remote.break_writer_for_tests();
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.queued_messages = vec!["first".to_string(), "second".to_string()];
+    let bubbles_before = app.display_messages.len();
+
+    rt.block_on(super::remote::process_remote_followups(&mut app, &mut remote));
+
+    assert_eq!(
+        app.queued_messages,
+        vec!["first".to_string(), "second".to_string()],
+        "messages return to the queue individually"
+    );
+    assert_eq!(
+        app.display_messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .count(),
+        app.display_messages[..bubbles_before]
+            .iter()
+            .filter(|message| message.role == "user")
+            .count(),
+        "no user bubbles left behind for a send that failed"
+    );
+}
