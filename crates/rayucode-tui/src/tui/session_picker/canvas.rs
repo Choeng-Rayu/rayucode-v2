@@ -1,4 +1,5 @@
-//! Full conversation canvas with a bounded, positive-space resume control card.
+//! Full conversation canvas with a bounded session card. The search is typed in
+//! the message box line, where the eyes and hands already are.
 use super::*;
 
 pub(super) fn panel_area(area: Rect) -> Rect {
@@ -32,57 +33,68 @@ impl SessionPicker {
         let panel = panel_area(area);
         self.reserved_panel_area = Some(panel);
         self.last_preview_area = Some(area);
+        self.search_row = None;
         self.render_preview(frame, area);
+        self.render_search_row(frame, area);
 
-        // Search and session selection share one bounded overlay card. Painting
-        // it last leaves the underlying session's wrapping and scroll unchanged.
+        // Painting the card last leaves the underlying session's wrapping and
+        // scroll unchanged.
         frame.render_widget(Clear, panel);
         let banner_rows = u16::from(self.crashed_sessions.is_some() && panel.height > 5);
         if banner_rows > 0 {
             self.render_crash_banner(frame, Rect { height: 1, ..panel });
         }
-        let search = Rect {
-            y: panel.y + banner_rows,
-            height: u16::from(panel.height > banner_rows),
-            ..panel
-        };
-        let query = if self.search_query.is_empty() && !self.search_active {
-            Line::from(vec![
-                Span::styled(" / ", Style::default().fg(rgb(186, 139, 255))),
-                Span::styled("Search sessions", Style::default().fg(rgb(130, 130, 145))),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled(" 🔍 ", Style::default().fg(rgb(186, 139, 255))),
-                Span::styled(
-                    self.search_query.clone(),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    if self.search_active { "▎" } else { "" },
-                    Style::default().fg(rgb(186, 139, 255)),
-                ),
-            ])
-        };
-        let query = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
-            &query,
-            search.width as usize,
-        );
-        frame.render_widget(
-            Paragraph::new(query).style(Style::default().bg(rgb(25, 25, 30))),
-            search,
-        );
-        let controls_height = banner_rows + search.height;
         let list = Rect {
-            y: panel.y + controls_height,
-            height: panel.height.saturating_sub(controls_height),
+            y: panel.y + banner_rows,
+            height: panel.height.saturating_sub(banner_rows),
             ..panel
         };
         self.last_list_area = Some(list);
         self.render_session_list(frame, list);
         self.render_claude_takeover_confirmation(frame);
+    }
+
+    fn render_search_row(&self, frame: &mut Frame, area: Rect) {
+        // With no session selected there is no message box to take over.
+        let row = self
+            .search_row
+            .unwrap_or_else(|| Rect::new(area.x, area.bottom().saturating_sub(4), area.width, 1))
+            .intersection(area);
+        if row.is_empty() {
+            return;
+        }
+        let row = Rect { height: 1, ..row };
+        let accent = Style::default().fg(rgb(186, 139, 255));
+        let muted = Style::default().fg(rgb(130, 130, 145));
+        let line = if self.search_query.is_empty() && !self.search_active {
+            Line::from(vec![
+                Span::styled("/ ", accent),
+                Span::styled("Search chats", muted),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("🔍 ", accent),
+                Span::styled(
+                    self.search_query.clone(),
+                    Style::default()
+                        .fg(rayucode_tui_style::theme::ai_text())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(if self.search_active { "▎" } else { "" }, accent),
+                Span::styled(
+                    if self.search_query.is_empty() {
+                        search_placeholder(row.width)
+                    } else {
+                        ""
+                    },
+                    muted,
+                ),
+            ])
+        };
+        let line =
+            rayucode_tui_render::truncate_line_with_ellipsis_to_width(&line, row.width as usize);
+        frame.render_widget(Clear, row);
+        frame.render_widget(Paragraph::new(line), row);
     }
 }
 
@@ -99,6 +111,17 @@ mod tests {
             assert_eq!(panel.y - area.y, ((height - panel.height) / 2).max(5));
             assert!(panel.x > area.x + area.width / 2);
         }
+    }
+
+    #[test]
+    fn search_placeholder_never_shows_a_cut_wording() {
+        assert_eq!(
+            search_placeholder(60),
+            "Search chats by name, folder or message"
+        );
+        assert_eq!(search_placeholder(42), "Search by name or message");
+        assert_eq!(search_placeholder(20), "Search chats");
+        assert_eq!(search_placeholder(8), "");
     }
 
     #[test]

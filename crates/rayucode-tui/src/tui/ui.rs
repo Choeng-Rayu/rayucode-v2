@@ -277,7 +277,7 @@ thread_local! {
     static SECONDARY_FRAME: std::cell::RefCell<Option<Arc<PreparedChatFrame>>> =
         const { std::cell::RefCell::new(None) };
     static SECONDARY_GEOMETRY: std::cell::Cell<SecondaryGeometry> =
-        const { std::cell::Cell::new(SecondaryGeometry { max_scroll: 0, scroll: 0, total_lines: 0, viewport_height: 0 }) };
+        const { std::cell::Cell::new(SecondaryGeometry { max_scroll: 0, scroll: 0, total_lines: 0, viewport_height: 0, composer: Rect::ZERO }) };
 }
 
 /// Transcript geometry a secondary render resolved. The live session's
@@ -288,6 +288,8 @@ pub(crate) struct SecondaryGeometry {
     pub scroll: usize,
     pub total_lines: usize,
     pub viewport_height: usize,
+    /// Where the message box was drawn, so an embedder can use that line.
+    pub composer: Rect,
 }
 
 fn note_secondary_geometry(update: impl FnOnce(&mut SecondaryGeometry)) {
@@ -4128,6 +4130,9 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         inline_ui::draw_theme_picker(frame, input_area, selected);
     } else {
         let _ = input_ui::draw_input(frame, app, input_area, next_prompt, &mut debug_capture);
+        if secondary_render_active() {
+            note_secondary_geometry(|geometry| geometry.composer = input_area);
+        }
     }
 
     if overscroll_height > 0 {

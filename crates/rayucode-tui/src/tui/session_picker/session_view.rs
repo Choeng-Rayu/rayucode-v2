@@ -50,6 +50,47 @@ pub(crate) fn preview_messages_version(content_hash: u64) -> u64 {
     content_hash | (1 << 63)
 }
 
+/// Apps add `<system-reminder>` blocks to what the user typed. They are notes
+/// for the model, so the preview shows only the user's own words.
+fn without_system_reminders(content: &str) -> String {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    if !content.contains(OPEN) {
+        return content.to_string();
+    }
+    let mut kept = String::new();
+    let mut rest = content;
+    while let Some(start) = rest.find(OPEN) {
+        kept.push_str(&rest[..start]);
+        rest = match rest[start..].find(CLOSE) {
+            Some(end) => &rest[start + end + CLOSE.len()..],
+            None => "",
+        };
+    }
+    kept.push_str(rest);
+    match kept.trim() {
+        "" => "(automatic note)".to_string(),
+        own_words => own_words.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod reminder_tests {
+    use super::without_system_reminders;
+
+    #[test]
+    fn only_the_users_own_words_remain() {
+        let note = "<system-reminder>\nLinked sessions\n</system-reminder>";
+        assert_eq!(
+            without_system_reminders(&format!("{note}\nis it done?\n{note}")),
+            "is it done?"
+        );
+        assert_eq!(without_system_reminders(note), "(automatic note)");
+        assert_eq!(without_system_reminders("ask <system-reminder> cut"), "ask");
+        assert_eq!(without_system_reminders("  plain\n"), "  plain\n");
+    }
+}
+
 pub(crate) fn display_messages_from_preview(
     preview: &[super::PreviewMessage],
 ) -> Vec<DisplayMessage> {
@@ -57,7 +98,11 @@ pub(crate) fn display_messages_from_preview(
         .iter()
         .map(|msg| DisplayMessage {
             role: msg.role.clone(),
-            content: msg.content.clone(),
+            content: if msg.role == "user" {
+                without_system_reminders(&msg.content)
+            } else {
+                msg.content.clone()
+            },
             tool_calls: msg.tool_calls.clone(),
             duration_secs: msg.duration_secs,
             title: msg.title.clone(),
