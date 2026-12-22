@@ -2677,6 +2677,7 @@ pub(crate) fn link_target_from_screen(column: u16, row: u16) -> Option<String> {
     }
     let snapshot = copy_snapshot_for_pane(point.pane)?;
     link_target_from_snapshot(&snapshot, point)
+        .map(|target| crate::tui::khmer_text::unpack(&target))
 }
 
 /// Resolve styled markdown labels against their owning source before falling
@@ -2722,7 +2723,7 @@ pub(crate) fn link_target_from_screen_with_state(
                 _ => return None,
             };
             rayucode_tui_markdown::markdown_link_target(
-                source,
+                &crate::tui::khmer_text::pack(source),
                 section.prepared.wrapped_lines.get(start..end)?,
                 local - start,
                 point.column,
@@ -2734,7 +2735,7 @@ pub(crate) fn link_target_from_screen_with_state(
         } if point.pane == crate::tui::CopySelectionPane::SidePane => {
             app.side_panel().focused_page().and_then(|page| {
                 rayucode_tui_markdown::markdown_link_target(
-                    &page.content,
+                    &crate::tui::khmer_text::pack(&page.content),
                     lines,
                     point.abs_line,
                     point.column,
@@ -2743,7 +2744,9 @@ pub(crate) fn link_target_from_screen_with_state(
         }
         _ => None,
     };
-    target.or_else(|| link_target_from_screen(column, row))
+    target
+        .map(|target| crate::tui::khmer_text::unpack(&target))
+        .or_else(|| link_target_from_screen(column, row))
 }
 
 /// Short OAuth link labels resolve against the source card, not a printed URL.
@@ -2980,6 +2983,8 @@ pub fn draw(frame: &mut Frame, app: &dyn TuiState) {
     // follows the same policy. User-configured colors remain exact.
     // Attribute explicit palette overrides before light-theme contrast repair
     // can make distinct muted source grays converge to the same rendered ink.
+    let area = frame.area();
+    crate::tui::khmer_text::unpack_cells(frame.buffer_mut(), area);
     rayucode_tui_style::adapt_buffer_for_display(frame.buffer_mut());
     adapt_buffer_for_emoji_preference(frame.buffer_mut());
     // Classic Kitty placements must follow all text writes. Unlike Unicode
@@ -3617,7 +3622,8 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     };
     let donut_height = idle_donut_reserved_height(show_donut, input_height)
         .min(chrome_rows.saturating_sub(composer_rules_height));
-    let composer_height = input_height + composer_rules_height;
+    let khmer_room = input_ui::khmer_room_rows(app.input(), composer_rules_height, chrome_rows);
+    let composer_height = input_height + composer_rules_height + khmer_room;
     let fixed_chrome_height = status_height
         + working_tip_height
         + queued_height
@@ -3842,7 +3848,14 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         ..status_block
     };
     let has_composer_rules = composer_rules_height > 0 && composer_area.height >= 3;
-    let input_area = input_ui::composer_input_area(composer_area, has_composer_rules);
+    let input_area = {
+        let mut area = input_ui::composer_input_area(composer_area, has_composer_rules);
+        // The empty row stays below the text, unless the box was squeezed.
+        if has_composer_rules && composer_area.height == composer_height {
+            area.height -= khmer_room;
+        }
+        area
+    };
 
     // Draw the focused swarm strip above the composer chrome.
     if swarm_strip_height > 0 {

@@ -306,7 +306,8 @@ impl TuiState for SessionView<'_> {
         self.info.clone()
     }
     fn render_streaming_markdown(&self, width: usize) -> Vec<Line<'static>> {
-        markdown::render_markdown_with_width(self.streaming_text(), Some(width))
+        let text = crate::tui::khmer_text::pack(self.streaming_text());
+        markdown::render_markdown_with_width(&text, Some(width))
     }
     fn centered_mode(&self) -> bool {
         // The opened session uses the user's alignment preference.

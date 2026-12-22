@@ -1406,6 +1406,7 @@ impl BodyAcc {
     /// boundary, avoiding an unbounded raw leak across repeated tail edits (e.g.
     /// a streaming tool result that updates many times).
     fn push_auto(&mut self, line: Line<'static>) {
+        let line = crate::tui::khmer_text::pack_line(line);
         let raw_text = ui::line_plain_text(&line);
         let raw_width = unicode_width::UnicodeWidthStr::width(raw_text.as_str());
         let raw_line = self.raw_plain_lines.len();
@@ -1463,6 +1464,8 @@ fn render_message_into(
             displayed
         });
     let msg = projected.as_ref().unwrap_or(original);
+    let packed = crate::tui::khmer_text::pack_message(msg);
+    let msg = packed.as_ref().unwrap_or(msg);
 
     if (acc.body_has_content || !acc.lines.is_empty())
         && super::messages::needs_message_separator(msg)
@@ -2710,6 +2713,7 @@ fn wrap_lines(
 
     let mut wrapped_lines: Vec<Line> = Vec::new();
     for (orig_idx, line) in lines.into_iter().enumerate() {
+        let line = crate::tui::khmer_text::pack_line(line);
         let raw_text = ui::line_plain_text(&line);
         let raw_width = unicode_width::UnicodeWidthStr::width(raw_text.as_str());
         raw_plain_lines.push(raw_text);

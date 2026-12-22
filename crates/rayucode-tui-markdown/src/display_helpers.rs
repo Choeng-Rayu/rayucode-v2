@@ -2,11 +2,23 @@ use super::*;
 
 /// Render markdown with optional width constraint for tables
 pub fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
-    wrap::wrap_line(line, width, repeated_gutter_prefix)
+    if line
+        .spans
+        .iter()
+        .all(|span| lost_columns(&span.content) == 0)
+    {
+        return wrap::wrap_line(line, width, repeated_gutter_prefix);
+    }
+    wrap::fit_lost_columns(width, |limit| {
+        wrap::wrap_line(line.clone(), limit, repeated_gutter_prefix)
+    })
 }
 
 pub fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
-    wrap::wrap_lines(lines, width, repeated_gutter_prefix)
+    lines
+        .into_iter()
+        .flat_map(|line| wrap_line(line, width))
+        .collect()
 }
 
 pub fn progress_bar(progress: f32, width: usize) -> String {

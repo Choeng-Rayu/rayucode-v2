@@ -52,6 +52,7 @@ impl SessionPicker {
         self.last_list_area = Some(list);
         self.render_session_list(frame, list);
         self.render_claude_takeover_confirmation(frame);
+        crate::tui::khmer_text::keep_panel_whole(frame.buffer_mut(), panel);
     }
 
     fn render_search_row(&self, frame: &mut Frame, area: Rect) {
@@ -66,35 +67,45 @@ impl SessionPicker {
         let row = Rect { height: 1, ..row };
         let accent = Style::default().fg(rgb(186, 139, 255));
         let muted = Style::default().fg(rgb(130, 130, 145));
-        let line = if self.search_query.is_empty() && !self.search_active {
-            Line::from(vec![
-                Span::styled("/ ", accent),
-                Span::styled("Search chats", muted),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled("🔍 ", accent),
-                Span::styled(
-                    self.search_query.clone(),
-                    Style::default()
-                        .fg(rayucode_tui_style::theme::ai_text())
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(if self.search_active { "▎" } else { "" }, accent),
-                Span::styled(
-                    if self.search_query.is_empty() {
-                        search_placeholder(row.width)
-                    } else {
-                        ""
-                    },
-                    muted,
-                ),
-            ])
-        };
-        let line =
-            rayucode_tui_render::truncate_line_with_ellipsis_to_width(&line, row.width as usize);
         frame.render_widget(Clear, row);
-        frame.render_widget(Paragraph::new(line), row);
+        if self.search_query.is_empty() {
+            let line = if self.search_active {
+                Line::from(vec![
+                    Span::styled("🔍 ", accent),
+                    Span::styled("▎", accent),
+                    Span::styled(search_placeholder(row.width), muted),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled("/ ", accent),
+                    Span::styled("Search chats", muted),
+                ])
+            };
+            let line = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
+                &line,
+                row.width as usize,
+            );
+            frame.render_widget(Paragraph::new(line), row);
+            return;
+        }
+        frame.render_widget(Paragraph::new(Span::styled("🔍 ", accent)), row);
+        let start = row.x + 3.min(row.width);
+        // One column stays free for the caret.
+        let end = crate::tui::khmer_text::draw_typed_text(
+            frame.buffer_mut(),
+            (start, row.y),
+            (row.right() - start).saturating_sub(1),
+            &self.search_query,
+            Style::default()
+                .fg(rayucode_tui_style::theme::ai_text())
+                .add_modifier(Modifier::BOLD),
+        );
+        if self.search_active && end < row.right() {
+            crate::tui::khmer_text::hide_waiting_sign(frame.buffer_mut(), (end, row.y), start);
+            frame.buffer_mut()[(end, row.y)]
+                .set_symbol("▎")
+                .set_style(accent);
+        }
     }
 }
 

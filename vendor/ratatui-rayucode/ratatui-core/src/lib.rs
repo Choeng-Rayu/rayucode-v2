@@ -77,6 +77,7 @@ pub mod buffer;
 // ratatui-rayucode: ASCII fast paths for width and grapheme iteration.
 pub mod fast;
 pub mod layout;
+mod slide;
 pub mod style;
 pub mod symbols;
 pub mod terminal;

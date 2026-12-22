@@ -1,5 +1,6 @@
 pub mod color;
 pub mod harmony;
+mod khmer_font;
 pub mod palette;
 pub mod theme;
 pub mod theme_mode;
@@ -172,8 +173,29 @@ pub fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
                 terminal::LeaveAlternateScreen
             ),
         },
-        || ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())),
+        || {
+            let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
+            let mut terminal = ratatui::Terminal::new(backend)?;
+            prepare_khmer(&mut terminal);
+            Ok(terminal)
+        },
     )
+}
+
+/// Set `terminal` up for how the user's terminal and font draw Khmer.
+pub fn prepare_khmer<B: ratatui::backend::Backend>(terminal: &mut ratatui::Terminal<B>) {
+    let slides = terminal_slides_joined_text();
+    terminal.set_slides_joined_text(slides);
+    ratatui::buffer::set_letters_fill_columns(slides && khmer_font::fills_columns());
+}
+
+/// Whether the terminal draws joined letters (Khmer) in fewer columns than it
+/// counts, so the rest of the row slides left. Measured in Apple Terminal. Inside
+/// `screen` the variable is inherited but another program lays out the rows.
+pub fn terminal_slides_joined_text() -> bool {
+    std::env::var("TERM_PROGRAM").is_ok_and(|name| name == "Apple_Terminal")
+        && std::env::var_os("STY").is_none()
+        && std::env::var_os("TMUX").is_none()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

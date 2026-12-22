@@ -140,6 +140,8 @@ where
     frame_count: usize,
     /// ratatui-rayucode: number of cell updates emitted by the most recent flush.
     last_flush_updates: usize,
+    /// ratatui-rayucode: see [`Terminal::set_slides_joined_text`].
+    slides_joined_text: bool,
 }
 
 /// Options to pass to [`Terminal::with_options`]
@@ -243,6 +245,7 @@ where
             last_known_cursor_pos: cursor_pos,
             frame_count: 0,
             last_flush_updates: 0,
+            slides_joined_text: false,
         })
     }
 
@@ -323,8 +326,77 @@ where
         if let Some((col, row, _)) = updates.last() {
             self.last_known_cursor_pos = Position { x: *col, y: *row };
         }
-        // ratatui-rayucode: see `draw_updates`.
+        // ratatui-rayucode: see `draw_updates` and `draw_sliding_rows`.
+        if self.slides_joined_text {
+            return Self::draw_sliding_rows(
+                &mut self.backend,
+                previous_buffer,
+                current_buffer,
+                &updates,
+            );
+        }
         Self::draw_updates(&mut self.backend, &updates)
+    }
+
+    /// ratatui-rayucode: say whether this terminal draws joined letters in fewer
+    /// columns than it counts and lets the rest of the row slide left, as Apple
+    /// Terminal does with Khmer. Rows with such text are then laid out to end up
+    /// straight.
+    pub fn set_slides_joined_text(&mut self, slides: bool) {
+        self.slides_joined_text = slides;
+    }
+
+    /// ratatui-rayucode: like `draw_updates`, but redraw rows that slide whole,
+    /// since one changed letter moves everything after it.
+    fn draw_sliding_rows(
+        backend: &mut B,
+        previous: &Buffer,
+        current: &Buffer,
+        updates: &[(u16, u16, &Cell)],
+    ) -> Result<(), B::Error> {
+        let area = current.area;
+        let width = usize::from(area.width);
+        let mut plain = 0; // start of the updates not drawn yet
+        for (index, row) in current.content.chunks(width.max(1)).enumerate() {
+            let y = area.y + index as u16;
+            let start = index * width;
+            let old = previous.content.get(start..start + width).unwrap_or(&[]);
+            // Compared cell by cell: `updates` leaves out cells that a symbol
+            // before them is measured to cover, but here they are drawn.
+            let slides = crate::slide::slides(row) || crate::slide::slides(old);
+            if !slides || row.iter().any(|cell| cell.skip) {
+                continue;
+            }
+            let from = updates.partition_point(|update| update.1 < y);
+            if plain < from {
+                Self::draw_updates(backend, &updates[plain..from])?;
+            }
+            // Even a row that did not change can have updates: the cells that a
+            // symbol is measured to cover. They are not at their columns here.
+            plain = updates.partition_point(|update| update.1 <= y);
+            if row == old {
+                continue;
+            }
+            let pieces = crate::slide::arrange(row);
+            let mut rest = &pieces[..];
+            while !rest.is_empty() {
+                // Joined text goes alone: the next `draw` places the cursor.
+                let joined = crate::fast::has_uncertain_width(rest[0].1.symbol());
+                let count = if joined {
+                    1
+                } else {
+                    rest.iter()
+                        .take_while(|piece| !crate::fast::has_uncertain_width(piece.1.symbol()))
+                        .count()
+                };
+                backend.draw(rest[..count].iter().map(|(x, cell)| (area.x + x, y, cell)))?;
+                rest = &rest[count..];
+            }
+        }
+        if plain < updates.len() || updates.is_empty() {
+            Self::draw_updates(backend, &updates[plain..])?;
+        }
+        Ok(())
     }
 
     /// ratatui-rayucode: draw `updates`, keeping columns right after text whose
@@ -388,6 +460,14 @@ where
     /// flushing, synchronization and cursor visibility/position policy.
     pub fn draw_retained_cell(&mut self, position: Position, cell: Cell) -> Result<bool, B::Error> {
         let previous = &mut self.buffers[1 - self.current];
+        // ratatui-rayucode: on a row that slides, the cell is not at its column.
+        if self.slides_joined_text && previous.area.contains(position) {
+            let width = usize::from(previous.area.width);
+            let start = usize::from(position.y - previous.area.y) * width;
+            if crate::slide::slides(&previous.content[start..start + width]) {
+                return Ok(false);
+            }
+        }
         let Some(old) = previous.cell_mut(position) else {
             return Ok(false);
         };

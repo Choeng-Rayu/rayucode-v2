@@ -1,3 +1,5 @@
+use super::khmer_text;
+use ratatui::text::Line;
 pub use rayucode_tui_markdown::{
     CopyTargetKind, IncrementalMarkdownRenderer, MERMAID_PENDING_PLACEHOLDER_TEXT,
     MarkdownDebugStats, MarkdownMemoryProfile, RawCopyTarget, center_code_blocks,
@@ -6,10 +8,25 @@ pub use rayucode_tui_markdown::{
     highlight_file_lines, highlight_line, highlight_lines_slice,
     line_is_mermaid_pending_placeholder, mermaid_rendering_enabled, progress_bar, progress_line,
     recenter_structured_blocks_for_display, render_markdown, render_markdown_lazy,
-    render_markdown_with_width, render_table_with_width, reset_debug_stats, set_center_code_blocks,
-    thread_render_count, with_center_code_blocks, with_mermaid_rendering_override, wrap_line,
-    wrap_lines,
+    render_table_with_width, reset_debug_stats, set_center_code_blocks, thread_render_count,
+    with_center_code_blocks, with_mermaid_rendering_override,
 };
+
+// Khmer letters are wider than the columns terminals count for them, so text is
+// packed before it is measured.
+
+pub fn render_markdown_with_width(text: &str, max_width: Option<usize>) -> Vec<Line<'static>> {
+    rayucode_tui_markdown::render_markdown_with_width(&khmer_text::pack(text), max_width)
+}
+
+pub fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    rayucode_tui_markdown::wrap_line(khmer_text::pack_line(line), width)
+}
+
+pub fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let lines = lines.into_iter().map(khmer_text::pack_line).collect();
+    rayucode_tui_markdown::wrap_lines(lines, width)
+}
 
 fn to_markdown_diagram_mode(
     mode: crate::config::DiagramDisplayMode,
