@@ -1,16 +1,16 @@
 //! ratatui-rayucode: draw Khmer in terminals that slide joined text.
 //!
-//! Apple Terminal counts a column for each Khmer letter, but draws every part of
-//! the text at the start of the column its letter belongs to. A letter written
-//! below or around another one belongs to that other letter, so
-//! - it is drawn on top of it, even when it should stand beside it, and
-//! - its own column disappears and *everything* after it on the row slides left,
-//!   wherever the cursor was placed.
+//! Apple Terminal counts a column for each Khmer letter. It draws each letter at
+//! the start of its column, but one written below another letter has no column of
+//! its own, so
+//! - that column disappears and *everything* after it on the row slides left,
+//!   wherever the cursor was placed, and
+//! - the letter ro, which stands in front of the letter it is written below, is
+//!   drawn under that letter instead.
 //!
 //! Both are predictable. A row with such text is laid out here with the lost
-//! columns added back right after the letters, and letters that stand beside
-//! another one are given a blank to stand on. The terminal's cursor does not
-//! slide.
+//! columns added back right after the letters, and ro is given a blank to stand
+//! on. The terminal's cursor does not slide.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -26,8 +26,9 @@ fn is_khmer(ch: char) -> bool {
     ('\u{1780}'..='\u{17ff}').contains(&ch)
 }
 
-/// Takes the place of the letter above for one that is drawn beside it.
-const BLANK_BASE: char = '\u{a0}';
+/// Takes the place of the letter above ro. The Khmer font has a narrow blank for
+/// it, so ro stays close to the next letter.
+const BLANK_BASE: char = ' ';
 
 fn is_letter(ch: char) -> bool {
     ('\u{1780}'..='\u{17b3}').contains(&ch)
@@ -64,8 +65,10 @@ fn measure(text: &str) -> (usize, usize, usize) {
         counted += ch.width().unwrap_or(0);
         match ch {
             _ if is_letter(ch) && below => {
-                let beside = stands_right(ch) || ch == 'រ';
-                edge = edge.max(start + if beside { 70 } else { 0 });
+                if stands_right(ch) {
+                    width += 70;
+                    edge = edge.max(start + width);
+                }
             }
             _ if is_letter(ch) => {
                 start = drawn * 100;
@@ -103,6 +106,7 @@ fn measure(text: &str) -> (usize, usize, usize) {
                 drawn += 1;
             }
             '\u{17b4}'..='\u{17d3}' | '\u{17dd}' => {}
+            // Also the blanks before a moved reahmuk.
             BLANK_BASE => {
                 start = drawn * 100;
                 width = 0;
@@ -127,8 +131,27 @@ fn measure(text: &str) -> (usize, usize, usize) {
     (counted, drawn, needed.max(drawn))
 }
 
+/// Move a final reahmuk behind letters that reach over its column.
+///
+/// The terminal draws it one column after its letter, on top of a wide one. It
+/// cannot stand alone, so a sign with the same two circles takes its place on
+/// screen.
+fn clear_reahmuk(text: String) -> String {
+    let Some(letters) = text.strip_suffix('\u{17c7}') else {
+        return text;
+    };
+    let (_, drawn, needed) = measure(letters);
+    if needed <= drawn {
+        return text;
+    }
+    let mut out = String::from(letters);
+    out.extend(core::iter::repeat_n(' ', needed - drawn));
+    out.push('\u{17d6}');
+    out
+}
+
 fn print(syllable: &str) -> Print {
-    let text = separate(syllable);
+    let text = clear_reahmuk(separate(syllable));
     let (counted, drawn, needed) = measure(&text);
     Print {
         // More columns than needed only when the terminal counts them anyway.
@@ -139,49 +162,32 @@ fn print(syllable: &str) -> Print {
     }
 }
 
-/// Give a letter that stands beside the one above it a column of its own.
+/// Give the letter ro below another one a column of its own, in front.
 ///
 /// Not possible with a vowel that must be drawn around both: without a letter,
 /// fonts put a dotted circle in it.
 fn separate(syllable: &str) -> String {
+    const RO_BELOW: &str = "\u{17d2}រ";
     let around = |ch| matches!(ch, '\u{17be}'..='\u{17c5}');
-    let mut chars = syllable.chars();
-    if !chars.next().is_some_and(is_letter) || !syllable.contains(COENG) {
+    if !syllable.starts_with(is_letter) || syllable.contains(around) {
         return String::from(syllable);
     }
-    let has_around = syllable.contains(around);
-    let has_behind = syllable.contains([
-        '\u{17b6}', '\u{17bf}', '\u{17c0}', '\u{17c4}', '\u{17c5}', '\u{17c7}', '\u{17c8}',
-    ]);
-    let mut front = String::new();
-    let mut rest = String::new();
-    let mut behind = String::new();
-    let mut below = false;
-    for ch in syllable.chars() {
-        let part = if below && ch == 'រ' && !has_around && front.is_empty() {
-            Some(&mut front)
-        } else if below && stands_right(ch) && !has_behind && behind.is_empty() {
-            Some(&mut behind)
-        } else {
-            None
-        };
-        if let Some(part) = part {
-            rest.pop(); // the sign
-            part.push(BLANK_BASE);
-            part.push(COENG);
-            part.push(ch);
-        } else {
-            rest.push(ch);
-        }
-        below = ch == COENG;
-    }
-    front + &rest + &behind
+    let Some(at) = syllable.find(RO_BELOW) else {
+        return String::from(syllable);
+    };
+    let mut out = String::from(BLANK_BASE);
+    out.push_str(RO_BELOW);
+    out.push_str(&syllable[..at]);
+    out.push_str(&syllable[at + RO_BELOW.len()..]);
+    out
 }
 
 /// Columns `syllable` needs on screen in a terminal that slides joined text.
 pub fn sliding_columns(syllable: &str) -> usize {
     // A buffer cell covers the cells its symbol is measured to be wide.
-    print(syllable).needed.max(crate::fast::symbol_width(syllable))
+    print(syllable)
+        .needed
+        .max(crate::fast::symbol_width(syllable))
 }
 
 /// Columns the terminal counts for `syllable` but does not draw. That many
@@ -375,14 +381,13 @@ mod tests {
     }
 
     #[test]
-    fn letters_beside_another_get_their_own_column() {
+    fn ro_gets_its_own_column_in_front() {
         for (text, printed) in [
-            ("ប្រា", "\u{a0}្របា"),
-            ("ព្រះ", "\u{a0}្រពះ"),
-            ("ស្ត្រី", "\u{a0}្រស្តី"),
-            ("ល្បី", "លី\u{a0}្ប"),
-            ("ទ្យ", "ទ\u{a0}្យ"),
-            // Left alone: the vowel goes around both, or behind.
+            ("ប្រា", " ្របា"),
+            ("ព្រះ", " ្រពះ"),
+            ("ស្ត្រី", " ្រស្តី"),
+            // Left alone: beside on the right, or the vowel goes around both.
+            ("ល្បី", "ល្បី"),
             ("ប្រើ", "ប្រើ"),
             ("ទ្យា", "ទ្យា"),
             ("ខ្មែ", "ខ្មែ"),
@@ -390,6 +395,18 @@ mod tests {
             ("្រ", "្រ"),
         ] {
             assert_eq!(separate(text), printed, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_final_reahmuk_is_not_hidden_by_a_wide_letter() {
+        for (text, printed) in [
+            ("នោះ", "នោ ៖"),
+            ("ឈ្មោះ", "ឈ្មោ  ៖"),
+            ("ព្រះ", " ្រពះ"),
+            ("នេះ", "នេះ"),
+        ] {
+            assert_eq!(print(text).text, printed, "{text}");
         }
     }
 
