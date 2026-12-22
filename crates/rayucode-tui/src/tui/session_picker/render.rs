@@ -694,9 +694,16 @@ impl SessionPicker {
         ));
         // These shortcuts insert search text while editing, so do not advertise
         // them there or let their hint push the query out of a narrow header.
-        if !self.search_active {
+        // Only when it fits whole: a hint cut mid-word (`(s/S scope · f`)
+        // reads as broken UI.
+        let title_width: usize = title_parts.iter().map(|span| span.width()).sum();
+        const SCOPE_HINT: &str = " (s/S scope · f agent)";
+        if !self.search_active
+            && title_width + unicode_width::UnicodeWidthStr::width(SCOPE_HINT) + 2
+                <= usize::from(area.width)
+        {
             title_parts.push(Span::styled(
-                " (s/S scope · f agent)",
+                SCOPE_HINT,
                 Style::default().fg(rgb(80, 80, 80)),
             ));
         }
@@ -739,14 +746,31 @@ impl SessionPicker {
         } else if self.search_active {
             " type to filter · Ctrl+J/K or ↑↓ nav · Ctrl+W word-del · Esc cancel ".to_string()
         } else {
-            match crate::config::config().keybindings.session_picker_enter {
+            // Most useful keys first; whatever does not fit the box is left
+            // out instead of being cut off mid-word at the border.
+            let (enter, ctrl_enter) = match crate::config::config().keybindings.session_picker_enter
+            {
                 crate::config::SessionPickerResumeAction::CurrentTerminal => {
-                    " y copy ID · Space select · Enter in place · Ctrl+Enter new terminal · d debug · / search · h/l focus · ↑↓ · q ".to_string()
+                    ("Enter resume", "Ctrl+Enter new terminal")
                 }
                 crate::config::SessionPickerResumeAction::NewTerminal => {
-                    " y copy ID · Space select · Enter new terminal · Ctrl+Enter in place · d debug · / search · h/l focus · ↑↓ · q ".to_string()
+                    ("Enter new terminal", "Ctrl+Enter in place")
                 }
-            }
+            };
+            fit_hints(
+                &[
+                    enter,
+                    "y copy ID",
+                    "↑↓ move",
+                    "/ search",
+                    "Space select",
+                    "q close",
+                    ctrl_enter,
+                    "h/l focus",
+                    "d debug",
+                ],
+                usize::from(area.width).saturating_sub(4),
+            )
         };
         if self.selected_live_claude_target().is_some() && !self.search_active {
             help = format!(" T take over live Claude ·{}", help);
@@ -841,6 +865,15 @@ impl SessionPicker {
     }
 
     pub(super) fn render_crash_banner(&self, frame: &mut Frame, area: Rect) {
+        // Short forms for narrow panels (the picker often sits beside the
+        // transcript), so the banner never ends in a cut-off word.
+        let fit = |candidates: [String; 3]| {
+            let room = usize::from(area.width).saturating_sub(2);
+            candidates
+                .into_iter()
+                .find(|text| unicode_width::UnicodeWidthStr::width(text.as_str()) <= room)
+                .unwrap_or_default()
+        };
         let Some(info) = &self.crashed_sessions else {
             return;
         };
@@ -850,11 +883,14 @@ impl SessionPicker {
         } else {
             String::new()
         };
-        let title = format!(
-            " R restore shown group · {} relevant crashed session(s) detected{} ",
-            info.session_ids.len(),
-            omitted
-        );
+        let count = info.session_ids.len();
+        let title = fit([
+            format!(
+                " R restore shown group · {count} relevant crashed session(s) detected{omitted} "
+            ),
+            format!(" R restore · {count} crashed "),
+            " R restore ".to_string(),
+        ]);
         let names = info.display_names.join(", ");
         let body = vec![
             Line::from(vec![
@@ -915,4 +951,22 @@ pub(super) fn compact_dir(dir: &str) -> String {
         return format!("…/{head}…");
     }
     format!("…/{joined}")
+}
+
+/// Join `hints` with ` · ` in order, stopping before the first one that would
+/// overflow `width`, so a footer never ends in a cut-off word.
+fn fit_hints(hints: &[&str], width: usize) -> String {
+    let mut out = String::new();
+    for hint in hints {
+        let next = if out.is_empty() {
+            format!(" {hint} ")
+        } else {
+            format!("{}· {hint} ", out)
+        };
+        if unicode_width::UnicodeWidthStr::width(next.as_str()) > width {
+            break;
+        }
+        out = next;
+    }
+    out
 }
