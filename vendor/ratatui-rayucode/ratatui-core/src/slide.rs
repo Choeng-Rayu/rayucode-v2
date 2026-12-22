@@ -11,6 +11,10 @@
 //! Both are predictable. A row with such text is laid out here with the lost
 //! columns added back right after the letters, and ro is given a blank to stand
 //! on. The terminal's cursor does not slide.
+//!
+//! Backgrounds slide too, and further: about one column more for each sign before
+//! them that has no column. So every piece gets the background that belongs where
+//! its own ends up. Measured on real text, that is right to one or two columns.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -225,6 +229,8 @@ struct Unit {
     cell: Cell,
     /// Columns the terminal counts.
     counted: usize,
+    /// Columns it draws.
+    drawn: usize,
     blank: bool,
 }
 
@@ -234,6 +240,13 @@ impl Unit {
         self.cell
             .symbol()
             .starts_with(|ch| matches!(ch, '\u{2500}'..='\u{259f}'))
+    }
+
+    /// Khmer signs without a column of their own.
+    fn signs(&self) -> usize {
+        let symbol = self.cell.symbol();
+        let khmer = |ch: &char| is_khmer(*ch) && ch.width() == Some(0);
+        symbol.chars().filter(khmer).count()
     }
 }
 
@@ -265,6 +278,7 @@ fn win_back_columns(units: &mut Vec<Unit>, mut over: usize) -> usize {
                 [Unit {
                     cell,
                     counted: FILLER_COUNTED,
+                    drawn: FILLER_DRAWN,
                     blank: false,
                 }],
             );
@@ -298,6 +312,7 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
         Unit {
             cell: blank,
             counted: 1,
+            drawn: 1,
             blank: true,
         }
     };
@@ -347,6 +362,7 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
             units.push(Unit {
                 cell,
                 counted,
+                drawn: columns,
                 blank: false,
             });
             drawn += columns;
@@ -388,13 +404,18 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
     }
 
     let mut pieces = Vec::with_capacity(units.len());
-    let mut column = 0;
-    for unit in units {
+    let (mut column, mut drawn, mut signs) = (0, 0, 0);
+    for mut unit in units {
         if column + unit.counted > row.len() {
             break;
         }
-        pieces.push((column as u16, unit.cell));
+        signs += unit.signs();
         column += unit.counted;
+        drawn += unit.drawn;
+        if let Some(cell) = row.get((drawn - unit.drawn).saturating_sub(signs - unit.signs())) {
+            unit.cell.bg = cell.bg;
+        }
+        pieces.push(((column - unit.counted) as u16, unit.cell));
     }
     // Letters drawn in more columns than counted leave cells to clear.
     while column < row.len() {
@@ -442,6 +463,43 @@ mod tests {
         buf.set_string(0, 0, text, Style::default());
         buf.set_string(edge, 0, "|", Style::default());
         buf
+    }
+
+    #[test]
+    fn a_background_stays_with_its_text() {
+        use crate::style::Color;
+
+        let mut buf = row("ប្រែជាអង់គ្លេស app.rs end", 38, 40);
+        let from = (0..40).find(|&x| buf[(x, 0)].symbol() == "a").unwrap();
+        for x in from..from + 6 {
+            buf[(x, 0)].bg = Color::Blue;
+        }
+        let pieces = arrange(&buf.content);
+        // Where the terminal draws each piece, and its background.
+        let (mut column, mut signs) = (0, 0);
+        let (mut text, mut blue) = (vec![], vec![]);
+        for (_, cell) in &pieces {
+            let symbol = cell.symbol();
+            let columns = match symbol {
+                FILLER_SYLLABLE => FILLER_DRAWN,
+                _ if symbol.contains(is_khmer) => measure(symbol).1,
+                _ => 1,
+            };
+            if "app.rs".contains(symbol) {
+                text.push(column);
+            }
+            if cell.bg == Color::Blue {
+                blue.push(column - signs);
+            }
+            column += columns;
+            let zero = |ch: &char| is_khmer(*ch) && ch.width() == Some(0);
+            signs += symbol.chars().filter(zero).count();
+        }
+        assert_eq!(
+            text,
+            (usize::from(from)..usize::from(from) + 6).collect::<Vec<_>>()
+        );
+        assert_eq!(blue, text);
     }
 
     #[test]
