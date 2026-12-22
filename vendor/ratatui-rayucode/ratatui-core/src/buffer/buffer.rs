@@ -573,7 +573,100 @@ impl Buffer {
             invalidated = cmp::max(affected_width, invalidated).saturating_sub(1);
             i += 1;
         }
-        updates
+        self.redraw_uncertain_rows(other, updates)
+    }
+
+    /// ratatui-rayucode: widen updates that touch text the terminal may lay out
+    /// in a different number of columns than we count (Khmer, Thai, ...).
+    ///
+    /// Such text cannot be patched cell by cell, because its letters are not at
+    /// the columns we think they are. When any part of a run changes, redraw the
+    /// row from the start of that run; `Terminal::flush` clears the run first
+    /// and re-positions the cursor after it.
+    fn redraw_uncertain_rows<'a>(
+        &self,
+        other: &'a Self,
+        updates: Vec<(u16, u16, &'a Cell)>,
+    ) -> Vec<(u16, u16, &'a Cell)> {
+        let width = usize::from(self.area.width);
+        let len = other.content.len().min(self.content.len());
+        let mut out: Vec<(u16, u16, &Cell)> = Vec::new();
+        // Updates before `copied` are already in `out`. Stays zero, with nothing
+        // copied, for the usual frame that has no such text.
+        let mut copied = 0;
+        let mut from = 0;
+        while from < updates.len() {
+            let y = updates[from].1;
+            let to = from + updates[from..].partition_point(|update| update.1 == y);
+            let row = usize::from(y - self.area.y) * width;
+            let end = (row + width).min(len);
+            if let Some(start) = self.changed_run_start(other, row, end, &updates[from..to]) {
+                let keep = updates[from..to]
+                    .partition_point(|update| usize::from(update.0 - self.area.x) + row < start);
+                out.extend_from_slice(&updates[copied..from + keep]);
+                let mut i = start;
+                while i < end {
+                    let cell = &other.content[i];
+                    if !cell.skip {
+                        let (x, y) = self.pos_of(i);
+                        out.push((x, y, cell));
+                    }
+                    i += crate::fast::symbol_width(cell.symbol()).max(1);
+                }
+                copied = to;
+            }
+            from = to;
+        }
+        if copied == 0 {
+            return updates;
+        }
+        out.extend_from_slice(&updates[copied..]);
+        out
+    }
+
+    /// True for the single space between two words of uncertain-width text. The
+    /// words are drawn as one run, so the space between them looks normal.
+    fn joins_runs(&self, i: usize, end: usize) -> bool {
+        i + 1 < end
+            && self.content[i].symbol() == " "
+            && crate::fast::has_uncertain_width(self.content[i + 1].symbol())
+    }
+
+    /// Index where the first changed run of uncertain-width text starts, looking
+    /// at both the old and the new content of the row `row..end`.
+    fn changed_run_start(
+        &self,
+        other: &Self,
+        row: usize,
+        end: usize,
+        updates: &[(u16, u16, &Cell)],
+    ) -> Option<usize> {
+        // How far the current wide symbol, old or new, still reaches.
+        let mut covered = row;
+        let mut run_start = None;
+        let mut next_update = 0;
+        for i in row..end {
+            for cell in [&self.content[i], &other.content[i]] {
+                if crate::fast::has_uncertain_width(cell.symbol()) {
+                    covered = covered.max(i + crate::fast::symbol_width(cell.symbol()).max(1));
+                }
+            }
+            if i < covered {
+                run_start.get_or_insert(i);
+            } else if !(self.joins_runs(i, end) || other.joins_runs(i, end)) {
+                run_start = None;
+            }
+            let changed = updates
+                .get(next_update)
+                .is_some_and(|update| usize::from(update.0 - self.area.x) + row == i);
+            if changed {
+                next_update += 1;
+                if run_start.is_some() {
+                    return run_start;
+                }
+            }
+        }
+        None
     }
 }
 
