@@ -1174,6 +1174,10 @@ async fn run_default_command(args: Args) -> Result<()> {
     if !super::pre_ui_setup::ensure_ready_for_interactive_launch(&args).await? {
         return Ok(());
     }
+    // Before the server spawns, so the folder's own MCP servers cannot start yet.
+    if !super::folder_trust::ensure_folder_trusted(&args)? {
+        return Ok(());
+    }
     let mut server_running = if args.fresh_spawn {
         true
     } else {
