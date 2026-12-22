@@ -1240,6 +1240,11 @@ pub struct App {
     /// always sent as one combined turn, so they travel with that turn.
     /// Previously queueing dropped them and the model got "[image 1]" text only.
     queued_message_images: Vec<(String, String)>,
+    /// Link under the mouse pointer: (row, first column, last column, target).
+    /// Drawn underlined, with a hand pointer where the terminal supports it.
+    hovered_link: Option<(u16, u16, u16, String)>,
+    /// A web link clicked once, waiting for the confirming second click.
+    pending_link_open: Option<(String, Instant)>,
     question_dialog: Option<question::QuestionDialog>,
     permission_dialog: Option<permission_dialog::PermissionDialog>,
     pub(super) permission_mode: crate::protocol::PermissionMode,

@@ -280,6 +280,49 @@ impl App {
         true
     }
 
+    /// Mouse moved (no button): track the link under the pointer so it can be
+    /// drawn underlined and the terminal can show a hand pointer. Returns true
+    /// when the hovered link changed and the frame needs a redraw.
+    pub(super) fn handle_mouse_hover(&mut self, column: u16, row: u16) -> bool {
+        // Still inside the link already underlined: nothing to recompute.
+        if let Some((hover_row, start, end, _)) = &self.hovered_link
+            && *hover_row == row
+            && (*start..=*end).contains(&column)
+        {
+            return false;
+        }
+        let target = if self.has_bottom_panel_dialog() || self.presentation_modal_blocked() {
+            None
+        } else {
+            super::super::ui::link_target_from_screen_with_state(column, row, self)
+        };
+        let hovered = target.map(|target| {
+            // Extend over the row while the same link continues, so the whole
+            // visible link (not just one cell) is underlined.
+            let same = |x: u16| {
+                super::super::ui::link_target_from_screen_with_state(x, row, self).as_deref()
+                    == Some(target.as_str())
+            };
+            let mut start = column;
+            while start > 0 && same(start - 1) {
+                start -= 1;
+            }
+            let mut end = column;
+            while end < u16::MAX && same(end + 1) {
+                end += 1;
+            }
+            (row, start, end, target)
+        });
+        let changed = match (&self.hovered_link, &hovered) {
+            (Some(old), Some(new)) => old.0 != new.0 || old.1 != new.1 || old.3 != new.3,
+            (None, None) => false,
+            _ => true,
+        };
+        rayucode_tui_style::set_link_pointer(hovered.is_some());
+        self.hovered_link = hovered;
+        changed
+    }
+
     pub(super) fn try_open_link_at(&mut self, column: u16, row: u16) -> bool {
         if let Some(index) = super::super::ui::oauth_login_link_message_from_screen(column, row)
             && let Some(message) = self.display_messages.get(index)
@@ -314,11 +357,44 @@ impl App {
             return true;
         }
 
+        // Web links leave the app, so ask first: the first click names the
+        // destination, a second click on the same link within a few seconds
+        // opens it. Local files (handled above) open in the side panel directly.
+        if !self.confirm_web_link_open(&target) {
+            return true;
+        }
+
         match super::helpers::open_path_or_url_detached(&target) {
             Ok(()) => self.set_status_notice(format!("Opened link: {}", target)),
             Err(e) => self.set_status_notice(format!("Failed to open link: {}", e)),
         }
         true
+    }
+
+    /// True when `target` may be opened now. A web link needs two clicks on the
+    /// same link within `LINK_CONFIRM_WINDOW`; the first one only asks.
+    pub(super) fn confirm_web_link_open(&mut self, target: &str) -> bool {
+        const LINK_CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
+        let lower = target.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return true;
+        }
+        let now = Instant::now();
+        let confirmed = self
+            .pending_link_open
+            .as_ref()
+            .is_some_and(|(pending, at)| {
+                pending == target && now.saturating_duration_since(*at) <= LINK_CONFIRM_WINDOW
+            });
+        if confirmed {
+            self.pending_link_open = None;
+            return true;
+        }
+        self.pending_link_open = Some((target.to_string(), now));
+        self.set_status_notice(format!(
+            "↗ Open {target} in your browser? Click it again to open"
+        ));
+        false
     }
 
     #[cfg(test)]

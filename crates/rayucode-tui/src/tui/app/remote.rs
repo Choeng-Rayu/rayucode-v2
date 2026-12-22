@@ -932,6 +932,8 @@ async fn apply_terminal_event<B: Backend>(
                 needs_redraw |= flush_pending_remote_file_change_requests(app, remote).await;
                 needs_redraw |= flush_pending_activity_dashboard_actions(app, remote).await;
                 needs_redraw |= dispatch_compacted_history_load(app, remote).await;
+            } else if app.handle_mouse_hover(mouse.column, mouse.row) {
+                needs_redraw = true;
             }
         }
         Some(Ok(Event::Resize(_, _))) => {
@@ -1267,6 +1269,8 @@ pub(super) fn apply_disconnected_terminal_event(
             if !matches!(mouse.kind, MouseEventKind::Moved) {
                 app.note_client_interaction();
                 handle_mouse_event(app, mouse);
+                needs_redraw = true;
+            } else if app.handle_mouse_hover(mouse.column, mouse.row) {
                 needs_redraw = true;
             }
         }

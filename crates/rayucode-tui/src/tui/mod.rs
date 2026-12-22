@@ -1267,6 +1267,11 @@ pub trait TuiState {
     /// the list also depends on mutable session state. Defaults to a no-op for
     /// impls that do not cache.
     fn advance_command_suggestions_epoch(&self) {}
+    /// Screen span `(row, first column, last column)` of the link under the
+    /// mouse pointer, drawn underlined.
+    fn hovered_link_span(&self) -> Option<(u16, u16, u16)> {
+        None
+    }
     fn command_suggestion_selected(&self) -> usize {
         0
     }

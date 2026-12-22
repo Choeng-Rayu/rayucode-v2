@@ -35,7 +35,41 @@ pub(crate) static STYLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 ///
 /// Always prefer this over `ratatui::restore()` on cleanup and orphan-exit
 /// paths. See issue #599 (and #129, the same class via another path).
+static LINK_POINTER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Ask the terminal to show a hand pointer while the mouse is over a link
+/// (`active = true`) or the default pointer again (`false`), via OSC 22.
+/// Kitty, Ghostty, WezTerm, foot and xterm honour it; other terminals ignore
+/// the sequence. Skipped on Windows consoles without VT support, where an
+/// unknown escape could print as text. Only writes when the state changes.
+pub fn set_link_pointer(active: bool) {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    if LINK_POINTER_ACTIVE.swap(active, Ordering::Relaxed) == active {
+        return;
+    }
+    #[cfg(windows)]
+    if !ratatui::crossterm::ansi_support::supports_ansi() {
+        return;
+    }
+    let sequence: &[u8] = if active {
+        b"\x1b]22;pointer\x1b\\"
+    } else {
+        b"\x1b]22;\x1b\\"
+    };
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(sequence);
+    let _ = stdout.flush();
+}
+
+/// Put the terminal's default mouse pointer back if rayu changed it.
+pub fn reset_link_pointer() {
+    set_link_pointer(false);
+}
+
 pub fn restore_terminal_quietly() {
+    reset_link_pointer();
     // Undo the `DisableLineWrap` from setup first: DECAWM is a terminal-wide
     // mode, not per-screen, so leaving it off would stop the user's shell from
     // wrapping long lines after rayu exits.

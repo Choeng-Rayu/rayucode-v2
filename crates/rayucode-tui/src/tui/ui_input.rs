@@ -3859,9 +3859,11 @@ fn wrap_input_text_with_ghost<'a>(
         }
 
         let mut spans = if idx == 0 {
-            let num_color = rainbow_prompt_color(0);
+            // The prompt number takes the caret's color so `2❯` reads as one
+            // unit in every state (idle, busy/queued, shell, skill). It used
+            // to be rainbow red next to a green caret.
             vec![
-                Span::styled(num_str.to_string(), Style::default().fg(num_color)),
+                Span::styled(num_str.to_string(), Style::default().fg(caret_color)),
                 Span::styled(prompt_char.to_string(), Style::default().fg(caret_color)),
             ]
         } else {

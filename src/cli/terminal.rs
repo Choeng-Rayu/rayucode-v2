@@ -686,6 +686,7 @@ fn signal_cleanup_terminal_modes_to(mut writer: impl Write) -> bool {
         }
 
         let _ = crossterm::terminal::disable_raw_mode();
+        rayucode_tui_style::reset_link_pointer();
         let _ = crossterm::execute!(
             writer,
             crossterm::event::DisableBracketedPaste,

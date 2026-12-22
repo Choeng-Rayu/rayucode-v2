@@ -1101,6 +1101,12 @@ impl crate::tui::TuiState for App {
         self.command_suggestion_selected
     }
 
+    fn hovered_link_span(&self) -> Option<(u16, u16, u16)> {
+        self.hovered_link
+            .as_ref()
+            .map(|(row, start, end, _)| (*row, *start, *end))
+    }
+
     fn prompt_history_search(&self) -> Option<crate::tui::PromptHistorySearchView> {
         self.prompt_history_search_view()
     }

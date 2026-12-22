@@ -494,7 +494,7 @@ fn apply_terminal_event(
         }
         Some(Ok(Event::Mouse(mouse))) => {
             if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved) {
-                return Ok(false);
+                return Ok(app.handle_mouse_hover(mouse.column, mouse.row));
             }
             app.note_client_interaction();
             app.handle_mouse_event(mouse);

@@ -4271,6 +4271,10 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         }
     }
 
+    if !secondary_render_active() {
+        underline_hovered_link(frame, app);
+    }
+
     finalize_frame_metrics(
         app,
         total_start,
@@ -4278,6 +4282,30 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         draw_start.elapsed(),
         Some(messages_draw.as_secs_f64() * 1000.0),
     );
+}
+
+/// Underline the link under the mouse pointer, like a hovered web link. The
+/// span was measured against the previous frame, so re-check that a link is
+/// still there (the transcript may have scrolled) before styling it.
+fn underline_hovered_link(frame: &mut Frame, app: &dyn TuiState) {
+    let Some((row, start, end)) = app.hovered_link_span() else {
+        return;
+    };
+    if link_target_from_screen_with_state(start, row, app).is_none() {
+        return;
+    }
+    let area = frame.area();
+    if row >= area.bottom() {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    for column in start..=end.min(area.right().saturating_sub(1)) {
+        let cell = &mut buffer[(column, row)];
+        let style = cell
+            .style()
+            .add_modifier(ratatui::style::Modifier::UNDERLINED);
+        cell.set_style(style);
+    }
 }
 
 #[path = "ui/native_scrollbar.rs"]
