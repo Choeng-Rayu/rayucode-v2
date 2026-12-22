@@ -771,8 +771,12 @@ impl App {
         }
         if parts.is_empty() {
             String::new()
-        } else {
+        } else if self.is_remote {
+            // The shared daemon owns them; they outlive this window.
             format!(" · {} keep running", parts.join(", "))
+        } else {
+            // A local session runs them in this process; quitting stops them.
+            format!(" · {} will be stopped", parts.join(", "))
         }
     }
 

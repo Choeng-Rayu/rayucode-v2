@@ -180,7 +180,7 @@ pub fn install_panic_hook() {
                 telemetry::record_crash(&provider, &model, telemetry::SessionEndReason::Panic);
             }
 
-            if std::env::var_os("RAYU_SSH_REMOTE").is_none()
+            if !session_owned_by_daemon()
                 && let Ok(mut session) = session::Session::load(&session_id)
                 && should_record_panic_as_crash(&session.status)
             {
@@ -191,8 +191,26 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// Set by the remote (daemon-backed) TUI client. Its session is owned by the
+/// shared daemon, which keeps running it after this window goes away.
+static DAEMON_OWNS_SESSION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_session_owned_by_daemon() {
+    DAEMON_OWNS_SESSION.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn session_owned_by_daemon() -> bool {
+    DAEMON_OWNS_SESSION.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("RAYU_SSH_REMOTE").is_some()
+}
+
 pub fn mark_current_session_crashed(message: String) {
-    if std::env::var_os("RAYU_SSH_REMOTE").is_some() {
+    // Closing the terminal window (SIGHUP) of a daemon-backed client used to
+    // load the session from disk, mark it Crashed and save it: a stale copy
+    // written over the daemon's file (losing messages appended meanwhile), and
+    // a "Session crashed" banner next time for a session that never stopped.
+    if session_owned_by_daemon() {
         return;
     }
     if let Some(session_id) = get_current_session() {
@@ -1049,5 +1067,21 @@ mod panic_crash_labeling_tests {
                 "non-active status {status:?} must not be relabeled as crashed"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_owned_session_tests {
+    /// A daemon-backed client must never relabel its session as crashed when
+    /// its window closes (SIGHUP) or it panics: the daemon owns and keeps
+    /// running that session.
+    #[test]
+    fn daemon_backed_client_does_not_record_crashes() {
+        assert!(std::env::var_os("RAYU_SSH_REMOTE").is_none());
+        super::DAEMON_OWNS_SESSION.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!super::session_owned_by_daemon());
+        super::mark_session_owned_by_daemon();
+        assert!(super::session_owned_by_daemon());
+        super::DAEMON_OWNS_SESSION.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }

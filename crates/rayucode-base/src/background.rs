@@ -1556,8 +1556,17 @@ impl BackgroundTaskManager {
                 #[cfg(unix)]
                 {
                     let _ = crate::platform::signal_detached_process_group(pid, libc::SIGTERM);
-                    tokio::time::sleep(_graceful_timeout).await;
-                    if crate::platform::is_process_running(pid) {
+                    // Wait for the whole process group, not just its leader.
+                    // The leader is the shell wrapper, which exits on SIGTERM
+                    // at once; on Linux a zombie leader reads as not running,
+                    // so a dev server child that traps SIGTERM or shuts down
+                    // slowly (node under `npm run dev`) was never SIGKILLed
+                    // and kept the port while the task showed as cancelled.
+                    let deadline = std::time::Instant::now() + _graceful_timeout;
+                    while process_group_alive(pid) && std::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if process_group_alive(pid) {
                         let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
                     }
                 }
@@ -1839,3 +1848,52 @@ mod tests;
 
 #[path = "background/cleanup.rs"]
 mod cleanup;
+
+/// True while any process in the group led by `pgid` still exists.
+#[cfg(unix)]
+fn process_group_alive(pgid: u32) -> bool {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: kill with signal 0 only checks for existence/permission.
+    unsafe { libc::kill(-(pgid as i32), 0) == 0 }
+}
+
+#[cfg(all(test, unix))]
+mod process_group_tests {
+    use super::process_group_alive;
+    use std::os::unix::process::CommandExt;
+
+    /// The group check sees a child that ignores SIGTERM even after the group
+    /// leader (the shell) is gone, which is what decides the SIGKILL.
+    #[test]
+    fn group_stays_alive_while_a_term_ignoring_child_runs() {
+        let mut leader = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("(trap '' TERM; sleep 30) & sleep 0.2; exit 0")
+            .process_group(0)
+            .spawn()
+            .expect("spawn group");
+        let pgid = leader.id();
+        leader.wait().expect("leader exits");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            process_group_alive(pgid),
+            "the TERM-ignoring child keeps the group alive"
+        );
+        // SAFETY: signalling our own test process group.
+        unsafe {
+            libc::kill(-(pgid as i32), libc::SIGTERM);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(process_group_alive(pgid), "SIGTERM alone does not stop it");
+        unsafe {
+            libc::kill(-(pgid as i32), libc::SIGKILL);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while process_group_alive(pgid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!process_group_alive(pgid), "SIGKILL to the group ends it");
+    }
+}

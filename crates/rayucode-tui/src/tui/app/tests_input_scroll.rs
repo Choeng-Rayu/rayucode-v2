@@ -402,6 +402,8 @@ fn ctrl_c_clears_text_then_next_press_quits() {
 #[test]
 fn quit_prompt_mentions_agents_and_tasks_that_keep_running() {
     let mut app = create_test_app();
+    // Daemon-backed client: its agents and tasks outlive this window.
+    app.is_remote = true;
     app.remote_swarm_members = serde_json::from_value(serde_json::json!([
         {"session_id": "ses_worker_quit", "status": "running", "is_headless": true}
     ]))
@@ -411,5 +413,19 @@ fn quit_prompt_mentions_agents_and_tasks_that_keep_running() {
     assert_eq!(
         app.status_notice().as_deref(),
         Some("Press Ctrl+C again to quit · 1 agent, 1 background task keep running")
+    );
+}
+
+/// In local mode the session's own process runs background tasks, so the
+/// quit prompt says they will be stopped rather than "keep running".
+#[test]
+fn quit_prompt_in_local_mode_says_tasks_will_stop() {
+    let mut app = create_test_app();
+    app.is_remote = false;
+    app.upsert_running_background_task("bg_local_quit".to_string(), "npm run dev".to_string(), None);
+    assert!(!app.handle_quit_request());
+    assert_eq!(
+        app.status_notice().as_deref(),
+        Some("Press Ctrl+C again to quit · 1 background task will be stopped")
     );
 }

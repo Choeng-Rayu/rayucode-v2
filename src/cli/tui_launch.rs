@@ -145,6 +145,9 @@ pub async fn run_tui_client(
     mut update_sim: bool,
 ) -> Result<()> {
     let native_ssh = std::env::var_os("RAYU_SSH_REMOTE").is_some();
+    // This client renders a session the shared daemon owns; a closed window or
+    // client panic must not relabel it as crashed (see terminal.rs).
+    super::terminal::mark_session_owned_by_daemon();
     if !native_ssh {
         spawn_session_signal_watchers();
     }
