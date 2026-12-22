@@ -130,6 +130,18 @@ pub fn browser_suppressed(cli_no_browser: bool) -> bool {
         || browser_unusable_here()
 }
 
+/// Whether *opening a file or URL for the user* is switched off: only the
+/// explicit opt-outs (NO_BROWSER / RAYU_NO_BROWSER) and test binaries.
+///
+/// Unlike [`browser_suppressed`], this does not use the login-flow probe. That
+/// probe treats "no TTY" as "no browser", which is right for choosing a login
+/// method but wrong for the `open` tool: it runs inside the detached `rayu
+/// serve` daemon, which never has a TTY, so every open request on an ordinary
+/// desktop was refused with "opening files/URLs is suppressed".
+pub fn opening_suppressed() -> bool {
+    env_truthy("NO_BROWSER") || env_truthy("RAYU_NO_BROWSER") || running_in_test_harness()
+}
+
 /// True when the probed environment says a browser launch cannot work.
 ///
 /// Without this, rayu would open a browser that does not exist (or that opens

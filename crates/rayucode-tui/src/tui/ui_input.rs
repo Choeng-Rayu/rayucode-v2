@@ -202,6 +202,7 @@ pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiS
     // Cleared every frame; set again below only when the palette is drawn, so
     // a click can never land on a palette that is no longer on screen.
     super::record_command_suggestions_area(None);
+    super::record_model_picker_area(None);
     let mut bounds = frame.area();
     if bounds.height <= 8 && !app.display_messages().is_empty() && area.y > bounds.y {
         // Keep a transcript row visible when the palette has only a few rows
@@ -233,6 +234,16 @@ pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiS
             );
             frame.render_widget(ratatui::widgets::Clear, rect);
             frame.render_widget(Paragraph::new(lines), rect);
+            // Model rows come first, one per row: make them clickable.
+            if let Some((start, visible)) =
+                super::inline_interactive_ui::model_suggestion_window(picker, height as usize)
+            {
+                let rows = Rect {
+                    height: (visible as u16).min(rect.height),
+                    ..rect
+                };
+                super::record_model_picker_area(Some((rows, start)));
+            }
         }
         return;
     }

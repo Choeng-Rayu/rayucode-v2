@@ -284,6 +284,36 @@ impl App {
     /// drawn underlined and the terminal can show a hand pointer. Returns true
     /// when the hovered link changed and the frame needs a redraw.
     pub(super) fn handle_mouse_hover(&mut self, column: u16, row: u16) -> bool {
+        // Palettes: the row under the pointer becomes the highlighted one, as
+        // with a web menu. Both palettes keep the selection at the bottom of a
+        // scrolled window, so only follow the pointer when doing so keeps the
+        // same rows on screen; otherwise the list would scroll under it.
+        let follows_pointer = |index: usize, (start, rows): (usize, usize)| {
+            index.saturating_sub(rows.saturating_sub(1)) == start
+        };
+        if let Some(index) = super::super::ui::model_picker_index_at(column, row) {
+            let Some(window) = super::super::ui::model_picker_window() else {
+                return false;
+            };
+            if let Some(picker) = self.inline_interactive_state.as_mut()
+                && picker.selected != index
+                && follows_pointer(index, window)
+            {
+                picker.selected = index;
+                return true;
+            }
+            return false;
+        }
+        if let Some(index) = super::super::ui::command_suggestion_index_at(column, row) {
+            let Some(window) = super::super::ui::command_suggestions_window() else {
+                return false;
+            };
+            if self.command_suggestion_selected != index && follows_pointer(index, window) {
+                self.command_suggestion_selected = index;
+                return true;
+            }
+            return false;
+        }
         // Still inside the link already underlined: nothing to recompute.
         if let Some((hover_row, start, end, _)) = &self.hovered_link
             && *hover_row == row
@@ -1568,6 +1598,48 @@ impl App {
         }
         if !question_active && crate::tui::TuiState::theme_picker_selected(self).is_some() {
             finish_mouse_event!(false, "theme_picker");
+        }
+        // `/model` palette: click a model to switch to it (same as Enter on
+        // it); the wheel moves the selection.
+        if !question_active
+            && let Some(index) = super::super::ui::model_picker_index_at(mouse.column, mouse.row)
+        {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let preview = self.inline_interactive_state.as_mut().map(|picker| {
+                        picker.selected = index.min(picker.filtered.len().saturating_sub(1));
+                        picker.preview
+                    });
+                    match preview {
+                        Some(true) => {
+                            let _ = self.handle_inline_interactive_preview_key(
+                                &KeyCode::Enter,
+                                KeyModifiers::NONE,
+                            );
+                        }
+                        Some(false) => {
+                            let _ = self
+                                .handle_inline_interactive_key(KeyCode::Enter, KeyModifiers::NONE);
+                        }
+                        None => {}
+                    }
+                    finish_mouse_event!(false, "model_picker_click");
+                }
+                MouseEventKind::ScrollUp => {
+                    if let Some(picker) = self.inline_interactive_state.as_mut() {
+                        picker.selected = picker.selected.saturating_sub(1);
+                    }
+                    finish_mouse_event!(false, "model_picker_scroll");
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(picker) = self.inline_interactive_state.as_mut() {
+                        let max = picker.filtered.len().saturating_sub(1);
+                        picker.selected = (picker.selected + 1).min(max);
+                    }
+                    finish_mouse_event!(false, "model_picker_scroll");
+                }
+                _ => finish_mouse_event!(false, "model_picker_other"),
+            }
         }
         // `/` command and `@` mention palette: click a row to pick it (same as
         // moving to it and pressing Enter); the wheel moves the selection.

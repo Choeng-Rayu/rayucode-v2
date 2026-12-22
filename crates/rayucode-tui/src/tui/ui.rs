@@ -1691,6 +1691,40 @@ pub(crate) fn record_command_suggestions_area(area: Option<(Rect, usize)>) {
     COMMAND_SUGGESTIONS_AREA.set(area);
 }
 
+thread_local! {
+    /// Where the inline `/model` palette's model rows were drawn last frame and
+    /// which filtered model the first row shows.
+    static MODEL_PICKER_AREA: std::cell::Cell<Option<(Rect, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn record_model_picker_area(area: Option<(Rect, usize)>) {
+    if secondary_render_active() {
+        return;
+    }
+    MODEL_PICKER_AREA.set(area);
+}
+
+/// Rows shown by the model palette: `(first index, row count)`.
+pub(crate) fn model_picker_window() -> Option<(usize, usize)> {
+    MODEL_PICKER_AREA
+        .get()
+        .map(|(area, start)| (start, usize::from(area.height)))
+}
+
+/// Rows shown by the command palette: `(first index, row count)`.
+pub(crate) fn command_suggestions_window() -> Option<(usize, usize)> {
+    COMMAND_SUGGESTIONS_AREA
+        .get()
+        .map(|(area, start)| (start, usize::from(area.height)))
+}
+
+/// The filtered model index under a screen cell, if the model palette shows it.
+pub(crate) fn model_picker_index_at(column: u16, row: u16) -> Option<usize> {
+    let (area, start) = MODEL_PICKER_AREA.get()?;
+    super::layout_utils::point_in_rect(column, row, area).then(|| start + usize::from(row - area.y))
+}
+
 /// The suggestion index under a screen cell, if the palette is showing there.
 pub(crate) fn command_suggestion_index_at(column: u16, row: u16) -> Option<usize> {
     let (area, window_start) = COMMAND_SUGGESTIONS_AREA.get()?;
@@ -2960,6 +2994,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         file_changes_card::clear_hit_rects();
         crate::tui::file_review_overlay::clear_overlay_layout();
         record_command_suggestions_area(None);
+        record_model_picker_area(None);
     }
     let area = frame.area().intersection(*frame.buffer_mut().area());
     if area.width == 0 || area.height == 0 {

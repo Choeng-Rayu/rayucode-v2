@@ -864,51 +864,7 @@ async fn apply_terminal_event<B: Backend>(
                 && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             {
                 handle_remote_key_event(app, key, remote).await?;
-                if let Some(selection) = app.pending_route_selection.take() {
-                    app.cancel_pending_provider_failover("Provider auto-switch canceled");
-                    app.pending_model_switch = None;
-                    match remote.set_route_selection(selection.clone()).await {
-                        Ok(id) => {
-                            // Manual fallback offers use unrestricted SetRoute,
-                            // but need the same exact acknowledgement fence as
-                            // automatic failover before releasing their resend.
-                            if app.pending_fallback_resend.is_some() {
-                                app.pending_automatic_failover_route = Some(selection);
-                                app.pending_automatic_failover_request_id = Some(id);
-                                app.pending_automatic_failover_started = Some(Instant::now());
-                            }
-                            app.remote_model_switch_in_flight = true;
-                            forward_pending_reasoning_effort(app, remote).await;
-                        }
-                        Err(error) => {
-                            app.pending_reasoning_effort = None;
-                            if let Some(payload) = app.pending_fallback_resend.take() {
-                                app.restore_failover_payload(payload);
-                            }
-                            app.push_display_message(DisplayMessage::error(format!(
-                                "Failed to request model switch: {}",
-                                error
-                            )));
-                            app.set_status_notice("Model switch failed");
-                        }
-                    }
-                } else if let Some(spec) = app.pending_model_switch.take() {
-                    app.cancel_pending_provider_failover("Provider auto-switch canceled");
-                    match remote.set_model(&spec).await {
-                        Ok(_) => {
-                            app.remote_model_switch_in_flight = true;
-                            forward_pending_reasoning_effort(app, remote).await;
-                        }
-                        Err(error) => {
-                            app.pending_reasoning_effort = None;
-                            app.push_display_message(DisplayMessage::error(format!(
-                                "Failed to request model switch: {}",
-                                error
-                            )));
-                            app.set_status_notice("Model switch failed");
-                        }
-                    }
-                }
+                dispatch_pending_model_selection(app, remote).await;
             }
             needs_redraw =
                 before_release.is_none_or(|before| before != app.key_release_visible_state());
@@ -928,6 +884,8 @@ async fn apply_terminal_event<B: Backend>(
             if !matches!(mouse.kind, MouseEventKind::Moved) {
                 app.note_client_interaction();
                 handle_mouse_event(app, mouse);
+                // A mouse click can pick a model in the picker, too.
+                dispatch_pending_model_selection(app, remote).await;
                 needs_redraw = true;
                 needs_redraw |= flush_pending_remote_file_change_requests(app, remote).await;
                 needs_redraw |= flush_pending_activity_dashboard_actions(app, remote).await;
@@ -949,6 +907,56 @@ async fn apply_terminal_event<B: Backend>(
     }
     crate::tui::ui::set_frame_input_attribution(input_attribution);
     Ok(needs_redraw)
+}
+
+/// Send a model/route choice made in the picker (by key or mouse) to the
+/// server.
+async fn dispatch_pending_model_selection(app: &mut App, remote: &mut RemoteConnection) {
+    if let Some(selection) = app.pending_route_selection.take() {
+        app.cancel_pending_provider_failover("Provider auto-switch canceled");
+        app.pending_model_switch = None;
+        match remote.set_route_selection(selection.clone()).await {
+            Ok(id) => {
+                // Manual fallback offers use unrestricted SetRoute,
+                // but need the same exact acknowledgement fence as
+                // automatic failover before releasing their resend.
+                if app.pending_fallback_resend.is_some() {
+                    app.pending_automatic_failover_route = Some(selection);
+                    app.pending_automatic_failover_request_id = Some(id);
+                    app.pending_automatic_failover_started = Some(Instant::now());
+                }
+                app.remote_model_switch_in_flight = true;
+                forward_pending_reasoning_effort(app, remote).await;
+            }
+            Err(error) => {
+                app.pending_reasoning_effort = None;
+                if let Some(payload) = app.pending_fallback_resend.take() {
+                    app.restore_failover_payload(payload);
+                }
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Failed to request model switch: {}",
+                    error
+                )));
+                app.set_status_notice("Model switch failed");
+            }
+        }
+    } else if let Some(spec) = app.pending_model_switch.take() {
+        app.cancel_pending_provider_failover("Provider auto-switch canceled");
+        match remote.set_model(&spec).await {
+            Ok(_) => {
+                app.remote_model_switch_in_flight = true;
+                forward_pending_reasoning_effort(app, remote).await;
+            }
+            Err(error) => {
+                app.pending_reasoning_effort = None;
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Failed to request model switch: {}",
+                    error
+                )));
+                app.set_status_notice("Model switch failed");
+            }
+        }
+    }
 }
 
 fn key_scroll_delta(key: &KeyEvent) -> Option<i32> {
