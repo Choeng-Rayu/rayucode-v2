@@ -240,6 +240,45 @@ pub(crate) fn unpack_cells(buf: &mut Buffer, area: Rect) {
     }
 }
 
+/// Shorten the text left of `panel` where its Khmer would push the panel's own
+/// text out of the row.
+///
+/// In a terminal that slides joined letters, each lost column needs a gap of
+/// three on the row to be won back.
+pub(crate) fn keep_panel_whole(buf: &mut Buffer, panel: Rect) {
+    if !terminal_slides() {
+        return;
+    }
+    let panel = panel.intersection(buf.area);
+    for y in panel.top()..panel.bottom() {
+        let mut from = panel.left();
+        while from > buf.area.left() && !fits(buf, y) {
+            from -= 1;
+            buf[(from, y)].set_symbol(" ");
+        }
+    }
+}
+
+/// Whether the gaps of row `y` make up for the columns its Khmer loses.
+fn fits(buf: &Buffer, y: u16) -> bool {
+    let (mut lost, mut won, mut gap) = (0, 0, 0usize);
+    for x in buf.area.left()..=buf.area.right() {
+        let symbol = buf.cell((x, y)).map_or("|", |cell| cell.symbol());
+        if symbol == " " || symbol == FILLER || symbol.starts_with(PADDING) {
+            gap += 1;
+            continue;
+        }
+        won += gap.saturating_sub(1) / 3;
+        gap = 0;
+        // The text may or may not be unpacked yet.
+        lost += rayucode_tui_markdown::lost_columns(symbol);
+        if is_khmer(symbol) {
+            lost += ratatui::buffer::lost_columns(symbol);
+        }
+    }
+    lost <= won
+}
+
 /// `message` with its text packed, or `None` when it has no Khmer.
 ///
 /// Tool results stay as they are: their cards compare the text with the call.
@@ -456,6 +495,30 @@ mod tests {
         for text in ["្", "ខ្", "ថ្ា", "ា", "\u{200b}", ""] {
             draw(text, 10);
         }
+    }
+
+    #[test]
+    fn a_panel_over_khmer_text_keeps_its_own_text() {
+        let area = Rect::new(0, 0, 60, 2);
+        let panel = Rect::new(30, 0, 28, 2);
+        let mut buf = Buffer::empty(area);
+        let khmer = pack("ក្រុមប្រឹក្សាស្រុកប្រជុំគ្នាដើម្បីសម្រេចកិច្ចការក្នុងស្រុក");
+        buf.set_stringn(0, 0, &khmer, 30, Style::default());
+        buf.set_stringn(0, 1, "plain text that stays as it is", 30, Style::default());
+        for y in 0..2 {
+            buf.set_string(30, y, "│/demo/website     6h ago  │", Style::default());
+        }
+        assert!(!fits(&buf, 0));
+        keep_panel_whole(&mut buf, panel);
+        assert!(fits(&buf, 0));
+        let row = |y| (0..60).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert!(
+            row(0).ends_with("│/demo/website     6h ago  │  "),
+            "{}",
+            row(0)
+        );
+        assert!(unpack(&row(0)).starts_with("ក្រុម"), "only the end is cut");
+        assert!(row(1).starts_with("plain text that stays as it is│"));
     }
 
     #[test]

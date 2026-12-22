@@ -52,6 +52,7 @@ impl SessionPicker {
         self.last_list_area = Some(list);
         self.render_session_list(frame, list);
         self.render_claude_takeover_confirmation(frame);
+        crate::tui::khmer_text::keep_panel_whole(frame.buffer_mut(), panel);
     }
 
     fn render_search_row(&self, frame: &mut Frame, area: Rect) {

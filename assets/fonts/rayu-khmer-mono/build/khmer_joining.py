@@ -13,7 +13,7 @@ def fix(p):
         if "gvar" in f:del f["gvar"]
     blank("rkm.narrow",4);blank("rkm.none",0)
     f.setGlyphOrder(f.getGlyphOrder());gm=f.getReverseGlyphMap(rebuild=True)
-    dc=cm[0x25cc]; sp=[cm[0x20],cm[0xa0]]
+    dc=cm[0x25cc]; sp=[cm[0x20],cm[0xa0],cm[0x17d9]]   # what Rayu puts ro on; a Khmer sign keeps it out of Latin text
     ro=[n for n in order if n in RO]; assert ro,RO
     n=len(g.LookupList.Lookup); L=[]
     def add(l):L.append(l);return n+len(L)-1

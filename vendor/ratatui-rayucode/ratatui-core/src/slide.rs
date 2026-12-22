@@ -30,6 +30,9 @@ fn is_khmer(ch: char) -> bool {
 /// Takes the place of the letter above ro. The Khmer font has a narrow blank for
 /// it, so ro stays close to the next letter.
 const BLANK_BASE: char = ' ';
+/// The same in Rayu Khmer Mono, which hides this sign in front of ro. After Latin
+/// text a space would be drawn as Latin, apart from its ro.
+const BLANK_BASE_FILLED: char = '\u{17d9}';
 
 fn is_letter(ch: char) -> bool {
     ('\u{1780}'..='\u{17b3}').contains(&ch)
@@ -153,7 +156,7 @@ fn measure_with(text: &str, fill: bool) -> (usize, usize, usize) {
             }
             '\u{17b4}'..='\u{17d3}' | '\u{17dd}' => {}
             // Also the blanks before a moved reahmuk.
-            BLANK_BASE => {
+            BLANK_BASE | BLANK_BASE_FILLED => {
                 start = drawn * 100;
                 width = 0;
                 drawn += 1;
@@ -202,7 +205,12 @@ fn clear_reahmuk(text: String) -> String {
 }
 
 fn print(syllable: &str) -> Print {
-    let mut text = clear_reahmuk(separate(syllable));
+    let base = if LETTERS_FILL_COLUMNS.load(Ordering::Relaxed) {
+        BLANK_BASE_FILLED
+    } else {
+        BLANK_BASE
+    };
+    let mut text = clear_reahmuk(separate(syllable, base));
     // The mark on top of oe would take a column of its own, but not when the
     // vowel is written as its two parts.
     if text.contains('\u{17be}') {
@@ -222,7 +230,7 @@ fn print(syllable: &str) -> Print {
 ///
 /// Not possible with a vowel that must be drawn around both: without a letter,
 /// fonts put a dotted circle in it.
-fn separate(syllable: &str) -> String {
+fn separate(syllable: &str, base: char) -> String {
     const RO_BELOW: &str = "\u{17d2}រ";
     let around = |ch| matches!(ch, '\u{17be}'..='\u{17c5}');
     if !syllable.starts_with(is_letter) || syllable.contains(around) {
@@ -231,7 +239,7 @@ fn separate(syllable: &str) -> String {
     let Some(at) = syllable.find(RO_BELOW) else {
         return String::from(syllable);
     };
-    let mut out = String::from(BLANK_BASE);
+    let mut out = String::from(base);
     out.push_str(RO_BELOW);
     out.push_str(&syllable[..at]);
     out.push_str(&syllable[at + RO_BELOW.len()..]);
@@ -260,6 +268,53 @@ struct Unit {
     blank: bool,
 }
 
+impl Unit {
+    /// Part of a box or a scrollbar.
+    fn is_line(&self) -> bool {
+        self.cell
+            .symbol()
+            .starts_with(|ch| matches!(ch, '\u{2500}'..='\u{259f}'))
+    }
+}
+
+/// An invisible syllable: the terminal counts two columns for it and draws
+/// three, because its vowel has a part before and a part after the letter.
+const FILLER_SYLLABLE: &str = "\u{1b}[8m\u{179a}\u{17be}\u{1b}[28m";
+const FILLER_COUNTED: usize = 2;
+const FILLER_DRAWN: usize = 3;
+
+/// Fill gaps with invisible syllables until up to `over` lost columns are won
+/// back, without moving anything on screen. Returns what is left of `over`.
+fn win_back_columns(units: &mut Vec<Unit>, mut over: usize) -> usize {
+    let mut end = units.len();
+    while over > 0 && end > 0 {
+        let start = end
+            - units[..end]
+                .iter()
+                .rev()
+                .take_while(|unit| unit.blank)
+                .count();
+        // A blank on both sides keeps the filler from joining other letters.
+        let mut at = end.saturating_sub(1);
+        while over > 0 && at >= start + 1 + FILLER_DRAWN {
+            at -= FILLER_DRAWN;
+            let mut cell = units[at].cell.clone();
+            cell.set_symbol(FILLER_SYLLABLE);
+            units.splice(
+                at..at + FILLER_DRAWN,
+                [Unit {
+                    cell,
+                    counted: FILLER_COUNTED,
+                    blank: false,
+                }],
+            );
+            over -= FILLER_DRAWN - FILLER_COUNTED;
+        }
+        end = start.saturating_sub(1);
+    }
+    over
+}
+
 /// Whether drawing `row` as it is would make it slide.
 pub(crate) fn slides(row: &[Cell]) -> bool {
     // A letter below may sit in the cell after its sign, so any Khmer counts.
@@ -271,8 +326,7 @@ pub(crate) fn slides(row: &[Cell]) -> bool {
 /// the column it has in `row`. Fills the whole width of the row.
 ///
 /// The terminal cannot draw past its last column, so `n` lost columns leave the
-/// last `n` columns of the row unreachable. Blanks after the text give way first
-/// then, which keeps an edge on screen, only further left.
+/// last `n` columns of the row unreachable. Gaps in the row win them back.
 pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
     let mut units: Vec<Unit> = Vec::with_capacity(row.len());
     let mut drawn = 0; // columns on screen so far
@@ -347,11 +401,21 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
         drawn += 1;
     }
 
-    let mut over = units
+    let over = units
         .iter()
         .map(|unit| unit.counted)
         .sum::<usize>()
         .saturating_sub(row.len());
+    let mut over = win_back_columns(&mut units, over);
+    // What still does not fit goes: only an edge or a scrollbar is left out, as
+    // a gap in it is better than a piece in the wrong place. Text moves left.
+    let only_lines = units
+        .iter()
+        .rev()
+        .take_while(|unit| unit.blank || unit.is_line());
+    if only_lines.map(|unit| unit.counted).sum::<usize>() >= over {
+        over = 0;
+    }
     let mut at = units.len();
     while over > 0 && at > after_text {
         at -= 1;
@@ -394,6 +458,10 @@ mod tests {
     fn screen(pieces: &[Piece], width: usize) -> Vec<String> {
         let mut out = vec![];
         for (_, cell) in pieces {
+            if cell.symbol() == FILLER_SYLLABLE {
+                out.resize(out.len() + FILLER_DRAWN, String::from(" "));
+                continue;
+            }
             let text = cell.symbol();
             let drawn = if text.contains(is_khmer) {
                 measure(text).1
@@ -453,7 +521,7 @@ mod tests {
             ("ក", "ក"),
             ("្រ", "្រ"),
         ] {
-            assert_eq!(separate(text), printed, "{text}");
+            assert_eq!(separate(text, BLANK_BASE), printed, "{text}");
         }
     }
 
@@ -473,6 +541,7 @@ mod tests {
             ("ល្បា", 2),
             ("ខ្ញុំ", 1),
             (" ្របា", 2),
+            ("\u{17d9}្របា", 2),
         ] {
             let (_, drawn, columns) = measure_with(text, true);
             assert_eq!(columns, needed, "{text}");
@@ -532,12 +601,34 @@ mod tests {
     }
 
     #[test]
-    fn an_edge_at_the_end_stays_on_screen() {
-        let buf = row("ខ្ញុំកស្ដីកម្មក", 39, 40);
-        let pieces = arrange(buf.content());
-        assert_eq!(pieces.last().unwrap().1.symbol(), "|");
-        let shown = screen(&pieces, 40);
-        assert_eq!(shown.iter().position(|s| s == "|"), Some(36));
+    fn an_edge_at_the_end_stays_in_its_column() {
+        for text in ["ខ្ញុំកស្ដីកម្មក", "ក្រុមប្រឹក្សាស្រុក", "សួស្ដី"]
+        {
+            for width in [40, 60, 90] {
+                let buf = row(text, width - 1, width);
+                let pieces = arrange(buf.content());
+                let counted: usize = pieces.last().map_or(0, |(x, _)| usize::from(*x));
+                assert!(counted < usize::from(width), "{text}");
+                let shown = screen(&pieces, width.into());
+                assert_eq!(
+                    shown[usize::from(width) - 1],
+                    "|",
+                    "{text} {width}: {shown:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_edge_that_does_not_fit_is_left_out() {
+        let mut buf = row("ខ្ញុំកស្ដីកម្មក", 18, 20);
+        for x in [16, 18] {
+            buf[(x, 0)].set_symbol("│");
+        }
+        let shown = screen(&arrange(buf.content()), 20);
+        for (x, symbol) in shown.iter().enumerate() {
+            assert!(symbol != "│" || x == 16 || x == 18, "{x}: {shown:?}");
+        }
     }
 
     #[test]
