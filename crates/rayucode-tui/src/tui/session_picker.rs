@@ -391,6 +391,20 @@ pub struct SessionPicker {
     pending_claude_takeover: Option<ResumeTarget>,
 }
 
+/// What the empty search box says: the longest wording that fits whole.
+fn search_placeholder(width: u16) -> &'static str {
+    [
+        "Search chats by name, folder or message",
+        "Search by name or message",
+        "Search chats",
+        "",
+    ]
+    .into_iter()
+    // The icon and the caret take the rest.
+    .find(|text| text.len() + 6 <= usize::from(width))
+    .unwrap_or_default()
+}
+
 impl SessionPicker {
     pub fn new(sessions: Vec<SessionInfo>) -> Self {
         let hidden_test_count = sessions.iter().filter(|s| s.is_debug).count();
@@ -2363,6 +2377,14 @@ impl SessionPicker {
             chunk_idx += 1;
 
             let cursor_char = if self.search_active { "▎" } else { "" };
+            let muted = Style::default().fg(rayucode_tui_style::theme::dim_color());
+            let hint = if self.search_query.is_empty() {
+                search_placeholder(search_area.width)
+            } else if self.search_active {
+                "  Esc to clear"
+            } else {
+                "  / to edit"
+            };
             let search_line = Line::from(vec![
                 Span::styled(" 🔍 ", Style::default().fg(rgb(186, 139, 255))),
                 Span::styled(
@@ -2372,11 +2394,7 @@ impl SessionPicker {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(cursor_char, Style::default().fg(rgb(186, 139, 255))),
-                if self.search_active {
-                    Span::styled("  Esc to clear", Style::default().fg(rgb(60, 60, 60)))
-                } else {
-                    Span::styled("  / to edit", Style::default().fg(rgb(60, 60, 60)))
-                },
+                Span::styled(hint, muted),
             ]);
             let search_widget =
                 Paragraph::new(search_line).style(Style::default().bg(rgb(25, 25, 30)));

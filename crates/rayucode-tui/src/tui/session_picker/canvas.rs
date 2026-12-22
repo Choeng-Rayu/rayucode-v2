@@ -64,6 +64,14 @@ impl SessionPicker {
                     if self.search_active { "▎" } else { "" },
                     Style::default().fg(rgb(186, 139, 255)),
                 ),
+                Span::styled(
+                    if self.search_query.is_empty() {
+                        search_placeholder(search.width)
+                    } else {
+                        ""
+                    },
+                    Style::default().fg(rgb(130, 130, 145)),
+                ),
             ])
         };
         let query = rayucode_tui_render::truncate_line_with_ellipsis_to_width(
@@ -99,6 +107,17 @@ mod tests {
             assert_eq!(panel.y - area.y, ((height - panel.height) / 2).max(5));
             assert!(panel.x > area.x + area.width / 2);
         }
+    }
+
+    #[test]
+    fn search_placeholder_never_shows_a_cut_wording() {
+        assert_eq!(
+            search_placeholder(60),
+            "Search chats by name, folder or message"
+        );
+        assert_eq!(search_placeholder(42), "Search by name or message");
+        assert_eq!(search_placeholder(20), "Search chats");
+        assert_eq!(search_placeholder(8), "");
     }
 
     #[test]

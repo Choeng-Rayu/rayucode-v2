@@ -517,6 +517,22 @@ impl SessionPicker {
                 )])),
             ]
         } else if self.items.is_empty()
+            && self.search_query.trim().is_empty()
+            && self.filter_mode == rayucode_tui_session_picker::SessionFilterMode::All
+        {
+            vec![
+                ListItem::new(Line::from(vec![Span::styled(
+                    "  No chats yet",
+                    Style::default()
+                        .fg(rgb(220, 220, 220))
+                        .add_modifier(Modifier::BOLD),
+                )])),
+                ListItem::new(Line::from(vec![Span::styled(
+                    "     Your chats will be listed here",
+                    Style::default().fg(dim),
+                )])),
+            ]
+        } else if self.items.is_empty()
             && self.filter_mode == rayucode_tui_session_picker::SessionFilterMode::Active
         {
             vec![
@@ -767,8 +783,27 @@ impl SessionPicker {
         } else if self.search_busy_visible() {
             " searching in background… · selection held · ↑↓ nav · Enter confirm ".to_string()
         } else if self.search_active {
-            " type to filter · ↑↓ nav · Tab/Ctrl+A scope · Ctrl+W word-del · Esc cancel "
-                .to_string()
+            // Whole hints only: a cut one ("Tab/Ctrl+A sco") reads as broken.
+            let scope = if self.filter_mode == rayucode_tui_session_picker::SessionFilterMode::All {
+                "Ctrl+A this project"
+            } else {
+                "Ctrl+A all chats"
+            };
+            fit_hints(
+                &[
+                    "Enter open",
+                    "↑↓ move",
+                    if self.search_query.is_empty() {
+                        "Esc more keys"
+                    } else {
+                        "Esc clear"
+                    },
+                    scope,
+                    "Tab more filters",
+                    "Ctrl+W delete word",
+                ],
+                usize::from(area.width).saturating_sub(4),
+            )
         } else {
             // Most useful keys first; whatever does not fit the box is left
             // out instead of being cut off mid-word at the border.
