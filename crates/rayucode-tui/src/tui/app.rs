@@ -1068,6 +1068,11 @@ pub struct App {
     // A reload recovery continuation was queued. It must run as its own turn
     // so user follow-ups queued before the reload still wait for that turn to end.
     reload_recovery_dispatch_pending: bool,
+    // The next turn end belongs to an automatic reload-recovery continuation.
+    // Auto-poke must not chain todo follow-ups onto it: one unrequested
+    // recovery turn could otherwise grow into minutes of model turns the user
+    // never asked for. Cleared at that turn end.
+    suppress_auto_poke_after_reload_recovery: bool,
     // Current status
     status: ProcessingStatus,
     // Subagent status (shown during Task tool execution)

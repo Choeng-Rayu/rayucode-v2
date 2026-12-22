@@ -1705,6 +1705,16 @@ impl App {
             let _ = crate::todo::clear_gate_observations(observation_session_id);
         }
 
+        // A reload-recovery continuation is a single unrequested turn. Do not
+        // chain todo follow-ups onto it; the user resumes auto-poke work by
+        // sending their next message.
+        if std::mem::take(&mut self.suppress_auto_poke_after_reload_recovery) {
+            crate::logging::info(
+                "AUTO_POKE_DECISION skipped: turn was an automatic reload-recovery continuation",
+            );
+            return false;
+        }
+
         // The completion-gate circuit breaker clears auto_poke_incomplete_todos,
         // and it can only trip while every todo is complete, so the restore in
         // the all-complete branch never runs for an agent that adds open work

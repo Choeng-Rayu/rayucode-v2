@@ -527,3 +527,50 @@ fn does_not_treat_user_cancel_markers_as_reload_interruption() {
 
     assert!(!session_was_interrupted_by_reload(&agent));
 }
+
+/// Without a reload marker, a session that ended on an unanswered user message
+/// (provider error, usage/credit limit, cancel) must not be auto-continued. That
+/// fallback made every client auto-update re-exec send a hidden "continue"
+/// turn that burned the user's credits re-reading git history.
+#[test]
+fn restored_active_or_crashed_session_with_pending_user_message_without_reload_marker_is_not_interrupted()
+{
+    let _guard = crate::storage::lock_test_env();
+    let runtime = tempfile::TempDir::new().expect("runtime dir");
+    let prev_runtime = std::env::var_os("RAYU_RUNTIME_DIR");
+    crate::env::set_var("RAYU_RUNTIME_DIR", runtime.path());
+    crate::server::clear_reload_marker();
+
+    let agent = test_agent(vec![crate::session::StoredMessage {
+        id: "msg_pending_after_limit".to_string(),
+        role: crate::message::Role::User,
+        content: vec![ContentBlock::Text {
+            text: "a turn that ended on a usage limit".to_string(),
+            cache_control: None,
+        }],
+        display_role: None,
+        timestamp: None,
+        tool_duration_ms: None,
+        token_usage: None,
+    }]);
+
+    let active = restored_session_was_interrupted(
+        "session_test_reload",
+        &crate::session::SessionStatus::Active,
+        &agent,
+    );
+    let crashed = restored_session_was_interrupted(
+        "session_test_reload",
+        &crate::session::SessionStatus::Crashed { message: None },
+        &agent,
+    );
+
+    if let Some(prev_runtime) = prev_runtime {
+        crate::env::set_var("RAYU_RUNTIME_DIR", prev_runtime);
+    } else {
+        crate::env::remove_var("RAYU_RUNTIME_DIR");
+    }
+
+    assert!(!active, "Active + pending user without reload evidence is not interrupted");
+    assert!(!crashed, "Crashed + pending user without reload evidence is not interrupted");
+}

@@ -66,15 +66,39 @@ pub(super) fn restored_session_was_interrupted(
         .map(|role| *role == crate::message::Role::User)
         .unwrap_or(false);
     let last_is_reload_interrupted = session_was_interrupted_by_reload(agent);
+    // A pending user message only means "cut off by a reload" while a reload
+    // is actually in flight. Without that evidence it is just a turn that
+    // ended early (provider error, usage/credit limit, cancel). Treating those
+    // as interrupted made every client auto-update re-exec send a hidden
+    // "continue exactly where you left off" turn, and the model spent minutes
+    // of the user's credits re-reading git diff/history to rebuild context.
+    let reload_recent = crate::server::reload_marker_active(RELOAD_RESTORE_MARKER_MAX_AGE);
     let closed_pending_user_during_reload =
         matches!(previous_status, crate::session::SessionStatus::Closed)
             && last_is_user
-            && crate::server::reload_marker_active(RELOAD_RESTORE_MARKER_MAX_AGE);
+            && reload_recent;
+    let active_or_crashed_pending_user_during_reload = matches!(
+        previous_status,
+        crate::session::SessionStatus::Active | crate::session::SessionStatus::Crashed { .. }
+    ) && last_is_user
+        && reload_recent;
 
-    if last_is_user && matches!(previous_status, crate::session::SessionStatus::Active) {
+    if last_is_user
+        && matches!(
+            previous_status,
+            crate::session::SessionStatus::Active | crate::session::SessionStatus::Crashed { .. }
+        )
+    {
         crate::logging::info(&format!(
-            "Session {} was Active with pending user message - treating as interrupted",
-            session_id
+            "Session {} ended on a pending user message (status={}, reload_recent={}) - {}",
+            session_id,
+            previous_status.display(),
+            reload_recent,
+            if reload_recent {
+                "treating as interrupted"
+            } else {
+                "not auto-resuming without reload evidence"
+            }
         ));
     }
 
@@ -92,12 +116,9 @@ pub(super) fn restored_session_was_interrupted(
         ));
     }
 
-    matches!(
-        previous_status,
-        crate::session::SessionStatus::Crashed { .. }
-    ) || (matches!(previous_status, crate::session::SessionStatus::Active) && last_is_user)
-        || last_is_reload_interrupted
+    last_is_reload_interrupted
         || closed_pending_user_during_reload
+        || active_or_crashed_pending_user_during_reload
 }
 
 fn mark_remote_reload_started(request_id: &str) {

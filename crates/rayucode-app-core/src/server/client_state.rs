@@ -767,9 +767,14 @@ fn session_interrupted_by_reload(session: &Session) -> bool {
         .map(|message| message.role == Role::User)
         .unwrap_or(false);
     let marker_active = crate::server::reload_marker_active(RELOAD_RESTORE_MARKER_MAX_AGE);
-    let interrupted = matches!(session.status, SessionStatus::Crashed { .. })
-        || (matches!(session.status, SessionStatus::Active) && last_is_user && marker_active)
-        || (matches!(session.status, SessionStatus::Closed) && last_is_user && marker_active)
+    // Same rule as `restored_session_was_interrupted`: a bare `Crashed` status
+    // is not reload evidence, so it must not trigger an automatic continuation
+    // turn (and the token spend that comes with it) on every client re-exec.
+    let interrupted = (matches!(
+        session.status,
+        SessionStatus::Active | SessionStatus::Closed | SessionStatus::Crashed { .. }
+    ) && last_is_user
+        && marker_active)
         || persisted_session_has_reload_interruption_marker(session);
 
     crate::logging::info(&format!(
