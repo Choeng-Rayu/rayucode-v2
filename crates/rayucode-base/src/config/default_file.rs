@@ -607,6 +607,13 @@ wake_mode = "internal"
 # Swarm root settings and defaults for helper agents (workers, subagents, sidecars).
 # All keys are optional; the values below are the built-in defaults.
 #
+# Messages from unrelated sessions (another open rayu session, not one this
+# session spawned or was spawned by): "allow" delivers them (they may wake or
+# interrupt the agent), "notify" shows them without waking or interrupting,
+# "refuse" drops them and tells the sender. A session and its own subagents can
+# always reach each other. See who is connected with /peers.
+# swarm_incoming = "allow"
+#
 # Default model for spawned swarm/subagent sessions when the main agent does
 # not pick one. Leave unset (or "inherit"/"coordinator") so such workers inherit
 # the model of the session that spawned them. A profile name works here too.
@@ -777,6 +784,12 @@ swarm_stall_after_secs = 600
 # macOS Notification Center sound played on completion (e.g. "Glass", "Ping",
 # "Hero"). Empty string disables the sound. Ignored on non-macOS. (default: "Glass")
 # turn_complete_sound = "Glass"
+# Alert (notification + terminal bell) when rayu is waiting on you: a question
+# or a permission prompt. Uses the focus and sound settings above. (default: true)
+# needs_input = true
+# Alert when a turn ends with an error (provider, credit/usage limit, network).
+# Uses the focus and sound settings above. (default: true)
+# turn_failed = true
 
 [hooks]
 # Synchronous tool-input transformers. Each receives the tool input JSON on

@@ -220,11 +220,12 @@ pub async fn run_self_dev(should_build: bool, resume_session: Option<String>) ->
         super::dispatch::spawn_server(&ProviderChoice::Auto, None, None).await?;
     }
 
-    if std::env::var("RAYU_RESUMING").is_err() && server_running {
-        output::stderr_info("Connecting to shared server...");
+    if std::env::var("RAYU_RESUMING").is_err() {
+        if server_running {
+            output::stderr_info("Connecting to shared server...");
+        }
+        output::stderr_info("Starting self-dev TUI...");
     }
-
-    output::stderr_info("Starting self-dev TUI...");
 
     super::tui_launch::run_tui_client(
         Some(session_id),

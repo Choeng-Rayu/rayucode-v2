@@ -114,7 +114,7 @@ impl SystemProfile {
     pub fn is_windows_terminal_family(&self) -> bool {
         matches!(
             self.terminal.as_str(),
-            "windows-terminal" | "cmd" | "conhost"
+            "windows-terminal" | "windows-console" | "cmd" | "conhost"
         )
     }
 
@@ -433,7 +433,7 @@ fn compute_tier(
     }
 
     match terminal {
-        "windows-terminal" | "cmd" | "conhost" => score += 1,
+        "windows-terminal" | "windows-console" | "cmd" | "conhost" => score += 1,
         _ => {}
     }
 
@@ -497,7 +497,33 @@ fn detect_terminal() -> String {
     if let Ok(tp) = std::env::var("TERM_PROGRAM") {
         return tp.to_lowercase();
     }
+    let term = std::env::var("TERM").ok();
+    if unnamed_attached_windows_console(attached_native_console(), term.as_deref()) {
+        return "windows-console".to_string();
+    }
     "unknown".to_string()
+}
+
+fn unnamed_attached_windows_console(attached: bool, term: Option<&str>) -> bool {
+    // Only a validated, attached native console with no TERM hint is labeled
+    // `windows-console` (not ConHost: GetConsoleMode does not identify the
+    // host). Detached/redirected processes, unknown hosts, and MSYS/Cygwin
+    // PTYs (which set TERM) stay `unknown`.
+    attached && term.is_none_or(|term| term.trim().is_empty())
+}
+
+#[cfg(windows)]
+fn attached_native_console() -> bool {
+    use std::io::IsTerminal;
+    // IsTerminal validates console attachment (GetConsoleMode, with an MSYS
+    // PTY fallback); attachment alone does not identify ConHost, so callers
+    // must also have no terminal/emulator hints.
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+#[cfg(not(windows))]
+fn attached_native_console() -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -1020,5 +1046,16 @@ mod tests {
                 std::env::set_var("RAYU_GLYPH_SAFE_MODE", prev);
             }
         }
+    }
+
+    #[test]
+    fn test_unnamed_attached_windows_console_is_conservative() {
+        assert!(unnamed_attached_windows_console(true, None));
+        assert!(unnamed_attached_windows_console(true, Some("")));
+        assert!(!unnamed_attached_windows_console(false, None));
+        assert!(!unnamed_attached_windows_console(
+            true,
+            Some("xterm-256color")
+        ));
     }
 }

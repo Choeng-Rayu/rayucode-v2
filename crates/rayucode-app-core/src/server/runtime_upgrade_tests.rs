@@ -344,3 +344,38 @@ fn upgrade_wire_request_is_lightweight_and_never_legacy_reload() {
         crate::protocol::Request::UpgradeRuntime { .. }
     ));
 }
+
+#[test]
+fn upgrade_serve_command_sets_deferred_auth_and_clears_runtime_identity() {
+    let _env = crate::storage::lock_test_env();
+    let (_home, _path, verified) = candidate_in_home("9.9.8");
+    let sock = Path::new("/tmp/rayu-upgrade-test.sock");
+    let cmd = build_upgrade_serve_command(&verified, sock, "packaged_upgrade_test");
+
+    let args: Vec<_> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            "--no-update",
+            "serve",
+            "--socket",
+            "/tmp/rayu-upgrade-test.sock"
+        ]
+    );
+    let envs: std::collections::HashMap<_, _> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(|val| val.to_os_string())))
+        .collect();
+    assert_eq!(
+        envs.get(std::ffi::OsStr::new("RAYU_DEFERRED_AUTH_BOOTSTRAP")),
+        Some(&Some(std::ffi::OsString::from("1")))
+    );
+    assert_eq!(
+        envs.get(std::ffi::OsStr::new("RAYU_RUNTIME_RELEASE_SEMVER")),
+        Some(&None)
+    );
+    assert_eq!(envs.get(std::ffi::OsStr::new("RAYU_READY_FD")), Some(&None));
+}

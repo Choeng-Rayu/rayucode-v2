@@ -862,3 +862,62 @@ async fn await_reload_handoff_returns_failed_after_marker_transition() {
         crate::env::remove_var("RAYU_RUNTIME_DIR");
     }
 }
+
+#[test]
+fn profile_shared_socket_is_recognized_under_desktop_and_vscode_products() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let xdg_dir = std::fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+
+    let prev_runtime = std::env::var_os("RAYU_RUNTIME_DIR");
+    let prev_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    let prev_product = std::env::var_os(rayucode_core::product::RAYU_PRODUCT_ENV);
+    let prev_socket = std::env::var_os("RAYU_SOCKET");
+
+    crate::env::remove_var("RAYU_RUNTIME_DIR");
+    crate::env::set_var("XDG_RUNTIME_DIR", &xdg_dir);
+    crate::env::set_var(rayucode_core::product::RAYU_PRODUCT_ENV, "desktop");
+
+    let shared = xdg_dir.join("rayu.sock");
+    let isolated = xdg_dir.join("isolated-test.sock");
+    crate::env::set_var("RAYU_SOCKET", &shared);
+
+    assert!(
+        !super::is_shared_socket(&shared),
+        "default_socket_path under RAYU_PRODUCT=desktop is rayu-desktop/rayu.sock"
+    );
+    assert!(
+        crate::server::socket::is_profile_shared_socket(&shared),
+        "base_runtime_dir/rayu.sock must be recognized as the profile shared socket"
+    );
+    assert!(
+        !super::socket_path_is_custom(),
+        "shared socket passed under RAYU_PRODUCT=desktop must not be treated as custom"
+    );
+    assert!(
+        crate::server::telegram_bridge::enabled(&shared),
+        "telegram bridge must stay enabled when shared socket is launched under RAYU_PRODUCT=desktop"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        daemon_lock_path_for(&shared),
+        xdg_dir.join("rayu-daemon.lock"),
+        "profile shared socket must share the base rayu-daemon.lock"
+    );
+
+    crate::env::set_var("RAYU_SOCKET", &isolated);
+    assert!(super::socket_path_is_custom());
+    assert!(!crate::server::telegram_bridge::enabled(&isolated));
+
+    for (key, val) in [
+        ("RAYU_RUNTIME_DIR", prev_runtime),
+        ("XDG_RUNTIME_DIR", prev_xdg),
+        (rayucode_core::product::RAYU_PRODUCT_ENV, prev_product),
+        ("RAYU_SOCKET", prev_socket),
+    ] {
+        match val {
+            Some(v) => crate::env::set_var(key, v),
+            None => crate::env::remove_var(key),
+        }
+    }
+}

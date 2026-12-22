@@ -173,6 +173,7 @@ struct TestState {
     swarm_panel_full_page: bool,
     project_activity_summary: crate::protocol::ProjectActivitySummary,
     has_session_return_target: bool,
+    footer_activity_focused: bool,
 }
 
 fn transcript_details() -> Option<std::rc::Rc<crate::tui::transcript_view::TranscriptView>> {
@@ -383,6 +384,9 @@ impl crate::tui::TuiState for TestState {
     }
     fn has_session_return_target(&self) -> bool {
         self.has_session_return_target
+    }
+    fn footer_activity_focused(&self) -> bool {
+        self.footer_activity_focused
     }
     fn remote_startup_phase_active(&self) -> bool {
         self.remote_startup_phase_active

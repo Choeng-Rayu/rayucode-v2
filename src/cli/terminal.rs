@@ -4,43 +4,15 @@ use std::panic;
 
 use crate::{id, session, telemetry, tui};
 
+#[derive(Clone, Copy)]
 pub struct TuiRuntimeState {
     mouse_capture: bool,
     keyboard_enhanced: bool,
     focus_change: bool,
 }
 
-const INHERITED_MODES_ENV: &str = "RAYU_TUI_INHERITED_MODES";
+pub(super) const INHERITED_MODES_ENV: &str = "RAYU_TUI_INHERITED_MODES";
 const INHERITED_THEME_ENV: &str = "RAYU_TUI_INHERITED_THEME";
-
-// Crossterm's Windows implementation enables Win32 console mouse input but does
-// not emit the VT mouse-tracking modes. Windows Terminal and other ConPTY hosts
-// use those VT modes to decide whether a wheel detent is a mouse event or should
-// be translated into Up/Down keys in the alternate screen. Without this second
-// signal, wheel scrolling can accidentally browse prompt history instead of the
-// chat transcript even though crossterm reports mouse capture as enabled.
-#[cfg(any(windows, test))]
-const WINDOWS_VT_MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h";
-#[cfg(any(windows, test))]
-const WINDOWS_VT_MOUSE_DISABLE: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
-
-#[cfg(windows)]
-fn sync_windows_vt_mouse_capture(enabled: bool) -> io::Result<()> {
-    let sequence = if enabled {
-        WINDOWS_VT_MOUSE_ENABLE
-    } else {
-        WINDOWS_VT_MOUSE_DISABLE
-    };
-    let stdout = io::stdout();
-    let mut stdout = stdout.lock();
-    stdout.write_all(sequence)?;
-    stdout.flush()
-}
-
-#[cfg(not(windows))]
-fn sync_windows_vt_mouse_capture(_enabled: bool) -> io::Result<()> {
-    Ok(())
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InheritedTerminalModes {
@@ -140,12 +112,23 @@ impl TuiRuntimeGuard {
     /// Normal teardown for the interactive client: restore unless we are about
     /// to exec a follow-up process (reload/rebuild/update), in which case the
     /// next process inherits the terminal modes.
-    pub fn finish_for_run_result(mut self, run_result: &crate::tui::RunResult, extra_exec: bool) {
-        if run_result_will_exec(run_result, extra_exec) {
+    ///
+    /// When exec is expected, returns a fallback `TuiRuntimeGuard` that restores
+    /// the terminal if the follow-up exec fails and returns an error. On a
+    /// successful exec (`exec()` on Unix, `exit()` on Windows), `Drop` never
+    /// runs.
+    pub fn finish_for_run_result(
+        mut self,
+        run_result: &crate::tui::RunResult,
+        extra_exec: bool,
+    ) -> Option<TuiRuntimeGuard> {
+        let will_exec = run_result_will_exec(run_result, extra_exec);
+        if will_exec {
             export_tui_exec_handoff(&self.state);
         }
         cleanup_tui_runtime_for_run_result(&self.state, run_result, extra_exec);
         self.armed = false;
+        will_exec.then(|| TuiRuntimeGuard::new(self.state))
     }
 }
 
@@ -197,7 +180,7 @@ pub fn install_panic_hook() {
                 telemetry::record_crash(&provider, &model, telemetry::SessionEndReason::Panic);
             }
 
-            if std::env::var_os("RAYU_SSH_REMOTE").is_none()
+            if !session_owned_by_daemon()
                 && let Ok(mut session) = session::Session::load(&session_id)
                 && should_record_panic_as_crash(&session.status)
             {
@@ -208,8 +191,26 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// Set by the remote (daemon-backed) TUI client. Its session is owned by the
+/// shared daemon, which keeps running it after this window goes away.
+static DAEMON_OWNS_SESSION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_session_owned_by_daemon() {
+    DAEMON_OWNS_SESSION.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn session_owned_by_daemon() -> bool {
+    DAEMON_OWNS_SESSION.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("RAYU_SSH_REMOTE").is_some()
+}
+
 pub fn mark_current_session_crashed(message: String) {
-    if std::env::var_os("RAYU_SSH_REMOTE").is_some() {
+    // Closing the terminal window (SIGHUP) of a daemon-backed client used to
+    // load the session from disk, mark it Crashed and save it: a stale copy
+    // written over the daemon's file (losing messages appended meanwhile), and
+    // a "Session crashed" banner next time for a session that never stopped.
+    if session_owned_by_daemon() {
         return;
     }
     if let Some(session_id) = get_current_session() {
@@ -381,6 +382,7 @@ pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)>
         crate::tui::theme_detect::init_theme_mode();
     }
     let terminal = init_tui_terminal(inherited_terminal)?;
+    super::output::set_tui_stderr_suppressed(true);
     crate::tui::mermaid::install_rayu_mermaid_hooks();
     crate::tui::markdown::install_rayu_markdown_hooks();
     crate::tui::mermaid::init_picker();
@@ -414,12 +416,7 @@ pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)>
             tui::enable_focus_change()?;
         }
         if modes.mouse_capture {
-            crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
-            if let Err(err) = sync_windows_vt_mouse_capture(true) {
-                crate::logging::warn(&format!(
-                    "failed to enable Windows VT mouse tracking: {err}"
-                ));
-            }
+            tui::enable_mouse_capture()?;
         }
         modes
     } else {
@@ -438,12 +435,7 @@ pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)>
             tui::enable_focus_change()?;
         }
         if modes.mouse_capture {
-            crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
-            if let Err(err) = sync_windows_vt_mouse_capture(true) {
-                crate::logging::warn(&format!(
-                    "failed to enable Windows VT mouse tracking: {err}"
-                ));
-            }
+            tui::enable_mouse_capture()?;
         }
         modes
     };
@@ -496,17 +488,36 @@ fn cleanup_tui_runtime(state: &TuiRuntimeState, restore_terminal: bool) {
             let _ = tui::disable_focus_change();
         }
         if state.mouse_capture {
-            if let Err(error) = sync_windows_vt_mouse_capture(false) {
-                crate::logging::warn(&format!(
-                    "failed to disable Windows VT mouse capture: {error}"
-                ));
+            if let Err(error) = tui::disable_mouse_capture() {
+                crate::logging::warn(&format!("failed to disable mouse capture: {error}"));
             }
-            let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
         }
         if state.keyboard_enhanced {
             tui::disable_keyboard_enhancement();
         }
         rayucode_tui_style::restore_terminal_quietly();
+        super::output::set_tui_stderr_suppressed(false);
+    } else if cfg!(windows) && state.mouse_capture {
+        #[cfg(windows)]
+        {
+            // Crossterm on Windows saves the current Win32 console input mode
+            // on the first `EnableMouseCapture` call and overwrites it with
+            // `ENABLE_MOUSE_MODE`. Leaving Win32 mouse capture armed across
+            // `replace_process` causes the child process to capture
+            // `ENABLE_MOUSE_MODE` as its "original" console mode, permanently
+            // losing QuickEdit / Insert / VT-input bits when the child later
+            // exits or spawns an editor. Disabling only the Win32 mouse input
+            // mode writes nothing to stdout (zero flicker; alternate screen and
+            // ConPTY VT mouse tracking stay armed) and restores the true
+            // pre-mouse-capture console input mode for the child.
+            if let Err(error) =
+                crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture)
+            {
+                crate::logging::warn(&format!(
+                    "failed to release Windows mouse console mode before exec handoff: {error}"
+                ));
+            }
+        }
     }
 }
 
@@ -567,15 +578,34 @@ fn write_session_resume_hint(mut writer: impl Write, session_id: &str) -> io::Re
 }
 
 fn init_tui_terminal_resume() -> Result<ratatui::DefaultTerminal> {
+    use crossterm::{cursor::MoveTo, execute, style::ResetColor};
     use ratatui::{Terminal, backend::CrosstermBackend};
+
+    rayucode_tui_style::install_terminal_panic_hook();
 
     crossterm::terminal::enable_raw_mode()
         .map_err(|e| anyhow::anyhow!("failed to enable raw mode on resume: {}", e))?;
+
+    #[cfg(windows)]
+    {
+        // Ensure Windows VT output processing is initialized on the inherited
+        // stdout handle before the first synchronized frame or clear sequence.
+        let _ = crossterm::ansi_support::supports_ansi();
+    }
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)
         .map_err(|e| anyhow::anyhow!("failed to create terminal on resume: {}", e))?;
 
+    // Reset any leftover SGR colors/attributes and home the cursor before
+    // clearing so the resumed alternate screen matches ratatui's clean buffer.
+    // Re-apply the no-auto-wrap mode `init_terminal` sets (see rayucode-tui-style).
+    let _ = execute!(
+        terminal.backend_mut(),
+        ResetColor,
+        crossterm::terminal::DisableLineWrap,
+        MoveTo(0, 0)
+    );
     terminal
         .clear()
         .map_err(|e| anyhow::anyhow!("failed to clear terminal on resume: {}", e))?;
@@ -674,11 +704,13 @@ fn signal_cleanup_terminal_modes_to(mut writer: impl Write) -> bool {
         }
 
         let _ = crossterm::terminal::disable_raw_mode();
+        rayucode_tui_style::reset_link_pointer();
         let _ = crossterm::execute!(
             writer,
             crossterm::event::DisableBracketedPaste,
             crossterm::event::DisableFocusChange,
             crossterm::event::DisableMouseCapture,
+            crossterm::terminal::EnableLineWrap,
             crossterm::terminal::LeaveAlternateScreen,
             crossterm::cursor::Show
         );
@@ -841,22 +873,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_vt_mouse_modes_enable_and_disable_the_same_tracking_protocols() {
-        let enable = String::from_utf8_lossy(WINDOWS_VT_MOUSE_ENABLE);
-        let disable = String::from_utf8_lossy(WINDOWS_VT_MOUSE_DISABLE);
-        for mode in ["1000", "1002", "1003", "1015", "1006"] {
-            assert!(
-                enable.contains(&format!("?{mode}h")),
-                "enable sequence must turn on VT mouse mode {mode}"
-            );
-            assert!(
-                disable.contains(&format!("?{mode}l")),
-                "disable sequence must turn off VT mouse mode {mode}"
-            );
-        }
-    }
-
-    #[test]
     fn inherited_terminal_modes_reject_malformed_values() {
         assert_eq!(InheritedTerminalModes::decode("mouse=1,keyboard=1"), None);
         assert_eq!(
@@ -932,6 +948,30 @@ mod tests {
         assert_eq!(
             restores, 0,
             "finish() should disarm the guard so drop does not double-restore"
+        );
+    }
+
+    #[test]
+    fn finish_for_run_result_returns_fallback_guard_only_when_exec_is_pending() {
+        GUARD_DROP_RESTORES.with(|c| c.set(0));
+
+        // Normal exit: restored immediately, no fallback guard returned.
+        let normal = test_guard().finish_for_run_result(&crate::tui::RunResult::default(), false);
+        assert!(normal.is_none());
+        assert_eq!(GUARD_DROP_RESTORES.with(|c| c.get()), 0);
+
+        // Exec handoff that fails and unwinds: fallback guard restores once on drop.
+        let mut reload_result = crate::tui::RunResult::default();
+        reload_result.reload_session = Some("session_test".into());
+        {
+            let fallback = test_guard().finish_for_run_result(&reload_result, false);
+            assert!(fallback.is_some());
+            assert_eq!(GUARD_DROP_RESTORES.with(|c| c.get()), 0);
+        }
+        assert_eq!(
+            GUARD_DROP_RESTORES.with(|c| c.get()),
+            1,
+            "failed exec must restore the terminal via the fallback guard"
         );
     }
 
@@ -1027,5 +1067,21 @@ mod panic_crash_labeling_tests {
                 "non-active status {status:?} must not be relabeled as crashed"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_owned_session_tests {
+    /// A daemon-backed client must never relabel its session as crashed when
+    /// its window closes (SIGHUP) or it panics: the daemon owns and keeps
+    /// running that session.
+    #[test]
+    fn daemon_backed_client_does_not_record_crashes() {
+        assert!(std::env::var_os("RAYU_SSH_REMOTE").is_none());
+        super::DAEMON_OWNS_SESSION.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!super::session_owned_by_daemon());
+        super::mark_session_owned_by_daemon();
+        assert!(super::session_owned_by_daemon());
+        super::DAEMON_OWNS_SESSION.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }

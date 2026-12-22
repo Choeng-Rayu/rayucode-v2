@@ -170,6 +170,72 @@ impl App {
         }
     }
 
+    /// A failed prompt is waiting for its scheduled automatic resend (rate
+    /// limit reset or network recovery).
+    pub(super) fn remote_retry_hold_active(&self) -> bool {
+        self.rate_limit_reset.is_some() && self.rate_limit_pending_message.is_some()
+    }
+
+    /// Queued follow-ups must wait: either a held prompt is about to be
+    /// resent (sending the queue first used to overwrite and lose it), or the
+    /// last turn failed for good (the queue would hit the same error, out of
+    /// order with the prompt restored to the input box).
+    pub(super) fn remote_queue_held(&self) -> bool {
+        self.queue_paused_after_error || self.remote_retry_hold_active()
+    }
+
+    /// Called wherever a turn ends with an error that will not be retried
+    /// automatically: pause the queue (telling the user once), and send the
+    /// "turn failed" alert.
+    pub(super) fn pause_queue_after_failed_turn(&mut self, error: &str) {
+        self.maybe_notify_turn_failed(error);
+        let waiting = self
+            .queued_messages
+            .iter()
+            .filter(|message| !super::commands::is_poke_message(message))
+            .count()
+            + self.queued_commands.len();
+        if waiting == 0 || self.queue_paused_after_error {
+            return;
+        }
+        self.queue_paused_after_error = true;
+        self.push_display_message(DisplayMessage::system(format!(
+            "⏸ Queue paused: {waiting} queued message{} not sent because of this error. Fix it (e.g. /login or /model), then send a message to resume, or press ↑ to edit them.",
+            if waiting == 1 { " was" } else { "s were" }
+        )));
+    }
+
+    /// A queued or hidden follow-up could not be sent. Back off (1s doubling,
+    /// capped at 30s) instead of retrying on every tick, and show the error
+    /// once instead of only logging it (it used to spin silently, e.g. while
+    /// signed out).
+    pub(super) fn note_queue_send_failure(&mut self, error: &str) {
+        const MAX_BACKOFF: Duration = Duration::from_secs(30);
+        self.queue_send_backoff = if self.queue_send_backoff.is_zero() {
+            Duration::from_secs(1)
+        } else {
+            (self.queue_send_backoff * 2).min(MAX_BACKOFF)
+        };
+        self.remote_queue_retry_not_before = Some(Instant::now() + self.queue_send_backoff);
+        if self.last_queue_send_error.as_deref() != Some(error) {
+            self.last_queue_send_error = Some(error.to_string());
+            self.push_display_message(DisplayMessage::error(format!(
+                "Could not send a queued message: {error}. It stays queued and will be retried."
+            )));
+        }
+    }
+
+    pub(super) fn note_queue_send_success(&mut self) {
+        self.queue_send_backoff = Duration::ZERO;
+        self.last_queue_send_error = None;
+    }
+
+    /// The user acted (sent a message, accepted a fallback): queued messages
+    /// may flow again.
+    pub(super) fn resume_queue_after_error(&mut self) {
+        self.queue_paused_after_error = false;
+    }
+
     pub(super) fn clear_pending_remote_retry(&mut self) {
         self.rate_limit_pending_message = None;
         self.rate_limit_reset = None;
@@ -187,6 +253,7 @@ impl App {
         self.restore_failed_input_to_box();
         self.push_display_message(DisplayMessage::system(format!("🛑 {message}")));
         self.set_status_notice(notice);
+        self.pause_queue_after_failed_turn(&message);
     }
 
     /// Track a failed turn for the credential-failure circuit breaker.
@@ -248,6 +315,7 @@ impl App {
         )));
         self.set_status_notice("Stopped: repeated auth failures");
         self.restore_failed_input_to_box();
+        self.pause_queue_after_failed_turn("Repeated authentication failures");
         self.consecutive_credential_failures = 0;
     }
 
@@ -372,6 +440,7 @@ impl App {
             pending_reload_reconnect_status: None,
             scheduled_reload_recoveries: HashSet::new(),
             reload_recovery_dispatch_pending: false,
+            suppress_auto_poke_after_reload_recovery: false,
             status: ProcessingStatus::default(),
             subagent_status: None,
             batch_progress: None,
@@ -392,6 +461,7 @@ impl App {
             final_response_todo_fingerprint: None,
             last_auto_poke_fingerprint: None,
             auto_poke_attempts: 0,
+            auto_pokes_since_user_input: 0,
             turn_guardrail_stopped: false,
             consecutive_guardrail_stops: 0,
             overnight_auto_poke: None,
@@ -434,6 +504,13 @@ impl App {
             cloud_handoff_requested: None,
             pasted_contents: Vec::new(),
             pending_images: Vec::new(),
+            queued_message_images: Vec::new(),
+            hovered_link: None,
+            pending_link_open: None,
+            queue_paused_after_error: false,
+            swarm_panel_stop_armed: None,
+            last_queue_send_error: None,
+            queue_send_backoff: Duration::ZERO,
             question_dialog: None,
             permission_dialog: None,
             permission_mode: crate::protocol::PermissionMode::FullManage,
@@ -597,6 +674,8 @@ impl App {
             pinned_todos_checked_at: None,
             pinned_todos_expanded: false,
             background_task_rows: Vec::new(),
+            background_task_times: std::collections::HashMap::new(),
+            background_liveness_checked_at: None,
             last_side_panel_refresh: None,
             last_client_focus_recorded_at: None,
             last_client_focus_session_id: None,
@@ -911,6 +990,7 @@ impl App {
             pending_reload_reconnect_status: None,
             scheduled_reload_recoveries: HashSet::new(),
             reload_recovery_dispatch_pending: false,
+            suppress_auto_poke_after_reload_recovery: false,
             status: ProcessingStatus::default(),
             subagent_status: None,
             batch_progress: None,
@@ -931,6 +1011,7 @@ impl App {
             final_response_todo_fingerprint: None,
             last_auto_poke_fingerprint: None,
             auto_poke_attempts: 0,
+            auto_pokes_since_user_input: 0,
             turn_guardrail_stopped: false,
             consecutive_guardrail_stops: 0,
             overnight_auto_poke: None,
@@ -973,6 +1054,13 @@ impl App {
             cloud_handoff_requested: None,
             pasted_contents: Vec::new(),
             pending_images: Vec::new(),
+            queued_message_images: Vec::new(),
+            hovered_link: None,
+            pending_link_open: None,
+            queue_paused_after_error: false,
+            swarm_panel_stop_armed: None,
+            last_queue_send_error: None,
+            queue_send_backoff: Duration::ZERO,
             question_dialog: None,
             permission_dialog: None,
             permission_mode: crate::protocol::PermissionMode::FullManage,
@@ -1136,6 +1224,8 @@ impl App {
             pinned_todos_checked_at: None,
             pinned_todos_expanded: false,
             background_task_rows: Vec::new(),
+            background_task_times: std::collections::HashMap::new(),
+            background_liveness_checked_at: None,
             last_side_panel_refresh: None,
             last_client_focus_recorded_at: None,
             last_client_focus_session_id: None,

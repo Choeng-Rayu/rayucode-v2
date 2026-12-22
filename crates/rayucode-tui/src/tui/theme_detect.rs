@@ -186,6 +186,7 @@ pub(super) fn runtime_queries_enabled() -> bool {
             std::env::var_os("LC_TERMINAL")
                 .as_deref()
                 .and_then(std::ffi::OsStr::to_str),
+            detected_windows_terminal(),
         )
 }
 
@@ -221,6 +222,7 @@ fn detect_terminal_theme() -> Option<ThemeMode> {
         std::env::var("TERM").ok().as_deref(),
         std::env::var("TERM_PROGRAM").ok().as_deref(),
         std::env::var("LC_TERMINAL").ok().as_deref(),
+        detected_windows_terminal(),
     ) {
         crate::logging::info(
             "Skipping terminal background query for a terminal without OSC query support",
@@ -278,12 +280,44 @@ fn detect_terminal_theme() -> Option<ThemeMode> {
 /// coarse: the emulator identity, not the individual window or session.
 fn terminal_identity() -> String {
     let value = |name: &str| std::env::var(name).unwrap_or_default();
-    format!(
-        "{}|{}|{}",
-        value("TERM"),
-        value("TERM_PROGRAM"),
-        value("LC_TERMINAL")
+    terminal_identity_for(
+        host_identity_hint(),
+        &value("TERM"),
+        &value("TERM_PROGRAM"),
+        &value("LC_TERMINAL"),
     )
+}
+
+#[cfg(windows)]
+fn host_identity_hint() -> Option<&'static str> {
+    Some(crate::perf::profile().terminal.as_str())
+}
+
+#[cfg(not(windows))]
+fn host_identity_hint() -> Option<&'static str> {
+    None
+}
+
+#[cfg(windows)]
+fn detected_windows_terminal() -> bool {
+    crate::perf::profile().is_windows_terminal()
+}
+
+#[cfg(not(windows))]
+fn detected_windows_terminal() -> bool {
+    false
+}
+
+fn terminal_identity_for(
+    host: Option<&str>,
+    term: &str,
+    term_program: &str,
+    lc_terminal: &str,
+) -> String {
+    match host {
+        Some(host) => format!("{host}|{term}|{term_program}|{lc_terminal}"),
+        None => format!("{term}|{term_program}|{lc_terminal}"),
+    }
 }
 
 fn silent_terminal_cache_path() -> Option<std::path::PathBuf> {
@@ -371,6 +405,7 @@ fn terminal_background_query_supported(
     term: Option<&str>,
     term_program: Option<&str>,
     lc_terminal: Option<&str>,
+    windows_terminal: bool,
 ) -> bool {
     if term_program.is_some_and(|value| !value.trim().is_empty())
         || lc_terminal.is_some_and(|value| !value.trim().is_empty())
@@ -379,6 +414,9 @@ fn terminal_background_query_supported(
     }
 
     let term = term.unwrap_or("").trim().to_ascii_lowercase();
+    if windows_terminal && term.is_empty() {
+        return true;
+    }
     !matches!(term.as_str(), "" | "dumb" | "linux" | "cons25" | "emacs")
 }
 
@@ -386,7 +424,7 @@ fn terminal_background_query_supported(
 mod tests {
     use super::{
         SILENT_TERMINAL_CACHE_MAX, cache_silent_terminal_at, silent_terminal_is_cached_at,
-        terminal_background_query_supported,
+        terminal_background_query_supported, terminal_identity_for,
     };
 
     #[test]
@@ -407,7 +445,9 @@ mod tests {
     #[test]
     fn skips_terminals_without_osc_query_support() {
         for term in [None, Some(""), Some("dumb"), Some("linux"), Some("cons25")] {
-            assert!(!terminal_background_query_supported(term, None, None));
+            assert!(!terminal_background_query_supported(
+                term, None, None, false
+            ));
         }
     }
 
@@ -416,18 +456,56 @@ mod tests {
         assert!(terminal_background_query_supported(
             Some("xterm-256color"),
             None,
-            None
+            None,
+            false
         ));
         assert!(terminal_background_query_supported(
             Some("linux"),
             Some("kitty"),
-            None
+            None,
+            false
         ));
         assert!(terminal_background_query_supported(
             Some("linux"),
             None,
-            Some("iTerm2")
+            Some("iTerm2"),
+            false
         ));
+    }
+
+    #[test]
+    fn windows_terminal_is_queried_without_unix_term_hints() {
+        assert!(terminal_background_query_supported(None, None, None, true));
+        assert!(!terminal_background_query_supported(
+            None, None, None, false
+        ));
+        for term in ["dumb", "linux", "cons25", "emacs"] {
+            assert!(!terminal_background_query_supported(
+                Some(term),
+                None,
+                None,
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn cache_identity_includes_detected_host() {
+        let wt = terminal_identity_for(Some("windows-terminal"), "", "", "");
+        let console = terminal_identity_for(Some("windows-console"), "", "", "");
+        assert_ne!(wt, console);
+        assert_eq!(wt, "windows-terminal|||");
+        assert_eq!(console, "windows-console|||");
+        assert_eq!(
+            terminal_identity_for(None, "xterm", "kitty", ""),
+            "xterm|kitty|"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runtime_queries_stay_disabled_on_windows() {
+        assert!(!super::runtime_queries_enabled());
     }
 
     #[test]

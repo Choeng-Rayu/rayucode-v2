@@ -1846,6 +1846,11 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
+    if trimmed == "/peers" || trimmed == "/list-agents" {
+        show_peers(app);
+        return true;
+    }
+
     if let Some(command) = parse_plan_command(trimmed) {
         handle_plan_command_local(app, command);
         return true;
@@ -3252,8 +3257,6 @@ fn run_interactive_editor_with(
 }
 
 fn suspend_terminal_for_editor() {
-    use crossterm::event::DisableMouseCapture;
-
     // The caller publishes the handoff only after this function returns, so a
     // termination signal firing between these restores and the publication
     // runs a full cleanup instead of skipping one (greptile #4230626960).
@@ -3262,14 +3265,12 @@ fn suspend_terminal_for_editor() {
     // before leaving the alternate screen so the child receives normal input.
     let _ = crate::tui::disable_bracketed_paste();
     let _ = crate::tui::disable_focus_change();
-    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = crate::tui::disable_mouse_capture();
     crate::tui::disable_keyboard_enhancement();
     rayucode_tui_style::restore_terminal_quietly();
 }
 
 fn resume_terminal_after_editor() {
-    use crossterm::event::EnableMouseCapture;
-
     // Defense in depth for the run_interactive_editor_with early return: a
     // termination signal already recorded that the process is exiting, so
     // enabling modes here would leave them active on the shell after death
@@ -3292,7 +3293,7 @@ fn resume_terminal_after_editor() {
         let _ = crate::tui::enable_focus_change();
     }
     if policy.enable_mouse_capture {
-        let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+        let _ = crate::tui::enable_mouse_capture();
     }
     if policy.enable_keyboard_enhancement {
         crate::tui::enable_keyboard_enhancement();
@@ -3920,3 +3921,51 @@ pub(super) fn handle_telemetry_command(app: &mut App, trimmed: &str) -> bool {
 #[cfg(test)]
 #[path = "commands_tests.rs"]
 mod tests;
+
+/// `/peers`: who this session can talk to (other open sessions and its own
+/// workers), plus how it treats messages from unrelated sessions.
+pub(super) fn show_peers(app: &mut App) {
+    let me = active_session_id(app);
+    let mut lines = vec![
+        "**Connected sessions and agents**".to_string(),
+        String::new(),
+    ];
+    if app.remote_swarm_members.is_empty() {
+        lines.push("No other sessions or agents are connected to this one.".to_string());
+    }
+    for member in &app.remote_swarm_members {
+        let name = member.friendly_name.clone().unwrap_or_else(|| {
+            crate::id::extract_session_name(&member.session_id)
+                .unwrap_or(&member.session_id)
+                .to_string()
+        });
+        let you = if member.session_id == me {
+            " (you)"
+        } else {
+            ""
+        };
+        let role = member.role.as_deref().unwrap_or("agent");
+        let kind = if member.is_headless == Some(true) {
+            "worker"
+        } else {
+            "session"
+        };
+        let task = member
+            .task_label
+            .as_deref()
+            .or(member.detail.as_deref())
+            .map(|task| format!(" · {}", task.lines().next().unwrap_or_default()))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- **{name}**{you} · {kind} · {role} · {}{task}",
+            member.status
+        ));
+    }
+    let policy = crate::config::config().agents.swarm_incoming;
+    lines.push(String::new());
+    lines.push(format!(
+        "Messages from unrelated sessions: **{}**. Change it in config.toml under `[agents]` with `swarm_incoming = \"allow\" | \"notify\" | \"refuse\"` (your own subagents can always reach you). A message from another agent can never approve a permission or answer a question for you.",
+        policy.as_str()
+    ));
+    app.push_display_message(DisplayMessage::system(lines.join("\n")));
+}

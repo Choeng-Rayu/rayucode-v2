@@ -19,6 +19,8 @@ use rayucode_tui_render::agent_activity::format_agent_live_activity;
 
 use super::{App, DisplayMessage, ProcessingStatus};
 
+mod footer_focus;
+
 /// Debounce interval for `PeekSession` requests while navigating the tree.
 pub(crate) const PEEK_DEBOUNCE_DURATION: Duration = Duration::from_millis(120);
 
@@ -104,6 +106,7 @@ pub struct ActivityDashboardRenderData {
 #[derive(Debug, Clone)]
 pub(crate) struct ActivityDashboardState {
     pub open: bool,
+    pub footer_focused: bool,
     pub active_tab: ActivityTab,
     pub filter_query: String,
     pub filter_editing: bool,
@@ -131,6 +134,7 @@ impl Default for ActivityDashboardState {
     fn default() -> Self {
         Self {
             open: false,
+            footer_focused: false,
             active_tab: ActivityTab::All,
             filter_query: String::new(),
             filter_editing: false,
@@ -1004,15 +1008,7 @@ impl App {
     /// background task rows when the server has not pushed one yet.
     pub(crate) fn effective_project_activity_summary(&self) -> ProjectActivitySummary {
         let s = &self.activity_dashboard.summary;
-        let has_server_summary = s.active_agents > 0
-            || s.total_agents > 0
-            || s.running_bg_tasks > 0
-            || s.active_watchers > 0
-            || s.active_runners > 0
-            || s.attention_count > 0
-            || s.primary_attention.is_some()
-            || s.active_runtime_note.is_some();
-        if has_server_summary {
+        if rayucode_tui_render::agent_activity::has_activity_footer_badge(s, false) {
             return s.clone();
         }
 
@@ -1033,6 +1029,10 @@ impl App {
                     }
                 }
             }
+        }
+        if self.has_local_subagent_activity() {
+            fallback.active_agents += 1;
+            fallback.total_agents += 1;
         }
         fallback.running_bg_tasks = self
             .background_task_rows
@@ -1097,7 +1097,7 @@ impl App {
                     session_id: current_id.clone(),
                     owner_label: None,
                     status: status.to_string(),
-                    elapsed_secs: 0,
+                    elapsed_secs: self.background_task_elapsed_secs(&row.task_id),
                     progress_percent: row.percent.map(|p| p.clamp(0.0, 100.0).round() as u8),
                     progress_label: None,
                     stalled: false,
@@ -1113,7 +1113,7 @@ impl App {
             summary: self.effective_project_activity_summary(),
             plan_summary: self.fallback_plan_summary(),
             my_swarm_members: my_swarm,
-            subagents: Vec::new(),
+            subagents: self.local_fallback_subagents(&current_id),
             peer_sessions: peers,
             background_tasks: bg_tasks,
             runners: Vec::new(),
@@ -1190,6 +1190,7 @@ impl App {
         }
         self.activity_dashboard.pending_control_done_notices.clear();
         self.activity_dashboard.summary = ProjectActivitySummary::default();
+        self.activity_dashboard.footer_focused = false;
         self.activity_dashboard.snapshot = None;
         self.activity_dashboard.peek = None;
         self.activity_dashboard.peek_target_sent = None;
@@ -1214,6 +1215,7 @@ impl App {
 
     pub(crate) fn reset_activity_dashboard_on_disconnect(&mut self) {
         self.activity_dashboard.open = false;
+        self.activity_dashboard.footer_focused = false;
         self.activity_dashboard.inline_action = None;
         self.activity_dashboard.filter_editing = false;
         self.activity_dashboard.status_banner = None;
@@ -1302,6 +1304,7 @@ impl App {
     pub(crate) fn open_activity_dashboard(&mut self, tab: ActivityTab) {
         let was_open = self.activity_dashboard.open;
         self.activity_dashboard.open = true;
+        self.activity_dashboard.footer_focused = false;
         self.activity_dashboard.active_tab = tab;
         self.activity_dashboard.inline_action = None;
         self.activity_dashboard.filter_editing = false;
@@ -1333,6 +1336,7 @@ impl App {
             return;
         }
         self.activity_dashboard.open = false;
+        self.activity_dashboard.footer_focused = false;
         self.activity_dashboard.inline_action = None;
         self.activity_dashboard.filter_editing = false;
         self.activity_dashboard.peek_debounce_until = None;

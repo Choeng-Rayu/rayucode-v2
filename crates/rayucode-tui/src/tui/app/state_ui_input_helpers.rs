@@ -238,6 +238,10 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/sessions", "Alias for /resume"),
     RegisteredCommand::public("/session", "Alias for /resume"),
     RegisteredCommand::public("/active", "Manage live sessions (working vs ready)"),
+    RegisteredCommand::public(
+        "/peers",
+        "List connected sessions/agents and the incoming-message setting",
+    ),
     RegisteredCommand::public("/catchup", "Open Catch Up picker"),
     RegisteredCommand::public("/back", "Return to previous session (Alt+B)"),
     RegisteredCommand::public("/save", "Bookmark session for easy access"),

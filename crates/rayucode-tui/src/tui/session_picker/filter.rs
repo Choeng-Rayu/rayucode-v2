@@ -681,6 +681,18 @@ impl SessionPicker {
         self.rebuild_items();
     }
 
+    /// Ctrl+A: jump between "all sessions" and "this project", like Claude
+    /// Code's resume dialog.
+    pub(super) fn toggle_all_sessions_scope(&mut self) {
+        self.filter_mode_user_chosen = true;
+        self.filter_mode = if self.filter_mode == SessionFilterMode::All {
+            SessionFilterMode::CurrentDir
+        } else {
+            SessionFilterMode::All
+        };
+        self.rebuild_items();
+    }
+
     pub(super) fn cycle_filter_mode_backwards(&mut self) {
         self.filter_mode_user_chosen = true;
         self.filter_mode = self.filter_mode.previous();

@@ -467,6 +467,11 @@ impl Config {
                 _ => {}
             }
         }
+        if let Ok(v) = std::env::var("RAYU_SWARM_INCOMING")
+            && let Some(policy) = crate::config::SwarmIncomingPolicy::parse(&v)
+        {
+            self.agents.swarm_incoming = policy;
+        }
         if let Ok(v) = std::env::var("RAYU_PROJECT_PROMPT_TRUST") {
             if let Some(parsed) = ProjectPromptTrustMode::parse(&v) {
                 self.security.project_prompt_trust = parsed;

@@ -1178,6 +1178,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             app.clear_display_messages();
             app.pending_prompt_before_history = None;
             app.queued_messages.clear();
+            app.queued_message_images.clear();
             app.queued_commands.clear();
             app.pasted_contents.clear();
             app.pending_images.clear();
@@ -1309,6 +1310,11 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
 
         if trimmed == "/active" {
             app.open_active_sessions_picker();
+            return Ok(());
+        }
+
+        if trimmed == "/peers" || trimmed == "/list-agents" {
+            app_mod::commands::show_peers(app);
             return Ok(());
         }
 
@@ -2043,6 +2049,7 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             SendAction::Submit => submit_prepared_remote_input(app, remote, prepared).await?,
             SendAction::Queue => {
                 app.queued_messages.push(prepared.expanded);
+                app.queued_message_images.extend(prepared.images);
             }
             SendAction::Interleave => {
                 app.send_interleave_now(prepared.expanded, prepared.images, remote)

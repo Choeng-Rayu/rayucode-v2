@@ -159,7 +159,7 @@ fn signal_detached_process_group_terminates_descendant_tree() {
 
 #[cfg(windows)]
 #[test]
-fn spawn_replacement_process_returns_without_waiting_for_child_exit() {
+fn spawn_background_replacement_process_returns_without_waiting_for_child_exit() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -169,22 +169,51 @@ fn spawn_replacement_process_returns_without_waiting_for_child_exit() {
         .stderr(Stdio::null());
 
     let start = Instant::now();
-    let mut child = super::spawn_replacement_process(&mut cmd)
-        .expect("spawn replacement process should succeed");
+    let mut child = super::spawn_background_replacement_process(&mut cmd)
+        .expect("spawn background replacement process should succeed");
     let elapsed = start.elapsed();
 
     assert!(
         elapsed < Duration::from_secs(1),
-        "replacement spawn should not block, took {:?}",
+        "background replacement spawn should not block, took {:?}",
         elapsed
     );
     assert!(
         child.try_wait().expect("poll child status").is_none(),
-        "replacement child should still be running immediately after spawn"
+        "background replacement child should still be running immediately after spawn"
     );
 
     child.kill().ok();
     let _ = child.wait();
+}
+
+#[cfg(windows)]
+#[test]
+fn run_foreground_replacement_process_waits_for_child_and_propagates_exit_code() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/C", "ping -n 2 127.0.0.1 >NUL & exit /B 42"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let start = Instant::now();
+    let status = super::run_foreground_replacement_process(&mut cmd)
+        .expect("foreground replacement should run and wait for child");
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "foreground replacement must wait for child exit instead of returning immediately (took {:?})",
+        elapsed
+    );
+    assert_eq!(
+        status.code(),
+        Some(42),
+        "foreground replacement must propagate the replacement child's exit code"
+    );
 }
 
 #[test]

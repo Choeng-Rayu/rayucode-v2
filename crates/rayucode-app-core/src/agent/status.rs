@@ -65,6 +65,16 @@ impl Agent {
         self.session.messages.last().map(|m| m.role.clone())
     }
 
+    /// When the last message was written: its own timestamp, else the
+    /// session's last update.
+    pub fn last_message_activity(&self) -> chrono::DateTime<chrono::Utc> {
+        self.session
+            .messages
+            .last()
+            .and_then(|m| m.timestamp)
+            .unwrap_or(self.session.updated_at)
+    }
+
     /// Get the text content of the last message (first Text block)
     pub fn last_message_text(&self) -> Option<&str> {
         self.session.messages.last().and_then(|m| {

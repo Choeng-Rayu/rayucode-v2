@@ -47,18 +47,73 @@ pub struct Bot {
     pub username: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostedBot {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default, alias = "bot_username")]
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pairing {
     pub code: String,
+    #[serde(default, alias = "bot_username")]
     pub bot_username: Option<String>,
+    #[serde(default, alias = "deep_link")]
+    pub deep_link: Option<String>,
+    #[serde(default, alias = "expires_at")]
+    pub expires_at: Option<String>,
 }
 
-#[derive(Deserialize)]
+fn deserialize_opt_chat_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(_) => Err(serde::de::Error::custom(
+            "expected chatId as string or integer",
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Link {
     pub linked: bool,
+    #[serde(
+        default,
+        alias = "chat_id",
+        deserialize_with = "deserialize_opt_chat_id"
+    )]
     pub chat_id: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default, alias = "bot_username")]
+    pub bot_username: Option<String>,
+}
+
+impl Link {
+    /// Positive private Telegram chat ID when the backend reports `linked: true`.
+    pub fn owner_chat_id(&self) -> Option<i64> {
+        if !self.linked {
+            return None;
+        }
+        self.chat_id
+            .as_deref()
+            .and_then(|id| match id.trim().parse::<i64>() {
+                Ok(parsed) if parsed > 0 => Some(parsed),
+                _ => None,
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -175,7 +230,7 @@ impl std::error::Error for PollFailure {}
 struct Envelope<T> {
     result: Option<T>,
     #[serde(default)]
-    ok: bool,
+    ok: Option<bool>,
     #[serde(default)]
     parameters: Option<RetryParameters>,
     #[serde(default)]
@@ -276,20 +331,35 @@ impl Transport {
             .as_deref()
             .and_then(rayucode_core::product::Product::parse);
         let url = format!("{}{path}", rayu::api_base().trim_end_matches('/'));
-        let token = rayu::telegram_access_token(account, preferred, None)
+        let (product, token) = rayu::telegram_access_token_result(account, preferred, None)
             .await
-            .ok_or_else(|| {
-                anyhow::anyhow!("Sign in with the linked Rayu account using rayu login rayu")
+            .map_err(|err| match err {
+                rayu::GatewayCredentialError::TransientRefreshFailed { .. } => {
+                    anyhow::anyhow!("{err}")
+                }
+                rayu::GatewayCredentialError::NotConfigured
+                | rayu::GatewayCredentialError::SessionExpired { .. } => {
+                    anyhow::anyhow!("Sign in with the linked Rayu account using rayu login rayu")
+                }
             })?;
-        let send = |token: &str| {
-            Self::request(configure(self.client.request(method.clone(), &url)).bearer_auth(token))
+        let send = |client_product: rayucode_core::product::Product, token: &str| {
+            Self::request(
+                configure(self.client.request(method.clone(), &url))
+                    .header("x-rayu-client", rayu::client_product_for(client_product))
+                    .bearer_auth(token),
+            )
         };
-        let response = send(&token).await?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            && let Some(renewed) =
-                rayu::telegram_access_token(account, preferred, Some(&token)).await
-        {
-            return send(&renewed).await;
+        let response = send(product, &token).await?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            match rayu::telegram_access_token_result(account, Some(product), Some(&token)).await {
+                Ok((renewed_product, renewed_token)) => {
+                    return send(renewed_product, &renewed_token).await;
+                }
+                Err(err @ rayu::GatewayCredentialError::TransientRefreshFailed { .. }) => {
+                    return Err(anyhow::anyhow!("{err}"));
+                }
+                Err(_) => {}
+            }
         }
         Ok(response)
     }
@@ -312,7 +382,7 @@ impl Transport {
             .map_err(|err| anyhow::anyhow!("Telegram connection failed: {}", err.without_url()))
     }
 
-    async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T> {
+    async fn read_body_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
         const MAX_BODY: usize = 16 * 1024 * 1024;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| {
@@ -323,30 +393,62 @@ impl Transport {
             }
             body.extend_from_slice(&chunk);
         }
+        Ok(body)
+    }
+
+    async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+        let body = Self::read_body_bytes(response).await?;
         serde_json::from_slice(&body)
             .map_err(|err| anyhow::anyhow!("Invalid Telegram response: {err}"))
     }
 
+    async fn response_error(response: reqwest::Response) -> PollFailure {
+        let status = response.status().as_u16();
+        let retry_header = header_retry_after(&response);
+        let parsed = match Self::read_json::<ErrorBody>(response).await {
+            Ok(body) => Some(body),
+            Err(error) => {
+                crate::logging::debug(&format!(
+                    "Could not decode Telegram error response (HTTP {status}): {error}"
+                ));
+                None
+            }
+        };
+        let retry_after = retry_header.or_else(|| {
+            parsed.as_ref().and_then(|body| {
+                body.retry_after
+                    .or_else(|| body.parameters.as_ref().and_then(|p| p.retry_after))
+            })
+        });
+        let description = parsed.and_then(|body| body.description.or(body.message));
+        PollFailure {
+            status,
+            retry_after,
+            description,
+        }
+    }
+
     async fn plain<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
         if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let retry_header = header_retry_after(&response);
-            let parsed = Self::read_json::<ErrorBody>(response).await.ok();
-            let retry_after = retry_header.or_else(|| {
-                parsed.as_ref().and_then(|body| {
-                    body.retry_after
-                        .or_else(|| body.parameters.as_ref().and_then(|p| p.retry_after))
-                })
-            });
-            let description = parsed.and_then(|body| body.description.or(body.message));
-            return Err(PollFailure {
-                status,
-                retry_after,
-                description,
-            }
-            .into());
+            return Err(Self::response_error(response).await.into());
         }
         Self::read_json(response).await
+    }
+
+    async fn plain_empty_ok(response: reqwest::Response) -> Result<()> {
+        if !response.status().is_success() {
+            return Err(Self::response_error(response).await.into());
+        }
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        let body = Self::read_body_bytes(response).await?;
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(());
+        }
+        let _: Value = serde_json::from_slice(&body)
+            .map_err(|err| anyhow::anyhow!("Invalid Telegram response: {err}"))?;
+        Ok(())
     }
 
     async fn envelope<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
@@ -362,10 +464,35 @@ impl Transport {
             description: None,
         })?;
         if (200..300).contains(&status)
-            && data.ok
+            && data.ok == Some(true)
             && let Some(result) = data.result
         {
             return Ok(result);
+        }
+        Err(PollFailure {
+            status,
+            retry_after: retry_header
+                .or(data.retry_after)
+                .or_else(|| data.parameters.and_then(|p| p.retry_after)),
+            description: data.description.or(data.message),
+        }
+        .into())
+    }
+
+    async fn decode_hosted_relay(response: reqwest::Response) -> Result<Value> {
+        let status = response.status().as_u16();
+        let retry_header = header_retry_after(&response);
+        let body = Self::read_body_bytes(response).await?;
+        if (200..300).contains(&status) && body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
+        }
+        let data: Envelope<Value> = serde_json::from_slice(&body).map_err(|_| PollFailure {
+            status,
+            retry_after: retry_header,
+            description: None,
+        })?;
+        if (200..300).contains(&status) && data.ok != Some(false) {
+            return Ok(data.result.unwrap_or(Value::Null));
         }
         Err(PollFailure {
             status,
@@ -413,6 +540,14 @@ impl Transport {
         Ok(())
     }
 
+    pub async fn hosted_bot(&self) -> Result<HostedBot> {
+        Self::plain(
+            self.hosted(reqwest::Method::GET, "/telegram/bot", |req| req)
+                .await?,
+        )
+        .await
+    }
+
     pub async fn pair(&self) -> Result<Pairing> {
         Self::plain(
             self.hosted(reqwest::Method::POST, "/telegram/pair", |req| req)
@@ -430,12 +565,13 @@ impl Transport {
     }
 
     pub async fn unlink(&self) -> Result<()> {
-        let _: Value = Self::plain(
-            self.hosted(reqwest::Method::DELETE, "/telegram/link", |req| req)
-                .await?,
-        )
-        .await?;
-        Ok(())
+        let response = self
+            .hosted(reqwest::Method::DELETE, "/telegram/link", |req| req)
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Self::plain_empty_ok(response).await
     }
 
     pub async fn updates(&self, after: i64, wait: u64) -> Result<(bool, Vec<Delivery>)> {
@@ -444,6 +580,7 @@ impl Transport {
                 let batch: HostedBatch = Self::plain(
                     self.hosted(reqwest::Method::GET, "/telegram/updates", |req| {
                         req.query(&[("after", after)])
+                            .timeout(Duration::from_secs(55))
                     })
                     .await?,
                 )
@@ -451,12 +588,17 @@ impl Transport {
                 Ok((batch.linked, batch.updates))
             }
             Mode::BotFather { .. } => {
-                let updates: Vec<Value> = Self::envelope(self.bot("getUpdates")?.json(&json!({
-                    "offset": after.saturating_add(1),
-                    "limit": 50,
-                    "timeout": wait.min(25),
-                    "allowed_updates": ["message", "callback_query"],
-                })))
+                let poll_wait = wait.min(25);
+                let updates: Vec<Value> = Self::envelope(
+                    self.bot("getUpdates")?
+                        .timeout(Duration::from_secs(poll_wait + 15))
+                        .json(&json!({
+                            "offset": after.saturating_add(1),
+                            "limit": 50,
+                            "timeout": poll_wait,
+                            "allowed_updates": ["message", "callback_query"],
+                        })),
+                )
                 .await?;
                 Ok((
                     true,
@@ -479,7 +621,7 @@ impl Transport {
         match &self.mode {
             Mode::Hosted { .. } => {
                 let body = json!({ "method": method, "params": params });
-                Self::decode_envelope(
+                Self::decode_hosted_relay(
                     self.hosted(reqwest::Method::POST, "/telegram/send", |req| {
                         req.json(&body)
                     })
@@ -550,17 +692,16 @@ impl Transport {
             "arch": std::env::consts::ARCH,
             "version": version,
         });
-        let _: Value = Self::plain(
+        Self::plain_empty_ok(
             self.hosted(reqwest::Method::POST, "/devices", |req| req.json(&body))
                 .await?,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn snapshot(&self, device: &str, sessions: Vec<Value>) -> Result<()> {
         let body = json!({"sessions": sessions});
-        let _: Value = Self::plain(
+        Self::plain_empty_ok(
             self.hosted(
                 reqwest::Method::POST,
                 &format!("/devices/{device}/snapshot"),
@@ -568,8 +709,7 @@ impl Transport {
             )
             .await?,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn upload(
@@ -676,6 +816,10 @@ impl Transport {
         Ok((mime.into(), engine.encode(bytes)))
     }
 }
+
+#[cfg(test)]
+#[path = "remote_tests.rs"]
+mod remote_tests;
 
 #[cfg(test)]
 mod tests {

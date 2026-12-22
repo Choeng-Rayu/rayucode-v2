@@ -3,7 +3,8 @@ use crate::protocol::ServerEvent;
 use crate::runtime_activity::ActivityGate;
 use anyhow::{Context, Result, bail, ensure};
 use rayucode_build_support::{
-    VerifiedUpgradeCandidate, parse_strict_semver, reverify_managed_upgrade_candidate,
+    VerifiedUpgradeCandidate, apply_verified_candidate_runtime_env, configure_no_window,
+    parse_strict_semver, reverify_managed_upgrade_candidate, strip_runtime_identity_env,
     verify_managed_upgrade_candidate,
 };
 use std::path::Path;
@@ -24,21 +25,10 @@ fn strict_version(value: &str) -> Result<(u64, u64, u64)> {
     parse_strict_semver(value)
 }
 
-fn remove_runtime_identity(command: &mut std::process::Command) {
-    for key in [
-        "RAYU_RUNTIME_RELEASE_SEMVER",
-        "RAYU_RUNTIME_RELEASE_GIT_HASH",
-        "RAYU_RUNTIME_RELEASE_GIT_DATE",
-        "RAYU_RUNTIME_RELEASE_GIT_TAG",
-        "RAYU_READY_FD",
-    ] {
-        command.env_remove(key);
-    }
-}
-
 async fn probe_version(path: &Path) -> Result<String> {
     let mut command = std::process::Command::new(path);
-    remove_runtime_identity(&mut command);
+    strip_runtime_identity_env(&mut command);
+    configure_no_window(&mut command);
     command
         .args(["--no-update", "version", "--json"])
         .stdin(Stdio::null())
@@ -229,25 +219,8 @@ pub(super) async fn handle(
         .await??;
         let request_id = crate::id::new_id("packaged_upgrade");
         super::write_reload_state(&request_id, "packaged", super::ReloadPhase::Starting, None);
-        let mut command = std::process::Command::new(&prepared.verified.path);
-        command
-            .args(["--no-update", "serve", "--socket"])
-            .arg(super::socket_path());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command
-                .args(["--wait-for-pid", &std::process::id().to_string()])
-                .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
-        }
-        remove_runtime_identity(&mut command);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let mut command =
+            build_upgrade_serve_command(&prepared.verified, &super::socket_path(), &request_id);
         // Do not unlink sockets first. On Unix CLOEXEC closes their listeners on
         // success and the new server removes stale paths. On Windows the detached
         // replacement waits for this PID to exit so the named pipe releases cleanly.
@@ -299,6 +272,36 @@ pub(super) async fn handle(
         )
         .await
     }
+}
+
+#[cfg(any(unix, windows))]
+fn build_upgrade_serve_command(
+    verified: &VerifiedUpgradeCandidate,
+    socket_path: &Path,
+    #[cfg_attr(not(windows), allow(unused_variables))] request_id: &str,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(&verified.path);
+    command
+        .args(["--no-update", "serve", "--socket"])
+        .arg(socket_path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Do NOT combine `DETACHED_PROCESS` with `CREATE_NO_WINDOW`:
+        // Windows ignores `CREATE_NO_WINDOW` when `DETACHED_PROCESS` is set,
+        // leaving the daemon with no console so console-subsystem grandchildren
+        // allocate visible console windows.
+        super::reload::configure_windows_reload_handoff(&mut command, request_id);
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    apply_verified_candidate_runtime_env(&mut command, verified);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
 }
 
 /// This fence is deliberately synchronous: no lock is retained over a reply,

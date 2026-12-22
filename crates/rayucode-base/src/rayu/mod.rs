@@ -126,7 +126,9 @@ pub use rayucode_build_meta::{
     ScopedDefaultFallbackModelGuard, ScopedOtherProvidersGuard,
     scoped_default_fallback_model_for_tests, scoped_other_providers_enabled_for_tests,
 };
+#[cfg(test)]
 pub(crate) use refresh::telegram_access_token;
+pub(crate) use refresh::telegram_access_token_result;
 pub use refresh::{
     GatewayCredentialError, access_token, access_token_for, access_token_result,
     access_token_result_for, refresh_access_token, refresh_access_token_for,
@@ -135,8 +137,9 @@ pub use refresh::{
 pub use session::{
     RayuSession, RayuSessionUser, clear_session, clear_session_for, find_session_for_account,
     has_usable_session, has_usable_session_for, logout, logout_for, logout_session_only,
-    logout_session_only_for, read_session, read_session_for, session_path, session_path_display,
-    session_path_display_for, session_path_for, write_session, write_session_for,
+    logout_session_only_for, product_search_order, read_session, read_session_for, session_path,
+    session_path_display, session_path_display_for, session_path_for, write_session,
+    write_session_for,
 };
 pub use snapshot::{ActiveRayuCredential, ApiKeySource, RayuAuthSnapshot};
 pub use urls::{

@@ -1442,6 +1442,7 @@ fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuar
 #[cfg(unix)]
 async fn acquire_spawn_lock_or_wait(
     socket_path: &std::path::Path,
+    emit_stderr: bool,
 ) -> Result<Option<SpawnLockGuard>> {
     let lock_path = spawn_lock_path(socket_path);
     let wait_start = std::time::Instant::now();
@@ -1458,7 +1459,11 @@ async fn acquire_spawn_lock_or_wait(
         }
 
         if !announced_wait {
-            output::stderr_info("Another client is starting the server, waiting...");
+            if emit_stderr {
+                output::stderr_info("Another client is starting the server, waiting...");
+            } else {
+                crate::logging::info("Another client is starting the server, waiting...");
+            }
             announced_wait = true;
         }
 
@@ -1573,6 +1578,26 @@ pub(crate) async fn spawn_server(
     spawn_server_with_executable(provider_choice, model, provider_profile, None).await
 }
 
+/// Spawn the shared daemon without writing progress banners to stderr.
+///
+/// Used by callbacks that may run while an interactive TUI owns the alternate
+/// screen (e.g., server reload/crash recovery in the reconnect loop).
+pub(crate) async fn spawn_server_quiet(
+    provider_choice: &ProviderChoice,
+    model: Option<&str>,
+    provider_profile: Option<&str>,
+) -> Result<()> {
+    spawn_server_with_lifetime(
+        provider_choice,
+        model,
+        provider_profile,
+        None,
+        ServerLifetime::Shared,
+        false,
+    )
+    .await
+}
+
 /// Lifecycle of a spawned `rayu serve` child.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ServerLifetime {
@@ -1598,6 +1623,7 @@ pub(super) async fn spawn_server_with_executable(
         provider_profile,
         executable,
         ServerLifetime::Shared,
+        true,
     )
     .await
 }
@@ -1626,6 +1652,7 @@ pub(crate) async fn spawn_owned_server(
         provider_profile,
         std::env::current_exe().ok(),
         ServerLifetime::OwnedByThisProcess,
+        true,
     )
     .await
 }
@@ -1745,6 +1772,7 @@ async fn spawn_server_with_lifetime(
     provider_profile: Option<&str>,
     executable: Option<std::path::PathBuf>,
     lifetime: ServerLifetime,
+    emit_stderr: bool,
 ) -> Result<()> {
     let socket_path = server::socket_path();
     if server_is_running_at(&socket_path).await {
@@ -1763,7 +1791,7 @@ async fn spawn_server_with_lifetime(
     }
 
     #[cfg(unix)]
-    let _spawn_lock = acquire_spawn_lock_or_wait(&socket_path).await?;
+    let _spawn_lock = acquire_spawn_lock_or_wait(&socket_path, emit_stderr).await?;
 
     if server_is_running_at(&socket_path).await {
         startup_profile::mark("server_ready");
@@ -1776,12 +1804,17 @@ async fn spawn_server_with_lifetime(
     }
 
     startup_profile::mark("server_spawn_start");
-    match lifetime {
-        ServerLifetime::Shared => output::stderr_info("Starting server..."),
-        ServerLifetime::OwnedByThisProcess => output::stderr_info(format!(
+    let start_notice = match lifetime {
+        ServerLifetime::Shared => "Starting server...".to_string(),
+        ServerLifetime::OwnedByThisProcess => format!(
             "Starting a temporary server on {} for this run...",
             socket_path.display()
-        )),
+        ),
+    };
+    if emit_stderr {
+        output::stderr_info(start_notice);
+    } else {
+        crate::logging::info(&start_notice);
     }
     let client_requested_selfdev = selfdev::client_selfdev_requested();
     let exe = resolve_spawn_server_executable(executable, client_requested_selfdev)
@@ -1806,7 +1839,9 @@ async fn spawn_server_with_lifetime(
         cmd.arg("--model").arg(model);
     }
     cmd.args(serve_subcommand_args(lifetime, std::process::id()));
-    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
     #[cfg(unix)]
     {
@@ -1824,7 +1859,36 @@ async fn spawn_server_with_lifetime(
     {
         use std::io::Read;
 
-        let mut child = crate::platform::spawn_without_new_console_window(&mut cmd)?;
+        // Detach the long-lived daemon into its own hidden console and process
+        // group (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) even when
+        // launched from an interactive CLI console. Sharing the CLI console
+        // lets Ctrl+C or closing the terminal tab kill the shared daemon and
+        // leaks console handles.
+        let mut child = crate::platform::spawn_detached_without_console_window(&mut cmd)?;
+        // Continuously drain child stderr on a background thread so:
+        // 1. >4 KiB of startup diagnostics never deadlocks the child before bind.
+        // 2. Returning Ok(()) does not close the pipe read end while `rayu serve`
+        //    is running (which would cause `eprintln!` in the daemon to panic
+        //    with ERROR_BROKEN_PIPE).
+        let captured_stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stderr_drain_handle = child.stderr.take().map(|mut pipe| {
+            let captured = std::sync::Arc::clone(&captured_stderr);
+            std::thread::spawn(move || {
+                const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut guard) = captured.lock()
+                        && guard.len() < MAX_CAPTURE_BYTES
+                    {
+                        let remaining = MAX_CAPTURE_BYTES - guard.len();
+                        guard.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+            })
+        });
         let start = std::time::Instant::now();
         // Windows server bootstrap can legitimately take tens of seconds on
         // slow hosts (auth preflights + provider init were observed at 15-60s
@@ -1840,10 +1904,14 @@ async fn spawn_server_with_lifetime(
             }
 
             if let Some(status) = child.try_wait()? {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut stderr);
+                if let Some(handle) = stderr_drain_handle {
+                    let _ = handle.join();
                 }
+                let stderr_bytes = captured_stderr
+                    .lock()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default();
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
                 let detail = stderr.trim();
                 if detail.is_empty() {
                     anyhow::bail!("Server exited before becoming ready (status: {})", status);

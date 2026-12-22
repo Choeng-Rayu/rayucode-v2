@@ -207,7 +207,14 @@ impl Listener {
     }
 
     pub async fn accept(&mut self) -> io::Result<(Stream, PipeAddr)> {
-        self.current_server.connect().await?;
+        if let Err(err) = self.current_server.connect().await {
+            // Replace the failed/aborted pipe instance so subsequent accept()
+            // calls do not retry a broken NamedPipeServer handle forever.
+            if let Ok(fresh) = create_owner_only_pipe(&self.pipe_name, false) {
+                self.current_server = fresh;
+            }
+            return Err(err);
+        }
 
         let connected = std::mem::replace(
             &mut self.current_server,

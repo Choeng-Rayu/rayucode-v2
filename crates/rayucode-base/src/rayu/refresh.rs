@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use rayucode_core::product::Product;
 
 use super::session::{
-    RayuSession, clear_session_for, find_session_for_account, is_access_token_expired, now_ms,
+    RayuSession, clear_session_for, find_sessions_for_account, is_access_token_expired, now_ms,
     read_session_for, write_session_for,
 };
 use super::urls::{api_base, config_dir};
@@ -244,37 +244,86 @@ pub async fn refresh_access_token_result_for(
 
 /// Obtain or renew the credential for `account` across installed products
 /// (preferring `preferred`, e.g. the product that created the Telegram link).
-/// Telegram links are bound to the account present at pairing, while CLI,
-/// Desktop, and VS Code store their Rayu sign-ins in separate per-product
-/// auth files.
+///
+/// Returns both the resolved [`Product`] (for `x-rayu-client` attribution) and
+/// the bearer token, or a typed [`GatewayCredentialError`] so callers can
+/// distinguish transient refresh blips from a genuinely signed-out account.
+/// When a rejected token belongs to one product and another product is signed
+/// into the same account, falls through to the live sibling session before
+/// refreshing or failing.
+pub(crate) async fn telegram_access_token_result(
+    account: i64,
+    preferred: Option<Product>,
+    rejected: Option<&str>,
+) -> Result<(Product, String), GatewayCredentialError> {
+    let candidates = find_sessions_for_account(account, preferred);
+    if candidates.is_empty() {
+        return Err(GatewayCredentialError::NotConfigured);
+    }
+
+    let now = now_ms();
+    if let Some(rejected_token) = rejected {
+        for (product, session) in &candidates {
+            if !session.access_token.is_empty()
+                && session.access_token != rejected_token
+                && !is_access_token_expired(session, now)
+            {
+                return Ok((*product, session.access_token.clone()));
+            }
+        }
+    }
+
+    let mut first_transient: Option<GatewayCredentialError> = None;
+    let mut first_expired: Option<GatewayCredentialError> = None;
+    for (product, session) in candidates {
+        if session.access_token.is_empty() {
+            continue;
+        }
+        if rejected.is_none() && !is_access_token_expired(&session, now) {
+            return Ok((product, session.access_token));
+        }
+        let proactively_valid = rejected.is_none() && now < session.expires_at;
+        match refresh_matching_account_result(
+            product,
+            Some(rejected.unwrap_or(&session.access_token)),
+            Some(account),
+            !proactively_valid,
+        )
+        .await
+        {
+            Ok(token) => return Ok((product, token)),
+            Err(GatewayCredentialError::TransientRefreshFailed { .. })
+                if rejected.is_none() && now_ms() < session.expires_at =>
+            {
+                return Ok((product, session.access_token));
+            }
+            Err(err @ GatewayCredentialError::TransientRefreshFailed { .. }) => {
+                if first_transient.is_none() {
+                    first_transient = Some(err);
+                }
+            }
+            Err(err @ GatewayCredentialError::SessionExpired { .. }) => {
+                if first_expired.is_none() {
+                    first_expired = Some(err);
+                }
+            }
+            Err(GatewayCredentialError::NotConfigured) => {}
+        }
+    }
+
+    Err(first_transient
+        .or(first_expired)
+        .unwrap_or(GatewayCredentialError::NotConfigured))
+}
+
+#[cfg(test)]
 pub(crate) async fn telegram_access_token(
     account: i64,
     preferred: Option<Product>,
     rejected: Option<&str>,
 ) -> Option<String> {
-    let (product, session) = find_session_for_account(account, preferred)?;
-    if session.access_token.is_empty() {
-        return None;
-    }
-    let now = now_ms();
-    if rejected.is_none() && !is_access_token_expired(&session, now) {
-        return Some(session.access_token);
-    }
-    let proactively_valid = rejected.is_none() && now < session.expires_at;
-    match refresh_matching_account_result(
-        product,
-        Some(rejected.unwrap_or(&session.access_token)),
-        Some(account),
-        !proactively_valid,
-    )
-    .await
-    {
-        Ok(token) => Some(token),
-        Err(GatewayCredentialError::TransientRefreshFailed { .. })
-            if rejected.is_none() && now_ms() < session.expires_at =>
-        {
-            Some(session.access_token)
-        }
+    match telegram_access_token_result(account, preferred, rejected).await {
+        Ok((_, token)) => Some(token),
         Err(_) => None,
     }
 }

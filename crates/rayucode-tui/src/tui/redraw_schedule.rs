@@ -256,8 +256,11 @@ fn full_frame_status_animation_active_with_policy(
     // These animations are rendered as part of the full status line, not by the
     // spinner-only cell renderer in app/run_shell.rs, so they need the normal
     // active redraw loop while visible.
-    rate_limit_countdown_redraw_active(state)
-        || crate::build::read_build_progress().is_some()
+    // A rate-limit countdown changes once a second and is drawn with a static
+    // marker, so it must not force the fast (60 fps) loop: it still stays out
+    // of deep idle (see `redraw_interval_with_policy`) and repaints at the
+    // ordinary idle cadence.
+    crate::build::read_build_progress().is_some()
         || ui::todo_completion_flash::active(state.now_millis())
 }
 
@@ -273,6 +276,17 @@ fn primary_status_spinner_fast_path_available_with_policy(
         && app::run_shell::status_uses_primary_spinner(&state.status())
         && state.streaming_text().is_empty()
         && !state.centered_mode()
+        && !state.question_active()
+        // Keep in sync with `status_spinner_only_symbol`: amber wait/retry
+        // states are owned by the full status line.
+        && state.rate_limit_remaining().is_none()
+        && !matches!(
+            state.status(),
+            crate::tui::ProcessingStatus::WaitingForNetwork { .. }
+                | crate::tui::ProcessingStatus::Connecting(
+                    crate::message::ConnectionPhase::Retrying { .. }
+                )
+        )
         && !state.has_pending_mouse_scroll_animation()
         && !state.remote_startup_phase_active()
 }
@@ -610,6 +624,10 @@ fn redraw_interval_focused_policy(
 
     if state.remote_startup_phase_active() {
         return REDRAW_REMOTE_STARTUP;
+    }
+
+    if state.telegram_pairing_active() {
+        return REDRAW_IDLE;
     }
 
     if deep_idle {

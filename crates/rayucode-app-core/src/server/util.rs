@@ -115,7 +115,7 @@ pub(crate) fn reload_exec_target(is_selfdev_session: bool) -> Option<(PathBuf, &
         return Some(target);
     }
     if super::product_isolation::current_daemon_is_product_isolated() {
-        let current = running_server_binary()?;
+        let current = relaunch_server_binary()?;
         return Some((current, "current-exe (product-isolated)"));
     }
     let candidate = newest_reload_candidate(is_selfdev_session)?;
@@ -167,6 +167,8 @@ pub(crate) fn reload_exec_target(is_selfdev_session: bool) -> Option<(PathBuf, &
                 ));
                 return Some(candidate);
             }
+            // Re-exec from the launch path, not a Windows rename-aside image.
+            let target = (relaunch_server_binary().unwrap_or(target.0), target.1);
             crate::logging::warn(&format!(
                 "reload downgrade guard: refusing to exec into older candidate; re-execing current binary {:?} instead",
                 target.0,
@@ -346,7 +348,22 @@ fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
 /// concluded the server already ran the newest build and `rayu server reload`
 /// was skipped forever. Resolve the path once, at first use (server startup),
 /// before any later install can move the link.
+///
+/// On Windows, channels are file copies updated via rename-aside
+/// (`atomic_symlink_swap` renames the running `builds/shared-server/rayu.exe`
+/// to `.rayu-launcher-old-*.exe` and moves the new copy into place). Caching
+/// the launch path would leave `running_server_binary()` pointing at the newly
+/// installed copy instead of our running executable, making
+/// `server_has_newer_binary()` compare the new copy against itself and return
+/// `false`. Querying `QueryFullProcessImageNameW` live returns the actual
+/// renamed on-disk path of this running image.
 pub(crate) fn running_server_binary() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(live) = rayucode_core::process::current_process_image_path() {
+            return Some(resolve_launch_path(live));
+        }
+    }
     static RUNNING: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     RUNNING
         .get_or_init(|| match std::env::current_exe() {
@@ -357,6 +374,29 @@ pub(crate) fn running_server_binary() -> Option<PathBuf> {
             }
         })
         .clone()
+}
+
+/// The path to *re-launch* this server from (a reload's exec target), as
+/// opposed to the file currently running ([`running_server_binary`]).
+///
+/// On Windows an update renames the running `rayu.exe` aside to
+/// `.rayu-launcher-old-*.exe` and puts the new copy at the launch path.
+/// `running_server_binary()` deliberately returns the renamed image (to detect
+/// the newer copy), but re-execing it ran the old build again, and failed
+/// outright once the backup was swept. Re-launch from the path this process
+/// was started with instead. Elsewhere both are the same path.
+pub(crate) fn relaunch_server_binary() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        static LAUNCH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        if let Some(path) = LAUNCH
+            .get_or_init(|| std::env::current_exe().ok().map(strip_deleted_suffix))
+            .clone()
+        {
+            return Some(path);
+        }
+    }
+    running_server_binary()
 }
 
 /// Follow channel symlinks in a launch path to the file it points at now.

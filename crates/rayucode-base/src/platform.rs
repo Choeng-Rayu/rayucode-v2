@@ -514,35 +514,229 @@ pub fn reap_detached(child: std::process::Child) {
     }
 }
 
-#[cfg(windows)]
-fn spawn_replacement_process(
-    cmd: &mut std::process::Command,
-) -> std::io::Result<std::process::Child> {
-    spawn_without_new_console_window(cmd)
+#[cfg(unix)]
+fn exec_replace_unix(cmd: &mut std::process::Command) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    let err = cmd.exec();
+    crate::logging::error(&format!(
+        "replace_process failed: {} ({})",
+        err,
+        crate::util::process_fd_diagnostic_snapshot()
+    ));
+    err
 }
 
-/// Replace the current process with a new command (exec on Unix).
+#[cfg(windows)]
+unsafe extern "system" fn ignore_console_ctrl_while_waiting(ctrl_type: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+        1
+    } else {
+        0
+    }
+}
+
+/// Temporarily ignore `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` in the parent
+/// wrapper while waiting for a foreground replacement child process on Windows.
 ///
-/// On Unix, this calls exec() which never returns on success.
-/// On Windows, this spawns the process and exits.
+/// Without this guard, Ctrl+C delivered to the shared console process group
+/// kills the waiting parent immediately, returning control to PowerShell /
+/// `cmd.exe` while the replacement child is still running in the same console.
+/// Note: registering a handler function (not `None`) is NOT inherited by child
+/// processes, so the replacement child receives normal Ctrl+C handling.
+#[cfg(windows)]
+struct ConsoleCtrlIgnoreGuard {
+    installed: bool,
+}
+
+#[cfg(windows)]
+impl ConsoleCtrlIgnoreGuard {
+    fn install() -> Self {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        let installed =
+            unsafe { SetConsoleCtrlHandler(Some(ignore_console_ctrl_while_waiting), 1) != 0 };
+        Self { installed }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleCtrlIgnoreGuard {
+    fn drop(&mut self) {
+        if self.installed {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(ignore_console_ctrl_while_waiting), 0);
+            }
+        }
+    }
+}
+
+/// Env var a Windows replacement wrapper sets on its child: where the child
+/// writes its own replacement command instead of wrapping it again.
+const REPLACE_HANDOFF_ENV: &str = "RAYU_WINDOWS_REPLACE_HANDOFF";
+/// Exit code a replacement uses to say "start the command in the handoff
+/// file for me" (ASCII "RY").
+#[cfg_attr(not(windows), allow(dead_code))]
+const REPLACE_HANDOFF_EXIT_CODE: i32 = 0x5259;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+static REPLACE_HANDOFF_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+/// Call once at process start. Reads the handoff path set by a waiting
+/// replacement wrapper and removes it from the environment, so processes this
+/// one spawns (tools, shells, another `rayu`) never see it.
+pub fn take_replace_handoff_env() {
+    REPLACE_HANDOFF_PATH.get_or_init(|| {
+        let path = std::env::var_os(REPLACE_HANDOFF_ENV).map(std::path::PathBuf::from);
+        if path.is_some() {
+            // SAFETY: called at startup before other threads read the env.
+            unsafe { std::env::remove_var(REPLACE_HANDOFF_ENV) };
+        }
+        path
+    });
+}
+
+/// A replacement command in a portable, serializable form.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ReplacementCommand {
+    program: String,
+    args: Vec<String>,
+    /// Explicit env changes: `None` removes the variable.
+    envs: Vec<(String, Option<String>)>,
+    cwd: Option<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ReplacementCommand {
+    fn from_command(cmd: &std::process::Command) -> Self {
+        let lossy = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+        Self {
+            program: lossy(cmd.get_program()),
+            args: cmd.get_args().map(lossy).collect(),
+            envs: cmd
+                .get_envs()
+                .map(|(key, value)| (lossy(key), value.map(lossy)))
+                .collect(),
+            cwd: cmd
+                .get_current_dir()
+                .map(|dir| dir.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn to_command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(&self.program);
+        cmd.args(&self.args);
+        for (key, value) in &self.envs {
+            match value {
+                Some(value) => {
+                    cmd.env(key, value);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+        if let Some(cwd) = &self.cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd
+    }
+}
+
+/// Windows has no in-place exec, so the first process that replaces itself
+/// stays as a small waiting wrapper that owns the console. A replacement that
+/// later wants to be replaced again used to wrap again too, so every reload,
+/// update or hibernate added another waiting process (each holding its memory
+/// and the old binary). Now a replacement hands its next command back to the
+/// one root wrapper through a file and exits; the wrapper starts it and keeps
+/// waiting. At most one wrapper ever waits.
+#[cfg(windows)]
+fn run_foreground_replacement_process(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::ExitStatus> {
+    if let Some(Some(handoff)) = REPLACE_HANDOFF_PATH.get() {
+        let next = ReplacementCommand::from_command(cmd);
+        let json = serde_json::to_vec(&next).map_err(std::io::Error::other)?;
+        std::fs::write(handoff, json)?;
+        std::process::exit(REPLACE_HANDOFF_EXIT_CODE);
+    }
+    let _ctrl_guard = ConsoleCtrlIgnoreGuard::install();
+    let handoff = std::env::temp_dir().join(format!("rayu-replace-{}.json", std::process::id()));
+    let mut next_cmd: Option<std::process::Command> = None;
+    loop {
+        let _ = std::fs::remove_file(&handoff);
+        let current = next_cmd.as_mut().unwrap_or(&mut *cmd);
+        current.env(REPLACE_HANDOFF_ENV, &handoff);
+        let status = spawn_without_new_console_window(current)?.wait()?;
+        if status.code() == Some(REPLACE_HANDOFF_EXIT_CODE)
+            && let Ok(raw) = std::fs::read(&handoff)
+            && let Ok(next) = serde_json::from_slice::<ReplacementCommand>(&raw)
+        {
+            next_cmd = Some(next.to_command());
+            continue;
+        }
+        let _ = std::fs::remove_file(&handoff);
+        return Ok(status);
+    }
+}
+
+#[cfg(windows)]
+fn spawn_background_replacement_process(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    spawn_detached_without_console_window(cmd)
+}
+
+/// Replace the current foreground process with a new command (exec on Unix).
 ///
-/// Returns an error only if the operation fails. On success (Unix exec),
-/// this function never returns.
+/// On Unix, this calls `exec()` which replaces the process image in place and
+/// never returns on success.
+/// On Windows, there is no in-place `exec()`, so exiting immediately after
+/// spawning a console-sharing child causes PowerShell / `cmd.exe` to resume
+/// and compete with the replacement TUI for the same console stdin/stdout.
+/// Instead, we spawn the replacement sharing the console, ignore console
+/// Ctrl+C/Ctrl+Break in the waiting wrapper so the child owns them, wait for
+/// the replacement to exit, and exit with the child's exit code.
+///
+/// For detached background daemons (whose successor waits on `--wait-for-pid`
+/// for the predecessor to exit), use [`replace_background_process`] instead.
+///
+/// Returns an error only if the operation fails. On success, this function
+/// never returns.
 pub fn replace_process(cmd: &mut std::process::Command) -> std::io::Error {
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        crate::logging::error(&format!(
-            "replace_process failed: {} ({})",
-            err,
-            crate::util::process_fd_diagnostic_snapshot()
-        ));
-        err
+        exec_replace_unix(cmd)
     }
     #[cfg(windows)]
     {
-        match spawn_replacement_process(cmd) {
+        match run_foreground_replacement_process(cmd) {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(e) => e,
+        }
+    }
+}
+
+/// Replace a background daemon process with a new command (exec on Unix).
+///
+/// On Unix, this calls `exec()` which never returns on success.
+/// On Windows, this spawns the replacement detached with a hidden console
+/// (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) and exits immediately so
+/// the replacement daemon's `--wait-for-pid` handoff unblocks without
+/// deadlocking or attaching to an interactive user console.
+///
+/// Returns an error only if the operation fails. On success, this function
+/// never returns.
+pub fn replace_background_process(cmd: &mut std::process::Command) -> std::io::Error {
+    #[cfg(unix)]
+    {
+        exec_replace_unix(cmd)
+    }
+    #[cfg(windows)]
+    {
+        match spawn_background_replacement_process(cmd) {
             Ok(_child) => std::process::exit(0),
             Err(e) => e,
         }
@@ -1116,3 +1310,25 @@ pub fn resolve_windows_stdio_launch_in_dirs(
 #[cfg(test)]
 #[path = "platform_tests.rs"]
 mod platform_tests;
+
+#[cfg(test)]
+mod replacement_handoff_tests {
+    use super::ReplacementCommand;
+
+    /// The command a replacement hands back to the wrapper survives the round
+    /// trip: program, args, env changes (including removals) and cwd.
+    #[test]
+    fn replacement_command_round_trips_through_the_handoff_file() {
+        let mut cmd = std::process::Command::new("/opt/rayu/rayu");
+        cmd.args(["--resume", "session_abc", "--no-update"])
+            .env("RAYU_RESUMING", "1")
+            .env_remove("RAYU_DEBUG")
+            .current_dir("/tmp");
+        let described = ReplacementCommand::from_command(&cmd);
+        let json = serde_json::to_vec(&described).unwrap();
+        let parsed: ReplacementCommand = serde_json::from_slice(&json).unwrap();
+        assert_eq!(parsed, described);
+        let rebuilt = parsed.to_command();
+        assert_eq!(ReplacementCommand::from_command(&rebuilt), described);
+    }
+}

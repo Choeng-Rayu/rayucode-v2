@@ -86,6 +86,11 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
 }
 
 /// Write `<version_dir>/.sha256` atomically with `0o600` permissions on Unix.
+///
+/// When `binary_path` is a portable release wrapper script with a sibling
+/// native payload in the same `version_dir` (e.g. `rayu-linux-x86_64.bin`),
+/// both the wrapper and payload digests are recorded so CLI installs and
+/// Desktop/VS Code installs produce identical verification manifests.
 pub fn write_version_sha256_manifest(version_dir: &Path, binary_path: &Path) -> Result<String> {
     use std::io::Write as _;
     let digest = sha256_file_hex(binary_path)?;
@@ -93,6 +98,7 @@ pub fn write_version_sha256_manifest(version_dir: &Path, binary_path: &Path) -> 
         .file_name()
         .and_then(|n| n.to_str())
         .context("binary path has invalid filename")?;
+    let companion = resolved_companion_payload_in_dir(version_dir, binary_path)?;
     let manifest_path = version_dir.join(MANAGED_SHA256_FILENAME);
     let mut tmp = tempfile::NamedTempFile::new_in(version_dir)
         .with_context(|| format!("create temp .sha256 in {}", version_dir.display()))?;
@@ -102,11 +108,41 @@ pub fn write_version_sha256_manifest(version_dir: &Path, binary_path: &Path) -> 
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
     }
     writeln!(tmp, "{digest}  {file_name}")?;
+    if let Some((payload_name, payload_digest)) = companion {
+        writeln!(tmp, "{payload_digest}  {payload_name}")?;
+    }
     tmp.as_file().sync_all()?;
     tmp.persist(&manifest_path)
         .map_err(|e| e.error)
         .with_context(|| format!("persist {}", manifest_path.display()))?;
     Ok(digest)
+}
+
+fn resolved_companion_payload_in_dir(
+    version_dir: &Path,
+    binary_path: &Path,
+) -> Result<Option<(String, String)>> {
+    let canonical_dir =
+        std::fs::canonicalize(version_dir).unwrap_or_else(|_| version_dir.to_path_buf());
+    let canonical_binary =
+        std::fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+    let resolved_payload = crate::resolve_binary_payload(&canonical_binary);
+    if resolved_payload == canonical_binary {
+        return Ok(None);
+    }
+    let meta = match std::fs::symlink_metadata(&resolved_payload) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => meta,
+        _ => return Ok(None),
+    };
+    let _ = meta;
+    if resolved_payload.parent() != Some(canonical_dir.as_path()) {
+        return Ok(None);
+    }
+    let Some(payload_name) = resolved_payload.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let payload_digest = sha256_file_hex(&resolved_payload)?;
+    Ok(Some((payload_name.to_string(), payload_digest)))
 }
 
 fn verify_owner_and_non_writable(path: &Path, meta: &std::fs::Metadata, label: &str) -> Result<()> {
@@ -196,8 +232,12 @@ fn read_expected_sha256(
         let record_path = parsed
             .get("binaryPath")
             .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .and_then(|p| p.canonicalize().ok());
+            .and_then(|p| {
+                let Ok(canonical) = std::fs::canonicalize(p) else {
+                    return None;
+                };
+                Some(canonical)
+            });
         let record_sha = parsed
             .get("sha256")
             .and_then(|v| v.as_str())
@@ -401,6 +441,142 @@ pub fn verify_managed_upgrade_candidate_in(
     })
 }
 
+/// Remove inherited per-process runtime release identity env vars before
+/// probing or exec'ing a replacement `rayu` binary.
+pub fn strip_runtime_identity_env(command: &mut std::process::Command) {
+    for key in [
+        "RAYU_RUNTIME_RELEASE_SEMVER",
+        "RAYU_RUNTIME_RELEASE_GIT_HASH",
+        "RAYU_RUNTIME_RELEASE_GIT_DATE",
+        "RAYU_RUNTIME_RELEASE_GIT_TAG",
+        "RAYU_READY_FD",
+    ] {
+        command.env_remove(key);
+    }
+}
+
+/// Configure standard runtime environment for an upgraded `rayu serve` or
+/// `rayu api-bridge` process launched from a verified managed binary:
+/// - Strips stale runtime-release identity variables
+/// - Sets `RAYU_DEFERRED_AUTH_BOOTSTRAP=1` so a shared daemon/bridge reload
+///   never fails the CLI-only auth gate when Desktop or VS Code remain signed in
+/// - On Linux, prepends the candidate's version directory to `LD_LIBRARY_PATH`
+///   when companion `.so` libraries live beside a directly-exec'd `.bin` payload
+pub fn apply_verified_candidate_runtime_env(
+    command: &mut std::process::Command,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    verified: &VerifiedUpgradeCandidate,
+) {
+    strip_runtime_identity_env(command);
+    command.env("RAYU_DEFERRED_AUTH_BOOTSTRAP", "1");
+    #[cfg(target_os = "linux")]
+    if let Some(version_dir) = verified.path.parent()
+        && dir_contains_companion_shared_libs(version_dir)
+    {
+        let mut paths = vec![version_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+            paths.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            command.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dir_contains_companion_shared_libs(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name.starts_with("lib") && (name.ends_with(".so") || name.contains(".so."))
+    })
+}
+
+/// Discover the highest strictly-newer SEC-1 verified binary inside the shared
+/// managed store (`<builds_dir>/versions/<semver>/`). Returns `None` if no
+/// verified candidate is strictly newer than `current_semver`.
+pub fn discover_newer_managed_upgrade_candidate(
+    current_semver: &str,
+) -> Option<VerifiedUpgradeCandidate> {
+    let Ok(builds_root) = crate::builds_dir() else {
+        return None;
+    };
+    discover_newer_managed_upgrade_candidate_in(&builds_root, current_semver)
+}
+
+/// Testable core of [`discover_newer_managed_upgrade_candidate`] anchored at
+/// `builds_root`.
+pub fn discover_newer_managed_upgrade_candidate_in(
+    builds_root: &Path,
+    current_semver: &str,
+) -> Option<VerifiedUpgradeCandidate> {
+    let Ok(current) = parse_strict_semver(current_semver) else {
+        return None;
+    };
+    let versions_dir = builds_root.join("versions");
+    let Ok(entries) = std::fs::read_dir(&versions_dir) else {
+        return None;
+    };
+
+    let mut version_dirs: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !is_valid_version_dir_name(&name) {
+            continue;
+        }
+        let Ok(parsed) = parse_strict_semver(&name) else {
+            continue;
+        };
+        if parsed > current {
+            version_dirs.push((parsed, entry.path()));
+        }
+    }
+    version_dirs.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+
+    let canonical_name = crate::binary_name();
+    for (_, version_dir) in version_dirs {
+        let primary = version_dir.join(canonical_name);
+        let mut candidate_paths = Vec::new();
+        if primary.exists() {
+            let resolved = crate::resolve_binary_payload(&primary);
+            if resolved != primary {
+                candidate_paths.push(resolved);
+            }
+            candidate_paths.push(primary);
+        }
+        if let Ok(files) = std::fs::read_dir(&version_dir) {
+            for file in files.flatten() {
+                let path = file.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_allowed_binary_filename(name) && !candidate_paths.contains(&path) {
+                    candidate_paths.push(path);
+                }
+            }
+        }
+        for candidate in candidate_paths {
+            if let Ok(verified) = verify_managed_upgrade_candidate_in(builds_root, &candidate) {
+                return Some(verified);
+            }
+        }
+    }
+    None
+}
+
 /// Re-verify file identity and SHA-256 digest right before `exec()` / spawn (`SEC-1` TOCTOU guard).
 pub fn reverify_managed_upgrade_candidate(verified: &VerifiedUpgradeCandidate) -> Result<()> {
     let meta = std::fs::symlink_metadata(&verified.path)
@@ -536,5 +712,98 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777)).unwrap();
         let err = verify_managed_upgrade_candidate_in(&builds, &bin).unwrap_err();
         assert!(err.to_string().contains("writable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_version_sha256_manifest_includes_wrapper_payload_companion() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let builds = dir.path().join("builds");
+        let ver_dir = builds.join("versions").join("3.0.110");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        std::fs::set_permissions(&builds, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            builds.join("versions"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ver_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let wrapper = ver_dir.join("rayu");
+        let payload = ver_dir.join("rayu-linux-x86_64.bin");
+        std::fs::write(
+            &wrapper,
+            b"#!/bin/sh\nexec \"$(dirname \"$0\")/rayu-linux-x86_64.bin\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::write(&payload, fixture_payload()).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_version_sha256_manifest(&ver_dir, &wrapper).unwrap();
+
+        let manifest = std::fs::read_to_string(ver_dir.join(MANAGED_SHA256_FILENAME)).unwrap();
+        assert!(
+            manifest.contains("rayu-linux-x86_64.bin"),
+            "manifest should include sibling payload digest: {manifest}"
+        );
+        let verified = verify_managed_upgrade_candidate_in(&builds, &payload).unwrap();
+        assert_eq!(verified.version, "3.0.110");
+    }
+
+    #[test]
+    fn discover_newer_managed_upgrade_candidate_picks_highest_strictly_newer_verified() {
+        let (_dir, builds, _older) = make_valid_store("3.0.90");
+        let newer_dir = builds.join("versions").join("3.0.105");
+        std::fs::create_dir_all(&newer_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&newer_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let newer_bin = newer_dir.join(crate::binary_name());
+        std::fs::write(&newer_bin, fixture_payload()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&newer_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write_version_sha256_manifest(&newer_dir, &newer_bin).unwrap();
+
+        // Unverified even-newer directory must be ignored rather than breaking discovery.
+        let unverified_dir = builds.join("versions").join("3.0.120");
+        std::fs::create_dir_all(&unverified_dir).unwrap();
+        std::fs::write(unverified_dir.join(crate::binary_name()), fixture_payload()).unwrap();
+
+        let found = discover_newer_managed_upgrade_candidate_in(&builds, "3.0.90")
+            .expect("should discover 3.0.105");
+        assert_eq!(found.version, "3.0.105");
+        assert!(discover_newer_managed_upgrade_candidate_in(&builds, "3.0.105").is_none());
+        assert!(discover_newer_managed_upgrade_candidate_in(&builds, "3.0.106").is_none());
+    }
+
+    #[test]
+    fn apply_verified_candidate_runtime_env_sets_deferred_auth_and_clears_identity() {
+        let (_dir, builds, bin) = make_valid_store("3.0.111");
+        let verified = verify_managed_upgrade_candidate_in(&builds, &bin).unwrap();
+        let mut cmd = std::process::Command::new(&verified.path);
+        cmd.env("RAYU_RUNTIME_RELEASE_SEMVER", "3.0.100")
+            .env("RAYU_READY_FD", "9");
+        apply_verified_candidate_runtime_env(&mut cmd, &verified);
+
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|val| val.to_os_string())))
+            .collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("RAYU_DEFERRED_AUTH_BOOTSTRAP")),
+            Some(&Some(std::ffi::OsString::from("1")))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("RAYU_RUNTIME_RELEASE_SEMVER")),
+            Some(&None)
+        );
+        assert_eq!(envs.get(std::ffi::OsStr::new("RAYU_READY_FD")), Some(&None));
     }
 }

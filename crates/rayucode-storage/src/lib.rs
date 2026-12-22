@@ -82,8 +82,9 @@ static SECRET_HARDEN_STATE: LazyLock<Mutex<SecretHardenState>> =
 mod active_pids;
 pub use active_pids::{
     SessionCounts, SessionPresence, StreamingGuard, active_pids_dir, active_products_dir,
-    active_session_ids, find_active_session_id_by_pid, internal_pids_dir, live_product_sessions,
-    mark_streaming, product_socket_for, product_sockets_dir, prune_active_pids_owned_by,
+    active_session_ids, clear_session_active_products_owned_by, find_active_session_id_by_pid,
+    internal_pids_dir, live_product_sessions, mark_streaming, product_socket_for,
+    product_sockets_dir, prune_active_pids_owned_by, prune_dead_active_products,
     register_active_pid, register_product_socket, register_session_active_products,
     session_active_products, session_counts, session_is_internal, session_owned_by_other_daemon,
     session_owned_by_other_product, session_owner_product, session_presence, set_session_internal,
@@ -745,7 +746,7 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
 /// destination open, making the atomic rename fail with a sharing or lock
 /// violation even though the destination is replaceable. Retry transient
 /// errors while keeping the previous file visible to concurrent readers.
-pub(crate) fn rename_replace_with_retry(tmp: &Path, target: &Path) -> std::io::Result<()> {
+pub fn rename_replace_with_retry(tmp: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         const ATTEMPTS: u32 = 6;

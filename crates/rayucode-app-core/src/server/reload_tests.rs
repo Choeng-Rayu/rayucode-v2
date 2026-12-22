@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
-#[cfg(windows)]
 #[test]
 fn windows_reload_handoff_passes_wait_pid_and_marker_identity() {
     use super::configure_windows_reload_handoff;
@@ -696,4 +695,24 @@ async fn graceful_shutdown_sessions_times_out_on_partial_checkpoint() {
         "running",
         "the laggard session may remain running without blocking reload past the deadline"
     );
+}
+
+#[test]
+fn prepare_server_exec_sets_deferred_auth_and_clears_ready_fd() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("rayu.sock");
+    let mut cmd = std::process::Command::new("rayu");
+    cmd.env("RAYU_READY_FD", "7");
+    super::prepare_server_exec(&mut cmd, &sock);
+
+    let envs: HashMap<_, _> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(|val| val.to_os_string())))
+        .collect();
+    assert_eq!(
+        envs.get(std::ffi::OsStr::new("RAYU_DEFERRED_AUTH_BOOTSTRAP")),
+        Some(&Some(std::ffi::OsString::from("1"))),
+        "shared daemon reload must never abort on CLI-only auth gate"
+    );
+    assert_eq!(envs.get(std::ffi::OsStr::new("RAYU_READY_FD")), Some(&None));
 }

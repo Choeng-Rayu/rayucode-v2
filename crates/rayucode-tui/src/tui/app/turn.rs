@@ -280,6 +280,8 @@ impl App {
                                         status_spinner_renderer.draw_full(self, terminal)?;
                                         super::run_shell::reset_status_spinner_interval(&mut status_spinner_interval, self);
                                     }
+                                } else if self.handle_mouse_hover(mouse.column, mouse.row) {
+                                    status_spinner_renderer.draw_full(self, terminal)?;
                                 }
                             }
                             Some(Ok(Event::Resize(_, _))) => {
@@ -602,6 +604,8 @@ impl App {
                                     if !scroll_only {
                                         status_spinner_renderer.draw_full(self, terminal)?;
                                     }
+                                } else if self.handle_mouse_hover(mouse.column, mouse.row) {
+                                    status_spinner_renderer.draw_full(self, terminal)?;
                                 }
                             }
                             Some(Ok(Event::Resize(_, _))) => {
@@ -1749,6 +1753,8 @@ impl App {
                                         if !scroll_only {
                                             status_spinner_renderer.draw_full(self, terminal)?;
                                         }
+                                    } else if self.handle_mouse_hover(mouse.column, mouse.row) {
+                                        status_spinner_renderer.draw_full(self, terminal)?;
                                     }
                                 }
                                 Some(Ok(Event::Resize(_, _))) => {

@@ -104,6 +104,8 @@ fn main() -> Result<()> {
 
 fn run_main() -> Result<()> {
     configure_system_allocator();
+    // Windows replacement handoff: read and remove before anything spawns.
+    rayucode::platform::take_replace_handoff_env();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // SessionStart hooks should be effectively invisible to Claude Code and

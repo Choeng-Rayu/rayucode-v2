@@ -518,3 +518,136 @@ async fn telegram_runtime_subcommands_select_session_qr_and_local_disconnect() {
     assert_eq!(final_status["configured"], false);
     assert_eq!(final_status["linked"], false);
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn telegram_status_decouples_expired_from_bridge_running_and_sync_adopts_hosted_link() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET /telegram/link") {
+                    r#"{"linked":true,"chatId":424242,"botUsername":"rayu_clawbot"}"#
+                } else if first.starts_with("GET /telegram/bot") {
+                    r#"{"configured":true,"username":"rayu_clawbot"}"#
+                } else {
+                    r#"{"message":"not found"}"#
+                };
+                let status = if first.starts_with("GET /telegram/") {
+                    200
+                } else {
+                    404
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let _lock = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().unwrap();
+    let old_home = std::env::var_os("RAYU_HOME");
+    let old_auth = std::env::var_os("RAYU_AUTH_CONFIG_DIR");
+    let old_api = std::env::var_os("RAYU_API_URL");
+    crate::env::set_var("RAYU_HOME", temp.path());
+    crate::env::set_var("RAYU_AUTH_CONFIG_DIR", temp.path());
+    crate::env::set_var("RAYU_API_URL", format!("http://{addr}"));
+    crate::server::telegram_bridge::mark_bridge_spawned();
+    struct Restore {
+        home: Option<std::ffi::OsString>,
+        auth: Option<std::ffi::OsString>,
+        api: Option<std::ffi::OsString>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::server::telegram_bridge::clear_bridge_spawned();
+            for (k, v) in [
+                ("RAYU_HOME", &self.home),
+                ("RAYU_AUTH_CONFIG_DIR", &self.auth),
+                ("RAYU_API_URL", &self.api),
+            ] {
+                match v {
+                    Some(val) => crate::env::set_var(k, val),
+                    None => crate::env::remove_var(k),
+                }
+            }
+        }
+    }
+    let _restore = Restore {
+        home: old_home,
+        auth: old_auth,
+        api: old_api,
+    };
+
+    // 1. Expired BotFather pairing must still report bridge_running=true (not false).
+    let mut expired_bot = crate::telegram_remote::Link::new(
+        "fixture_bot".into(),
+        rayucode_base::telegram::remote::Mode::BotFather {
+            token: "123456:abcdefghijklmnopqrstuvwxyz".into(),
+            bot_id: 123456,
+        },
+    );
+    expired_bot.pending_until = Some(1);
+    assert!(crate::telegram_remote::replace(None, Some(&expired_bot)).unwrap());
+    let (exp_status, _) = telegram(
+        &["status".into()],
+        None,
+        rayucode_core::product::Product::Cli,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exp_status["expired"], true);
+    assert_eq!(exp_status["bridge_running"], true);
+    assert!(
+        exp_status["bridge_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("expired"))
+    );
+    assert!(crate::telegram_remote::replace(Some(expired_bot.generation), None).unwrap());
+
+    // 2. Signed-in hosted user with no local file: `telegram sync` adopts backend link.
+    let session = crate::rayu::RayuSession {
+        access_token: "tok-sync".into(),
+        refresh_token: "ref-sync".into(),
+        expires_at: chrono::Utc::now().timestamp_millis() + 3_600_000,
+        user: crate::rayu::RayuSessionUser {
+            id: 77,
+            email: Some("sync@example.invalid".into()),
+            display_name: None,
+            avatar_url: None,
+            role: "user".into(),
+        },
+    };
+    crate::rayu::write_session_for(rayucode_core::product::Product::Cli, &session).unwrap();
+
+    let (synced, _) = telegram(&["sync".into()], None, rayucode_core::product::Product::Cli)
+        .await
+        .unwrap();
+    assert_eq!(synced["linked"], true);
+    assert_eq!(synced["changed"], true);
+    assert_eq!(synced["owner_chat_id"], 424242);
+    assert_eq!(synced["username"], "rayu_clawbot");
+
+    // 3. `telegram link_hosted` adopts already-linked account cleanly without error.
+    let (linked_again, _) = telegram(
+        &["link_hosted".into()],
+        None,
+        rayucode_core::product::Product::Cli,
+    )
+    .await
+    .unwrap();
+    assert_eq!(linked_again["linked"], true);
+    assert_eq!(linked_again["already_linked"], true);
+    assert_eq!(linked_again["owner_chat_id"], 424242);
+}

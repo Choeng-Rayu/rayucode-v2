@@ -9,7 +9,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
-import { NdjsonDecoder } from "../dist/index.js";
+import { NdjsonDecoder, transportEndpoint } from "../dist/index.js";
 
 export interface MockOptions {
   capabilities?: string[];
@@ -56,7 +56,9 @@ export async function startMockHarness(options: MockOptions = {}): Promise<MockS
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  await new Promise<void>((resolve) =>
+    server.listen(transportEndpoint(socketPath), resolve),
+  );
 
   return {
     socketPath,

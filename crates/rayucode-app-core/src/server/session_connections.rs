@@ -96,6 +96,10 @@ pub(super) async fn sync_session_active_products_marker(
     let products = active_products_for_session(session_id, connections, members).await;
     if !products.is_empty() {
         crate::storage::register_session_active_products(session_id, std::process::id(), &products);
+    } else {
+        // The last interactive client detached: drop our marker instead of
+        // leaving it behind for every session ever attached.
+        crate::storage::clear_session_active_products_owned_by(session_id, std::process::id());
     }
 }
 

@@ -402,6 +402,29 @@ fn fuzzy_match_positions(pattern: &str, text: &str) -> Vec<usize> {
 
 /// Compact, borderless model choices for the command-suggestion surface.
 /// Uses the existing picker state so filtering, routes and hotkeys are unchanged.
+/// Which models the inline model palette shows for `available_rows`:
+/// `(first filtered index, number of model rows)`. Model rows come first in
+/// [`model_suggestion_lines`], one per row, so this also maps a clicked row
+/// back to a model.
+pub(super) fn model_suggestion_window(
+    picker: &crate::tui::InlineInteractiveState,
+    available_rows: usize,
+) -> Option<(usize, usize)> {
+    if available_rows == 0 || picker.filtered.is_empty() {
+        return None;
+    }
+    let selected = picker.selected.min(picker.filtered.len() - 1);
+    let selected_entry = &picker.entries[picker.filtered[selected]];
+    let notice = selected_route_notice_text(picker, selected_entry);
+    let hint_rows = usize::from(available_rows > 1);
+    let notice_rows = usize::from(notice.is_some() && available_rows > hint_rows + 1);
+    let visible = crate::tui::app::COMMAND_SUGGESTION_VISIBLE_LIMIT
+        .min(available_rows - hint_rows - notice_rows)
+        .min(picker.filtered.len());
+    let start = selected.saturating_sub(visible.saturating_sub(1));
+    Some((start, visible))
+}
+
 pub(super) fn model_suggestion_lines(
     picker: &crate::tui::InlineInteractiveState,
     available_rows: usize,
@@ -424,10 +447,9 @@ pub(super) fn model_suggestion_lines(
     let hint = model_picker_top_hint(picker);
     let hint_rows = usize::from(available_rows > 1);
     let notice_rows = usize::from(notice.is_some() && available_rows > hint_rows + 1);
-    let visible = crate::tui::app::COMMAND_SUGGESTION_VISIBLE_LIMIT
-        .min(available_rows - hint_rows - notice_rows)
-        .min(picker.filtered.len());
-    let start = selected.saturating_sub(visible - 1);
+    let Some((start, visible)) = model_suggestion_window(picker, available_rows) else {
+        return Vec::new();
+    };
     // Measure the visible rows, not the whole catalog: offscreen long names
     // should not push the provider and method out of the suggestion surface.
     let mut model_width = 0;

@@ -1474,6 +1474,12 @@ impl SessionPicker {
                 self.delete_search_word_back();
                 self.search_edit_pending = true;
             }
+            // Widen or narrow the scope without losing the query: every plain
+            // character is search text here, so `s` cannot be used, and Esc /
+            // an empty Enter clear the query.
+            KeyCode::Tab => self.cycle_filter_mode(),
+            KeyCode::BackTab => self.cycle_filter_mode_backwards(),
+            KeyCode::Char('a') if ctrl => self.toggle_all_sessions_scope(),
             KeyCode::Char(c) => {
                 if ctrl && c == 'c' {
                     return Ok(OverlayAction::Close);
@@ -2495,7 +2501,7 @@ impl SessionPicker {
         let mouse_capture = perf_policy.enable_mouse_capture;
         super::enable_bracketed_paste()?;
         if mouse_capture {
-            crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+            super::enable_mouse_capture()?;
         }
 
         let mut no_sessions_found = false;
@@ -2591,7 +2597,7 @@ impl SessionPicker {
 
         let _ = super::disable_bracketed_paste();
         if mouse_capture {
-            let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
+            let _ = super::disable_mouse_capture();
         }
         if keyboard_enhanced {
             super::disable_keyboard_enhancement();

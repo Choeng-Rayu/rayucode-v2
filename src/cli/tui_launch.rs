@@ -145,6 +145,9 @@ pub async fn run_tui_client(
     mut update_sim: bool,
 ) -> Result<()> {
     let native_ssh = std::env::var_os("RAYU_SSH_REMOTE").is_some();
+    // This client renders a session the shared daemon owns; a closed window or
+    // client panic must not relabel it as crashed (see terminal.rs).
+    super::terminal::mark_session_owned_by_daemon();
     if !native_ssh {
         spawn_session_signal_watchers();
     }
@@ -268,7 +271,9 @@ pub async fn run_tui_client(
         // A cloud handoff execs a fresh client that does not adopt the inherited
         // terminal (no RAYU_RESUMING) and prints SSH progress first. Restore fully
         // so it starts on a clean screen instead of drawing over the stale frame.
-        tui_runtime.finish_for_run_result(&run_result, false);
+        // Keep the fallback restore guard alive until `execute_requested_action`
+        // replaces the process so a failed exec still restores the terminal.
+        let _exec_restore_guard = tui_runtime.finish_for_run_result(&run_result, false);
 
         if run_result.logout_reauth {
             clear_current_session();

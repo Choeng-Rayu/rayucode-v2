@@ -280,6 +280,79 @@ impl App {
         true
     }
 
+    /// Mouse moved (no button): track the link under the pointer so it can be
+    /// drawn underlined and the terminal can show a hand pointer. Returns true
+    /// when the hovered link changed and the frame needs a redraw.
+    pub(super) fn handle_mouse_hover(&mut self, column: u16, row: u16) -> bool {
+        // Palettes: the row under the pointer becomes the highlighted one, as
+        // with a web menu. Both palettes keep the selection at the bottom of a
+        // scrolled window, so only follow the pointer when doing so keeps the
+        // same rows on screen; otherwise the list would scroll under it.
+        let follows_pointer = |index: usize, (start, rows): (usize, usize)| {
+            index.saturating_sub(rows.saturating_sub(1)) == start
+        };
+        if let Some(index) = super::super::ui::model_picker_index_at(column, row) {
+            let Some(window) = super::super::ui::model_picker_window() else {
+                return false;
+            };
+            if let Some(picker) = self.inline_interactive_state.as_mut()
+                && picker.selected != index
+                && follows_pointer(index, window)
+            {
+                picker.selected = index;
+                return true;
+            }
+            return false;
+        }
+        if let Some(index) = super::super::ui::command_suggestion_index_at(column, row) {
+            let Some(window) = super::super::ui::command_suggestions_window() else {
+                return false;
+            };
+            if self.command_suggestion_selected != index && follows_pointer(index, window) {
+                self.command_suggestion_selected = index;
+                return true;
+            }
+            return false;
+        }
+        // Still inside the link already underlined: nothing to recompute.
+        if let Some((hover_row, start, end, _)) = &self.hovered_link
+            && *hover_row == row
+            && (*start..=*end).contains(&column)
+        {
+            return false;
+        }
+        let target = if self.has_bottom_panel_dialog() || self.presentation_modal_blocked() {
+            None
+        } else {
+            super::super::ui::link_target_from_screen_with_state(column, row, self)
+        };
+        let hovered = target.map(|target| {
+            // Extend over the row while the same link continues, so the whole
+            // visible link (not just one cell) is underlined.
+            let same = |x: u16| {
+                super::super::ui::link_target_from_screen_with_state(x, row, self).as_deref()
+                    == Some(target.as_str())
+            };
+            let mut start = column;
+            while start > 0 && same(start - 1) {
+                start -= 1;
+            }
+            let mut end = column;
+            while end < u16::MAX && same(end + 1) {
+                end += 1;
+            }
+            (row, start, end, target)
+        });
+        let changed = match (&self.hovered_link, &hovered) {
+            (Some(old), Some(new)) => old.0 != new.0 || old.1 != new.1 || old.3 != new.3,
+            (None, None) => false,
+            _ => true,
+        };
+        rayucode_tui_style::set_link_pointer(hovered.is_some());
+        self.hovered_link = hovered;
+        changed
+    }
+
     pub(super) fn try_open_link_at(&mut self, column: u16, row: u16) -> bool {
         if let Some(index) = super::super::ui::oauth_login_link_message_from_screen(column, row)
             && let Some(message) = self.display_messages.get(index)
@@ -314,11 +387,44 @@ impl App {
             return true;
         }
 
+        // Web links leave the app, so ask first: the first click names the
+        // destination, a second click on the same link within a few seconds
+        // opens it. Local files (handled above) open in the side panel directly.
+        if !self.confirm_web_link_open(&target) {
+            return true;
+        }
+
         match super::helpers::open_path_or_url_detached(&target) {
             Ok(()) => self.set_status_notice(format!("Opened link: {}", target)),
             Err(e) => self.set_status_notice(format!("Failed to open link: {}", e)),
         }
         true
+    }
+
+    /// True when `target` may be opened now. A web link needs two clicks on the
+    /// same link within `LINK_CONFIRM_WINDOW`; the first one only asks.
+    pub(super) fn confirm_web_link_open(&mut self, target: &str) -> bool {
+        const LINK_CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
+        let lower = target.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return true;
+        }
+        let now = Instant::now();
+        let confirmed = self
+            .pending_link_open
+            .as_ref()
+            .is_some_and(|(pending, at)| {
+                pending == target && now.saturating_duration_since(*at) <= LINK_CONFIRM_WINDOW
+            });
+        if confirmed {
+            self.pending_link_open = None;
+            return true;
+        }
+        self.pending_link_open = Some((target.to_string(), now));
+        self.set_status_notice(format!(
+            "↗ Open {target} in your browser? Click it again to open"
+        ));
+        false
     }
 
     #[cfg(test)]
@@ -1493,6 +1599,73 @@ impl App {
         if !question_active && crate::tui::TuiState::theme_picker_selected(self).is_some() {
             finish_mouse_event!(false, "theme_picker");
         }
+        // `/model` palette: click a model to switch to it (same as Enter on
+        // it); the wheel moves the selection.
+        if !question_active
+            && let Some(index) = super::super::ui::model_picker_index_at(mouse.column, mouse.row)
+        {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let preview = self.inline_interactive_state.as_mut().map(|picker| {
+                        picker.selected = index.min(picker.filtered.len().saturating_sub(1));
+                        picker.preview
+                    });
+                    match preview {
+                        Some(true) => {
+                            let _ = self.handle_inline_interactive_preview_key(
+                                &KeyCode::Enter,
+                                KeyModifiers::NONE,
+                            );
+                        }
+                        Some(false) => {
+                            let _ = self
+                                .handle_inline_interactive_key(KeyCode::Enter, KeyModifiers::NONE);
+                        }
+                        None => {}
+                    }
+                    finish_mouse_event!(false, "model_picker_click");
+                }
+                MouseEventKind::ScrollUp => {
+                    if let Some(picker) = self.inline_interactive_state.as_mut() {
+                        picker.selected = picker.selected.saturating_sub(1);
+                    }
+                    finish_mouse_event!(false, "model_picker_scroll");
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(picker) = self.inline_interactive_state.as_mut() {
+                        let max = picker.filtered.len().saturating_sub(1);
+                        picker.selected = (picker.selected + 1).min(max);
+                    }
+                    finish_mouse_event!(false, "model_picker_scroll");
+                }
+                _ => finish_mouse_event!(false, "model_picker_other"),
+            }
+        }
+        // `/` command and `@` mention palette: click a row to pick it (same as
+        // moving to it and pressing Enter); the wheel moves the selection.
+        if !question_active
+            && let Some(index) =
+                super::super::ui::command_suggestion_index_at(mouse.column, mouse.row)
+        {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.command_suggestion_selected = index;
+                    self.accept_selected_command_suggestion();
+                    finish_mouse_event!(false, "command_suggestion_click");
+                }
+                MouseEventKind::ScrollUp => {
+                    self.move_command_suggestion_selection(-1);
+                    finish_mouse_event!(false, "command_suggestion_scroll");
+                }
+                MouseEventKind::ScrollDown => {
+                    self.move_command_suggestion_selection(1);
+                    finish_mouse_event!(false, "command_suggestion_scroll");
+                }
+                // Swallow the matching release/drag so it does not start a
+                // transcript copy-selection under the palette.
+                _ => finish_mouse_event!(false, "command_suggestion_other"),
+            }
+        }
         if self.auto_scroll_paused
             && (question_active || !self.presentation_modal_blocked())
             && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
@@ -1590,6 +1763,7 @@ impl App {
             && !on_diagram_border;
         if clicked_main_chat {
             self.set_diff_pane_focus(false);
+            self.clear_footer_activity_focus();
         }
 
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
@@ -1639,6 +1813,7 @@ impl App {
             None
         };
         if let Some(cursor_pos) = clicked_input_cursor {
+            self.clear_footer_activity_focus();
             self.cursor_pos = cursor_pos.min(self.input.len());
             self.reset_tab_completion();
         }
@@ -1863,14 +2038,23 @@ impl App {
         }
     }
 
+    /// A user scroll supersedes a pending resize anchor, but if a frame has
+    /// already been laid out against the new geometry, adopt the resolved
+    /// position first so the scroll continues from where the reader sees the
+    /// transcript.
+    fn supersede_pending_resize_anchor(&mut self) {
+        self.reconcile_resize_anchor();
+        self.pending_resize_anchor = None;
+    }
+
     /// Scroll the chat transcript up by `amount` lines.
     ///
     /// Returns `true` if the stored scroll position actually changed. Callers
     /// (e.g. the mouse-wheel queue) rely on this to avoid accumulating
     /// "phantom" scroll once the viewport is already pinned to the top.
     pub(super) fn scroll_up(&mut self, amount: usize) -> bool {
-        // A user scroll supersedes a pending resize anchor.
-        self.pending_resize_anchor = None;
+        self.clear_footer_activity_focus();
+        self.supersede_pending_resize_anchor();
         // Leaving the collapsed terminal-clear screen: drop the trailing Ctrl+L
         // spacer so scrolling up reveals the transcript immediately instead of
         // first having to travel back through a viewport of blank rows.
@@ -1948,8 +2132,7 @@ impl App {
     /// `false`, so the mouse-wheel queue does not accumulate phantom scroll
     /// that would later have to be undone before scrolling up moves the view.
     pub(super) fn scroll_down(&mut self, amount: usize) -> bool {
-        // A user scroll supersedes a pending resize anchor.
-        self.pending_resize_anchor = None;
+        self.supersede_pending_resize_anchor();
         // Mirror `scroll_up`: while an older-history prepend is still settling,
         // the renderer is anchored to distance-from-bottom, so move the anchor
         // toward the bottom instead of a stale `scroll_offset`.

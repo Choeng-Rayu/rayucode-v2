@@ -1068,6 +1068,11 @@ pub struct App {
     // A reload recovery continuation was queued. It must run as its own turn
     // so user follow-ups queued before the reload still wait for that turn to end.
     reload_recovery_dispatch_pending: bool,
+    // The next turn end belongs to an automatic reload-recovery continuation.
+    // Auto-poke must not chain todo follow-ups onto it: one unrequested
+    // recovery turn could otherwise grow into minutes of model turns the user
+    // never asked for. Cleared at that turn end.
+    suppress_auto_poke_after_reload_recovery: bool,
     // Current status
     status: ProcessingStatus,
     // Subagent status (shown during Task tool execution)
@@ -1120,6 +1125,9 @@ pub struct App {
     /// Last incomplete state and its bounded automatic continuation budget.
     last_auto_poke_fingerprint: Option<String>,
     auto_poke_attempts: u8,
+    /// Automatic follow-ups sent since the user's last message; capped by
+    /// `AUTO_POKE_MAX_PER_USER_INPUT`.
+    auto_pokes_since_user_input: u16,
     /// Set when the current turn ended with a provider guardrail/refusal stop
     /// (ServerEvent::ProviderGuardrail). Consumed by the Done handler to
     /// update `consecutive_guardrail_stops`.
@@ -1228,6 +1236,25 @@ pub struct App {
     pasted_contents: Vec<String>,
     // Pending pasted images (media_type, base64_data) attached to next message
     pending_images: Vec<(String, String)>,
+    /// Images attached to messages waiting in `queued_messages`. The queue is
+    /// always sent as one combined turn, so they travel with that turn.
+    /// Previously queueing dropped them and the model got "[image 1]" text only.
+    queued_message_images: Vec<(String, String)>,
+    /// Link under the mouse pointer: (row, first column, last column, target).
+    /// Drawn underlined, with a hand pointer where the terminal supports it.
+    hovered_link: Option<(u16, u16, u16, String)>,
+    /// A web link clicked once, waiting for the confirming second click.
+    pending_link_open: Option<(String, Instant)>,
+    /// Queued messages are held after a turn failed for good, so they do not
+    /// run into the same error out of order. Cleared by the user's next
+    /// message (or an accepted fallback).
+    queue_paused_after_error: bool,
+    /// Agent armed for stopping from the agent panel, awaiting the second Alt+X.
+    swarm_panel_stop_armed: Option<(String, Instant)>,
+    /// Last queue-dispatch failure shown to the user, to avoid repeating it on
+    /// every retry; and the current retry backoff.
+    last_queue_send_error: Option<String>,
+    queue_send_backoff: Duration,
     question_dialog: Option<question::QuestionDialog>,
     permission_dialog: Option<permission_dialog::PermissionDialog>,
     pub(super) permission_mode: crate::protocol::PermissionMode,
@@ -1584,6 +1611,12 @@ pub struct App {
     pinned_todos_expanded: bool,
     /// Running and terminal background tasks shown beneath the pinned todo band.
     background_task_rows: Vec<crate::tui::BackgroundTaskRow>,
+    /// When each background task row started and (once finished) ended, for
+    /// the dashboard's elapsed column. Kept beside the rows so the row type
+    /// stays a plain presentation struct.
+    background_task_times: std::collections::HashMap<String, (Instant, Option<Instant>)>,
+    /// Last time running rows were checked against their status files.
+    background_liveness_checked_at: Option<Instant>,
     /// Asynchronous, bounded queries of justrust's public live-status API.
     justrust_status: crate::tui::justrust_status::Poller,
     last_side_panel_refresh: Option<Instant>,

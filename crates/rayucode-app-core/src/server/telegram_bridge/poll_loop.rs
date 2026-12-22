@@ -10,10 +10,46 @@ pub(in crate::server) async fn run(
     let _guard = BridgeTaskGuard;
     mark_bridge_spawned();
     crate::logging::info("Telegram remote bridge started");
+    let mut wake_rx = subscribe_bridge_wake();
     let mut last_skip_reason: Option<&'static str> = None;
+    let mut last_auto_reconcile: Option<tokio::time::Instant> = None;
+    let mut last_reconcile_wake_seq: u64 = u64::MAX;
     loop {
+        let wake_seq = *wake_rx.borrow_and_update();
         let outcome = async {
-            let Some(link) = telegram_remote::load()? else {
+            let mut link = telegram_remote::load()?;
+            let should_probe_backend = match link.as_ref() {
+                // No local link: adopt the account's hosted link, unless the
+                // user disconnected this host on purpose (local_only).
+                None => !telegram_remote::local_auto_link_disabled(),
+                Some(existing) => {
+                    matches!(existing.mode, Mode::Hosted { .. })
+                        && existing.owner.is_none()
+                        && existing.expired()
+                }
+            };
+            if should_probe_backend
+                && (wake_seq != last_reconcile_wake_seq
+                    || last_auto_reconcile
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(60)))
+                && telegram_remote::select_hosted_session_for(None).is_some()
+            {
+                last_auto_reconcile = Some(tokio::time::Instant::now());
+                last_reconcile_wake_seq = wake_seq;
+                let reconciled = telegram_remote::reconcile_hosted_link(None).await?;
+                if reconciled.changed {
+                    set_last_error(None);
+                    link = reconciled.link;
+                } else if let Some(err) = reconciled.error {
+                    if link.is_some() {
+                        set_last_error(Some(err.clone()));
+                    }
+                    crate::logging::debug(&format!(
+                        "Telegram background hosted link check skipped: {err}"
+                    ));
+                }
+            }
+            let Some(link) = link else {
                 BRIDGE_POLLING_ACTIVE.store(false, Ordering::Relaxed);
                 set_last_error(None);
                 last_skip_reason = None;
@@ -72,9 +108,11 @@ pub(in crate::server) async fn run(
             set_last_error(Some(msg.clone()));
             crate::logging::warn(&format!("Telegram remote: {msg}"));
         }
-        tokio::select! {
-            _ = tokio::time::sleep(INBOUND_WAIT) => {}
-            _ = BRIDGE_WAKE.notified() => {}
+        if *wake_rx.borrow() == wake_seq {
+            tokio::select! {
+                _ = tokio::time::sleep(INBOUND_WAIT) => {}
+                _ = wake_rx.changed() => {}
+            }
         }
     }
 }
@@ -96,7 +134,9 @@ pub(super) async fn poll(
     send: mpsc::Sender<Batch>,
 ) -> Result<()> {
     let mut backoff = 1;
+    let mut wake_rx = subscribe_bridge_wake();
     loop {
+        let wake_seq = *wake_rx.borrow_and_update();
         cursor = cursor.for_poll(&transport.mode, chrono::Utc::now().timestamp());
         match transport.updates(cursor.after, 18).await {
             Ok((linked, mut updates)) => {
@@ -135,9 +175,11 @@ pub(super) async fn poll(
                 let msg = format!("Telegram polling paused: {error}");
                 set_last_error(Some(msg.clone()));
                 crate::logging::warn(&msg);
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(wait.clamp(1, 300))) => {}
-                    _ = BRIDGE_WAKE.notified() => {}
+                if *wake_rx.borrow() == wake_seq {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(wait.clamp(1, 300))) => {}
+                        _ = wake_rx.changed() => {}
+                    }
                 }
                 backoff = (backoff * 2).min(30);
             }
@@ -151,7 +193,8 @@ pub(in crate::server) fn keeps_daemon_alive() -> bool {
 }
 
 pub(in crate::server) fn enabled(socket: &Path) -> bool {
-    crate::server::socket::is_shared_socket(socket)
+    (crate::server::socket::is_shared_socket(socket)
+        || crate::server::socket::is_profile_shared_socket(socket))
         && crate::server::lifecycle::temporary_server_policy_from_env().is_none()
 }
 

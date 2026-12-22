@@ -17,6 +17,13 @@ pub fn default_socket_path() -> PathBuf {
     crate::storage::runtime_dir().join("rayu.sock")
 }
 
+/// The profile-wide shared daemon socket (`base_runtime_dir/rayu.sock`),
+/// ignoring both `--socket`/`RAYU_SOCKET` and product-specific subdirectories
+/// (`RAYU_PRODUCT=desktop|vscode`).
+pub fn shared_socket_path() -> PathBuf {
+    crate::storage::shared_runtime_dir_path().join("rayu.sock")
+}
+
 /// Resolve a socket path to a comparable identity: absolute, with its parent
 /// directory's symlinks collapsed.
 ///
@@ -60,14 +67,22 @@ pub fn is_shared_socket(path: &std::path::Path) -> bool {
     resolved_socket_identity(path) == resolved_socket_identity(&default_socket_path())
 }
 
+/// True when `path` is the profile-wide shared daemon socket (used by shared
+/// multi-product v1.21+ daemons even when launched with `RAYU_PRODUCT=desktop`
+/// or `RAYU_PRODUCT=vscode`).
+pub fn is_profile_shared_socket(path: &std::path::Path) -> bool {
+    resolved_socket_identity(path) == resolved_socket_identity(&shared_socket_path())
+}
+
 /// True when `--socket`/`RAYU_SOCKET` points somewhere other than the shared
-/// daemon socket for this runtime dir.
+/// daemon socket for this runtime dir (or the profile-wide shared daemon socket).
 ///
 /// A custom socket means "this process wants its own server", which is what
 /// lets an isolated server be started for it without disturbing the shared
 /// daemon (issue #1748).
 pub fn socket_path_is_custom() -> bool {
-    !is_shared_socket(&socket_path())
+    let path = socket_path();
+    !is_shared_socket(&path) && !is_profile_shared_socket(&path)
 }
 
 /// Derive the debug socket path for a given main socket path.
@@ -239,6 +254,9 @@ pub async fn has_live_listener(path: &std::path::Path) -> bool {
 pub(super) fn daemon_lock_path_for(socket: &std::path::Path) -> PathBuf {
     if is_shared_socket(socket) {
         return crate::storage::runtime_dir().join("rayu-daemon.lock");
+    }
+    if is_profile_shared_socket(socket) {
+        return crate::storage::shared_runtime_dir_path().join("rayu-daemon.lock");
     }
 
     // Derive the lock from the resolved identity, not the spelling: two

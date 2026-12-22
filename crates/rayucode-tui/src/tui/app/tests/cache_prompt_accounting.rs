@@ -418,3 +418,45 @@ fn cache_report_exposes_actual_expiry_notification_policy() {
         "{stats}"
     );
 }
+
+/// The gateway's first usage snapshot (message_start) reports the whole prompt
+/// as `input` with no cache split; a later snapshot of the same call splits it
+/// into a small uncached `input` plus `cache_read`. The later one must replace
+/// what was booked, not add to it: otherwise the session shows the full prompt
+/// as uncached input on every call (the "231k input" report) and over-prices it.
+#[test]
+fn cache_accounting_later_snapshot_replaces_first_unsplit_input() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    let mut app = cache_accounting_openai_app();
+    app.handle_server_event(
+        crate::protocol::ServerEvent::TokenUsage {
+            effective_budget: None,
+            input: 23_835,
+            output: 1,
+            cache_read_input: None,
+            cache_creation_input: None,
+        },
+        &mut remote,
+    );
+    let cost_after_first = app.cost.total_cost;
+    app.handle_server_event(
+        crate::protocol::ServerEvent::TokenUsage {
+            effective_budget: None,
+            input: 1_221,
+            output: 1,
+            cache_read_input: Some(23_424),
+            cache_creation_input: None,
+        },
+        &mut remote,
+    );
+    assert_eq!(app.token_accounting.total_input_tokens, 1_221);
+    assert_eq!(app.token_accounting.total_output_tokens, 1);
+    assert!(
+        app.cost.total_cost < cost_after_first,
+        "moving prompt tokens to cache reads must lower the call's cost: {} -> {}",
+        cost_after_first,
+        app.cost.total_cost
+    );
+}

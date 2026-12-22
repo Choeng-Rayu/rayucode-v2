@@ -43,6 +43,11 @@ pub async fn is_running() -> bool {
     crate::server::is_server_ready(&socket).await || crate::server::has_live_listener(&socket).await
 }
 
+/// Returns true when a default shared-server spawner has been registered.
+pub fn default_server_spawner_registered() -> bool {
+    DEFAULT_SERVER_SPAWNER.get().is_some()
+}
+
 /// Spawn a replacement shared server using the registered default spawner.
 ///
 /// Returns an error if no spawner has been registered (e.g. in a context that

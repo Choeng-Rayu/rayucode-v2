@@ -22,18 +22,20 @@ fn recent_history_negotiation_preserves_local_verified_prefix() {
     );
 }
 
+async fn read_request(reader: &mut BufReader<Stream>) -> Request {
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
 #[tokio::test]
 async fn recent_history_page_request_explicitly_selects_normal_transcript() {
     let mut remote = RemoteConnection::dummy();
     let id = remote.get_compacted_history(192, true).await.unwrap();
-    let peer = remote._dummy_peer.as_ref().unwrap();
-    peer.readable().await.unwrap();
-    let mut bytes = [0; 256];
-    let count = peer.try_read(&mut bytes).unwrap();
-    assert!(
-        matches!(serde_json::from_slice::<Request>(&bytes[..count]).unwrap(),
-        Request::GetCompactedHistory { id: actual, visible_messages: 192, recent_history: true } if actual == id)
-    );
+    let peer = remote.take_dummy_peer().unwrap();
+    let mut reader = BufReader::new(peer);
+    assert!(matches!(read_request(&mut reader).await,
+        Request::GetCompactedHistory { id: actual, visible_messages: 192, recent_history: true } if actual == id));
 }
 
 #[tokio::test]
@@ -46,19 +48,17 @@ async fn slow_usage_hydration_does_not_block_subscribe_or_async_runtime() {
         false
     });
     started_rx.await.unwrap();
-    let remote = RemoteConnection::dummy();
-    let peer = remote._dummy_peer.as_ref().unwrap();
+    let mut remote = RemoteConnection::dummy();
+    let peer = remote.take_dummy_peer().unwrap();
+    let mut reader = BufReader::new(peer);
     let start = Instant::now();
     let result = tokio::time::timeout(Duration::from_millis(250), async {
         remote
             .send_request(Request::GetHistory { id: 9 })
             .await
             .unwrap();
-        let mut bytes = [0; 256];
-        peer.readable().await.unwrap();
-        let count = peer.try_read(&mut bytes).unwrap();
         assert!(matches!(
-            serde_json::from_slice::<Request>(&bytes[..count]).unwrap(),
+            read_request(&mut reader).await,
             Request::GetHistory { id: 9 }
         ));
     })

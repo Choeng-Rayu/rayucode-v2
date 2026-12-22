@@ -276,6 +276,26 @@ impl BackgroundTaskManager {
             return status;
         }
 
+        // The owner died (crash, kill, window close in local mode) without
+        // running its drop guards, but the command's process group may still
+        // be running: a dev server holding its port. Marking it Failed hid it
+        // as an unstoppable orphan. Adopt it as a detached task instead: it
+        // stays listed as running, `bg cancel` / the dashboard can stop it,
+        // and it is finalized automatically once it exits.
+        #[cfg(unix)]
+        if let Some(pgid) = self.read_process_group(&status.task_id)
+            && process_group_alive(pgid)
+        {
+            status.detached = true;
+            status.pid = Some(pgid);
+            self.write_status_file(status_path, &status).await;
+            crate::logging::info(&format!(
+                "Background task {} outlived its owner; adopted its process group {pgid} as detached",
+                status.task_id
+            ));
+            return status;
+        }
+
         let completed_at = Utc::now();
         let duration_secs = Self::status_duration_secs(&status.started_at, completed_at);
         let error =
@@ -1429,6 +1449,50 @@ impl BackgroundTaskManager {
 
     /// Cancel a running task, allowing detached processes a configurable grace period
     /// between TERM and KILL on Unix.
+    /// Remember the process group of a task's command (its leader's pid), so
+    /// stop can signal the whole group gracefully and a task that outlives a
+    /// crashed owner can be adopted instead of orphaned. Stored beside the
+    /// task's output as `<task_id>.pgid`; removed with the task's other files.
+    pub fn record_process_group(&self, output_path: &std::path::Path, pgid: u32) {
+        let _ = std::fs::write(output_path.with_extension("pgid"), pgid.to_string());
+    }
+
+    /// Remember what a task runs (`<task_id>.cmd`), so starting the same
+    /// command again in the same place can be flagged.
+    pub fn record_task_command(&self, output_path: &std::path::Path, signature: &str) {
+        let _ = std::fs::write(output_path.with_extension("cmd"), signature);
+    }
+
+    /// A task of `session_id` still running in this process whose recorded
+    /// command signature equals `signature`.
+    pub async fn running_task_with_command(
+        &self,
+        session_id: &str,
+        signature: &str,
+    ) -> Option<String> {
+        let candidates: Vec<String> = self
+            .tasks
+            .read()
+            .await
+            .values()
+            .filter(|task| task.session_id == session_id)
+            .map(|task| task.task_id.clone())
+            .collect();
+        candidates.into_iter().find(|task_id| {
+            std::fs::read_to_string(self.output_path_for(task_id).with_extension("cmd"))
+                .is_ok_and(|recorded| recorded == signature)
+        })
+    }
+
+    fn read_process_group(&self, task_id: &str) -> Option<u32> {
+        std::fs::read_to_string(self.output_path_for(task_id).with_extension("pgid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|pgid| *pgid != 0)
+    }
+
     pub async fn cancel_with_grace(
         &self,
         task_id: &str,
@@ -1438,6 +1502,21 @@ impl BackgroundTaskManager {
         // needs both locks before it can exit.
         let task = self.tasks.write().await.remove(task_id);
         if let Some(mut task) = task {
+            // Ask the command's process group to stop first (dev servers,
+            // `docker compose up`, `supabase start` clean up on SIGTERM), and
+            // only then abort, whose drop guards SIGKILL whatever is left.
+            // Aborting straight away sent SIGKILL with no chance to clean up,
+            // leaving containers running and ports held.
+            #[cfg(unix)]
+            if let Some(pgid) = self.read_process_group(&task.task_id)
+                && process_group_alive(pgid)
+            {
+                let _ = crate::platform::signal_detached_process_group(pgid, libc::SIGTERM);
+                let deadline = std::time::Instant::now() + _graceful_timeout;
+                while process_group_alive(pgid) && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
             task.handle.abort();
             let _ = (&mut task.handle).await;
 
@@ -1556,8 +1635,17 @@ impl BackgroundTaskManager {
                 #[cfg(unix)]
                 {
                     let _ = crate::platform::signal_detached_process_group(pid, libc::SIGTERM);
-                    tokio::time::sleep(_graceful_timeout).await;
-                    if crate::platform::is_process_running(pid) {
+                    // Wait for the whole process group, not just its leader.
+                    // The leader is the shell wrapper, which exits on SIGTERM
+                    // at once; on Linux a zombie leader reads as not running,
+                    // so a dev server child that traps SIGTERM or shuts down
+                    // slowly (node under `npm run dev`) was never SIGKILLed
+                    // and kept the port while the task showed as cancelled.
+                    let deadline = std::time::Instant::now() + _graceful_timeout;
+                    while process_group_alive(pid) && std::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if process_group_alive(pid) {
                         let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
                     }
                 }
@@ -1638,6 +1726,27 @@ impl BackgroundTaskManager {
         };
         let mut finalized = 0;
 
+        // Give every command's process group one shared chance to exit cleanly
+        // (dev servers, `docker compose up`) before the abort below SIGKILLs
+        // them, bounded so a reload never stalls on a stubborn task.
+        #[cfg(unix)]
+        {
+            let groups: Vec<u32> = tasks
+                .iter()
+                .filter_map(|task| self.read_process_group(&task.task_id))
+                .filter(|pgid| process_group_alive(*pgid))
+                .collect();
+            for pgid in &groups {
+                let _ = crate::platform::signal_detached_process_group(*pgid, libc::SIGTERM);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while groups.iter().any(|pgid| process_group_alive(*pgid))
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
         for task in tasks {
             task.handle.abort();
             // Wait (bounded) for the aborted future to actually drop, so
@@ -1693,6 +1802,29 @@ impl BackgroundTaskManager {
             );
             self.write_status_file(&task.status_path, &final_status)
                 .await;
+            // Announce it, as a normal completion would: the task's row stops
+            // showing "running" and an agent that asked to be notified learns
+            // its server is gone (it used to find out only by polling).
+            let output_path = self.output_path_for(&final_status.task_id);
+            let output = fs::read_to_string(&output_path).await.unwrap_or_default();
+            let output_preview = if output.len() > 500 {
+                format!("{}...", crate::util::truncate_str(&output, 500))
+            } else {
+                output
+            };
+            Bus::global().publish(BusEvent::BackgroundTaskCompleted(BackgroundTaskCompleted {
+                task_id: final_status.task_id.clone(),
+                tool_name: final_status.tool_name.clone(),
+                display_name: final_status.display_name.clone(),
+                session_id: final_status.session_id.clone(),
+                status: BackgroundTaskStatus::Failed,
+                exit_code: None,
+                output_preview,
+                output_file: output_path,
+                duration_secs: final_status.duration_secs.unwrap_or_default(),
+                notify: final_status.notify,
+                wake: final_status.wake,
+            }));
             finalized += 1;
         }
 
@@ -1839,3 +1971,52 @@ mod tests;
 
 #[path = "background/cleanup.rs"]
 mod cleanup;
+
+/// True while any process in the group led by `pgid` still exists.
+#[cfg(unix)]
+fn process_group_alive(pgid: u32) -> bool {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: kill with signal 0 only checks for existence/permission.
+    unsafe { libc::kill(-(pgid as i32), 0) == 0 }
+}
+
+#[cfg(all(test, unix))]
+mod process_group_tests {
+    use super::process_group_alive;
+    use std::os::unix::process::CommandExt;
+
+    /// The group check sees a child that ignores SIGTERM even after the group
+    /// leader (the shell) is gone, which is what decides the SIGKILL.
+    #[test]
+    fn group_stays_alive_while_a_term_ignoring_child_runs() {
+        let mut leader = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("(trap '' TERM; sleep 30) & sleep 0.2; exit 0")
+            .process_group(0)
+            .spawn()
+            .expect("spawn group");
+        let pgid = leader.id();
+        leader.wait().expect("leader exits");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            process_group_alive(pgid),
+            "the TERM-ignoring child keeps the group alive"
+        );
+        // SAFETY: signalling our own test process group.
+        unsafe {
+            libc::kill(-(pgid as i32), libc::SIGTERM);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(process_group_alive(pgid), "SIGTERM alone does not stop it");
+        unsafe {
+            libc::kill(-(pgid as i32), libc::SIGKILL);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while process_group_alive(pgid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!process_group_alive(pgid), "SIGKILL to the group ends it");
+    }
+}

@@ -48,7 +48,7 @@ fn buffer_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
 }
 
 fn fact_test_state(input: String, scheduled: bool) -> TestState {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/test".to_string());
+    let home = crate::tui::session_facts::home_directory().unwrap_or_else(std::env::temp_dir);
     let ambient_info = scheduled.then(|| info_widget::AmbientWidgetData {
         show_widget: false,
         status: crate::ambient::AmbientStatus::Idle,
@@ -77,7 +77,7 @@ fn fact_test_state(input: String, scheduled: bool) -> TestState {
         input,
         provider_name: Some("openai".to_string()),
         provider_model: Some("gpt-5.6-sol".to_string()),
-        working_dir: Some(format!("{home}/rayucode")),
+        working_dir: Some(home.join("rayucode").to_string_lossy().into_owned()),
         info_widget_data,
         suppress_info_widgets: true,
         display_messages: vec![DisplayMessage::assistant("last transcript line")],
@@ -673,4 +673,74 @@ fn overscroll_activity_footer_badge_preserves_attention_and_never_wraps() {
     let wide = overscroll_line_row(&state, 140);
     assert!(wide.contains("↩ Alt+B"), "expected return pill: {wide:?}");
     assert!(wide.contains("⚠1"), "expected attention badge: {wide:?}");
+}
+
+#[test]
+fn overscroll_activity_footer_badge_highlights_when_keyboard_focused() {
+    let mut state = overscroll_line_state();
+    state.project_activity_summary = crate::protocol::ProjectActivitySummary {
+        active_agents: 0,
+        total_agents: 3,
+        running_bg_tasks: 0,
+        active_watchers: 0,
+        active_runners: 0,
+        attention_count: 1,
+        primary_attention: Some(crate::protocol::AgentAttention {
+            kind: crate::protocol::AgentAttentionKind::Failed,
+            summary: "worker exited 1".to_string(),
+            request_id: None,
+            since_epoch_ms: None,
+        }),
+        active_runtime_note: None,
+    };
+
+    let render_row = |s: &TestState, width: u16| -> (String, usize) {
+        let _lock = viewport_snapshot_test_lock();
+        let backend = TestBackend::new(width, 1);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| input_ui::draw_overscroll_status(frame, s, frame.area(), false))
+            .expect("overscroll frame");
+        let buf = terminal.backend().buffer();
+        let mut rendered = String::new();
+        let mut x = 0u16;
+        let mut highlighted_cells = 0usize;
+        let expected_bg = rayucode_tui_style::theme::selection_bg_color();
+        while x < width {
+            let cell = &buf[(x, 0)];
+            if cell.bg == expected_bg {
+                highlighted_cells += 1;
+            }
+            let sym = cell.symbol();
+            let cw = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+            rendered.push_str(sym);
+            x = x.saturating_add(cw);
+        }
+        (rendered, highlighted_cells)
+    };
+
+    let (unfocused, unfocused_bg) = render_row(&state, 140);
+    assert!(unfocused.contains("🐝 3 idle"), "unfocused={unfocused:?}");
+    assert!(unfocused.contains("⚠1 fail"), "unfocused={unfocused:?}");
+    assert!(unfocused.contains("Alt+N"), "unfocused={unfocused:?}");
+    assert_eq!(unfocused_bg, 0, "unfocused footer should not highlight");
+
+    state.footer_activity_focused = true;
+    let (focused, highlighted_cells) = render_row(&state, 140);
+    assert!(
+        focused.contains("▸ 🐝 3 idle"),
+        "focused footer must show selection chevron: {focused:?}"
+    );
+    assert!(
+        focused.contains("⚠1 fail"),
+        "focused footer must keep failure indicator: {focused:?}"
+    );
+    assert!(
+        focused.contains("Enter"),
+        "focused footer must show Enter action hint: {focused:?}"
+    );
+    assert!(
+        highlighted_cells >= 10,
+        "focused footer badge must paint selection_bg_color across the badge"
+    );
 }

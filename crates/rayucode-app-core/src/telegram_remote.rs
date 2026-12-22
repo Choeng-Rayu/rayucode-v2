@@ -2,6 +2,7 @@
 
 mod approvals;
 pub(crate) mod media;
+mod reconcile;
 pub mod uninstall;
 
 use std::fs::{File, OpenOptions};
@@ -14,6 +15,10 @@ use serde::{Deserialize, Serialize};
 pub(crate) use approvals::{
     authorize_tool, interact, interaction_definitions, is_remote, is_ticket, remote_tool_allowed,
     scope, take_ticket, ticket,
+};
+pub use reconcile::{
+    DEFAULT_HOSTED_BOT_USERNAME, HostedPairingOutcome, ReconcileOutcome,
+    hosted_pairing_outcome_for, reconcile_hosted_link,
 };
 
 pub(crate) const DAEMON_CAPABILITY: &str = "telegram_remote";
@@ -57,27 +62,40 @@ pub async fn ensure_daemon() -> Result<()> {
     .await
     .is_ok_and(|res| res.is_ok());
     if !reachable {
-        let exe = std::env::current_exe().context("Could not determine Rayu executable path")?;
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("serve");
-        cmd.stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(unix)]
-        {
-            let mut child = crate::server::spawn_server_notify(&mut cmd).await?;
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        #[cfg(not(unix))]
-        {
-            let _child = crate::platform::spawn_without_new_console_window(&mut cmd)?;
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-            while tokio::time::Instant::now() < deadline {
-                if crate::server::Client::connect().await.is_ok() {
-                    break;
+        if crate::server_spawn::default_server_spawner_registered() {
+            crate::server_spawn::spawn_default_server().await?;
+        } else {
+            let exe =
+                std::env::current_exe().context("Could not determine Rayu executable path")?;
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--no-update").arg("serve");
+            cmd.env("RAYU_DEFERRED_AUTH_BOOTSTRAP", "1");
+            cmd.env_remove(rayucode_core::product::RAYU_PRODUCT_ENV);
+            cmd.env_remove("RAYU_CLIENT_SELFDEV");
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(unix)]
+            {
+                let mut child = crate::server::spawn_server_notify(&mut cmd).await?;
+                std::thread::spawn(move || {
+                    if let Err(err) = child.wait() {
+                        crate::logging::debug(&format!(
+                            "Background Rayu daemon wait failed: {err}"
+                        ));
+                    }
+                });
+            }
+            #[cfg(not(unix))]
+            {
+                let _child = crate::platform::spawn_detached_without_console_window(&mut cmd)?;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                while tokio::time::Instant::now() < deadline {
+                    if crate::server::Client::connect().await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
     }
@@ -86,7 +104,10 @@ pub async fn ensure_daemon() -> Result<()> {
 
 pub struct DaemonPairingResult {
     pub generation: uuid::Uuid,
-    pub url: String,
+    pub username: String,
+    pub linked: bool,
+    pub owner_chat_id: Option<i64>,
+    pub url: Option<String>,
 }
 
 /// Run a `telegram <subcommand>` GlobalRuntimeCommand against the shared daemon
@@ -103,6 +124,17 @@ pub async fn daemon_command(args: Vec<String>) -> Result<(serde_json::Value, Str
 
 pub async fn daemon_status() -> Result<serde_json::Value> {
     let (data, _) = daemon_command(vec!["status".into()]).await?;
+    Ok(data)
+}
+
+pub async fn daemon_sync() -> Result<serde_json::Value> {
+    let (data, _) = daemon_command(vec!["sync".into()]).await?;
+    Ok(data)
+}
+
+pub async fn daemon_select_session(session_id: &str) -> Result<serde_json::Value> {
+    let (data, _) =
+        daemon_command(vec!["select_session".into(), session_id.trim().to_owned()]).await?;
     Ok(data)
 }
 
@@ -155,12 +187,27 @@ fn parse_daemon_pairing_result(data: &serde_json::Value) -> Result<DaemonPairing
         .context("Missing generation in Telegram pairing response")?;
     let generation = uuid::Uuid::parse_str(generation_raw)
         .context("Invalid generation UUID in Telegram pairing response")?;
+    let username = data["username"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_HOSTED_BOT_USERNAME)
+        .to_owned();
+    let linked = data["linked"].as_bool().unwrap_or(false);
+    let owner_chat_id = data["owner_chat_id"].as_i64();
     let url = data["pairing_url"]
         .as_str()
         .filter(|u| !u.is_empty())
-        .context("Missing pairing URL in Telegram pairing response")?
-        .to_owned();
-    Ok(DaemonPairingResult { generation, url })
+        .map(ToOwned::to_owned);
+    if !linked && url.is_none() {
+        bail!("Missing pairing URL in Telegram pairing response");
+    }
+    Ok(DaemonPairingResult {
+        generation,
+        username,
+        linked,
+        owner_chat_id,
+        url,
+    })
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -262,7 +309,7 @@ impl Link {
                 .is_some_and(|until| until < chrono::Utc::now().timestamp())
     }
 
-    pub(crate) fn active_account(&self) -> bool {
+    pub fn active_account(&self) -> bool {
         match &self.mode {
             Mode::Hosted {
                 account,
@@ -292,6 +339,28 @@ impl Link {
 
 fn path() -> Result<PathBuf> {
     Ok(crate::storage::rayu_dir()?.join("telegram-remote.json"))
+}
+
+/// Marker written by `telegram disconnect local_only`: the user chose to stop
+/// Telegram control of *this* host while the account stays linked elsewhere.
+fn local_opt_out_path() -> Result<PathBuf> {
+    Ok(crate::storage::rayu_dir()?.join("telegram-remote.local-off"))
+}
+
+/// True after `disconnect local_only` on this host, until the user links or
+/// syncs again here. Automatic paths (the background bridge loop and
+/// `telegram status`) must not re-adopt the account's hosted link while this
+/// is set: without it the host reconnected itself within ~60 s of a local
+/// disconnect and accepted Telegram commands again.
+pub fn local_auto_link_disabled() -> bool {
+    local_opt_out_path().is_ok_and(|path| path.exists())
+}
+
+/// An explicit `telegram sync` / `link_*` on this host ends the local opt-out.
+pub fn clear_local_auto_link_opt_out() {
+    if let Ok(path) = local_opt_out_path() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub fn settings_path() -> Result<PathBuf> {
@@ -379,6 +448,40 @@ pub fn replace(expected: Option<uuid::Uuid>, link: Option<&Link>) -> Result<bool
         std::fs::remove_file(&path)?;
     }
     Ok(true)
+}
+
+/// Atomically transition a pending link (`owner == None`) of `generation` to
+/// `owner = Some(owner)` under the settings lock. Returns `Ok(Some(updated))`
+/// only to the single caller that performed the `None -> Some(owner)`
+/// transition, preventing duplicate welcome messages or concurrent overwrite races.
+pub(crate) fn complete_pending_owner(
+    generation: uuid::Uuid,
+    owner: i64,
+    bot_username: Option<&str>,
+) -> Result<Option<Link>> {
+    let path = path()?;
+    let parent = path
+        .parent()
+        .context("Missing Telegram settings directory")?;
+    crate::storage::ensure_dir(parent)?;
+    let lock = file_lock("telegram-remote.settings.lock")?;
+    lock.lock()?;
+    let Some(mut current) = load()? else {
+        return Ok(None);
+    };
+    if current.generation != generation || current.owner.is_some() {
+        return Ok(None);
+    }
+    current.owner = Some(owner);
+    if let Some(name) = bot_username
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    {
+        current.username = name.to_owned();
+    }
+    current.clear_pending_pairing();
+    crate::storage::write_json_secret(&path, &current)?;
+    Ok(Some(current))
 }
 
 pub(crate) fn file_lock(name: &str) -> Result<File> {
@@ -479,32 +582,33 @@ pub fn claim_setup() -> Result<File> {
     Ok(lock)
 }
 
+/// True while another setup, replacement, or disconnect holds
+/// `telegram-remote.setup.lock` (in this process or another Rayu process).
+pub(crate) fn is_setup_active() -> bool {
+    match file_lock("telegram-remote.setup.lock") {
+        Ok(lock) => matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        Err(error) => {
+            crate::logging::debug(&format!(
+                "Could not probe Telegram setup lock state: {error}"
+            ));
+            false
+        }
+    }
+}
+
 /// Pick a usable Rayu session for Hosted Telegram pairing, prioritizing the
 /// requesting product (e.g. Desktop or VS Code over the shared daemon's default
 /// CLI product) and skipping expired token-less sessions.
 pub(crate) fn select_hosted_session_for(
     preferred_product: Option<rayucode_core::product::Product>,
 ) -> Option<(rayucode_core::product::Product, crate::rayu::RayuSession)> {
-    let mut order = Vec::with_capacity(4);
-    for candidate in [
-        preferred_product,
-        Some(rayucode_core::product::Product::current()),
-        Some(rayucode_core::product::Product::Desktop),
-        Some(rayucode_core::product::Product::Vscode),
-        Some(rayucode_core::product::Product::Cli),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !order.contains(&candidate) {
-            order.push(candidate);
-        }
-    }
-    order.into_iter().find_map(|product| {
-        crate::rayu::has_usable_session_for(product)
-            .then(|| crate::rayu::read_session_for(product).map(|session| (product, session)))
-            .flatten()
-    })
+    crate::rayu::product_search_order(preferred_product)
+        .into_iter()
+        .find_map(|product| {
+            crate::rayu::has_usable_session_for(product)
+                .then(|| crate::rayu::read_session_for(product).map(|session| (product, session)))
+                .flatten()
+        })
 }
 
 pub async fn hosted_pairing(replace_existing: bool) -> Result<(Link, String)> {
@@ -524,40 +628,10 @@ pub async fn hosted_pairing_with_code_for(
     preferred_product: Option<rayucode_core::product::Product>,
     replace_existing: bool,
 ) -> Result<(Link, String, String)> {
-    let _setup = claim_setup()?;
-    let existing_local = load()?;
-    if existing_local.as_ref().is_some_and(|link| !link.expired()) && !replace_existing {
-        bail!("Run rayu telegram disconnect before pairing another bot.");
+    match hosted_pairing_outcome_for(preferred_product, replace_existing).await? {
+        HostedPairingOutcome::Pending { link, url, code } => Ok((link, url, code)),
+        HostedPairingOutcome::AlreadyLinked(link) => Ok((link, String::new(), String::new())),
     }
-    let (auth_product_enum, session) = select_hosted_session_for(preferred_product)
-        .context("Sign in locally with rayu login rayu before pairing the hosted bot.")?;
-    let account = session.user.id;
-    let auth_product = Some(auth_product_enum.as_str().to_string());
-    let transport = Transport::new(Mode::Hosted {
-        account,
-        auth_product,
-    })?;
-    if transport.link().await?.linked {
-        if !replace_existing {
-            bail!(
-                "This Rayu account already has a Telegram link. Run rayu telegram link --replace-existing to move it to this host."
-            );
-        }
-        transport.unlink().await?;
-    }
-    let pairing = transport.pair().await?;
-    let username = pairing
-        .bot_username
-        .context("The hosted Telegram bot is unavailable")?;
-    let mut link = Link::new(username, transport.mode);
-    let url = rayucode_base::telegram::remote::pairing_url(&link.username, &pairing.code)?;
-    link.pairing_url = Some(url.clone());
-    link.pairing_code = Some(pairing.code.clone());
-    let expected = existing_local.map(|current| current.generation);
-    if !replace(expected, Some(&link))? {
-        bail!("Another Telegram setup is active");
-    }
-    Ok((link, url, pairing.code))
 }
 
 /// Validate a BotFather token against Telegram's `getMe` and `getWebhookInfo`,
@@ -639,6 +713,8 @@ pub fn disconnect_local(link: &Link) -> Result<()> {
     if !replace(Some(link.generation), None)? {
         bail!("Telegram settings changed. Check rayu telegram status.");
     }
+    // Remember the choice so automatic reconciliation does not undo it.
+    std::fs::write(local_opt_out_path()?, b"disconnected locally\n")?;
     Ok(())
 }
 
@@ -740,6 +816,36 @@ mod tests {
         assert_eq!(reset.after, 0);
         assert_eq!(reset.generation, cursor.generation);
         assert_eq!(cursor.for_poll(&hosted, new_poll).after, 800_000);
+    }
+
+    /// `disconnect local_only` must stick: the host may not re-adopt the
+    /// account's hosted link automatically until the user syncs or links
+    /// again on this host.
+    #[test]
+    fn local_disconnect_blocks_automatic_relink_until_explicit_sync() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let mut link = Link::new(
+            "test_bot".into(),
+            Mode::BotFather {
+                token: "123:abc".into(),
+                bot_id: 123,
+            },
+        );
+        link.owner = Some(999);
+        assert!(replace(None, Some(&link)).unwrap());
+        let stored = load().unwrap().expect("linked");
+        assert!(!local_auto_link_disabled());
+
+        disconnect_local(&stored).unwrap();
+        assert!(load().unwrap().is_none());
+        assert!(local_auto_link_disabled(), "the local opt-out is recorded");
+
+        clear_local_auto_link_opt_out();
+        assert!(!local_auto_link_disabled(), "an explicit sync/link ends it");
+        crate::env::remove_var("RAYU_HOME");
     }
 
     #[test]

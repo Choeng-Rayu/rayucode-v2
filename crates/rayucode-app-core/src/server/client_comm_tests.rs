@@ -1391,3 +1391,158 @@ async fn comm_message_cross_swarm_wake_downgrades_to_notify_by_default_and_honor
     crate::config::invalidate_config_cache();
     crate::server::swarm_labels::reset_swarm_labels_for_test();
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn comm_message_from_unrelated_session_is_refused_when_policy_is_refuse() {
+    let _env_guard = crate::storage::lock_test_env();
+    let _labels_guard = crate::server::swarm_labels::SWARM_LABELS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::server::swarm_labels::reset_swarm_labels_for_test();
+
+    crate::env::remove_var("RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE");
+    crate::config::invalidate_config_cache();
+
+    let sender = test_agent().await;
+    let target = test_agent().await;
+    let sender_id = sender.lock().await.session_id().to_string();
+    let target_id = target.lock().await.session_id().to_string();
+    let target_queue = target.lock().await.soft_interrupt_queue();
+
+    let sessions = Arc::new(crate::server::session_manager::SessionManager::from_agents(
+        HashMap::from([
+            (sender_id.clone(), sender.clone()),
+            (target_id.clone(), target.clone()),
+        ]),
+    ));
+    let soft_interrupt_queues: SessionInterruptQueues = Arc::new(RwLock::new(HashMap::new()));
+    crate::server::register_session_interrupt_queue(
+        &soft_interrupt_queues,
+        &target_id,
+        target_queue.clone(),
+    )
+    .await;
+
+    let (sender_tx, _sender_rx) = mpsc::unbounded_channel();
+    let (target_tx, mut target_rx) = mpsc::unbounded_channel();
+    let (client_tx, mut client_rx) = mpsc::unbounded_channel();
+
+    let swarm_members = Arc::new(RwLock::new(HashMap::from([
+        (
+            sender_id.clone(),
+            SwarmMember {
+                session_id: sender_id.clone(),
+                event_tx: sender_tx,
+                event_txs: HashMap::new(),
+                working_dir: None,
+                swarm_id: Some("swarm-alpha".to_string()),
+                swarm_enabled: true,
+                status: "ready".to_string(),
+                detail: None,
+                friendly_name: Some("alpha".to_string()),
+                report_back_to_session_id: None,
+                latest_completion_report: None,
+                role: "coordinator".to_string(),
+                joined_at: Instant::now(),
+                last_status_change: Instant::now(),
+                is_headless: false,
+                output_tail: None,
+                todo_progress: None,
+                todo_items: Vec::new(),
+                runtime: crate::protocol::SwarmMemberRuntime::default(),
+                task_label: None,
+            },
+        ),
+        (
+            target_id.clone(),
+            SwarmMember {
+                session_id: target_id.clone(),
+                event_tx: target_tx,
+                event_txs: HashMap::new(),
+                working_dir: None,
+                swarm_id: Some("swarm-beta".to_string()),
+                swarm_enabled: true,
+                status: "running".to_string(),
+                detail: None,
+                friendly_name: Some("beta".to_string()),
+                report_back_to_session_id: None,
+                latest_completion_report: None,
+                role: "coordinator".to_string(),
+                joined_at: Instant::now(),
+                last_status_change: Instant::now(),
+                is_headless: false,
+                output_tail: None,
+                todo_progress: None,
+                todo_items: Vec::new(),
+                runtime: crate::protocol::SwarmMemberRuntime::default(),
+                task_label: None,
+            },
+        ),
+    ])));
+    let swarms_by_id = Arc::new(RwLock::new(HashMap::from([
+        (
+            "swarm-alpha".to_string(),
+            HashSet::from([sender_id.clone()]),
+        ),
+        ("swarm-beta".to_string(), HashSet::from([target_id.clone()])),
+    ])));
+    let channel_subscriptions = Arc::new(RwLock::new(HashMap::new()));
+    let event_history: Arc<RwLock<std::collections::VecDeque<SwarmEvent>>> =
+        Arc::new(RwLock::new(std::collections::VecDeque::new()));
+    let event_counter = Arc::new(AtomicU64::new(0));
+    let (swarm_event_tx, _) = broadcast::channel(16);
+    let client_connections = Arc::new(RwLock::new(HashMap::new()));
+
+    // Keep target busy so any wake/interrupt attempt lands in target_queue.
+    let _busy_guard = target.lock().await;
+
+    // `refuse`: a DM from an unrelated session is not delivered and the sender
+    // is told why.
+    let prev = std::env::var_os("RAYU_SWARM_INCOMING");
+    crate::env::set_var("RAYU_SWARM_INCOMING", "refuse");
+    crate::config::invalidate_config_cache();
+    handle_comm_message(
+        30,
+        sender_id.clone(),
+        "Please run deployment".to_string(),
+        Some(target_id.clone()),
+        None,
+        Some(CommDeliveryMode::Wake),
+        Some(true),
+        None,
+        Some("swarm-beta".to_string()),
+        false,
+        &client_tx,
+        &sessions,
+        &soft_interrupt_queues,
+        &swarm_members,
+        &swarms_by_id,
+        &channel_subscriptions,
+        &event_history,
+        &event_counter,
+        &swarm_event_tx,
+        &client_connections,
+    )
+    .await;
+    if let Some(prev) = prev {
+        crate::env::set_var("RAYU_SWARM_INCOMING", prev);
+    } else {
+        crate::env::remove_var("RAYU_SWARM_INCOMING");
+    }
+    crate::config::invalidate_config_cache();
+
+    match client_rx.recv().await {
+        Some(ServerEvent::Error {
+            id: 30, message, ..
+        }) => {
+            assert!(message.contains("does not accept messages"), "{message}");
+        }
+        other => panic!("expected a refusal error, got {other:?}"),
+    }
+    assert!(target_rx.try_recv().is_err(), "nothing reaches the target");
+    assert!(
+        target_queue.lock().unwrap().is_empty(),
+        "no soft interrupt is queued for the target"
+    );
+}

@@ -376,3 +376,127 @@ fn stale_incomplete_todo_poke_is_dropped_once_todos_are_done() {
         assert_eq!(open_case.len(), 1, "poke is kept while todos are open");
     });
 }
+
+/// Re-scoring todo confidence every turn is not progress: it must not reset
+/// the stall counter.
+#[test]
+fn auto_poke_chain_is_bounded_when_model_only_rewrites_todo_fields() {
+    with_temp_rayu_home(|| {
+        let mut app = create_test_app();
+        app.auto_poke_incomplete_todos = true;
+        app.auto_poke_default_on = true;
+        let mut pokes = 0;
+        for round in 0..40u32 {
+            crate::todo::save_todos(
+                &app.session.id,
+                &[crate::todo::TodoItem {
+                    id: "todo-1".to_string(),
+                    content: "Finish the thing".to_string(),
+                    status: "in_progress".to_string(),
+                    priority: "high".to_string(),
+                    confidence: Some(crate::todo::ConfidenceState::from_legacy_score(
+                        (round % 90) as u8,
+                    )),
+                    ..Default::default()
+                }],
+            )
+            .expect("save todo");
+            app.queued_messages.clear();
+            app.pending_queued_dispatch = false;
+            if app.schedule_auto_poke_followup_if_needed() {
+                pokes += 1;
+            }
+        }
+        assert_eq!(
+            pokes,
+            crate::todo::INCOMPLETE_TODO_MAX_ATTEMPTS as usize,
+            "rewriting confidence/content must not reset the stall counter"
+        );
+    });
+}
+
+#[test]
+fn auto_poke_chain_budget_stops_after_cap_and_user_input_refills_it() {
+    with_temp_rayu_home(|| {
+        let mut app = create_test_app();
+        app.auto_poke_incomplete_todos = true;
+        app.auto_poke_default_on = true;
+        let mut pokes = 0u16;
+        for round in 0..60u32 {
+            // A new todo id every round is real (if suspicious) progress for
+            // the stall counter; only the chain budget can stop this.
+            crate::todo::save_todos(
+                &app.session.id,
+                &[crate::todo::TodoItem {
+                    id: format!("todo-{round}"),
+                    content: "Keep going".to_string(),
+                    status: "pending".to_string(),
+                    priority: "high".to_string(),
+                    ..Default::default()
+                }],
+            )
+            .expect("save todo");
+            app.queued_messages.clear();
+            app.pending_queued_dispatch = false;
+            if app.schedule_auto_poke_followup_if_needed() {
+                pokes += 1;
+            }
+        }
+        assert_eq!(pokes, super::input::AUTO_POKE_MAX_PER_USER_INPUT);
+        assert!(
+            app.display_messages()
+                .iter()
+                .any(|message| message.content.contains("Auto-poke paused")),
+            "the user must be told why automatic follow-ups stopped"
+        );
+
+        app.input = "keep going please".to_string();
+        let _ = super::input::take_prepared_input(&mut app);
+        app.queued_messages.clear();
+        crate::todo::save_todos(
+            &app.session.id,
+            &[crate::todo::TodoItem {
+                id: "todo-after-user".to_string(),
+                content: "Keep going".to_string(),
+                status: "pending".to_string(),
+                priority: "high".to_string(),
+                ..Default::default()
+            }],
+        )
+        .expect("save todo");
+        assert!(
+            app.schedule_auto_poke_followup_if_needed(),
+            "a user message refills the automatic follow-up budget"
+        );
+    });
+}
+
+/// Queueing a message with a pasted image keeps the image with the queue, and
+/// recalling the queue for editing gives it back to the composer. Automatic
+/// poke follow-ups are never pulled into the user's composer.
+#[test]
+fn queued_message_keeps_images_and_recall_skips_auto_pokes() {
+    let mut app = create_test_app();
+    app.pending_images = vec![("image/png".to_string(), "iVBORw0KGgo".to_string())];
+    app.input = "what is wrong in this screenshot?".to_string();
+    super::input::queue_message(&mut app);
+    assert_eq!(app.queued_messages.len(), 1);
+    assert_eq!(app.queued_message_images.len(), 1, "queueing must not drop the image");
+    assert!(app.pending_images.is_empty());
+
+    let poke = super::commands::build_poke_message(&[crate::todo::TodoItem {
+        id: "todo-1".to_string(),
+        content: "Finish".to_string(),
+        status: "pending".to_string(),
+        priority: "high".to_string(),
+        ..Default::default()
+    }]);
+    assert!(super::commands::is_poke_message(&poke));
+    app.queued_messages.push(poke.clone());
+
+    assert!(super::input::retrieve_pending_message_for_edit(&mut app));
+    assert_eq!(app.input, "what is wrong in this screenshot?");
+    assert_eq!(app.pending_images.len(), 1, "recall must restore the image");
+    assert!(app.queued_message_images.is_empty());
+    assert_eq!(app.queued_messages, vec![poke], "auto-poke stays queued, not recalled");
+}

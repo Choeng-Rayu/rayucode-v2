@@ -55,6 +55,17 @@ pub(super) fn session_was_interrupted_by_reload(agent: &Agent) -> bool {
     })
 }
 
+/// A pending user message can only have been cut off by the current reload if
+/// it was written shortly before it. A reload marker alone is not enough: it
+/// says *a* reload happened recently, not that *this* session was mid-turn, so
+/// every session that stalled hours ago on a credit limit or provider error
+/// would otherwise get a hidden "continue" turn on each auto-update.
+pub(super) const PENDING_USER_RELOAD_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
+
+pub(super) fn pending_user_message_is_recent(last_activity: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::Utc::now().signed_duration_since(last_activity) <= PENDING_USER_RELOAD_WINDOW
+}
+
 pub(super) fn restored_session_was_interrupted(
     session_id: &str,
     previous_status: &crate::session::SessionStatus,
@@ -66,15 +77,40 @@ pub(super) fn restored_session_was_interrupted(
         .map(|role| *role == crate::message::Role::User)
         .unwrap_or(false);
     let last_is_reload_interrupted = session_was_interrupted_by_reload(agent);
+    // A pending user message only means "cut off by a reload" while a reload
+    // is actually in flight. Without that evidence it is just a turn that
+    // ended early (provider error, usage/credit limit, cancel). Treating those
+    // as interrupted made every client auto-update re-exec send a hidden
+    // "continue exactly where you left off" turn, and the model spent minutes
+    // of the user's credits re-reading git diff/history to rebuild context.
+    let reload_recent = crate::server::reload_marker_active(RELOAD_RESTORE_MARKER_MAX_AGE)
+        && pending_user_message_is_recent(agent.last_message_activity());
     let closed_pending_user_during_reload =
         matches!(previous_status, crate::session::SessionStatus::Closed)
             && last_is_user
-            && crate::server::reload_marker_active(RELOAD_RESTORE_MARKER_MAX_AGE);
+            && reload_recent;
+    let active_or_crashed_pending_user_during_reload = matches!(
+        previous_status,
+        crate::session::SessionStatus::Active | crate::session::SessionStatus::Crashed { .. }
+    ) && last_is_user
+        && reload_recent;
 
-    if last_is_user && matches!(previous_status, crate::session::SessionStatus::Active) {
+    if last_is_user
+        && matches!(
+            previous_status,
+            crate::session::SessionStatus::Active | crate::session::SessionStatus::Crashed { .. }
+        )
+    {
         crate::logging::info(&format!(
-            "Session {} was Active with pending user message - treating as interrupted",
-            session_id
+            "Session {} ended on a pending user message (status={}, reload_recent={}) - {}",
+            session_id,
+            previous_status.display(),
+            reload_recent,
+            if reload_recent {
+                "treating as interrupted"
+            } else {
+                "not auto-resuming without reload evidence"
+            }
         ));
     }
 
@@ -92,12 +128,9 @@ pub(super) fn restored_session_was_interrupted(
         ));
     }
 
-    matches!(
-        previous_status,
-        crate::session::SessionStatus::Crashed { .. }
-    ) || (matches!(previous_status, crate::session::SessionStatus::Active) && last_is_user)
-        || last_is_reload_interrupted
+    last_is_reload_interrupted
         || closed_pending_user_during_reload
+        || active_or_crashed_pending_user_during_reload
 }
 
 fn mark_remote_reload_started(request_id: &str) {

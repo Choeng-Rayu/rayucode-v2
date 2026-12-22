@@ -986,6 +986,13 @@ impl RemoteConnection {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Test-only: make every following send fail as if the socket died.
+    #[cfg(test)]
+    pub fn break_writer_for_tests(&self) {
+        self.writer_broken
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Clear the server-side conversation and replace it with a fresh session.
     pub async fn clear(&mut self) -> Result<u64> {
         let had_cloud_authority = self.cloud_authority.is_some();

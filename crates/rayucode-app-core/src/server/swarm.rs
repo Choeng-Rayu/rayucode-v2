@@ -82,6 +82,24 @@ pub(super) fn swarm_is_self_or_ancestor(
             .any(|candidate| candidate == ancestor)
 }
 
+/// True when both sessions belong to the same spawn tree: one spawned the
+/// other, or they share a spawner (sibling workers of one coordinator). Used to
+/// exempt a session's own agents from the user's policy on messages from
+/// unrelated sessions (`agents.swarm_incoming`).
+pub(super) fn swarm_same_spawn_tree(
+    members: &HashMap<String, SwarmMember>,
+    a: &str,
+    b: &str,
+) -> bool {
+    let root = |id: &str| {
+        swarm_ancestors(members, id)
+            .last()
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
+    };
+    a == b || root(a) == root(b)
+}
+
 /// Members spawned by `session_id`, directly or transitively.
 pub(super) fn swarm_descendants(
     members: &HashMap<String, SwarmMember>,
@@ -119,10 +137,26 @@ pub(super) async fn cancel_spawned_descendant_turns(
         if signals.is_empty() {
             continue;
         }
+        // Mark the worker stopped *before* firing the cancel. A cancelled
+        // turn returns Ok, and its completion path would otherwise publish
+        // `ready` first; running -> ready reports to the coordinator, which
+        // then starts a new coordination turn right after the user pressed
+        // Esc. The live-turn completion path keeps `stopped` as is.
+        update_member_status(
+            &descendant,
+            "stopped",
+            Some("coordinator interrupted".to_string()),
+            swarm_members,
+            swarms_by_id,
+            event_history,
+            event_counter,
+            swarm_event_tx,
+        )
+        .await;
         for signal in &signals {
             signal.fire_user_cancel();
         }
-        // Workers usually have no attached client; the status update below
+        // Workers usually have no attached client; the status update above
         // is what the coordinator's swarm view shows.
         fanout_session_event(
             swarm_members,
@@ -133,17 +167,6 @@ pub(super) async fn cancel_spawned_descendant_turns(
                 provider_stop_reason: None,
                 notice: None,
             },
-        )
-        .await;
-        update_member_status(
-            &descendant,
-            "stopped",
-            Some("coordinator interrupted".to_string()),
-            swarm_members,
-            swarms_by_id,
-            event_history,
-            event_counter,
-            swarm_event_tx,
         )
         .await;
         stopped.push(descendant);
@@ -1850,6 +1873,22 @@ pub(super) async fn update_member_status_with_report_tldr(
     event_counter: Option<&Arc<std::sync::atomic::AtomicU64>>,
     swarm_event_tx: Option<&broadcast::Sender<SwarmEvent>>,
 ) {
+    // A user/coordinator cancel marks the worker `stopped` before its turn
+    // unwinds. The cancelled turn then completes Ok on whichever path ran it
+    // (live turn, client-attached processing, headless), and each of those
+    // writes `ready` with a completion report, which reports to the idle
+    // coordinator and restarts coordination right after Esc. A stopped worker
+    // only becomes active again through `running` (a new turn), so ignore a
+    // direct stopped -> ready here, for every caller.
+    if status == "ready"
+        && swarm_members
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|member| member.status == "stopped")
+    {
+        return;
+    }
     let mut completion_report = normalize_completion_report(completion_report);
     let detail_present = detail.is_some();
     let (

@@ -1015,6 +1015,7 @@ impl App {
         let Some(offer) = self.pending_fallback_offer.take() else {
             return false;
         };
+        self.resume_queue_after_error();
 
         if self.is_remote {
             self.upstream_provider = None;

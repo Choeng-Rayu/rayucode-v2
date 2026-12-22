@@ -864,6 +864,26 @@ fn render_system_message_uses_width_stable_titles_on_kitty() {
 }
 
 #[test]
+fn width_stable_system_glyphs_enabled_on_windows_and_kitty() {
+    assert!(prefer_width_stable_system_glyphs_for(true, None, None));
+    assert!(prefer_width_stable_system_glyphs_for(
+        false,
+        Some("kitty"),
+        None
+    ));
+    assert!(prefer_width_stable_system_glyphs_for(
+        false,
+        None,
+        Some("xterm-kitty")
+    ));
+    assert!(!prefer_width_stable_system_glyphs_for(
+        false,
+        Some("WezTerm"),
+        Some("xterm-256color")
+    ));
+}
+
+#[test]
 fn render_background_task_failure_is_compact() {
     let called = (chrono::Utc::now() - chrono::Duration::seconds(125)).to_rfc3339();
     let msg = DisplayMessage::background_task(format!(
