@@ -25,7 +25,7 @@ fn is_khmer(syllable: &str) -> bool {
     syllable.starts_with(|ch| ('\u{1780}'..='\u{17ff}').contains(&ch))
 }
 
-fn has_khmer(text: &str) -> bool {
+pub(crate) fn has_khmer(text: &str) -> bool {
     text.contains(|ch| ('\u{1780}'..='\u{17ff}').contains(&ch))
 }
 

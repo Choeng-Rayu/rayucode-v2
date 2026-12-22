@@ -3622,7 +3622,8 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     };
     let donut_height = idle_donut_reserved_height(show_donut, input_height)
         .min(chrome_rows.saturating_sub(composer_rules_height));
-    let composer_height = input_height + composer_rules_height;
+    let khmer_room = input_ui::khmer_room_rows(app.input(), composer_rules_height, chrome_rows);
+    let composer_height = input_height + composer_rules_height + khmer_room;
     let fixed_chrome_height = status_height
         + working_tip_height
         + queued_height
@@ -3847,7 +3848,14 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         ..status_block
     };
     let has_composer_rules = composer_rules_height > 0 && composer_area.height >= 3;
-    let input_area = input_ui::composer_input_area(composer_area, has_composer_rules);
+    let input_area = {
+        let mut area = input_ui::composer_input_area(composer_area, has_composer_rules);
+        // The empty row stays below the text, unless the box was squeezed.
+        if has_composer_rules && composer_area.height == composer_height {
+            area.height -= khmer_room;
+        }
+        area
+    };
 
     // Draw the focused swarm strip above the composer chrome.
     if swarm_strip_height > 0 {

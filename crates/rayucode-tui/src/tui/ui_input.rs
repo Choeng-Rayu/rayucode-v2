@@ -3000,6 +3000,12 @@ pub(super) fn composer_rule_rows(width: u16, spare_rows: u16) -> u16 {
     if width >= 8 && spare_rows >= 2 { 2 } else { 0 }
 }
 
+/// An empty row between Khmer text and the rule below it. Letters written below
+/// others reach into the next row, where the rule would cut them off.
+pub(super) fn khmer_room_rows(input: &str, rule_rows: u16, spare_rows: u16) -> u16 {
+    u16::from(rule_rows > 0 && spare_rows > rule_rows && khmer_text::has_khmer(input))
+}
+
 pub(super) fn composer_input_area(area: Rect, show_rules: bool) -> Rect {
     if show_rules {
         Rect::new(area.x, area.y + 1, area.width, area.height - 2)
@@ -3592,6 +3598,16 @@ mod khmer_typing_tests {
             assert!(caret >= last, "{typed}");
             last = caret;
         }
+    }
+
+    #[test]
+    fn khmer_gets_an_empty_row_above_the_rule() {
+        assert_eq!(khmer_room_rows("អង្គរវត្ត", 2, 9), 1);
+        assert_eq!(khmer_room_rows("fix ខ្មែរ", 2, 9), 1);
+        assert_eq!(khmer_room_rows("hello", 2, 9), 0);
+        assert_eq!(khmer_room_rows("", 2, 9), 0);
+        assert_eq!(khmer_room_rows("ខ្មែរ", 0, 9), 0, "no rule to cut it");
+        assert_eq!(khmer_room_rows("ខ្មែរ", 2, 2), 0, "no room");
     }
 
     #[test]
