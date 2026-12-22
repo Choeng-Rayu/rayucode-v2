@@ -293,7 +293,17 @@ impl App {
                 && self.rate_limit_reset.is_none()
                 && (!pending.content.trim().is_empty() || pending.system_reminder.is_some())
         });
+        // A prompt already taken out of the composer but held back (waiting
+        // for session history after a reload, or for a model switch) exists
+        // nowhere else; without saving it, a reload in that window lost it
+        // silently.
+        let held_prompt = self
+            .pending_prompt_before_history
+            .as_ref()
+            .or(self.pending_prompt_after_model_switch.as_ref())
+            .filter(|held| !held.expanded.trim().is_empty() || !held.images.is_empty());
         if self.input.is_empty()
+            && held_prompt.is_none()
             && self.pending_images.is_empty()
             && self.queued_messages.is_empty()
             && self.queued_commands.is_empty()
@@ -370,8 +380,23 @@ impl App {
                     hidden_queued_system_messages.insert(0, reminder);
                 }
             }
-            let resume_input = resume_prompt.map(|pending| pending.content.as_str());
-            let resume_images = resume_prompt.map(|pending| pending.images.as_slice());
+            // Restore a held prompt as composer input that is submitted on
+            // restore, unless the composer already has text (then it goes
+            // first in the queue instead).
+            let held_as_input =
+                held_prompt.filter(|_| resume_prompt.is_none() && self.input.is_empty());
+            if let Some(held) = held_prompt
+                && held_as_input.is_none()
+                && !held.expanded.trim().is_empty()
+            {
+                queued_messages.insert(0, held.expanded.clone());
+            }
+            let resume_input = resume_prompt
+                .map(|pending| pending.content.as_str())
+                .or(held_as_input.map(|held| held.expanded.as_str()));
+            let resume_images = resume_prompt
+                .map(|pending| pending.images.as_slice())
+                .or(held_as_input.map(|held| held.images.as_slice()));
             let rate_limit_reset_in_ms =
                 rate_limit_reset_in_ms.or_else(|| resume_prompt.map(|_| 0));
             let pending_soft_interrupt_resend = self
@@ -386,7 +411,7 @@ impl App {
                     "media_type": media_type,
                     "data": data,
                 })).collect::<Vec<_>>(),
-                "submit_on_restore": resume_prompt.is_some(),
+                "submit_on_restore": resume_prompt.is_some() || held_as_input.is_some(),
                 "queued_messages": queued_messages,
                 "queued_commands": self.queued_commands,
                 "hidden_queued_system_messages": hidden_queued_system_messages,
@@ -406,7 +431,9 @@ impl App {
                 "last_auto_poke_fingerprint": self.last_auto_poke_fingerprint,
                 "auto_poke_attempts": self.auto_poke_attempts,
             });
-            let _ = std::fs::write(&path, data.to_string());
+            let mut data = data;
+            merge_fresh_peer_queue(&path, &mut data);
+            write_reload_input_atomically(&path, &data.to_string());
         }
     }
 
@@ -2278,4 +2305,50 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
     }
 
     false
+}
+
+/// Another window attached to the same session may have saved its queue
+/// during this same reload. Keep its queued prompts and commands (after ours,
+/// without duplicates) instead of overwriting them: last writer used to win
+/// and the other window's queue was lost. Files older than the stale cutoff
+/// belong to an earlier run and are ignored.
+fn merge_fresh_peer_queue(path: &std::path::Path, data: &mut serde_json::Value) {
+    let fresh = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_some_and(|age| age <= Duration::from_secs(300));
+    if !fresh {
+        return;
+    }
+    let Some(peer) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    else {
+        return;
+    };
+    for key in ["queued_messages", "queued_commands"] {
+        let Some(theirs) = peer.get(key).and_then(|v| v.as_array()).cloned() else {
+            continue;
+        };
+        let Some(ours) = data.get_mut(key).and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for item in theirs {
+            if !ours.contains(&item) {
+                ours.push(item);
+            }
+        }
+    }
+}
+
+/// Write via a temp file and rename, so a crash mid-write can never leave a
+/// truncated file that fails to parse and is treated as "nothing saved".
+fn write_reload_input_atomically(path: &std::path::Path, contents: &str) {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, contents).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::write(path, contents);
 }

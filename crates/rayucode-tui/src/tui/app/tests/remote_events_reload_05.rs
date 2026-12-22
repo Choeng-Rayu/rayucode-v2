@@ -1056,3 +1056,35 @@ fn peer_user_prompt_renders_as_user_message() {
         );
     });
 }
+
+/// A prompt already taken out of the composer but held for session history
+/// (or a model switch) must survive a reload: it is restored as input that is
+/// submitted on restore. Two windows saving during the same reload keep both
+/// queues instead of the last writer winning.
+#[test]
+fn reload_save_keeps_held_prompt_and_merges_peer_window_queue() {
+    with_temp_rayu_home(|| {
+        let session_id = format!("held-prompt-{}", std::process::id());
+
+        let mut other_window = create_test_app();
+        other_window.queued_messages.push("from the other window".to_string());
+        other_window.save_input_for_reload(&session_id);
+
+        let mut app = create_test_app();
+        app.pending_prompt_before_history = Some(super::input::PreparedInput {
+            raw_input: "typed while loading".to_string(),
+            expanded: "typed while loading".to_string(),
+            images: Vec::new(),
+        });
+        app.queued_messages.push("mine".to_string());
+        app.save_input_for_reload(&session_id);
+
+        let restored = App::restore_input_for_reload(&session_id).expect("saved");
+        assert_eq!(restored.input, "typed while loading");
+        assert!(restored.submit_on_restore, "held prompt is sent after restore");
+        assert_eq!(
+            restored.queued_messages,
+            vec!["mine".to_string(), "from the other window".to_string()]
+        );
+    });
+}
