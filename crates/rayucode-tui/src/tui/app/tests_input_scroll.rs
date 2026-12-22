@@ -377,3 +377,39 @@ fn test_remote_cmd_enter_queues_while_processing() {
     assert_eq!(app.queued_messages().len(), 1);
     assert_eq!(app.queued_messages()[0], "hi");
 }
+
+/// Ctrl+C with text clears it and arms quit, so the notice's "again to quit"
+/// is true on the very next press (it used to take three presses).
+#[test]
+fn ctrl_c_clears_text_then_next_press_quits() {
+    let mut app = create_test_app();
+    app.input = "half-typed message".to_string();
+    app.cursor_pos = app.input.len();
+    app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL).unwrap();
+    assert!(app.input.is_empty());
+    assert!(!app.should_quit);
+    assert!(
+        app.status_notice()
+            .is_some_and(|notice| notice.contains("Press Ctrl+C again to quit")),
+        "{:?}",
+        app.status_notice()
+    );
+    app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL).unwrap();
+    assert!(app.should_quit, "second press quits as promised");
+}
+
+/// The quit prompt says what keeps running after this window closes.
+#[test]
+fn quit_prompt_mentions_agents_and_tasks_that_keep_running() {
+    let mut app = create_test_app();
+    app.remote_swarm_members = serde_json::from_value(serde_json::json!([
+        {"session_id": "ses_worker_quit", "status": "running", "is_headless": true}
+    ]))
+    .unwrap();
+    app.upsert_running_background_task("bg_quit".to_string(), "cargo build".to_string(), None);
+    assert!(!app.handle_quit_request());
+    assert_eq!(
+        app.status_notice().as_deref(),
+        Some("Press Ctrl+C again to quit · 1 agent, 1 background task keep running")
+    );
+}

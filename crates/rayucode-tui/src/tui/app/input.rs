@@ -3026,23 +3026,9 @@ pub(super) fn handle_global_control_shortcuts(
                     app.set_status_notice("Interrupting...");
                 }
             } else if !app.input.is_empty() {
-                // First Ctrl+C: clear the input box
-                app.input.clear();
-                let detached = app
-                    .pending_images
-                    .iter()
-                    .filter(|(_, data)| !data.is_empty())
-                    .count();
-                app.pending_images.clear();
-                app.cursor_pos = 0;
-                if detached > 0 {
-                    app.set_status_notice(format!(
-                        "Input cleared · Detached {detached} image{} · 0 attached. Press Ctrl+C again to quit",
-                        if detached == 1 { "" } else { "s" }
-                    ));
-                } else {
-                    app.set_status_notice("Input cleared. Press Ctrl+C again to quit");
-                }
+                // First Ctrl+C: clear the input box and arm quit.
+                app.remember_input_undo_state();
+                app.clear_input_and_arm_quit();
             } else {
                 // Second Ctrl+C (input already empty): proceed with quit
                 app.handle_quit_request();
