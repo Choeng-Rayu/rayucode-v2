@@ -1530,6 +1530,13 @@ impl BashTool {
                         .spawn()
                         .map_err(|e| anyhow::anyhow!("Failed to spawn command: {}", e))?;
                     let mut process_group_guard = ProcessGroupKillGuard::new(child.id());
+                    // The command runs in its own session/process group
+                    // (setsid), led by this child: record it for graceful stop
+                    // and for adoption if this process dies first.
+                    #[cfg(unix)]
+                    if let Some(pgid) = child.id() {
+                        crate::background::global().record_process_group(&output_path, pgid);
+                    }
 
                     // Stream output to file
                     let mut file = tokio::fs::File::create(&output_path)

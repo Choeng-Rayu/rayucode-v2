@@ -276,6 +276,26 @@ impl BackgroundTaskManager {
             return status;
         }
 
+        // The owner died (crash, kill, window close in local mode) without
+        // running its drop guards, but the command's process group may still
+        // be running: a dev server holding its port. Marking it Failed hid it
+        // as an unstoppable orphan. Adopt it as a detached task instead: it
+        // stays listed as running, `bg cancel` / the dashboard can stop it,
+        // and it is finalized automatically once it exits.
+        #[cfg(unix)]
+        if let Some(pgid) = self.read_process_group(&status.task_id)
+            && process_group_alive(pgid)
+        {
+            status.detached = true;
+            status.pid = Some(pgid);
+            self.write_status_file(status_path, &status).await;
+            crate::logging::info(&format!(
+                "Background task {} outlived its owner; adopted its process group {pgid} as detached",
+                status.task_id
+            ));
+            return status;
+        }
+
         let completed_at = Utc::now();
         let duration_secs = Self::status_duration_secs(&status.started_at, completed_at);
         let error =
@@ -1429,6 +1449,23 @@ impl BackgroundTaskManager {
 
     /// Cancel a running task, allowing detached processes a configurable grace period
     /// between TERM and KILL on Unix.
+    /// Remember the process group of a task's command (its leader's pid), so
+    /// stop can signal the whole group gracefully and a task that outlives a
+    /// crashed owner can be adopted instead of orphaned. Stored beside the
+    /// task's output as `<task_id>.pgid`; removed with the task's other files.
+    pub fn record_process_group(&self, output_path: &std::path::Path, pgid: u32) {
+        let _ = std::fs::write(output_path.with_extension("pgid"), pgid.to_string());
+    }
+
+    fn read_process_group(&self, task_id: &str) -> Option<u32> {
+        std::fs::read_to_string(self.output_path_for(task_id).with_extension("pgid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|pgid| *pgid != 0)
+    }
+
     pub async fn cancel_with_grace(
         &self,
         task_id: &str,
@@ -1438,6 +1475,21 @@ impl BackgroundTaskManager {
         // needs both locks before it can exit.
         let task = self.tasks.write().await.remove(task_id);
         if let Some(mut task) = task {
+            // Ask the command's process group to stop first (dev servers,
+            // `docker compose up`, `supabase start` clean up on SIGTERM), and
+            // only then abort, whose drop guards SIGKILL whatever is left.
+            // Aborting straight away sent SIGKILL with no chance to clean up,
+            // leaving containers running and ports held.
+            #[cfg(unix)]
+            if let Some(pgid) = self.read_process_group(&task.task_id)
+                && process_group_alive(pgid)
+            {
+                let _ = crate::platform::signal_detached_process_group(pgid, libc::SIGTERM);
+                let deadline = std::time::Instant::now() + _graceful_timeout;
+                while process_group_alive(pgid) && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
             task.handle.abort();
             let _ = (&mut task.handle).await;
 

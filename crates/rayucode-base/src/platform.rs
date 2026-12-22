@@ -579,6 +579,7 @@ const REPLACE_HANDOFF_ENV: &str = "RAYU_WINDOWS_REPLACE_HANDOFF";
 #[cfg_attr(not(windows), allow(dead_code))]
 const REPLACE_HANDOFF_EXIT_CODE: i32 = 0x5259;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 static REPLACE_HANDOFF_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> =
     std::sync::OnceLock::new();
 
@@ -597,6 +598,7 @@ pub fn take_replace_handoff_env() {
 }
 
 /// A replacement command in a portable, serializable form.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ReplacementCommand {
     program: String,
@@ -606,6 +608,7 @@ struct ReplacementCommand {
     cwd: Option<String>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl ReplacementCommand {
     fn from_command(cmd: &std::process::Command) -> Self {
         let lossy = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
