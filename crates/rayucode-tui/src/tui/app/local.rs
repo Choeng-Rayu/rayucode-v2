@@ -494,7 +494,7 @@ fn apply_terminal_event(
         }
         Some(Ok(Event::Mouse(mouse))) => {
             if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved) {
-                return Ok(false);
+                return Ok(app.handle_mouse_hover(mouse.column, mouse.row));
             }
             app.note_client_interaction();
             app.handle_mouse_event(mouse);
@@ -511,10 +511,15 @@ fn handle_background_task_completed(app: &mut App, task: BackgroundTaskCompleted
             &task.tool_name,
             task.display_name.as_deref(),
         );
-        let status = if task.status == crate::bus::BackgroundTaskStatus::Completed {
-            crate::tui::BackgroundTaskRowStatus::Completed
-        } else {
-            crate::tui::BackgroundTaskRowStatus::Failed
+        // A superseded task was replaced by a newer run, not a failure: show it
+        // as finished so it is pruned like a completed task instead of sitting
+        // in the widget as a failure for the rest of the session.
+        let status = match task.status {
+            crate::bus::BackgroundTaskStatus::Completed
+            | crate::bus::BackgroundTaskStatus::Superseded => {
+                crate::tui::BackgroundTaskRowStatus::Completed
+            }
+            _ => crate::tui::BackgroundTaskRowStatus::Failed,
         };
         app.finish_background_task(task.task_id.clone(), label, status);
     }

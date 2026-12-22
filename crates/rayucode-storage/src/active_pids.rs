@@ -514,6 +514,55 @@ pub fn product_socket_for(product: rayucode_core::product::Product) -> Option<Pa
 /// recovery.
 ///
 /// `failed` is non-zero when a marker could not be unlinked.
+/// Remove `active_products/` markers whose owner process is gone. They were
+/// only ever removed through `unregister_active_pid`, so every session that
+/// had a client attached left one behind (200+ a day on a busy machine), and
+/// every `live_product_sessions()` call walked and parsed all of them.
+/// Returns how many were removed.
+pub fn prune_dead_active_products() -> usize {
+    let Some(dir) = active_products_dir() else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !is_plain_file_name(name) || !path.is_file() {
+            continue;
+        }
+        if product_marker_owner_is_live(&path).is_none() && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Remove `session_id`'s products marker when it was written by `pid` (the
+/// last client of that session in this daemon detached). A marker owned by
+/// another live daemon is left alone.
+pub fn clear_session_active_products_owned_by(session_id: &str, pid: u32) {
+    if !is_plain_file_name(session_id) {
+        return;
+    }
+    let Some(dir) = active_products_dir() else {
+        return;
+    };
+    let path = dir.join(session_id);
+    let owner = read_marker_text(&path).and_then(|(raw, _)| {
+        let mut parts = raw.split_whitespace();
+        parts.next()?;
+        parts.next()?.parse::<u32>().ok()
+    });
+    if owner == Some(pid) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub fn prune_active_pids_owned_by(pid: u32) -> (usize, usize) {
     let Some(dir) = active_pids_dir() else {
         return (0, 0);
@@ -673,7 +722,6 @@ fn pid_marker_owner_is_live(path: &std::path::Path) -> Option<u32> {
     process_record_is_live(pid, modified).then_some(pid)
 }
 
-#[cfg(windows)]
 fn product_marker_owner_is_live(path: &std::path::Path) -> Option<u32> {
     let (raw, modified) = read_marker_text(path)?;
     let mut parts = raw.split_whitespace();
@@ -1381,6 +1429,43 @@ mod tests {
 
         unregister_active_pid("session_exit_259");
         assert!(!active_session_ids().contains(&"session_exit_259".to_string()));
+
+        rayucode_core::env::remove_var("RAYU_HOME");
+    }
+}
+
+#[cfg(test)]
+mod product_marker_prune_tests {
+    use super::*;
+
+    /// Markers left by dead processes are pruned; the live owner's stays. A
+    /// session's own marker is removed only by the daemon that wrote it.
+    #[test]
+    fn dead_product_markers_are_pruned_and_owner_clear_is_scoped() {
+        let _guard = crate::test_rayu_home_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        rayucode_core::env::set_var("RAYU_HOME", temp.path());
+        let dir = active_products_dir().expect("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        let dead = child.id();
+        child.wait().unwrap();
+        let me = std::process::id();
+        std::fs::write(dir.join("session_dead"), format!("cli {dead}")).unwrap();
+        std::fs::write(dir.join("session_live"), format!("cli {me}")).unwrap();
+
+        assert_eq!(prune_dead_active_products(), 1);
+        assert!(!dir.join("session_dead").exists());
+        assert!(dir.join("session_live").exists());
+
+        clear_session_active_products_owned_by("session_live", me + 1);
+        assert!(
+            dir.join("session_live").exists(),
+            "another daemon's clear is ignored"
+        );
+        clear_session_active_products_owned_by("session_live", me);
+        assert!(!dir.join("session_live").exists());
 
         rayucode_core::env::remove_var("RAYU_HOME");
     }

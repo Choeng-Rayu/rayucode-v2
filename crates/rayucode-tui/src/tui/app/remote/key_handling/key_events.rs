@@ -649,6 +649,11 @@ pub(super) async fn handle_remote_key_internal(
                 if app.is_processing {
                     remote.cancel_with_reason("keyboard_ctrl_c_or_d").await?;
                     app.set_status_notice("Interrupting...");
+                } else if !app.input.is_empty() {
+                    // Same as local: clear typed text first instead of quitting
+                    // on the next press and losing it.
+                    app.remember_input_undo_state();
+                    app.clear_input_and_arm_quit();
                 } else {
                     app.handle_quit_request();
                 }
@@ -780,6 +785,7 @@ pub(super) async fn handle_remote_key_internal(
                 SendAction::Submit => submit_prepared_remote_input(app, remote, prepared).await?,
                 SendAction::Queue => {
                     app.queued_messages.push(prepared.expanded);
+                    app.queued_message_images.extend(prepared.images);
                 }
                 SendAction::Interleave => {
                     app.send_interleave_now(prepared.expanded, prepared.images, remote)

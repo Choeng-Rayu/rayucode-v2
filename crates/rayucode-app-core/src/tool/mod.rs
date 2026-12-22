@@ -1,3 +1,5 @@
+/// Long-running servers never complete, so waiting on one blocks forever.
+pub(crate) const BACKGROUND_SERVER_GUIDANCE: &str = "If this is a long-running server or watcher, do not wait for it to finish: read its output (`bg tail`) to confirm it is up, and stop it with `bg cancel` when it is no longer needed.";
 pub(crate) const BACKGROUND_WAIT_GUIDANCE: &str = "While this task runs, try to make progress on other useful work that does not depend on its result. If nothing independent remains, wait for completion rather than repeatedly polling. Do not duplicate the running task or change inputs it is still using.";
 
 mod agentgrep;

@@ -839,41 +839,56 @@ fn push_preview_message(preview: &mut Vec<PreviewMessage>, role: &str, content: 
     }
 }
 
+/// Readable text of a Claude Code message `content` for the resume preview.
+///
+/// Content is either a plain string or an array of typed blocks. Only what a
+/// person would read is kept: `text` blocks verbatim, `tool_use` as a short
+/// `⚙ name`, images as `[image]`. Thinking blocks (and their base64
+/// signatures), tool ids, tool inputs and `tool_result` plumbing are skipped.
+/// The old extractor collected every string in the JSON, so previews filled up
+/// with signatures, `toolu_…` ids and words like `tool_result` and `thinking`.
 fn extract_text_from_value(value: &serde_json::Value) -> String {
-    fn visit(value: &serde_json::Value, out: &mut Vec<String>) {
-        match value {
-            serde_json::Value::String(text) => {
-                if !text.trim().is_empty() {
-                    out.push(text.trim().to_string());
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    visit(item, out);
-                }
-            }
-            serde_json::Value::Object(map) => {
-                if let Some(text) = map.get("text").and_then(|v| v.as_str())
+    let blocks = match value {
+        serde_json::Value::String(text) => return text.trim().to_string(),
+        serde_json::Value::Array(blocks) => blocks,
+        // A single summary object (legacy OpenCode `summary: {title, body}`):
+        // its readable fields only, never ids or signatures.
+        serde_json::Value::Object(map) => {
+            return ["title", "text", "body"]
+                .iter()
+                .filter_map(|key| map.get(*key).and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        _ => return String::new(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for block in blocks {
+        let kind = block
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        match kind {
+            "text" => {
+                if let Some(text) = block.get("text").and_then(|v| v.as_str())
                     && !text.trim().is_empty()
                 {
                     out.push(text.trim().to_string());
                 }
-                if let Some(text) = map.get("title").and_then(|v| v.as_str())
-                    && !text.trim().is_empty()
-                {
-                    out.push(text.trim().to_string());
-                }
-                for value in map.values() {
-                    visit(value, out);
-                }
             }
+            "tool_use" | "server_tool_use" => {
+                let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                out.push(format!("⚙ {name}"));
+            }
+            "image" => out.push("[image]".to_string()),
+            // thinking / redacted_thinking / tool_result / anything unknown:
+            // not something the user wrote or read as prose.
             _ => {}
         }
     }
-
-    let mut out = Vec::new();
-    visit(value, &mut out);
-    out.join(" ")
+    out.join("\n")
 }
 
 /// Classifies every OpenCode part, including tool and reasoning parts the

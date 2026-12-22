@@ -647,28 +647,36 @@ fn handle_server_event_inner(
                 );
                 app.last_turn_input_tokens = (effective > 0).then_some(effective);
             } else if was_recorded && app.kv_cache.current_api_usage_recorded {
+                // A later snapshot of the same call *replaces* what was booked
+                // for it. The first snapshot (message_start) reports the whole
+                // prompt as `input` with no cache split; the later one splits it
+                // into a small uncached `input` plus `cache_read`. Adding only
+                // increases kept the inflated first `input` and then counted
+                // the cached part again, so a session showed ~230k "input" when
+                // most of it was served from cache.
                 app.token_accounting.total_input_tokens = app
                     .token_accounting
                     .total_input_tokens
-                    .saturating_add(input.saturating_sub(previous_input));
+                    .saturating_sub(previous_input)
+                    .saturating_add(input);
                 app.token_accounting.total_output_tokens = app
                     .token_accounting
                     .total_output_tokens
-                    .saturating_add(output.saturating_sub(previous_output));
-                // Bill only the new tokens since the previous snapshot for this
-                // same call, so a call that reports usage multiple times while
-                // streaming is billed exactly once overall.
-                app.accrue_remote_call_cost(
-                    input.saturating_sub(previous_input),
-                    output.saturating_sub(previous_output),
-                    app.streaming
-                        .streaming_cache_read_tokens
-                        .unwrap_or(0)
-                        .saturating_sub(previous_cache_read.unwrap_or(0)),
-                    app.streaming
-                        .streaming_cache_creation_tokens
-                        .unwrap_or(0)
-                        .saturating_sub(previous_cache_creation.unwrap_or(0)),
+                    .saturating_sub(previous_output)
+                    .saturating_add(output);
+                app.rebook_remote_call_cost(
+                    (
+                        previous_input,
+                        previous_output,
+                        previous_cache_read.unwrap_or(0),
+                        previous_cache_creation.unwrap_or(0),
+                    ),
+                    (
+                        input,
+                        output,
+                        app.streaming.streaming_cache_read_tokens.unwrap_or(0),
+                        app.streaming.streaming_cache_creation_tokens.unwrap_or(0),
+                    ),
                 );
 
                 let had_cache_telemetry =
@@ -1433,6 +1441,7 @@ fn handle_server_event_inner(
                 {
                     app.restore_failed_input_to_box();
                 }
+                app.pause_queue_after_failed_turn(&message);
                 return true;
             }
             if crate::provider::parse_failover_prompt_message(&message).is_some() {
@@ -1540,6 +1549,7 @@ fn handle_server_event_inner(
                 ));
                 app.set_status_notice("Stopped: model/endpoint mismatch");
                 app.restore_failed_input_to_box();
+                app.pause_queue_after_failed_turn(&message);
                 // Switching models is exactly the right fix for a
                 // model/endpoint mismatch: offer the next best route.
                 app.offer_fallback_after_error_with_payload(
@@ -1583,6 +1593,7 @@ fn handle_server_event_inner(
                 // No automatic retry will resend this turn, so restore the prompt the
                 // user typed back into the input box instead of dropping it.
                 app.restore_failed_input_to_box();
+                app.pause_queue_after_failed_turn(&message);
                 // Offer a one-keypress switch to the next best model/auth-method
                 // and resend (e.g. expired OpenAI OAuth session -> a provider
                 // that is known to work), instead of leaving the user to run
@@ -2022,6 +2033,7 @@ fn handle_server_event_inner(
                 app.follow_chat_bottom();
                 if prev_session_id.is_some() {
                     app.queued_messages.clear();
+                    app.queued_message_images.clear();
                     app.queued_commands.clear();
                     app.interleave_message = None;
                     app.interleave_images.clear();

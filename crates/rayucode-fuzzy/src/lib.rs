@@ -582,11 +582,22 @@ impl PreparedTokenQuery {
             let literal: String = word.chars.iter().collect();
             haystack.contains(&literal)
                 || (word.meaningful >= 4
-                    && word.chars.iter().all(|c| c.is_alphabetic())
+                    && word.chars.iter().all(|c| is_fuzzy_word_char(*c))
                     && haystack.split_whitespace().any(|token| {
+                        let token_len = token.chars().count();
                         // Bound DP work for pasted URLs and minified data.
-                        token.chars().count() <= 128
+                        if token_len <= 128
                             && score_prepared_word(word, token, &mut scratch).is_some()
+                        {
+                            return true;
+                        }
+                        // Scripts written without spaces (Khmer) make a whole
+                        // sentence one token, so a short query word cannot
+                        // match it as a word. Compare against query-sized
+                        // windows of the run instead.
+                        token_len <= 2048
+                            && token.chars().any(is_unspaced_script_char)
+                            && unspaced_windows_match(word, token, &mut scratch)
                     }))
         })
     }
@@ -815,5 +826,60 @@ mod tests {
         let early = fuzzy_score("5", "5-claude-opus").unwrap();
         let late = fuzzy_score("5", "claude-opus-4.5").unwrap();
         assert!(early > late);
+    }
+}
+
+/// Letters plus the combining signs that are part of words in scripts such
+/// as Khmer (vowel signs, the COENG subscript marker U+17D2) and Latin
+/// combining accents. `char::is_alphabetic` rejects those marks, which kept
+/// typo-tolerant matching off for every Khmer word with a subscript consonant.
+fn is_fuzzy_word_char(c: char) -> bool {
+    c.is_alphabetic()
+        || ('\u{17B4}'..='\u{17DD}').contains(&c)
+        || ('\u{0300}'..='\u{036F}').contains(&c)
+}
+
+/// Scripts that do not separate words with spaces.
+fn is_unspaced_script_char(c: char) -> bool {
+    ('\u{1780}'..='\u{17FF}').contains(&c) || ('\u{19E0}'..='\u{19FF}').contains(&c)
+}
+
+/// Typo-tolerant match of `word` inside a long unspaced run: slide windows of
+/// the query's length (and up to two characters either way, for insertions
+/// and deletions) across the run.
+fn unspaced_windows_match(word: &PreparedWord, token: &str, scratch: &mut ScoreScratch) -> bool {
+    let chars: Vec<char> = token.chars().collect();
+    let len = word.chars.len();
+    let min = len.saturating_sub(2).max(1);
+    let max = len + 2;
+    let mut window = String::new();
+    for start in 0..chars.len() {
+        for size in min..=max {
+            if start + size > chars.len() {
+                break;
+            }
+            window.clear();
+            window.extend(&chars[start..start + size]);
+            if score_prepared_word(word, &window, scratch).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod khmer_search_tests {
+    use super::*;
+
+    /// Khmer words with a subscript consonant (COENG U+17D2) and Khmer text
+    /// without spaces still get substring and one-typo matches.
+    #[test]
+    fn khmer_substring_and_single_typo_match_inside_unspaced_text() {
+        let haystack = "សួស្តី ខ្ញុំចង់រៀនភាសាខ្មែរនិងប្រវត្តិសាស្ត្រ";
+        assert!(PreparedTokenQuery::new("ខ្មែ").matches_search_text(haystack));
+        // One wrong vowel sign: ែ (U+17C2) typed as េ (U+17C1).
+        assert!(PreparedTokenQuery::new("ភាសាខ្មេរ").matches_search_text(haystack));
+        assert!(!PreparedTokenQuery::new("ជប៉ុនកូរ៉េ").matches_search_text(haystack));
     }
 }

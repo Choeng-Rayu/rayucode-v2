@@ -225,3 +225,18 @@ fn scroll_immediately_after_resize_starts_from_the_reconciled_row() {
         "the message under the reader must stay at the top row"
     );
 }
+
+/// A resize must arm a full repaint. Otherwise the idle-animation and spinner
+/// fast paths keep patching cells against ratatui's pre-resize buffer and the
+/// terminal reflows the stale old-width rows into overlapping lines.
+#[test]
+fn resize_arms_full_repaint_so_fast_paths_cannot_paint_stale_geometry() {
+    let _lock = scroll_render_test_lock();
+    let (mut app, _terminal) = create_scroll_test_app(100, 30, 0, 10);
+    app.force_full_repaint = false;
+    assert!(app.should_redraw_after_resize());
+    assert!(
+        app.force_full_repaint,
+        "a committed resize must force a full repaint at the new size"
+    );
+}

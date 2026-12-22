@@ -1313,6 +1313,7 @@ pub(super) fn expand_paste_placeholders(app: &App, input: &str) -> String {
 pub(super) fn queue_message(app: &mut App) {
     let prepared = take_prepared_input(app);
     app.queued_messages.push(prepared.expanded);
+    app.queued_message_images.extend(prepared.images);
 }
 
 /// True for composer text that runs as a client command rather than a prompt:
@@ -1491,8 +1492,16 @@ pub(super) fn retrieve_pending_message_for_edit(app: &mut App) -> bool {
         parts.push(msg);
         had_pending = true;
     }
-    if !app.queued_messages.is_empty() {
-        parts.extend(std::mem::take(&mut app.queued_messages));
+    // Only the user's own queued messages are recalled. Automatic follow-ups
+    // (auto-poke) stay queued: pulling them into the composer would let the
+    // user send rayu's internal prompt as if they had written it.
+    let (auto, user): (Vec<String>, Vec<String>) = std::mem::take(&mut app.queued_messages)
+        .into_iter()
+        .partition(|message| super::commands::is_poke_message(message));
+    app.queued_messages = auto;
+    if !user.is_empty() {
+        parts.extend(user);
+        app.pending_images.append(&mut app.queued_message_images);
         if !app.has_queued_followups() {
             app.pending_queued_dispatch = false;
         }
@@ -1703,6 +1712,16 @@ impl App {
             .unwrap_or_else(|| self.session_id());
         if !crate::config::config().features.todo_gate_digest {
             let _ = crate::todo::clear_gate_observations(observation_session_id);
+        }
+
+        // A reload-recovery continuation is a single unrequested turn. Do not
+        // chain todo follow-ups onto it; the user resumes auto-poke work by
+        // sending their next message.
+        if std::mem::take(&mut self.suppress_auto_poke_after_reload_recovery) {
+            crate::logging::info(
+                "AUTO_POKE_DECISION skipped: turn was an automatic reload-recovery continuation",
+            );
+            return false;
         }
 
         // The completion-gate circuit breaker clears auto_poke_incomplete_todos,
@@ -1933,8 +1952,7 @@ impl App {
         self.todo_gate_digest_delivered = false;
         self.todo_confidence_spike_challenged = false;
         self.last_todo_ownership_fingerprint = None;
-        let fingerprint =
-            serde_json::to_string(&incomplete).unwrap_or_else(|_| poke_message.clone());
+        let fingerprint = poke_progress_fingerprint(&incomplete);
         if self.last_auto_poke_fingerprint.as_ref() != Some(&fingerprint) {
             self.auto_poke_attempts = 0;
         }
@@ -1943,6 +1961,27 @@ impl App {
                 "AUTO_POKE_DECISION action=idle reason=unchanged_todos incomplete={}",
                 incomplete.len()
             ));
+            return false;
+        }
+
+        // Hard budget per user message. The per-fingerprint limit above resets
+        // whenever todo progress changes, so on its own a model that keeps
+        // shuffling todos could chain automatic turns (and spend credits)
+        // indefinitely. Only the user's next message refills this budget.
+        if self.auto_pokes_since_user_input >= AUTO_POKE_MAX_PER_USER_INPUT {
+            crate::logging::info(&format!(
+                "AUTO_POKE_DECISION action=idle reason=chain_budget pokes={} incomplete={}",
+                self.auto_pokes_since_user_input,
+                incomplete.len()
+            ));
+            if self.auto_pokes_since_user_input == AUTO_POKE_MAX_PER_USER_INPUT {
+                self.auto_pokes_since_user_input += 1;
+                self.push_display_message(DisplayMessage::system(format!(
+                    "⏸ Auto-poke paused after {AUTO_POKE_MAX_PER_USER_INPUT} automatic follow-ups. {} todo{} still open: send a message to continue.",
+                    incomplete.len(),
+                    if incomplete.len() == 1 { "" } else { "s" },
+                )));
+            }
             return false;
         }
 
@@ -1967,6 +2006,7 @@ impl App {
         self.todo_completion_gate_attempts = 0;
         self.last_auto_poke_fingerprint = Some(fingerprint);
         self.auto_poke_attempts += 1;
+        self.auto_pokes_since_user_input = self.auto_pokes_since_user_input.saturating_add(1);
         self.queued_messages.push(poke_message);
         self.pending_queued_dispatch = true;
         true
@@ -1983,7 +2023,7 @@ impl App {
         if incomplete.is_empty() {
             return None;
         }
-        serde_json::to_string(&incomplete).ok()
+        Some(poke_progress_fingerprint(&incomplete))
     }
 
     /// Another window attached to this session started a turn. Show what it
@@ -2986,23 +3026,9 @@ pub(super) fn handle_global_control_shortcuts(
                     app.set_status_notice("Interrupting...");
                 }
             } else if !app.input.is_empty() {
-                // First Ctrl+C: clear the input box
-                app.input.clear();
-                let detached = app
-                    .pending_images
-                    .iter()
-                    .filter(|(_, data)| !data.is_empty())
-                    .count();
-                app.pending_images.clear();
-                app.cursor_pos = 0;
-                if detached > 0 {
-                    app.set_status_notice(format!(
-                        "Input cleared · Detached {detached} image{} · 0 attached. Press Ctrl+C again to quit",
-                        if detached == 1 { "" } else { "s" }
-                    ));
-                } else {
-                    app.set_status_notice("Input cleared. Press Ctrl+C again to quit");
-                }
+                // First Ctrl+C: clear the input box and arm quit.
+                app.remember_input_undo_state();
+                app.clear_input_and_arm_quit();
             } else {
                 // Second Ctrl+C (input already empty): proceed with quit
                 app.handle_quit_request();
@@ -3190,7 +3216,28 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode, modifiers: KeyModif
     }
 }
 
+/// Automatic todo follow-ups allowed per user message (see
+/// `schedule_auto_poke_followup_after_response`).
+pub(super) const AUTO_POKE_MAX_PER_USER_INPUT: u16 = 12;
+
+/// Auto-poke progress identity: which todos are open, their status and what
+/// they say. Deliberately ignores bookkeeping fields (confidence and its
+/// history, notes): a model that re-scores its todos every turn must not reset
+/// the stall counter. Rewording a todo still counts as a change; the
+/// per-message chain budget bounds that case.
+fn poke_progress_fingerprint(todos: &[crate::todo::TodoItem]) -> String {
+    todos
+        .iter()
+        .map(|todo| format!("{}={}:{}", todo.id, todo.status, todo.content))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 pub(super) fn take_prepared_input(app: &mut App) -> PreparedInput {
+    // A real user message refills the automatic follow-up budget and resumes
+    // a queue paused after an error.
+    app.auto_pokes_since_user_input = 0;
+    app.resume_queue_after_error();
     promote_dropped_images(app);
     let raw_input = std::mem::take(&mut app.input);
     app.record_prompt_history(&raw_input);
@@ -3597,6 +3644,13 @@ impl App {
         // pre-resize offset, which looks like the view jumping up and sliding
         // back down (issue #1412). Snap to the new bottom on the next frame.
         crate::tui::ui::request_tail_follow_snap();
+        // The idle-animation and spinner fast paths compare against ratatui's
+        // cached buffer area, which only learns the new size inside a full
+        // `Terminal::draw` (autoresize). Force one so a resize can never be
+        // answered by a partial repaint at the old geometry, which left
+        // old-width rows on screen for the terminal to reflow into overlapping
+        // lines.
+        self.request_full_repaint();
         true
     }
 
@@ -4437,14 +4491,28 @@ impl App {
                     &combined,
                     self.provider.reasoning_effort().as_deref(),
                 );
-                self.add_provider_message(Message::user(&combined));
-                self.session.add_message(
-                    Role::User,
-                    vec![ContentBlock::Text {
+                let images = std::mem::take(&mut self.queued_message_images);
+                if images.is_empty() {
+                    self.add_provider_message(Message::user(&combined));
+                    self.session.add_message(
+                        Role::User,
+                        vec![ContentBlock::Text {
+                            text: combined.clone(),
+                            cache_control: None,
+                        }],
+                    );
+                } else {
+                    self.add_provider_message(Message::user_with_images(&combined, images.clone()));
+                    let mut blocks: Vec<ContentBlock> = images
+                        .into_iter()
+                        .map(|(media_type, data)| ContentBlock::Image { media_type, data })
+                        .collect();
+                    blocks.push(ContentBlock::Text {
                         text: combined.clone(),
                         cache_control: None,
-                    }],
-                );
+                    });
+                    self.session.add_message(Role::User, blocks);
+                }
             }
             self.append_turn_system_reminder(turn_reminder);
             self.session_save_pending = true;

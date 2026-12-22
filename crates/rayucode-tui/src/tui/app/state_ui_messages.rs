@@ -637,6 +637,51 @@ impl App {
             .then_some(status)
     }
 
+    /// Seconds a background row has been running (or ran, once finished).
+    pub(super) fn background_task_elapsed_secs(&self, task_id: &str) -> u64 {
+        self.background_task_times
+            .get(task_id)
+            .map(|(started, ended)| {
+                ended
+                    .unwrap_or_else(std::time::Instant::now)
+                    .saturating_duration_since(*started)
+                    .as_secs()
+            })
+            .unwrap_or(0)
+    }
+
+    /// A row only finishes on a `BackgroundTaskCompleted` event, so a task
+    /// whose process died (killed, daemon restart) stayed "running" forever,
+    /// inflating the background count and blocking idle hibernation. Every few
+    /// seconds, check running rows against their status file: a recorded
+    /// non-running status, or a dead owner process, marks the row failed. An
+    /// unreadable or missing status file proves nothing and is left alone.
+    fn fail_background_rows_whose_process_died(&mut self, now: std::time::Instant) -> bool {
+        const LIVENESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+        if crate::tui::is_ssh_remote()
+            || self
+                .background_liveness_checked_at
+                .is_some_and(|at| now.saturating_duration_since(at) < LIVENESS_CHECK_INTERVAL)
+        {
+            return false;
+        }
+        self.background_liveness_checked_at = Some(now);
+        let finished: Vec<(String, String, crate::tui::BackgroundTaskRowStatus)> = self
+            .background_task_rows
+            .iter()
+            .filter(|row| row.status == crate::tui::BackgroundTaskRowStatus::Running)
+            .filter_map(|row| {
+                background_task_finished_status(&row.task_id)
+                    .map(|status| (row.task_id.clone(), row.label.clone(), status))
+            })
+            .collect();
+        let changed = !finished.is_empty();
+        for (task_id, label, status) in finished {
+            self.finish_background_task(task_id, label, status);
+        }
+        changed
+    }
+
     pub(super) fn all_open_todos_are_paused(&self) -> bool {
         let open = super::commands::incomplete_poke_todos(self);
         !open.is_empty()
@@ -647,9 +692,15 @@ impl App {
 
     fn retain_latest_background_tasks(&mut self) {
         const MAX_TRACKED_BACKGROUND_TASKS: usize = 8;
-        if self.background_task_rows.len() > MAX_TRACKED_BACKGROUND_TASKS {
-            let stale = self.background_task_rows.len() - MAX_TRACKED_BACKGROUND_TASKS;
-            self.background_task_rows.drain(..stale);
+        // Evict finished rows (oldest first) before ever dropping a running
+        // task: a quiet long-running task must stay visible and counted.
+        while self.background_task_rows.len() > MAX_TRACKED_BACKGROUND_TASKS {
+            let victim = self
+                .background_task_rows
+                .iter()
+                .position(|task| task.status != crate::tui::BackgroundTaskRowStatus::Running)
+                .unwrap_or(0);
+            self.background_task_rows.remove(victim);
         }
     }
 
@@ -676,9 +727,15 @@ impl App {
             }
             task.status = crate::tui::BackgroundTaskRowStatus::Running;
             task.completed_at = None;
+            if let Some(times) = self.background_task_times.get_mut(&task.task_id) {
+                times.1 = None;
+            }
             self.background_task_rows.push(task);
             return;
         }
+        self.background_task_times
+            .entry(task_id.clone())
+            .or_insert((std::time::Instant::now(), None));
         self.background_task_rows
             .push(crate::tui::BackgroundTaskRow {
                 task_id,
@@ -720,6 +777,11 @@ impl App {
         label: String,
         status: crate::tui::BackgroundTaskRowStatus,
     ) {
+        let now = std::time::Instant::now();
+        self.background_task_times
+            .entry(task_id.clone())
+            .or_insert((now, None))
+            .1 = Some(now);
         if let Some(index) = self
             .background_task_rows
             .iter()
@@ -755,13 +817,17 @@ impl App {
     pub(super) fn prune_irrelevant_background_tasks(&mut self) -> bool {
         const COMPLETED_TASK_VISIBILITY: std::time::Duration = std::time::Duration::from_secs(12);
         let now = std::time::Instant::now();
+        let failed_dead = self.fail_background_rows_whose_process_died(now);
         let previous_len = self.background_task_rows.len();
         self.background_task_rows.retain(|task| {
             task.completed_at.is_none_or(|completed_at| {
                 now.saturating_duration_since(completed_at) < COMPLETED_TASK_VISIBILITY
             })
         });
-        self.background_task_rows.len() != previous_len
+        let rows = &self.background_task_rows;
+        self.background_task_times
+            .retain(|task_id, _| rows.iter().any(|row| &row.task_id == task_id));
+        failed_dead || self.background_task_rows.len() != previous_len
     }
 
     pub(super) fn upsert_overnight_display_card(
@@ -1579,4 +1645,32 @@ mod tool_activity_tests {
             assert!(app.pending_tool_row("reconnected").is_none());
         });
     }
+}
+
+/// How a task shown as running actually ended, when there is positive
+/// evidence: the status file's own terminal state (a completed or superseded
+/// task is a success, not a failure), or Failed when the file still says
+/// Running but its owner process is gone. `None` means "still running, or
+/// unknown".
+fn background_task_finished_status(task_id: &str) -> Option<crate::tui::BackgroundTaskRowStatus> {
+    let bytes = std::fs::read(crate::background::global().status_path_for(task_id)).ok()?;
+    let status = serde_json::from_slice::<crate::background::TaskStatusFile>(&bytes).ok()?;
+    match status.status {
+        crate::bus::BackgroundTaskStatus::Completed
+        | crate::bus::BackgroundTaskStatus::Superseded => {
+            return Some(crate::tui::BackgroundTaskRowStatus::Completed);
+        }
+        crate::bus::BackgroundTaskStatus::Running => {}
+        _ => return Some(crate::tui::BackgroundTaskRowStatus::Failed),
+    }
+    let owner = if status.detached {
+        status.pid
+    } else {
+        status.owner_pid.or(status.pid)
+    };
+    owner
+        .is_some_and(|pid| {
+            pid != 0 && pid <= i32::MAX as u32 && !crate::platform::is_process_running(pid)
+        })
+        .then_some(crate::tui::BackgroundTaskRowStatus::Failed)
 }

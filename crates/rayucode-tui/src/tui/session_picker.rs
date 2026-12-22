@@ -1474,6 +1474,12 @@ impl SessionPicker {
                 self.delete_search_word_back();
                 self.search_edit_pending = true;
             }
+            // Widen or narrow the scope without losing the query: every plain
+            // character is search text here, so `s` cannot be used, and Esc /
+            // an empty Enter clear the query.
+            KeyCode::Tab => self.cycle_filter_mode(),
+            KeyCode::BackTab => self.cycle_filter_mode_backwards(),
+            KeyCode::Char('a') if ctrl => self.toggle_all_sessions_scope(),
             KeyCode::Char(c) => {
                 if ctrl && c == 'c' {
                     return Ok(OverlayAction::Close);

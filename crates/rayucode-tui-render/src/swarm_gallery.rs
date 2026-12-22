@@ -2056,7 +2056,7 @@ fn panel_header(total: usize, active: usize, focused: bool) -> Line<'static> {
     ];
     if focused {
         spans.push(Span::styled(
-            "  (j/k select · o pop out · esc)",
+            "  (j/k select · o pop out · x stop · esc)",
             Style::default().fg(rgb(110, 110, 120)),
         ));
     }

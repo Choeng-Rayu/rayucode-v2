@@ -180,7 +180,19 @@ pub(super) async fn spawn_tracked_live_turn(
         if pending > 0 {
             let _ = event_tx.send(ServerEvent::SoftInterruptQueue { pending });
         }
+        // A user/coordinator cancel marks the worker `stopped` before the
+        // turn unwinds; do not overwrite that with `ready`, which would report
+        // the worker to its coordinator and restart coordination after Esc.
+        let stopped_by_cancel = swarm
+            .members
+            .read()
+            .await
+            .get(&session_id)
+            .is_some_and(|member| member.status == "stopped");
         match result {
+            Ok(()) if stopped_by_cancel => {
+                let _ = event_tx.send(ServerEvent::Done { id: 0 });
+            }
             Ok(()) => {
                 update_member_status_with_report(
                     &session_id,

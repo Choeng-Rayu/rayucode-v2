@@ -207,7 +207,16 @@ fn context_prefix_for(ctx: &LogContext) -> String {
 
 pub struct Logger {
     file: File,
+    dir: PathBuf,
+    /// Day the open file belongs to; a write on a later day switches files.
+    date: chrono::NaiveDate,
+    /// Bytes in the open file, for the per-file size cap.
+    bytes: u64,
 }
+
+/// Per-file cap. A busy daemon writes ~1.5 MB per active hour; a runaway loop
+/// could write far more. Past this the day continues in `rayu-<date>.<n>.log`.
+const MAX_LOG_FILE_BYTES: u64 = 100 * 1024 * 1024;
 
 fn log_dir() -> Option<PathBuf> {
     rayucode_storage::logs_dir().ok()
@@ -217,32 +226,91 @@ impl Logger {
     fn new() -> Option<Self> {
         let log_dir = log_dir()?;
         rayucode_storage::ensure_dir(&log_dir).ok()?;
+        Self::new_in(log_dir, Local::now())
+    }
 
-        // Use date-based log file
-        let date = Local::now().format("%Y-%m-%d");
-        let path = log_dir.join(format!("rayu-{}.log", date));
-
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok()?;
-
-        Some(Self { file })
+    fn new_in(dir: PathBuf, now: chrono::DateTime<Local>) -> Option<Self> {
+        let date = now.date_naive();
+        let (file, bytes) = open_log_file(&dir, date)?;
+        Some(Self {
+            file,
+            dir,
+            date,
+            bytes,
+        })
     }
 
     fn write(&mut self, level: &str, message: &str) {
-        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        self.write_at(level, message, Local::now());
+    }
+
+    fn write_at(&mut self, level: &str, message: &str, now: chrono::DateTime<Local>) {
+        self.roll_if_needed(now);
+        let timestamp = now.format("%Y-%m-%d %H:%M:%S%.3f");
         let ctx = context_prefix();
         let line = format!("[{}] [{}] {}{}\n", timestamp, level, ctx, message);
         if let Err(err) = self.file.write_all(line.as_bytes()) {
             eprintln!("rayu logger write failed: {err}");
             return;
         }
+        self.bytes += line.len() as u64;
         if let Err(err) = self.file.flush() {
             eprintln!("rayu logger flush failed: {err}");
         }
     }
+
+    /// A long-running process (the shared daemon runs for weeks) used to keep
+    /// appending to the file of the day it started, forever: one ever-growing
+    /// file that the 7-day cleanup could never delete because it was always
+    /// being written. Switch to the new day's file at the first write after
+    /// midnight (pruning old days in the background), and start a numbered
+    /// part when one day's file passes the size cap.
+    fn roll_if_needed(&mut self, now: chrono::DateTime<Local>) {
+        let today = now.date_naive();
+        if today != self.date {
+            if let Some((file, bytes)) = open_log_file(&self.dir, today) {
+                self.file = file;
+                self.bytes = bytes;
+                self.date = today;
+                let dir = self.dir.clone();
+                std::thread::Builder::new()
+                    .name("rayu-log-cleanup".to_string())
+                    .spawn(move || cleanup_old_logs_in(&dir, Local::now()))
+                    .ok();
+            }
+            return;
+        }
+        if self.bytes >= MAX_LOG_FILE_BYTES {
+            let current = log_file_path(&self.dir, self.date);
+            let rolled = (1..1000)
+                .map(|part| {
+                    self.dir
+                        .join(format!("rayu-{}.{part}.log", self.date.format("%Y-%m-%d")))
+                })
+                .find(|candidate| !candidate.exists());
+            if let Some(rolled) = rolled
+                && fs::rename(&current, &rolled).is_ok()
+                && let Some((file, bytes)) = open_log_file(&self.dir, self.date)
+            {
+                self.file = file;
+                self.bytes = bytes;
+            }
+        }
+    }
+}
+
+fn log_file_path(dir: &std::path::Path, date: chrono::NaiveDate) -> PathBuf {
+    dir.join(format!("rayu-{}.log", date.format("%Y-%m-%d")))
+}
+
+fn open_log_file(dir: &std::path::Path, date: chrono::NaiveDate) -> Option<(File, u64)> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file_path(dir, date))
+        .ok()?;
+    let bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    Some((file, bytes))
 }
 
 /// Initialize the logger (call once at startup)
@@ -860,5 +928,42 @@ mod tests {
         let prefix = context_prefix_for(&ctx);
         assert!(prefix.starts_with("[ses:"));
         assert!(prefix.ends_with("] "));
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    /// A logger that keeps running past midnight writes the new day's file
+    /// instead of growing the start day's file forever.
+    #[test]
+    fn logger_switches_to_the_new_day_file_after_midnight() {
+        let dir = tempfile::tempdir().unwrap();
+        let day1 = Local.with_ymd_and_hms(2026, 12, 22, 23, 59, 0).unwrap();
+        let day2 = Local.with_ymd_and_hms(2026, 12, 23, 0, 0, 5).unwrap();
+        let mut logger = Logger::new_in(dir.path().to_path_buf(), day1).unwrap();
+        logger.write_at("INFO", "before midnight", day1);
+        logger.write_at("INFO", "after midnight", day2);
+        let first = fs::read_to_string(dir.path().join("rayu-2026-12-22.log")).unwrap();
+        let second = fs::read_to_string(dir.path().join("rayu-2026-12-23.log")).unwrap();
+        assert!(first.contains("before midnight") && !first.contains("after midnight"));
+        assert!(second.contains("after midnight"));
+    }
+
+    /// One day's file is capped; the day continues in a numbered part.
+    #[test]
+    fn logger_rolls_a_part_when_the_day_file_passes_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Local.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap();
+        let mut logger = Logger::new_in(dir.path().to_path_buf(), now).unwrap();
+        logger.write_at("INFO", "old part", now);
+        logger.bytes = MAX_LOG_FILE_BYTES;
+        logger.write_at("INFO", "new part", now);
+        let rolled = fs::read_to_string(dir.path().join("rayu-2026-12-22.1.log")).unwrap();
+        let current = fs::read_to_string(dir.path().join("rayu-2026-12-22.log")).unwrap();
+        assert!(rolled.contains("old part"));
+        assert!(current.contains("new part") && !current.contains("old part"));
     }
 }

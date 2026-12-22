@@ -1101,6 +1101,12 @@ impl crate::tui::TuiState for App {
         self.command_suggestion_selected
     }
 
+    fn hovered_link_span(&self) -> Option<(u16, u16, u16)> {
+        self.hovered_link
+            .as_ref()
+            .map(|(row, start, end, _)| (*row, *start, *end))
+    }
+
     fn prompt_history_search(&self) -> Option<crate::tui::PromptHistorySearchView> {
         self.prompt_history_search_view()
     }
@@ -1346,7 +1352,7 @@ impl crate::tui::TuiState for App {
     }
 
     fn animation_elapsed(&self) -> f32 {
-        self.app_started.elapsed().as_secs_f32()
+        animation_clock_secs(self.app_started.elapsed())
     }
 
     fn rate_limit_remaining(&self) -> Option<Duration> {
@@ -2572,6 +2578,10 @@ impl App {
                 super::commands::handle_swarm_prompt_command(self, "/swarm-prompt");
                 true
             }
+            Some(SwarmPanelAction::Stop) => {
+                self.stop_selected_swarm_agent();
+                true
+            }
             Some(SwarmPanelAction::Exit) => {
                 self.swarm_panel_focused = false;
                 self.swarm_panel_full_page = false;
@@ -2672,6 +2682,52 @@ impl App {
                     Some(format!("Failed to open {label}: {e}"));
             }
         }
+    }
+
+    /// Alt+X in the focused agent panel: stop the selected agent, like `x` in
+    /// Claude Code's background-task list. The first press names the agent
+    /// and asks; a second press within a few seconds queues the stop (the same
+    /// `CommStop` the /activity dashboard sends after its confirmation).
+    pub(crate) fn stop_selected_swarm_agent(&mut self) {
+        const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+        let members = self.inline_swarm_members();
+        let order = crate::tui::info_widget::swarm_gallery::members_display_order(&members);
+        let idx = self.swarm_panel_selected.min(order.len().saturating_sub(1));
+        let Some(session_id) = order.get(idx).cloned() else {
+            self.set_status_notice("No agent selected");
+            return;
+        };
+        let label = members
+            .iter()
+            .find(|m| m.session_id == session_id)
+            .and_then(|m| m.friendly_name.clone())
+            .unwrap_or_else(|| session_id.chars().take(8).collect());
+        if !self.is_remote {
+            self.set_status_notice("Stopping agents requires a connected daemon session");
+            return;
+        }
+        let now = std::time::Instant::now();
+        let confirmed = self
+            .swarm_panel_stop_armed
+            .as_ref()
+            .is_some_and(|(armed, at)| {
+                armed == &session_id && now.saturating_duration_since(*at) <= CONFIRM_WINDOW
+            });
+        if !confirmed {
+            self.swarm_panel_stop_armed = Some((session_id, now));
+            self.set_status_notice(format!("Stop {label}? Press Alt+X again to stop it"));
+            return;
+        }
+        self.swarm_panel_stop_armed = None;
+        let from = self.current_activity_session_id();
+        self.activity_dashboard.pending_actions.push_back(
+            super::activity_dashboard::DashboardRemoteAction::CommStop {
+                session_id: from,
+                target_session_id: session_id,
+                label: label.clone(),
+            },
+        );
+        self.set_status_notice(format!("Stopping {label}…"));
     }
 
     fn pop_out_selected_swarm_agent_with_launcher(
@@ -2859,6 +2915,8 @@ pub(crate) enum SwarmPanelAction {
     SelectPrev,
     PopOut,
     OpenPrompt,
+    /// Stop the selected agent (asks for a second press first).
+    Stop,
     Exit,
 }
 
@@ -2892,6 +2950,7 @@ pub(crate) fn swarm_panel_action_for_key(
         KeyCode::Down | KeyCode::Char('j') if alt => Some(SwarmPanelAction::SelectNext),
         KeyCode::Up | KeyCode::Char('k') if alt => Some(SwarmPanelAction::SelectPrev),
         KeyCode::Char('o') | KeyCode::Enter if alt => Some(SwarmPanelAction::PopOut),
+        KeyCode::Char('x') if alt => Some(SwarmPanelAction::Stop),
         KeyCode::Char('P') if alt => Some(SwarmPanelAction::OpenPrompt),
         KeyCode::Char('p') if alt && modifiers.contains(KeyModifiers::SHIFT) => {
             Some(SwarmPanelAction::OpenPrompt)
@@ -2900,6 +2959,7 @@ pub(crate) fn swarm_panel_action_for_key(
             Some('j') => Some(SwarmPanelAction::SelectNext),
             Some('k') => Some(SwarmPanelAction::SelectPrev),
             Some('o') => Some(SwarmPanelAction::PopOut),
+            Some('x') => Some(SwarmPanelAction::Stop),
             _ => None,
         },
     }
@@ -3098,5 +3158,37 @@ mod inline_swarm_subtree_tests {
             ids(filter_inline_swarm_subtree(&members, "me")),
             vec!["child"]
         );
+    }
+}
+
+/// Seconds for animations (spinner frames, rotating tips, idle animation),
+/// wrapped once a day and computed in f64. An f32 of seconds since start loses
+/// precision as uptime grows: after ~12 days its step is 0.125 s, coarser
+/// than a 12.5 fps spinner frame, so a client left open for weeks stuttered.
+/// Every consumer is periodic, so a daily wrap is invisible; within a day the
+/// step stays under 8 ms.
+pub(crate) fn animation_clock_secs(uptime: std::time::Duration) -> f32 {
+    (uptime.as_secs_f64() % 86_400.0) as f32
+}
+
+#[cfg(test)]
+mod animation_clock_tests {
+    use super::animation_clock_secs;
+    use std::time::Duration;
+
+    /// After a month of uptime, consecutive spinner frames (80 ms apart) are
+    /// still distinct.
+    #[test]
+    fn spinner_frames_stay_distinct_after_a_month_of_uptime() {
+        let month = Duration::from_secs(30 * 86_400) + Duration::from_millis(80_030_010);
+        let frame = |d: Duration| (animation_clock_secs(d) * 12.5) as u64;
+        // Ten consecutive 80 ms steps advance ten frames, as on day one.
+        let frames: Vec<u64> = (0..10)
+            .map(|step| frame(month + Duration::from_millis(80 * step)))
+            .collect();
+        for pair in frames.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1, "{frames:?}");
+        }
+        assert!(animation_clock_secs(month) < 86_400.0);
     }
 }

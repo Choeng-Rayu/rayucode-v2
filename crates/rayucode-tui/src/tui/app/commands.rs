@@ -617,6 +617,57 @@ fn derive_subagent_description(prompt: &str) -> String {
     }
 }
 
+/// Byte offset where the `--model` value starts, while that value is what the
+/// user is typing at the end of a `/subagent` command.
+pub(super) fn subagent_model_value_start(input: &str) -> Option<usize> {
+    let rest = input.strip_prefix("/subagent")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut tokens = rest.split_whitespace().peekable();
+    while let Some(flag) = tokens.next() {
+        if !matches!(flag, "--type" | "--model" | "--continue") {
+            return None;
+        }
+        let value = tokens.next();
+        if flag != "--model" {
+            continue;
+        }
+        let ends_with_space = input.ends_with(char::is_whitespace);
+        match value {
+            None if ends_with_space => return Some(input.len()),
+            Some(value) if tokens.peek().is_none() && !ends_with_space => {
+                return Some(input.len() - value.len());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Report an unusable `/subagent` command. An unfinished one goes back into the
+/// composer so the user can complete it instead of typing it again.
+pub(super) fn report_subagent_spec_error(app: &mut App, command: &str, error: &str) {
+    let hint = if error.starts_with("Missing prompt") {
+        "Type the task for the subagent, then press Enter"
+    } else if error.starts_with("Missing value for --model") {
+        "Choose a model from the list, or type its name"
+    } else if error.starts_with("Missing value") {
+        "Finish the last option, then type the task"
+    } else {
+        ""
+    };
+    if hint.is_empty() || !app.input.is_empty() {
+        app.push_display_message(DisplayMessage::error(format!(
+            "{error}\nUsage: /subagent [--type <kind>] [--model <name>] [--continue <session_id>] <prompt>"
+        )));
+        return;
+    }
+    app.input = format!("{} ", command.trim_end());
+    app.cursor_pos = app.input.len();
+    app.set_status_notice(hint);
+}
+
 pub(super) fn parse_manual_subagent_spec(rest: &str) -> Result<ManualSubagentSpec, String> {
     let mut iter = rest.split_whitespace().peekable();
     let mut subagent_type = "general".to_string();
@@ -919,12 +970,7 @@ fn handle_subagent_command(app: &mut App, trimmed: &str) -> bool {
 
     match parse_manual_subagent_spec(rest) {
         Ok(spec) => launch_manual_subagent(app, spec),
-        Err(error) => {
-            app.push_display_message(DisplayMessage::error(format!(
-                "{}\nUsage: /subagent [--type <kind>] [--model <name>] [--continue <session_id>] <prompt>",
-                error
-            )));
-        }
+        Err(error) => report_subagent_spec_error(app, trimmed, &error),
     }
     true
 }
@@ -1843,6 +1889,11 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
 
     if trimmed == "/active" {
         app.open_active_sessions_picker();
+        return true;
+    }
+
+    if trimmed == "/peers" || trimmed == "/list-agents" {
+        show_peers(app);
         return true;
     }
 
@@ -3916,3 +3967,51 @@ pub(super) fn handle_telemetry_command(app: &mut App, trimmed: &str) -> bool {
 #[cfg(test)]
 #[path = "commands_tests.rs"]
 mod tests;
+
+/// `/peers`: who this session can talk to (other open sessions and its own
+/// workers), plus how it treats messages from unrelated sessions.
+pub(super) fn show_peers(app: &mut App) {
+    let me = active_session_id(app);
+    let mut lines = vec![
+        "**Connected sessions and agents**".to_string(),
+        String::new(),
+    ];
+    if app.remote_swarm_members.is_empty() {
+        lines.push("No other sessions or agents are connected to this one.".to_string());
+    }
+    for member in &app.remote_swarm_members {
+        let name = member.friendly_name.clone().unwrap_or_else(|| {
+            crate::id::extract_session_name(&member.session_id)
+                .unwrap_or(&member.session_id)
+                .to_string()
+        });
+        let you = if member.session_id == me {
+            " (you)"
+        } else {
+            ""
+        };
+        let role = member.role.as_deref().unwrap_or("agent");
+        let kind = if member.is_headless == Some(true) {
+            "worker"
+        } else {
+            "session"
+        };
+        let task = member
+            .task_label
+            .as_deref()
+            .or(member.detail.as_deref())
+            .map(|task| format!(" · {}", task.lines().next().unwrap_or_default()))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- **{name}**{you} · {kind} · {role} · {}{task}",
+            member.status
+        ));
+    }
+    let policy = crate::config::config().agents.swarm_incoming;
+    lines.push(String::new());
+    lines.push(format!(
+        "Messages from unrelated sessions: **{}**. Change it in config.toml under `[agents]` with `swarm_incoming = \"allow\" | \"notify\" | \"refuse\"` (your own subagents can always reach you). A message from another agent can never approve a permission or answer a question for you.",
+        policy.as_str()
+    ));
+    app.push_display_message(DisplayMessage::system(lines.join("\n")));
+}

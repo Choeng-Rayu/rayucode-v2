@@ -1316,3 +1316,236 @@ async fn cancel_disarms_stall_watchdog_and_publishes_completion_bus_event() -> R
     }
     Ok(())
 }
+
+/// Stop asks the command's process group to exit (SIGTERM) before the hard
+/// kill, so tools that clean up on SIGTERM get to.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_sends_sigterm_to_the_process_group_before_killing() -> Result<()> {
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let marker = tmp.path().join("got-term");
+    let marker_for_task = marker.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let info = manager
+        .spawn_with_notify(
+            "bash",
+            None,
+            "ses_graceful",
+            false,
+            false,
+            move |output_path| async move {
+                let mut child = tokio::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!(
+                        "trap 'echo stopped > {}; exit 0' TERM; while :; do sleep 0.05; done",
+                        marker_for_task.display()
+                    ))
+                    .process_group(0)
+                    .kill_on_drop(true)
+                    .spawn()?;
+                std::fs::write(
+                    output_path.with_extension("pgid"),
+                    child.id().unwrap().to_string(),
+                )?;
+                let _ = started_tx.send(());
+                let _ = child.wait().await;
+                Ok(TaskResult::completed(Some(0)))
+            },
+        )
+        .await;
+    started_rx.await?;
+    sleep(Duration::from_millis(100)).await;
+    assert!(
+        manager
+            .cancel_with_grace(&info.task_id, Duration::from_secs(3))
+            .await?
+    );
+    assert!(
+        marker.exists(),
+        "the command saw SIGTERM before being killed"
+    );
+    Ok(())
+}
+
+/// A task whose owning process died while its command's process group still
+/// runs (a dev server) is adopted as a detached task: still Running, and stop
+/// ends the group.
+#[cfg(unix)]
+#[tokio::test]
+async fn orphan_with_live_process_group_is_adopted_and_stoppable() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+
+    let mut dead_owner = std::process::Command::new("true").spawn()?;
+    let dead_pid = dead_owner.id();
+    dead_owner.wait()?;
+    let mut server = std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()?;
+    let pgid = server.id();
+
+    let task_id = "orphan_server_task";
+    let mut status = running_status_fixture(task_id, "ses_orphan");
+    status.owner_pid = Some(dead_pid);
+    status.owner_instance = Some("a-previous-process".to_string());
+    std::fs::write(
+        manager.status_path_for(task_id),
+        serde_json::to_string(&status)?,
+    )?;
+    std::fs::write(
+        manager.output_path_for(task_id).with_extension("pgid"),
+        pgid.to_string(),
+    )?;
+
+    let adopted = manager.status(task_id).await.expect("status");
+    assert_eq!(
+        adopted.status,
+        BackgroundTaskStatus::Running,
+        "still listed as running"
+    );
+    assert!(adopted.detached);
+    assert_eq!(adopted.pid, Some(pgid));
+
+    assert!(
+        manager
+            .cancel_with_grace(task_id, Duration::from_millis(300))
+            .await?
+    );
+    let _ = server.wait();
+    assert!(
+        !super::process_group_alive(pgid),
+        "stop ended the orphaned server"
+    );
+    Ok(())
+}
+
+/// A server reload stops running tasks gracefully (SIGTERM to their process
+/// group first) and announces each one as finished, instead of a silent kill.
+#[cfg(unix)]
+#[tokio::test]
+async fn reload_abort_terms_process_groups_and_announces_completion() -> Result<()> {
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let mut events = Bus::global().subscribe();
+    let marker = tmp.path().join("reload-term");
+    let marker_for_task = marker.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let info = manager
+        .spawn_with_notify(
+            "bash",
+            None,
+            "ses_reload_term",
+            true,
+            false,
+            move |output_path| async move {
+                let mut child = tokio::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!(
+                        "trap 'echo stopped > {}; exit 0' TERM; while :; do sleep 0.05; done",
+                        marker_for_task.display()
+                    ))
+                    .process_group(0)
+                    .kill_on_drop(true)
+                    .spawn()?;
+                std::fs::write(
+                    output_path.with_extension("pgid"),
+                    child.id().unwrap().to_string(),
+                )?;
+                let _ = started_tx.send(());
+                let _ = child.wait().await;
+                Ok(TaskResult::completed(Some(0)))
+            },
+        )
+        .await;
+    started_rx.await?;
+    sleep(Duration::from_millis(100)).await;
+
+    // A task that exits cleanly on SIGTERM finishes on its own (and publishes
+    // its own completion); one that does not is finalized as interrupted.
+    assert!(manager.abort_live_tasks_for_reload().await <= 1);
+    assert!(
+        marker.exists(),
+        "the task's process group got SIGTERM first"
+    );
+    let announced = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(BusEvent::BackgroundTaskCompleted(done)) = events.recv().await
+                && done.task_id == info.task_id
+            {
+                return done;
+            }
+        }
+    })
+    .await
+    .expect("a completion event is published for the task");
+    assert_eq!(announced.task_id, info.task_id);
+    Ok(())
+}
+
+/// Starting the same command again in the same session and folder is
+/// detectable while the first one still runs (and not once it has finished).
+#[tokio::test]
+async fn running_task_with_command_finds_a_live_duplicate() -> Result<()> {
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let signature = "/repo\nnpm run dev".to_string();
+    let recorded = signature.clone();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let info = manager
+        .spawn_with_notify(
+            "bash",
+            None,
+            "ses_dup",
+            false,
+            false,
+            move |output_path| async move {
+                std::fs::write(output_path.with_extension("cmd"), &recorded)?;
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                Ok(TaskResult::completed(Some(0)))
+            },
+        )
+        .await;
+    started_rx.await?;
+
+    assert_eq!(
+        manager
+            .running_task_with_command("ses_dup", &signature)
+            .await,
+        Some(info.task_id.clone())
+    );
+    assert_eq!(
+        manager
+            .running_task_with_command("ses_other", &signature)
+            .await,
+        None
+    );
+    assert_eq!(
+        manager
+            .running_task_with_command("ses_dup", "/repo\ncargo run")
+            .await,
+        None
+    );
+
+    let _ = release_tx.send(());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while manager
+        .running_task_with_command("ses_dup", &signature)
+        .await
+        .is_some()
+        && std::time::Instant::now() < deadline
+    {
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        manager
+            .running_task_with_command("ses_dup", &signature)
+            .await,
+        None
+    );
+    Ok(())
+}

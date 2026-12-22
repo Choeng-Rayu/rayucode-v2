@@ -123,7 +123,12 @@ pub(super) fn push_user_prompt_lines(
                     format!("{}", prompt_num),
                     user_prompt_number_style(num_color),
                 ),
-                Span::styled("› ", user_prompt_accent_style()),
+                // The chevron shares the number's color so each prompt reads
+                // as one unit (`2›`), like the composer's `3❯`.
+                Span::styled(
+                    "› ",
+                    user_prompt_number_style(num_color).add_modifier(Modifier::BOLD),
+                ),
             ]
         } else {
             vec![Span::styled(

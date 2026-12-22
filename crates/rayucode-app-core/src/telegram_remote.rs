@@ -341,6 +341,28 @@ fn path() -> Result<PathBuf> {
     Ok(crate::storage::rayu_dir()?.join("telegram-remote.json"))
 }
 
+/// Marker written by `telegram disconnect local_only`: the user chose to stop
+/// Telegram control of *this* host while the account stays linked elsewhere.
+fn local_opt_out_path() -> Result<PathBuf> {
+    Ok(crate::storage::rayu_dir()?.join("telegram-remote.local-off"))
+}
+
+/// True after `disconnect local_only` on this host, until the user links or
+/// syncs again here. Automatic paths (the background bridge loop and
+/// `telegram status`) must not re-adopt the account's hosted link while this
+/// is set: without it the host reconnected itself within ~60 s of a local
+/// disconnect and accepted Telegram commands again.
+pub fn local_auto_link_disabled() -> bool {
+    local_opt_out_path().is_ok_and(|path| path.exists())
+}
+
+/// An explicit `telegram sync` / `link_*` on this host ends the local opt-out.
+pub fn clear_local_auto_link_opt_out() {
+    if let Ok(path) = local_opt_out_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub fn settings_path() -> Result<PathBuf> {
     path()
 }
@@ -691,6 +713,8 @@ pub fn disconnect_local(link: &Link) -> Result<()> {
     if !replace(Some(link.generation), None)? {
         bail!("Telegram settings changed. Check rayu telegram status.");
     }
+    // Remember the choice so automatic reconciliation does not undo it.
+    std::fs::write(local_opt_out_path()?, b"disconnected locally\n")?;
     Ok(())
 }
 
@@ -792,6 +816,36 @@ mod tests {
         assert_eq!(reset.after, 0);
         assert_eq!(reset.generation, cursor.generation);
         assert_eq!(cursor.for_poll(&hosted, new_poll).after, 800_000);
+    }
+
+    /// `disconnect local_only` must stick: the host may not re-adopt the
+    /// account's hosted link automatically until the user syncs or links
+    /// again on this host.
+    #[test]
+    fn local_disconnect_blocks_automatic_relink_until_explicit_sync() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let mut link = Link::new(
+            "test_bot".into(),
+            Mode::BotFather {
+                token: "123:abc".into(),
+                bot_id: 123,
+            },
+        );
+        link.owner = Some(999);
+        assert!(replace(None, Some(&link)).unwrap());
+        let stored = load().unwrap().expect("linked");
+        assert!(!local_auto_link_disabled());
+
+        disconnect_local(&stored).unwrap();
+        assert!(load().unwrap().is_none());
+        assert!(local_auto_link_disabled(), "the local opt-out is recorded");
+
+        clear_local_auto_link_opt_out();
+        assert!(!local_auto_link_disabled(), "an explicit sync/link ends it");
+        crate::env::remove_var("RAYU_HOME");
     }
 
     #[test]

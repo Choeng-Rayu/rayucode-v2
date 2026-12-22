@@ -1678,3 +1678,57 @@ fn test_click_on_inline_image_body_cycles_level() {
 mod image_zoom;
 
 include!("math_selection.rs");
+
+/// Hovering a link records its full on-screen span (so it can be drawn
+/// underlined); moving off clears it. A web link needs a confirming second
+/// click on the same link; the first click only asks.
+#[test]
+fn test_link_hover_tracks_span_and_web_links_need_a_second_click() {
+    let _render_lock = scroll_render_test_lock();
+    let mut app = create_test_app();
+    crate::tui::ui::clear_copy_viewport_snapshot();
+    crate::tui::ui::record_copy_viewport_snapshot(
+        std::sync::Arc::new(vec!["Docs: https://example.com/docs".to_string()]),
+        std::sync::Arc::new(vec![0]),
+        std::sync::Arc::new(vec!["Docs: https://example.com/docs".to_string()]),
+        std::sync::Arc::new(vec![crate::tui::ui::WrappedLineMap {
+            raw_line: 0,
+            start_col: 0,
+            end_col: 30,
+        }]),
+        0,
+        1,
+        Rect::new(0, 0, 80, 5),
+        &[0],
+    );
+
+    assert!(app.handle_mouse_hover(10, 0), "entering a link needs a redraw");
+    let (row, start, end, target) = app.hovered_link.clone().expect("link hovered");
+    assert_eq!(target, "https://example.com/docs");
+    assert_eq!(row, 0);
+    assert_eq!((start, end), (6, 29), "the whole visible URL is the hover span");
+    assert!(
+        !app.handle_mouse_hover(20, 0),
+        "moving within the same link does not redraw"
+    );
+    assert!(app.handle_mouse_hover(2, 0), "leaving the link needs a redraw");
+    assert!(app.hovered_link.is_none());
+
+    assert!(
+        !app.confirm_web_link_open("https://example.com/docs"),
+        "first click asks"
+    );
+    assert!(
+        app.status_notice()
+            .is_some_and(|notice| notice.contains("Click it again to open"))
+    );
+    assert!(
+        !app.confirm_web_link_open("https://example.com/other"),
+        "a different link restarts the question"
+    );
+    assert!(
+        app.confirm_web_link_open("https://example.com/other"),
+        "second click on the same link opens it"
+    );
+    assert!(app.confirm_web_link_open("/tmp/local-file.md"), "local paths open directly");
+}

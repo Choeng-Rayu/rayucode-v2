@@ -152,6 +152,16 @@ pub(in crate::tui::app) async fn submit_prepared_remote_input(
         return Ok(());
     }
 
+    // A failed prompt is waiting for its automatic resend (rate-limit reset or
+    // network recovery). Sending this one now would overwrite the held prompt
+    // and it would never be retried; queue it right behind instead.
+    if app.remote_retry_hold_active() {
+        app.queued_messages.push(prepared.expanded);
+        app.queued_message_images.extend(prepared.images);
+        app.set_status_notice("Queued: waiting to retry your previous message first");
+        return Ok(());
+    }
+
     app.commit_pending_streaming_assistant_message();
     // A manually submitted prompt supersedes any armed post-error fallback
     // offer (and its staged resend): the user chose to continue differently.

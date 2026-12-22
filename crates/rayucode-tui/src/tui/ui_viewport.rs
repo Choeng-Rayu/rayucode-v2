@@ -1408,7 +1408,7 @@ pub(super) fn draw_messages(
                 .map(|(num, text)| {
                     let mut line = Line::from(vec![
                         Span::styled(num, dim_style.fg(dim_color()).bg(user_bg())),
-                        Span::styled("› ", dim_style.fg(user_color()).bg(user_bg())),
+                        Span::styled("› ", dim_style.fg(dim_color()).bg(user_bg())),
                         Span::styled(text, dim_style.fg(user_text()).bg(user_bg())),
                     ]);
                     if line.width() > width {

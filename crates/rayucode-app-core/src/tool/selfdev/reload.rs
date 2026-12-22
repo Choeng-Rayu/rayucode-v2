@@ -118,7 +118,7 @@ impl ReloadContext {
     }
 
     pub fn interrupted_session_continuation_message() -> String {
-        "Your session was interrupted by a server reload while a tool was running. The tool was aborted and results may be incomplete. Continue exactly where you left off and do not ask the user what to do next.".to_string()
+        "Your session was interrupted by a server reload while a tool was running. The tool was aborted and results may be incomplete. Continue exactly where you left off and do not ask the user what to do next. If no task was clearly in progress, reply with one short sentence and stop: do not investigate the repository (git status, diff, log or re-reading files) just to rebuild context.".to_string()
     }
 
     pub fn recovery_continuation_message(

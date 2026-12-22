@@ -564,7 +564,9 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 )
             };
             app.push_display_message(DisplayMessage::system(status));
-            let _ = begin_remote_send(
+            let resend_is_user_prompt = !pending.is_system && !pending.auto_retry;
+            let resend_content = pending.content.clone();
+            if let Err(error) = begin_remote_send(
                 app,
                 remote,
                 pending.content,
@@ -574,7 +576,27 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 pending.auto_retry,
                 pending.retry_attempts,
             )
-            .await;
+            .await
+            {
+                // Used to be `let _ =`: the transcript ended at "Retrying..."
+                // and, for a typed prompt, the prompt was gone.
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Retry could not be sent: {error}"
+                )));
+                if !app.schedule_pending_remote_retry("⚠ Retry send failed.") {
+                    app.clear_pending_remote_retry();
+                    app.restore_failed_input_to_box();
+                    if resend_is_user_prompt
+                        && app.input.is_empty()
+                        && !resend_content.trim().is_empty()
+                    {
+                        app.input = resend_content;
+                        app.cursor_pos = app.input.len();
+                        app.set_status_notice("Prompt restored to input after error");
+                    }
+                    app.pause_queue_after_failed_turn(&error.to_string());
+                }
+            }
             return true;
         }
     }
@@ -598,6 +620,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     if queue_dispatch_ready
         && !holding_for_interrupt
         && !app.pending_queued_dispatch
+        && !app.remote_queue_held()
         && remote.has_loaded_history()
     {
         if !app.is_processing && !app.queued_commands.is_empty() {
@@ -609,56 +632,14 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
             && !app.queued_messages.is_empty()
             && !app.reload_recovery_blocks_queue()
         {
-            let mut queued_messages = std::mem::take(&mut app.queued_messages);
-            super::commands::drop_stale_incomplete_todo_pokes(app, &mut queued_messages);
-            let hidden_reminders = std::mem::take(&mut app.hidden_queued_system_messages);
-            let (messages, reminder, display_system_messages) =
-                super::helpers::partition_queued_messages(queued_messages, hidden_reminders);
-            let combined = messages.join("\n\n");
-            let auto_retry = reminder.is_some() && messages.is_empty();
-            crate::logging::info(&format!(
-                "Sending queued continuation message ({} chars)",
-                combined.len()
-            ));
-            for msg in display_system_messages {
-                app.push_display_message(DisplayMessage::system(msg));
-            }
-            for msg in &messages {
-                // Synthetic continuations are for the model, not user prompts.
-                let display = match crate::todo::auto_poke_display_summary(msg) {
-                    Some(summary) => DisplayMessage::system(summary.to_string()),
-                    None => DisplayMessage::user(msg.clone()),
-                };
-                app.push_display_message(display);
-            }
-            if (!messages.is_empty() || reminder.is_some())
-                && begin_remote_send(
-                    app,
-                    remote,
-                    combined.clone(),
-                    vec![],
-                    true,
-                    reminder.clone(),
-                    auto_retry,
-                    0,
-                )
-                .await
-                .is_err()
-            {
-                // The send never reached the server (e.g. the socket died under a
-                // reload handoff). Dropping the dequeued messages here would lose
-                // them permanently (issue #391); put them back so the queue
-                // re-dispatches after reconnect.
-                crate::logging::error(
-                    "Failed to send queued continuation message; restoring it to the queue",
-                );
-                if let Some(reminder) = reminder {
-                    app.hidden_queued_system_messages.insert(0, reminder);
-                }
-                if !combined.is_empty() {
-                    app.queued_messages.insert(0, combined);
-                }
-            }
+            // Hand queued prompts to the single follow-up dispatcher
+            // (`process_remote_followups`) instead of sending them here. This
+            // tick path used to send directly and skipped the dispatcher's
+            // holds (soft-interrupt recovery in flight, staged interleave,
+            // prompts held for history/model switch, fallback resend, cloud
+            // handoff, pending reload), so a queued message could overtake a
+            // steer the server was about to hand back, or a held prompt.
+            app.pending_queued_dispatch = true;
             needs_redraw = true;
         }
 
@@ -670,7 +651,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 "Sending hidden continuation reminder ({} chars)",
                 combined.len()
             ));
-            if begin_remote_send(
+            let queue_send_result = begin_remote_send(
                 app,
                 remote,
                 String::new(),
@@ -680,12 +661,15 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 true,
                 0,
             )
-            .await
-            .is_err()
-            {
+            .await;
+            if queue_send_result.is_ok() {
+                app.note_queue_send_success();
+            }
+            if let Err(queue_send_error) = &queue_send_result {
                 crate::logging::error(
                     "Failed to send hidden continuation reminder; restoring it to the queue",
                 );
+                app.note_queue_send_failure(&queue_send_error.to_string());
                 if !combined.is_empty() {
                     app.hidden_queued_system_messages.insert(0, combined);
                 }
@@ -906,51 +890,7 @@ async fn apply_terminal_event<B: Backend>(
                 && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             {
                 handle_remote_key_event(app, key, remote).await?;
-                if let Some(selection) = app.pending_route_selection.take() {
-                    app.cancel_pending_provider_failover("Provider auto-switch canceled");
-                    app.pending_model_switch = None;
-                    match remote.set_route_selection(selection.clone()).await {
-                        Ok(id) => {
-                            // Manual fallback offers use unrestricted SetRoute,
-                            // but need the same exact acknowledgement fence as
-                            // automatic failover before releasing their resend.
-                            if app.pending_fallback_resend.is_some() {
-                                app.pending_automatic_failover_route = Some(selection);
-                                app.pending_automatic_failover_request_id = Some(id);
-                                app.pending_automatic_failover_started = Some(Instant::now());
-                            }
-                            app.remote_model_switch_in_flight = true;
-                            forward_pending_reasoning_effort(app, remote).await;
-                        }
-                        Err(error) => {
-                            app.pending_reasoning_effort = None;
-                            if let Some(payload) = app.pending_fallback_resend.take() {
-                                app.restore_failover_payload(payload);
-                            }
-                            app.push_display_message(DisplayMessage::error(format!(
-                                "Failed to request model switch: {}",
-                                error
-                            )));
-                            app.set_status_notice("Model switch failed");
-                        }
-                    }
-                } else if let Some(spec) = app.pending_model_switch.take() {
-                    app.cancel_pending_provider_failover("Provider auto-switch canceled");
-                    match remote.set_model(&spec).await {
-                        Ok(_) => {
-                            app.remote_model_switch_in_flight = true;
-                            forward_pending_reasoning_effort(app, remote).await;
-                        }
-                        Err(error) => {
-                            app.pending_reasoning_effort = None;
-                            app.push_display_message(DisplayMessage::error(format!(
-                                "Failed to request model switch: {}",
-                                error
-                            )));
-                            app.set_status_notice("Model switch failed");
-                        }
-                    }
-                }
+                dispatch_pending_model_selection(app, remote).await;
             }
             needs_redraw =
                 before_release.is_none_or(|before| before != app.key_release_visible_state());
@@ -970,10 +910,14 @@ async fn apply_terminal_event<B: Backend>(
             if !matches!(mouse.kind, MouseEventKind::Moved) {
                 app.note_client_interaction();
                 handle_mouse_event(app, mouse);
+                // A mouse click can pick a model in the picker, too.
+                dispatch_pending_model_selection(app, remote).await;
                 needs_redraw = true;
                 needs_redraw |= flush_pending_remote_file_change_requests(app, remote).await;
                 needs_redraw |= flush_pending_activity_dashboard_actions(app, remote).await;
                 needs_redraw |= dispatch_compacted_history_load(app, remote).await;
+            } else if app.handle_mouse_hover(mouse.column, mouse.row) {
+                needs_redraw = true;
             }
         }
         Some(Ok(Event::Resize(_, _))) => {
@@ -989,6 +933,56 @@ async fn apply_terminal_event<B: Backend>(
     }
     crate::tui::ui::set_frame_input_attribution(input_attribution);
     Ok(needs_redraw)
+}
+
+/// Send a model/route choice made in the picker (by key or mouse) to the
+/// server.
+async fn dispatch_pending_model_selection(app: &mut App, remote: &mut RemoteConnection) {
+    if let Some(selection) = app.pending_route_selection.take() {
+        app.cancel_pending_provider_failover("Provider auto-switch canceled");
+        app.pending_model_switch = None;
+        match remote.set_route_selection(selection.clone()).await {
+            Ok(id) => {
+                // Manual fallback offers use unrestricted SetRoute,
+                // but need the same exact acknowledgement fence as
+                // automatic failover before releasing their resend.
+                if app.pending_fallback_resend.is_some() {
+                    app.pending_automatic_failover_route = Some(selection);
+                    app.pending_automatic_failover_request_id = Some(id);
+                    app.pending_automatic_failover_started = Some(Instant::now());
+                }
+                app.remote_model_switch_in_flight = true;
+                forward_pending_reasoning_effort(app, remote).await;
+            }
+            Err(error) => {
+                app.pending_reasoning_effort = None;
+                if let Some(payload) = app.pending_fallback_resend.take() {
+                    app.restore_failover_payload(payload);
+                }
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Failed to request model switch: {}",
+                    error
+                )));
+                app.set_status_notice("Model switch failed");
+            }
+        }
+    } else if let Some(spec) = app.pending_model_switch.take() {
+        app.cancel_pending_provider_failover("Provider auto-switch canceled");
+        match remote.set_model(&spec).await {
+            Ok(_) => {
+                app.remote_model_switch_in_flight = true;
+                forward_pending_reasoning_effort(app, remote).await;
+            }
+            Err(error) => {
+                app.pending_reasoning_effort = None;
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Failed to request model switch: {}",
+                    error
+                )));
+                app.set_status_notice("Model switch failed");
+            }
+        }
+    }
 }
 
 fn key_scroll_delta(key: &KeyEvent) -> Option<i32> {
@@ -1309,6 +1303,8 @@ pub(super) fn apply_disconnected_terminal_event(
             if !matches!(mouse.kind, MouseEventKind::Moved) {
                 app.note_client_interaction();
                 handle_mouse_event(app, mouse);
+                needs_redraw = true;
+            } else if app.handle_mouse_hover(mouse.column, mouse.row) {
                 needs_redraw = true;
             }
         }
@@ -1790,6 +1786,9 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
 }
 
 pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteConnection) {
+    if app.remote_queue_held() {
+        return;
+    }
     if app
         .remote_queue_retry_not_before
         .is_some_and(|deadline| Instant::now() < deadline)
@@ -2110,11 +2109,13 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
         for msg in display_system_messages {
             app.push_display_message(DisplayMessage::system(msg));
         }
+        let first_user_bubble = app.display_messages.len();
         for msg in &messages {
             if !super::commands::is_poke_message(msg) {
                 app.push_display_message(DisplayMessage::user(msg.clone()));
             }
         }
+        let user_bubbles_end = app.display_messages.len();
         if !combined.is_empty() {
             if preserve_visible_turn {
                 app.visible_turn_started.get_or_insert_with(Instant::now);
@@ -2122,36 +2123,53 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
                 app.visible_turn_started = Some(Instant::now());
             }
         }
-        if begin_remote_send(
+        let queued_images = if messages.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut app.queued_message_images)
+        };
+        let queue_send_result = begin_remote_send(
             app,
             remote,
             combined.clone(),
-            vec![],
+            queued_images.clone(),
             true,
             reminder.clone(),
             auto_retry,
             0,
         )
-        .await
-        .is_err()
-        {
+        .await;
+        if queue_send_result.is_ok() {
+            app.note_queue_send_success();
+        }
+        if let Err(queue_send_error) = &queue_send_result {
             // Do not drop a dequeued follow-up whose send never reached the
             // server (issue #391); restore it for redispatch after reconnect.
             crate::logging::error(
                 "Failed to send queued continuation message; restoring it to the queue",
             );
+            app.note_queue_send_failure(&queue_send_error.to_string());
             if let Some(reminder) = reminder {
                 app.hidden_queued_system_messages.insert(0, reminder);
             }
-            if !combined.is_empty() {
-                app.queued_messages.insert(0, combined);
+            // Take back the bubbles drawn for this attempt (the retry draws
+            // them again) and restore each message on its own, so they stay
+            // separately editable/removable instead of one joined blob.
+            if user_bubbles_end <= app.display_messages.len() {
+                for index in (first_user_bubble..user_bubbles_end).rev() {
+                    app.remove_display_message(index);
+                }
             }
+            for message in messages.into_iter().rev() {
+                app.queued_messages.insert(0, message);
+            }
+            restore_queued_images(app, queued_images);
         }
     } else if !app.hidden_queued_system_messages.is_empty() {
         let reminders = std::mem::take(&mut app.hidden_queued_system_messages);
         app.reload_recovery_dispatch_pending = false;
         let combined = reminders.join("\n\n");
-        if begin_remote_send(
+        let queue_send_result = begin_remote_send(
             app,
             remote,
             String::new(),
@@ -2161,12 +2179,15 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
             true,
             0,
         )
-        .await
-        .is_err()
-        {
+        .await;
+        if queue_send_result.is_ok() {
+            app.note_queue_send_success();
+        }
+        if let Err(queue_send_error) = &queue_send_result {
             crate::logging::error(
                 "Failed to send hidden continuation reminder; restoring it to the queue",
             );
+            app.note_queue_send_failure(&queue_send_error.to_string());
             if !combined.is_empty() {
                 app.hidden_queued_system_messages.insert(0, combined);
             }
@@ -2348,10 +2369,22 @@ async fn detect_and_cancel_stall(app: &mut App, remote: &mut RemoteConnection) {
                         "⚠ Stream stalled (no response for {stall_desc}). Processing cancelled. Your queued follow-up stays queued.",
                     )));
                 } else {
+                    // Put the prompt back like every other give-up path does,
+                    // so "resend" is one Enter instead of retyping it.
+                    let input_before = app.input.clone();
+                    app.restore_failed_input_to_box();
+                    let next_step = if app.input != input_before {
+                        "Your message is back in the input box; press Enter to resend."
+                    } else {
+                        "You can resend your message."
+                    };
                     app.push_display_message(DisplayMessage::system(format!(
-                        "⚠ Stream stalled (no response for {stall_desc}). Processing cancelled. You can resend your message. Raise `[provider] stream_idle_timeout_secs` in config.toml if your model thinks silently for longer.",
+                        "⚠ Stream stalled (no response for {stall_desc}). Processing cancelled. {next_step} Raise `[provider] stream_idle_timeout_secs` in config.toml if your model thinks silently for longer.",
                     )));
                 }
+                app.pause_queue_after_failed_turn(&format!(
+                    "Stream stalled (no response for {stall_desc})"
+                ));
             }
         }
     }
@@ -2786,3 +2819,13 @@ async fn handle_remote_model_access_action(
 #[cfg(test)]
 #[path = "remote_stall_guard_tests.rs"]
 mod stall_guard_tests;
+
+/// Put the images of a queued send that never reached the server back in
+/// front of any queued since, so the re-dispatched turn still carries them.
+fn restore_queued_images(app: &mut App, mut images: Vec<(String, String)>) {
+    if images.is_empty() {
+        return;
+    }
+    images.append(&mut app.queued_message_images);
+    app.queued_message_images = images;
+}

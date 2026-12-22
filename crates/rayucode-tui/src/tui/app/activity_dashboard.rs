@@ -1097,7 +1097,7 @@ impl App {
                     session_id: current_id.clone(),
                     owner_label: None,
                     status: status.to_string(),
-                    elapsed_secs: 0,
+                    elapsed_secs: self.background_task_elapsed_secs(&row.task_id),
                     progress_percent: row.percent.map(|p| p.clamp(0.0, 100.0).round() as u8),
                     progress_label: None,
                     stalled: false,

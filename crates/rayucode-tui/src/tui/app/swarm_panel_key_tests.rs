@@ -348,3 +348,44 @@ fn ctrl_chords_pass_through() {
         );
     }
 }
+
+/// Alt+X in the focused agent panel stops the selected agent only after a
+/// second press, and then queues the same CommStop as the /activity dashboard.
+#[test]
+fn alt_x_stops_selected_agent_after_confirmation() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let coordinator_id = "ses_stop_coordinator";
+    let mut app =
+        crate::tui::app::App::new_for_remote_with_options(Some(coordinator_id.to_string()), true);
+    app.remote_session_id = Some(coordinator_id.to_string());
+    app.swarm_enabled = true;
+    app.remote_swarm_members = serde_json::from_value(serde_json::json!([
+        {"session_id": "ses_stop_worker", "friendly_name": "Worker", "status": "running",
+         "is_headless": true, "report_back_to_session_id": coordinator_id}
+    ]))
+    .expect("members");
+    app.swarm_panel_focused = true;
+    app.swarm_panel_selected = 0;
+    assert_eq!(
+        app.inline_swarm_members().len(),
+        1,
+        "fixture reaches the panel"
+    );
+
+    assert!(app.handle_swarm_panel_key(KeyCode::Char('x'), KeyModifiers::ALT));
+    assert!(
+        app.activity_dashboard.pending_actions.is_empty(),
+        "first press only asks"
+    );
+    assert!(
+        app.status_notice()
+            .is_some_and(|n| n.contains("Press Alt+X again"))
+    );
+
+    assert!(app.handle_swarm_panel_key(KeyCode::Char('x'), KeyModifiers::ALT));
+    assert!(matches!(
+        app.activity_dashboard.pending_actions.back(),
+        Some(super::activity_dashboard::DashboardRemoteAction::CommStop { target_session_id, .. })
+            if target_session_id == "ses_stop_worker"
+    ));
+}

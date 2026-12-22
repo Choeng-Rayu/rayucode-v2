@@ -1056,3 +1056,131 @@ fn peer_user_prompt_renders_as_user_message() {
         );
     });
 }
+
+/// A prompt already taken out of the composer but held for session history
+/// (or a model switch) must survive a reload: it is restored as input that is
+/// submitted on restore. Two windows saving during the same reload keep both
+/// queues instead of the last writer winning.
+#[test]
+fn reload_save_keeps_held_prompt_and_merges_peer_window_queue() {
+    with_temp_rayu_home(|| {
+        let session_id = format!("held-prompt-{}", std::process::id());
+
+        let mut other_window = create_test_app();
+        other_window.queued_messages.push("from the other window".to_string());
+        other_window.save_input_for_reload(&session_id);
+
+        let mut app = create_test_app();
+        app.pending_prompt_before_history = Some(super::input::PreparedInput {
+            raw_input: "typed while loading".to_string(),
+            expanded: "typed while loading".to_string(),
+            images: Vec::new(),
+        });
+        app.queued_messages.push("mine".to_string());
+        app.save_input_for_reload(&session_id);
+
+        let restored = App::restore_input_for_reload(&session_id).expect("saved");
+        assert_eq!(restored.input, "typed while loading");
+        assert!(restored.submit_on_restore, "held prompt is sent after restore");
+        assert_eq!(
+            restored.queued_messages,
+            vec!["mine".to_string(), "from the other window".to_string()]
+        );
+    });
+}
+
+/// When a queued send never reaches the server, the user bubbles drawn for it
+/// are taken back and each message returns to the queue on its own, so the
+/// retry does not show them twice and they stay separately editable.
+#[test]
+fn failed_queued_send_takes_back_bubbles_and_keeps_messages_separate() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    remote.mark_history_loaded();
+    remote.break_writer_for_tests();
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.queued_messages = vec!["first".to_string(), "second".to_string()];
+    let bubbles_before = app.display_messages.len();
+
+    rt.block_on(super::remote::process_remote_followups(&mut app, &mut remote));
+
+    assert_eq!(
+        app.queued_messages,
+        vec!["first".to_string(), "second".to_string()],
+        "messages return to the queue individually"
+    );
+    assert_eq!(
+        app.display_messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .count(),
+        app.display_messages[..bubbles_before]
+            .iter()
+            .filter(|message| message.role == "user")
+            .count(),
+        "no user bubbles left behind for a send that failed"
+    );
+}
+
+/// While a failed prompt waits for its automatic resend (rate-limit reset),
+/// queued follow-ups must not go out: sending one overwrote the held prompt,
+/// which was then never retried.
+#[test]
+fn retry_hold_keeps_queue_and_held_prompt() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    remote.mark_history_loaded();
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.rate_limit_pending_message = Some(PendingRemoteMessage {
+        content: "A".to_string(),
+        images: vec![],
+        is_system: false,
+        system_reminder: None,
+        auto_retry: false,
+        retry_attempts: 0,
+        retry_at: None,
+    });
+    app.rate_limit_reset = Some(Instant::now() + Duration::from_secs(1200));
+    app.queued_messages.push("B".to_string());
+
+    assert!(app.remote_queue_held());
+    rt.block_on(super::remote::process_remote_followups(&mut app, &mut remote));
+    assert_eq!(app.queued_messages, vec!["B".to_string()], "B waits");
+    assert_eq!(
+        app.rate_limit_pending_message.as_ref().map(|m| m.content.as_str()),
+        Some("A"),
+        "the held prompt is still the one to retry"
+    );
+}
+
+/// A queued send that keeps failing backs off and shows its error once,
+/// instead of retrying every tick and only logging.
+#[test]
+fn queued_send_failure_backs_off_and_reports_once() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    remote.mark_history_loaded();
+    remote.break_writer_for_tests();
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.queued_messages.push("hello".to_string());
+
+    for _ in 0..3 {
+        app.remote_queue_retry_not_before = None;
+        rt.block_on(super::remote::process_remote_followups(&mut app, &mut remote));
+    }
+    let errors = app
+        .display_messages
+        .iter()
+        .filter(|message| message.content.contains("Could not send a queued message"))
+        .count();
+    assert_eq!(errors, 1, "the same failure is shown once");
+    assert!(app.remote_queue_retry_not_before.is_some(), "next attempt is delayed");
+    assert_eq!(app.queue_send_backoff, Duration::from_secs(4));
+    assert_eq!(app.queued_messages, vec!["hello".to_string()], "still queued");
+}

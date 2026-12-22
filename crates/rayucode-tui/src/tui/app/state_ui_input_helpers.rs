@@ -238,6 +238,10 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/sessions", "Alias for /resume"),
     RegisteredCommand::public("/session", "Alias for /resume"),
     RegisteredCommand::public("/active", "Manage live sessions (working vs ready)"),
+    RegisteredCommand::public(
+        "/peers",
+        "List connected sessions/agents and the incoming-message setting",
+    ),
     RegisteredCommand::public("/catchup", "Open Catch Up picker"),
     RegisteredCommand::public("/back", "Return to previous session (Alt+B)"),
     RegisteredCommand::public("/save", "Bookmark session for easy access"),
@@ -393,6 +397,28 @@ impl App {
     }
 
     fn model_suggestion_candidates(&self) -> Vec<(String, &'static str)> {
+        self.model_suggestion_names()
+            .into_iter()
+            .map(|model| (format!("/model {}", model), "Switch to model"))
+            .collect()
+    }
+
+    /// Models for a command that takes one as a single argument. `command` is
+    /// everything before the model name.
+    fn model_argument_candidates(
+        &self,
+        command: &str,
+        suffix: &str,
+        help: &'static str,
+    ) -> Vec<(String, &'static str)> {
+        self.model_suggestion_names()
+            .into_iter()
+            .filter(|model| !model.contains(char::is_whitespace))
+            .map(|model| (format!("{command}{model}{suffix}"), help))
+            .collect()
+    }
+
+    fn model_suggestion_names(&self) -> Vec<String> {
         fn push_unique(
             seen: &mut std::collections::HashSet<String>,
             entries: &mut Vec<String>,
@@ -432,9 +458,19 @@ impl App {
         }
 
         models
-            .into_iter()
-            .map(|model| (format!("/model {}", model), "Switch to model"))
-            .collect()
+    }
+
+    /// Suggestions while the `--model` value of `/subagent` is being typed.
+    fn subagent_model_suggestions(&self, input: &str) -> Option<Vec<(String, &'static str)>> {
+        let value_start = super::commands::subagent_model_value_start(input)?;
+        Some(self.rank_suggestions(
+            input,
+            self.model_argument_candidates(
+                &input[..value_start],
+                " ",
+                "Use this model, then type the task",
+            ),
+        ))
     }
 
     fn model_provider_suggestion_candidates(&self, model: &str) -> Vec<(String, &'static str)> {
@@ -566,6 +602,9 @@ impl App {
             if input.starts_with("/model ") || input.starts_with("/models ") {
                 return self.rank_suggestions(input, self.model_suggestion_candidates());
             }
+            if let Some(suggestions) = self.subagent_model_suggestions(input) {
+                return suggestions;
+            }
             return if input.starts_with('/') {
                 self.rank_suggestions(input, self.command_candidates())
             } else {
@@ -690,7 +729,7 @@ impl App {
         }
 
         if prefix.starts_with("/subagent-model ") {
-            return self.rank_suggestions(
+            let mut suggestions = self.rank_suggestions(
                 input,
                 vec![
                     (
@@ -711,6 +750,13 @@ impl App {
                     ),
                 ],
             );
+            let models = self.model_argument_candidates(
+                "/subagent-model ",
+                "",
+                "Use this model for future subagents",
+            );
+            suggestions.extend(self.rank_suggestions(input, models));
+            return suggestions;
         }
 
         if prefix.starts_with("/autoreview ") {
@@ -806,6 +852,10 @@ impl App {
                     "Show the effective subagent model and source",
                 ),
             ];
+        }
+
+        if let Some(suggestions) = self.subagent_model_suggestions(input) {
+            return suggestions;
         }
 
         if prefix.starts_with("/subagent ") {

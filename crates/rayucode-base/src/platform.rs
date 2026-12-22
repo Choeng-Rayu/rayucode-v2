@@ -571,13 +571,115 @@ impl Drop for ConsoleCtrlIgnoreGuard {
     }
 }
 
+/// Env var a Windows replacement wrapper sets on its child: where the child
+/// writes its own replacement command instead of wrapping it again.
+const REPLACE_HANDOFF_ENV: &str = "RAYU_WINDOWS_REPLACE_HANDOFF";
+/// Exit code a replacement uses to say "start the command in the handoff
+/// file for me" (ASCII "RY").
+#[cfg_attr(not(windows), allow(dead_code))]
+const REPLACE_HANDOFF_EXIT_CODE: i32 = 0x5259;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+static REPLACE_HANDOFF_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+/// Call once at process start. Reads the handoff path set by a waiting
+/// replacement wrapper and removes it from the environment, so processes this
+/// one spawns (tools, shells, another `rayu`) never see it.
+pub fn take_replace_handoff_env() {
+    REPLACE_HANDOFF_PATH.get_or_init(|| {
+        let path = std::env::var_os(REPLACE_HANDOFF_ENV).map(std::path::PathBuf::from);
+        if path.is_some() {
+            // SAFETY: called at startup before other threads read the env.
+            unsafe { std::env::remove_var(REPLACE_HANDOFF_ENV) };
+        }
+        path
+    });
+}
+
+/// A replacement command in a portable, serializable form.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ReplacementCommand {
+    program: String,
+    args: Vec<String>,
+    /// Explicit env changes: `None` removes the variable.
+    envs: Vec<(String, Option<String>)>,
+    cwd: Option<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ReplacementCommand {
+    fn from_command(cmd: &std::process::Command) -> Self {
+        let lossy = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+        Self {
+            program: lossy(cmd.get_program()),
+            args: cmd.get_args().map(lossy).collect(),
+            envs: cmd
+                .get_envs()
+                .map(|(key, value)| (lossy(key), value.map(lossy)))
+                .collect(),
+            cwd: cmd
+                .get_current_dir()
+                .map(|dir| dir.to_string_lossy().into_owned()),
+        }
+    }
+
+    fn to_command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(&self.program);
+        cmd.args(&self.args);
+        for (key, value) in &self.envs {
+            match value {
+                Some(value) => {
+                    cmd.env(key, value);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+        if let Some(cwd) = &self.cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd
+    }
+}
+
+/// Windows has no in-place exec, so the first process that replaces itself
+/// stays as a small waiting wrapper that owns the console. A replacement that
+/// later wants to be replaced again used to wrap again too, so every reload,
+/// update or hibernate added another waiting process (each holding its memory
+/// and the old binary). Now a replacement hands its next command back to the
+/// one root wrapper through a file and exits; the wrapper starts it and keeps
+/// waiting. At most one wrapper ever waits.
 #[cfg(windows)]
 fn run_foreground_replacement_process(
     cmd: &mut std::process::Command,
 ) -> std::io::Result<std::process::ExitStatus> {
+    if let Some(Some(handoff)) = REPLACE_HANDOFF_PATH.get() {
+        let next = ReplacementCommand::from_command(cmd);
+        let json = serde_json::to_vec(&next).map_err(std::io::Error::other)?;
+        std::fs::write(handoff, json)?;
+        std::process::exit(REPLACE_HANDOFF_EXIT_CODE);
+    }
     let _ctrl_guard = ConsoleCtrlIgnoreGuard::install();
-    let mut child = spawn_without_new_console_window(cmd)?;
-    child.wait()
+    let handoff = std::env::temp_dir().join(format!("rayu-replace-{}.json", std::process::id()));
+    let mut next_cmd: Option<std::process::Command> = None;
+    loop {
+        let _ = std::fs::remove_file(&handoff);
+        let current = next_cmd.as_mut().unwrap_or(&mut *cmd);
+        current.env(REPLACE_HANDOFF_ENV, &handoff);
+        let status = spawn_without_new_console_window(current)?.wait()?;
+        if status.code() == Some(REPLACE_HANDOFF_EXIT_CODE)
+            && let Ok(raw) = std::fs::read(&handoff)
+            && let Ok(next) = serde_json::from_slice::<ReplacementCommand>(&raw)
+        {
+            next_cmd = Some(next.to_command());
+            continue;
+        }
+        let _ = std::fs::remove_file(&handoff);
+        return Ok(status);
+    }
 }
 
 #[cfg(windows)]
@@ -1208,3 +1310,25 @@ pub fn resolve_windows_stdio_launch_in_dirs(
 #[cfg(test)]
 #[path = "platform_tests.rs"]
 mod platform_tests;
+
+#[cfg(test)]
+mod replacement_handoff_tests {
+    use super::ReplacementCommand;
+
+    /// The command a replacement hands back to the wrapper survives the round
+    /// trip: program, args, env changes (including removals) and cwd.
+    #[test]
+    fn replacement_command_round_trips_through_the_handoff_file() {
+        let mut cmd = std::process::Command::new("/opt/rayu/rayu");
+        cmd.args(["--resume", "session_abc", "--no-update"])
+            .env("RAYU_RESUMING", "1")
+            .env_remove("RAYU_DEBUG")
+            .current_dir("/tmp");
+        let described = ReplacementCommand::from_command(&cmd);
+        let json = serde_json::to_vec(&described).unwrap();
+        let parsed: ReplacementCommand = serde_json::from_slice(&json).unwrap();
+        assert_eq!(parsed, described);
+        let rebuilt = parsed.to_command();
+        assert_eq!(ReplacementCommand::from_command(&rebuilt), described);
+    }
+}

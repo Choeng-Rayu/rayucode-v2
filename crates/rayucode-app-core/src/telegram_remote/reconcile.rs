@@ -192,6 +192,26 @@ async fn apply_remote_hosted_link(
                     error: None,
                 });
             }
+            if let Some(local_owner) = existing.owner
+                && local_owner != owner
+            {
+                // Same account, different chat: the account was re-paired
+                // elsewhere. Do not silently move control of this host to that
+                // chat; unlink locally and require an explicit pairing here.
+                let msg = format!(
+                    "Telegram for @{} is now paired to a different chat; this host was unlinked. Run rayu telegram link here to pair it again.",
+                    existing.username
+                );
+                crate::logging::warn(&format!(
+                    "Telegram hosted reconcile: owner changed ({local_owner} -> {owner}); unlinking this host"
+                ));
+                replace(Some(existing.generation), None)?;
+                return Ok(ReconcileOutcome {
+                    link: None,
+                    changed: true,
+                    error: Some(msg),
+                });
+            }
             let mut updated = existing.clone();
             if let Some(remote_name) = remote.bot_username.as_deref().and_then(clean_bot_username) {
                 updated.username = remote_name;
@@ -404,3 +424,42 @@ pub async fn hosted_pairing_outcome_for(
 #[cfg(test)]
 #[path = "reconcile_tests.rs"]
 mod reconcile_tests;
+
+#[cfg(test)]
+mod owner_change_tests {
+    use super::*;
+
+    /// The account re-paired to a different chat elsewhere: this host must be
+    /// unlinked, never silently driven by the new chat.
+    #[tokio::test]
+    async fn owner_change_unlinks_instead_of_switching_chat() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        crate::env::set_var("RAYU_HOME", temp.path());
+
+        let mode = Mode::Hosted {
+            account: 42,
+            auth_product: None,
+        };
+        let mut local = Link::new("rayu_bot".into(), mode.clone());
+        local.owner = Some(111);
+        assert!(replace(None, Some(&local)).unwrap());
+        let local = load().unwrap().expect("stored");
+
+        let remote: RemoteLink = serde_json::from_value(serde_json::json!({
+            "linked": true,
+            "chatId": "222",
+            "bot_username": "rayu_bot"
+        }))
+        .unwrap();
+        let transport = Transport::new(mode.clone()).unwrap();
+        let outcome = apply_remote_hosted_link(Some(local), mode, &remote, &transport)
+            .await
+            .unwrap();
+
+        assert!(outcome.link.is_none(), "not re-pointed at chat 222");
+        assert!(outcome.error.is_some_and(|e| e.contains("different chat")));
+        assert!(load().unwrap().is_none(), "this host is unlinked");
+        crate::env::remove_var("RAYU_HOME");
+    }
+}

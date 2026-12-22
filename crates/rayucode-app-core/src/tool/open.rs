@@ -255,7 +255,7 @@ async fn dispatch(
     // Never open real windows from test binaries, and honor
     // NO_BROWSER/RAYU_NO_BROWSER. Without this, agent-loop tests that
     // exercise the open tool pop browsers/viewers on the developer's desktop.
-    if crate::auth::browser_suppressed(false) {
+    if crate::auth::opening_suppressed() {
         anyhow::bail!(
             "opening files/URLs is suppressed (NO_BROWSER/RAYU_NO_BROWSER or test harness)"
         );

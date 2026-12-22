@@ -97,10 +97,7 @@ fn prompt_preview_lines_uncached(
     lines.push(
         Line::from(vec![
             Span::styled(number, style.fg(dim_color())),
-            Span::styled(
-                "› ",
-                style.fg(rayucode_tui_style::theme::prompt_char_color()),
-            ),
+            Span::styled("› ", style.fg(dim_color())),
             Span::styled(head, style.fg(user_text())),
         ])
         .alignment(align),

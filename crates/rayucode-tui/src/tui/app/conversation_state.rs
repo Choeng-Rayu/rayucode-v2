@@ -489,7 +489,17 @@ impl App {
     }
 
     pub(crate) fn set_remote_startup_phase(&mut self, phase: super::RemoteStartupPhase) {
-        let changed = self.remote_startup_phase.as_ref() != Some(&phase);
+        // A new reconnect attempt is the same phase to the user: keep the
+        // header timer counting from the first attempt so it agrees with the
+        // transcript's "Connection lost - retrying (attempt n, Ys)" line.
+        let same_reconnect = matches!(
+            (&self.remote_startup_phase, &phase),
+            (
+                Some(super::RemoteStartupPhase::Reconnecting { .. }),
+                super::RemoteStartupPhase::Reconnecting { .. }
+            )
+        );
+        let changed = !same_reconnect && self.remote_startup_phase.as_ref() != Some(&phase);
         self.remote_startup_phase = Some(phase);
         if changed || self.remote_startup_phase_started.is_none() {
             self.remote_startup_phase_started = Some(Instant::now());
@@ -692,10 +702,82 @@ impl App {
             return true;
         }
 
-        // First press or timeout expired - show warning
+        // First press or timeout expired - show warning, and say what keeps
+        // running after this window closes so quitting is never a surprise.
         self.quit_pending = Some(Instant::now());
-        self.set_status_notice("Press Ctrl+C again to quit");
+        self.set_status_notice(format!(
+            "Press Ctrl+C again to quit{}",
+            self.quit_running_work_note()
+        ));
         false
+    }
+
+    /// Ctrl+C with text in the composer: clear it (like a shell) and arm quit,
+    /// so the notice's "again to quit" is true on the very next press. Shared
+    /// by local and remote clients, which used to disagree: remote skipped the
+    /// clear and quit on the second press, dropping a half-typed message.
+    pub(super) fn clear_input_and_arm_quit(&mut self) {
+        self.input.clear();
+        let detached = self
+            .pending_images
+            .iter()
+            .filter(|(_, data)| !data.is_empty())
+            .count();
+        self.pending_images.clear();
+        self.cursor_pos = 0;
+        self.quit_pending = Some(Instant::now());
+        let images = if detached > 0 {
+            format!(
+                " · Detached {detached} image{}",
+                if detached == 1 { "" } else { "s" }
+            )
+        } else {
+            String::new()
+        };
+        self.set_status_notice(format!(
+            "Input cleared{images} (Ctrl+Z restores). Press Ctrl+C again to quit{}",
+            self.quit_running_work_note()
+        ));
+    }
+
+    /// " · 2 agents, 1 background task keep running" when quitting this window
+    /// leaves work running in the daemon; empty otherwise.
+    fn quit_running_work_note(&self) -> String {
+        let agents = self
+            .remote_swarm_members
+            .iter()
+            .filter(|member| {
+                member.is_headless == Some(true)
+                    && matches!(member.status.as_str(), "running" | "spawning" | "starting")
+            })
+            .count();
+        let tasks = self
+            .background_task_rows
+            .iter()
+            .filter(|row| row.status == crate::tui::BackgroundTaskRowStatus::Running)
+            .count();
+        let mut parts = Vec::new();
+        if agents > 0 {
+            parts.push(format!(
+                "{agents} agent{}",
+                if agents == 1 { "" } else { "s" }
+            ));
+        }
+        if tasks > 0 {
+            parts.push(format!(
+                "{tasks} background task{}",
+                if tasks == 1 { "" } else { "s" }
+            ));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else if self.is_remote {
+            // The shared daemon owns them; they outlive this window.
+            format!(" · {} keep running", parts.join(", "))
+        } else {
+            // A local session runs them in this process; quitting stops them.
+            format!(" · {} will be stopped", parts.join(", "))
+        }
     }
 
     fn collect_missing_tool_outputs_since_last_scan(&mut self) -> Vec<(usize, Vec<String>)> {
@@ -895,6 +977,7 @@ impl App {
         // re-registering them if we cleared the registry here.
         self.clear_streaming_render_state();
         self.queued_messages.clear();
+        self.queued_message_images.clear();
         self.pasted_contents.clear();
         self.pending_images.clear();
         self.active_skill = None;

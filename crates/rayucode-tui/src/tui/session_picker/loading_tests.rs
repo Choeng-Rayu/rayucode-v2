@@ -1683,3 +1683,64 @@ fn external_previews_index_tool_blocks_at_their_own_weight() {
         "{index:?}"
     );
 }
+
+/// Claude Code transcripts carry thinking blocks with base64 signatures, tool
+/// ids, tool inputs and tool_result plumbing. The resume preview must show
+/// only readable text (plus a short tool marker), never those internals.
+#[test]
+fn claude_code_preview_hides_signatures_tool_ids_and_tool_results() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let transcript_path = temp.path().join("claude-internals.jsonl");
+    std::fs::write(
+        &transcript_path,
+        concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"role\":\"user\",\"content\":\"export this pdf\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{\"role\":\"assistant\",\"content\":[",
+            "{\"type\":\"thinking\",\"thinking\":\"plan it\",\"signature\":\"CAQSmQoKEAgkGAI4AUIIdGhpbmtpbmc=\"},",
+            "{\"type\":\"text\",\"text\":\"Exporting now.\"},",
+            "{\"type\":\"tool_use\",\"id\":\"toolu_01Lj4nbNXyKzy6eyySFCyUEi\",\"name\":\"Bash\",\"input\":{\"command\":\"rg -n secret\",\"description\":\"Find callers\"}}",
+            "]}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"message\":{\"role\":\"user\",\"content\":[",
+            "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_01Lj4nbNXyKzy6eyySFCyUEi\",\"content\":\"914:async fn dispatch\"}",
+            "]}}\n"
+        ),
+    )
+    .expect("write transcript");
+
+    let preview = load_claude_code_preview_from_path(&transcript_path).expect("preview");
+    let all: String = preview
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        preview.len(),
+        2,
+        "tool_result-only user turns are not prompts: {all}"
+    );
+    assert_eq!(preview[0].content, "export this pdf");
+    assert_eq!(preview[1].content, "Exporting now.\n⚙ Bash");
+    for leaked in [
+        "CAQSmQ",
+        "toolu_",
+        "tool_result",
+        "thinking",
+        "rg -n secret",
+        "Find callers",
+        "914:",
+    ] {
+        assert!(!all.contains(leaked), "preview leaked {leaked:?}: {all}");
+    }
+}
+
+/// Legacy OpenCode sessions pass a summary object to the same extractor; its
+/// title and body must still show in the preview.
+#[test]
+fn preview_text_extractor_reads_summary_objects() {
+    let summary =
+        serde_json::json!({"title": "Fix login", "body": "Token refresh failed", "id": "x1"});
+    assert_eq!(
+        extract_text_from_value(&summary),
+        "Fix login\nToken refresh failed"
+    );
+}

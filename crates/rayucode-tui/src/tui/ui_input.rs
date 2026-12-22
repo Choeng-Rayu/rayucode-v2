@@ -199,6 +199,10 @@ pub(super) fn draw_prompt_history_search_overlay(
 /// Called after the chunked layout (and info widgets) have rendered so the
 /// palette floats over existing rows instead of reserving layout height.
 pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
+    // Cleared every frame; set again below only when the palette is drawn, so
+    // a click can never land on a palette that is no longer on screen.
+    super::record_command_suggestions_area(None);
+    super::record_model_picker_area(None);
     let mut bounds = frame.area();
     if bounds.height <= 8 && !app.display_messages().is_empty() && area.y > bounds.y {
         // Keep a transcript row visible when the palette has only a few rows
@@ -230,6 +234,16 @@ pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiS
             );
             frame.render_widget(ratatui::widgets::Clear, rect);
             frame.render_widget(Paragraph::new(lines), rect);
+            // Model rows come first, one per row: make them clickable.
+            if let Some((start, visible)) =
+                super::inline_interactive_ui::model_suggestion_window(picker, height as usize)
+            {
+                let rows = Rect {
+                    height: (visible as u16).min(rect.height),
+                    ..rect
+                };
+                super::record_model_picker_area(Some((rows, start)));
+            }
         }
         return;
     }
@@ -256,6 +270,19 @@ pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiS
     }
     frame.render_widget(ratatui::widgets::Clear, rect);
     frame.render_widget(Paragraph::new(lines), rect);
+    // Centered mode shifts text inside the row but keeps one suggestion per
+    // row, so row -> index still holds.
+    let window_start = if suggestions.len() <= 1 {
+        0
+    } else {
+        command_suggestion_window_start(
+            app.command_suggestion_selected()
+                .min(suggestions.len().saturating_sub(1)),
+            suggestions.len(),
+            usize::from(rect.height),
+        )
+    };
+    super::record_command_suggestions_area(Some((rect, window_start)));
 }
 
 /// Extract the active slash-command or `@` file/folder mention query that
@@ -450,7 +477,12 @@ pub(super) fn draw_queued(frame: &mut Frame, app: &dyn TuiState, area: Rect, sta
         items.push((QueuedMsgType::Queued, msg.as_str()));
     }
     for msg in app.queued_messages() {
-        items.push((QueuedMsgType::Queued, msg.as_str()));
+        let kind = if crate::todo::is_auto_poke_message(msg) {
+            QueuedMsgType::Auto
+        } else {
+            QueuedMsgType::Queued
+        };
+        items.push((kind, msg.as_str()));
     }
 
     let pending_count = items.len();
@@ -459,13 +491,20 @@ pub(super) fn draw_queued(frame: &mut Frame, app: &dyn TuiState, area: Rect, sta
         .take(3)
         .enumerate()
         .map(|(i, (msg_type, msg))| {
-            let normalized_msg = normalize_repaint_sensitive_notice_text(msg);
+            // Auto follow-ups are long system prompts; show a short label so
+            // the user can tell rayu queued it, not them.
+            let normalized_msg = if matches!(msg_type, QueuedMsgType::Auto) {
+                "auto: continue open todos (Esc to stop)".to_string()
+            } else {
+                normalize_repaint_sensitive_notice_text(msg).to_string()
+            };
             let distance = pending_count.saturating_sub(i);
             let num_color = rainbow_prompt_color(distance);
             let (indicator, indicator_color, msg_color, dim) = match msg_type {
                 QueuedMsgType::Pending => ("↻", pending_color(), pending_color(), false),
                 QueuedMsgType::Interleave => ("⚡", asap_color(), asap_color(), false),
                 QueuedMsgType::Queued => ("⏳", queued_color(), queued_color(), true),
+                QueuedMsgType::Auto => ("↻", pending_color(), queued_color(), true),
             };
             let mut msg_style = Style::default().fg(msg_color);
             if dim {
@@ -900,7 +939,15 @@ fn turn_footer_line(
         ("crafting", "crafted"),
     ];
     let (present, past) = VERBS[stats.verb % VERBS.len()];
-    let spinner = super::activity_indicator(app.animation_elapsed(), 12.5);
+    // Same clock as the one-cell fast path (`status_spinner_only_symbol`): the
+    // turn's own elapsed time. Using the app-lifetime clock here made every
+    // full frame jump the glyph to a different phase than the patched frames.
+    let spinner = super::activity_indicator(
+        app.elapsed()
+            .map(|elapsed| elapsed.as_secs_f32())
+            .unwrap_or(0.0),
+        12.5,
+    );
     let (glyph, phrase, short, color) = match stats.outcome {
         Running => {
             let (activity, color) = if app.rate_limit_remaining().is_some()
@@ -915,7 +962,14 @@ fn turn_footer_line(
             } else {
                 (present, ai_color())
             };
-            (spinner, format!("Rayu’s {activity}…"), "Ra", color)
+            // Waits tick once a second; an animated glyph would jump to a
+            // random frame each repaint, so show a static clock instead.
+            let glyph = if activity == "waiting" || activity == "retrying" {
+                "◷"
+            } else {
+                spinner
+            };
+            (glyph, format!("Rayu’s {activity}…"), "Ra", color)
         }
         Completed => (
             "✓",
@@ -3831,9 +3885,11 @@ fn wrap_input_text_with_ghost<'a>(
         }
 
         let mut spans = if idx == 0 {
-            let num_color = rainbow_prompt_color(0);
+            // The prompt number takes the caret's color so `2❯` reads as one
+            // unit in every state (idle, busy/queued, shell, skill). It used
+            // to be rainbow red next to a green caret.
             vec![
-                Span::styled(num_str.to_string(), Style::default().fg(num_color)),
+                Span::styled(num_str.to_string(), Style::default().fg(caret_color)),
                 Span::styled(prompt_char.to_string(), Style::default().fg(caret_color)),
             ]
         } else {
@@ -3960,6 +4016,8 @@ enum QueuedMsgType {
     Pending,
     Interleave,
     Queued,
+    /// Automatic follow-up (auto-poke) queued by rayu, not typed by the user.
+    Auto,
 }
 
 /// The usable text width of one composer row, i.e. the width used by

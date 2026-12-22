@@ -153,6 +153,20 @@ pub(super) fn status_spinner_only_symbol(app: &App) -> Option<&'static str> {
         || app.centered_mode()
         || app.has_pending_mouse_scroll_animation()
         || app.remote_startup_phase_active()
+        // A permission/question prompt replaces the spinner with static text
+        // ("Waiting for permission approval"). The one-cell patch then always
+        // fails its cell guard and every 80 ms tick fell back to a full frame
+        // of an unchanged screen while the user was reading the prompt.
+        || crate::tui::TuiState::question_active(app)
+        // Waiting/retrying states are drawn amber by the full status line; the
+        // patch always paints the normal AI color, so the glyph flipped
+        // between amber and green. Let the full frame own those states.
+        || crate::tui::TuiState::rate_limit_remaining(app).is_some()
+        || matches!(
+            app.status,
+            ProcessingStatus::WaitingForNetwork { .. }
+                | ProcessingStatus::Connecting(crate::message::ConnectionPhase::Retrying { .. })
+        )
     {
         return None;
     }
@@ -465,6 +479,9 @@ impl StatusSpinnerRenderer {
         let Some(area) = crate::tui::ui::last_idle_animation_area() else {
             return Ok(false);
         };
+        if !terminal_size_matches(terminal, previous_frame.area) {
+            return Ok(false);
+        }
         // The terminal may have been resized since that frame was captured.
         if !previous_frame.area.contains((area.x, area.y).into())
             || area.right() > previous_frame.area.right()
@@ -676,7 +693,9 @@ impl StatusSpinnerRenderer {
             return Ok(false);
         }
 
-        if terminal.current_buffer_mut().area != previous_frame.area {
+        if terminal.current_buffer_mut().area != previous_frame.area
+            || !terminal_size_matches(terminal, previous_frame.area)
+        {
             return Ok(false);
         }
         let (symbol, area) = status_symbol.zip(status_area).expect("patchable spinner");
@@ -750,6 +769,17 @@ fn finish_synchronized_update_with_mode<T>(
     end?;
     flushed?;
     Ok(value)
+}
+
+/// True when the real terminal still has the size of `area`. ratatui's cached
+/// buffers only pick up a resize inside a full `Terminal::draw`, so partial
+/// fast paths must query the backend before patching cells, or they paint at
+/// stale coordinates that the terminal has already reflowed. If the size cannot
+/// be read, report a mismatch so the caller falls back to a full frame.
+fn terminal_size_matches(terminal: &DefaultTerminal, area: Rect) -> bool {
+    terminal
+        .size()
+        .is_ok_and(|size| size.width == area.width && size.height == area.height)
 }
 
 fn render_status_spinner_into_buffer(buffer: &Buffer, area: Rect, symbol: &str) -> bool {

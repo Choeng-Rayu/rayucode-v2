@@ -1189,3 +1189,84 @@ fn expanded_pinned_todo_band_scrolls_when_taller_than_budget() {
     assert_ne!(lines[1].to_string(), scrolled[1].to_string());
     crate::tui::ui::viewport::reset_pinned_todo_scroll();
 }
+
+/// A background row only finishes on a completion event, so a task whose
+/// process died stayed "running" forever. The periodic liveness check marks it
+/// failed when its status file shows a dead owner, and the dashboard reports
+/// real elapsed time instead of 0.
+#[test]
+fn background_row_with_dead_owner_process_is_marked_failed() {
+    let mut child = std::process::Command::new("true").spawn().expect("spawn");
+    let dead_pid = child.id();
+    child.wait().expect("wait");
+
+    let task_id = format!("bg_dead_owner_{}", std::process::id());
+    let status_path = crate::background::global().status_path_for(&task_id);
+    std::fs::create_dir_all(status_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &status_path,
+        serde_json::json!({
+            "task_id": task_id,
+            "tool_name": "bash",
+            "session_id": "ses_dead_owner",
+            "status": "running",
+            "exit_code": null,
+            "error": null,
+            "started_at": "2026-12-22T00:00:00Z",
+            "completed_at": null,
+            "duration_secs": null,
+            "pid": dead_pid,
+            "owner_pid": dead_pid,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut app = create_test_app();
+    app.upsert_running_background_task(task_id.clone(), "cargo test".to_string(), None);
+    assert!(app.prune_irrelevant_background_tasks(), "dead row changes the view");
+    let row = app
+        .background_task_rows
+        .iter()
+        .find(|row| row.task_id == task_id)
+        .expect("row kept as failed");
+    assert_eq!(row.status, crate::tui::BackgroundTaskRowStatus::Failed);
+    assert!(app.background_task_times.contains_key(&task_id));
+    let _ = std::fs::remove_file(status_path);
+}
+
+/// A task whose status file says it completed is shown as completed (not
+/// failed) when its completion event was missed.
+#[test]
+fn background_row_with_completed_status_file_is_marked_completed() {
+    let task_id = format!("bg_completed_file_{}", std::process::id());
+    let status_path = crate::background::global().status_path_for(&task_id);
+    std::fs::create_dir_all(status_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &status_path,
+        serde_json::json!({
+            "task_id": task_id,
+            "tool_name": "bash",
+            "session_id": "ses_completed_file",
+            "status": "completed",
+            "exit_code": 0,
+            "error": null,
+            "started_at": "2026-12-22T00:00:00Z",
+            "completed_at": "2026-12-22T00:01:00Z",
+            "duration_secs": 60.0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut app = create_test_app();
+    app.upsert_running_background_task(task_id.clone(), "cargo test".to_string(), None);
+    assert!(app.prune_irrelevant_background_tasks());
+    let row = app
+        .background_task_rows
+        .iter()
+        .find(|row| row.task_id == task_id)
+        .expect("row kept as completed");
+    assert_eq!(row.status, crate::tui::BackgroundTaskRowStatus::Completed);
+    let _ = std::fs::remove_file(status_path);
+}
