@@ -9,6 +9,7 @@ pub mod companion_autostart;
 pub mod compatible_runtime;
 pub mod debug;
 pub mod dispatch;
+pub mod folder_trust;
 pub mod hibernate_wait;
 pub mod hot_exec;
 pub mod login;
