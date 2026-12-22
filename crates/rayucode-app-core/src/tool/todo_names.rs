@@ -193,6 +193,30 @@ pub(super) fn normalize_containers(input: &mut Value) {
             }
         }
     }
+    drop_unused_lists(input);
+}
+
+/// Some providers send every schema field on every call, with `[]` for the ones
+/// they do not use. An empty edit list edits nothing, so it marks that pattern:
+/// drop it along with every other empty list in the call. Otherwise it would
+/// conflict with `phases`, or an unused `phases`/`goals` would clear the plan.
+/// Without that marker, `phases: []` still clears and `todos: []` still
+/// conflicts with a real edit.
+fn drop_unused_lists(input: &mut Value) {
+    let Some(fields) = input.as_object_mut() else {
+        return;
+    };
+    let is_empty = |value: &Value| value.as_array().is_some_and(|items| items.is_empty());
+    if ["update", "add", "remove"]
+        .iter()
+        .any(|key| fields.get(*key).is_some_and(is_empty))
+    {
+        for key in ["update", "add", "remove", "phases", "todos", "goals"] {
+            if fields.get(key).is_some_and(is_empty) {
+                fields.remove(key);
+            }
+        }
+    }
 }
 
 pub(super) fn uses_names(value: &Value) -> bool {
