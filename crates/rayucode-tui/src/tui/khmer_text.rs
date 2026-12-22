@@ -54,6 +54,25 @@ fn columns(syllable: &str) -> usize {
     if terminal_slides() {
         return ratatui::buffer::sliding_columns(syllable).max(1);
     }
+    columns_elsewhere(syllable, letters_stand_alone())
+}
+
+/// Whether the terminal draws every letter alone in its own column. VS Code does,
+/// so letters need no more room than it counts.
+fn letters_stand_alone() -> bool {
+    static ALONE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("TERM_PROGRAM").is_ok_and(|name| name == "vscode"));
+    *ALONE
+}
+
+/// Columns of a Khmer syllable in terminals other than Apple's. Never fewer than
+/// the terminal may count, or the next syllable would erase its last letters.
+fn columns_elsewhere(syllable: &str, letters_stand_alone: bool) -> usize {
+    let counted: usize = syllable.chars().map(|ch| ch.width().unwrap_or(0)).sum();
+    let counted = counted.max(1);
+    if letters_stand_alone {
+        return counted;
+    }
     let mut total = 0;
     let mut below = false;
     for ch in syllable.chars() {
@@ -78,7 +97,7 @@ fn columns(syllable: &str) -> usize {
     // Terminals round the column width down, so letters are a little wider than
     // measured. Up to a fifth of a column may still lean into the next one.
     let needed: usize = (total * 106 / 100 + 79) / 100;
-    needed.max(counted).max(1)
+    needed.max(counted)
 }
 
 /// Columns each char of `text` takes. A syllable's columns all belong to its
@@ -210,12 +229,35 @@ pub(crate) fn unpack(text: &str) -> String {
     out
 }
 
+/// What goes into the cells of `syllable`, one text per column.
+///
+/// Apple Terminal gets it whole; the drawing code lays it out. Other terminals
+/// count a column for each letter, so each gets its own cell. A filler there
+/// would erase it.
+fn cell_texts(syllable: &str, slides: bool) -> Vec<String> {
+    if slides || !is_khmer(syllable) {
+        return vec![syllable.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for ch in syllable.chars() {
+        match out.last_mut() {
+            Some(last) if ch.width().unwrap_or(0) == 0 => last.push(ch),
+            _ => out.push(ch.to_string()),
+        }
+    }
+    out
+}
+
 /// Put the syllables back into cells drawn from packed text.
 pub(crate) fn unpack_cells(buf: &mut Buffer, area: Rect) {
     let area = area.intersection(buf.area);
     for y in area.rows().map(|row| row.y) {
         let mut after_khmer = false;
+        let mut filled = area.left(); // cells before it are done
         for x in area.left()..area.right() {
+            if x < filled {
+                continue;
+            }
             let cell = &mut buf[(x, y)];
             let symbol = cell.symbol();
             // A plain space would join the words into one run; see FILLER.
@@ -233,7 +275,18 @@ pub(crate) fn unpack_cells(buf: &mut Buffer, area: Rect) {
             if ch == PADDING {
                 cell.set_symbol(FILLER);
             } else if let Some(syllable) = syllable_for(ch) {
-                cell.set_symbol(&syllable);
+                for text in cell_texts(&syllable, terminal_slides()) {
+                    // Only into its own columns: text drawn over it may be next.
+                    let own = filled <= x
+                        || filled >= area.right()
+                        || buf[(filled, y)].symbol().starts_with(PADDING);
+                    if filled >= area.right() || !own {
+                        break;
+                    }
+                    filled = filled.max(x);
+                    buf[(filled, y)].set_symbol(&text);
+                    filled += 1;
+                }
                 after_khmer = true;
             }
         }
@@ -367,11 +420,12 @@ pub(crate) fn draw_typed_text(
     }
     let mut at = x;
     let mut put = |symbol: &str, columns: usize| {
+        let texts = cell_texts(symbol, terminal_slides());
         for i in 0..columns {
             let Some(cell) = buf.cell_mut((at + i as u16, y)) else {
                 break;
             };
-            cell.set_symbol(if i == 0 { symbol } else { FILLER })
+            cell.set_symbol(texts.get(i).map_or(FILLER, String::as_str))
                 .set_style(style);
         }
         at += columns as u16;
@@ -418,6 +472,38 @@ mod tests {
             ("ឃ្លៀ", 3),
         ] {
             assert_eq!(draw(text, 20).1, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn no_letter_is_erased_where_each_has_its_own_column() {
+        // One column for every letter and every sign that is not above or below.
+        for (text, letters) in [
+            ("ត្ត", 2),
+            ("ប្រា", 3),
+            ("ខ្ញុំ", 2),
+            ("ស្ត្រី", 3),
+            ("នេះ", 3),
+            ("ក", 1),
+            ("្", 1),
+        ] {
+            assert_eq!(columns_elsewhere(text, true), letters, "{text}");
+            assert!(columns_elsewhere(text, false) >= letters, "{text}");
+        }
+    }
+
+    #[test]
+    fn elsewhere_every_letter_gets_its_own_cell() {
+        for (text, cells) in [
+            ("ត្ត", vec!["ត្", "ត"]),
+            ("ប្រា", vec!["ប្", "រ", "ា"]),
+            ("ខ្ញុំ", vec!["ខ្", "ញុំ"]),
+            ("កី", vec!["កី"]),
+            ("a", vec!["a"]),
+        ] {
+            assert_eq!(cell_texts(text, false), cells);
+            assert!(cells.len() <= columns_elsewhere(text, true).max(1));
+            assert_eq!(cell_texts(text, true), [text]);
         }
     }
 
