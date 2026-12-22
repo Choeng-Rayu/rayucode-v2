@@ -2607,6 +2607,9 @@ impl App {
         picker.set_current_dir(current_dir);
         picker.set_current_session_id(Some(super::commands::active_session_id(self)));
         picker.apply_resume_project_scope_default();
+        // Open ready to type, like Claude Code's resume dialog: typing used
+        // to fire picker shortcuts (s scope, d debug, y copy, q close).
+        picker.activate_search();
         self.session_picker_overlay = Some(RefCell::new(picker));
         self.session_picker_mode = SessionPickerMode::Resume;
         self.set_status_notice("Loading sessions...");

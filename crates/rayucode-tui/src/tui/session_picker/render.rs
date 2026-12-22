@@ -494,6 +494,29 @@ impl SessionPicker {
                 )])),
             ]
         } else if self.items.is_empty()
+            && !self.search_query.trim().is_empty()
+            && !self.transcript_search.pending()
+        {
+            // A search with no hits used to leave the box blank, which in the
+            // "this project" scope looked like search was broken.
+            let hint = if self.filter_mode == rayucode_tui_session_picker::SessionFilterMode::All {
+                "     Esc clears the search"
+            } else {
+                "     Ctrl+A or Tab: search all sessions · Esc clears"
+            };
+            vec![
+                ListItem::new(Line::from(vec![Span::styled(
+                    format!("  No sessions match \"{}\"", self.search_query.trim()),
+                    Style::default()
+                        .fg(rgb(220, 220, 220))
+                        .add_modifier(Modifier::BOLD),
+                )])),
+                ListItem::new(Line::from(vec![Span::styled(
+                    hint,
+                    Style::default().fg(dim),
+                )])),
+            ]
+        } else if self.items.is_empty()
             && self.filter_mode == rayucode_tui_session_picker::SessionFilterMode::Active
         {
             vec![
@@ -744,7 +767,8 @@ impl SessionPicker {
         } else if self.search_busy_visible() {
             " searching in background… · selection held · ↑↓ nav · Enter confirm ".to_string()
         } else if self.search_active {
-            " type to filter · Ctrl+J/K or ↑↓ nav · Ctrl+W word-del · Esc cancel ".to_string()
+            " type to filter · ↑↓ nav · Tab/Ctrl+A scope · Ctrl+W word-del · Esc cancel "
+                .to_string()
         } else {
             // Most useful keys first; whatever does not fit the box is left
             // out instead of being cut off mid-word at the border.

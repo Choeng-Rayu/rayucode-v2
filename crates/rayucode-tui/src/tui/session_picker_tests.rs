@@ -2810,3 +2810,49 @@ mod project_scope;
 
 #[path = "session_picker_tests/onboarding.rs"]
 mod onboarding;
+
+/// A search with no hits says so and names the key that widens the scope;
+/// Tab and Ctrl+A change the scope without losing the query.
+#[test]
+fn search_without_hits_explains_and_scope_keys_keep_the_query() {
+    let _lock = crate::tui::ui::render_state_test_lock();
+    let mut picker = SessionPicker::new(vec![make_session(
+        "session_alpha",
+        "alpha",
+        false,
+        SessionStatus::Closed,
+    )]);
+    picker.activate_search();
+    for c in "zzqx".chars() {
+        picker
+            .handle_overlay_key(KeyCode::Char(c), KeyModifiers::empty())
+            .unwrap();
+    }
+    picker.rebuild_items();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while picker.transcript_search.pending() && std::time::Instant::now() < deadline {
+        picker.poll_transcript_search();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|frame| picker.render(frame)).unwrap();
+    let text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("No sessions match \"zzqx\""), "{text}");
+
+    let before = picker.filter_mode;
+    picker
+        .handle_overlay_key(KeyCode::Tab, KeyModifiers::empty())
+        .unwrap();
+    assert_eq!(picker.search_query, "zzqx", "Tab keeps the query");
+    assert_ne!(picker.filter_mode, before, "Tab changes the scope");
+    picker
+        .handle_overlay_key(KeyCode::Char('a'), KeyModifiers::CONTROL)
+        .unwrap();
+    assert_eq!(picker.search_query, "zzqx", "Ctrl+A keeps the query");
+}
