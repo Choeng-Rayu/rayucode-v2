@@ -617,6 +617,57 @@ fn derive_subagent_description(prompt: &str) -> String {
     }
 }
 
+/// Byte offset where the `--model` value starts, while that value is what the
+/// user is typing at the end of a `/subagent` command.
+pub(super) fn subagent_model_value_start(input: &str) -> Option<usize> {
+    let rest = input.strip_prefix("/subagent")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut tokens = rest.split_whitespace().peekable();
+    while let Some(flag) = tokens.next() {
+        if !matches!(flag, "--type" | "--model" | "--continue") {
+            return None;
+        }
+        let value = tokens.next();
+        if flag != "--model" {
+            continue;
+        }
+        let ends_with_space = input.ends_with(char::is_whitespace);
+        match value {
+            None if ends_with_space => return Some(input.len()),
+            Some(value) if tokens.peek().is_none() && !ends_with_space => {
+                return Some(input.len() - value.len());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Report an unusable `/subagent` command. An unfinished one goes back into the
+/// composer so the user can complete it instead of typing it again.
+pub(super) fn report_subagent_spec_error(app: &mut App, command: &str, error: &str) {
+    let hint = if error.starts_with("Missing prompt") {
+        "Type the task for the subagent, then press Enter"
+    } else if error.starts_with("Missing value for --model") {
+        "Choose a model from the list, or type its name"
+    } else if error.starts_with("Missing value") {
+        "Finish the last option, then type the task"
+    } else {
+        ""
+    };
+    if hint.is_empty() || !app.input.is_empty() {
+        app.push_display_message(DisplayMessage::error(format!(
+            "{error}\nUsage: /subagent [--type <kind>] [--model <name>] [--continue <session_id>] <prompt>"
+        )));
+        return;
+    }
+    app.input = format!("{} ", command.trim_end());
+    app.cursor_pos = app.input.len();
+    app.set_status_notice(hint);
+}
+
 pub(super) fn parse_manual_subagent_spec(rest: &str) -> Result<ManualSubagentSpec, String> {
     let mut iter = rest.split_whitespace().peekable();
     let mut subagent_type = "general".to_string();
@@ -919,12 +970,7 @@ fn handle_subagent_command(app: &mut App, trimmed: &str) -> bool {
 
     match parse_manual_subagent_spec(rest) {
         Ok(spec) => launch_manual_subagent(app, spec),
-        Err(error) => {
-            app.push_display_message(DisplayMessage::error(format!(
-                "{}\nUsage: /subagent [--type <kind>] [--model <name>] [--continue <session_id>] <prompt>",
-                error
-            )));
-        }
+        Err(error) => report_subagent_spec_error(app, trimmed, &error),
     }
     true
 }
