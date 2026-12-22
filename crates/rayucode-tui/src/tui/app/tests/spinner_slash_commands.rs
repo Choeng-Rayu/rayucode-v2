@@ -68,3 +68,22 @@ fn slash_palette_rows_are_clickable_with_the_mouse() {
         .unwrap();
     assert_eq!(crate::tui::ui::command_suggestion_index_at(column, row), None);
 }
+
+/// `/peers` lists connected sessions and workers (marking this one) and says
+/// how messages from unrelated sessions are handled.
+#[test]
+fn peers_command_lists_connected_sessions_and_incoming_policy() {
+    let mut app = create_test_app();
+    let me = super::commands::active_session_id(&app);
+    app.remote_swarm_members = serde_json::from_value(serde_json::json!([
+        {"session_id": me, "friendly_name": "lobster", "status": "running", "role": "coordinator"},
+        {"session_id": "session_worker_1", "friendly_name": "otter", "status": "ready",
+         "role": "agent", "is_headless": true, "task_label": "write tests"}
+    ]))
+    .expect("members");
+    super::commands::show_peers(&mut app);
+    let text = &app.display_messages().last().expect("peers message").content;
+    assert!(text.contains("**lobster** (you)"), "{text}");
+    assert!(text.contains("**otter** · worker · agent · ready · write tests"), "{text}");
+    assert!(text.contains("Messages from unrelated sessions: **allow**"), "{text}");
+}

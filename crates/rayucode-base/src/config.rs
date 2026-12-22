@@ -13,8 +13,8 @@ pub use rayucode_config_types::{
     NamedProviderModelConfig, NamedProviderType, NativeScrollbarConfig, NotificationsConfig,
     PowerConfig, ProjectPromptTrustMode, ProviderConfig, ReasoningDisplayMode, ResumeOpenElsewhere,
     ResumeTimeMode, SafetyConfig, SecurityConfig, SessionConfig, SessionPickerResumeAction,
-    SponsorsConfig, SwarmSpawnMode, SwarmStripLayout, TerminalConfig, UpdateChannel,
-    WebSearchConfig, WebSearchEngine, find_agent_profile, merge_agent_profiles,
+    SponsorsConfig, SwarmIncomingPolicy, SwarmSpawnMode, SwarmStripLayout, TerminalConfig,
+    UpdateChannel, WebSearchConfig, WebSearchEngine, find_agent_profile, merge_agent_profiles,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -303,6 +303,7 @@ const CONFIG_ENV_KEYS: &[&str] = &[
     "RAYU_DEFERRED_BUILTINS",
     "RAYU_RETRY_BACKOFF_CAP_SECS",
     "RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE",
+    "RAYU_SWARM_INCOMING",
     "RAYU_SWARM_ENABLED",
     "RAYU_SWARM_EFFORT",
     "RAYU_SWARM_ROOT_EFFORT",

@@ -1846,6 +1846,11 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
+    if trimmed == "/peers" || trimmed == "/list-agents" {
+        show_peers(app);
+        return true;
+    }
+
     if let Some(command) = parse_plan_command(trimmed) {
         handle_plan_command_local(app, command);
         return true;
@@ -3916,3 +3921,51 @@ pub(super) fn handle_telemetry_command(app: &mut App, trimmed: &str) -> bool {
 #[cfg(test)]
 #[path = "commands_tests.rs"]
 mod tests;
+
+/// `/peers`: who this session can talk to (other open sessions and its own
+/// workers), plus how it treats messages from unrelated sessions.
+pub(super) fn show_peers(app: &mut App) {
+    let me = active_session_id(app);
+    let mut lines = vec![
+        "**Connected sessions and agents**".to_string(),
+        String::new(),
+    ];
+    if app.remote_swarm_members.is_empty() {
+        lines.push("No other sessions or agents are connected to this one.".to_string());
+    }
+    for member in &app.remote_swarm_members {
+        let name = member.friendly_name.clone().unwrap_or_else(|| {
+            crate::id::extract_session_name(&member.session_id)
+                .unwrap_or(&member.session_id)
+                .to_string()
+        });
+        let you = if member.session_id == me {
+            " (you)"
+        } else {
+            ""
+        };
+        let role = member.role.as_deref().unwrap_or("agent");
+        let kind = if member.is_headless == Some(true) {
+            "worker"
+        } else {
+            "session"
+        };
+        let task = member
+            .task_label
+            .as_deref()
+            .or(member.detail.as_deref())
+            .map(|task| format!(" · {}", task.lines().next().unwrap_or_default()))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- **{name}**{you} · {kind} · {role} · {}{task}",
+            member.status
+        ));
+    }
+    let policy = crate::config::config().agents.swarm_incoming;
+    lines.push(String::new());
+    lines.push(format!(
+        "Messages from unrelated sessions: **{}**. Change it in config.toml under `[agents]` with `swarm_incoming = \"allow\" | \"notify\" | \"refuse\"` (your own subagents can always reach you). A message from another agent can never approve a permission or answer a question for you.",
+        policy.as_str()
+    ));
+    app.push_display_message(DisplayMessage::system(lines.join("\n")));
+}

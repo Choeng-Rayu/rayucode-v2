@@ -1312,6 +1312,11 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
             return Ok(());
         }
 
+        if trimmed == "/peers" || trimmed == "/list-agents" {
+            app_mod::commands::show_peers(app);
+            return Ok(());
+        }
+
         if trimmed == "/save" || trimmed.starts_with("/save ") {
             if app.is_processing {
                 app.push_display_message(DisplayMessage::error(

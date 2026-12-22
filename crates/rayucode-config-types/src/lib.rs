@@ -625,6 +625,15 @@ pub struct AgentsConfig {
     /// Env override: `RAYU_SWARM_ALLOW_CROSS_SWARM_WAKE`.
     #[serde(default)]
     pub swarm_allow_cross_swarm_wake: bool,
+    /// What a session does with messages from *unrelated* sessions (another
+    /// open rayu session, not one it spawned or was spawned by):
+    /// `allow` (default) delivers and may wake/interrupt like before,
+    /// `notify` shows them without waking or interrupting the agent,
+    /// `refuse` drops them and tells the sender. Messages between a session
+    /// and its own subagents/workers are always delivered.
+    /// Env override: `RAYU_SWARM_INCOMING`.
+    #[serde(default)]
+    pub swarm_incoming: SwarmIncomingPolicy,
     /// Enable zero-network, project-only local BM25 memory recall on fresh
     /// user turns (including turn 1). Default: true; set false to opt out.
     /// Env override: `RAYU_LOCAL_AUTO_RECALL`.
@@ -842,6 +851,7 @@ impl Default for AgentsConfig {
             swarm_stall_after_secs: default_swarm_stall_after_secs(),
             swarm_stall_nudge: false,
             swarm_allow_cross_swarm_wake: false,
+            swarm_incoming: SwarmIncomingPolicy::default(),
             local_auto_recall: true,
             local_auto_recall_max_tokens: default_local_auto_recall_max_tokens(),
             local_auto_recall_max_entries: default_local_auto_recall_max_entries(),
@@ -1923,3 +1933,32 @@ mod reasoning_display_defaults_tests;
 
 #[cfg(test)]
 mod exhausted_usage_failover_tests;
+
+/// See [`AgentsConfig::swarm_incoming`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwarmIncomingPolicy {
+    #[default]
+    Allow,
+    Notify,
+    Refuse,
+}
+
+impl SwarmIncomingPolicy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "allow" => Some(Self::Allow),
+            "notify" => Some(Self::Notify),
+            "refuse" | "deny" | "off" => Some(Self::Refuse),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Notify => "notify",
+            Self::Refuse => "refuse",
+        }
+    }
+}

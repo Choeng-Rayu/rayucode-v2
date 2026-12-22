@@ -366,8 +366,21 @@ pub(super) async fn handle_comm_message(
         };
 
         let mut delivered_targets = 0usize;
+        let mut refused_targets = 0usize;
+        let incoming_policy = crate::config::config().agents.swarm_incoming;
         for session_id in &target_sessions {
             if !swarm_session_ids.contains(session_id) {
+                continue;
+            }
+            // A session and its own subagents/workers can always talk; the
+            // user's incoming policy covers messages from unrelated sessions.
+            let related = {
+                let members = swarm_members.read().await;
+                super::swarm_is_self_or_ancestor(&members, &from_session, session_id)
+                    || super::swarm_is_self_or_ancestor(&members, session_id, &from_session)
+            };
+            if !related && incoming_policy == crate::config::SwarmIncomingPolicy::Refuse {
+                refused_targets += 1;
                 continue;
             }
             if known_member_ids.contains(session_id) {
@@ -386,24 +399,27 @@ pub(super) async fn handle_comm_message(
                     from_label
                 };
                 let requested_delivery_mode = resolve_comm_delivery_mode(scope, delivery, wake);
-                let delivery_mode = if cross_swarm_id.is_some()
-                    && !crate::config::config().agents.swarm_allow_cross_swarm_wake
-                    && !matches!(requested_delivery_mode, CommDeliveryMode::Notify)
-                {
-                    crate::logging::event_info(
-                        "COMM_LIFECYCLE",
-                        vec![
-                            ("phase", "cross_swarm_wake_downgraded".to_string()),
-                            ("from_session", from_session.clone()),
-                            ("to_session", session_id.clone()),
-                            ("from_swarm", swarm_id.clone()),
-                            ("to_swarm", delivery_swarm_id.clone()),
-                        ],
-                    );
-                    CommDeliveryMode::Notify
-                } else {
-                    requested_delivery_mode
-                };
+                let delivery_mode =
+                    if !related && incoming_policy == crate::config::SwarmIncomingPolicy::Notify {
+                        CommDeliveryMode::Notify
+                    } else if cross_swarm_id.is_some()
+                        && !crate::config::config().agents.swarm_allow_cross_swarm_wake
+                        && !matches!(requested_delivery_mode, CommDeliveryMode::Notify)
+                    {
+                        crate::logging::event_info(
+                            "COMM_LIFECYCLE",
+                            vec![
+                                ("phase", "cross_swarm_wake_downgraded".to_string()),
+                                ("from_session", from_session.clone()),
+                                ("to_session", session_id.clone()),
+                                ("from_swarm", swarm_id.clone()),
+                                ("to_swarm", delivery_swarm_id.clone()),
+                            ],
+                        );
+                        CommDeliveryMode::Notify
+                    } else {
+                        requested_delivery_mode
+                    };
                 let notification_msg = format!("{} from {}: {}", scope_label, from_label, message);
                 let _ = fanout_session_event(
                     swarm_members,
@@ -593,6 +609,14 @@ pub(super) async fn handle_comm_message(
             .await;
         }
 
+        if delivered_targets == 0 && refused_targets > 0 {
+            let _ = client_event_tx.send(ServerEvent::Error {
+                id,
+                message: "Not delivered: the receiving session does not accept messages from other sessions (agents.swarm_incoming = \"refuse\").".to_string(),
+                retry_after_secs: None,
+            });
+            return;
+        }
         let _ = client_event_tx.send(ServerEvent::Done { id });
         crate::logging::event_info(
             "COMM_LIFECYCLE",

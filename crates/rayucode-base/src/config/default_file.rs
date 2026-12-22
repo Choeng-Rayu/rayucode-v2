@@ -607,6 +607,13 @@ wake_mode = "internal"
 # Swarm root settings and defaults for helper agents (workers, subagents, sidecars).
 # All keys are optional; the values below are the built-in defaults.
 #
+# Messages from unrelated sessions (another open rayu session, not one this
+# session spawned or was spawned by): "allow" delivers them (they may wake or
+# interrupt the agent), "notify" shows them without waking or interrupting,
+# "refuse" drops them and tells the sender. A session and its own subagents can
+# always reach each other. See who is connected with /peers.
+# swarm_incoming = "allow"
+#
 # Default model for spawned swarm/subagent sessions when the main agent does
 # not pick one. Leave unset (or "inherit"/"coordinator") so such workers inherit
 # the model of the session that spawned them. A profile name works here too.
