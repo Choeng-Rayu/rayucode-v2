@@ -3248,8 +3248,10 @@ fn poke_progress_fingerprint(todos: &[crate::todo::TodoItem]) -> String {
 }
 
 pub(super) fn take_prepared_input(app: &mut App) -> PreparedInput {
-    // A real user message refills the automatic follow-up budget.
+    // A real user message refills the automatic follow-up budget and resumes
+    // a queue paused after an error.
     app.auto_pokes_since_user_input = 0;
+    app.resume_queue_after_error();
     promote_dropped_images(app);
     let raw_input = std::mem::take(&mut app.input);
     app.record_prompt_history(&raw_input);

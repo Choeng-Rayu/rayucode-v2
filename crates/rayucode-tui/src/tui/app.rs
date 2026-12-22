@@ -1245,6 +1245,14 @@ pub struct App {
     hovered_link: Option<(u16, u16, u16, String)>,
     /// A web link clicked once, waiting for the confirming second click.
     pending_link_open: Option<(String, Instant)>,
+    /// Queued messages are held after a turn failed for good, so they do not
+    /// run into the same error out of order. Cleared by the user's next
+    /// message (or an accepted fallback).
+    queue_paused_after_error: bool,
+    /// Last queue-dispatch failure shown to the user, to avoid repeating it on
+    /// every retry; and the current retry backoff.
+    last_queue_send_error: Option<String>,
+    queue_send_backoff: Duration,
     question_dialog: Option<question::QuestionDialog>,
     permission_dialog: Option<permission_dialog::PermissionDialog>,
     pub(super) permission_mode: crate::protocol::PermissionMode,

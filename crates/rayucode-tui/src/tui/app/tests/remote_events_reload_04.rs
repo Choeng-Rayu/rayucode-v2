@@ -100,6 +100,18 @@ fn test_remote_error_without_retry_recovers_pending_followups() {
         vec![(88, "acked interleave".to_string())]
     );
 
+    // A failed turn pauses the queue: the follow-ups would otherwise hit the
+    // same error and overtake the prompt restored to the input box.
+    assert!(app.queue_paused_after_error);
+    rt.block_on(remote::process_remote_followups(&mut app, &mut remote));
+    assert_eq!(
+        app.queued_messages(),
+        &["unsent interleave", "queued later"],
+        "nothing is dispatched while the queue is paused after an error"
+    );
+
+    // Once the user acts (sends a message, accepts a fallback), it resumes.
+    app.resume_queue_after_error();
     rt.block_on(remote::process_remote_followups(&mut app, &mut remote));
 
     assert!(app.pending_soft_interrupts.is_empty());

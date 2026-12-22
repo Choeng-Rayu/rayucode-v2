@@ -1441,6 +1441,7 @@ fn handle_server_event_inner(
                 {
                     app.restore_failed_input_to_box();
                 }
+                app.pause_queue_after_failed_turn(&message);
                 return true;
             }
             if crate::provider::parse_failover_prompt_message(&message).is_some() {
@@ -1548,6 +1549,7 @@ fn handle_server_event_inner(
                 ));
                 app.set_status_notice("Stopped: model/endpoint mismatch");
                 app.restore_failed_input_to_box();
+                app.pause_queue_after_failed_turn(&message);
                 // Switching models is exactly the right fix for a
                 // model/endpoint mismatch: offer the next best route.
                 app.offer_fallback_after_error_with_payload(
@@ -1591,6 +1593,7 @@ fn handle_server_event_inner(
                 // No automatic retry will resend this turn, so restore the prompt the
                 // user typed back into the input box instead of dropping it.
                 app.restore_failed_input_to_box();
+                app.pause_queue_after_failed_turn(&message);
                 // Offer a one-keypress switch to the next best model/auth-method
                 // and resend (e.g. expired OpenAI OAuth session -> a provider
                 // that is known to work), instead of leaving the user to run

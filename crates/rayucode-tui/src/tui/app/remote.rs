@@ -564,7 +564,9 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 )
             };
             app.push_display_message(DisplayMessage::system(status));
-            let _ = begin_remote_send(
+            let resend_is_user_prompt = !pending.is_system && !pending.auto_retry;
+            let resend_content = pending.content.clone();
+            if let Err(error) = begin_remote_send(
                 app,
                 remote,
                 pending.content,
@@ -574,7 +576,27 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 pending.auto_retry,
                 pending.retry_attempts,
             )
-            .await;
+            .await
+            {
+                // Used to be `let _ =`: the transcript ended at "Retrying..."
+                // and, for a typed prompt, the prompt was gone.
+                app.push_display_message(DisplayMessage::error(format!(
+                    "Retry could not be sent: {error}"
+                )));
+                if !app.schedule_pending_remote_retry("⚠ Retry send failed.") {
+                    app.clear_pending_remote_retry();
+                    app.restore_failed_input_to_box();
+                    if resend_is_user_prompt
+                        && app.input.is_empty()
+                        && !resend_content.trim().is_empty()
+                    {
+                        app.input = resend_content;
+                        app.cursor_pos = app.input.len();
+                        app.set_status_notice("Prompt restored to input after error");
+                    }
+                    app.pause_queue_after_failed_turn(&error.to_string());
+                }
+            }
             return true;
         }
     }
@@ -598,6 +620,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     if queue_dispatch_ready
         && !holding_for_interrupt
         && !app.pending_queued_dispatch
+        && !app.remote_queue_held()
         && remote.has_loaded_history()
     {
         if !app.is_processing && !app.queued_commands.is_empty() {
@@ -628,7 +651,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 "Sending hidden continuation reminder ({} chars)",
                 combined.len()
             ));
-            if begin_remote_send(
+            let queue_send_result = begin_remote_send(
                 app,
                 remote,
                 String::new(),
@@ -638,12 +661,15 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 true,
                 0,
             )
-            .await
-            .is_err()
-            {
+            .await;
+            if queue_send_result.is_ok() {
+                app.note_queue_send_success();
+            }
+            if let Err(queue_send_error) = &queue_send_result {
                 crate::logging::error(
                     "Failed to send hidden continuation reminder; restoring it to the queue",
                 );
+                app.note_queue_send_failure(&queue_send_error.to_string());
                 if !combined.is_empty() {
                     app.hidden_queued_system_messages.insert(0, combined);
                 }
@@ -1760,6 +1786,9 @@ async fn dispatch_pending_server_reload(app: &mut App, remote: &mut RemoteConnec
 }
 
 pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteConnection) {
+    if app.remote_queue_held() {
+        return;
+    }
     if app
         .remote_queue_retry_not_before
         .is_some_and(|deadline| Instant::now() < deadline)
@@ -2099,7 +2128,7 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
         } else {
             std::mem::take(&mut app.queued_message_images)
         };
-        if begin_remote_send(
+        let queue_send_result = begin_remote_send(
             app,
             remote,
             combined.clone(),
@@ -2109,14 +2138,17 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
             auto_retry,
             0,
         )
-        .await
-        .is_err()
-        {
+        .await;
+        if queue_send_result.is_ok() {
+            app.note_queue_send_success();
+        }
+        if let Err(queue_send_error) = &queue_send_result {
             // Do not drop a dequeued follow-up whose send never reached the
             // server (issue #391); restore it for redispatch after reconnect.
             crate::logging::error(
                 "Failed to send queued continuation message; restoring it to the queue",
             );
+            app.note_queue_send_failure(&queue_send_error.to_string());
             if let Some(reminder) = reminder {
                 app.hidden_queued_system_messages.insert(0, reminder);
             }
@@ -2137,7 +2169,7 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
         let reminders = std::mem::take(&mut app.hidden_queued_system_messages);
         app.reload_recovery_dispatch_pending = false;
         let combined = reminders.join("\n\n");
-        if begin_remote_send(
+        let queue_send_result = begin_remote_send(
             app,
             remote,
             String::new(),
@@ -2147,12 +2179,15 @@ pub(super) async fn process_remote_followups(app: &mut App, remote: &mut RemoteC
             true,
             0,
         )
-        .await
-        .is_err()
-        {
+        .await;
+        if queue_send_result.is_ok() {
+            app.note_queue_send_success();
+        }
+        if let Err(queue_send_error) = &queue_send_result {
             crate::logging::error(
                 "Failed to send hidden continuation reminder; restoring it to the queue",
             );
+            app.note_queue_send_failure(&queue_send_error.to_string());
             if !combined.is_empty() {
                 app.hidden_queued_system_messages.insert(0, combined);
             }
@@ -2334,10 +2369,22 @@ async fn detect_and_cancel_stall(app: &mut App, remote: &mut RemoteConnection) {
                         "⚠ Stream stalled (no response for {stall_desc}). Processing cancelled. Your queued follow-up stays queued.",
                     )));
                 } else {
+                    // Put the prompt back like every other give-up path does,
+                    // so "resend" is one Enter instead of retyping it.
+                    let input_before = app.input.clone();
+                    app.restore_failed_input_to_box();
+                    let next_step = if app.input != input_before {
+                        "Your message is back in the input box; press Enter to resend."
+                    } else {
+                        "You can resend your message."
+                    };
                     app.push_display_message(DisplayMessage::system(format!(
-                        "⚠ Stream stalled (no response for {stall_desc}). Processing cancelled. You can resend your message. Raise `[provider] stream_idle_timeout_secs` in config.toml if your model thinks silently for longer.",
+                        "⚠ Stream stalled (no response for {stall_desc}). Processing cancelled. {next_step} Raise `[provider] stream_idle_timeout_secs` in config.toml if your model thinks silently for longer.",
                     )));
                 }
+                app.pause_queue_after_failed_turn(&format!(
+                    "Stream stalled (no response for {stall_desc})"
+                ));
             }
         }
     }
