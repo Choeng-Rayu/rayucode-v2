@@ -1601,6 +1601,12 @@ pub struct App {
     pinned_todos_expanded: bool,
     /// Running and terminal background tasks shown beneath the pinned todo band.
     background_task_rows: Vec<crate::tui::BackgroundTaskRow>,
+    /// When each background task row started and (once finished) ended, for
+    /// the dashboard's elapsed column. Kept beside the rows so the row type
+    /// stays a plain presentation struct.
+    background_task_times: std::collections::HashMap<String, (Instant, Option<Instant>)>,
+    /// Last time running rows were checked against their status files.
+    background_liveness_checked_at: Option<Instant>,
     /// Asynchronous, bounded queries of justrust's public live-status API.
     justrust_status: crate::tui::justrust_status::Poller,
     last_side_panel_refresh: Option<Instant>,
