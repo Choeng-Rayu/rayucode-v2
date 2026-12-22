@@ -83,6 +83,58 @@ impl App {
         }
     }
 
+    /// Alert that rayu is waiting on the user (a question or a permission
+    /// prompt). Without this, a prompt raised while the user was in another
+    /// window just sat there until they happened to look.
+    pub(super) fn maybe_notify_needs_input(&self, what: &str, detail: &str) {
+        if !crate::config::config().notifications.needs_input {
+            return;
+        }
+        self.send_attention_notification(what, detail, true);
+    }
+
+    /// Alert that a turn ended with an error, so a failed long run does not
+    /// look like it is still working.
+    pub(super) fn maybe_notify_turn_failed(&self, message: &str) {
+        if !crate::config::config().notifications.turn_failed {
+            return;
+        }
+        self.send_attention_notification("Turn stopped with an error", message, false);
+    }
+
+    fn send_attention_notification(&self, subtitle: &str, detail: &str, ring_bell: bool) {
+        if !self.runtime_mode_allows_turn_notifications() {
+            return;
+        }
+        let cfg = &crate::config::config().notifications;
+        if cfg.turn_complete_only_when_unfocused && self.client_focused() {
+            return;
+        }
+        if ring_bell {
+            ring_terminal_bell();
+        }
+        let notification = build_attention_notification(
+            self.active_client_session_id()
+                .and_then(crate::id::extract_session_name),
+            subtitle,
+            detail,
+        );
+        let sound = cfg.turn_complete_sound.trim();
+        let sound = (!sound.is_empty()).then_some(sound);
+        if !send_originating_terminal_notification(
+            &notification,
+            self.active_client_session_id().unwrap_or("unknown"),
+            sound,
+        ) {
+            crate::notifications::send_desktop_notification_rich(
+                &notification.title,
+                notification.subtitle.as_deref(),
+                &notification.body,
+                sound,
+            );
+        }
+    }
+
     fn runtime_mode_allows_turn_notifications(&self) -> bool {
         matches!(self.runtime_mode(), super::AppRuntimeMode::RemoteClient) && !self.is_replay
     }
@@ -563,5 +615,69 @@ mod tests {
         let sequence = iterm_notification_sequence(&n);
         assert_eq!(sequence.matches('\x07').count(), 1);
         assert!(!sequence.contains("\x1b] title"));
+    }
+}
+
+/// Notification for "rayu needs you": session in the title, what is waiting as
+/// the subtitle, a one-line clipped detail as the body.
+pub(super) fn build_attention_notification(
+    session_name: Option<&str>,
+    subtitle: &str,
+    detail: &str,
+) -> TurnNotification {
+    let title = match session_name {
+        Some(name) => format!("rayu · {name}"),
+        None => "rayu".to_string(),
+    };
+    let one_line = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = if one_line.chars().count() > SNIPPET_MAX_CHARS {
+        let clipped: String = one_line.chars().take(SNIPPET_MAX_CHARS - 1).collect();
+        format!("{clipped}…")
+    } else {
+        one_line
+    };
+    TurnNotification {
+        title,
+        subtitle: Some(subtitle.to_string()),
+        body,
+    }
+}
+
+/// BEL: most terminals flag the tab or bounce the dock icon. It does not move
+/// the cursor, so it is safe to write while the TUI owns the screen.
+fn ring_terminal_bell() {
+    if cfg!(test) {
+        return;
+    }
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(b"\x07");
+    let _ = stdout.flush();
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+
+    #[test]
+    fn attention_notification_names_session_and_clips_detail_to_one_line() {
+        let long = format!("Bash: {}\nsecond line", "x".repeat(400));
+        let note = build_attention_notification(Some("lobster"), "Permission needed", &long);
+        assert_eq!(note.title, "rayu · lobster");
+        assert_eq!(note.subtitle.as_deref(), Some("Permission needed"));
+        assert!(!note.body.contains('\n'), "body is one line");
+        assert!(note.body.chars().count() <= SNIPPET_MAX_CHARS);
+        assert!(note.body.ends_with('…'));
+        assert_eq!(
+            build_attention_notification(None, "Rayu has a question", "Which language?").title,
+            "rayu"
+        );
+    }
+
+    #[test]
+    fn needs_input_and_turn_failed_alerts_are_on_by_default() {
+        let cfg = crate::config::NotificationsConfig::default();
+        assert!(cfg.needs_input);
+        assert!(cfg.turn_failed);
     }
 }

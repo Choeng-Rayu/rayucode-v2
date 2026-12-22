@@ -54,6 +54,10 @@ pub(in crate::tui::app) fn handle_server_event(
                     crate::tui::app::permission_dialog::PermissionDialog::new(prompt),
                 );
             }
+            app.maybe_notify_needs_input(
+                "Permission needed",
+                &format!("{tool_name}: {description}"),
+            );
             return true;
         }
         ServerEvent::Ack { id }
@@ -107,6 +111,7 @@ pub(in crate::tui::app) fn handle_server_event(
                 request_id.clone(),
                 questions.clone(),
             ));
+            app.maybe_notify_needs_input("Rayu has a question", &questions[0].question);
             return true;
         }
         ServerEvent::QuestionClosed {

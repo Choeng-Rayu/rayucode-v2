@@ -1688,6 +1688,14 @@ pub struct NotificationsConfig {
     /// (e.g. "Glass", "Ping", "Hero"). Empty string disables the sound.
     /// Ignored on non-macOS platforms. Default: "Glass".
     pub turn_complete_sound: String,
+    /// Alert (desktop notification + terminal bell) when rayu is waiting on
+    /// you: a question or a permission prompt (default: true). Follows
+    /// `turn_complete_only_when_unfocused` and `turn_complete_sound`.
+    pub needs_input: bool,
+    /// Alert when a turn ends with an error (provider, credit/usage limit,
+    /// network), so a failed long run does not look like it is still working
+    /// (default: true). Follows the same focus and sound settings.
+    pub turn_failed: bool,
 }
 
 impl Default for NotificationsConfig {
@@ -1698,6 +1706,8 @@ impl Default for NotificationsConfig {
             turn_complete_todo_min_secs: 30,
             turn_complete_only_when_unfocused: true,
             turn_complete_sound: "Glass".to_string(),
+            needs_input: true,
+            turn_failed: true,
         }
     }
 }

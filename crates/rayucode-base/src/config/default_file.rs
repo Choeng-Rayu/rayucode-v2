@@ -777,6 +777,12 @@ swarm_stall_after_secs = 600
 # macOS Notification Center sound played on completion (e.g. "Glass", "Ping",
 # "Hero"). Empty string disables the sound. Ignored on non-macOS. (default: "Glass")
 # turn_complete_sound = "Glass"
+# Alert (notification + terminal bell) when rayu is waiting on you: a question
+# or a permission prompt. Uses the focus and sound settings above. (default: true)
+# needs_input = true
+# Alert when a turn ends with an error (provider, credit/usage limit, network).
+# Uses the focus and sound settings above. (default: true)
+# turn_failed = true
 
 [hooks]
 # Synchronous tool-input transformers. Each receives the tool input JSON on
