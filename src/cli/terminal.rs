@@ -581,7 +581,13 @@ fn init_tui_terminal_resume() -> Result<ratatui::DefaultTerminal> {
 
     // Reset any leftover SGR colors/attributes and home the cursor before
     // clearing so the resumed alternate screen matches ratatui's clean buffer.
-    let _ = execute!(terminal.backend_mut(), ResetColor, MoveTo(0, 0));
+    // Re-apply the no-auto-wrap mode `init_terminal` sets (see rayucode-tui-style).
+    let _ = execute!(
+        terminal.backend_mut(),
+        ResetColor,
+        crossterm::terminal::DisableLineWrap,
+        MoveTo(0, 0)
+    );
     terminal
         .clear()
         .map_err(|e| anyhow::anyhow!("failed to clear terminal on resume: {}", e))?;
@@ -685,6 +691,7 @@ fn signal_cleanup_terminal_modes_to(mut writer: impl Write) -> bool {
             crossterm::event::DisableBracketedPaste,
             crossterm::event::DisableFocusChange,
             crossterm::event::DisableMouseCapture,
+            crossterm::terminal::EnableLineWrap,
             crossterm::terminal::LeaveAlternateScreen,
             crossterm::cursor::Show
         );

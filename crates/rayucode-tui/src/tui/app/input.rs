@@ -3597,6 +3597,13 @@ impl App {
         // pre-resize offset, which looks like the view jumping up and sliding
         // back down (issue #1412). Snap to the new bottom on the next frame.
         crate::tui::ui::request_tail_follow_snap();
+        // The idle-animation and spinner fast paths compare against ratatui's
+        // cached buffer area, which only learns the new size inside a full
+        // `Terminal::draw` (autoresize). Force one so a resize can never be
+        // answered by a partial repaint at the old geometry, which left
+        // old-width rows on screen for the terminal to reflow into overlapping
+        // lines.
+        self.request_full_repaint();
         true
     }
 

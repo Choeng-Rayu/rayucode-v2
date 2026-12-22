@@ -36,6 +36,10 @@ pub(crate) static STYLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 /// Always prefer this over `ratatui::restore()` on cleanup and orphan-exit
 /// paths. See issue #599 (and #129, the same class via another path).
 pub fn restore_terminal_quietly() {
+    // Undo the `DisableLineWrap` from setup first: DECAWM is a terminal-wide
+    // mode, not per-screen, so leaving it off would stop the user's shell from
+    // wrapping long lines after rayu exits.
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::EnableLineWrap);
     if let Err(error) = ratatui::try_restore() {
         rayucode_logging::warn(&format!("failed to restore terminal: {error}"));
     }
@@ -114,12 +118,22 @@ pub fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
         |action| match action {
             SetupAction::EnableRawMode => terminal::enable_raw_mode(),
             SetupAction::DisableRawMode => terminal::disable_raw_mode(),
-            SetupAction::EnterAlternateScreen => {
-                execute!(std::io::stdout(), terminal::EnterAlternateScreen)
-            }
-            SetupAction::LeaveAlternateScreen => {
-                execute!(std::io::stdout(), terminal::LeaveAlternateScreen)
-            }
+            // Auto-wrap is disabled while the TUI owns the screen. ratatui
+            // measures glyph widths with unicode-width; when a terminal draws a
+            // glyph wider than measured (text-presentation symbols such as `⚠`,
+            // emoji with VS16, stacked Khmer clusters), the row overflows. With
+            // auto-wrap on, the overflow spills onto the next row and lines look
+            // mixed together; with it off, the overflow is clipped at the edge.
+            SetupAction::EnterAlternateScreen => execute!(
+                std::io::stdout(),
+                terminal::EnterAlternateScreen,
+                terminal::DisableLineWrap
+            ),
+            SetupAction::LeaveAlternateScreen => execute!(
+                std::io::stdout(),
+                terminal::EnableLineWrap,
+                terminal::LeaveAlternateScreen
+            ),
         },
         || ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())),
     )
