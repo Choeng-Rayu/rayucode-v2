@@ -14,6 +14,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -50,48 +51,93 @@ struct Print {
     needed: usize,
 }
 
+/// Whether the terminal's font draws each Khmer letter in whole columns.
+static LETTERS_FILL_COLUMNS: AtomicBool = AtomicBool::new(false);
+
+/// Say that the terminal uses a font, such as Rayu Khmer Mono, whose Khmer
+/// letters are exactly one or two columns wide, so that words need no gaps.
+pub fn set_letters_fill_columns(fill: bool) {
+    LETTERS_FILL_COLUMNS.store(fill, Ordering::Relaxed);
+}
+
+/// Hundredths of a column.
+struct Widths {
+    letter: usize,
+    /// The letter fused with the vowel aa, or the part of oo and au behind it.
+    with_aa: usize,
+}
+
+fn widths(letter: char, fill: bool) -> Widths {
+    let (wide, widest) = (
+        matches!(
+            letter,
+            'ឃ' | 'ញ' | 'ឍ' | 'យ' | 'ល' | 'ស' | 'ហ' | 'ឡ' | 'ឤ' | 'ឦ'
+        ),
+        matches!(letter, 'ឈ' | 'ណ'),
+    );
+    if fill {
+        return Widths {
+            letter: if widest { 200 } else { 100 },
+            with_aa: if wide || widest { 200 } else { 100 },
+        };
+    }
+    let letter = match letter {
+        _ if widest => 216,
+        _ if wide => 158,
+        'រ' | 'វ' => 58,
+        _ => 100,
+    };
+    Widths {
+        letter,
+        with_aa: letter + 58,
+    }
+}
+
 /// Counted, drawn and needed columns of letters printed as they are.
 ///
 /// The first two are checked against the macOS text engine for every consonant,
 /// letter below and vowel combination, and against real screenshots. The widths
 /// are hundredths of a column, measured with the Khmer font of macOS.
 fn measure(text: &str) -> (usize, usize, usize) {
+    measure_with(text, LETTERS_FILL_COLUMNS.load(Ordering::Relaxed))
+}
+
+fn measure_with(text: &str, fill: bool) -> (usize, usize, usize) {
     let (mut counted, mut drawn) = (0, 0);
     // Start of the column of the current letter, and the furthest right edge.
     let (mut start, mut edge) = (0, 0);
     let mut width = 0; // of the letter itself
+    let mut with_aa = 0;
     let mut below = false;
     for ch in text.chars() {
         counted += ch.width().unwrap_or(0);
         match ch {
             _ if is_letter(ch) && below => {
                 if stands_right(ch) {
-                    width += 70;
+                    // This one takes the aa instead.
+                    with_aa = width + if fill { 100 } else { 128 };
+                    width += if fill { 100 } else { 70 };
                     edge = edge.max(start + width);
                 }
             }
             _ if is_letter(ch) => {
                 start = drawn * 100;
                 drawn += 1;
-                width = match ch {
-                    'ឈ' | 'ណ' => 216,
-                    'ឃ' | 'ញ' | 'ឍ' | 'យ' | 'ល' | 'ស' | 'ហ' | 'ឡ' | 'ឤ' | 'ឦ' => {
-                        158
-                    }
-                    'រ' | 'វ' => 58,
-                    _ => 100,
-                };
+                Widths {
+                    letter: width,
+                    with_aa,
+                } = widths(ch, fill);
                 edge = edge.max(start + width);
             }
             // aa fuses with the letter.
-            '\u{17b6}' => edge = edge.max(start + width + 58),
+            '\u{17b6}' => edge = edge.max(start + with_aa),
             // These have a part in front, which pushes the letter one column on.
             '\u{17be}'..='\u{17c5}' => {
                 drawn += 1;
                 start += 100;
                 edge = edge.max(start + width);
                 match ch {
-                    '\u{17c4}' | '\u{17c5}' => edge = edge.max(start + width + 58),
+                    '\u{17c4}' | '\u{17c5}' => edge = edge.max(start + with_aa),
                     // And these a part behind, in a column of its own.
                     '\u{17bf}' | '\u{17c0}' => {
                         edge = edge.max(start + 157);
@@ -114,6 +160,7 @@ fn measure(text: &str) -> (usize, usize, usize) {
             }
             _ => {
                 let width = match ch {
+                    '\u{17e0}'..='\u{17e9}' if fill => 100,
                     '៣' => 146,
                     '៚' => 195,
                     '៘' => 303,
@@ -127,7 +174,11 @@ fn measure(text: &str) -> (usize, usize, usize) {
     }
     // Columns are rounded down to whole pixels, so letters are a little wider
     // than measured. Up to a fifth of a column may lean into the next one.
-    let needed = (edge * 106 / 100 + 79) / 100;
+    let needed = if fill {
+        edge.div_ceil(100)
+    } else {
+        (edge * 106 / 100 + 79) / 100
+    };
     (counted, drawn, needed.max(drawn))
 }
 
@@ -151,7 +202,12 @@ fn clear_reahmuk(text: String) -> String {
 }
 
 fn print(syllable: &str) -> Print {
-    let text = clear_reahmuk(separate(syllable));
+    let mut text = clear_reahmuk(separate(syllable));
+    // The mark on top of oe would take a column of its own, but not when the
+    // vowel is written as its two parts.
+    if text.contains('\u{17be}') {
+        text = text.replace('\u{17be}', "\u{17c1}\u{17b8}");
+    }
     let (counted, drawn, needed) = measure(&text);
     Print {
         // More columns than needed only when the terminal counts them anyway.
@@ -184,10 +240,7 @@ fn separate(syllable: &str) -> String {
 
 /// Columns `syllable` needs on screen in a terminal that slides joined text.
 pub fn sliding_columns(syllable: &str) -> usize {
-    // A buffer cell covers the cells its symbol is measured to be wide.
-    print(syllable)
-        .needed
-        .max(crate::fast::symbol_width(syllable))
+    print(syllable).needed
 }
 
 /// Columns the terminal counts for `syllable` but does not draw. That many
@@ -236,7 +289,14 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
     };
     while i < row.len() {
         let mut text = String::from(row[i].symbol());
-        let mut width = crate::fast::symbol_width(&text).max(1);
+        // A syllable may be drawn in fewer columns than its symbol is measured
+        // to be wide, so the next cell counts even if the symbol would cover it.
+        let khmer = text.starts_with(is_khmer);
+        let mut width = if khmer {
+            1
+        } else {
+            crate::fast::symbol_width(&text).max(1)
+        };
         while text.ends_with(COENG) {
             let Some(next) = row.get(i + width).map(Cell::symbol) else {
                 break;
@@ -261,7 +321,6 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
             units.push(blank_like(&row[i]));
             drawn += 1;
         } else {
-            let khmer = text.starts_with(is_khmer);
             let (counted, columns) = if khmer {
                 let print = print(&text);
                 text = print.text;
@@ -399,12 +458,36 @@ mod tests {
     }
 
     #[test]
+    fn letters_that_fill_columns_leave_no_gaps() {
+        for (text, needed) in [
+            ("ទា", 1),
+            ("ន់", 1),
+            ("ស", 1),
+            ("សា", 2),
+            ("យ", 1),
+            ("ណា", 2),
+            ("នេះ", 3),
+            ("ដោ", 2),
+            ("ហេី", 2),
+            ("ល្បី", 2),
+            ("ល្បា", 2),
+            ("ខ្ញុំ", 1),
+            (" ្របា", 2),
+        ] {
+            let (_, drawn, columns) = measure_with(text, true);
+            assert_eq!(columns, needed, "{text}");
+            assert!(drawn <= columns, "{text}");
+        }
+    }
+
+    #[test]
     fn a_final_reahmuk_is_not_hidden_by_a_wide_letter() {
         for (text, printed) in [
             ("នោះ", "នោ ៖"),
             ("ឈ្មោះ", "ឈ្មោ  ៖"),
             ("ព្រះ", " ្រពះ"),
             ("នេះ", "នេះ"),
+            ("ហើ", "ហេី"),
         ] {
             assert_eq!(print(text).text, printed, "{text}");
         }

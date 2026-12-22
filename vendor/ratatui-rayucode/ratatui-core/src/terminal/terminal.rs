@@ -357,36 +357,41 @@ where
         let area = current.area;
         let width = usize::from(area.width);
         let mut plain = 0; // start of the updates not drawn yet
-        let mut from = 0;
-        while from < updates.len() {
-            let y = updates[from].1;
-            let to = from + updates[from..].partition_point(|update| update.1 == y);
-            let start = usize::from(y - area.y) * width;
-            let row = &current.content[start..start + width];
+        for (index, row) in current.content.chunks(width.max(1)).enumerate() {
+            let y = area.y + index as u16;
+            let start = index * width;
             let old = previous.content.get(start..start + width).unwrap_or(&[]);
+            // Compared cell by cell: `updates` leaves out cells that a symbol
+            // before them is measured to cover, but here they are drawn.
             let slides = crate::slide::slides(row) || crate::slide::slides(old);
-            if slides && !row.iter().any(|cell| cell.skip) {
-                if plain < from {
-                    Self::draw_updates(backend, &updates[plain..from])?;
-                }
-                let pieces = crate::slide::arrange(row);
-                let mut rest = &pieces[..];
-                while !rest.is_empty() {
-                    // Joined text goes alone: the next `draw` places the cursor.
-                    let joined = crate::fast::has_uncertain_width(rest[0].1.symbol());
-                    let count = if joined {
-                        1
-                    } else {
-                        rest.iter()
-                            .take_while(|piece| !crate::fast::has_uncertain_width(piece.1.symbol()))
-                            .count()
-                    };
-                    backend.draw(rest[..count].iter().map(|(x, cell)| (area.x + x, y, cell)))?;
-                    rest = &rest[count..];
-                }
-                plain = to;
+            if !slides || row.iter().any(|cell| cell.skip) {
+                continue;
             }
-            from = to;
+            let from = updates.partition_point(|update| update.1 < y);
+            if plain < from {
+                Self::draw_updates(backend, &updates[plain..from])?;
+            }
+            // Even a row that did not change can have updates: the cells that a
+            // symbol is measured to cover. They are not at their columns here.
+            plain = updates.partition_point(|update| update.1 <= y);
+            if row == old {
+                continue;
+            }
+            let pieces = crate::slide::arrange(row);
+            let mut rest = &pieces[..];
+            while !rest.is_empty() {
+                // Joined text goes alone: the next `draw` places the cursor.
+                let joined = crate::fast::has_uncertain_width(rest[0].1.symbol());
+                let count = if joined {
+                    1
+                } else {
+                    rest.iter()
+                        .take_while(|piece| !crate::fast::has_uncertain_width(piece.1.symbol()))
+                        .count()
+                };
+                backend.draw(rest[..count].iter().map(|(x, cell)| (area.x + x, y, cell)))?;
+                rest = &rest[count..];
+            }
         }
         if plain < updates.len() || updates.is_empty() {
             Self::draw_updates(backend, &updates[plain..])?;

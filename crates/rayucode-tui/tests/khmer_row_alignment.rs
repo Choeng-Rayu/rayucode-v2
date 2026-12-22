@@ -138,3 +138,34 @@ fn plain_text_is_still_drawn_in_one_go() {
     let wire = wire(&["hello │ 日本 world"]);
     assert_eq!(wire.matches("\u{1b}[0m").count(), 2, "{wire:?}");
 }
+
+/// In Apple Terminal a syllable can take fewer columns than it is measured to be
+/// wide, so the next one starts under it.
+#[test]
+fn an_unchanged_khmer_row_is_not_drawn_again() {
+    let mut out = Vec::new();
+    {
+        let options = TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, WIDTH as u16, 2)),
+        };
+        let mut terminal =
+            Terminal::with_options(CrosstermBackend::new(&mut out), options).unwrap();
+        terminal.set_slides_joined_text(true);
+        for frame_number in ["1", "2", "3"] {
+            terminal
+                .draw(|frame| {
+                    let buf = frame.buffer_mut();
+                    for (x, syllable) in ["ប្រា", "ទា", "ន់"].into_iter().enumerate()
+                    {
+                        buf[(x as u16, 0)].set_symbol(syllable);
+                    }
+                    buf[(0, 1)].set_symbol(frame_number);
+                })
+                .unwrap();
+        }
+    }
+    let wire = String::from_utf8(out).unwrap();
+    assert_eq!(wire.matches("ទា").count(), 1, "{wire:?}");
+    assert_eq!(wire.matches("ន់").count(), 1, "{wire:?}");
+    assert!(wire.contains('3'));
+}
