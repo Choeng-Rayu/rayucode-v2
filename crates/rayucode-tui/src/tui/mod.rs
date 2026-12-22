@@ -48,6 +48,7 @@ mod info_widget_overview;
 mod info_widget_settle;
 pub mod info_widget_stability;
 pub mod keybind;
+mod khmer_text;
 mod layout_utils;
 pub mod login_picker;
 pub mod markdown;
