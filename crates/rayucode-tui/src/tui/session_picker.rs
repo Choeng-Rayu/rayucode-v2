@@ -295,7 +295,9 @@ pub struct SessionPicker {
     crashed_session_ids: HashSet<String>,
     last_list_area: Option<Rect>,
     last_preview_area: Option<Rect>,
-    /// Positive-space reservation for the compact session/search panel.
+    /// The preview's message box. `/resume` search takes over this line.
+    search_row: Option<Rect>,
+    /// Positive-space reservation for the compact session panel.
     reserved_panel_area: Option<Rect>,
     /// Whether to show debug/test/canary sessions
     show_test_sessions: bool,
@@ -391,6 +393,20 @@ pub struct SessionPicker {
     pending_claude_takeover: Option<ResumeTarget>,
 }
 
+/// What the empty search box says: the longest wording that fits whole.
+fn search_placeholder(width: u16) -> &'static str {
+    [
+        "Search chats by name, folder or message",
+        "Search by name or message",
+        "Search chats",
+        "",
+    ]
+    .into_iter()
+    // The icon and the caret take the rest.
+    .find(|text| text.len() + 6 <= usize::from(width))
+    .unwrap_or_default()
+}
+
 impl SessionPicker {
     pub fn new(sessions: Vec<SessionInfo>) -> Self {
         let hidden_test_count = sessions.iter().filter(|s| s.is_debug).count();
@@ -416,6 +432,7 @@ impl SessionPicker {
             crashed_session_ids,
             last_list_area: None,
             last_preview_area: None,
+            search_row: None,
             reserved_panel_area: None,
             show_test_sessions: false,
             filter_mode: SessionFilterMode::All,
@@ -486,6 +503,7 @@ impl SessionPicker {
             crashed_session_ids: HashSet::new(),
             last_list_area: None,
             last_preview_area: None,
+            search_row: None,
             reserved_panel_area: None,
             show_test_sessions: false,
             filter_mode: SessionFilterMode::All,
@@ -588,6 +606,7 @@ impl SessionPicker {
             crashed_session_ids,
             last_list_area: None,
             last_preview_area: None,
+            search_row: None,
             reserved_panel_area: None,
             show_test_sessions: false,
             filter_mode: SessionFilterMode::All,
@@ -1962,6 +1981,9 @@ impl SessionPicker {
                 .map_or(0, |d| d.as_millis() as u64),
         };
         let (geometry, prepared) = session_view::draw_session_view(frame, area, &view);
+        if geometry.composer.height > 0 {
+            self.search_row = Some(geometry.composer);
+        }
         if let (Some(prepared), Some(cache)) = (prepared, self.preview_cache.as_mut())
             && cache.wrapped_lines.is_empty()
         {
@@ -2363,6 +2385,14 @@ impl SessionPicker {
             chunk_idx += 1;
 
             let cursor_char = if self.search_active { "▎" } else { "" };
+            let muted = Style::default().fg(rayucode_tui_style::theme::dim_color());
+            let hint = if self.search_query.is_empty() {
+                search_placeholder(search_area.width)
+            } else if self.search_active {
+                "  Esc to clear"
+            } else {
+                "  / to edit"
+            };
             let search_line = Line::from(vec![
                 Span::styled(" 🔍 ", Style::default().fg(rgb(186, 139, 255))),
                 Span::styled(
@@ -2372,11 +2402,7 @@ impl SessionPicker {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(cursor_char, Style::default().fg(rgb(186, 139, 255))),
-                if self.search_active {
-                    Span::styled("  Esc to clear", Style::default().fg(rgb(60, 60, 60)))
-                } else {
-                    Span::styled("  / to edit", Style::default().fg(rgb(60, 60, 60)))
-                },
+                Span::styled(hint, muted),
             ]);
             let search_widget =
                 Paragraph::new(search_line).style(Style::default().bg(rgb(25, 25, 30)));

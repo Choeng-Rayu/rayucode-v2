@@ -65,6 +65,7 @@ fn resume_card_does_not_rewrap_or_scroll_the_underlying_session() {
             .unwrap();
         rendered.draw(|frame| actual.render(frame)).unwrap();
         let card = actual.reserved_panel_area.unwrap();
+        let search = actual.search_row.unwrap();
         assert_eq!(actual.scroll_offset, baseline.scroll_offset);
         assert_eq!(
             actual.preview_cache.as_ref().unwrap().wrapped_lines,
@@ -72,7 +73,8 @@ fn resume_card_does_not_rewrap_or_scroll_the_underlying_session() {
         );
         for y in 0..area.height {
             for x in 0..area.width {
-                if !card.contains(Position::new(x, y)) {
+                let at = Position::new(x, y);
+                if !card.contains(at) && !search.contains(at) {
                     assert_eq!(
                         rendered.backend().buffer()[(x, y)],
                         expected.backend().buffer()[(x, y)],
@@ -165,10 +167,59 @@ fn resume_canvas_uses_right_columns_below_search_card() {
         (panel.bottom()..58).any(|y| (panel.x..115).any(|x| buffer[(x, y)].symbol() == "W")),
         "Transcript must reclaim the right-side columns below the bounded card"
     );
-    let search: String = (panel.x..panel.right())
+    let title: String = (panel.x..panel.right())
         .map(|x| buffer[(x, panel.y)].symbol())
         .collect();
-    assert!(search.contains("Search sessions"));
+    assert!(
+        title.contains("1 chat"),
+        "the card starts with its list: {title}"
+    );
+}
+
+#[test]
+fn search_is_typed_in_the_message_box_line_below_the_card() {
+    let _lock = crate::tui::ui::render_state_test_lock();
+    for sessions in [
+        vec![make_session(
+            "search-row",
+            "fox",
+            false,
+            SessionStatus::Closed,
+        )],
+        Vec::new(),
+    ] {
+        for (width, height) in [(120, 50), (60, 24)] {
+            let mut picker = SessionPicker::new(sessions.clone());
+            picker.search_active = true;
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            let rows = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+                let buffer = terminal.backend().buffer();
+                (0..height)
+                    .map(|y| {
+                        (0..width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            terminal.draw(|frame| picker.render(frame)).unwrap();
+            let empty = rows(&terminal);
+            let y = empty
+                .iter()
+                .position(|row| row.contains("Search chats by name, folder or message"))
+                .expect("search line");
+            assert!(y as u16 >= picker.reserved_panel_area.unwrap().bottom());
+            assert!(empty[y].starts_with('🔍'), "{}", empty[y]);
+            assert!(!empty.iter().any(|row| row.contains("Ask anything")));
+
+            picker.search_query = "khmer".into();
+            terminal.draw(|frame| picker.render(frame)).unwrap();
+            let typed = rows(&terminal);
+            assert!(typed[y].contains("khmer▎"), "{}", typed[y]);
+            assert!(!typed[y].contains("Search chats"));
+        }
+    }
 }
 
 #[test]

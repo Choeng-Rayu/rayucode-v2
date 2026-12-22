@@ -3249,6 +3249,32 @@ fn composer_top_rule(
     }
 }
 
+/// What the empty message box says: the longest wording that fits whole.
+fn composer_placeholder(
+    processing: bool,
+    queue_mode: bool,
+    line_width: usize,
+) -> Option<&'static str> {
+    use unicode_width::UnicodeWidthStr;
+    let wordings: &[&str] = match (processing, queue_mode) {
+        (false, _) => &[
+            "Ask anything · / for commands · /resume to find old chats",
+            "Ask anything · / for commands",
+            "Ask anything",
+        ],
+        (true, false) => &["Add to what Rayu is doing"],
+        (true, true) => &[
+            "Write the next message, sent when Rayu finishes",
+            "Next message",
+        ],
+    };
+    // One column stays free for the caret.
+    wordings
+        .iter()
+        .copied()
+        .find(|wording| wording.width() < line_width)
+}
+
 pub(super) fn draw_input(
     frame: &mut Frame,
     app: &dyn TuiState,
@@ -3280,7 +3306,7 @@ pub(super) fn draw_input(
     let (display_input_text, display_cursor_pos) = masked_pair
         .as_ref()
         .map_or((input_text, cursor_pos), |(s, c)| (s.as_str(), *c));
-    let (all_lines, cursor_line, cursor_col) = wrap_input_text_with_ghost(
+    let (mut all_lines, cursor_line, cursor_col) = wrap_input_text_with_ghost(
         display_input_text,
         display_cursor_pos,
         line_width,
@@ -3292,6 +3318,20 @@ pub(super) fn draw_input(
         &|number| app.input_pasted_attached(number),
         voice_ghost(voice_preview.as_ref()),
     );
+
+    if input_text.is_empty()
+        && !mask_secret
+        && voice_preview.is_none()
+        && app.login_input_hint().is_none()
+        && let Some(first) = all_lines.first_mut()
+        && let Some(placeholder) =
+            composer_placeholder(app.is_processing(), app.queue_mode(), line_width)
+    {
+        first.spans.push(Span::styled(
+            placeholder,
+            Style::default().fg(rgb(130, 130, 145)),
+        ));
+    }
 
     let mut lines: Vec<Line> = Vec::new();
     let mut hint_shown = false;
@@ -3497,6 +3537,28 @@ pub(super) fn draw_input(
         frame.set_cursor_position(cursor);
     }
     Some(cursor)
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::composer_placeholder;
+
+    #[test]
+    fn says_what_to_type_and_never_shows_a_cut_wording() {
+        let idle = |width| composer_placeholder(false, false, width);
+        assert_eq!(
+            idle(80),
+            Some("Ask anything · / for commands · /resume to find old chats")
+        );
+        assert_eq!(idle(40), Some("Ask anything · / for commands"));
+        assert_eq!(idle(13), Some("Ask anything"));
+        assert_eq!(idle(12), None);
+        assert_eq!(
+            composer_placeholder(true, false, 80),
+            Some("Add to what Rayu is doing")
+        );
+        assert_eq!(composer_placeholder(true, true, 20), Some("Next message"));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

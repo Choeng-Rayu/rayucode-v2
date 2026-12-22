@@ -136,9 +136,10 @@ fn hierarchy_rejects_malformed_structures() {
         );
     }
     for key in ["todos", "update", "add", "remove"] {
-        let mut input = json!({"phases":[]});
-        input[key] = json!([]);
-        assert!(apply_todo_patch(input, || json!([])).is_err());
+        let mut input = json!({"phases":[{"phase":1,"lanes":[{"lane":"x","items":[{"id":"a"}]}]}]});
+        input[key] = json!([{"id":"b"}]);
+        let error = apply_todo_patch(input, || json!([])).unwrap_err();
+        assert!(error.to_string().contains("not both"), "{key}: {error}");
     }
 }
 

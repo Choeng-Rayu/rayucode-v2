@@ -187,24 +187,24 @@ export function TaskChecklistCard({
     prevIncompleteCountRef.current = incompleteCount;
   }, [allFinished, incompleteCount]);
 
-  const stageLabel = useMemo(() => {
-    if (summary.activeItem?.stage !== undefined) {
-      return `Stage ${summary.activeItem.stage}`;
-    }
+  // Stage and lane labels only help when there is more than one to tell apart.
+  const { stageLabel, showLanes } = useMemo(() => {
     const stages = new Set<number>();
+    const lanes = new Set<string>();
     for (const item of todos) {
-      if (item.stage !== undefined) {
-        stages.add(item.stage);
-      }
+      if (item.stage !== undefined) stages.add(item.stage);
+      if (item.group) lanes.add(item.group);
     }
-    if (stages.size === 1) {
-      const [only] = stages;
-      return `Stage ${only}`;
-    }
-    if (stages.size > 1) {
-      return `${stages.size} stages`;
-    }
-    return null;
+    const activeStage = summary.activeItem?.stage;
+    return {
+      stageLabel:
+        stages.size < 2
+          ? null
+          : activeStage !== undefined
+            ? `Stage ${activeStage}`
+            : `${stages.size} stages`,
+      showLanes: lanes.size > 1,
+    };
   }, [summary.activeItem, todos]);
 
   if (todos.length === 0 || (dismissed && allFinished)) {
@@ -330,7 +330,7 @@ export function TaskChecklistCard({
       {expanded && (
         <>
           <div
-            className="h-[2.5px] w-full overflow-hidden bg-active"
+            className="h-0.5 w-full overflow-hidden bg-active"
             role="progressbar"
             aria-valuenow={summary.percent}
             aria-valuemin={0}
@@ -345,7 +345,7 @@ export function TaskChecklistCard({
 
           <ol
             data-testid="task-checklist-list"
-            className="max-h-[216px] space-y-1 overflow-y-auto border-t border-hairline-soft px-2.5 py-2"
+            className="max-h-[216px] space-y-0.5 overflow-y-auto p-1.5"
           >
             {todos.map((item, idx) => {
               const key = item.id ? `${item.id}-${idx}` : `${idx}-${item.content}`;
@@ -358,8 +358,8 @@ export function TaskChecklistCard({
                 item.activeForm !== item.content;
 
               const rowClass = isInProgress
-                ? "flex items-start gap-2 rounded-lg border border-brand/25 bg-brand-softer px-2.5 py-1.5"
-                : "flex items-start gap-2 rounded-lg px-2 py-1";
+                ? "flex items-start gap-2 rounded-lg bg-brand-softer px-2 py-1.5"
+                : "flex items-start gap-2 rounded-lg px-2 py-1.5";
 
               const textClass = isInProgress
                 ? "text-xs font-medium leading-snug text-ink"
@@ -376,13 +376,13 @@ export function TaskChecklistCard({
                   className={rowClass}
                 >
                   {isCompleted ? (
-                    <CheckCircleIcon className="mt-0.5 size-3.5 shrink-0 text-brand-text" />
+                    <CheckCircleIcon className="mt-px size-3.5 shrink-0 text-brand-text" />
                   ) : isInProgress ? (
-                    <SpinnerRingIcon className="mt-0.5 size-3.5 shrink-0 animate-spin text-brand-text" />
+                    <SpinnerRingIcon className="mt-px size-3.5 shrink-0 animate-spin text-brand-text" />
                   ) : isCancelled ? (
-                    <CancelledCircleIcon className="mt-0.5 size-3.5 shrink-0 text-faint" />
+                    <CancelledCircleIcon className="mt-px size-3.5 shrink-0 text-faint" />
                   ) : (
-                    <PendingCircleIcon className="mt-0.5 size-3.5 shrink-0 text-faint" />
+                    <PendingCircleIcon className="mt-px size-3.5 shrink-0 text-faint" />
                   )}
 
                   <div className="min-w-0 flex-1">
@@ -390,8 +390,8 @@ export function TaskChecklistCard({
                       <div className={`min-w-0 flex-1 ${textClass}`}>
                         {item.content}
                       </div>
-                      {item.group && (
-                        <span className="shrink-0 rounded bg-inset px-1.5 py-0.5 font-mono text-[10px] text-muted-ink">
+                      {showLanes && item.group && (
+                        <span className="-my-0.5 shrink-0 rounded bg-inset px-1.5 py-0.5 font-mono text-[10px] text-muted-ink">
                           {item.group}
                         </span>
                       )}

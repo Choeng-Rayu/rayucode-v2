@@ -1244,13 +1244,24 @@ pub fn truncate_title(s: &str) -> String {
 }
 
 pub fn codex_title_candidate(text: &str) -> Option<String> {
-    let cleaned = text.replace("<environment_context>", "");
-    let cleaned = cleaned.trim();
+    const OPEN: &str = "<environment_context>";
+    const CLOSE: &str = "</environment_context>";
+    // Codex sends this block as the first user message. It names the folder, so
+    // using it as a title makes every chat in a project look the same.
+    let without_context = match (text.find(OPEN), text.find(CLOSE)) {
+        (Some(start), Some(end)) if start < end => {
+            format!("{}{}", &text[..start], &text[end + CLOSE.len()..])
+        }
+        _ => text.replace(OPEN, ""),
+    };
+    let cleaned = without_context.trim();
     if cleaned.is_empty() {
         return None;
     }
     if cleaned.starts_with("# AGENTS.md instructions")
         || cleaned.starts_with("<permissions instructions>")
+        || cleaned.starts_with("<user_instructions>")
+        || cleaned.starts_with("<cwd>")
         || cleaned.contains("\n<INSTRUCTIONS>")
     {
         return None;
@@ -1625,6 +1636,17 @@ mod tests {
         assert_eq!(
             codex_title_candidate("<environment_context> Build feature"),
             Some("Build feature".into())
+        );
+        let context = "<environment_context>\n  <cwd>/Users/dev/app</cwd>\n  <shell>zsh</shell>\n</environment_context>";
+        assert_eq!(codex_title_candidate(context), None);
+        assert_eq!(
+            codex_title_candidate(&format!("{context}\nFix the login page")),
+            Some("Fix the login page".into())
+        );
+        // A block cut off before its closing tag is still not a title.
+        assert_eq!(
+            codex_title_candidate("<environment_context>\n  <cwd>/Users/dev/app"),
+            None
         );
         assert_eq!(
             codex_title_candidate(

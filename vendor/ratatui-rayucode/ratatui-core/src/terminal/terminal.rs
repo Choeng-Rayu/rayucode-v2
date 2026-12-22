@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::backend::{Backend, ClearType};
 use crate::buffer::{Buffer, Cell};
 use crate::layout::{Position, Rect, Size};
@@ -321,7 +323,55 @@ where
         if let Some((col, row, _)) = updates.last() {
             self.last_known_cursor_pos = Position { x: *col, y: *row };
         }
-        self.backend.draw(updates.into_iter())
+        // ratatui-rayucode: see `draw_updates`.
+        Self::draw_updates(&mut self.backend, &updates)
+    }
+
+    /// ratatui-rayucode: draw `updates`, keeping columns right after text whose
+    /// width the terminal may count differently (Khmer, Thai, ...).
+    ///
+    /// Backends skip the cursor move between neighbouring cells, so one such run
+    /// would shift the rest of its row. Each run is therefore drawn on its own:
+    /// first blanks over its columns, so nothing old shows if the terminal needs
+    /// fewer, then the text. The next `draw` call starts with a cursor move.
+    fn draw_updates(backend: &mut B, updates: &[(u16, u16, &Cell)]) -> Result<(), B::Error> {
+        let uncertain =
+            |update: &(u16, u16, &Cell)| crate::fast::has_uncertain_width(update.2.symbol());
+        let mut rest = updates;
+        while let Some(start) = rest.iter().position(uncertain) {
+            let (plain, tail) = rest.split_at(start);
+            if !plain.is_empty() {
+                backend.draw(plain.iter().copied())?;
+            }
+            let mut blanks: Vec<(u16, u16, Cell)> = Vec::new();
+            let mut count = 0;
+            let (mut next_x, y) = (tail[0].0, tail[0].1);
+            for (i, update) in tail.iter().enumerate() {
+                // A single space between two such words belongs to the run, so
+                // that a sentence keeps its normal spacing.
+                let joins = update.2.symbol() == " "
+                    && tail
+                        .get(i + 1)
+                        .is_some_and(|next| uncertain(next) && next.0 == next_x + 1);
+                if !(uncertain(update) || joins) || update.1 != y || update.0 != next_x {
+                    break;
+                }
+                let mut blank = update.2.clone();
+                blank.set_symbol(" ");
+                for _ in 0..crate::fast::symbol_width(update.2.symbol()).max(1) {
+                    blanks.push((next_x, y, blank.clone()));
+                    next_x += 1;
+                }
+                count += 1;
+            }
+            backend.draw(blanks.iter().map(|(x, y, cell)| (*x, *y, cell)))?;
+            backend.draw(tail[..count].iter().copied())?;
+            rest = &tail[count..];
+        }
+        if !rest.is_empty() || updates.is_empty() {
+            backend.draw(rest.iter().copied())?;
+        }
+        Ok(())
     }
 
     /// Patch one nonblank, single-column cell in the last presented frame.
@@ -346,6 +396,8 @@ where
             || old.symbol() == " "
             || crate::fast::symbol_width(old.symbol()) != 1
             || crate::fast::symbol_width(cell.symbol()) != 1
+            || crate::fast::has_uncertain_width(old.symbol())
+            || crate::fast::has_uncertain_width(cell.symbol())
         {
             return Ok(false);
         }

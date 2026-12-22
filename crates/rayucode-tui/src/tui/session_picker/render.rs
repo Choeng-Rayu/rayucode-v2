@@ -174,7 +174,9 @@ impl SessionPicker {
     }
 
     fn primary_title_display(session: &SessionInfo) -> String {
-        let title = session.title.trim();
+        // Titles are plain text here: Markdown marks would show as symbols.
+        let title = session.title.replace("**", "").replace('`', "");
+        let title = title.trim();
         let short_name = session.short_name.trim();
         let primary = if title.is_empty() { short_name } else { title };
         if primary.chars().count() > 54 {
@@ -199,8 +201,8 @@ impl SessionPicker {
         is_selected: bool,
         spinner_frame: usize,
     ) -> Vec<Line<'static>> {
-        let dim: Color = rgb(100, 100, 100);
-        let dimmer: Color = rgb(70, 70, 70);
+        let dim: Color = rgb(130, 130, 145);
+        let dimmer: Color = rgb(100, 100, 112);
         let batch_restore: Color = rgb(255, 140, 140);
 
         // Same timestamp the list is sorted by (`display.resume_time`).
@@ -226,7 +228,15 @@ impl SessionPicker {
 
         let debug_marker = if session.is_debug { " 🧪" } else { "" };
         let saved_marker = if session.saved { " 📌" } else { "" };
-        let selection_marker = if is_marked { "● " } else { "○ " };
+        // The marks only mean something once at least one session is picked.
+        let selection_marker = match (is_marked, self.selected_session_ids.is_empty()) {
+            (true, _) => "● ",
+            (false, false) => "○ ",
+            (false, true) => "",
+        };
+        // Some icons are one column wide. Pad them so every title lines up.
+        let icon_pad =
+            3usize.saturating_sub(unicode_width::UnicodeWidthStr::width(session.icon.as_str()));
         let selection_style = if is_marked {
             Style::default()
                 .fg(rgb(140, 220, 160))
@@ -241,7 +251,7 @@ impl SessionPicker {
         let mut line1_spans = vec![
             Span::styled(selection_marker, selection_style),
             Span::styled(
-                format!("{} ", session.icon),
+                format!("{}{}", session.icon, " ".repeat(icon_pad.max(1))),
                 Style::default().fg(rgb(110, 210, 255)),
             ),
         ];
@@ -259,14 +269,6 @@ impl SessionPicker {
             line1_spans.push(Span::styled("  \"".to_string(), label_style));
             line1_spans.extend(Self::highlight_spans(label, &highlight_tokens, label_style));
             line1_spans.push(Span::styled("\"".to_string(), label_style));
-        }
-        if let Some(source_badge) = session.source.badge() {
-            line1_spans.push(Span::styled(
-                format!("  {}", source_badge),
-                Style::default()
-                    .fg(rgb(120, 210, 255))
-                    .add_modifier(Modifier::BOLD),
-            ));
         }
         if session.server_icon.as_deref() == Some("☁")
             && let Some(host) = session.server_name.as_deref()
@@ -297,15 +299,18 @@ impl SessionPicker {
 
         // Identity and todo dots above, directory and last activity below.
         // Trailing indicators are reserved before truncating each row's left side.
-        let mut detail_spans = vec![Span::raw("  ")];
+        // The indent puts the directory right under the title.
+        let mut detail_spans = vec![Span::raw(
+            " ".repeat(unicode_width::UnicodeWidthStr::width(selection_marker) + 3),
+        )];
         if let Some(dir) = session.working_dir.as_deref() {
-            let directory_icon = if session.server_icon.as_deref() == Some("☁") {
-                "☁"
+            let cloud = if session.server_icon.as_deref() == Some("☁") {
+                "☁ "
             } else {
-                "📁"
+                ""
             };
             detail_spans.extend(Self::highlight_spans(
-                &format!("{directory_icon} {}", compact_dir(dir)),
+                &format!("{cloud}{}", compact_dir(dir)),
                 &highlight_tokens,
                 Style::default().fg(if same_dir { same_dir_clr } else { dim }),
             ));
@@ -318,6 +323,18 @@ impl SessionPicker {
                 Style::default()
                     .fg(same_dir_clr)
                     .add_modifier(Modifier::BOLD),
+            ));
+        }
+        // Which app the chat came from. The icon is already in front of the title.
+        if let Some(source) = session
+            .source
+            .badge()
+            .and_then(|badge| badge.split_once(' '))
+            .map(|(_, name)| name)
+        {
+            detail_spans.push(Span::styled(
+                format!(" · {source}"),
+                Style::default().fg(rgb(120, 170, 200)),
             ));
         }
         // A running turn is a state, not an age: show a spinner instead of
@@ -345,7 +362,6 @@ impl SessionPicker {
         session: &SessionInfo,
         is_selected: bool,
         spinner_frame: usize,
-        striped: bool,
         width: usize,
     ) -> ListItem<'static> {
         let batch_row_bg: Color = rgb(36, 18, 18);
@@ -397,8 +413,6 @@ impl SessionPicker {
         let mut item = ListItem::new(rows);
         if in_batch_restore && !is_selected {
             item = item.style(Style::default().bg(batch_row_bg));
-        } else if striped {
-            item = item.style(Style::default().bg(rgb(28, 30, 34)));
         }
         item
     }
@@ -517,6 +531,22 @@ impl SessionPicker {
                 )])),
             ]
         } else if self.items.is_empty()
+            && self.search_query.trim().is_empty()
+            && self.filter_mode == rayucode_tui_session_picker::SessionFilterMode::All
+        {
+            vec![
+                ListItem::new(Line::from(vec![Span::styled(
+                    "  No chats yet",
+                    Style::default()
+                        .fg(rgb(220, 220, 220))
+                        .add_modifier(Modifier::BOLD),
+                )])),
+                ListItem::new(Line::from(vec![Span::styled(
+                    "     Your chats will be listed here",
+                    Style::default().fg(dim),
+                )])),
+            ]
+        } else if self.items.is_empty()
             && self.filter_mode == rayucode_tui_session_picker::SessionFilterMode::Active
         {
             vec![
@@ -603,15 +633,10 @@ impl SessionPicker {
                         PickerItem::Session => self
                             .list_session_at(idx)
                             .map(|session| {
-                                // Use the filtered session ordinal, not the viewport row,
-                                // so headers and scrolling do not change stripe parity.
-                                let striped =
-                                    self.item_to_session[idx].is_some_and(|index| index % 2 == 1);
                                 self.render_session_item(
                                     session,
                                     is_selected,
                                     spinner_frame,
-                                    striped,
                                     area.width.saturating_sub(3) as usize,
                                 )
                             })
@@ -669,8 +694,12 @@ impl SessionPicker {
                     .add_modifier(Modifier::BOLD),
             ));
             title_parts.push(Span::styled(
-                "sessions",
-                Style::default().fg(rgb(120, 120, 120)),
+                if self.visible_sessions.len() == 1 {
+                    "chat"
+                } else {
+                    "chats"
+                },
+                Style::default().fg(rgb(130, 130, 145)),
             ));
         }
 
@@ -738,7 +767,8 @@ impl SessionPicker {
             ));
         }
 
-        if !self.search_query.is_empty() {
+        // `/resume` already shows the query in the message box line.
+        if !self.search_query.is_empty() && self.reserved_panel_area.is_none() {
             title_parts.push(Span::styled(
                 format!("  🔍 \"{}\"", self.search_query),
                 Style::default().fg(rgb(186, 139, 255)),
@@ -767,8 +797,27 @@ impl SessionPicker {
         } else if self.search_busy_visible() {
             " searching in background… · selection held · ↑↓ nav · Enter confirm ".to_string()
         } else if self.search_active {
-            " type to filter · ↑↓ nav · Tab/Ctrl+A scope · Ctrl+W word-del · Esc cancel "
-                .to_string()
+            // Whole hints only: a cut one ("Tab/Ctrl+A sco") reads as broken.
+            let scope = if self.filter_mode == rayucode_tui_session_picker::SessionFilterMode::All {
+                "Ctrl+A this project"
+            } else {
+                "Ctrl+A all chats"
+            };
+            fit_hints(
+                &[
+                    "Enter open",
+                    "↑↓ move",
+                    if self.search_query.is_empty() {
+                        "Esc more keys"
+                    } else {
+                        "Esc clear"
+                    },
+                    scope,
+                    "Tab more filters",
+                    "Ctrl+W delete word",
+                ],
+                usize::from(area.width).saturating_sub(4),
+            )
         } else {
             // Most useful keys first; whatever does not fit the box is left
             // out instead of being cut off mid-word at the border.
@@ -824,7 +873,7 @@ impl SessionPicker {
 
         let list = List::new(items)
             // Reserve the rail even on unselected rows so moving focus never
-            // shifts text. A quiet green-gray fill blends with the zebra rows.
+            // shifts text.
             .highlight_symbol("▌")
             .repeat_highlight_symbol(true)
             .highlight_spacing(ratatui::widgets::HighlightSpacing::Always)
@@ -835,7 +884,7 @@ impl SessionPicker {
                     .title(Line::from(title_parts))
                     .title_bottom(Line::from(Span::styled(
                         help,
-                        Style::default().fg(rgb(80, 80, 80)),
+                        Style::default().fg(rgb(130, 130, 145)),
                     )))
                     .border_style(Style::default().fg(border_color)),
             )

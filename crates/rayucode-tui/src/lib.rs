@@ -23,6 +23,7 @@
 pub use rayucode_app_core::*;
 
 // Presentation layer (kept in this crate).
+pub mod folder_trust;
 pub mod pre_ui_setup;
 pub mod rayu_auth_ui;
 pub mod swarm_compose;
