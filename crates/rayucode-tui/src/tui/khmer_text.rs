@@ -3,9 +3,11 @@
 //! A terminal gives most Khmer letters one column, but many are drawn wider than
 //! that, so the letters pile up. Here each syllable gets as many columns as it
 //! needs, and stays in one cell so the terminal joins its parts.
-use ratatui::{buffer::Buffer, style::Style};
+use std::sync::{LazyLock, Mutex};
+
+use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Puts the next letter below this one.
 const COENG: char = '\u{17d2}';
@@ -16,6 +18,14 @@ const FILLER: &str = "\u{a0}";
 
 fn is_consonant(ch: char) -> bool {
     ('\u{1780}'..='\u{17b3}').contains(&ch)
+}
+
+fn is_khmer(syllable: &str) -> bool {
+    syllable.starts_with(|ch| ('\u{1780}'..='\u{17ff}').contains(&ch))
+}
+
+fn has_khmer(text: &str) -> bool {
+    text.contains(|ch| ('\u{1780}'..='\u{17ff}').contains(&ch))
 }
 
 /// Split into syllables, keeping a letter with the one written below it.
@@ -37,7 +47,7 @@ fn syllables(text: &str) -> Vec<String> {
 /// same proportions.
 fn columns(syllable: &str) -> usize {
     let counted = syllable.width();
-    if !syllable.starts_with(|ch| ('\u{1780}'..='\u{17ff}').contains(&ch)) {
+    if !is_khmer(syllable) {
         return counted;
     }
     let mut total = 0;
@@ -64,6 +74,113 @@ fn columns(syllable: &str) -> usize {
     // Up to a fifth of a column may lean into the next one.
     let needed: usize = (total + 79) / 100;
     needed.max(counted).max(1)
+}
+
+/// Columns each char of `text` takes. A syllable's columns all belong to its
+/// first char, so a line never wraps, and a caret never stands, inside one.
+pub(crate) fn char_columns(text: &str) -> Vec<usize> {
+    if !has_khmer(text) {
+        return text.chars().map(|ch| ch.width().unwrap_or(0)).collect();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for syllable in syllables(text) {
+        if is_khmer(&syllable) {
+            out.push(columns(&syllable));
+            out.extend(syllable.chars().skip(1).map(|_| 0));
+        } else {
+            out.extend(syllable.chars().map(|ch| ch.width().unwrap_or(0)));
+        }
+    }
+    out
+}
+
+/// Stand-ins from a private Unicode range, each exactly one column wide.
+const FIRST_STAND_IN: u32 = 0x10_0000;
+const MAX_STAND_INS: usize = 0xf000;
+/// Stands for a column that belongs to the syllable before it.
+const PADDING: char = '\u{10fff0}';
+/// Stands for a typed space next to Khmer.
+const SPACE: char = '\u{10fff1}';
+
+/// Syllables that have a stand-in; the position is the stand-in's number.
+static STAND_INS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Mutex::default);
+
+fn stand_in(syllable: &str) -> Option<char> {
+    let mut known = STAND_INS.lock().unwrap_or_else(|e| e.into_inner());
+    let index = known.iter().position(|s| s == syllable).or_else(|| {
+        (known.len() < MAX_STAND_INS).then(|| {
+            known.push(syllable.to_string());
+            known.len() - 1
+        })
+    })?;
+    char::from_u32(FIRST_STAND_IN + index as u32)
+}
+
+fn syllable_for(ch: char) -> Option<String> {
+    let index = (ch as u32).checked_sub(FIRST_STAND_IN)? as usize;
+    let known = STAND_INS.lock().unwrap_or_else(|e| e.into_inner());
+    known.get(index).cloned()
+}
+
+/// Replace each Khmer syllable with a stand-in plus padding, so that any code
+/// measuring or slicing the text sees the columns of [`char_columns`].
+/// [`unpack`] and [`unpack_cells`] bring the syllables back.
+pub(crate) fn pack(text: &str) -> String {
+    if !has_khmer(text) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut after_khmer = false;
+    for syllable in syllables(text) {
+        let khmer = is_khmer(&syllable);
+        match khmer.then(|| stand_in(&syllable)).flatten() {
+            Some(ch) => {
+                out.push(ch);
+                out.extend(std::iter::repeat_n(PADDING, columns(&syllable) - 1));
+            }
+            // A plain space would join the words into one run; see FILLER.
+            None if after_khmer && syllable == " " => out.push(SPACE),
+            None => out.push_str(&syllable),
+        }
+        after_khmer = khmer;
+    }
+    out
+}
+
+/// The typed text behind a packed one.
+pub(crate) fn unpack(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            PADDING => {}
+            SPACE => out.push(' '),
+            _ => match syllable_for(ch) {
+                Some(syllable) => out.push_str(&syllable),
+                None => out.push(ch),
+            },
+        }
+    }
+    out
+}
+
+/// Put the syllables back into cells drawn from packed text.
+pub(crate) fn unpack_cells(buf: &mut Buffer, area: Rect) {
+    for position in area.intersection(buf.area).positions() {
+        let cell = &mut buf[position];
+        let Some(ch) = cell
+            .symbol()
+            .chars()
+            .next()
+            .filter(|ch| *ch as u32 >= FIRST_STAND_IN)
+        else {
+            continue;
+        };
+        if ch == PADDING || ch == SPACE {
+            cell.set_symbol(FILLER);
+        } else if let Some(syllable) = syllable_for(ch) {
+            cell.set_symbol(&syllable);
+        }
+    }
 }
 
 /// Draw `text` from `x`, using at most `width` columns, and return the column
@@ -165,6 +282,26 @@ mod tests {
         assert_eq!(draw("abcdefgh", 5).0.concat(), "…efgh");
         for width in 0..12 {
             assert!(draw("ខ្មែរ ហើយ ដុណា", width).1 <= width, "{width}");
+        }
+    }
+
+    #[test]
+    fn packed_text_measures_like_its_columns_and_comes_back_whole() {
+        for text in [
+            "ខ្មែរ ហើយ ដុណា",
+            "fix ស្រុក in a.rs, ខ្ញុំ  ok",
+            "ថ្ា ្ ា",
+            "日本 ខ្មែរ é",
+            "plain",
+        ] {
+            let packed = pack(text);
+            assert_eq!(unpack(&packed), text);
+            assert_eq!(
+                packed.width(),
+                char_columns(text).iter().sum::<usize>(),
+                "{text}"
+            );
+            assert_eq!(char_columns(text).len(), text.chars().count());
         }
     }
 

@@ -220,7 +220,12 @@ pub(crate) fn copy_selection_text(range: crate::tui::CopySelectionRange) -> Opti
         return None;
     }
 
-    copy_selection::copy_selection_text_any(&snapshot, start, end)
+    let text = copy_selection::copy_selection_text_any(&snapshot, start, end)?;
+    if start.pane == crate::tui::CopySelectionPane::Input {
+        // The message box records packed Khmer text.
+        return Some(crate::tui::khmer_text::unpack(&text));
+    }
+    Some(text)
 }
 
 /// Compute `(char_count, line_count)` for the current copy selection without
@@ -235,6 +240,11 @@ pub(crate) fn copy_selection_metrics(
     }
     if range.start.pane == crate::tui::CopySelectionPane::Status {
         return chrome_selection::selection_metrics(range);
+    }
+    if range.start.pane == crate::tui::CopySelectionPane::Input {
+        // Count the typed text, not the packed text it is recorded as.
+        let text = copy_selection_text(range)?;
+        return Some((text.chars().count(), text.split('\n').count().max(1)));
     }
     let snapshot = copy_snapshot_for_pane(range.start.pane)?;
     let (start, end) =
