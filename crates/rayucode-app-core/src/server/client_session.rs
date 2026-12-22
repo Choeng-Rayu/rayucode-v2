@@ -55,6 +55,17 @@ pub(super) fn session_was_interrupted_by_reload(agent: &Agent) -> bool {
     })
 }
 
+/// A pending user message can only have been cut off by the current reload if
+/// it was written shortly before it. A reload marker alone is not enough: it
+/// says *a* reload happened recently, not that *this* session was mid-turn, so
+/// every session that stalled hours ago on a credit limit or provider error
+/// would otherwise get a hidden "continue" turn on each auto-update.
+pub(super) const PENDING_USER_RELOAD_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
+
+pub(super) fn pending_user_message_is_recent(last_activity: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::Utc::now().signed_duration_since(last_activity) <= PENDING_USER_RELOAD_WINDOW
+}
+
 pub(super) fn restored_session_was_interrupted(
     session_id: &str,
     previous_status: &crate::session::SessionStatus,
@@ -72,7 +83,8 @@ pub(super) fn restored_session_was_interrupted(
     // as interrupted made every client auto-update re-exec send a hidden
     // "continue exactly where you left off" turn, and the model spent minutes
     // of the user's credits re-reading git diff/history to rebuild context.
-    let reload_recent = crate::server::reload_marker_active(RELOAD_RESTORE_MARKER_MAX_AGE);
+    let reload_recent = crate::server::reload_marker_active(RELOAD_RESTORE_MARKER_MAX_AGE)
+        && pending_user_message_is_recent(agent.last_message_activity());
     let closed_pending_user_during_reload =
         matches!(previous_status, crate::session::SessionStatus::Closed)
             && last_is_user

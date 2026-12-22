@@ -119,10 +119,26 @@ pub(super) async fn cancel_spawned_descendant_turns(
         if signals.is_empty() {
             continue;
         }
+        // Mark the worker stopped *before* firing the cancel. A cancelled
+        // turn returns Ok, and its completion path would otherwise publish
+        // `ready` first; running -> ready reports to the coordinator, which
+        // then starts a new coordination turn right after the user pressed
+        // Esc. The live-turn completion path keeps `stopped` as is.
+        update_member_status(
+            &descendant,
+            "stopped",
+            Some("coordinator interrupted".to_string()),
+            swarm_members,
+            swarms_by_id,
+            event_history,
+            event_counter,
+            swarm_event_tx,
+        )
+        .await;
         for signal in &signals {
             signal.fire_user_cancel();
         }
-        // Workers usually have no attached client; the status update below
+        // Workers usually have no attached client; the status update above
         // is what the coordinator's swarm view shows.
         fanout_session_event(
             swarm_members,
@@ -133,17 +149,6 @@ pub(super) async fn cancel_spawned_descendant_turns(
                 provider_stop_reason: None,
                 notice: None,
             },
-        )
-        .await;
-        update_member_status(
-            &descendant,
-            "stopped",
-            Some("coordinator interrupted".to_string()),
-            swarm_members,
-            swarms_by_id,
-            event_history,
-            event_counter,
-            swarm_event_tx,
         )
         .await;
         stopped.push(descendant);

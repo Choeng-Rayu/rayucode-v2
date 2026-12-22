@@ -534,7 +534,7 @@ fn does_not_treat_user_cancel_markers_as_reload_interruption() {
 /// turn that burned the user's credits re-reading git history.
 #[test]
 fn restored_active_or_crashed_session_with_pending_user_message_without_reload_marker_is_not_interrupted()
-{
+ {
     let _guard = crate::storage::lock_test_env();
     let runtime = tempfile::TempDir::new().expect("runtime dir");
     let prev_runtime = std::env::var_os("RAYU_RUNTIME_DIR");
@@ -571,6 +571,69 @@ fn restored_active_or_crashed_session_with_pending_user_message_without_reload_m
         crate::env::remove_var("RAYU_RUNTIME_DIR");
     }
 
-    assert!(!active, "Active + pending user without reload evidence is not interrupted");
-    assert!(!crashed, "Crashed + pending user without reload evidence is not interrupted");
+    assert!(
+        !active,
+        "Active + pending user without reload evidence is not interrupted"
+    );
+    assert!(
+        !crashed,
+        "Crashed + pending user without reload evidence is not interrupted"
+    );
+}
+
+/// A reload marker says *a* reload is in flight, not that this session was
+/// mid-turn. A user message that has been waiting for an hour (it stalled on a
+/// credit limit long before the update) must not be auto-continued.
+#[test]
+fn restored_session_with_stale_pending_user_message_during_reload_is_not_interrupted() {
+    let _guard = crate::storage::lock_test_env();
+    let runtime = tempfile::TempDir::new().expect("runtime dir");
+    let prev_runtime = std::env::var_os("RAYU_RUNTIME_DIR");
+    crate::env::set_var("RAYU_RUNTIME_DIR", runtime.path());
+    crate::server::write_reload_state(
+        "reload-stale-pending-user",
+        "test-hash",
+        crate::server::ReloadPhase::Starting,
+        None,
+    );
+
+    let agent = test_agent(vec![crate::session::StoredMessage {
+        id: "msg_stale_pending".to_string(),
+        role: crate::message::Role::User,
+        content: vec![ContentBlock::Text {
+            text: "asked an hour ago, hit a credit limit".to_string(),
+            cache_control: None,
+        }],
+        display_role: None,
+        timestamp: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        tool_duration_ms: None,
+        token_usage: None,
+    }]);
+
+    let closed = restored_session_was_interrupted(
+        "session_test_reload",
+        &crate::session::SessionStatus::Closed,
+        &agent,
+    );
+    let active = restored_session_was_interrupted(
+        "session_test_reload",
+        &crate::session::SessionStatus::Active,
+        &agent,
+    );
+
+    crate::server::clear_reload_marker();
+    if let Some(prev_runtime) = prev_runtime {
+        crate::env::set_var("RAYU_RUNTIME_DIR", prev_runtime);
+    } else {
+        crate::env::remove_var("RAYU_RUNTIME_DIR");
+    }
+
+    assert!(
+        !closed,
+        "stale pending user message must not auto-continue (Closed)"
+    );
+    assert!(
+        !active,
+        "stale pending user message must not auto-continue (Active)"
+    );
 }
