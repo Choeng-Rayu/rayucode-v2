@@ -33,9 +33,45 @@ pub(crate) fn symbol_width(s: &str) -> usize {
     }
 }
 
+/// True when terminals disagree about how many columns `s` takes.
+///
+/// Scripts such as Khmer, Thai and Devanagari stack or join letters. We count
+/// columns per grapheme, but a terminal may shape several graphemes into fewer
+/// (or more) columns, so its cursor is not where we expect after printing them.
+#[inline]
+pub(crate) fn has_uncertain_width(s: &str) -> bool {
+    // Everything below U+0590 encodes to a first byte under 0xD6.
+    if s.as_bytes().first().is_none_or(|b| *b < 0xd6) {
+        return false;
+    }
+    matches!(
+        s.chars().next(),
+        Some(
+            '\u{0590}'..='\u{109f}'   // Hebrew, Arabic, Indic, Thai, Lao, Tibetan, Myanmar
+            | '\u{1700}'..='\u{1aff}' // Philippine scripts, Khmer, Mongolian, Tai scripts
+            | '\u{1b00}'..='\u{1c4f}' // Balinese, Sundanese, Batak, Lepcha
+            | '\u{a800}'..='\u{a82f}'
+            | '\u{a880}'..='\u{a95f}'
+            | '\u{a980}'..='\u{aaff}'
+            | '\u{abc0}'..='\u{abff}'
+            | '\u{11000}'..='\u{11fff}'
+        )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_width_is_only_for_joining_scripts() {
+        for s in ["ខ", "្", "ស្", "ไ", "न", "م"] {
+            assert!(has_uncertain_width(s), "{s:?}");
+        }
+        for s in ["", "a", "é", "─", "│", "…", "日", "한", "👍", "🦊"] {
+            assert!(!has_uncertain_width(s), "{s:?}");
+        }
+    }
 
     #[test]
     fn matches_unicode_width() {
