@@ -107,6 +107,7 @@ pub(crate) fn process_memory_snapshot() -> ProcessMemorySnapshot {
 mod context;
 #[path = "markdown_wrap.rs"]
 mod wrap;
+pub use wrap::{FIRST_STAND_IN, STAND_IN_QUARTER, SYLLABLE_PADDING, lost_columns};
 
 #[cfg(test)]
 pub(crate) use context::with_markdown_spacing_mode_override;

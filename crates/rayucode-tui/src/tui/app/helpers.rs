@@ -663,6 +663,8 @@ fn copy_to_local_macos_clipboard(text: &str) -> bool {
 /// is authoritative and OSC 52 is the final fallback (see
 /// [`copy_to_local_clipboard`] for the per-platform native chain).
 pub(crate) fn copy_to_clipboard(text: &str) -> bool {
+    // Text taken from the screen may hold packed Khmer.
+    let text = &*crate::tui::khmer_text::unpack(text);
     // Under test, never touch the OS clipboard. Beyond making results identical
     // on a desktop and a headless runner, the Linux path below spawns `wl-copy`,
     // which forks a clipboard server that does not exit; waiting on it hangs the

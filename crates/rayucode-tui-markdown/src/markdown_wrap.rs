@@ -2,6 +2,55 @@ use ratatui::prelude::*;
 use rayucode_tui_workspace::color_support::rgb;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// A column that belongs to the letters before it. Text is given to this crate
+/// with it where a terminal draws letters wider than it counts (Khmer).
+pub const SYLLABLE_PADDING: char = '\u{10fff0}';
+/// First of the one-column chars that stand for a group of joined letters.
+pub const FIRST_STAND_IN: u32 = 0x10_0000;
+/// A stand-in in the n-th quarter of the range makes the last n columns of its
+/// row unreachable.
+pub const STAND_IN_QUARTER: u32 = 0x4000;
+
+/// Columns at the end of the row that cannot be used because of `text`.
+pub fn lost_columns(text: &str) -> usize {
+    text.chars()
+        .filter(|ch| *ch != SYLLABLE_PADDING)
+        .filter_map(|ch| (ch as u32).checked_sub(FIRST_STAND_IN))
+        .map(|offset| (offset / STAND_IN_QUARTER) as usize)
+        .sum()
+}
+
+/// Run `layout` with less and less width until no row needs unreachable columns.
+pub(crate) fn fit_lost_columns(
+    width: usize,
+    mut layout: impl FnMut(usize) -> Vec<Line<'static>>,
+) -> Vec<Line<'static>> {
+    let mut limit = width;
+    loop {
+        let rows = layout(limit);
+        let over = rows
+            .iter()
+            .map(|row| {
+                let lost: usize = row
+                    .spans
+                    .iter()
+                    .map(|span| lost_columns(&span.content))
+                    .sum();
+                if lost == 0 {
+                    0
+                } else {
+                    (row.width() + lost).saturating_sub(width)
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        if over == 0 || limit <= (width / 2).max(1) {
+            return rows;
+        }
+        limit = limit.saturating_sub(over.div_ceil(2)).max(1);
+    }
+}
+
 pub fn wrap_line(
     line: Line<'static>,
     width: usize,
@@ -117,15 +166,25 @@ pub fn wrap_line(
                 }
             };
 
-            for (c, style) in token.word_chars() {
+            let mut chars = token.word_chars().peekable();
+            while let Some((c, style)) = chars.next() {
                 seed_repeated_prefix(
                     &mut current_spans,
                     &mut current_width,
                     &mut pending_repeated_prefix,
                 );
                 let char_width = c.width().unwrap_or(0);
+                // A syllable and its padding stay on one line.
+                let mut needed = char_width;
+                if c != SYLLABLE_PADDING {
+                    needed += chars
+                        .clone()
+                        .take_while(|(next, _)| *next == SYLLABLE_PADDING)
+                        .count();
+                }
 
-                if current_width + part_width + char_width > width
+                if c != SYLLABLE_PADDING
+                    && current_width + part_width + needed > width
                     && (current_width + part_width) > 0
                 {
                     flush_part(
@@ -244,7 +303,7 @@ struct WrapToken {
 impl WrapToken {
     /// Iterate over the word's characters paired with their style, preserving
     /// per-piece styling so split words keep their original colors.
-    fn word_chars(&self) -> impl Iterator<Item = (char, Style)> + '_ {
+    fn word_chars(&self) -> impl Iterator<Item = (char, Style)> + Clone + '_ {
         self.word
             .iter()
             .flat_map(|piece| piece.text.chars().map(move |c| (c, piece.style)))
@@ -552,17 +611,6 @@ fn build_balanced_line_spans(tokens: &[WrapToken]) -> Vec<Span<'static>> {
     spans
 }
 
-pub fn wrap_lines(
-    lines: Vec<Line<'static>>,
-    width: usize,
-    repeated_gutter_prefix: impl Fn(&Line<'static>) -> Option<(Vec<Span<'static>>, usize)> + Copy,
-) -> Vec<Line<'static>> {
-    lines
-        .into_iter()
-        .flat_map(|line| wrap_line(line, width, repeated_gutter_prefix))
-        .collect()
-}
-
 pub fn progress_bar(progress: f32, width: usize) -> String {
     let filled = (progress * width as f32) as usize;
     let empty = width.saturating_sub(filled);
@@ -611,6 +659,39 @@ mod grapheme_width_tests {
                 drawn_width <= width,
                 "line {drawn:?} is {drawn_width} cells wide, over {width}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod padding_tests {
+    use super::*;
+
+    #[test]
+    fn a_letter_and_its_padding_stay_on_one_line() {
+        let word: String = std::iter::repeat_n(format!("x{SYLLABLE_PADDING}y"), 12).collect();
+        for width in 2..20 {
+            let lines = wrap_line(Line::from(word.clone()), width, |_| None);
+            let joined: String = lines.iter().map(|line| line.to_string()).collect();
+            assert_eq!(joined, word);
+            for line in lines {
+                assert!(line.width() <= width);
+                assert!(!line.to_string().starts_with(SYLLABLE_PADDING), "{width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_cell_keeps_every_letter() {
+        let word: String = std::iter::repeat_n(format!("x{SYLLABLE_PADDING}y"), 12).collect();
+        let rows = vec![vec!["a".into(), "b".into()], vec![word.clone(), "c".into()]];
+        for width in 14..30 {
+            let text: String = crate::render_table_with_width(&rows, width)
+                .iter()
+                .map(|line| line.to_string())
+                .collect();
+            assert_eq!(text.matches('x').count(), 12, "{width}");
+            assert_eq!(text.matches('y').count(), 12, "{width}");
         }
     }
 }

@@ -15,6 +15,7 @@ use crate::tui::app;
 use crate::tui::color_support::rgb;
 use crate::tui::detect_kv_cache_problem;
 use crate::tui::info_widget::occasional_status_tip;
+use crate::tui::khmer_text;
 use crate::tui::layout_utils;
 use crate::tui::session_facts;
 use ratatui::{prelude::*, style::Modifier, widgets::Paragraph};
@@ -496,7 +497,7 @@ pub(super) fn draw_queued(frame: &mut Frame, app: &dyn TuiState, area: Rect, sta
             let normalized_msg = if matches!(msg_type, QueuedMsgType::Auto) {
                 "auto: continue open todos (Esc to stop)".to_string()
             } else {
-                normalize_repaint_sensitive_notice_text(msg).to_string()
+                khmer_text::pack(&normalize_repaint_sensitive_notice_text(msg))
             };
             let distance = pending_count.saturating_sub(i);
             let num_color = rainbow_prompt_color(distance);
@@ -2999,6 +3000,12 @@ pub(super) fn composer_rule_rows(width: u16, spare_rows: u16) -> u16 {
     if width >= 8 && spare_rows >= 2 { 2 } else { 0 }
 }
 
+/// An empty row between Khmer text and the rule below it. Letters written below
+/// others reach into the next row, where the rule would cut them off.
+pub(super) fn khmer_room_rows(input: &str, rule_rows: u16, spare_rows: u16) -> u16 {
+    u16::from(rule_rows > 0 && spare_rows > rule_rows && khmer_text::has_khmer(input))
+}
+
 pub(super) fn composer_input_area(area: Rect, show_rules: bool) -> Rect {
     if show_rules {
         Rect::new(area.x, area.y + 1, area.width, area.height - 2)
@@ -3418,7 +3425,11 @@ pub(super) fn draw_input(
         }
     };
 
-    for line in all_lines.into_iter().skip(scroll_offset) {
+    for mut line in all_lines.into_iter().skip(scroll_offset) {
+        // Drawn as one-column stand-ins; `unpack_cells` puts the text back.
+        for span in &mut line.spans {
+            span.content = khmer_text::pack(&span.content).into();
+        }
         lines.push(line);
         if lines.len() >= visible_height {
             break;
@@ -3493,6 +3504,8 @@ pub(super) fn draw_input(
                 } else {
                     line.width()
                 };
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let (start_col, end_col) = khmer_text::whole_letters(&text, start_col, end_col);
                 *line = highlight_line_selection(line, start_col, end_col);
             }
         }
@@ -3509,6 +3522,7 @@ pub(super) fn draw_input(
         Paragraph::new(lines.clone())
     };
     frame.render_widget(paragraph, area);
+    khmer_text::unpack_cells(frame.buffer_mut(), area);
 
     let cursor_screen_line = cursor_line.saturating_sub(scroll_offset) + suggestions_offset;
     let cursor_y = area.y + (cursor_screen_line as u16).min(area.height.saturating_sub(1));
@@ -3526,6 +3540,11 @@ pub(super) fn draw_input(
     };
 
     let cursor = Position::new(cursor_x.min(area.right() - 1), cursor_y);
+    khmer_text::hide_waiting_sign(
+        frame.buffer_mut(),
+        cursor.into(),
+        cursor.x.saturating_sub(cursor_col as u16),
+    );
     draw_send_mode_indicator(frame, app, area);
     if app.input_drag_scroll_offset().is_some() {
         return None;
@@ -3561,6 +3580,80 @@ mod placeholder_tests {
     }
 }
 
+#[cfg(test)]
+mod khmer_typing_tests {
+    use super::*;
+    use unicode_width::UnicodeWidthStr;
+
+    const TEXT: &str = "ខ្មែរ ហើយ ស្រុកខ្ញុំ";
+
+    #[test]
+    fn the_caret_follows_the_letters_while_typing() {
+        let mut last = 0;
+        for end in 1..=TEXT.chars().count() {
+            let typed: String = TEXT.chars().take(end).collect();
+            let rows = wrap_input_segments(&typed, 80);
+            let caret = cursor_col_for_segment(&rows[0], end);
+            assert_eq!(caret, rows[0].display_width, "{typed}");
+            assert!(caret >= last, "{typed}");
+            last = caret;
+        }
+    }
+
+    #[test]
+    fn khmer_gets_an_empty_row_above_the_rule() {
+        assert_eq!(khmer_room_rows("អង្គរវត្ត", 2, 9), 1);
+        assert_eq!(khmer_room_rows("fix ខ្មែរ", 2, 9), 1);
+        assert_eq!(khmer_room_rows("hello", 2, 9), 0);
+        assert_eq!(khmer_room_rows("", 2, 9), 0);
+        assert_eq!(khmer_room_rows("ខ្មែរ", 0, 9), 0, "no rule to cut it");
+        assert_eq!(khmer_room_rows("ខ្មែរ", 2, 2), 0, "no room");
+    }
+
+    #[test]
+    fn a_line_never_breaks_inside_a_syllable() {
+        for width in 6..24 {
+            let rows = wrap_input_segments(TEXT, width);
+            let joined: String = rows.iter().map(|row| row.text.as_str()).collect();
+            assert_eq!(joined, TEXT);
+            for row in rows {
+                assert!(row.display_width <= width);
+                let first = row.text.chars().next().unwrap();
+                assert!(
+                    !('\u{17b4}'..='\u{17d3}').contains(&first),
+                    "{:?}",
+                    row.text
+                );
+                assert!(!row.text.ends_with('\u{17d2}'), "{:?}", row.text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_lands_between_syllables() {
+        let rows = wrap_input_segments(TEXT, 80);
+        for column in 0..rows[0].display_width + 2 {
+            let at = char_offset_for_clicked_column(TEXT, column, rows[0].display_width);
+            let rest: String = TEXT.chars().skip(at).collect();
+            let before: String = TEXT.chars().take(at).collect();
+            assert!(
+                !rest.starts_with(|ch| ('\u{17b4}'..='\u{17d3}').contains(&ch))
+                    && !before.ends_with('\u{17d2}'),
+                "{column}: {before:?} | {rest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copied_rows_use_the_drawn_columns() {
+        let (wrapped, raw, map) = input_copy_snapshot_parts(TEXT, 8);
+        assert_eq!(khmer_text::unpack(&raw[0]), TEXT);
+        for (row, map) in wrapped.iter().zip(&map) {
+            assert_eq!(row.width(), map.end_col - map.start_col);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WrappedInputSegment {
     text: String,
@@ -3578,22 +3671,20 @@ fn input_copy_snapshot_parts(
     input: &str,
     line_width: usize,
 ) -> (Vec<String>, Vec<String>, Vec<super::WrappedLineMap>) {
-    use unicode_width::UnicodeWidthChar;
-
     let segments = wrap_input_segments(input, line_width);
-    let raw_lines: Vec<String> = input.split('\n').map(str::to_owned).collect();
+    let raw_lines: Vec<String> = input.split('\n').map(khmer_text::pack).collect();
 
     // (raw_line, display_col) at each char boundary of the input.
     let mut boundaries = Vec::with_capacity(input.chars().count() + 1);
     let mut raw_line = 0usize;
     let mut col = 0usize;
     boundaries.push((raw_line, col));
-    for ch in input.chars() {
+    for (ch, columns) in input.chars().zip(khmer_text::char_columns(input)) {
         if ch == '\n' {
             raw_line += 1;
             col = 0;
         } else {
-            col += ch.width().unwrap_or(0);
+            col += columns;
         }
         boundaries.push((raw_line, col));
     }
@@ -3610,15 +3701,15 @@ fn input_copy_snapshot_parts(
             start_col,
             end_col: start_col + segment.display_width,
         });
-        wrapped_plain.push(segment.text.clone());
+        wrapped_plain.push(khmer_text::pack(&segment.text));
     }
     (wrapped_plain, raw_lines, line_map)
 }
 
 fn wrap_input_segments(input: &str, line_width: usize) -> Vec<WrappedInputSegment> {
-    use unicode_width::UnicodeWidthChar;
-
     let chars: Vec<char> = input.chars().collect();
+    let columns = khmer_text::char_columns(input);
+    let lost = khmer_text::char_lost_columns(input);
     if chars.is_empty() {
         return vec![WrappedInputSegment {
             text: String::new(),
@@ -3640,21 +3731,25 @@ fn wrap_input_segments(input: &str, line_width: usize) -> Vec<WrappedInputSegmen
         };
 
         let segment = &chars[pos..segment_end];
+        let columns = &columns[pos..segment_end];
+        let lost = &lost[pos..segment_end];
         let mut seg_pos = 0;
         loop {
             let mut display_width = 0;
+            let mut unreachable = 0;
             let mut end = seg_pos;
             while end < segment.len() {
-                let cw = segment[end].width().unwrap_or(0);
-                if display_width + cw > line_width {
+                let cw = columns[end];
+                if display_width + cw + unreachable + lost[end] > line_width {
                     break;
                 }
                 display_width += cw;
+                unreachable += lost[end];
                 end += 1;
             }
             if end == seg_pos && seg_pos < segment.len() {
                 end = seg_pos + 1;
-                display_width = segment[seg_pos].width().unwrap_or(0);
+                display_width = columns[seg_pos];
             }
 
             let text: String = segment[seg_pos..end].iter().collect();
@@ -3686,28 +3781,22 @@ fn wrap_input_segments(input: &str, line_width: usize) -> Vec<WrappedInputSegmen
 }
 
 fn cursor_col_for_segment(segment: &WrappedInputSegment, cursor_char_pos: usize) -> usize {
-    use unicode_width::UnicodeWidthChar;
-
     let chars_before = cursor_char_pos.saturating_sub(segment.start_char);
-    segment
-        .text
-        .chars()
+    khmer_text::char_columns(&segment.text)
+        .into_iter()
         .take(chars_before)
-        .map(|c| c.width().unwrap_or(0))
         .sum()
 }
 
 fn char_offset_for_clicked_column(text: &str, target_col: usize, display_width: usize) -> usize {
-    use unicode_width::UnicodeWidthChar;
-
     if target_col >= display_width {
         return text.chars().count();
     }
 
+    let columns = khmer_text::char_columns(text);
     let mut display_col = 0;
     let mut chars_before = 0;
-    for c in text.chars() {
-        let cw = c.width().unwrap_or(0);
+    for &cw in &columns {
         if cw == 0 {
             chars_before += 1;
             continue;
@@ -3715,6 +3804,11 @@ fn char_offset_for_clicked_column(text: &str, target_col: usize, display_width: 
         if target_col < display_col + cw {
             if (target_col - display_col).saturating_mul(2) >= cw {
                 chars_before += 1;
+                // Step past the marks that belong to the clicked letter.
+                chars_before += columns[chars_before..]
+                    .iter()
+                    .take_while(|cw| **cw == 0)
+                    .count();
             }
             return chars_before;
         }
@@ -4107,8 +4201,6 @@ pub(crate) fn visual_line_move(
     line_width: usize,
     delta: isize,
 ) -> Option<usize> {
-    use unicode_width::UnicodeWidthChar;
-
     if line_width == 0 {
         return None;
     }
@@ -4127,11 +4219,12 @@ pub(crate) fn visual_line_move(
     // Walk the target row to the same display column.
     let mut display = 0usize;
     let mut chars_in = 0usize;
-    for ch in target.text.chars() {
-        if display >= col {
+    for columns in khmer_text::char_columns(&target.text) {
+        // Marks after the last letter belong to it, so step past them too.
+        if display >= col && (columns > 0 || display == 0) {
             break;
         }
-        display += ch.width().unwrap_or(0);
+        display += columns;
         chars_in += 1;
     }
     Some(crate::tui::core::char_index_to_byte_offset(

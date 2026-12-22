@@ -248,6 +248,9 @@ impl SessionPicker {
         let is_current = self.session_is_current(session);
 
         let primary_title = Self::primary_title_display(session);
+        let title_spans = Self::highlight_spans(&primary_title, &highlight_tokens, name_style)
+            .into_iter()
+            .map(|span| Span::styled(crate::tui::khmer_text::pack(&span.content), span.style));
         let mut line1_spans = vec![
             Span::styled(selection_marker, selection_style),
             Span::styled(
@@ -255,11 +258,7 @@ impl SessionPicker {
                 Style::default().fg(rgb(110, 210, 255)),
             ),
         ];
-        line1_spans.extend(Self::highlight_spans(
-            &primary_title,
-            &highlight_tokens,
-            name_style,
-        ));
+        line1_spans.extend(title_spans);
         line1_spans.extend([
             Span::styled(debug_marker, Style::default().fg(rgb(180, 180, 180))),
             Span::styled(saved_marker, Style::default().fg(rgb(255, 180, 100))),

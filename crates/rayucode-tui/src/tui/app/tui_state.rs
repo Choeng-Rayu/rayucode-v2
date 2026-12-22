@@ -2048,7 +2048,9 @@ impl crate::tui::TuiState for App {
     fn render_streaming_markdown(&self, width: usize) -> Vec<ratatui::text::Line<'static>> {
         let mut renderer = self.streaming_md_renderer.borrow_mut();
         renderer.set_width(Some(width));
-        renderer.update(&self.streaming.streaming_text)
+        renderer.update(&crate::tui::khmer_text::pack(
+            &self.streaming.streaming_text,
+        ))
     }
 
     fn centered_mode(&self) -> bool {
