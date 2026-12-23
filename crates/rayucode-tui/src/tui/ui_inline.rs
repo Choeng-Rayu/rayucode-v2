@@ -9,7 +9,7 @@ fn inline_view_display_width(text: &str) -> usize {
 /// A list of choices for one setting, above the message box.
 pub(super) enum SettingPicker<'a> {
     Theme(usize),
-    KhmerFont { selected: usize, note: &'a str },
+    KhmerFont(crate::tui::FontPickerView<'a>),
 }
 
 /// Joined letters, letters below and vowels in front: what terminals get wrong.
@@ -21,8 +21,8 @@ const SAMPLE_ON_ROW_WIDTH: u16 = LETTERS_NAME_WIDTH + 34;
 
 impl<'a> SettingPicker<'a> {
     pub(super) fn open(app: &'a dyn TuiState) -> Option<Self> {
-        if let Some((selected, note)) = app.font_picker() {
-            return Some(Self::KhmerFont { selected, note });
+        if let Some(view) = app.font_picker() {
+            return Some(Self::KhmerFont(view));
         }
         app.theme_picker_selected().map(Self::Theme)
     }
@@ -30,7 +30,7 @@ impl<'a> SettingPicker<'a> {
     pub(super) fn rows(&self, width: u16) -> u16 {
         match self {
             Self::Theme(_) => rayucode_tui_style::ALL_THEME_PRESETS.len() as u16 + 1,
-            Self::KhmerFont { note, .. } => {
+            Self::KhmerFont(crate::tui::FontPickerView { note, .. }) => {
                 let rows_each = 1 + u16::from(width < SAMPLE_ON_ROW_WIDTH);
                 let choices = crate::tui::khmer_font::Letters::ALL.len() as u16;
                 1 + choices * rows_each + note_lines(note, width).len() as u16
@@ -44,9 +44,7 @@ impl<'a> SettingPicker<'a> {
         }
         match *self {
             Self::Theme(selected) => draw_theme_picker(frame, area, selected),
-            Self::KhmerFont { selected, note } => {
-                draw_khmer_font_picker(frame, area, selected, note)
-            }
+            Self::KhmerFont(view) => draw_khmer_font_picker(frame, area, view),
         }
     }
 }
@@ -60,7 +58,12 @@ fn note_lines(note: &str, width: u16) -> Vec<Line<'static>> {
     crate::tui::markdown::wrap_line(Line::from(note), width.into())
 }
 
-fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, selected: usize, note: &str) {
+fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, view: crate::tui::FontPickerView<'_>) {
+    let crate::tui::FontPickerView {
+        selected,
+        note,
+        instead_of_samples,
+    } = view;
     use crate::tui::khmer_font::Letters;
     use crate::tui::khmer_text::draw_sample;
 
@@ -108,12 +111,16 @@ fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, selected: usize, note: 
         };
         if y < area.bottom() {
             let width = area.right().saturating_sub(x);
+            let (text, style) = match instead_of_samples.filter(|_| letters.style().is_some()) {
+                Some(text) => (text, dim),
+                None => (KHMER_SAMPLE, Style::default()),
+            };
             draw_sample(
                 frame.buffer_mut(),
                 (x, y),
                 width,
-                KHMER_SAMPLE,
-                Style::default(),
+                text,
+                style,
                 letters.style(),
             );
         }
@@ -134,10 +141,11 @@ mod setting_picker_tests {
         const NOTE: &str = "You are connected to another computer. If the first line shows \
                             boxes, run /config-font once in Rayu on your own computer.";
         for width in [30, 60, 100, 200] {
-            let picker = SettingPicker::KhmerFont {
+            let picker = SettingPicker::KhmerFont(crate::tui::FontPickerView {
                 selected: 3,
                 note: NOTE,
-            };
+                instead_of_samples: (width == 60).then_some("not in this terminal"),
+            });
             let area = Rect::new(0, 0, width, picker.rows(width));
             let backend = ratatui::backend::TestBackend::new(area.width, area.height);
             let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -153,6 +161,8 @@ mod setting_picker_tests {
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(text.ends_with(NOTE), "{width}: {text}");
+            let pieces = text.contains(|ch| ('\u{f2000}'..'\u{fffff}').contains(&ch));
+            assert_eq!(pieces, width != 60, "never boxes instead of letters");
             assert_eq!(buffer[(0, area.height - 1)].fg, dim_color());
             assert!(
                 text.contains("❯ Your terminal's letters"),

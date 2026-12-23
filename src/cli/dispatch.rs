@@ -814,6 +814,16 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         Some(Command::SetupLauncher) => {
             setup_hints::run_setup_launcher()?;
         }
+        Some(Command::SetupKhmerFont) => {
+            use std::io::IsTerminal;
+            let mut keyboard = std::io::stdin().lock();
+            let can_ask = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let ask = can_ask.then_some(&mut keyboard as &mut dyn std::io::BufRead);
+            let note = tui::khmer_font::set_up_at_install(ask);
+            if !note.is_empty() {
+                println!("{note}");
+            }
+        }
         Some(Command::Browser { action, browser }) => {
             commands::run_browser(&action, browser.as_deref()).await?;
         }

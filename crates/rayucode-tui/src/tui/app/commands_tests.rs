@@ -368,7 +368,7 @@ mod colors {
                     .collect::<Vec<_>>()
             };
             let pieces = |row: &str| -> String {
-                let piece = |ch: &char| ('\u{f9400}'..'\u{fffff}').contains(ch);
+                let piece = |ch: &char| ('\u{f2000}'..'\u{fffff}').contains(ch);
                 row.chars().filter(piece).collect()
             };
             app.set_input_for_test("keep this");

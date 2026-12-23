@@ -77,6 +77,15 @@ if [ "$OS" = "Darwin" ]; then
   done
   [ -d "$HOME/.rayu/notifications/macos/RayuCode Notifications.app" ] && TARGETS+=("$HOME/.rayu/notifications/macos/RayuCode Notifications.app (notification helper)")
 fi
+# The font for Khmer text. Only rayu uses it.
+if [ "$OS" = "Darwin" ]; then
+  FONT_DIR="$HOME/Library/Fonts"
+else
+  FONT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/fonts"
+fi
+for font in "$FONT_DIR/RayuKhmer-Regular.ttf" "$FONT_DIR/RayuKhmer-Bold.ttf"; do
+  [ -f "$font" ] && TARGETS+=("$font (Khmer font)")
+done
 if [ "$PURGE" = true ] && [ -d "$USER_DATA_DIR" ]; then
   TARGETS+=("$USER_DATA_DIR (ALL user data: config, auth, sessions, logs, memory)")
 fi
@@ -135,6 +144,8 @@ remove() {
 
 remove "$LAUNCHER"
 remove "$ALIAS_LAUNCHER"
+remove "$FONT_DIR/RayuKhmer-Regular.ttf"
+remove "$FONT_DIR/RayuKhmer-Bold.ttf"
 if [ "$OS" = "Darwin" ]; then
   for app in "$HOME/Applications/Rayu.app" "$HOME/Applications/rayu.app" "$HOME/Applications/RayuCode Notifications.app" "$HOME/Applications/Rayu Notifications.app"; do
     if is_cli_bundle "$app"; then

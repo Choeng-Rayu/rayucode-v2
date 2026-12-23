@@ -574,6 +574,9 @@ pub(crate) enum Command {
     /// Install platform launcher integration (Windows shortcut; macOS notification helper)
     SetupLauncher,
 
+    /// Choose and install the font for Khmer text, and set this terminal up for it
+    SetupKhmerFont,
+
     /// Browser automation setup and status
     Browser {
         /// Action (setup, status, detect)
