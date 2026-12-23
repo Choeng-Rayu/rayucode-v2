@@ -413,6 +413,25 @@ mod colors {
                 assert!(pieces(&rows).is_empty() && !has_khmer(&rows), "no samples");
             }
             assert_eq!(app.input(), "keep this");
+
+            // With the mouse: select, look at it, save.
+            use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+            assert!(dispatch_local_command(&mut app, "/config-font"));
+            let rows = screen(&app, 100);
+            let row = rows.iter().position(|row| row.contains("Like Khmer OS"));
+            let click = |app: &mut crate::tui::app::App| {
+                app.handle_mouse_event(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: row.unwrap() as u16,
+                    modifiers: KeyModifiers::NONE,
+                });
+            };
+            click(&mut app);
+            assert_eq!((own_style(), saved().as_str()), (Some(2), "terminal"));
+            click(&mut app);
+            assert_eq!(saved(), "siemreap");
+            assert!(app.khmer_font.picker().is_none());
         });
     }
 
