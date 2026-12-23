@@ -957,6 +957,11 @@ impl crate::tui::TuiState for App {
             .then_some(picker.selected)
     }
 
+    fn font_picker(&self) -> Option<(usize, &str)> {
+        let visible = !self.presentation_modal_blocked() && self.transcript_view.is_none();
+        self.khmer_font.picker().filter(|_| visible)
+    }
+
     fn terminal_clear_collapsed(&self) -> bool {
         self.terminal_clear_collapsed()
     }

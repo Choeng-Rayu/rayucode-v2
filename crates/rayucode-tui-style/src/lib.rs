@@ -1,6 +1,5 @@
 pub mod color;
 pub mod harmony;
-mod khmer_font;
 pub mod palette;
 pub mod theme;
 pub mod theme_mode;
@@ -176,17 +175,10 @@ pub fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
         || {
             let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
             let mut terminal = ratatui::Terminal::new(backend)?;
-            prepare_khmer(&mut terminal);
+            terminal.set_slides_joined_text(terminal_slides_joined_text());
             Ok(terminal)
         },
     )
-}
-
-/// Set `terminal` up for how the user's terminal and font draw Khmer.
-pub fn prepare_khmer<B: ratatui::backend::Backend>(terminal: &mut ratatui::Terminal<B>) {
-    let slides = terminal_slides_joined_text();
-    terminal.set_slides_joined_text(slides);
-    ratatui::buffer::set_letters_fill_columns(slides && khmer_font::fills_columns());
 }
 
 /// Whether the terminal draws joined letters (Khmer) in fewer columns than it

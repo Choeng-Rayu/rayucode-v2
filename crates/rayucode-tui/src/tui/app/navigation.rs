@@ -1596,8 +1596,8 @@ impl App {
             }
             finish_mouse_event!(is_mouse_scroll_kind(mouse.kind), "transcript_view");
         }
-        if !question_active && crate::tui::TuiState::theme_picker_selected(self).is_some() {
-            finish_mouse_event!(false, "theme_picker");
+        if !question_active && crate::tui::TuiState::setting_picker_open(self) {
+            finish_mouse_event!(false, "setting_picker");
         }
         // `/model` palette: click a model to switch to it (same as Enter on
         // it); the wheel moves the selection.

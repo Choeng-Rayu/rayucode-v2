@@ -70,6 +70,7 @@ A blocked command must not silently execute against the laptop.
 | `/remote` | Runtime | Manage the VM gateway status, pairing and config. Changes may require coordinated server restart, never automatic laptop restart. |
 | `/git` | Wire | `/git` and `/git status` run fixed `git status --short --branch` through daemon input-shell, using daemon CWD. Other arguments are rejected. |
 | `/theme`, `/colors`, `/color`, `/alignment`, `/latex`, `/thinking-display`, `/thinking`, `/reasoning`, `/compact-notifications`, `/show-agentgrep-output`, `/tool-call-details` | UI | The displaying terminal saves these presentation preferences in its local configuration. |
+| `/config-font` | UI | Installs the font for Khmer on the computer with the displaying terminal and saves the choice in its local configuration. |
 | `/hotkeys`, `/keys`, `/keybindings` | UI | Inspect the displaying terminal's keys and personal hotkey usage, not VM keyboard state. |
 | `/peers`, `/list-agents` | UI | List the sessions and workers in the daemon's swarm snapshot already sent to this client, plus this client's `agents.swarm_incoming` setting. Reads no laptop session files. |
 | `/terminal-setup` | UI | Configure the terminal displaying the client. This intentionally changes client terminal settings, not VM settings. |

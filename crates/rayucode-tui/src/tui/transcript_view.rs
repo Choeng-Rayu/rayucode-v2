@@ -251,6 +251,7 @@ impl TranscriptView {
             return;
         }
         let label = if let Some(query) = &self.editing {
+            let query = super::khmer_text::pack(query);
             let width = usize::from(area.width.saturating_sub(2));
             let start = query
                 .grapheme_indices(true)

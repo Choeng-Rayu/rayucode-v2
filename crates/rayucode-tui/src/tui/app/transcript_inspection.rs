@@ -26,6 +26,7 @@ impl App {
     ) -> bool {
         if self.presentation_modal_blocked()
             || self.theme_picker.is_some()
+            || self.khmer_font.picker_open()
             || !self.toggle_keys.transcript.matches(code, modifiers)
         {
             return false;
