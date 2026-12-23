@@ -2714,7 +2714,7 @@ fn handle_disconnected_key_internal(
         }
         KeyCode::Delete => {
             if app.cursor_pos < app.input.len() {
-                let next = super::super::core::next_char_boundary(&app.input, app.cursor_pos);
+                let next = crate::tui::khmer_text::letter_after(&app.input, app.cursor_pos);
                 app.remember_input_undo_state();
                 app.input.drain(app.cursor_pos..next);
                 app.reset_tab_completion();
@@ -2723,12 +2723,12 @@ fn handle_disconnected_key_internal(
         }
         KeyCode::Left => {
             if app.cursor_pos > 0 {
-                app.cursor_pos = super::super::core::prev_char_boundary(&app.input, app.cursor_pos);
+                app.cursor_pos = crate::tui::khmer_text::letter_before(&app.input, app.cursor_pos);
             }
         }
         KeyCode::Right => {
             if app.cursor_pos < app.input.len() {
-                app.cursor_pos = super::super::core::next_char_boundary(&app.input, app.cursor_pos);
+                app.cursor_pos = crate::tui::khmer_text::letter_after(&app.input, app.cursor_pos);
             }
         }
         KeyCode::Home => app.cursor_pos = 0,

@@ -92,6 +92,45 @@ fn syllables(text: &str) -> Vec<String> {
     out
 }
 
+/// Where the caret goes from `pos` with the left arrow: before the whole Khmer
+/// syllable, as a caret inside one would not be seen to move.
+pub(crate) fn letter_before(text: &str, pos: usize) -> usize {
+    let khmer = |ch: char| ('\u{1780}'..='\u{17ff}').contains(&ch);
+    if !text[..pos].ends_with(khmer) {
+        return super::core::prev_char_boundary(text, pos);
+    }
+    let start = text[..pos].trim_end_matches(khmer).len();
+    syllable_ends(&text[start..], start)
+        .take_while(|end| *end < pos)
+        .last()
+        .unwrap_or(start)
+}
+
+/// The same with the right arrow.
+pub(crate) fn letter_after(text: &str, pos: usize) -> usize {
+    let khmer = |ch: char| ('\u{1780}'..='\u{17ff}').contains(&ch);
+    if !text[pos..].starts_with(khmer) {
+        return super::core::next_char_boundary(text, pos);
+    }
+    // `pos` may be inside a syllable, after text was typed or deleted there.
+    let start = text[..pos].trim_end_matches(khmer).len();
+    syllable_ends(&text[start..], start)
+        .find(|end| *end > pos)
+        .unwrap_or(text.len())
+}
+
+/// The end of each syllable of the Khmer that `text` starts with, counted from `start`.
+fn syllable_ends(text: &str, start: usize) -> impl Iterator<Item = usize> {
+    let khmer = |ch: char| ('\u{1780}'..='\u{17ff}').contains(&ch);
+    let run = text.len() - text.trim_start_matches(khmer).len();
+    syllables(&text[..run])
+        .into_iter()
+        .scan(start, |end, syllable| {
+            *end += syllable.len();
+            Some(*end)
+        })
+}
+
 /// Columns a syllable needs.
 fn columns(syllable: &str) -> usize {
     match own_pieces(syllable) {
@@ -769,7 +808,7 @@ mod tests {
             "│ ភាសាខ្មែរ ខ្ញុំ a.rs    12m │",
             "│ no Khmer      here    12m │",
             "ស្រុក│ប្រាសាទ│",
-            "នែើ ខ្មែរ",
+            "ក៓ ខ្មែរ",
         ];
         for (y, line) in (0..).zip(lines) {
             buf.set_string(0, y, line, Style::default());
@@ -928,6 +967,24 @@ mod tests {
         for typed in ["សួស", "សួស្"] {
             assert_eq!(draw(typed, 20).0.concat(), pieces("សួស"));
         }
+    }
+
+    #[test]
+    fn arrows_move_over_whole_letters() {
+        let text = "a ខ្ញុំរៀ៩ b";
+        let stops = ["a ", "a ខ្ញុំ", "a ខ្ញុំរៀ", "a ខ្ញុំរៀ៩", "a ខ្ញុំរៀ៩ "].map(str::len);
+        for pair in stops.windows(2) {
+            assert_eq!(letter_after(text, pair[0]), pair[1]);
+            assert_eq!(letter_before(text, pair[1]), pair[0]);
+        }
+        // From inside a letter, to its edges.
+        let inside = "a ខ្".len();
+        assert_eq!(letter_before(text, inside), stops[0]);
+        assert_eq!(letter_after(text, inside), stops[1]);
+        assert_eq!(
+            (letter_before(text, 0), letter_after(text, text.len())),
+            (0, text.len())
+        );
     }
 
     #[test]
