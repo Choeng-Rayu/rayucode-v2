@@ -627,11 +627,11 @@ async fn fetch_me_and_entitlements_use_the_session_jwt() {
         "allowedModels": [
             {"code": "rayu-future-model-9", "label": "Future 9", "contextWindow": 500000,
              "supportsReasoning": true, "supportsImage": false, "supportsTools": true,
-             "creditMultiplier": 2.5}
+             "creditMultiplier": 2.5, "discountPercent": 20}
         ],
         "hostedModels": [
-            {"code": "rayu-future-model-9"},
-            {"code": "rayu-basic-1", "creditMultiplier": 1.0}
+            {"code": "rayu-future-model-9", "discountPercent": 20},
+            {"code": "rayu-basic-1", "creditMultiplier": 1.0, "discountPercent": 0}
         ],
         "defaultSubagentModel": "rayu-future-model-9",
         "subagentTiers": {"fast": "rayu-basic-1"}
@@ -660,7 +660,12 @@ async fn fetch_me_and_entitlements_use_the_session_jwt() {
     assert_eq!(model.context_window, Some(500_000));
     assert_eq!(model.supports_reasoning, Some(true));
     assert_eq!(model.credit_multiplier, Some(2.5));
+    assert_eq!(model.discount_percent, Some(20.0));
     assert_eq!(entitlements.hosted_models.as_ref().unwrap().len(), 2);
+    assert_eq!(
+        entitlements.hosted_models.as_ref().unwrap()[1].discount_percent,
+        Some(0.0)
+    );
     assert_eq!(
         entitlements.default_subagent_model.as_deref(),
         Some("rayu-future-model-9")

@@ -149,6 +149,8 @@ pub struct RayuModelEntry {
     pub supports_tools: Option<bool>,
     pub credit_multiplier: Option<f64>,
     #[serde(default)]
+    pub discount_percent: Option<f64>,
+    #[serde(default)]
     pub access_mode: Option<String>,
     #[serde(default)]
     pub access_status: Option<String>,

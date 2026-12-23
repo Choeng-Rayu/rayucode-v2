@@ -1679,4 +1679,139 @@ async fn gateway_headers_honor_client_product_and_401_refresh_distinguishes_outa
     assert_eq!(server3.join().unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn rayu_discount_percent_formats_once_survives_legacy_roundtrip_and_refreshes() {
+    let test = test_env();
+    test.env.set("RAYU_API_KEY", "rayu_sk_live_discount_test");
+    let first_body = r#"{"object":"list","data":[
+        {"id":"discounted-with-mult","object":"model","owned_by":"rayu","label":"Promo Model","contextWindow":1000000,"creditMultiplier":0.8,"discountPercent":20,"supportsTools":true},
+        {"id":"free-hundred","object":"model","owned_by":"rayu","label":"Free Model","contextWindow":128000,"creditMultiplier":0,"discountPercent":100,"supportsTools":true},
+        {"id":"discount-no-mult","object":"model","owned_by":"rayu","contextWindow":256000,"discountPercent":25,"supportsTools":true},
+        {"id":"zero-mult-no-discount","object":"model","owned_by":"rayu","contextWindow":128000,"creditMultiplier":0,"discountPercent":0,"supportsTools":true},
+        {"id":"desc-plain","object":"model","owned_by":"rayu","description":"Fast coding model","contextWindow":128000,"discountPercent":20,"supportsTools":true},
+        {"id":"desc-dedup-off","object":"model","owned_by":"rayu","description":"Fast model · 20% off","contextWindow":128000,"discountPercent":20,"supportsTools":true},
+        {"id":"desc-dedup-paren","object":"model","owned_by":"rayu","description":"Credits x0.5(discount 30%)","contextWindow":128000,"creditMultiplier":0.5,"discountPercent":30,"supportsTools":true},
+        {"id":"desc-faster-not-dedup","object":"model","owned_by":"rayu","description":"20% faster output","contextWindow":128000,"discountPercent":20,"supportsTools":true},
+        {"id":"desc-120-not-dedup","object":"model","owned_by":"rayu","description":"120% off legacy","contextWindow":128000,"discountPercent":20,"supportsTools":true}
+    ]}"#
+    .to_string();
+    let refreshed_body = r#"{"object":"list","data":[
+        {"id":"discounted-with-mult","object":"model","owned_by":"rayu","label":"Promo Model","contextWindow":1000000,"creditMultiplier":1.0,"discountPercent":0,"supportsTools":true},
+        {"id":"future-promo-99","object":"model","owned_by":"rayu","label":"Future Promo 99","contextWindow":500000,"creditMultiplier":0,"discountPercent":100,"supportsTools":true}
+    ]}"#
+    .to_string();
+    let (address, server) = spawn_mock(vec![("200 OK", first_body), ("200 OK", refreshed_body)]);
+    test.env
+        .set("RAYU_GATEWAY_URL", format!("http://{address}"));
+
+    let provider = RayuProvider::new();
+    provider.prefetch_models().await.unwrap();
+    let routes = provider.model_routes();
+    let find = |id: &str| routes.iter().find(|r| r.model == id).unwrap();
+
+    // Multiplied model with discount renders once and round-trips via legacy parser.
+    let promo = find("discounted-with-mult");
+    assert_eq!(
+        promo.detail,
+        "Credits x0.8 · 20% off · rayu-hosted · Promo Model · 1M ctx"
+    );
+    let promo_pres = promo.presentation.as_ref().unwrap();
+    assert_eq!(promo_pres.label, "Promo Model");
+    assert_eq!(promo_pres.detail, "Credits x0.8 · 20% off · 1M ctx");
+    assert_eq!(
+        rayucode_provider_core::ModelRoutePresentation::from_legacy_rayu(
+            &promo.model,
+            &promo.detail
+        ),
+        *promo_pres
+    );
+
+    // 100% discount with effective multiplier=0 still renders 100% off once.
+    let free = find("free-hundred");
+    assert_eq!(
+        free.detail,
+        "Credits x0 · 100% off · rayu-hosted · Free Model · 128K ctx"
+    );
+    let free_pres = free.presentation.as_ref().unwrap();
+    assert_eq!(free_pres.detail, "Credits x0 · 100% off · 128K ctx");
+    assert_eq!(
+        rayucode_provider_core::ModelRoutePresentation::from_legacy_rayu(&free.model, &free.detail),
+        *free_pres
+    );
+
+    // Unlabeled model with discount and no multiplier keeps discount out of label.
+    let no_mult = find("discount-no-mult");
+    assert_eq!(no_mult.detail, "25% off · rayu-hosted · 256K ctx");
+    let no_mult_pres = no_mult.presentation.as_ref().unwrap();
+    assert_eq!(no_mult_pres.detail, "25% off · 256K ctx");
+    assert_eq!(
+        rayucode_provider_core::ModelRoutePresentation::from_legacy_rayu(
+            &no_mult.model,
+            &no_mult.detail
+        ),
+        *no_mult_pres
+    );
+
+    // Zero discount hides discount; zero multiplier without discount stays hidden.
+    let zero = find("zero-mult-no-discount");
+    assert_eq!(zero.detail, "rayu-hosted · 128K ctx");
+    assert_eq!(zero.presentation.as_ref().unwrap().detail, "128K ctx");
+
+    // Description dedup behavior.
+    assert_eq!(
+        find("desc-plain").presentation.as_ref().unwrap().detail,
+        "Fast coding model · 20% off · 128K ctx"
+    );
+    assert_eq!(
+        find("desc-dedup-off").presentation.as_ref().unwrap().detail,
+        "Fast model · 20% off · 128K ctx"
+    );
+    assert_eq!(
+        find("desc-dedup-paren")
+            .presentation
+            .as_ref()
+            .unwrap()
+            .detail,
+        "Credits x0.5(discount 30%) · 128K ctx"
+    );
+    assert_eq!(
+        find("desc-faster-not-dedup")
+            .presentation
+            .as_ref()
+            .unwrap()
+            .detail,
+        "20% faster output · 20% off · 128K ctx"
+    );
+    assert_eq!(
+        find("desc-120-not-dedup")
+            .presentation
+            .as_ref()
+            .unwrap()
+            .detail,
+        "120% off legacy · 20% off · 128K ctx"
+    );
+
+    // Explicit refresh bypasses fresh cache and propagates updated discount state.
+    provider.refresh_model_catalog().await.unwrap();
+    let refreshed = provider.model_routes();
+    let updated_promo = refreshed
+        .iter()
+        .find(|r| r.model == "discounted-with-mult")
+        .unwrap();
+    assert_eq!(
+        updated_promo.presentation.as_ref().unwrap().detail,
+        "Credits x1 · 1M ctx"
+    );
+    let future = refreshed
+        .iter()
+        .find(|r| r.model == "future-promo-99")
+        .unwrap();
+    assert_eq!(
+        future.presentation.as_ref().unwrap().detail,
+        "Credits x0 · 100% off · 500K ctx"
+    );
+
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
 mod part_02;

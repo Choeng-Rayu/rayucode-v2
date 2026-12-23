@@ -59,6 +59,8 @@ pub struct RayuCatalogModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_multiplier: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discount_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_reasoning: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_image: Option<bool>,
@@ -132,9 +134,18 @@ fn optional_positive_u32(value: Option<&serde_json::Value>) -> Option<u32> {
     (raw.is_finite() && raw > 0.0 && raw <= f64::from(u32::MAX)).then_some(raw.floor() as u32)
 }
 
-fn optional_positive_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+fn optional_non_negative_f64(value: Option<&serde_json::Value>) -> Option<f64> {
     let raw = value.and_then(|v| v.as_f64())?;
-    (raw.is_finite() && raw > 0.0).then_some(raw)
+    (raw.is_finite() && raw >= 0.0).then_some(raw)
+}
+
+/// Normalize server `discountPercent` (integer 0..=100; missing/0/invalid -> None).
+pub(crate) fn optional_discount_percent(value: Option<f64>) -> Option<u8> {
+    let raw = value?;
+    if !raw.is_finite() || raw <= 0.0 || raw > 100.0 || raw.fract() != 0.0 {
+        return None;
+    }
+    Some(raw as u8)
 }
 
 fn model_from_entry(
@@ -159,7 +170,8 @@ fn model_from_entry(
     let max_output_tokens = entry.max_output_tokens.filter(|tokens| *tokens > 0);
     let credit_multiplier = entry
         .credit_multiplier
-        .filter(|mult| mult.is_finite() && *mult > 0.0);
+        .filter(|mult| mult.is_finite() && *mult >= 0.0);
+    let discount_percent = optional_discount_percent(entry.discount_percent);
     RayuCatalogModel {
         id,
         label,
@@ -168,6 +180,7 @@ fn model_from_entry(
         max_input_tokens,
         max_output_tokens,
         credit_multiplier,
+        discount_percent,
         supports_reasoning: entry.supports_reasoning,
         supports_image: entry.supports_image,
         supports_tools: entry.supports_tools,
@@ -303,7 +316,10 @@ pub(crate) fn parse_gateway_models(body: &str) -> Result<ParsedGatewayModels> {
             context_window: optional_window(item.get("contextWindow")),
             max_input_tokens: optional_window(item.get("maxInputTokens")),
             max_output_tokens: optional_positive_u32(item.get("maxOutputTokens")),
-            credit_multiplier: optional_positive_f64(item.get("creditMultiplier")),
+            credit_multiplier: optional_non_negative_f64(item.get("creditMultiplier")),
+            discount_percent: optional_discount_percent(
+                item.get("discountPercent").and_then(|v| v.as_f64()),
+            ),
             supports_reasoning: optional_bool(item.get("supportsReasoning")),
             supports_image: optional_bool(item.get("supportsImage")),
             supports_tools: optional_bool(item.get("supportsTools")),

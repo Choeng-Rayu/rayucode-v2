@@ -900,6 +900,7 @@ fn catalog_model(id: &str, usable: bool) -> rayucode_provider_rayu_runtime::Rayu
         max_input_tokens: None,
         max_output_tokens: Some(8_192),
         credit_multiplier: None,
+        discount_percent: None,
         supports_reasoning: None,
         supports_image: None,
         supports_tools: None,

@@ -149,6 +149,34 @@ pub(crate) fn format_credit_multiplier(mult: f64) -> String {
     }
 }
 
+pub(crate) fn format_discount_percent(discount_percent: Option<u8>) -> Option<String> {
+    let pct = discount_percent.filter(|pct| *pct > 0 && *pct <= 100)?;
+    Some(format!("{pct}% off"))
+}
+
+fn contains_discount_token(lower: &str, needle: &str) -> bool {
+    let mut search_from = 0;
+    while let Some(offset) = lower[search_from..].find(needle) {
+        let start = search_from + offset;
+        let prev_is_digit = lower[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_digit());
+        if !prev_is_digit {
+            return true;
+        }
+        search_from = start + needle.len();
+    }
+    false
+}
+
+fn description_mentions_discount(desc: &str, pct: u8) -> bool {
+    let lower = desc.to_ascii_lowercase();
+    let off = format!("{pct}% off");
+    let discount_prefix = format!("discount {pct}%");
+    contains_discount_token(&lower, &off) || lower.contains(&discount_prefix)
+}
+
 pub(crate) fn format_context_tokens(ctx: u64) -> String {
     if ctx >= 1_000_000 {
         if ctx.is_multiple_of(1_000_000) || (1_000_000..=1_060_000).contains(&ctx) {
@@ -170,17 +198,28 @@ pub(crate) fn format_rayu_route_details(
     model: &catalog::RayuCatalogModel,
 ) -> (String, rayucode_provider_core::ModelRoutePresentation) {
     let mut parts = Vec::new();
+    let discount_label = format_discount_percent(model.discount_percent);
+    let mut append_discount = discount_label.is_some();
     if let Some(desc) = model
         .description
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        parts.push(desc.trim().to_string());
+        if let Some(pct) = model.discount_percent
+            && description_mentions_discount(desc, pct)
+        {
+            append_discount = false;
+        }
+        parts.push(desc.to_string());
     } else if let Some(mult) = model
         .credit_multiplier
-        .filter(|m| m.is_finite() && *m > 0.0)
+        .filter(|m| m.is_finite() && (*m > 0.0 || (*m == 0.0 && discount_label.is_some())))
     {
         parts.push(format!("Credits x{}", format_credit_multiplier(mult)));
+    }
+    if append_discount && let Some(discount) = discount_label {
+        parts.push(discount);
     }
     let label = model
         .label
