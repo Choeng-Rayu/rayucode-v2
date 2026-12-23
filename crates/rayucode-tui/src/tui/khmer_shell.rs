@@ -20,9 +20,7 @@ const BY_HAND: &str =
 /// The name that khmer-font has for these letters.
 fn font_name(letters: Letters) -> Option<&'static str> {
     match letters {
-        Letters::KantumruyPro => Some("Kantumruy Pro"),
-        Letters::NotoSansKhmer => Some("Noto Sans Khmer"),
-        Letters::Siemreap => Some("Siemreap"),
+        Letters::KhmerOs => Some("Siemreap"),
         Letters::Terminal => None,
     }
 }

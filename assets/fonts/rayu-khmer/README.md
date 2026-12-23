@@ -1,7 +1,8 @@
 # Rayu Khmer
 
 The Khmer letters of Rayu's terminal UI. The font has three styles, with the letters
-of Kantumruy Pro, Noto Sans Khmer and Siemreap.
+of Kantumruy Pro, Noto Sans Khmer and Siemreap. Rayu uses the last one, which is like
+Khmer OS: in a terminal the three look almost the same.
 
 Terminals draw text in columns. Khmer letters join, stack and are up to twice as
 wide as a column, and every terminal handles that in its own way: letters overlap,
@@ -11,12 +12,12 @@ icons. The font has only these private characters, so it changes no other text.
 
 ## Use it
 
-The installer of Rayu lets you choose a style, installs the font and sets your terminal
+The installer of Rayu asks for the letters you want, installs the font and sets your terminal
 up for it. The font is part of Rayu, so nothing is downloaded. Whoever got Rayu in
-another way gets the font when the first Khmer letter is drawn, in the first style.
+another way gets the font when the first Khmer letter is drawn.
 
-Run `/config-font` in Rayu to change it. It shows the same line in each style and with
-the letters of the terminal, and saves the one you choose.
+Run `/config-font` in Rayu to change it. It shows the same line with these letters and
+with those of the terminal, and saves the ones you choose.
 
 Rayu never prints its letters where they would be boxes: in a terminal that was opened
 before the font was there, or that can use only one font. It says what to do instead.
@@ -32,8 +33,8 @@ before the font was there, or that can use only one font. It says what to do ins
 Over SSH the font has to be on the computer with the terminal, so run `/config-font`
 once in Rayu there, and then on the other computer.
 
-If Rayu does not recognize that your terminal is set up, `RAYU_KHMER_FONT` forces a
-style: `kantumruy-pro`, `noto-sans-khmer` or `siemreap`. `terminal` turns them off.
+If Rayu does not recognize that your terminal is set up, `RAYU_KHMER_FONT` forces
+its letters with `siemreap`. `terminal` turns them off.
 
 Copy Khmer text inside Rayu. A selection made by the terminal itself holds the private
 characters instead.

@@ -1052,6 +1052,8 @@ impl TurnFooterSnapshot {
 #[derive(Clone, Copy)]
 pub struct FontPickerView<'a> {
     pub selected: usize,
+    /// The saved choice.
+    pub in_use: Option<usize>,
     pub note: &'a str,
     /// Stands where the samples of Rayu's letters would be boxes.
     pub instead_of_samples: Option<&'static str>,

@@ -106,10 +106,10 @@ pub struct DisplayConfig {
     /// when the terminal switches light/dark mode. Default: auto.
     #[serde(default)]
     pub theme: String,
-    /// Which letters Khmer text is drawn with: "kantumruy-pro", "noto-sans-khmer" or
-    /// "siemreap" for Rayu's own, which need its font, or "terminal" for those of the
-    /// terminal. Empty until the user chooses with `/config-font`, which also installs
-    /// the font, or in the installer; until then the first where it can be shown.
+    /// Which letters Khmer text is drawn with: "siemreap" for Rayu's own, which are like
+    /// Khmer OS and need its font, or "terminal" for those of the terminal. Empty until the
+    /// user chooses with `/config-font`, which also installs the font, or in the installer;
+    /// until then Rayu's where they can be shown.
     #[serde(default)]
     pub khmer_font: String,
     /// Per-role color overrides, e.g. `user = "#8ab4f8"`. Any TUI color can be

@@ -1,5 +1,6 @@
 use super::*;
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use rayucode_tui_style::theme::{selection_bg_color, success_color};
 use unicode_width::UnicodeWidthStr;
 
 fn inline_view_display_width(text: &str) -> usize {
@@ -31,9 +32,7 @@ impl<'a> SettingPicker<'a> {
         match self {
             Self::Theme(_) => rayucode_tui_style::ALL_THEME_PRESETS.len() as u16 + 1,
             Self::KhmerFont(crate::tui::FontPickerView { note, .. }) => {
-                let rows_each = 1 + u16::from(width < SAMPLE_ON_ROW_WIDTH);
-                let choices = crate::tui::khmer_font::Letters::ALL.len() as u16;
-                1 + choices * rows_each + note_lines(note, width).len() as u16
+                khmer_font_rows(width, note_lines(note, width).len())
             }
         }
     }
@@ -61,49 +60,66 @@ fn note_lines(note: &str, width: u16) -> Vec<Line<'static>> {
 fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, view: crate::tui::FontPickerView<'_>) {
     let crate::tui::FontPickerView {
         selected,
+        in_use,
         note,
         instead_of_samples,
     } = view;
     use crate::tui::khmer_font::Letters;
     use crate::tui::khmer_text::draw_sample;
 
-    let selected_style = Style::default().fg(accent_color()).bold();
+    let accent = Style::default().fg(accent_color()).bold();
     let dim = Style::default().fg(dim_color());
-    let put = |frame: &mut Frame, row: u16, text: String, style: Style| {
-        let line =
-            truncate_line_with_ellipsis_to_width(&Line::styled(text, style), area.width.into());
+    let put = |frame: &mut Frame, row: u16, line: Line<'static>| {
+        let line = truncate_line_with_ellipsis_to_width(&line, area.width.into());
         let row = Rect::new(area.x, area.y + row, area.width, 1);
         frame.render_widget(Paragraph::new(line), row);
     };
     if area.height == 1 {
-        put(
-            frame,
-            0,
-            format!("Khmer › {}", Letters::ALL[selected].name()),
-            selected_style,
-        );
+        let text = format!("Khmer › {}", Letters::ALL[selected].name());
+        put(frame, 0, Line::styled(text, accent));
         return;
     }
-    let hint = if area.width >= 62 {
-        "Khmer · Which line looks best? · ↑↓ · Enter save · Esc cancel"
+    let keys = if area.width >= 62 {
+        "↑↓ or click · Enter save · Esc cancel"
     } else {
-        "Khmer · ↑↓ · Enter save · Esc"
+        "↑↓ · Enter save · Esc"
     };
-    put(frame, 0, hint.to_string(), dim);
-
     let on_one_row = area.width >= SAMPLE_ON_ROW_WIDTH;
     let rows_each = if on_one_row { 1 } else { 2 };
-    let visible = usize::from((area.height - 1) / rows_each).clamp(1, Letters::ALL.len());
+    let (mark, mark_x) = ("✓ in use", SAMPLE_ON_ROW_WIDTH + 4);
+    let mark_fits = area.width >= mark_x + mark.width() as u16;
+    let notes = note_lines(note, area.width);
+    let has_room = area.height >= khmer_font_rows(area.width, notes.len());
+    let mut row = if has_room {
+        let title = vec![
+            Span::styled("Khmer letters", accent),
+            Span::styled("  Which line looks best?", dim),
+        ];
+        put(frame, 1, Line::from(title));
+        2
+    } else {
+        put(frame, 0, Line::styled(format!("Khmer · {keys}"), dim));
+        1
+    };
+
+    let visible = usize::from((area.height - row) / rows_each).clamp(1, Letters::ALL.len());
     let start = selected.saturating_sub(visible - 1);
-    let mut row = 1;
+    super::record_font_picker_rows(Rect::new(area.x, area.y + row, area.width, 0), rows_each);
     let choices = Letters::ALL.iter().enumerate();
     for (index, letters) in choices.skip(start).take(visible) {
-        let (marker, style) = if index == selected {
-            ("❯", selected_style)
+        let whole = Rect::new(area.x, area.y + row, area.width, rows_each).intersection(area);
+        let (marker, name, sample) = if index == selected {
+            let back = Style::default().bg(selection_bg_color());
+            frame.buffer_mut().set_style(whole, back);
+            ("❯", accent.patch(back), back)
         } else {
-            (" ", dim)
+            (" ", Style::default(), Style::default())
         };
-        put(frame, row, format!("{marker} {}", letters.name()), style);
+        let mut line = vec![Span::styled(format!("{marker} {}", letters.name()), name)];
+        if in_use == Some(index) && !mark_fits {
+            line.push(Span::styled(" ✓", name.fg(success_color())));
+        }
+        put(frame, row, Line::from(line));
         let (x, y) = if on_one_row {
             (area.x + 2 + LETTERS_NAME_WIDTH + 2, area.y + row)
         } else {
@@ -112,8 +128,8 @@ fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, view: crate::tui::FontP
         if y < area.bottom() {
             let width = area.right().saturating_sub(x);
             let (text, style) = match instead_of_samples.filter(|_| letters.style().is_some()) {
-                Some(text) => (text, dim),
-                None => (KHMER_SAMPLE, Style::default()),
+                Some(text) => (text, sample.fg(dim_color())),
+                None => (KHMER_SAMPLE, sample),
             };
             draw_sample(
                 frame.buffer_mut(),
@@ -123,13 +139,33 @@ fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, view: crate::tui::FontP
                 style,
                 letters.style(),
             );
+            if in_use == Some(index) && mark_fits {
+                let style = sample.fg(success_color());
+                frame
+                    .buffer_mut()
+                    .set_string(area.x + mark_x, y, mark, style);
+            }
         }
+        super::extend_font_picker_rows(rows_each, start);
         row += rows_each;
+    }
+    if has_room {
+        put(frame, row + 1, Line::styled(format!("  {keys}"), dim));
+        row += 2;
     }
     if row < area.height {
         let below = Rect::new(area.x, area.y + row, area.width, area.height - row);
-        frame.render_widget(Paragraph::new(note_lines(note, area.width)), below);
+        frame.render_widget(Paragraph::new(notes), below);
     }
+}
+
+/// Rows of the `/config-font` picker with free rows, so that it does not look like a
+/// part of the chat.
+fn khmer_font_rows(width: u16, notes: usize) -> u16 {
+    let rows_each = 1 + u16::from(width < SAMPLE_ON_ROW_WIDTH);
+    let choices = crate::tui::khmer_font::Letters::ALL.len() as u16;
+    // A free row, the title, the choices, a free row, the keys, and the note.
+    4 + choices * rows_each + notes as u16
 }
 
 #[cfg(test)]
@@ -142,7 +178,8 @@ mod setting_picker_tests {
                             boxes, run /config-font once in Rayu on your own computer.";
         for width in [30, 60, 100, 200] {
             let picker = SettingPicker::KhmerFont(crate::tui::FontPickerView {
-                selected: 3,
+                selected: 1,
+                in_use: Some(1),
                 note: NOTE,
                 instead_of_samples: (width == 60).then_some("not in this terminal"),
             });
@@ -164,6 +201,7 @@ mod setting_picker_tests {
             let pieces = text.contains(|ch| ('\u{f2000}'..'\u{fffff}').contains(&ch));
             assert_eq!(pieces, width != 60, "never boxes instead of letters");
             assert_eq!(buffer[(0, area.height - 1)].fg, dim_color());
+            assert!(text.contains('✓'), "{width}: {text}");
             assert!(
                 text.contains("❯ Your terminal's letters"),
                 "{width}: {text}"

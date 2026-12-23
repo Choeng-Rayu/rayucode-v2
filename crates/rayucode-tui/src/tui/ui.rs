@@ -1707,6 +1707,36 @@ pub(crate) fn record_model_picker_area(area: Option<(Rect, usize)>) {
     MODEL_PICKER_AREA.set(area);
 }
 
+thread_local! {
+    /// Where the choices of `/config-font` were drawn last frame, the rows of each, and
+    /// the first one.
+    static FONT_PICKER_ROWS: std::cell::Cell<Option<(Rect, u16, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Forget the choices of the last frame. `at` is where those of this one start.
+fn record_font_picker_rows(at: Rect, rows_each: u16) {
+    if !secondary_render_active() {
+        FONT_PICKER_ROWS.set(Some((at, rows_each, 0)));
+    }
+}
+
+fn extend_font_picker_rows(rows: u16, first: usize) {
+    if let Some((mut area, rows_each, _)) = FONT_PICKER_ROWS.get()
+        && !secondary_render_active()
+    {
+        area.height += rows;
+        FONT_PICKER_ROWS.set(Some((area, rows_each, first)));
+    }
+}
+
+/// The choice of `/config-font` under a screen cell.
+pub(crate) fn font_picker_index_at(column: u16, row: u16) -> Option<usize> {
+    let (area, rows_each, first) = FONT_PICKER_ROWS.get()?;
+    super::layout_utils::point_in_rect(column, row, area)
+        .then(|| first + usize::from((row - area.y) / rows_each))
+}
+
 /// Rows shown by the model palette: `(first index, row count)`.
 pub(crate) fn model_picker_window() -> Option<(usize, usize)> {
     MODEL_PICKER_AREA
@@ -3002,6 +3032,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         crate::tui::file_review_overlay::clear_overlay_layout();
         record_command_suggestions_area(None);
         record_model_picker_area(None);
+        FONT_PICKER_ROWS.set(None);
     }
     let area = frame.area().intersection(*frame.buffer_mut().area());
     if area.width == 0 || area.height == 0 {
