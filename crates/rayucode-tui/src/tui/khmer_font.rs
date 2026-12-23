@@ -158,17 +158,19 @@ pub fn set_up_at_install(ask: Option<&mut dyn io::BufRead>) -> String {
     }
     let mut letters = forced.or_else(chosen);
     let mut shell = None;
-    if letters.is_none()
-        && let Some(input) = ask
-    {
-        letters = ask_for_letters(input, &mut io::stdout());
-        if let Some(letters) = letters {
-            if let Err(error) = crate::config::Config::set_display_khmer_font(letters.id()) {
+    if let Some(input) = ask {
+        if letters.is_none() {
+            letters = ask_for_letters(input, &mut io::stdout());
+            if let Some(letters) = letters
+                && let Err(error) = crate::config::Config::set_display_khmer_font(letters.id())
+            {
                 return format!("Could not save the Khmer font: {error}");
             }
-            if !cannot_use_two_fonts(env) {
-                shell = super::khmer_shell::offer(letters, input);
-            }
+        }
+        if let Some(letters) = letters
+            && !cannot_use_two_fonts(env)
+        {
+            shell = super::khmer_shell::offer(letters, input);
         }
     }
     if letters == Some(Letters::Terminal) {

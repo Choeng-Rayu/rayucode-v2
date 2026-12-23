@@ -136,8 +136,8 @@ The choice is saved as `display.khmer_font`: `"kantumruy-pro"`, `"noto-sans-khme
 Without a choice, Rayu uses the first style in terminals that can show it.
 
 Rayu only draws its own text. For Khmer at the prompt of the shell, the installer offers
-[khmer-font](https://github.com/MuyleangIng/khmer-font) after the user chose a font, and
-sets it up with the same one. It installs it only after a clear yes.
+[khmer-font](https://github.com/MuyleangIng/khmer-font) once, also when Rayu is
+installed again over an older version, and sets it up with the font chosen for Rayu.
 
 On Linux and Windows a terminal that was open before the font arrived cannot show it.
 Rayu notices this and uses the letters of the terminal until all its windows were closed
