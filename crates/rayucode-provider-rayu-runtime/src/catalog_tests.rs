@@ -13,6 +13,7 @@ fn entry(code: &str) -> rayucode_base::rayu::RayuModelEntry {
         supports_image: None,
         supports_tools: None,
         credit_multiplier: None,
+        discount_percent: None,
         access_mode: None,
         access_status: None,
         requires_policy: None,
@@ -112,6 +113,7 @@ fn hosted_default_prefers_usable_then_first_visible() {
         max_input_tokens: None,
         max_output_tokens: None,
         credit_multiplier: None,
+        discount_percent: None,
         supports_reasoning: None,
         supports_image: None,
         supports_tools: None,
@@ -211,6 +213,7 @@ fn default_subagent_model_requires_usable_tool_capable_catalog_member() {
         max_input_tokens: None,
         max_output_tokens: None,
         credit_multiplier: None,
+        discount_percent: None,
         supports_reasoning: None,
         supports_image: None,
         supports_tools: Some(true),
@@ -265,6 +268,7 @@ fn api_key_defaults_follow_the_cheap_tier_pattern() {
             max_input_tokens: None,
             max_output_tokens: None,
             credit_multiplier: None,
+            discount_percent: None,
             supports_reasoning: None,
             supports_image: None,
             supports_tools: None,
@@ -319,4 +323,60 @@ fn gateway_models_mark_access_restricted_models_unusable() {
     assert!(!models[0].usable);
     assert!(!models[1].usable);
     assert!(models[2].usable);
+}
+
+#[test]
+fn discount_percent_validation_and_zero_multiplier_preservation() {
+    assert_eq!(optional_discount_percent(None), None);
+    assert_eq!(optional_discount_percent(Some(0.0)), None);
+    assert_eq!(optional_discount_percent(Some(-10.0)), None);
+    assert_eq!(optional_discount_percent(Some(101.0)), None);
+    assert_eq!(optional_discount_percent(Some(20.5)), None);
+    assert_eq!(optional_discount_percent(Some(f64::NAN)), None);
+    assert_eq!(optional_discount_percent(Some(f64::INFINITY)), None);
+    assert_eq!(optional_discount_percent(Some(1.0)), Some(1));
+    assert_eq!(optional_discount_percent(Some(20.0)), Some(20));
+    assert_eq!(optional_discount_percent(Some(100.0)), Some(100));
+
+    let body = r#"{
+        "object": "list",
+        "data": [
+            {"id": "promo-model", "creditMultiplier": 0.8, "discountPercent": 20},
+            {"id": "free-model", "creditMultiplier": 0, "discountPercent": 100},
+            {"id": "zero-discount", "creditMultiplier": 1.0, "discountPercent": 0},
+            {"id": "invalid-discount", "creditMultiplier": 1.0, "discountPercent": 20.5},
+            {"id": "missing-discount", "creditMultiplier": 1.0}
+        ]
+    }"#;
+    let parsed = parse_gateway_models(body).unwrap();
+    assert_eq!(parsed.models[0].discount_percent, Some(20));
+    assert_eq!(parsed.models[0].credit_multiplier, Some(0.8));
+    assert_eq!(parsed.models[1].discount_percent, Some(100));
+    assert_eq!(parsed.models[1].credit_multiplier, Some(0.0));
+    assert_eq!(parsed.models[2].discount_percent, None);
+    assert_eq!(parsed.models[3].discount_percent, None);
+    assert_eq!(parsed.models[4].discount_percent, None);
+
+    let mut ent = entry("ent-free");
+    ent.credit_multiplier = Some(0.0);
+    ent.discount_percent = Some(100.0);
+    let mut ent_zero = entry("ent-zero");
+    ent_zero.credit_multiplier = Some(1.0);
+    ent_zero.discount_percent = Some(0.0);
+    let entitlements = rayucode_base::rayu::RayuEntitlements {
+        allowed_models: vec![ent.clone(), ent_zero.clone()],
+        hosted_models: Some(vec![ent, ent_zero]),
+        default_subagent_model: None,
+        subagent_tiers: None,
+    };
+    let catalog = catalog_from_entitlements(&entitlements);
+    assert_eq!(catalog[0].credit_multiplier, Some(0.0));
+    assert_eq!(catalog[0].discount_percent, Some(100));
+    assert_eq!(catalog[1].discount_percent, None);
+
+    // Backwards-compatibility: disk JSON without discount_percent still deserializes.
+    let legacy_json = r#"{"id":"old-cached","credit_multiplier":1.5,"usable":true}"#;
+    let decoded: RayuCatalogModel = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(decoded.discount_percent, None);
+    assert_eq!(decoded.credit_multiplier, Some(1.5));
 }
