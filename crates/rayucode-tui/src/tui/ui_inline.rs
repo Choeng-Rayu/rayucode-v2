@@ -142,7 +142,7 @@ mod setting_picker_tests {
                             boxes, run /config-font once in Rayu on your own computer.";
         for width in [30, 60, 100, 200] {
             let picker = SettingPicker::KhmerFont(crate::tui::FontPickerView {
-                selected: 3,
+                selected: 1,
                 note: NOTE,
                 instead_of_samples: (width == 60).then_some("not in this terminal"),
             });

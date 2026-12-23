@@ -158,9 +158,8 @@ impl App {
         draw_with_style(letters.style().filter(|_| showing == Showing::Now));
         self.request_full_repaint();
         let what = match letters {
-            Letters::Terminal => "the letters of your terminal".to_string(),
-            Letters::Siemreap => "letters like Khmer OS Siemreap".to_string(),
-            _ => format!("the letters of {}", letters.name()),
+            Letters::Terminal => "the letters of your terminal",
+            Letters::KhmerOs => "letters like Khmer OS",
         };
         let notice = match showing {
             Showing::Now => format!("Khmer now has {what}."),
