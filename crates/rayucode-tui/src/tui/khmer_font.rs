@@ -157,23 +157,36 @@ pub fn set_up_at_install(ask: Option<&mut dyn io::BufRead>) -> String {
         return String::new();
     }
     let mut letters = forced.or_else(chosen);
-    if letters.is_none()
-        && let Some(input) = ask
-    {
-        letters = ask_for_letters(input, &mut io::stdout());
+    let mut shell = None;
+    if let Some(input) = ask {
+        if letters.is_none() {
+            letters = ask_for_letters(input, &mut io::stdout());
+            if let Some(letters) = letters
+                && let Err(error) = crate::config::Config::set_display_khmer_font(letters.id())
+            {
+                return format!("Could not save the Khmer font: {error}");
+            }
+        }
         if let Some(letters) = letters
-            && let Err(error) = crate::config::Config::set_display_khmer_font(letters.id())
+            && !cannot_use_two_fonts(env)
         {
-            return format!("Could not save the Khmer font: {error}");
+            shell = super::khmer_shell::offer(letters, input);
         }
     }
     if letters == Some(Letters::Terminal) {
         return String::new();
     }
-    match set_up().note {
+    let note = match set_up().note {
         note if note.is_empty() => note,
         note => format!("{note} Change it any time with /config-font in Rayu."),
-    }
+    };
+    let notes = [note, shell.unwrap_or_default()];
+    notes
+        .iter()
+        .filter(|note| !note.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `None` if there is no answer, for example because the input ends.
@@ -294,7 +307,7 @@ impl Process {
 }
 
 /// The first program above `pid` that is not in the same terminal: the one that draws
-/// it, or tmux.
+/// it, or tmux. Programs that only pass a terminal on do not count.
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
 fn terminal_of(pid: u32, read: impl Fn(u32) -> Option<Process>) -> Option<Process> {
     let mut process = read(pid)?;
@@ -304,10 +317,10 @@ fn terminal_of(pid: u32, read: impl Fn(u32) -> Option<Process>) -> Option<Proces
         if process.tty == tty {
             continue;
         }
-        if !matches!(process.name.as_str(), "sudo" | "su" | "doas") {
+        if !matches!(process.name.as_str(), "sudo" | "su" | "doas" | "khmer-font") {
             return Some(process);
         }
-        // These give their command a terminal of its own.
+        // These give their command a terminal of its own, inside the one that draws.
         tty = process.tty;
     }
     None
@@ -975,6 +988,14 @@ mod tests {
             _ => plain(pid),
         };
         assert_eq!(terminal_of(60, sudo).unwrap().started, 500);
+        // khmer-font starts with every window, so it says nothing about the terminal.
+        let khmer_font = |pid| match pid {
+            65 => Some(stat("rayu", 55, 34817, 990)),
+            55 => Some(stat("bash", 45, 34817, 980)),
+            45 => Some(stat("khmer-font", 30, 34816, 970)),
+            _ => plain(pid),
+        };
+        assert_eq!(terminal_of(65, khmer_font).unwrap().started, 500);
         // A terminal that was started from another one, with a difficult name.
         let nested = |pid| match pid {
             80 => Some(stat("rayu", 70, 34818, 990)),
