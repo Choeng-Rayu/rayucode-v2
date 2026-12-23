@@ -109,7 +109,7 @@ pub struct DisplayConfig {
     /// Which letters Khmer text is drawn with: "kantumruy-pro", "noto-sans-khmer" or
     /// "siemreap" for Rayu's own, which need its font, or "terminal" for those of the
     /// terminal. Empty until the user chooses with `/config-font`, which also installs
-    /// the font; until then as "terminal".
+    /// the font, or in the installer; until then the first where it can be shown.
     #[serde(default)]
     pub khmer_font: String,
     /// Per-role color overrides, e.g. `user = "#8ab4f8"`. Any TUI color can be

@@ -311,6 +311,12 @@ if (Test-Path -LiteralPath $startupShortcutPath) { $targets += "$startupShortcut
 foreach ($path in $hotkeyArtifactPaths) {
     if (Test-Path -LiteralPath $path) { $targets += "$path (launch-hotkey artifact)" }
 }
+# The font for Khmer text. Only rayu uses it.
+$khmerFontPaths = @("RayuKhmer-Regular.ttf", "RayuKhmer-Bold.ttf") |
+    ForEach-Object { Join-Path $env:LOCALAPPDATA "Microsoft\Windows\Fonts\$_" }
+foreach ($path in $khmerFontPaths) {
+    if (Test-Path -LiteralPath $path) { $targets += "$path (Khmer font)" }
+}
 if ($Purge -and (Test-Path -LiteralPath $userDataDir)) { $targets += "$userDataDir (user data)" }
 
 $userPathPreview = Resolve-RayuPathRemoval -InstallDir $InstallDir -CurrentPath ([Environment]::GetEnvironmentVariable("Path", "User"))
@@ -358,6 +364,18 @@ try {
 if (Test-Path -LiteralPath $startupShortcutPath) {
     Remove-Item -LiteralPath $startupShortcutPath -Force
     Write-Info "Removed $startupShortcutPath"
+}
+
+$fontList = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts"
+foreach ($name in @("Rayu Khmer (TrueType)", "Rayu Khmer Bold (TrueType)")) {
+    Remove-ItemProperty -Path $fontList -Name $name -ErrorAction SilentlyContinue
+}
+foreach ($path in $khmerFontPaths) {
+    if (Test-Path -LiteralPath $path) {
+        # Terminals that are open keep the file in use.
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        Write-Info "Removed $path"
+    }
 }
 
 foreach ($path in $hotkeyArtifactPaths) {

@@ -28,10 +28,11 @@ from fontTools.ttLib import TTFont
 from fontTools.ttLib.tables._g_l_y_f import Glyph, GlyphComponent
 from fontTools.varLib.instancer import instantiateVariableFont
 
-VERSION = 2.0  # Rayu replaces installed fonts with a lower number
-# The first private character of each style, behind those of icon fonts. There is room
-# for three more styles from 0xF2000 on.
-FIRST = (0xF9400, 0xFB700, 0xFDA00)
+VERSION = 2.1  # Rayu replaces installed fonts with a lower number
+# The first private character of each style. They stay behind those of icon fonts, which
+# end at 0xF1AF0, and clear of 0xFE4E5 to 0xFE837: Noto Color Emoji, the emoji font of
+# most Linux systems, has flags and keys there. 0xF4300 to 0xF93FF is free for more.
+FIRST = (0xF9400, 0xFB700, 0xF2000)
 ROOM = 0x2300  # private characters for each style
 CELL = 588  # width of a column in thousandths of the font size
 SIDE = 24  # free space on each side of a letter

@@ -11,8 +11,15 @@ icons. The font has only these private characters, so it changes no other text.
 
 ## Use it
 
-Run `/config-font` in Rayu. It installs the font, shows the same line in each style and
-with the letters of the terminal, and saves the one you choose.
+The installer of Rayu lets you choose a style, installs the font and sets your terminal
+up for it. The font is part of Rayu, so nothing is downloaded. Whoever got Rayu in
+another way gets the font when the first Khmer letter is drawn, in the first style.
+
+Run `/config-font` in Rayu to change it. It shows the same line in each style and with
+the letters of the terminal, and saves the one you choose.
+
+Rayu never prints its letters where they would be boxes: in a terminal that was opened
+before the font was there, or that can use only one font. It says what to do instead.
 
 | Terminal | What it needs |
 | --- | --- |

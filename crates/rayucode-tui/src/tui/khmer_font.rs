@@ -7,6 +7,7 @@
 //! behind the user's own one.
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::jsonc;
 
@@ -95,30 +96,282 @@ pub(crate) fn chosen() -> Option<Letters> {
     Letters::from_id(&crate::config::config().display.khmer_font)
 }
 
-/// The style to start with, if the user chose one of Rayu's and this terminal has it.
+/// Whether this terminal shows Rayu's letters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Showing {
+    #[default]
+    Now,
+    /// The terminal was opened before the font was there. It would draw boxes.
+    AfterRestart,
+    /// The font is missing, or the settings of the terminal do not name it.
+    NotSetUp,
+    /// It can only use one font.
+    Never,
+}
+
+/// The style to start with: the one that the user chose, or the first one if they
+/// chose nothing. `None` if this terminal cannot show it now.
 ///
 /// `RAYU_KHMER_FONT` with the name of a style, or `terminal`, decides it, whatever the
 /// terminal says.
 #[cfg_attr(test, allow(dead_code))] // every test decides for itself
 pub(crate) fn style_at_start() -> Option<usize> {
     let forced = env("RAYU_KHMER_FONT").and_then(|id| Letters::from_id(&id));
-    let style = forced.or_else(chosen)?.style()?;
+    let chosen = forced.or_else(chosen);
+    let style = chosen.unwrap_or(Letters::ALL[0]).style()?;
     let source = Source::of_this_terminal();
     if matches!(source, Source::Elsewhere) {
-        return Some(style);
+        // Nobody can tell from here whether that computer has the font.
+        return chosen.map(|_| style);
     }
-    // On a new computer with the same config the font is not there yet.
-    let installed = match font_dir().map(|dir| install(&dir)) {
-        Some(Ok(new)) => new.is_empty() || !FONTS_NEED_RESTART,
-        _ => false,
-    };
-    let ready = match source {
-        // The text screen of Linux shows no fonts from files.
-        _ if env("TERM").as_deref() == Some("linux") => false,
+    if let Some(dir) = font_dir()
+        && let Err(error) = install(&dir)
+    {
+        crate::logging::warn(&format!("could not install the Khmer font: {error}"));
+    }
+    (forced.is_some() || showing(&source) == Showing::Now).then_some(style)
+}
+
+/// What to tell a user who types Khmer and does not get Rayu's letters.
+pub(crate) fn tip() -> Option<&'static str> {
+    if chosen() == Some(Letters::Terminal) {
+        return None;
+    }
+    match showing(&Source::of_this_terminal()) {
+        Showing::AfterRestart => {
+            Some("To see joined Khmer, close all windows of your terminal and open it again")
+        }
+        Showing::Never => None,
+        Showing::Now | Showing::NotSetUp => Some("Khmer letters look wrong? Type /config-font"),
+    }
+}
+
+/// Set the font up from the installer of Rayu: let the user choose, then do what this
+/// terminal needs. Returns what to print at the end.
+///
+/// Asks only when `ask` is given and nothing was chosen before. The choices have no
+/// samples, because most terminals can show the font only after they are opened again.
+pub fn set_up_at_install(ask: Option<&mut dyn io::BufRead>) -> String {
+    let forced = env("RAYU_KHMER_FONT").and_then(|id| Letters::from_id(&id));
+    if matches!(Source::of_this_terminal(), Source::Elsewhere) {
+        return String::new();
+    }
+    let mut letters = forced.or_else(chosen);
+    if letters.is_none()
+        && let Some(input) = ask
+    {
+        letters = ask_for_letters(input, &mut io::stdout());
+        if let Some(letters) = letters
+            && let Err(error) = crate::config::Config::set_display_khmer_font(letters.id())
+        {
+            return format!("Could not save the Khmer font: {error}");
+        }
+    }
+    if letters == Some(Letters::Terminal) {
+        return String::new();
+    }
+    match set_up().note {
+        note if note.is_empty() => note,
+        note => format!("{note} Change it any time with /config-font in Rayu."),
+    }
+}
+
+/// `None` if there is no answer, for example because the input ends.
+fn ask_for_letters(input: &mut dyn io::BufRead, out: &mut dyn Write) -> Option<Letters> {
+    writeln!(out, "Choose a font for Khmer text in Rayu:").ok()?;
+    for (index, letters) in Letters::ALL.iter().enumerate() {
+        writeln!(out, "  {}  {}", index + 1, letters.name()).ok()?;
+    }
+    for _ in 0..3 {
+        write!(out, "Number, or Enter for 1: ").ok()?;
+        out.flush().ok()?;
+        let mut line = String::new();
+        if input.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let number = match line.trim() {
+            "" => Some(1),
+            text => text.parse::<usize>().ok(),
+        };
+        let letters = number.and_then(|number| Letters::ALL.get(number.checked_sub(1)?));
+        if let Some(letters) = letters {
+            return Some(*letters);
+        }
+    }
+    None
+}
+
+fn showing(source: &Source) -> Showing {
+    if cannot_use_two_fonts(env) {
+        return Showing::Never;
+    }
+    if matches!(source, Source::Elsewhere) {
+        return Showing::Now;
+    }
+    let files = font_dir().map(|dir| FILES.map(|(name, _)| dir.join(name)));
+    let written = files.and_then(|files| {
+        let times = files.map(|file| std::fs::metadata(file).ok()?.modified().ok());
+        times
+            .into_iter()
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .max()
+    });
+    let named = match source {
         Source::Settings(settings) => settings.name_the_font(),
         _ => true,
     };
-    (forced.is_some() || installed && ready).then_some(style)
+    let Some(written) = written.filter(|_| named) else {
+        // Tests have no font folder.
+        return if cfg!(test) {
+            Showing::Now
+        } else {
+            Showing::NotSetUp
+        };
+    };
+    // Terminals on macOS use a new font at once.
+    let older = |started| started < written;
+    if !cfg!(target_os = "macos") && terminal_started(source).is_some_and(older) {
+        return Showing::AfterRestart;
+    }
+    Showing::Now
+}
+
+/// Terminals that show boxes for everything that their one font does not have.
+fn cannot_use_two_fonts(env: impl Fn(&str) -> Option<String>) -> bool {
+    let is = |name: &str| env(name).is_some();
+    let another = [
+        "TERM_PROGRAM",
+        "VTE_VERSION",
+        "KONSOLE_VERSION",
+        "KITTY_WINDOW_ID",
+        "ALACRITTY_WINDOW_ID",
+    ];
+    // Terminals that were started from an xterm keep its variable.
+    let xterm = is("XTERM_VERSION") && !another.into_iter().any(is);
+    let old_console = cfg!(windows) && !is("WT_SESSION") && !is("TERM_PROGRAM");
+    xterm || old_console || matches!(env("TERM").as_deref(), Some("linux" | "dumb"))
+}
+
+/// When the program that draws this terminal was started, if that can be found out.
+#[cfg(target_os = "linux")]
+fn terminal_started(_: &Source) -> Option<SystemTime> {
+    let read =
+        |pid: u32| Process::parse(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?);
+    let ticks = terminal_of(std::process::id(), read)?.started;
+    let boot = std::fs::read_to_string("/proc/stat").ok()?;
+    let boot = boot.lines().find_map(|line| line.strip_prefix("btime "))?;
+    // SAFETY: a question without pointers.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    let seconds = boot.trim().parse::<u64>().ok()? + ticks.checked_div(per_second)?;
+    Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+}
+
+/// A line of `/proc/<pid>/stat`.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+#[derive(Clone, Debug)]
+struct Process {
+    name: String,
+    parent: u32,
+    tty: i64,
+    /// Clock ticks after the computer.
+    started: u64,
+}
+
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+impl Process {
+    fn parse(stat: &str) -> Option<Self> {
+        // The name is in brackets and may hold spaces and brackets.
+        let (start, rest) = stat.rsplit_once(')')?;
+        let rest: Vec<&str> = rest.split_whitespace().collect();
+        Some(Self {
+            name: start.split_once('(')?.1.to_string(),
+            parent: rest.get(1)?.parse().ok()?,
+            tty: rest.get(4)?.parse().ok()?,
+            started: rest.get(19)?.parse().ok()?,
+        })
+    }
+}
+
+/// The first program above `pid` that is not in the same terminal: the one that draws
+/// it, or tmux.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+fn terminal_of(pid: u32, read: impl Fn(u32) -> Option<Process>) -> Option<Process> {
+    let mut process = read(pid)?;
+    let mut tty = process.tty;
+    for _ in 0..64 {
+        process = read(process.parent)?;
+        if process.tty == tty {
+            continue;
+        }
+        if !matches!(process.name.as_str(), "sudo" | "su" | "doas") {
+            return Some(process);
+        }
+        // These give their command a terminal of its own.
+        tty = process.tty;
+    }
+    None
+}
+
+/// The oldest process of the program, as all its windows share the fonts it knows.
+#[cfg(windows)]
+fn terminal_started(source: &Source) -> Option<SystemTime> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let Source::Settings(settings) = source else {
+        return None;
+    };
+    let program = match settings.terminal.as_str() {
+        "Windows Terminal" => "WindowsTerminal.exe".to_string(),
+        "VS Code" => "Code.exe".to_string(),
+        name => format!("{name}.exe"),
+    };
+    let mut oldest: Option<u64> = None;
+    // SAFETY: the entry has the size it names, all pointers live until the calls
+    // return, and every handle is closed once.
+    unsafe {
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if list == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(list, &mut entry);
+        while more != 0 {
+            let name = String::from_utf16_lossy(&entry.szExeFile);
+            if name.trim_end_matches('\0').eq_ignore_ascii_case(&program) {
+                let process =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                if !process.is_null() {
+                    let mut times: [FILETIME; 4] = std::mem::zeroed();
+                    let [created, exited, kernel, user] = &mut times;
+                    if GetProcessTimes(process, created, exited, kernel, user) != 0 {
+                        let created = u64::from(created.dwHighDateTime) << 32
+                            | u64::from(created.dwLowDateTime);
+                        oldest = Some(oldest.map_or(created, |old| old.min(created)));
+                    }
+                    CloseHandle(process);
+                }
+            }
+            more = Process32NextW(list, &mut entry);
+        }
+        CloseHandle(list);
+    }
+    // Steps of 100 ns since 1601.
+    let since_1970 = oldest?.checked_sub(116_444_736_000_000_000)?;
+    Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_micros(since_1970 / 10))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn terminal_started(_: &Source) -> Option<SystemTime> {
+    None
 }
 
 fn env(name: &str) -> Option<String> {
@@ -316,18 +569,15 @@ impl Change {
     }
 }
 
-/// What was added so that the terminal can show Rayu's letters.
+/// What was done so that the terminal can show Rayu's letters.
 #[derive(Default)]
 pub(crate) struct SetUp {
-    fonts: Vec<PathBuf>,
     settings: Option<Change>,
+    /// Whether that worked.
+    pub(crate) showing: Showing,
     /// What the user should know about it, or empty.
     pub(crate) note: String,
 }
-
-/// Terminals on macOS use a new font at once. Elsewhere they look for fonts only
-/// when they start, and show boxes until then.
-const FONTS_NEED_RESTART: bool = cfg!(not(target_os = "macos"));
 
 /// Install the font and add it to the settings of the terminal where needed.
 pub(crate) fn set_up() -> SetUp {
@@ -339,21 +589,25 @@ pub(crate) fn set_up() -> SetUp {
             .to_string();
         return done;
     }
+    if cannot_use_two_fonts(env) {
+        done.showing = Showing::Never;
+        done.note = "This terminal cannot show Rayu's Khmer letters. Most others can.".to_string();
+        return done;
+    }
     let installed = font_dir()
         .ok_or_else(|| io::Error::other("no font folder"))
         .and_then(|dir| install(&dir));
+    let mut places = Vec::new();
     match installed {
-        Ok(fonts) => done.fonts = fonts,
+        Ok(new) if new.is_empty() => {}
+        Ok(_) => places.push("this computer".to_string()),
         Err(error) => {
+            done.showing = showing(&source);
             done.note = format!("Could not install the font: {error}.");
             return done;
         }
     }
-    let mut places = Vec::new();
-    if !done.fonts.is_empty() {
-        places.push("this computer".to_string());
-    }
-    if let Source::Settings(settings) = source {
+    if let Source::Settings(settings) = &source {
         match settings.add_font() {
             Ok(change) => {
                 if change.is_some() {
@@ -362,6 +616,7 @@ pub(crate) fn set_up() -> SetUp {
                 done.settings = change;
             }
             Err(error) => {
+                done.showing = Showing::NotSetUp;
                 done.note = format!(
                     "Could not change the {} settings ({error}). Add '{FAMILY}' to the \
                      terminal font there.",
@@ -373,29 +628,21 @@ pub(crate) fn set_up() -> SetUp {
     }
     if !places.is_empty() {
         done.note = format!("Rayu added its Khmer font to {}.", places.join(" and "));
-        if FONTS_NEED_RESTART {
-            done.note += " If you see boxes, close your terminal and open it again.";
-        }
+    }
+    done.showing = showing(&source);
+    if done.showing == Showing::AfterRestart {
+        let restart = "Close all windows of your terminal and open it again to use it.";
+        done.note = format!("{} {restart}", done.note).trim_start().to_string();
     }
     done
 }
 
 impl SetUp {
-    /// Whether the letters only show up after the terminal was opened again.
-    pub(crate) fn needs_restart(&self) -> bool {
-        FONTS_NEED_RESTART && !self.fonts.is_empty()
-    }
-
-    /// Take away what was added.
+    /// Put the settings of the terminal back. The font stays: it belongs to Rayu and
+    /// changes nothing by itself.
     pub(crate) fn undo(self) {
         if let Some(change) = self.settings {
             change.undo();
-        }
-        announce(&self.fonts, false);
-        for file in &self.fonts {
-            if let Err(error) = std::fs::remove_file(file) {
-                crate::logging::warn(&format!("could not remove {}: {error}", file.display()));
-            }
         }
     }
 }
@@ -701,6 +948,83 @@ mod tests {
         ] {
             let settings = Settings::windows_terminal("{1}", dir.path()).unwrap();
             assert_eq!(settings.with_font(text).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn finds_the_program_that_draws_the_terminal() {
+        let stat = |name: &str, parent: u32, tty: i64, started: u64| {
+            let line = format!(
+                "9 ({name}) S {parent} 9 9 {tty} 9 4194304 1 0 0 0 5 2 0 0 20 0 4 0 {started} 999"
+            );
+            Process::parse(&line).unwrap()
+        };
+        // rayu, shell, terminal, session of the user.
+        let plain = |pid| match pid {
+            40 => Some(stat("rayu", 30, 34816, 900)),
+            30 => Some(stat("bash", 20, 34816, 800)),
+            20 => Some(stat("gnome-terminal-", 10, 0, 500)),
+            10 => Some(stat("systemd", 1, 0, 50)),
+            _ => None,
+        };
+        assert_eq!(terminal_of(40, plain).unwrap().started, 500);
+        // The same in a sudo that has made another terminal.
+        let sudo = |pid| match pid {
+            60 => Some(stat("rayu", 50, 34817, 990)),
+            50 => Some(stat("sudo", 30, 34816, 980)),
+            _ => plain(pid),
+        };
+        assert_eq!(terminal_of(60, sudo).unwrap().started, 500);
+        // A terminal that was started from another one, with a difficult name.
+        let nested = |pid| match pid {
+            80 => Some(stat("rayu", 70, 34818, 990)),
+            70 => Some(stat("my (own) term", 30, 34816, 950)),
+            _ => plain(pid),
+        };
+        assert_eq!(terminal_of(80, nested).unwrap().started, 950);
+        assert!(terminal_of(1, plain).is_none());
+    }
+
+    #[test]
+    fn some_terminals_can_only_use_one_font() {
+        let with = |set: &'static [(&str, &str)]| {
+            cannot_use_two_fonts(move |name| {
+                let (_, value) = set.iter().find(|(key, _)| *key == name)?;
+                Some(value.to_string())
+            })
+        };
+        assert!(with(&[("TERM", "linux")]));
+        assert!(with(&[
+            ("TERM", "xterm-256color"),
+            ("XTERM_VERSION", "XTerm(390)")
+        ]));
+        assert!(!with(&[
+            ("TERM_PROGRAM", "vscode"),
+            ("XTERM_VERSION", "XTerm(390)")
+        ]));
+        #[cfg(not(windows))]
+        assert!(!with(&[
+            ("TERM", "xterm-256color"),
+            ("VTE_VERSION", "7600")
+        ]));
+    }
+
+    #[test]
+    fn the_installer_takes_a_number_or_enter() {
+        for (typed, expected) in [
+            ("\n", Some(Letters::KantumruyPro)),
+            ("3\n", Some(Letters::Siemreap)),
+            ("x\n9\n4\n", Some(Letters::Terminal)),
+            ("0\n-1\n5\n2\n", None),
+            ("", None),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(ask_for_letters(&mut typed.as_bytes(), &mut out), expected);
+            assert!(
+                String::from_utf8(out)
+                    .unwrap()
+                    .contains("2  Noto Sans Khmer")
+            );
         }
     }
 

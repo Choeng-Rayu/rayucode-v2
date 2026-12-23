@@ -68,6 +68,7 @@ pub(crate) fn initial_title(args: &Args) -> String {
         Some(Command::Restart { .. }) => "rayu restart".to_string(),
         Some(Command::Menubar { .. }) => "rayu menubar".to_string(),
         Some(Command::SetupLauncher) => "rayu setup-launcher".to_string(),
+        Some(Command::SetupKhmerFont) => "rayu setup-khmer-font".to_string(),
         None => {
             if let Some(resume) = args.resume.as_deref().filter(|resume| !resume.is_empty()) {
                 let prefix = if crate::cli::selfdev::client_selfdev_requested() {
