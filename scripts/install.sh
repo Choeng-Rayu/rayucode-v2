@@ -996,6 +996,15 @@ else
     fi
   fi
 
+  # The font for Khmer text is inside rayu. Let the user choose one and set this
+  # terminal up for it. Best effort: rayu shows Khmer without it too.
+  if [ "$QUIET" -eq 0 ] && [ -z "${CI:-}" ] && [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
+    "$launcher_path" setup-khmer-font </dev/tty 2>/dev/null || true
+    echo ""
+  elif khmer_font_note=$("$launcher_path" setup-khmer-font </dev/null 2>/dev/null); then
+    [ "$QUIET" -eq 1 ] || [ -z "$khmer_font_note" ] || info "$khmer_font_note"
+  fi
+
   if command -v rayu >/dev/null 2>&1; then
     info "Run 'rayu' to get started."
   elif [ "$QUIET" -eq 0 ]; then

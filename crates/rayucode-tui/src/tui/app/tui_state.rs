@@ -957,7 +957,7 @@ impl crate::tui::TuiState for App {
             .then_some(picker.selected)
     }
 
-    fn font_picker(&self) -> Option<(usize, &str)> {
+    fn font_picker(&self) -> Option<crate::tui::FontPickerView<'_>> {
         let visible = !self.presentation_modal_blocked() && self.transcript_view.is_none();
         self.khmer_font.picker().filter(|_| visible)
     }

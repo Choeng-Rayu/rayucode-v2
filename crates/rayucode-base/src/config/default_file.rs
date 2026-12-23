@@ -317,8 +317,8 @@ prompt_entry_animation = true
 # Letters for Khmer text: "kantumruy-pro", "noto-sans-khmer" or "siemreap" for Rayu's
 # own letters, which look the same in every terminal but need Rayu's font, or
 # "terminal" for those of the terminal. Better run `/config-font`: it shows them all
-# and installs the font.
-# khmer_font = "terminal"
+# and installs the font. Without a choice, the first is used where it can be shown.
+# khmer_font = "kantumruy-pro"
 
 # Per-role color overrides. Every color the TUI renders is configurable: the
 # named roles below are substituted directly, and the ad hoc shades individual

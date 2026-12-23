@@ -49,7 +49,7 @@ mod info_widget_settle;
 pub mod info_widget_stability;
 mod jsonc;
 pub mod keybind;
-mod khmer_font;
+pub mod khmer_font;
 mod khmer_pieces;
 mod khmer_text;
 mod layout_utils;
@@ -1047,6 +1047,15 @@ impl TurnFooterSnapshot {
     }
 }
 
+/// What the picker of `/config-font` shows.
+#[derive(Clone, Copy)]
+pub struct FontPickerView<'a> {
+    pub selected: usize,
+    pub note: &'a str,
+    /// Stands where the samples of Rayu's letters would be boxes.
+    pub instead_of_samples: Option<&'static str>,
+}
+
 pub trait TuiState {
     fn permission_mode(&self) -> crate::protocol::PermissionMode {
         crate::protocol::PermissionMode::FullManage
@@ -1182,8 +1191,8 @@ pub trait TuiState {
     fn theme_picker_selected(&self) -> Option<usize> {
         None
     }
-    /// The open `/config-font` picker: its selected choice and a note.
-    fn font_picker(&self) -> Option<(usize, &str)> {
+    /// The open `/config-font` picker.
+    fn font_picker(&self) -> Option<FontPickerView<'_>> {
         None
     }
     fn setting_picker_open(&self) -> bool {

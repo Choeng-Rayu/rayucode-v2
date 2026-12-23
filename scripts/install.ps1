@@ -1985,6 +1985,17 @@ if ($configuredHotkey) {
     Write-Host ""
 }
 
+# The font for Khmer text is inside rayu. Let the user choose one and set this terminal
+# up for it. Best effort: rayu shows Khmer without it too.
+try {
+    if ($Quiet -or $env:CI) {
+        $null | & $LauncherPath setup-khmer-font 2>$null | Out-Null
+    } else {
+        & $LauncherPath setup-khmer-font 2>$null
+        Write-Host ""
+    }
+} catch {}
+
 if (Get-Command rayu -ErrorAction SilentlyContinue) {
     Write-Info "Run 'rayu' to get started."
 } else {

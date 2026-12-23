@@ -13,8 +13,8 @@ const COENG: char = '\u{17d2}';
 /// Letter ro, which stands in front of the letter it is written below.
 const RO: &str = "រ";
 /// The first piece of each style of the font. Icon fonts use the private characters
-/// before them.
-const FIRST: [u32; 3] = [0xf9400, 0xfb700, 0xfda00];
+/// before them, and the emoji font of most Linux systems some of the last ones.
+const FIRST: [u32; 3] = [0xf9400, 0xfb700, 0xf2000];
 
 /// The letters and signs that the font has pieces for, by name.
 static LISTS: LazyLock<HashMap<&str, Vec<&str>>> = LazyLock::new(|| {
@@ -371,6 +371,16 @@ mod tests {
         for (text, expected) in RELEASED {
             let chars: Vec<u32> = pieces(text, 0).unwrap().chars().map(u32::from).collect();
             assert_eq!(chars, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn no_piece_uses_a_character_of_another_font() {
+        let count: u32 = NUMBERS.keys().map(|piece| piece.columns()).sum();
+        for first in FIRST {
+            assert!(first > 0xf1af0, "Nerd Fonts");
+            let emoji = 0xfe4e5..=0xfe837;
+            assert!(first + count <= *emoji.start() || first > *emoji.end());
         }
     }
 

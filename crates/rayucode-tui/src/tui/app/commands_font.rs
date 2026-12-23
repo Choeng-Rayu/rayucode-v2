@@ -7,7 +7,8 @@
 use std::time::{Duration, Instant};
 
 use super::{App, DisplayMessage, KeyCode, KeyModifiers};
-use crate::tui::khmer_font::{self, Letters, SetUp};
+use crate::tui::FontPickerView;
+use crate::tui::khmer_font::{self, Letters, SetUp, Showing};
 use crate::tui::khmer_text;
 
 /// Terminals need a moment to find a new font, so everything is drawn again.
@@ -16,7 +17,6 @@ const DRAW_AGAIN_AFTER: [Duration; 3] = [
     Duration::from_millis(1000),
     Duration::from_millis(2500),
 ];
-const TIP: &str = "Khmer letters look wrong? Type /config-font";
 /// Long enough to be read by someone who is typing.
 const TIP_FOR: Duration = Duration::from_secs(8);
 
@@ -25,8 +25,8 @@ pub(super) struct KhmerFont {
     picker: Option<FontPicker>,
     /// When the font was set up, and how often everything was drawn again since.
     drawn_again: Option<(Instant, usize)>,
-    /// Since when the tip is shown.
-    tip: Option<Instant>,
+    /// Since when the tip is shown, and what it says.
+    tip: Option<(Instant, &'static str)>,
 }
 
 impl KhmerFont {
@@ -34,11 +34,19 @@ impl KhmerFont {
         self.picker.is_some()
     }
 
-    /// The selected choice, and what Rayu has set up.
-    pub(super) fn picker(&self) -> Option<(usize, &str)> {
+    pub(super) fn picker(&self) -> Option<FontPickerView<'_>> {
         let picker = self.picker.as_ref()?;
-        let note = picker.before.as_ref().map_or("", |(_, done)| &done.note);
-        Some((picker.selected, note))
+        let set_up = picker.before.as_ref().map(|(_, set_up)| set_up);
+        Some(FontPickerView {
+            selected: picker.selected,
+            note: set_up.map_or("", |set_up| &set_up.note),
+            instead_of_samples: match set_up.map(|set_up| set_up.showing) {
+                Some(Showing::AfterRestart) => Some("after you open your terminal again"),
+                Some(Showing::Never) => Some("not in this terminal"),
+                Some(Showing::NotSetUp) => Some("not set up yet"),
+                Some(Showing::Now) | None => None,
+            },
+        })
     }
 }
 
@@ -53,10 +61,10 @@ struct FontPicker {
 impl FontPicker {
     /// Show everything with the selected letters.
     fn preview(&self) {
-        if let Some((_, set_up)) = &self.before
-            && !set_up.needs_restart()
-        {
-            draw_with_style(Letters::ALL[self.selected].style());
+        if let Some((_, set_up)) = &self.before {
+            // Never draw boxes.
+            let style = Letters::ALL[self.selected].style();
+            draw_with_style(style.filter(|_| set_up.showing == Showing::Now));
         }
     }
 }
@@ -129,38 +137,39 @@ impl App {
                     return true;
                 }
                 // Rayu's letters need what was set up, those of the terminal do not.
-                let later = match (letters.style(), picker.before.take()) {
-                    (Some(_), Some((_, set_up))) => set_up.needs_restart(),
+                let showing = match (letters.style(), picker.before.take()) {
+                    (Some(_), Some((_, set_up))) => set_up.showing,
                     (None, Some((_, set_up))) => {
                         set_up.undo();
-                        false
+                        Showing::Now
                     }
-                    (_, None) => false,
+                    (_, None) => Showing::Now,
                 };
                 self.khmer_font.picker = None;
-                self.use_khmer_letters(letters, later);
+                self.use_khmer_letters(letters, showing);
             }
             _ => {}
         }
         true
     }
 
-    /// Draw everything with the chosen letters, unless the terminal has to be opened
-    /// again for them, and say so.
-    fn use_khmer_letters(&mut self, letters: Letters, later: bool) {
-        if !later {
-            draw_with_style(letters.style());
-        }
+    /// Draw everything with the chosen letters if the terminal can, and say so.
+    fn use_khmer_letters(&mut self, letters: Letters, showing: Showing) {
+        draw_with_style(letters.style().filter(|_| showing == Showing::Now));
         self.request_full_repaint();
         let what = match letters {
             Letters::Terminal => "the letters of your terminal".to_string(),
             Letters::Siemreap => "letters like Khmer OS Siemreap".to_string(),
             _ => format!("the letters of {}", letters.name()),
         };
-        let notice = if later {
-            format!("Khmer gets {what} when you close your terminal and open it again.")
-        } else {
-            format!("Khmer now has {what}.")
+        let notice = match showing {
+            Showing::Now => format!("Khmer now has {what}."),
+            Showing::AfterRestart => format!(
+                "Khmer gets {what} when you close all windows of your terminal and open it again."
+            ),
+            Showing::NotSetUp | Showing::Never => {
+                format!("Saved. Khmer gets {what} in terminals that can show them.")
+            }
         };
         self.set_status_notice(&notice);
         self.push_display_message(DisplayMessage::system(notice));
@@ -184,27 +193,26 @@ impl App {
         true
     }
 
-    /// Tell a user who types Khmer about `/config-font`, once in a session, until
-    /// they have chosen.
+    /// Tell a user who types Khmer how to get joined letters, once in a session.
     fn show_khmer_font_tip(&mut self) -> bool {
         if self.khmer_font.picker_open() {
             return false;
         }
-        let since = match self.khmer_font.tip {
-            Some(since) => since,
+        let (since, tip) = match self.khmer_font.tip {
+            Some(tip) => tip,
             None => {
-                let wanted = khmer_text::has_khmer(&self.input)
-                    && khmer_text::own_style().is_none()
-                    && khmer_font::chosen() != Some(Letters::Terminal);
-                if !wanted {
+                if !khmer_text::has_khmer(&self.input) || khmer_text::own_style().is_some() {
                     return false;
                 }
-                *self.khmer_font.tip.insert(Instant::now())
+                let Some(tip) = khmer_font::tip() else {
+                    return false;
+                };
+                *self.khmer_font.tip.insert((Instant::now(), tip))
             }
         };
         let show = self.status_notice.is_none() && since.elapsed() < TIP_FOR;
         if show {
-            self.set_status_notice(TIP);
+            self.set_status_notice(tip);
         }
         show
     }
