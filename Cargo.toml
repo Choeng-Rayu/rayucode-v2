@@ -580,6 +580,8 @@ rayucode-provider-core = { path = "crates/rayucode-provider-core" }
 rayucode-tui = { path = "crates/rayucode-tui", default-features = false, features = ["test-support"] }
 
 [build-dependencies]
+# Name and version in the properties of rayu.exe. Only used when building for Windows.
+winresource = { version = "0.1", default-features = false }
 
 # ratatui-rayucode: in-tree fork of ratatui-core / ratatui-widgets tuned for
 # rayucode's per-frame hot paths. See vendor/ratatui-rayucode/README.md.
