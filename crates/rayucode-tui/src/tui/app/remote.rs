@@ -281,6 +281,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     }
     needs_redraw |= flush_pending_activity_dashboard_actions(app, remote).await;
     needs_redraw |= app.retire_expired_status_notice();
+    needs_redraw |= app.poll_khmer_font();
     needs_redraw |= app.poll_usage_reset();
     if let Some((provider, account)) = app.usage_reset.invalidate_account.take() {
         let sent = match provider {

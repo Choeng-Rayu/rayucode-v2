@@ -231,7 +231,7 @@ fn model_not_found_is_fatal_model_endpoint_error() {
 /// to a throwaway config rather than the developer's real one.
 mod colors {
     use crate::tui::app::commands_dispatch::dispatch_local_command;
-    use crate::tui::app::tests::create_test_app;
+    use crate::tui::app::tests::{create_test_app, ensure_test_rayu_home_if_unset};
 
     /// These tests write the config file and mutate the process-global palette,
     /// so they must serialize against *every* test touching shared config or
@@ -251,15 +251,19 @@ mod colors {
             fn drop(&mut self) {
                 let mut config = crate::config::Config::load();
                 config.display.colors.clear();
+                config.display.khmer_font.clear();
                 let _ = config.save();
                 rayucode_tui_style::set_palette(rayucode_tui_style::Palette::default());
             }
         }
         let _lock = lock_shared_state();
+        // First of all, or this would rewrite the developer's own config.
+        ensure_test_rayu_home_if_unset();
         let _restore = Restore;
         {
             let mut config = crate::config::Config::load();
             config.display.colors.clear();
+            config.display.khmer_font.clear();
             let _ = config.save();
         }
         body();
@@ -342,6 +346,99 @@ mod colors {
         assert!(last_message(&app).contains("Active TUI theme: light-ansi"));
         assert!(dispatch_local_command(&mut app, "/theme dark"));
         assert_eq!(crate::config::Config::load().display.theme, "dark");
+    }
+
+    #[test]
+    fn font_picker_shows_all_letters_and_saves_the_chosen_ones() {
+        use crate::tui::khmer_text::{has_khmer, own_style};
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        with_clean_config(|| {
+            let mut app = create_test_app();
+            crate::config::Config::set_display_khmer_font("terminal").unwrap();
+            let screen = |app: &crate::tui::app::App, width: u16| {
+                let backend = ratatui::backend::TestBackend::new(width, 28);
+                let mut terminal = ratatui::Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|frame| crate::tui::ui::draw(frame, app))
+                    .unwrap();
+                let buffer = terminal.backend().buffer().clone();
+                let rows = buffer.content.chunks(width.into());
+                rows.map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+            };
+            let pieces = |row: &str| -> String {
+                let piece = |ch: &char| ('\u{f9400}'..'\u{fffff}').contains(ch);
+                row.chars().filter(piece).collect()
+            };
+            app.set_input_for_test("keep this");
+
+            assert!(dispatch_local_command(&mut app, "/config-font"));
+            let fonts = ["Kantumruy Pro", "Noto Sans Khmer", "Like Khmer OS Siemreap"];
+            for width in [100, 40] {
+                let rows = screen(&app, width);
+                let sample = |name: &str| {
+                    let row = rows.iter().position(|row| row.contains(name)).unwrap();
+                    &rows[row + usize::from(width == 40)]
+                };
+                let samples = fonts.map(|font| pieces(sample(font)));
+                assert!(samples.iter().all(|text| text.chars().count() == 18));
+                assert!(samples[0] != samples[1] && samples[1] != samples[2]);
+                assert!(has_khmer(sample("Your terminal's letters")), "{rows:#?}");
+                let selected = rows.iter().find(|row| row.contains('❯')).unwrap();
+                assert!(
+                    selected.contains("Your terminal's letters"),
+                    "the saved one"
+                );
+            }
+
+            // The screen follows the selection; cancelling changes nothing.
+            let saved = || crate::config::Config::load().display.khmer_font;
+            for style in [Some(2), Some(1), Some(0), None, Some(2)] {
+                app.handle_key(KeyCode::Up, KeyModifiers::NONE).unwrap();
+                assert_eq!(own_style(), style);
+            }
+            app.handle_key(KeyCode::Esc, KeyModifiers::NONE).unwrap();
+            assert!(app.khmer_font.picker().is_none());
+            assert_eq!((own_style(), saved().as_str()), (None, "terminal"));
+
+            for (key, id, style) in [
+                (KeyCode::Down, "kantumruy-pro", Some(0)),
+                (KeyCode::Down, "noto-sans-khmer", Some(1)),
+                (KeyCode::Up, "kantumruy-pro", Some(0)),
+                (KeyCode::Up, "terminal", None),
+            ] {
+                assert!(dispatch_local_command(&mut app, "/config-font"));
+                app.handle_key(key, KeyModifiers::NONE).unwrap();
+                app.handle_key(KeyCode::Enter, KeyModifiers::NONE).unwrap();
+                assert!(app.khmer_font.picker().is_none());
+                assert_eq!((own_style(), saved().as_str()), (style, id));
+                assert!(last_message(&app).starts_with("Khmer now has"));
+                let rows = screen(&app, 100).concat();
+                assert!(pieces(&rows).is_empty() && !has_khmer(&rows), "no samples");
+            }
+            assert_eq!(app.input(), "keep this");
+        });
+    }
+
+    #[test]
+    fn typing_khmer_points_at_the_font_command_until_the_user_has_chosen() {
+        with_clean_config(|| {
+            let mut app = create_test_app();
+            let tip = |app: &crate::tui::app::App| {
+                crate::tui::TuiState::status_notice(app)
+                    .is_some_and(|notice| notice.contains("/config-font"))
+            };
+            app.set_input_for_test("hello");
+            assert!(!app.poll_khmer_font() && !tip(&app));
+            app.set_input_for_test("សួស្ដី");
+            assert!(app.poll_khmer_font() && tip(&app));
+
+            crate::config::Config::set_display_khmer_font("terminal").unwrap();
+            let mut app = create_test_app();
+            app.set_input_for_test("សួស្ដី");
+            assert!(!app.poll_khmer_font() && !tip(&app));
+        });
     }
 
     #[test]

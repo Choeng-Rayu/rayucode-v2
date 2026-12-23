@@ -3550,7 +3550,7 @@ pub(super) fn draw_input(
         return None;
     }
     if !super::secondary_render_active()
-        && app.theme_picker_selected().is_none()
+        && !app.setting_picker_open()
         && !app.footer_activity_focused()
     {
         frame.set_cursor_position(cursor);

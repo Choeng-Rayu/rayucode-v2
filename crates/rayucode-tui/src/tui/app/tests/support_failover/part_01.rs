@@ -409,7 +409,7 @@ fn shared_test_rayu_home() -> &'static std::path::Path {
     })
 }
 
-fn ensure_test_rayu_home_if_unset() {
+pub(crate) fn ensure_test_rayu_home_if_unset() {
     if std::env::var_os("RAYU_HOME").is_some() {
         return;
     }

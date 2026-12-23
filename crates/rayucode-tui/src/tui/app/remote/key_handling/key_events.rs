@@ -185,6 +185,7 @@ pub(super) async fn handle_remote_key_internal(
 
     if app.handle_transcript_view_key(code, modifiers)
         || app.handle_theme_picker_key(code, modifiers)
+        || app.handle_font_picker_key(code, modifiers)
     {
         return Ok(());
     }

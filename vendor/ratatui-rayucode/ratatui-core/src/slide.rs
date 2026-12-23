@@ -11,10 +11,13 @@
 //! Both are predictable. A row with such text is laid out here with the lost
 //! columns added back right after the letters, and ro is given a blank to stand
 //! on. The terminal's cursor does not slide.
+//!
+//! Backgrounds slide too, and further: about one column more for each sign before
+//! them that has no column. So every piece gets the background that belongs where
+//! its own ends up. Measured on real text, that is right to one or two columns.
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use unicode_width::UnicodeWidthChar;
 
@@ -30,9 +33,6 @@ fn is_khmer(ch: char) -> bool {
 /// Takes the place of the letter above ro. The Khmer font has a narrow blank for
 /// it, so ro stays close to the next letter.
 const BLANK_BASE: char = ' ';
-/// The same in Rayu Khmer Mono, which hides this sign in front of ro. After Latin
-/// text a space would be drawn as Latin, apart from its ro.
-const BLANK_BASE_FILLED: char = '\u{17d9}';
 
 fn is_letter(ch: char) -> bool {
     ('\u{1780}'..='\u{17b3}').contains(&ch)
@@ -54,15 +54,6 @@ struct Print {
     needed: usize,
 }
 
-/// Whether the terminal's font draws each Khmer letter in whole columns.
-static LETTERS_FILL_COLUMNS: AtomicBool = AtomicBool::new(false);
-
-/// Say that the terminal uses a font, such as Rayu Khmer Mono, whose Khmer
-/// letters are exactly one or two columns wide, so that words need no gaps.
-pub fn set_letters_fill_columns(fill: bool) {
-    LETTERS_FILL_COLUMNS.store(fill, Ordering::Relaxed);
-}
-
 /// Hundredths of a column.
 struct Widths {
     letter: usize,
@@ -70,23 +61,10 @@ struct Widths {
     with_aa: usize,
 }
 
-fn widths(letter: char, fill: bool) -> Widths {
-    let (wide, widest) = (
-        matches!(
-            letter,
-            'ឃ' | 'ញ' | 'ឍ' | 'យ' | 'ល' | 'ស' | 'ហ' | 'ឡ' | 'ឤ' | 'ឦ'
-        ),
-        matches!(letter, 'ឈ' | 'ណ'),
-    );
-    if fill {
-        return Widths {
-            letter: if widest { 200 } else { 100 },
-            with_aa: if wide || widest { 200 } else { 100 },
-        };
-    }
+fn widths(letter: char) -> Widths {
     let letter = match letter {
-        _ if widest => 216,
-        _ if wide => 158,
+        'ឈ' | 'ណ' => 216,
+        'ឃ' | 'ញ' | 'ឍ' | 'យ' | 'ល' | 'ស' | 'ហ' | 'ឡ' | 'ឤ' | 'ឦ' => 158,
         'រ' | 'វ' => 58,
         _ => 100,
     };
@@ -102,10 +80,6 @@ fn widths(letter: char, fill: bool) -> Widths {
 /// letter below and vowel combination, and against real screenshots. The widths
 /// are hundredths of a column, measured with the Khmer font of macOS.
 fn measure(text: &str) -> (usize, usize, usize) {
-    measure_with(text, LETTERS_FILL_COLUMNS.load(Ordering::Relaxed))
-}
-
-fn measure_with(text: &str, fill: bool) -> (usize, usize, usize) {
     let (mut counted, mut drawn) = (0, 0);
     // Start of the column of the current letter, and the furthest right edge.
     let (mut start, mut edge) = (0, 0);
@@ -118,8 +92,8 @@ fn measure_with(text: &str, fill: bool) -> (usize, usize, usize) {
             _ if is_letter(ch) && below => {
                 if stands_right(ch) {
                     // This one takes the aa instead.
-                    with_aa = width + if fill { 100 } else { 128 };
-                    width += if fill { 100 } else { 70 };
+                    with_aa = width + 128;
+                    width += 70;
                     edge = edge.max(start + width);
                 }
             }
@@ -129,7 +103,7 @@ fn measure_with(text: &str, fill: bool) -> (usize, usize, usize) {
                 Widths {
                     letter: width,
                     with_aa,
-                } = widths(ch, fill);
+                } = widths(ch);
                 edge = edge.max(start + width);
             }
             // aa fuses with the letter.
@@ -156,14 +130,13 @@ fn measure_with(text: &str, fill: bool) -> (usize, usize, usize) {
             }
             '\u{17b4}'..='\u{17d3}' | '\u{17dd}' => {}
             // Also the blanks before a moved reahmuk.
-            BLANK_BASE | BLANK_BASE_FILLED => {
+            BLANK_BASE => {
                 start = drawn * 100;
                 width = 0;
                 drawn += 1;
             }
             _ => {
                 let width = match ch {
-                    '\u{17e0}'..='\u{17e9}' if fill => 100,
                     '៣' => 146,
                     '៚' => 195,
                     '៘' => 303,
@@ -177,11 +150,7 @@ fn measure_with(text: &str, fill: bool) -> (usize, usize, usize) {
     }
     // Columns are rounded down to whole pixels, so letters are a little wider
     // than measured. Up to a fifth of a column may lean into the next one.
-    let needed = if fill {
-        edge.div_ceil(100)
-    } else {
-        (edge * 106 / 100 + 79) / 100
-    };
+    let needed = (edge * 106 / 100 + 79) / 100;
     (counted, drawn, needed.max(drawn))
 }
 
@@ -205,12 +174,7 @@ fn clear_reahmuk(text: String) -> String {
 }
 
 fn print(syllable: &str) -> Print {
-    let base = if LETTERS_FILL_COLUMNS.load(Ordering::Relaxed) {
-        BLANK_BASE_FILLED
-    } else {
-        BLANK_BASE
-    };
-    let mut text = clear_reahmuk(separate(syllable, base));
+    let mut text = clear_reahmuk(separate(syllable));
     // The mark on top of oe would take a column of its own, but not when the
     // vowel is written as its two parts.
     if text.contains('\u{17be}') {
@@ -230,7 +194,7 @@ fn print(syllable: &str) -> Print {
 ///
 /// Not possible with a vowel that must be drawn around both: without a letter,
 /// fonts put a dotted circle in it.
-fn separate(syllable: &str, base: char) -> String {
+fn separate(syllable: &str) -> String {
     const RO_BELOW: &str = "\u{17d2}រ";
     let around = |ch| matches!(ch, '\u{17be}'..='\u{17c5}');
     if !syllable.starts_with(is_letter) || syllable.contains(around) {
@@ -239,7 +203,7 @@ fn separate(syllable: &str, base: char) -> String {
     let Some(at) = syllable.find(RO_BELOW) else {
         return String::from(syllable);
     };
-    let mut out = String::from(base);
+    let mut out = String::from(BLANK_BASE);
     out.push_str(RO_BELOW);
     out.push_str(&syllable[..at]);
     out.push_str(&syllable[at + RO_BELOW.len()..]);
@@ -265,6 +229,8 @@ struct Unit {
     cell: Cell,
     /// Columns the terminal counts.
     counted: usize,
+    /// Columns it draws.
+    drawn: usize,
     blank: bool,
 }
 
@@ -274,6 +240,13 @@ impl Unit {
         self.cell
             .symbol()
             .starts_with(|ch| matches!(ch, '\u{2500}'..='\u{259f}'))
+    }
+
+    /// Khmer signs without a column of their own.
+    fn signs(&self) -> usize {
+        let symbol = self.cell.symbol();
+        let khmer = |ch: &char| is_khmer(*ch) && ch.width() == Some(0);
+        symbol.chars().filter(khmer).count()
     }
 }
 
@@ -305,6 +278,7 @@ fn win_back_columns(units: &mut Vec<Unit>, mut over: usize) -> usize {
                 [Unit {
                     cell,
                     counted: FILLER_COUNTED,
+                    drawn: FILLER_DRAWN,
                     blank: false,
                 }],
             );
@@ -338,6 +312,7 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
         Unit {
             cell: blank,
             counted: 1,
+            drawn: 1,
             blank: true,
         }
     };
@@ -387,6 +362,7 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
             units.push(Unit {
                 cell,
                 counted,
+                drawn: columns,
                 blank: false,
             });
             drawn += columns;
@@ -428,13 +404,18 @@ pub(crate) fn arrange(row: &[Cell]) -> Vec<Piece> {
     }
 
     let mut pieces = Vec::with_capacity(units.len());
-    let mut column = 0;
-    for unit in units {
+    let (mut column, mut drawn, mut signs) = (0, 0, 0);
+    for mut unit in units {
         if column + unit.counted > row.len() {
             break;
         }
-        pieces.push((column as u16, unit.cell));
+        signs += unit.signs();
         column += unit.counted;
+        drawn += unit.drawn;
+        if let Some(cell) = row.get((drawn - unit.drawn).saturating_sub(signs - unit.signs())) {
+            unit.cell.bg = cell.bg;
+        }
+        pieces.push(((column - unit.counted) as u16, unit.cell));
     }
     // Letters drawn in more columns than counted leave cells to clear.
     while column < row.len() {
@@ -485,6 +466,43 @@ mod tests {
     }
 
     #[test]
+    fn a_background_stays_with_its_text() {
+        use crate::style::Color;
+
+        let mut buf = row("ប្រែជាអង់គ្លេស app.rs end", 38, 40);
+        let from = (0..40).find(|&x| buf[(x, 0)].symbol() == "a").unwrap();
+        for x in from..from + 6 {
+            buf[(x, 0)].bg = Color::Blue;
+        }
+        let pieces = arrange(&buf.content);
+        // Where the terminal draws each piece, and its background.
+        let (mut column, mut signs) = (0, 0);
+        let (mut text, mut blue) = (vec![], vec![]);
+        for (_, cell) in &pieces {
+            let symbol = cell.symbol();
+            let columns = match symbol {
+                FILLER_SYLLABLE => FILLER_DRAWN,
+                _ if symbol.contains(is_khmer) => measure(symbol).1,
+                _ => 1,
+            };
+            if "app.rs".contains(symbol) {
+                text.push(column);
+            }
+            if cell.bg == Color::Blue {
+                blue.push(column - signs);
+            }
+            column += columns;
+            let zero = |ch: &char| is_khmer(*ch) && ch.width() == Some(0);
+            signs += symbol.chars().filter(zero).count();
+        }
+        assert_eq!(
+            text,
+            (usize::from(from)..usize::from(from) + 6).collect::<Vec<_>>()
+        );
+        assert_eq!(blue, text);
+    }
+
+    #[test]
     fn matches_the_columns_seen_in_apple_terminal() {
         for (text, counted, drawn) in [
             ("ម្ម", 2, 1),
@@ -521,31 +539,7 @@ mod tests {
             ("ក", "ក"),
             ("្រ", "្រ"),
         ] {
-            assert_eq!(separate(text, BLANK_BASE), printed, "{text}");
-        }
-    }
-
-    #[test]
-    fn letters_that_fill_columns_leave_no_gaps() {
-        for (text, needed) in [
-            ("ទា", 1),
-            ("ន់", 1),
-            ("ស", 1),
-            ("សា", 2),
-            ("យ", 1),
-            ("ណា", 2),
-            ("នេះ", 3),
-            ("ដោ", 2),
-            ("ហេី", 2),
-            ("ល្បី", 2),
-            ("ល្បា", 2),
-            ("ខ្ញុំ", 1),
-            (" ្របា", 2),
-            ("\u{17d9}្របា", 2),
-        ] {
-            let (_, drawn, columns) = measure_with(text, true);
-            assert_eq!(columns, needed, "{text}");
-            assert!(drawn <= columns, "{text}");
+            assert_eq!(separate(text), printed, "{text}");
         }
     }
 

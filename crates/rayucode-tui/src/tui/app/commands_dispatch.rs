@@ -37,6 +37,7 @@ pub(super) fn ssh_presentation_command(input: &str) -> bool {
                 | "/show-agentgrep-output"
                 | "/tool-call-details"
                 | "/theme"
+                | "/config-font"
                 | "/colors"
                 | "/color"
                 | "/cls"
@@ -105,6 +106,7 @@ pub(super) fn handle_ssh_presentation_command(app: &mut App, input: &str) -> boo
         || super::commands::handle_display_settings_command(app, input)
         || super::commands::handle_latex_command(app, input)
         || super::commands_colors::handle_colors_command(app, input)
+        || super::commands_font::handle_config_font_command(app, input)
 }
 
 /// Local-only operations must not interpret the remote session's paths or IDs
@@ -313,6 +315,7 @@ fn dispatch_single_local_command(app: &mut App, trimmed: &str) -> bool {
         || super::commands::handle_config_command(app, trimmed)
         || super::commands::handle_latex_command(app, trimmed)
         || super::commands_colors::handle_colors_command(app, trimmed)
+        || super::commands_font::handle_config_font_command(app, trimmed)
         || super::commands::handle_log_command(app, trimmed)
         || super::file_changes::handle_file_change_command(app, trimmed)
         || super::commands::handle_diff_command(app, trimmed)
@@ -526,6 +529,7 @@ mod tests {
             "/tool-call-details on",
             "/colors",
             "/color harmony",
+            "/config-font",
             "/todos",
             "/diff inline",
             "/help account",

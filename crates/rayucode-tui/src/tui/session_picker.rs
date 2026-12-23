@@ -2538,7 +2538,7 @@ impl SessionPicker {
             terminal.draw(|frame| {
                 self.render(frame);
                 let area = frame.area();
-                super::khmer_text::unpack_cells(frame.buffer_mut(), area);
+                super::khmer_text::finish_frame(frame.buffer_mut(), area);
                 // Standalone picker loop bypasses `ui::draw`; adapt for light
                 // terminal themes here (no-op on dark).
                 rayucode_tui_style::adapt_buffer_for_display(frame.buffer_mut());

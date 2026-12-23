@@ -336,7 +336,7 @@ fn draw_swarm_replay_frame(frame: &mut Frame<'_>, panes: &mut [SwarmReplayPane],
     rayucode_tui_mermaid::begin_terminal_image_frame();
     draw_swarm_replay_panes(frame, panes, sim_time_ms);
     let area = frame.area();
-    crate::tui::khmer_text::unpack_cells(frame.buffer_mut(), area);
+    crate::tui::khmer_text::finish_frame(frame.buffer_mut(), area);
     rayucode_tui_style::adapt_buffer_for_display(frame.buffer_mut());
     crate::tui::ui::adapt_buffer_for_emoji_preference(frame.buffer_mut());
     rayucode_tui_mermaid::finish_terminal_image_frame(frame.buffer_mut());

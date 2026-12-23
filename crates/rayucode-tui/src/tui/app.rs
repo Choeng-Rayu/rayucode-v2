@@ -68,6 +68,7 @@ mod cloud_environment;
 mod commands_colors;
 mod commands_desktop;
 mod commands_dispatch;
+mod commands_font;
 mod commands_improve;
 mod commands_overnight;
 mod commands_plan;
@@ -998,6 +999,7 @@ pub struct App {
     transcript_view: Option<super::transcript_view::TranscriptView>,
     unseen_chat_messages: usize,
     theme_picker: Option<commands_colors::ThemePicker>,
+    khmer_font: commands_font::KhmerFont,
     active_skill: Option<String>,
     is_processing: bool,
     // Live streaming/turn progress (text, per-turn tokens, TPS tracking).

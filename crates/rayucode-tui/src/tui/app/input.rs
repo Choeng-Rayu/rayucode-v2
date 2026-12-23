@@ -2973,6 +2973,7 @@ pub(super) fn handle_modal_key(
 
     if app.handle_transcript_view_key(code, modifiers)
         || app.handle_theme_picker_key(code, modifiers)
+        || app.handle_font_picker_key(code, modifiers)
     {
         return Ok(true);
     }
@@ -3854,7 +3855,7 @@ impl App {
         self.wake_idle_hibernation();
         if self.handle_activity_dashboard_paste(&text)
             || self.handle_transcript_view_paste(&text)
-            || crate::tui::TuiState::theme_picker_selected(self).is_some()
+            || crate::tui::TuiState::setting_picker_open(self)
         {
             return;
         }

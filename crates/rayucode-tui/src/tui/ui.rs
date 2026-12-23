@@ -2984,7 +2984,7 @@ pub fn draw(frame: &mut Frame, app: &dyn TuiState) {
     // Attribute explicit palette overrides before light-theme contrast repair
     // can make distinct muted source grays converge to the same rendered ink.
     let area = frame.area();
-    crate::tui::khmer_text::unpack_cells(frame.buffer_mut(), area);
+    crate::tui::khmer_text::finish_frame(frame.buffer_mut(), area);
     rayucode_tui_style::adapt_buffer_for_display(frame.buffer_mut());
     adapt_buffer_for_emoji_preference(frame.buffer_mut());
     // Classic Kitty placements must follow all text writes. Unlike Unicode
@@ -3536,14 +3536,14 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         rows
     };
     let editable_height = reserve_rows(1);
-    let theme_picker = (!question_active)
-        .then(|| app.theme_picker_selected())
+    let setting_picker = (!question_active)
+        .then(|| inline_ui::SettingPicker::open(app))
         .flatten();
     let focused_picker = !question_active
         && app
             .inline_interactive_state()
             .is_some_and(|picker| !picker.preview && picker.kind != crate::tui::PickerKind::Model);
-    let picker_floor = reserve_rows(u16::from(theme_picker.is_some() || focused_picker));
+    let picker_floor = reserve_rows(u16::from(setting_picker.is_some() || focused_picker));
     let status_height = reserve_rows(u16::from(
         available_height >= if question_active { 4 } else { 3 },
     ));
@@ -3562,8 +3562,8 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let overscroll_height = reserve_rows(u16::from(available_height >= 3));
     let inline_requested = if question_active {
         0
-    } else if theme_picker.is_some() {
-        rayucode_tui_style::ALL_THEME_PRESETS.len() as u16 + 1
+    } else if let Some(picker) = &setting_picker {
+        picker.rows(chat_area.width)
     } else {
         inline_ui_height(app)
     };
@@ -4113,8 +4113,8 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         capture.render_order.push("draw_input".to_string());
     }
     // Draw inline UI if active
-    if let Some(selected) = theme_picker.filter(|_| inline_block_height > 0) {
-        inline_ui::draw_theme_picker(frame, chunks[4], selected);
+    if let Some(picker) = setting_picker.as_ref().filter(|_| inline_block_height > 0) {
+        picker.draw(frame, chunks[4]);
     } else if inline_block_height > 0 {
         draw_inline_ui(frame, app, chunks[4]);
     }
@@ -4139,8 +4139,8 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         has_composer_rules && input_ui::draw_composer_rules(frame, app, composer_area);
     if question_active {
         app.draw_question_panel(frame, composer_area);
-    } else if let Some(selected) = theme_picker.filter(|_| inline_block_height == 0) {
-        inline_ui::draw_theme_picker(frame, input_area, selected);
+    } else if let Some(picker) = setting_picker.as_ref().filter(|_| inline_block_height == 0) {
+        picker.draw(frame, input_area);
     } else {
         let _ = input_ui::draw_input(frame, app, input_area, next_prompt, &mut debug_capture);
         if secondary_render_active() {
@@ -4261,7 +4261,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         height: composer_area.height.saturating_add(pinned_rows),
         ..composer_area
     };
-    if !question_active && theme_picker.is_none() {
+    if !question_active && setting_picker.is_none() {
         input_ui::draw_command_suggestions_overlay(frame, app, popover_anchor);
     }
 
