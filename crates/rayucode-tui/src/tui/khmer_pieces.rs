@@ -10,6 +10,8 @@ use std::sync::LazyLock;
 
 /// Puts the next letter below this one.
 const COENG: char = '\u{17d2}';
+/// Stands for the letter that a vowel or sign misses.
+const RING: &str = "◌";
 /// Letter ro, which stands in front of the letter it is written below.
 const RO: &str = "រ";
 /// The first piece of each style of the font. Icon fonts use the private characters
@@ -131,6 +133,9 @@ static NUMBERS: LazyLock<HashMap<Piece<'static>, u32>> = LazyLock::new(|| {
     }
     for ch in list("alone") {
         add(Piece::Alone(ch));
+    }
+    for signs in list("signs") {
+        add(Piece::Base(RING, "", signs));
     }
     numbers
 });
@@ -299,8 +304,35 @@ fn full_letter_below(text: &str) -> Option<usize> {
 }
 
 /// `syllable` as pieces of the font in one of its styles, one character for each
-/// column. `None` if the font cannot show all of it.
+/// column. `None` if it has something else than Khmer, or the old sign ៓.
+///
+/// What no font can join, such as two different vowels on one letter, is drawn part by
+/// part. So the columns of any Khmer text are known, however it was typed.
 pub(super) fn pieces(syllable: &str, style: usize) -> Option<String> {
+    if let Some(joined) = joined_pieces(syllable, style) {
+        return Some(joined);
+    }
+    /// More chars than a syllable of real text has.
+    const LONGEST: usize = 12;
+    let mut out = String::new();
+    let mut rest = syllable;
+    while !rest.is_empty() {
+        let ends = rest.char_indices().map(|(at, ch)| at + ch.len_utf8());
+        let ends: Vec<usize> = ends.take(LONGEST).collect();
+        let (end, part) = ends.into_iter().rev().find_map(|end| {
+            let part = &rest[..end];
+            let part = joined_pieces(part, style)
+                .or_else(|| joined_pieces(&format!("{RING}{part}"), style))?;
+            Some((end, part))
+        })?;
+        out.push_str(&part);
+        rest = &rest[end..];
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The pieces of a syllable that the font can join as a whole.
+fn joined_pieces(syllable: &str, style: usize) -> Option<String> {
     let mut out = Printed {
         style,
         text: String::new(),
@@ -455,8 +487,50 @@ mod tests {
             pieces("ស", 0),
             "the next letter is not typed yet"
         );
-        for text in ["", "្", "ា", "្ត", "a", "ក្a", "នែើ", "ក្រ្រ"] {
+        for text in ["", "a", "ក្a"] {
             assert_eq!(pieces(text, 0), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_no_font_can_join_is_drawn_in_parts() {
+        use Piece::*;
+        for (text, expected) in [
+            ("ា", vec![Base("◌", "", "ា")]),
+            ("ោ", vec![Front("េ"), Base("◌", "", "ា")]),
+            ("្", vec![Base("◌", "", "")]),
+            ("្ត", vec![Base("◌", "", ""), Under("ត")]),
+            (
+                "នែើ",
+                vec![Front("ែ"), Base("ន", "", ""), Front("េ"), Base("◌", "", "ី")],
+            ),
+            (
+                "ក្រ្រ",
+                vec![Ro("", false), Base("ក", "", ""), Base("រ", "", "")],
+            ),
+        ] {
+            assert_eq!(parts(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn any_khmer_text_has_pieces() {
+        let khmer: Vec<char> = ('\u{1780}'..='\u{17e9}')
+            .filter(|ch| !matches!(ch, '\u{17d3}' | '\u{17de}' | '\u{17df}'))
+            .collect();
+        // Keys hit at random, always the same ones.
+        let mut key = 1u32;
+        for length in (1..=8).cycle().take(20_000) {
+            let text: String = (0..length)
+                .map(|_| {
+                    key = key.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    khmer[(key >> 16) as usize % khmer.len()]
+                })
+                .collect();
+            assert!(
+                pieces(&text, 0).is_some_and(|text| !text.is_empty()),
+                "{text}"
+            );
         }
     }
 }

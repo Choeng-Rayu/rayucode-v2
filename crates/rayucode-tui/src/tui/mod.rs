@@ -51,6 +51,7 @@ mod jsonc;
 pub mod keybind;
 pub mod khmer_font;
 mod khmer_pieces;
+mod khmer_shell;
 mod khmer_text;
 mod layout_utils;
 pub mod login_picker;

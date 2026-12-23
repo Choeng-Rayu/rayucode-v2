@@ -28,7 +28,7 @@ from fontTools.ttLib import TTFont
 from fontTools.ttLib.tables._g_l_y_f import Glyph, GlyphComponent
 from fontTools.varLib.instancer import instantiateVariableFont
 
-VERSION = 2.1  # Rayu replaces installed fonts with a lower number
+VERSION = 2.2  # Rayu replaces installed fonts with a lower number
 # The first private character of each style. They stay behind those of icon fonts, which
 # end at 0xF1AF0, and clear of 0xFE4E5 to 0xFE837: Noto Color Emoji, the emoji font of
 # most Linux systems, has flags and keys there. 0xF4300 to 0xF93FF is free for more.
@@ -39,6 +39,7 @@ SIDE = 24  # free space on each side of a letter
 KA = 558  # height of the letter ka, next to Latin letters
 OVERLAP = 34  # how far a cut letter reaches into the next column
 SIGN = "\u17d2"  # the next letter goes below
+RING = "\u25cc"  # stands for the letter that a sign misses
 FRONT = {"\u17be": "\u17c1", "\u17bf": "\u17c1", "\u17c0": "\u17c1", "\u17c4": "\u17c1", "\u17c5": "\u17c1"}
 FRONT |= {vowel: vowel for vowel in "\u17c1\u17c2\u17c3"}  # vowel -> its part in front
 
@@ -410,6 +411,13 @@ class Pieces:
         for char in lists["alone"]:
             last = char in "ះៈ"
             self.add(("alone", char), "ក" + char if last else char, "last" if last else "base")
+        for signs in lists["signs"]:
+            key = ("base", RING, "", signs)
+            if self.other:  # fonts join this circle in different ways, and nobody writes it
+                self.first[key] = (len(self.pieces), 1)
+                self.pieces.append(self.other.pieces[self.other.first[key][0]])
+            else:
+                self.add(key, RING + signs, "base")
         if len(self.pieces) > ROOM:
             raise SystemExit(f"{len(self.pieces)} pieces do not fit into the room for a style")
 
