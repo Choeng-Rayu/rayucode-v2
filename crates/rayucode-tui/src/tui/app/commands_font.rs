@@ -1,16 +1,14 @@
 //! `/config-font`: choose the letters that Khmer is drawn with.
 //!
-//! No terminal can tell whether its letters look right. So the picker shows the
-//! same line with both kinds of letters, and the user takes the better one. Rayu
-//! sets the terminal up for its own letters when the picker opens, or they could
-//! not be compared, and undoes that unless the user takes them.
+//! No terminal can tell whether its letters look right. So the picker shows the same
+//! line with every kind of letters, and the whole screen with the selected ones. Rayu
+//! sets the terminal up for its own letters when the picker opens, or they could not
+//! be shown, and undoes that unless the user takes them.
 use std::time::{Duration, Instant};
 
 use super::{App, DisplayMessage, KeyCode, KeyModifiers};
 use crate::tui::khmer_font::{self, Letters, SetUp};
 use crate::tui::khmer_text;
-
-pub(in crate::tui) const CHOICES: [Letters; 2] = [Letters::Rayu, Letters::Terminal];
 
 /// Terminals need a moment to find a new font, so everything is drawn again.
 const DRAW_AGAIN_AFTER: [Duration; 3] = [
@@ -39,22 +37,43 @@ impl KhmerFont {
     /// The selected choice, and what Rayu has set up.
     pub(super) fn picker(&self) -> Option<(usize, &str)> {
         let picker = self.picker.as_ref()?;
-        let note = picker.set_up.as_ref().map_or("", |done| done.note.as_str());
+        let note = picker.before.as_ref().map_or("", |(_, done)| &done.note);
         Some((picker.selected, note))
     }
 }
 
 struct FontPicker {
+    /// Position in [`Letters::ALL`].
     selected: usize,
-    /// Undone when the picker closes, unless it is taken out before.
-    set_up: Option<SetUp>,
+    /// The style in use before, and what was set up. Both are undone when the picker
+    /// closes, unless they are taken out before.
+    before: Option<(Option<usize>, SetUp)>,
+}
+
+impl FontPicker {
+    /// Show everything with the selected letters.
+    fn preview(&self) {
+        if let Some((_, set_up)) = &self.before
+            && !set_up.needs_restart()
+        {
+            draw_with_style(Letters::ALL[self.selected].style());
+        }
+    }
 }
 
 impl Drop for FontPicker {
     fn drop(&mut self) {
-        if let Some(set_up) = self.set_up.take() {
+        if let Some((style, set_up)) = self.before.take() {
+            draw_with_style(style);
             set_up.undo();
         }
+    }
+}
+
+fn draw_with_style(style: Option<usize>) {
+    if style != khmer_text::own_style() {
+        khmer_text::set_own_style(style);
+        crate::tui::ui::invalidate_theme_render_caches();
     }
 }
 
@@ -64,14 +83,14 @@ pub(super) fn handle_config_font_command(app: &mut App, trimmed: &str) -> bool {
     }
     if app.khmer_font.picker.is_none() {
         app.exit_copy_selection_mode();
-        let selected = match khmer_font::chosen() {
-            Some(letters) => CHOICES.iter().position(|&choice| choice == letters),
-            None => None,
-        };
-        app.khmer_font.picker = Some(FontPicker {
+        let current = khmer_font::chosen().unwrap_or(Letters::ALL[0]);
+        let selected = Letters::ALL.iter().position(|&letters| letters == current);
+        let picker = FontPicker {
             selected: selected.unwrap_or_default(),
-            set_up: Some(khmer_font::set_up()),
-        });
+            before: Some((khmer_text::own_style(), khmer_font::set_up())),
+        };
+        picker.preview();
+        app.khmer_font.picker = Some(picker);
         app.khmer_font.drawn_again = Some((Instant::now(), 0));
     }
     true
@@ -95,43 +114,56 @@ impl App {
                 self.request_full_repaint();
             }
             (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE) => {
-                picker.selected = (picker.selected + 1) % CHOICES.len();
+                let count = Letters::ALL.len();
+                let step = if code == KeyCode::Up { count - 1 } else { 1 };
+                picker.selected = (picker.selected + step) % count;
+                picker.preview();
+                self.request_full_repaint();
             }
             (KeyCode::Enter, KeyModifiers::NONE) => {
-                let letters = CHOICES[picker.selected];
+                let letters = Letters::ALL[picker.selected];
                 if let Err(error) = crate::config::Config::set_display_khmer_font(letters.id()) {
                     let message = format!("Could not save the letters: {error}");
                     self.set_status_notice(&message);
                     self.push_display_message(DisplayMessage::error(message));
                     return true;
                 }
-                let kept = match letters {
-                    Letters::Rayu => picker.set_up.take().unwrap_or_default(),
-                    Letters::Terminal => SetUp::default(),
+                // Rayu's letters need what was set up, those of the terminal do not.
+                let later = match (letters.style(), picker.before.take()) {
+                    (Some(_), Some((_, set_up))) => set_up.needs_restart(),
+                    (None, Some((_, set_up))) => {
+                        set_up.undo();
+                        false
+                    }
+                    (_, None) => false,
                 };
                 self.khmer_font.picker = None;
-                self.use_khmer_letters(letters, &kept);
+                self.use_khmer_letters(letters, later);
             }
             _ => {}
         }
         true
     }
 
-    /// Draw everything with the chosen letters and say so.
-    fn use_khmer_letters(&mut self, letters: Letters, set_up: &SetUp) {
-        let later = set_up.needs_restart();
-        khmer_text::set_own_letters(letters == Letters::Rayu && !later);
-        crate::tui::ui::invalidate_theme_render_caches();
+    /// Draw everything with the chosen letters, unless the terminal has to be opened
+    /// again for them, and say so.
+    fn use_khmer_letters(&mut self, letters: Letters, later: bool) {
+        if !later {
+            draw_with_style(letters.style());
+        }
         self.request_full_repaint();
-        let notice = match letters {
-            Letters::Rayu if later => {
-                "Khmer will have Rayu's letters when you close your terminal and open it again."
-            }
-            Letters::Rayu => "Khmer now has Rayu's letters.",
-            Letters::Terminal => "Khmer now has the letters of your terminal.",
+        let what = match letters {
+            Letters::Terminal => "the letters of your terminal".to_string(),
+            Letters::Siemreap => "letters like Khmer OS Siemreap".to_string(),
+            _ => format!("the letters of {}", letters.name()),
         };
-        self.set_status_notice(notice);
-        self.push_display_message(DisplayMessage::system(notice.to_string()));
+        let notice = if later {
+            format!("Khmer gets {what} when you close your terminal and open it again.")
+        } else {
+            format!("Khmer now has {what}.")
+        };
+        self.set_status_notice(&notice);
+        self.push_display_message(DisplayMessage::system(notice));
     }
 
     /// On every tick: whether something has to be drawn.
@@ -162,7 +194,7 @@ impl App {
             Some(since) => since,
             None => {
                 let wanted = khmer_text::has_khmer(&self.input)
-                    && !khmer_text::own_letters()
+                    && khmer_text::own_style().is_none()
                     && khmer_font::chosen() != Some(Letters::Terminal);
                 if !wanted {
                     return false;

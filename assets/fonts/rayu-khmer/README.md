@@ -1,6 +1,7 @@
 # Rayu Khmer
 
-The Khmer letters of Rayu's terminal UI. They are those of Kantumruy Pro.
+The Khmer letters of Rayu's terminal UI. The font has three styles, with the letters
+of Kantumruy Pro, Noto Sans Khmer and Siemreap.
 
 Terminals draw text in columns. Khmer letters join, stack and are up to twice as
 wide as a column, and every terminal handles that in its own way: letters overlap,
@@ -10,8 +11,8 @@ icons. The font has only these private characters, so it changes no other text.
 
 ## Use it
 
-Run `/config-font` in Rayu. It installs the font, shows the same line with Rayu's
-letters and with those of the terminal, and saves the one you choose.
+Run `/config-font` in Rayu. It installs the font, shows the same line in each style and
+with the letters of the terminal, and saves the one you choose.
 
 | Terminal | What it needs |
 | --- | --- |
@@ -24,8 +25,8 @@ letters and with those of the terminal, and saves the one you choose.
 Over SSH the font has to be on the computer with the terminal, so run `/config-font`
 once in Rayu there, and then on the other computer.
 
-If Rayu does not recognize that your terminal is set up, `RAYU_KHMER_FONT=rayu`
-forces its letters. `RAYU_KHMER_FONT=terminal` turns them off.
+If Rayu does not recognize that your terminal is set up, `RAYU_KHMER_FONT` forces a
+style: `kantumruy-pro`, `noto-sans-khmer` or `siemreap`. `terminal` turns them off.
 
 Copy Khmer text inside Rayu. A selection made by the terminal itself holds the private
 characters instead.
@@ -45,14 +46,21 @@ order. A number that was released must keep its piece, or Rayu and an installed 
 would disagree. So add new groups only after the last ones, and raise `VERSION` in
 `build/make_font.py`: Rayu replaces installed fonts that are older.
 
-To build the font, download the variable font of Kantumruy Pro from Google Fonts and
-run:
+To add a style, add its font to `STYLES` and a free range to `FIRST` in
+`build/make_font.py`, the same range to `FIRST` in `khmer_pieces.rs`, and a name to
+`Letters` in `khmer_font.rs`. Fonts without a bold get one from the builder.
+
+To build the font, put these files from Google Fonts into one folder, with their
+original names, and run the commands below:
+`KantumruyPro[wght].ttf`, `NotoSansKhmer[wdth,wght].ttf`, `Siemreap.ttf`.
 
 ```sh
 pip install fonttools uharfbuzz skia-pathops
-python build/make_font.py 'KantumruyPro[wght].ttf' .
+python build/make_font.py path/to/that/folder .
 ```
 
 ## License
 
-SIL Open Font License 1.1, like Kantumruy Pro. See `OFL.txt`.
+SIL Open Font License 1.1, like the three fonts. See `OFL.txt`. Siemreap is the release
+of Khmer OS Siemreap under this license, by its designer Danh Hong. Both names are
+reserved for the original font, so this one and its style have other names.

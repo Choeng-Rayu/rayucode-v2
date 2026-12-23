@@ -12,8 +12,9 @@ use std::sync::LazyLock;
 const COENG: char = '\u{17d2}';
 /// Letter ro, which stands in front of the letter it is written below.
 const RO: &str = "រ";
-/// The first piece. Icon fonts use the private characters before it.
-const FIRST: u32 = 0xf4000;
+/// The first piece of each style of the font. Icon fonts use the private characters
+/// before them.
+const FIRST: [u32; 3] = [0xf9400, 0xfb700, 0xfda00];
 
 /// The letters and signs that the font has pieces for, by name.
 static LISTS: LazyLock<HashMap<&str, Vec<&str>>> = LazyLock::new(|| {
@@ -26,7 +27,7 @@ static LISTS: LazyLock<HashMap<&str, Vec<&str>>> = LazyLock::new(|| {
     .filter_map(|line| line.split_once('='))
     .map(|(name, value)| {
         let value = value.trim();
-        let items = if value.contains(' ') {
+        let items = if value.contains(' ') || value == "-" {
             let word = |word| if word == "-" { "" } else { word };
             value.split_whitespace().map(word).collect()
         } else {
@@ -77,14 +78,14 @@ impl Piece<'_> {
     }
 }
 
-/// The first character of each piece, in the order of the font.
+/// The number of each piece, in the order of the font. All styles have the same.
 ///
 /// These are the loops of `add_all` in `assets/fonts/rayu-khmer/build/make_font.py`.
-static FIRST_CHARS: LazyLock<HashMap<Piece<'static>, u32>> = LazyLock::new(|| {
-    let mut chars = HashMap::new();
-    let mut next = FIRST;
+static NUMBERS: LazyLock<HashMap<Piece<'static>, u32>> = LazyLock::new(|| {
+    let mut numbers = HashMap::new();
+    let mut next = 0;
     let mut add = |piece: Piece<'static>| {
-        chars.insert(piece, next);
+        numbers.insert(piece, next);
         next += piece.columns();
     };
     for base in list("bases") {
@@ -98,10 +99,8 @@ static FIRST_CHARS: LazyLock<HashMap<Piece<'static>, u32>> = LazyLock::new(|| {
         }
     }
     for base in list("bases") {
-        for low in list(&format!("below.{base}")) {
-            let loan = list("loans").contains(&format!("{base}{low}").as_str());
-            let loan_signs = if loan { list("shift_signs") } else { &[] };
-            for signs in list("low_signs").iter().chain(loan_signs) {
+        for low in list("below") {
+            for signs in list(&format!("{base}{low}")) {
                 add(Piece::Base(base, low, signs));
             }
         }
@@ -133,14 +132,23 @@ static FIRST_CHARS: LazyLock<HashMap<Piece<'static>, u32>> = LazyLock::new(|| {
     for ch in list("alone") {
         add(Piece::Alone(ch));
     }
-    chars
+    numbers
 });
 
-/// Add the characters of `piece` to `out`. `None` if the font does not have it.
-fn push(out: &mut String, piece: Piece<'_>) -> Option<()> {
-    let first = *FIRST_CHARS.get(&piece)?;
-    out.extend((first..first + piece.columns()).filter_map(char::from_u32));
-    Some(())
+/// The characters printed so far, in one style of the font.
+struct Printed {
+    style: usize,
+    text: String,
+}
+
+impl Printed {
+    /// Add the characters of `piece`. `None` if the font does not have it.
+    fn push(&mut self, piece: Piece<'_>) -> Option<()> {
+        let first = FIRST.get(self.style)? + NUMBERS.get(&piece)?;
+        let chars = (first..first + piece.columns()).filter_map(char::from_u32);
+        self.text.extend(chars);
+        Some(())
+    }
 }
 
 /// The letters of a syllable, sorted by where they are drawn.
@@ -233,12 +241,12 @@ impl Group {
 
     /// Add the pieces to `out`. `full_letter_next` is for a letter that belongs
     /// below this one but has no small form.
-    fn print(&self, out: &mut String, full_letter_next: bool) -> Option<()> {
+    fn print(&self, out: &mut Printed, full_letter_next: bool) -> Option<()> {
         let base = self.base.as_str();
         if self.ro {
-            push(out, Piece::Ro(self.front, !self.below.is_empty()))?;
+            out.push(Piece::Ro(self.front, !self.below.is_empty()))?;
         } else if !self.front.is_empty() {
-            push(out, Piece::Front(self.front))?;
+            out.push(Piece::Front(self.front))?;
         }
         let signs: String = self.signs.iter().collect();
         let (low, beside): (Vec<&str>, Vec<&str>) = self
@@ -248,31 +256,30 @@ impl Group {
             .partition(|letter| list("below").contains(letter));
         let mut under = low.as_slice();
         if let [first, .., last] | [first @ last] = beside.as_slice() {
-            push(out, Piece::Base(base, first, ""))?;
+            out.push(Piece::Base(base, first, ""))?;
             for letter in &beside[..beside.len() - 1] {
-                push(out, Piece::Beside(letter, ""))?;
+                out.push(Piece::Beside(letter, ""))?;
             }
-            push(out, Piece::Beside(last, &signs))?;
+            out.push(Piece::Beside(last, &signs))?;
         } else if let Some((first, others)) = low.split_first()
-            && push(out, Piece::Base(base, first, &signs)).is_some()
+            && out.push(Piece::Base(base, first, &signs)).is_some()
         {
             under = others;
         } else if !full_letter_next
-            || push(out, Piece::Base(base, "", &format!("{signs}{COENG}"))).is_none()
+            || out
+                .push(Piece::Base(base, "", &format!("{signs}{COENG}")))
+                .is_none()
         {
-            push(out, Piece::Base(base, "", &signs))?;
+            out.push(Piece::Base(base, "", &signs))?;
         }
         for letter in under {
-            push(out, Piece::Under(letter))?;
+            out.push(Piece::Under(letter))?;
         }
         if !self.tail.is_empty() {
-            push(
-                out,
-                Piece::Tail(self.tail, self.ro || !self.below.is_empty()),
-            )?;
+            out.push(Piece::Tail(self.tail, self.ro || !self.below.is_empty()))?;
         }
         for ch in &self.last {
-            push(out, Piece::Alone(ch.encode_utf8(&mut [0; 4])))?;
+            out.push(Piece::Alone(ch.encode_utf8(&mut [0; 4])))?;
         }
         Some(())
     }
@@ -291,13 +298,16 @@ fn full_letter_below(text: &str) -> Option<usize> {
     })
 }
 
-/// `syllable` as pieces, one character for each column. `None` if the font cannot
-/// show all of it.
-pub(super) fn pieces(syllable: &str) -> Option<String> {
-    let mut out = String::new();
+/// `syllable` as pieces of the font in one of its styles, one character for each
+/// column. `None` if the font cannot show all of it.
+pub(super) fn pieces(syllable: &str, style: usize) -> Option<String> {
+    let mut out = Printed {
+        style,
+        text: String::new(),
+    };
     if list("alone").contains(&syllable) {
-        push(&mut out, Piece::Alone(syllable))?;
-        return Some(out);
+        out.push(Piece::Alone(syllable))?;
+        return Some(out.text);
     }
     let mut rest = syllable;
     while let Some(at) = full_letter_below(rest) {
@@ -305,20 +315,32 @@ pub(super) fn pieces(syllable: &str) -> Option<String> {
         rest = &rest[at + COENG.len_utf8()..];
     }
     Group::read(rest)?.print(&mut out, false)?;
-    Some(out)
+    Some(out.text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Letters from every part of the lists, with their numbers in released fonts.
+    const RELEASED: [(&str, &[u32]); 8] = [
+        ("ក", &[0xf9400]),
+        ("កា", &[0xf9408]),
+        ("ឥ", &[0xfa238]),
+        ("ខ្ម", &[0xfa3de]),
+        ("ហ្វ៊ី", &[0xfafb4]),
+        ("ក្យ", &[0xfb012, 0xfb2f2]),
+        ("ឆ្អឹ", &[0xfa5aa]),
+        ("៛", &[0xfb44c]),
+    ];
+
     /// How the pieces of `text` were made, for reading.
     fn parts(text: &str) -> Vec<Piece<'static>> {
-        let printed = pieces(text).unwrap_or_else(|| panic!("no pieces for {text}"));
+        let printed = pieces(text, 0).unwrap_or_else(|| panic!("no pieces for {text}"));
         let mut out: Vec<Piece<'static>> = Vec::new();
         for ch in printed.chars() {
-            let start = |(_, first): &(&Piece<'static>, &u32)| **first == ch as u32;
-            if let Some((piece, _)) = FIRST_CHARS.iter().find(start) {
+            let start = |(_, number): &(&Piece<'static>, &u32)| FIRST[0] + **number == ch as u32;
+            if let Some((piece, _)) = NUMBERS.iter().find(start) {
                 out.push(*piece);
             }
         }
@@ -326,28 +348,42 @@ mod tests {
     }
 
     #[test]
-    fn the_font_has_exactly_these_pieces() {
-        let count: u32 = FIRST_CHARS.keys().map(|piece| piece.columns()).sum();
+    fn the_font_has_exactly_these_pieces_in_every_style() {
+        let count: u32 = NUMBERS.keys().map(|piece| piece.columns()).sum();
         let regular = include_bytes!("../../../../assets/fonts/rayu-khmer/RayuKhmer-Regular.ttf");
         let bold = include_bytes!("../../../../assets/fonts/rayu-khmer/RayuKhmer-Bold.ttf");
         for font in [regular.as_slice(), bold.as_slice()] {
-            // The character map of the font: from the first to the last piece.
-            let mut range = FIRST.to_be_bytes().to_vec();
-            range.extend((FIRST + count - 1).to_be_bytes());
-            assert!(
-                font.windows(range.len()).any(|bytes| bytes == range),
-                "build the font again after changing pieces.txt"
-            );
+            for first in FIRST {
+                // The character map of the font: from the first to the last piece.
+                let mut range = first.to_be_bytes().to_vec();
+                range.extend((first + count - 1).to_be_bytes());
+                assert!(
+                    font.windows(range.len()).any(|bytes| bytes == range),
+                    "build the font again after changing pieces.txt"
+                );
+            }
         }
     }
 
     #[test]
     fn released_numbers_keep_their_pieces() {
         // Installed fonts and Rayu must agree, also across versions.
-        for (text, expected) in [("ក", vec![0xf4000]), ("កា", vec![0xf4008])] {
-            let chars: Vec<u32> = pieces(text).unwrap().chars().map(|ch| ch as u32).collect();
+        for (text, expected) in RELEASED {
+            let chars: Vec<u32> = pieces(text, 0).unwrap().chars().map(u32::from).collect();
             assert_eq!(chars, expected, "{text}");
         }
+    }
+
+    #[test]
+    fn styles_differ_only_in_their_range() {
+        let first = pieces("ស្ត្រី", 0).unwrap();
+        for (style, start) in FIRST.into_iter().enumerate() {
+            let other = pieces("ស្ត្រី", style).unwrap();
+            for (a, b) in first.chars().zip(other.chars()) {
+                assert_eq!(a as u32 - FIRST[0], b as u32 - start);
+            }
+        }
+        assert_eq!(pieces("ក", FIRST.len()), None);
     }
 
     #[test]
@@ -382,7 +418,7 @@ mod tests {
             ("ក្រុ", "កុ្រ"),
             ("ប់", "ប់់"),
         ] {
-            assert_eq!(pieces(one), pieces(other), "{one}");
+            assert_eq!(pieces(one, 0), pieces(other, 0), "{one}");
         }
     }
 
@@ -404,9 +440,13 @@ mod tests {
 
     #[test]
     fn unfinished_and_broken_text_is_safe() {
-        assert_eq!(pieces("ស្"), pieces("ស"), "the next letter is not typed yet");
+        assert_eq!(
+            pieces("ស្", 0),
+            pieces("ស", 0),
+            "the next letter is not typed yet"
+        );
         for text in ["", "្", "ា", "្ត", "a", "ក្a", "នែើ", "ក្រ្រ"] {
-            assert_eq!(pieces(text), None, "{text}");
+            assert_eq!(pieces(text, 0), None, "{text}");
         }
     }
 }

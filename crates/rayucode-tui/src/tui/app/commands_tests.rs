@@ -349,15 +349,15 @@ mod colors {
     }
 
     #[test]
-    fn font_picker_shows_both_letters_and_saves_the_chosen_ones() {
-        use crate::tui::khmer_text::{has_khmer, own_letters};
+    fn font_picker_shows_all_letters_and_saves_the_chosen_ones() {
+        use crate::tui::khmer_text::{has_khmer, own_style};
         use crossterm::event::{KeyCode, KeyModifiers};
 
         with_clean_config(|| {
             let mut app = create_test_app();
             crate::config::Config::set_display_khmer_font("terminal").unwrap();
             let screen = |app: &crate::tui::app::App, width: u16| {
-                let backend = ratatui::backend::TestBackend::new(width, 24);
+                let backend = ratatui::backend::TestBackend::new(width, 28);
                 let mut terminal = ratatui::Terminal::new(backend).unwrap();
                 terminal
                     .draw(|frame| crate::tui::ui::draw(frame, app))
@@ -367,48 +367,55 @@ mod colors {
                 rows.map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
                     .collect::<Vec<_>>()
             };
-            let has_pieces =
-                |row: &str| row.contains(|ch| ('\u{f4000}'..'\u{fffff}').contains(&ch));
+            let pieces = |row: &str| -> String {
+                let piece = |ch: &char| ('\u{f9400}'..'\u{fffff}').contains(ch);
+                row.chars().filter(piece).collect()
+            };
             app.set_input_for_test("keep this");
 
             assert!(dispatch_local_command(&mut app, "/config-font"));
+            let fonts = ["Kantumruy Pro", "Noto Sans Khmer", "Like Khmer OS Siemreap"];
             for width in [100, 40] {
                 let rows = screen(&app, width);
-                let row_of = |text: &str| rows.iter().position(|row| row.contains(text)).unwrap();
-                let (rayu, own) = (row_of("Rayu's letters"), row_of("Your terminal's letters"));
-                let below = usize::from(width == 40);
-                assert!(has_pieces(&rows[rayu + below]), "{width}: {rows:#?}");
-                assert!(has_khmer(&rows[own + below]), "{width}: {rows:#?}");
+                let sample = |name: &str| {
+                    let row = rows.iter().position(|row| row.contains(name)).unwrap();
+                    &rows[row + usize::from(width == 40)]
+                };
+                let samples = fonts.map(|font| pieces(sample(font)));
+                assert!(samples.iter().all(|text| text.chars().count() == 18));
+                assert!(samples[0] != samples[1] && samples[1] != samples[2]);
+                assert!(has_khmer(sample("Your terminal's letters")), "{rows:#?}");
+                let selected = rows.iter().find(|row| row.contains('❯')).unwrap();
                 assert!(
-                    rows[own].contains("❯ Your terminal's letters"),
-                    "the saved choice"
+                    selected.contains("Your terminal's letters"),
+                    "the saved one"
                 );
             }
 
-            // Cancelling changes nothing.
-            app.handle_key(KeyCode::Up, KeyModifiers::NONE).unwrap();
+            // The screen follows the selection; cancelling changes nothing.
+            let saved = || crate::config::Config::load().display.khmer_font;
+            for style in [Some(2), Some(1), Some(0), None, Some(2)] {
+                app.handle_key(KeyCode::Up, KeyModifiers::NONE).unwrap();
+                assert_eq!(own_style(), style);
+            }
             app.handle_key(KeyCode::Esc, KeyModifiers::NONE).unwrap();
             assert!(app.khmer_font.picker().is_none());
-            assert!(!own_letters());
-            let saved = || crate::config::Config::load().display.khmer_font;
-            assert_eq!(saved(), "terminal");
+            assert_eq!((own_style(), saved().as_str()), (None, "terminal"));
 
-            for (key, letters, own) in [
-                (KeyCode::Up, "rayu", true),
-                (KeyCode::Down, "terminal", false),
+            for (key, id, style) in [
+                (KeyCode::Down, "kantumruy-pro", Some(0)),
+                (KeyCode::Down, "noto-sans-khmer", Some(1)),
+                (KeyCode::Up, "kantumruy-pro", Some(0)),
+                (KeyCode::Up, "terminal", None),
             ] {
                 assert!(dispatch_local_command(&mut app, "/config-font"));
                 app.handle_key(key, KeyModifiers::NONE).unwrap();
                 app.handle_key(KeyCode::Enter, KeyModifiers::NONE).unwrap();
                 assert!(app.khmer_font.picker().is_none());
-                assert_eq!(saved(), letters);
-                assert_eq!(own_letters(), own);
+                assert_eq!((own_style(), saved().as_str()), (style, id));
                 assert!(last_message(&app).starts_with("Khmer now has"));
                 let rows = screen(&app, 100).concat();
-                assert!(
-                    !has_pieces(&rows) && !has_khmer(&rows),
-                    "the samples are gone"
-                );
+                assert!(pieces(&rows).is_empty() && !has_khmer(&rows), "no samples");
             }
             assert_eq!(app.input(), "keep this");
         });

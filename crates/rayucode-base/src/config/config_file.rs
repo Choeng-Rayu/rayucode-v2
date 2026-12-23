@@ -37,7 +37,10 @@ impl Config {
 
     /// Persist the letters that Khmer text is drawn with.
     pub fn set_display_khmer_font(letters: &str) -> anyhow::Result<()> {
-        if !matches!(letters, "rayu" | "terminal") {
+        if !matches!(
+            letters,
+            "kantumruy-pro" | "noto-sans-khmer" | "siemreap" | "terminal"
+        ) {
             anyhow::bail!("Unsupported Khmer letters '{letters}'.");
         }
         let mut config = Self::load_for_update()?;
@@ -1130,9 +1133,9 @@ reasoning_effort = "max"
 
         Config::set_display_theme("light").unwrap();
         assert_eq!(Config::load_strict().unwrap().display.khmer_font, "");
-        Config::set_display_khmer_font("rayu").unwrap();
+        Config::set_display_khmer_font("siemreap").unwrap();
         let parsed = Config::load_strict().unwrap();
-        assert_eq!(parsed.display.khmer_font, "rayu");
+        assert_eq!(parsed.display.khmer_font, "siemreap");
         assert_eq!(parsed.display.theme, "light");
         assert!(Config::set_display_khmer_font("comic").is_err());
     }

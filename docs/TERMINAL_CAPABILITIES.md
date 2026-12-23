@@ -125,12 +125,14 @@ tmux is the most common source of rendering issues in TUI apps because it interp
 
 Terminals draw joined Khmer letters in different ways, mostly badly: letters
 overlap, or the rest of the row moves. `/config-font` installs a small font with
-ready-made letter groups, cut into pieces of one column, and shows a line with these
-and one with the letters of the terminal to choose from. Rayu prints the pieces as
-private characters from U+F4000, behind those of Nerd Fonts, so columns, highlights
+ready-made letter groups, cut into pieces of one column. To choose from, it shows the
+same line in the three styles of the font (Kantumruy Pro, Noto Sans Khmer, and one like
+Khmer OS Siemreap) and with the letters of the terminal. Rayu prints the pieces as
+private characters from U+F9400, behind those of Nerd Fonts, so columns, highlights
 and the cursor stay exact in every terminal that can show icon fonts.
 
-The choice is saved as `display.khmer_font = "rayu"` or `"terminal"`. See
+The choice is saved as `display.khmer_font`: `"kantumruy-pro"`, `"noto-sans-khmer"`,
+`"siemreap"` or `"terminal"`. See
 [Rayu Khmer](../assets/fonts/rayu-khmer/README.md) for what each terminal needs.
 
 ### Adaptive terminal theme

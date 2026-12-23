@@ -32,7 +32,8 @@ impl<'a> SettingPicker<'a> {
             Self::Theme(_) => rayucode_tui_style::ALL_THEME_PRESETS.len() as u16 + 1,
             Self::KhmerFont { note, .. } => {
                 let rows_each = 1 + u16::from(width < SAMPLE_ON_ROW_WIDTH);
-                1 + 2 * rows_each + note_lines(note, width).len() as u16
+                let choices = crate::tui::khmer_font::Letters::ALL.len() as u16;
+                1 + choices * rows_each + note_lines(note, width).len() as u16
             }
         }
     }
@@ -60,14 +61,9 @@ fn note_lines(note: &str, width: u16) -> Vec<Line<'static>> {
 }
 
 fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, selected: usize, note: &str) {
-    use crate::tui::app::commands_font::CHOICES;
     use crate::tui::khmer_font::Letters;
     use crate::tui::khmer_text::draw_sample;
 
-    let name = |letters: Letters| match letters {
-        Letters::Rayu => "Rayu's letters",
-        Letters::Terminal => "Your terminal's letters",
-    };
     let selected_style = Style::default().fg(accent_color()).bold();
     let dim = Style::default().fg(dim_color());
     let put = |frame: &mut Frame, row: u16, text: String, style: Style| {
@@ -80,13 +76,13 @@ fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, selected: usize, note: 
         put(
             frame,
             0,
-            format!("Khmer › {}", name(CHOICES[selected])),
+            format!("Khmer › {}", Letters::ALL[selected].name()),
             selected_style,
         );
         return;
     }
     let hint = if area.width >= 62 {
-        "Khmer · Which line looks right? · ↑↓ · Enter save · Esc cancel"
+        "Khmer · Which line looks best? · ↑↓ · Enter save · Esc cancel"
     } else {
         "Khmer · ↑↓ · Enter save · Esc"
     };
@@ -94,23 +90,23 @@ fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, selected: usize, note: 
 
     let on_one_row = area.width >= SAMPLE_ON_ROW_WIDTH;
     let rows_each = if on_one_row { 1 } else { 2 };
-    let visible = usize::from((area.height - 1) / rows_each).clamp(1, CHOICES.len());
+    let visible = usize::from((area.height - 1) / rows_each).clamp(1, Letters::ALL.len());
     let start = selected.saturating_sub(visible - 1);
     let mut row = 1;
-    for (index, letters) in CHOICES.iter().enumerate().skip(start).take(visible) {
+    let choices = Letters::ALL.iter().enumerate();
+    for (index, letters) in choices.skip(start).take(visible) {
         let (marker, style) = if index == selected {
             ("❯", selected_style)
         } else {
             (" ", dim)
         };
-        put(frame, row, format!("{marker} {}", name(*letters)), style);
+        put(frame, row, format!("{marker} {}", letters.name()), style);
         let (x, y) = if on_one_row {
             (area.x + 2 + LETTERS_NAME_WIDTH + 2, area.y + row)
         } else {
             (area.x + 2, area.y + row + 1)
         };
         if y < area.bottom() {
-            let own = *letters == Letters::Rayu;
             let width = area.right().saturating_sub(x);
             draw_sample(
                 frame.buffer_mut(),
@@ -118,7 +114,7 @@ fn draw_khmer_font_picker(frame: &mut Frame, area: Rect, selected: usize, note: 
                 width,
                 KHMER_SAMPLE,
                 Style::default(),
-                own,
+                letters.style(),
             );
         }
         row += rows_each;
@@ -139,7 +135,7 @@ mod setting_picker_tests {
                             boxes, run /config-font once in Rayu on your own computer.";
         for width in [30, 60, 100, 200] {
             let picker = SettingPicker::KhmerFont {
-                selected: 1,
+                selected: 3,
                 note: NOTE,
             };
             let area = Rect::new(0, 0, width, picker.rows(width));

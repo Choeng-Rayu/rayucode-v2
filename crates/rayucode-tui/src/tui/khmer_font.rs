@@ -1,8 +1,8 @@
 //! The font with Rayu's own Khmer letters: installing it, and telling the
 //! terminal to use it. `/config-font` is the front end.
 //!
-//! The font has only private characters, so it changes no other text on the
-//! computer. Most terminals look for missing letters in every installed font.
+//! The font has the letters of several Khmer fonts, its styles. It has only private
+//! characters, so it changes no other text on the computer. Most terminals look for missing letters in every installed font.
 //! Others only use the fonts that their settings name; there the font is added
 //! behind the user's own one.
 use std::io::{self, Write};
@@ -34,44 +34,78 @@ const FILES: [(&str, &[u8]); 2] = [
 /// Which letters to draw Khmer with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Letters {
-    /// Rayu's own, from its font.
-    Rayu,
+    // Rayu's own, made from these fonts. The order is that of the styles in the font.
+    KantumruyPro,
+    NotoSansKhmer,
+    Siemreap,
     /// Those of the terminal.
     Terminal,
 }
 
 impl Letters {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::KantumruyPro,
+        Self::NotoSansKhmer,
+        Self::Siemreap,
+        Self::Terminal,
+    ];
+
+    /// In the config.
     pub(crate) fn id(self) -> &'static str {
         match self {
-            Self::Rayu => "rayu",
+            Self::KantumruyPro => "kantumruy-pro",
+            Self::NotoSansKhmer => "noto-sans-khmer",
+            Self::Siemreap => "siemreap",
             Self::Terminal => "terminal",
         }
     }
 
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
-        [Self::Rayu, Self::Terminal]
-            .into_iter()
-            .find(|letters| letters.id().eq_ignore_ascii_case(name.trim()))
+    /// For the user. The licence of Siemreap keeps its name for the original font.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::KantumruyPro => "Kantumruy Pro",
+            Self::NotoSansKhmer => "Noto Sans Khmer",
+            Self::Siemreap => "Like Khmer OS Siemreap",
+            Self::Terminal => "Your terminal's letters",
+        }
+    }
+
+    /// The style in Rayu's font.
+    pub(crate) fn style(self) -> Option<usize> {
+        match self {
+            Self::KantumruyPro => Some(0),
+            Self::NotoSansKhmer => Some(1),
+            Self::Siemreap => Some(2),
+            Self::Terminal => None,
+        }
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        let id = id.trim();
+        if id.eq_ignore_ascii_case("rayu") {
+            return Some(Self::KantumruyPro);
+        }
+        let named = |letters: &Self| letters.id().eq_ignore_ascii_case(id);
+        Self::ALL.into_iter().find(named)
     }
 }
 
 /// What the user chose with `/config-font`, if anything yet.
 pub(crate) fn chosen() -> Option<Letters> {
-    Letters::from_name(&crate::config::config().display.khmer_font)
+    Letters::from_id(&crate::config::config().display.khmer_font)
 }
 
-/// Whether to start with Rayu's own letters: chosen, and this terminal has them.
+/// The style to start with, if the user chose one of Rayu's and this terminal has it.
 ///
-/// `RAYU_KHMER_FONT=rayu` or `terminal` decides it, whatever the terminal says.
+/// `RAYU_KHMER_FONT` with the name of a style, or `terminal`, decides it, whatever the
+/// terminal says.
 #[cfg_attr(test, allow(dead_code))] // every test decides for itself
-pub(crate) fn start_with_rayu_letters() -> bool {
-    let forced = env("RAYU_KHMER_FONT").and_then(|name| Letters::from_name(&name));
-    if forced.or_else(chosen) != Some(Letters::Rayu) {
-        return false;
-    }
+pub(crate) fn style_at_start() -> Option<usize> {
+    let forced = env("RAYU_KHMER_FONT").and_then(|id| Letters::from_id(&id));
+    let style = forced.or_else(chosen)?.style()?;
     let source = Source::of_this_terminal();
     if matches!(source, Source::Elsewhere) {
-        return true;
+        return Some(style);
     }
     // On a new computer with the same config the font is not there yet.
     let installed = match font_dir().map(|dir| install(&dir)) {
@@ -84,7 +118,7 @@ pub(crate) fn start_with_rayu_letters() -> bool {
         Source::Settings(settings) => settings.name_the_font(),
         _ => true,
     };
-    forced.is_some() || installed && ready
+    (forced.is_some() || installed && ready).then_some(style)
 }
 
 fn env(name: &str) -> Option<String> {
@@ -394,10 +428,14 @@ fn install(dir: &Path) -> io::Result<Vec<PathBuf>> {
         {
             continue;
         }
+        if old.is_some() {
+            // The system would keep some facts about the old file, or lock it.
+            announce(std::slice::from_ref(&path), false);
+        }
         match write_file(&path, data) {
             Ok(()) => written.push(path),
             // Every piece keeps its number, so an older font works too.
-            Err(_) if old.is_some() => {}
+            Err(_) if old.is_some() => announce(&[path], true),
             Err(error) => return Err(error),
         }
     }
@@ -668,10 +706,12 @@ mod tests {
 
     #[test]
     fn letters_have_names() {
-        for letters in [Letters::Rayu, Letters::Terminal] {
-            assert_eq!(Letters::from_name(letters.id()), Some(letters));
+        for (index, letters) in Letters::ALL.into_iter().enumerate() {
+            assert_eq!(Letters::from_id(letters.id()), Some(letters));
+            let last = letters == Letters::Terminal;
+            assert_eq!(letters.style(), (!last).then_some(index), "as in the font");
         }
-        assert_eq!(Letters::from_name(" RAYU "), Some(Letters::Rayu));
-        assert_eq!(Letters::from_name(""), None);
+        assert_eq!(Letters::from_id(" RAYU "), Some(Letters::KantumruyPro));
+        assert_eq!(Letters::from_id(""), None);
     }
 }

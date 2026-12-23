@@ -2,13 +2,13 @@
 //!
 //! There are two ways to draw it, and `/config-font` chooses:
 //! - with Rayu's own letters, which are one column wide each and need the font
-//!   Rayu Khmer (see [`khmer_pieces`]), or
+//!   Rayu Khmer (see [`khmer_pieces`]). It has several styles. Or
 //! - with the letters of the terminal. It gives most of them one column, but many
 //!   are drawn wider than that, so the letters pile up. Here each syllable gets as
 //!   many columns as it needs, and stays in one cell so the terminal joins its
 //!   parts.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use super::khmer_pieces;
@@ -28,37 +28,42 @@ const COENG: char = '\u{17d2}';
 /// its exact column.
 const FILLER: &str = "\u{a0}";
 
-/// Decided when the first Khmer letter is drawn, so that it costs nothing before.
+/// The style of Rayu's own letters, counted from 1, or 0 for the letters of the
+/// terminal. Decided when the first Khmer letter is drawn, so that it costs nothing
+/// before.
 #[cfg(not(test))]
-static OWN_LETTERS: LazyLock<AtomicBool> =
-    LazyLock::new(|| AtomicBool::new(super::khmer_font::start_with_rayu_letters()));
+static OWN_STYLE: LazyLock<AtomicUsize> = LazyLock::new(|| {
+    AtomicUsize::new(super::khmer_font::style_at_start().map_or(0, |style| style + 1))
+});
 #[cfg(test)]
 thread_local! {
-    static OWN_LETTERS: AtomicBool = const { AtomicBool::new(false) };
+    static OWN_STYLE: AtomicUsize = const { AtomicUsize::new(0) };
 }
 
-fn with_own_letters_flag<T>(run: impl FnOnce(&AtomicBool) -> T) -> T {
+fn with_own_style<T>(run: impl FnOnce(&AtomicUsize) -> T) -> T {
     #[cfg(not(test))]
-    return run(&OWN_LETTERS);
+    return run(&OWN_STYLE);
     #[cfg(test)]
-    return OWN_LETTERS.with(run);
+    return OWN_STYLE.with(run);
 }
 
-/// Whether Khmer is drawn with Rayu's own letters.
-pub(crate) fn own_letters() -> bool {
-    with_own_letters_flag(|flag| flag.load(Ordering::Relaxed))
+/// The style of Rayu's own letters if Khmer is drawn with them.
+pub(crate) fn own_style() -> Option<usize> {
+    with_own_style(|style| style.load(Ordering::Relaxed)).checked_sub(1)
 }
 
 /// Choose the letters. Text that is already laid out has to be laid out again.
-pub(crate) fn set_own_letters(own: bool) {
-    with_own_letters_flag(|flag| flag.store(own, Ordering::Relaxed));
+pub(crate) fn set_own_style(new: Option<usize>) {
+    let new = new.map_or(0, |style| style + 1);
+    with_own_style(|style| style.store(new, Ordering::Relaxed));
 }
 
 /// `syllable` in Rayu's own letters, if they are in use and have it.
 fn own_pieces(syllable: &str) -> Option<String> {
-    (is_khmer(syllable) && own_letters())
-        .then(|| khmer_pieces::pieces(syllable))
-        .flatten()
+    if !is_khmer(syllable) {
+        return None;
+    }
+    khmer_pieces::pieces(syllable, own_style()?)
 }
 
 fn is_consonant(ch: char) -> bool {
@@ -327,29 +332,31 @@ pub(crate) fn finish_frame(buf: &mut Buffer, area: Rect) {
     let area = area.intersection(buf.area);
     for y in area.rows().map(|row| row.y) {
         let khmer = |x| is_khmer(buf[(x, y)].symbol());
-        if Some(y) != plain_row && (area.left()..area.right()).any(khmer) && own_letters() {
-            draw_plain_khmer(buf, area, y);
+        if Some(y) != plain_row
+            && (area.left()..area.right()).any(khmer)
+            && let Some(style) = own_style()
+        {
+            draw_plain_khmer(buf, area, y, style);
         }
     }
 }
 
-/// Draw `text` with one of the two kinds of letters, whichever is in use.
+/// Draw `text` with Rayu's own letters in `own` style, or with those of the
+/// terminal, whichever are in use.
 pub(crate) fn draw_sample(
     buf: &mut Buffer,
     at: (u16, u16),
     width: u16,
     text: &str,
     style: Style,
-    own: bool,
+    own: Option<usize>,
 ) {
-    if !own && own_letters() {
+    if own.is_none() && own_style().is_some() {
         PLAIN_ROW.set(Some(at.1));
     }
     let letters = |syllable: &str| {
-        let pieces = (own && is_khmer(syllable))
-            .then(|| khmer_pieces::pieces(syllable))
-            .flatten();
-        match pieces {
+        let own = own.filter(|_| is_khmer(syllable));
+        match own.and_then(|own| khmer_pieces::pieces(syllable, own)) {
             Some(pieces) => pieces.chars().map(String::from).collect(),
             None => {
                 let mut cells = terminal_cell_texts(syllable, terminal_slides());
@@ -418,7 +425,7 @@ const GAP: usize = 2;
 /// Panels that do not pack their text give each letter a column, which is not the
 /// room its pieces need. So every text is laid out again from where it starts, and
 /// the gap after it takes up the difference: what follows stays in place.
-fn draw_plain_khmer(buf: &mut Buffer, area: Rect, y: u16) {
+fn draw_plain_khmer(buf: &mut Buffer, area: Rect, y: u16, style: usize) {
     let mut x = area.left();
     while x < area.right() {
         let symbol = buf[(x, y)].symbol();
@@ -441,7 +448,7 @@ fn draw_plain_khmer(buf: &mut Buffer, area: Rect, y: u16) {
             .into_iter()
             .map(|(text, cell)| {
                 if is_khmer(&text) {
-                    let pieces = khmer_pieces::pieces(&text)?;
+                    let pieces = khmer_pieces::pieces(&text, style)?;
                     return Some((pieces.chars().map(String::from).collect(), cell));
                 }
                 let mut columns = vec![text];
@@ -684,14 +691,14 @@ mod tests {
 
     impl OwnLetters {
         fn on() -> Self {
-            set_own_letters(true);
+            set_own_style(Some(0));
             Self
         }
     }
 
     impl Drop for OwnLetters {
         fn drop(&mut self) {
-            set_own_letters(false);
+            set_own_style(None);
         }
     }
 
@@ -701,7 +708,8 @@ mod tests {
     }
 
     fn pieces(text: &str) -> String {
-        let shown = |syllable: &String| khmer_pieces::pieces(syllable).unwrap_or(syllable.clone());
+        let shown =
+            |syllable: &String| khmer_pieces::pieces(syllable, 0).unwrap_or(syllable.clone());
         syllables(text).iter().map(shown).collect()
     }
 
@@ -799,10 +807,10 @@ mod tests {
     fn samples_show_both_kinds_of_letters_at_once() {
         const TEXT: &str = "ខ្មែរ";
         let area = Rect::new(0, 0, 20, 2);
-        for own in [false, true] {
-            set_own_letters(own);
+        for own in [None, Some(0), Some(1)] {
+            set_own_style(own);
             let mut buf = Buffer::empty(area);
-            for (y, own) in [(0, true), (1, false)] {
+            for (y, own) in [(0, Some(0)), (1, None)] {
                 draw_sample(&mut buf, (2, y), 18, TEXT, Style::default(), own);
             }
             finish_frame(&mut buf, area);
@@ -812,9 +820,9 @@ mod tests {
             let mut buf = Buffer::empty(area);
             buf.set_string(0, 1, TEXT, Style::default());
             finish_frame(&mut buf, area);
-            assert_eq!(has_khmer(&row(&buf, 1)), !own);
+            assert_eq!(has_khmer(&row(&buf, 1)), own.is_none());
         }
-        set_own_letters(false);
+        set_own_style(None);
     }
 
     #[test]

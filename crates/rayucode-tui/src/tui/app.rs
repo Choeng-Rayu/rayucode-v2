@@ -68,7 +68,7 @@ mod cloud_environment;
 mod commands_colors;
 mod commands_desktop;
 mod commands_dispatch;
-pub(in crate::tui) mod commands_font;
+mod commands_font;
 mod commands_improve;
 mod commands_overnight;
 mod commands_plan;
