@@ -42,6 +42,15 @@ irm https://raw.githubusercontent.com/Choeng-Rayu/rayucode-v2/main/scripts/insta
 
 Prebuilt binaries and `SHA256SUMS` for Linux, macOS, and Windows are published on [GitHub Releases](https://github.com/Choeng-Rayu/rayucode-v2/releases/latest).
 
+### Windows and Smart App Control
+
+Some Windows 11 computers have Smart App Control on, which blocks programs without a
+trusted signature. `rayu.exe` is not signed yet. The installer notices this and asks what
+to do: use the new Rayu in WSL, install the older Node.js version, or install nothing.
+Please do not turn Smart App Control off for Rayu.
+
+See the [Code signing policy](CODE_SIGNING_POLICY.md) for how releases will be signed.
+
 ## Product Family & Documentation
 
 - **CLI, TUI & Shared Rust Engine** (`rayu` binary, `rayu serve`, `rayu api-bridge`, `rayu acp`, TypeScript SDK & shared packages): this repository (`Choeng-Rayu/rayucode-v2`).

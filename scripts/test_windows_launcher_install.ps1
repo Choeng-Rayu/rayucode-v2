@@ -360,7 +360,7 @@ try {
         Assert-Equal 'Store' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'SAC Enforcement with unsigned release and Store product should choose Store'
 
         $script:mockStoreAvailable = $false
-        Assert-Equal 'Node' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'SAC Enforcement with unsigned release and no Store product should automatically fall back to Node'
+        Assert-Equal 'Blocked' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $false) 'SAC Enforcement with unsigned release and no Store product should ask, and never pick Node by itself'
 
         Assert-Equal 'Release' (Resolve-RayuInstallChannel -RequestedChannel 'Auto' -ReleaseTag 'v3.0.112' -HasLocalArtifact $true) 'Explicit local artifact should stay on Release path'
         $script:BuildFromSource = $true
@@ -401,6 +401,8 @@ try {
         Assert-True ($guidanceMsg -match 'Smart App Control \(Enforcement mode\)') "SAC Enforcement guidance should report Enforcement mode (got: $guidanceMsg)"
         Assert-True ($guidanceMsg -match '-Channel Node') "SAC guidance should recommend -Channel Node (got: $guidanceMsg)"
         Assert-True ($guidanceMsg -match 'install-rayu-legacy\.ps1') "SAC guidance should include the direct Node installer URL (got: $guidanceMsg)"
+        Assert-True ($guidanceMsg -match 'wsl --install') "SAC guidance should offer the new Rayu in WSL (got: $guidanceMsg)"
+        Assert-True ($guidanceMsg.IndexOf('wsl --install') -lt $guidanceMsg.IndexOf('-Channel Node')) 'SAC guidance should name the new Rayu before the old one'
         Assert-True ($guidanceMsg -match 'NOT recommended') "SAC guidance should warn against disabling Smart App Control (got: $guidanceMsg)"
         Assert-True ($guidanceMsg -notmatch 'SignPath-signed') "SAC guidance must not falsely claim RayuCode Desktop ships SignPath-signed (got: $guidanceMsg)"
         Assert-True ($guidanceMsg -notmatch 'install-desktop\.ps1') "SAC guidance must not point SAC users to the unsigned Desktop installer (got: $guidanceMsg)"
@@ -537,6 +539,17 @@ $script:capturedNodeArgs = @{
             TargetDir = $TargetDir
         }
     }
+    $script:mockCanAsk = $true
+    $script:mockWsl = 'Ubuntu'
+    $script:mockReplies = @()
+    $script:wslInstalls = @()
+    function Test-RayuCanAsk { return $script:mockCanAsk }
+    function Get-RayuWslDistribution { return $script:mockWsl }
+    function Install-RayuInWsl([string]$Distribution) { $script:wslInstalls += $Distribution }
+    function Read-Host([string]$Prompt) {
+        $reply, $script:mockReplies = $script:mockReplies
+        return $reply
+    }
     $savedChannel = $script:Channel
     $savedVersion = $script:Version
     $savedArtifactExe = $script:ArtifactExePath
@@ -556,14 +569,38 @@ $script:capturedNodeArgs = @{
         Assert-Equal '2.6.4' $script:nodeChannelCalls[0].NodeVersion 'Explicit -Channel Node should forward user -Version'
         Assert-Equal '' $script:nodeChannelCalls[0].TargetDir 'Default InstallDir should let Node channel install into its standard ~/.rayu/bin'
 
-        # Auto under SAC Enforcement + unsigned release diverts to Node without passing v3 version
+        # Auto under SAC Enforcement + unsigned release asks. Only a clear choice gets Node
         $script:Channel = 'Auto'
         $script:Version = ''
+        $script:mockReplies = @('2')
         Invoke-RayuInstall
         Assert-Equal 1 $script:latestLookupCalls 'Auto mode should resolve latest release tag to check signing status'
-        Assert-Equal 2 $script:nodeChannelCalls.Count 'Auto mode under SAC Enforcement + unsigned release should invoke Install-RayuFromNodeChannel'
-        Assert-Equal '' $script:nodeChannelCalls[1].NodeVersion 'Auto SAC fallback must not pass the Rust v3 tag to the Node installer'
-        Assert-True ($script:nodeChannelCalls[1].Reason -match 'Smart App Control \(Enforcement mode\)') 'Auto SAC fallback should explain why it diverted to Node'
+        Assert-Equal 2 $script:nodeChannelCalls.Count 'Choosing the old version should invoke Install-RayuFromNodeChannel'
+        Assert-Equal '' $script:nodeChannelCalls[1].NodeVersion 'The Rust v3 tag must not be passed to the Node installer'
+        Assert-True ($script:nodeChannelCalls[1].Reason -match 'Smart App Control \(Enforcement mode\)') 'The reason should name Smart App Control'
+
+        # Enter takes the new Rayu in WSL
+        $script:Version = ''
+        $script:mockReplies = @('')
+        Invoke-RayuInstall
+        Assert-Equal 'Ubuntu' ($script:wslInstalls -join ',') 'Enter should install the new Rayu in WSL when there is one'
+
+        # Without WSL, Enter, a wrong answer or nobody to ask installs nothing
+        $script:mockWsl = ''
+        foreach ($case in @(
+            @{ Ask = $true; Replies = @('') },
+            @{ Ask = $true; Replies = @('x', '0', '9') },
+            @{ Ask = $false; Replies = @() }
+        )) {
+            $script:mockCanAsk = $case.Ask
+            $script:mockReplies = $case.Replies
+            $script:Version = ''
+            $stopped = ''
+            try { Invoke-RayuInstall } catch { $stopped = [string]$_ }
+            Assert-True ($stopped -match 'Nothing was installed') "Without a clear choice nothing should be installed (got: $stopped)"
+        }
+        Assert-Equal 2 $script:nodeChannelCalls.Count 'Node must never be installed without the choice of the user'
+        Assert-Equal 1 $script:wslInstalls.Count 'WSL must not be used without the choice of the user'
     } finally {
         $script:Channel = $savedChannel
         $script:Version = $savedVersion
@@ -575,6 +612,9 @@ $script:capturedNodeArgs = @{
         Remove-Item Function:\Test-RayuReleaseBinarySigned -ErrorAction SilentlyContinue
         Remove-Item Function:\Test-RayuMicrosoftStoreAvailable -ErrorAction SilentlyContinue
         Remove-Item Function:\Install-RayuFromNodeChannel -ErrorAction SilentlyContinue
+        foreach ($mock in @('Test-RayuCanAsk', 'Get-RayuWslDistribution', 'Install-RayuInWsl', 'Read-Host')) {
+            Remove-Item "Function:\$mock" -ErrorAction SilentlyContinue
+        }
         . $installScript
     }
 
@@ -621,6 +661,10 @@ $script:capturedNodeArgs = @{
         }
     }
 
+    function Test-RayuCanAsk { return $true }
+    function Get-RayuWslDistribution { return '' }
+    function Read-Host([string]$Prompt) { return '1' }
+
     $savedChannelRt = $script:Channel
     $savedVersionRt = $script:Version
     $savedArtifactExeRt = $script:ArtifactExePath
@@ -632,10 +676,10 @@ $script:capturedNodeArgs = @{
         $script:ArtifactTgzPath = ''
         $script:Version = ''
 
-        # Auto mode: unexpected 4551 at staged validation falls back to Node cleanly
+        # Auto mode: unexpected 4551 at staged validation asks what to do
         $script:Channel = 'Auto'
         Invoke-RayuInstall
-        Assert-Equal 1 $script:runtimeNodeFallbackCalls.Count 'Auto mode should fall back to Node when staged validation hits error 4551'
+        Assert-Equal 1 $script:runtimeNodeFallbackCalls.Count 'Auto mode should offer Node when staged validation hits error 4551'
         Assert-Equal '' $script:runtimeNodeFallbackCalls[0].NodeVersion 'Runtime 4551 fallback must not pass the Rust v3 version to npm'
 
         # Explicit -Channel Release: must NOT silently switch to Node; should throw accurate guidance
@@ -662,6 +706,9 @@ $script:capturedNodeArgs = @{
         Remove-Item Function:\Invoke-WebRequest -ErrorAction SilentlyContinue
         Remove-Item Function:\Invoke-RayuVersionProbe -ErrorAction SilentlyContinue
         Remove-Item Function:\Install-RayuFromNodeChannel -ErrorAction SilentlyContinue
+        foreach ($mock in @('Test-RayuCanAsk', 'Get-RayuWslDistribution', 'Read-Host')) {
+            Remove-Item "Function:\$mock" -ErrorAction SilentlyContinue
+        }
         . $installScript
     }
 
@@ -714,11 +761,14 @@ $script:capturedNodeArgs = @{
         . $installScript
     }
 
-    # 4. Under SAC Enforcement, Auto mode still falls back to Node even if GitHub release lookup fails
+    # 4. Under SAC Enforcement, Auto mode still offers Node even if GitHub release lookup fails
     $script:githubOutageNodeCalls = @()
     function Get-RayuSmartAppControlState { return 'Enforcement' }
     function Test-RayuMicrosoftStoreAvailable { return $false }
     function Get-LatestRayuReleaseTag { throw 'simulated GitHub outage' }
+    function Test-RayuCanAsk { return $true }
+    function Get-RayuWslDistribution { return '' }
+    function Read-Host([string]$Prompt) { return '1' }
     function Install-RayuFromNodeChannel {
         param([string]$Reason = '', [string]$NodeVersion = '', [string]$TargetDir = '')
         $script:githubOutageNodeCalls += [pscustomobject]@{
@@ -763,6 +813,9 @@ $script:capturedNodeArgs = @{
         Remove-Item Function:\Test-RayuMicrosoftStoreAvailable -ErrorAction SilentlyContinue
         Remove-Item Function:\Get-LatestRayuReleaseTag -ErrorAction SilentlyContinue
         Remove-Item Function:\Install-RayuFromNodeChannel -ErrorAction SilentlyContinue
+        foreach ($mock in @('Test-RayuCanAsk', 'Get-RayuWslDistribution', 'Read-Host')) {
+            Remove-Item "Function:\$mock" -ErrorAction SilentlyContinue
+        }
         . $installScript
     }
 

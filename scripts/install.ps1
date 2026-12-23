@@ -45,8 +45,9 @@
 .PARAMETER Channel
     Force an install channel: Auto (default), Release (GitHub .exe), Store
     (Microsoft-signed package via winget msstore), or Node (JavaScript CLI
-    running on the Microsoft-trusted signed Node.js runtime). Auto picks a
-    channel that Windows Smart App Control will allow on this device.
+    running on the Microsoft-trusted signed Node.js runtime, an older version
+    of Rayu). When Windows Smart App Control blocks the release on this device,
+    Auto uses the Store, or asks what to do. It never picks Node by itself.
 #>
 param(
     [Alias('Dir')]
@@ -1020,21 +1021,127 @@ function Write-RayuSmartAppControlBlockedGuidance {
     $lines.Add("Smart App Control has no per-app allowlist and blocks unsigned .exe binaries (including self-signed builds, locally built binaries, and the currently unsigned RayuCode Desktop installer). Turning it off is NOT recommended: it removes OS-wide protection and is difficult to re-enable.")
     $lines.Add("")
     $lines.Add("What works today under Smart App Control:")
-    $n = 1
-    $lines.Add("  $n. Install the Node-based RayuCode CLI (runs on the Microsoft-trusted signed Node.js runtime):")
-    $lines.Add("       & ([scriptblock]::Create((irm https://rayucode.com/install.ps1))) -Channel Node")
-    $lines.Add("     Or directly:")
-    $lines.Add("       irm $LegacyInstallerUrl | iex")
+    $n = 0
     if ($productId) {
         $n++
         $lines.Add("  $n. Install the Microsoft-signed CLI from the Microsoft Store:")
         $lines.Add("       winget install --id $productId --source msstore")
     }
+    $n++
+    $lines.Add("  $n. Use the new Rayu in WSL (Linux inside Windows):")
+    $lines.Add("       wsl --install        (once, then restart Windows)")
+    $lines.Add("     Then open 'wsl' and run:")
+    $lines.Add("       curl -fsSL https://rayucode.com/install | bash")
+    $n++
+    $lines.Add("  $n. Install the OLDER Node-based RayuCode CLI. It lacks many features of the new one:")
+    $lines.Add("       & ([scriptblock]::Create((irm https://rayucode.com/install.ps1))) -Channel Node")
+    $lines.Add("     Or directly:")
+    $lines.Add("       irm $LegacyInstallerUrl | iex")
     $lines.Add("")
-    $lines.Add("Tip: running with the default -Channel Auto automatically falls back to the Node-based CLI when Smart App Control is enforced.")
+    $lines.Add("Nothing was installed.")
     Write-Host ""
     Write-Err ($lines -join "`n")
 }
+
+function Test-RayuCanAsk {
+    if ($Quiet -or $env:CI) { return $false }
+    if (-not [Environment]::UserInteractive -or $Host.Name -eq 'ServerRemoteHost') { return $false }
+    try { return -not [Console]::IsInputRedirected } catch { return $true }
+}
+
+function Get-RayuWslDistribution {
+    # Linux programs run in WSL's own kernel. wsl.exe itself is signed by Microsoft.
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return '' }
+    $savedLastExitCode = Get-RayuSavedLastExitCode
+    try {
+        $names = & wsl.exe --list --quiet 2>$null
+        if ($LASTEXITCODE -ne 0) { return '' }
+        foreach ($name in $names) {
+            # wsl.exe writes UTF-16, which arrives with a NUL after every letter.
+            $clean = ([string]$name -replace "`0", '').Trim()
+            if ($clean -and $clean -notmatch '^(docker-desktop|rancher-desktop|podman-machine)') { return $clean }
+        }
+    } catch {} finally {
+        $global:LASTEXITCODE = $savedLastExitCode
+    }
+    return ''
+}
+
+function Read-RayuBlockedChoice {
+    param(
+        [string]$Reason,
+        [string]$WslDistribution
+    )
+
+    $choices = @()
+    if ($WslDistribution) {
+        $choices += [pscustomobject]@{ Value = 'Wsl'; Text = "Install the new Rayu in WSL ($WslDistribution)" }
+    }
+    $choices += [pscustomobject]@{ Value = 'Node'; Text = 'Install the OLDER Node.js version of Rayu. It lacks many new features' }
+    $choices += [pscustomobject]@{ Value = 'Stop'; Text = 'Install nothing, and show me the ways to fix this' }
+    # Without WSL, Enter must not install the old version.
+    $default = if ($WslDistribution) { 1 } else { $choices.Count }
+
+    Write-Host ''
+    Write-Host 'Windows does not let the new Rayu run on this computer.' -ForegroundColor Yellow
+    Write-Host $Reason
+    Write-Host 'This is because Rayu has no signature that Windows trusts yet.'
+    Write-Host ''
+    for ($i = 0; $i -lt $choices.Count; $i++) {
+        Write-Host "  $($i + 1)  $($choices[$i].Text)"
+    }
+    for ($try = 0; $try -lt 3; $try++) {
+        $reply = ([string](Read-Host "Number, or Enter for $default")).Trim()
+        if (-not $reply) { return $choices[$default - 1].Value }
+        $number = 0
+        if ([int]::TryParse($reply, [ref]$number) -and $number -ge 1 -and $number -le $choices.Count) {
+            return $choices[$number - 1].Value
+        }
+    }
+    return 'Stop'
+}
+
+function Install-RayuInWsl([string]$Distribution) {
+    Write-Info "Installing the new Rayu in WSL ($Distribution)..."
+    $savedLastExitCode = Get-RayuSavedLastExitCode
+    try {
+        & wsl.exe --distribution $Distribution --exec bash -c 'curl -fsSL https://rayucode.com/install | bash' | Out-Host
+        $version = & wsl.exe --distribution $Distribution --exec bash -c '~/.local/bin/rayu --version' 2>$null | Select-Object -First 1
+        if ($LASTEXITCODE -ne 0 -or -not $version) {
+            Write-Err "Rayu did not start in WSL. Open 'wsl' and run: curl -fsSL https://rayucode.com/install | bash"
+        }
+    } finally {
+        $global:LASTEXITCODE = $savedLastExitCode
+    }
+    Write-Host ''
+    Write-Ok "$version is installed in WSL."
+    Write-Info 'Start it like this, in the folder of your project:'
+    Write-Info "  wsl -d $Distribution"
+    Write-Info '  rayu'
+}
+
+function Install-RayuWhenBlocked {
+    # Windows blocks the release. The old Node version is only for people who choose it.
+    param(
+        [string]$Reason,
+        [string]$ReleaseTag,
+        [string]$TargetDir = ''
+    )
+
+    $choice = 'Stop'
+    if (Test-RayuCanAsk) {
+        $distribution = Get-RayuWslDistribution
+        $choice = Read-RayuBlockedChoice -Reason $Reason -WslDistribution $distribution
+    }
+    if ($choice -eq 'Wsl') {
+        Install-RayuInWsl -Distribution $distribution
+    } elseif ($choice -eq 'Node') {
+        Install-RayuFromNodeChannel -Reason $Reason -TargetDir $TargetDir
+    } else {
+        Write-RayuSmartAppControlBlockedGuidance -BinaryPath 'rayu.exe' -ReleaseTag $ReleaseTag
+    }
+}
+
 function Test-RayuApplicationControlException($Exception, [string]$ExtraText = "") {
     $walkEx = $Exception
     while ($walkEx) {
@@ -1604,7 +1711,7 @@ function Resolve-RayuInstallChannel {
         Write-Info "using the Microsoft-signed Microsoft Store package instead."
         return 'Store'
     }
-    return 'Node'
+    return 'Blocked'
 }
 function Invoke-RayuInstall {
 if ($Uninstall) {
@@ -1677,7 +1784,7 @@ if (-not $Version) {
             try {
                 $Version = Get-LatestRayuReleaseTag
             } catch {
-                Write-Warn "Could not look up the latest native release while Smart App Control is enforced; continuing with a Smart App Control-compatible channel."
+                Write-Warn "Could not look up the latest native release while Smart App Control is enforced; continuing without it."
                 $Version = ""
             }
         } else {
@@ -1691,10 +1798,10 @@ if ($ResolvedChannel -eq 'Store') {
     Install-RayuFromMicrosoftStore
     return
 }
-if ($ResolvedChannel -eq 'Node') {
+if ($ResolvedChannel -eq 'Blocked') {
     $sacState = Get-RayuSmartAppControlState
     $releaseLabel = if ($Version) { "RayuCode $Version" } else { "the native RayuCode release" }
-    Install-RayuFromNodeChannel -Reason "Windows Smart App Control ($sacState mode) blocks unsigned .exe binaries, and $releaseLabel is not Authenticode-signed yet." -TargetDir $customNodeInstallDir
+    Install-RayuWhenBlocked -Reason "Windows Smart App Control ($sacState mode) blocks unsigned .exe binaries, and $releaseLabel is not Authenticode-signed yet." -ReleaseTag $Version -TargetDir $customNodeInstallDir
     return
 }
 
@@ -1735,7 +1842,7 @@ foreach ($d in @($InstallDir, $StableDir, $VersionDir)) {
 $TempDir = Join-Path $env:TEMP "rayu-install-$(Get-Random)"
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 
-$fallbackToNodeAfterBlock = $false
+$blockedAfterDownload = $false
 try {
 $DownloadMode = ""
 $DownloadPath = Join-Path $TempDir "rayu.download"
@@ -1856,12 +1963,12 @@ try {
         -not $ResolvedArtifactExePath -and
         -not $ResolvedArtifactTgzPath -and
         -not $BuildFromSource) {
-        $fallbackToNodeAfterBlock = $true
+        $blockedAfterDownload = $true
     } else {
         throw
     }
 }
-if (-not $fallbackToNodeAfterBlock) {
+if (-not $blockedAfterDownload) {
 Unblock-File -LiteralPath $DestBin -ErrorAction SilentlyContinue
 
 $StableBin = Join-Path $StableDir "rayu.exe"
@@ -1901,8 +2008,8 @@ Install-RayuLauncher -SourcePath $StableBin -LauncherPath $AliasLauncherPath | O
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-if ($fallbackToNodeAfterBlock) {
-    Install-RayuFromNodeChannel -Reason "Windows Application Control blocked the unsigned $Version binary (error 4551 / 0x800711C7)." -TargetDir $customNodeInstallDir
+if ($blockedAfterDownload) {
+    Install-RayuWhenBlocked -Reason "Windows Application Control blocked the unsigned $Version binary (error 4551 / 0x800711C7)." -ReleaseTag $Version -TargetDir $customNodeInstallDir
     return
 }
 
