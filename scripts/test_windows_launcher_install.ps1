@@ -21,6 +21,15 @@ function Assert-Equal($Expected, $Actual, [string]$Message) {
     }
 }
 
+# PowerShell passes $null to .NET as '', which newer .NET keeps as an empty variable.
+function Set-TestEnvironment([string]$Name, $Value) {
+    if ($null -eq $Value) {
+        Remove-Item "Env:$Name" -ErrorAction SilentlyContinue
+    } else {
+        Set-Item "Env:$Name" $Value
+    }
+}
+
 function Assert-PathCount([string]$PathValue, [string]$Entry, [int]$ExpectedCount, [string]$Message) {
     $entryKey = ConvertTo-RayuPathKey $Entry
     $count = 0
@@ -449,7 +458,7 @@ $script:capturedNodeArgs = @{
         return [pscustomobject]@{ Content = [System.Text.Encoding]::UTF8.GetBytes($mockLegacyScript) }
     }
     $savedRayuInstallerUrl = [Environment]::GetEnvironmentVariable('RAYU_INSTALLER_URL', 'Process')
-    [Environment]::SetEnvironmentVariable('RAYU_INSTALLER_URL', $null, 'Process')
+    Set-TestEnvironment 'RAYU_INSTALLER_URL' $null
     $savedNoModifyPath = $script:NoModifyPath
     $savedQuiet = $script:Quiet
     try {
@@ -467,7 +476,7 @@ $script:capturedNodeArgs = @{
     } finally {
         $script:NoModifyPath = $savedNoModifyPath
         $script:Quiet = $savedQuiet
-        [Environment]::SetEnvironmentVariable('RAYU_INSTALLER_URL', $savedRayuInstallerUrl, 'Process')
+        Set-TestEnvironment 'RAYU_INSTALLER_URL' $savedRayuInstallerUrl
         Remove-Item Function:\Invoke-WebRequest -ErrorAction SilentlyContinue
     }
 
@@ -657,7 +666,7 @@ $script:capturedNodeArgs = @{
     $savedArtifactExeRt = $script:ArtifactExePath
     $savedArtifactTgzRt = $script:ArtifactTgzPath
     $savedSkipValidationRt = [Environment]::GetEnvironmentVariable('RAYU_INSTALL_SKIP_BINARY_VALIDATION', 'Process')
-    [Environment]::SetEnvironmentVariable('RAYU_INSTALL_SKIP_BINARY_VALIDATION', $null, 'Process')
+    Set-TestEnvironment 'RAYU_INSTALL_SKIP_BINARY_VALIDATION' $null
     try {
         $script:ArtifactExePath = ''
         $script:ArtifactTgzPath = ''
@@ -677,7 +686,7 @@ $script:capturedNodeArgs = @{
         $script:Version = $savedVersionRt
         $script:ArtifactExePath = $savedArtifactExeRt
         $script:ArtifactTgzPath = $savedArtifactTgzRt
-        [Environment]::SetEnvironmentVariable('RAYU_INSTALL_SKIP_BINARY_VALIDATION', $savedSkipValidationRt, 'Process')
+        Set-TestEnvironment 'RAYU_INSTALL_SKIP_BINARY_VALIDATION' $savedSkipValidationRt
         Remove-Item Function:\Get-RayuSmartAppControlState -ErrorAction SilentlyContinue
         Remove-Item Function:\Get-LatestRayuReleaseTag -ErrorAction SilentlyContinue
         Remove-Item Function:\Get-RayuReleaseDownloadBases -ErrorAction SilentlyContinue
@@ -725,14 +734,14 @@ $script:capturedNodeArgs = @{
     }
     try {
         $script:InstallDir = $customNodeDir
-        [Environment]::SetEnvironmentVariable('RAYU_INSTALL_DIR', $customNodeDir, 'Process')
+        Set-TestEnvironment 'RAYU_INSTALL_DIR' $customNodeDir
         Repair-RayuNodeShadowing -TargetDir ''
         Assert-Equal $false (Test-Path -LiteralPath (Join-Path $defaultV3Dir 'rayu.exe')) 'Shadow cleanup should still remove SAC-blocked default LOCALAPPDATA\rayu\bin\rayu.exe when using a custom InstallDir/RAYU_INSTALL_DIR'
         Assert-Equal $false (Test-Path -LiteralPath (Join-Path $customNodeDir 'rayucode.exe')) 'Shadow cleanup should remove SAC-blocked same-dir rayucode.exe'
         Assert-Equal $true (Test-Path -LiteralPath (Join-Path $customNodeDir 'rayu.cmd')) 'Shadow cleanup must keep rayu.cmd intact'
     } finally {
         $script:InstallDir = $savedInstallDirAudit
-        [Environment]::SetEnvironmentVariable('RAYU_INSTALL_DIR', $savedRayuInstallDirEnv, 'Process')
+        Set-TestEnvironment 'RAYU_INSTALL_DIR' $savedRayuInstallDirEnv
         Remove-Item Function:\Invoke-RayuVersionProbe -ErrorAction SilentlyContinue
         . $installScript
     }
