@@ -161,7 +161,12 @@ fn summarize_background_command(description: Option<&str>, command: &str) -> Str
         .map(str::trim)
         .filter(|description| !description.is_empty())
     {
-        return truncate_str(description, 28).to_string();
+        // Narrow panels shorten it further.
+        const MAX: usize = 48;
+        if description.len() <= MAX {
+            return description.to_string();
+        }
+        return format!("{}…", truncate_str(description, MAX).trim_end());
     }
 
     let trimmed = command.trim();
