@@ -1031,7 +1031,7 @@ function Write-RayuSmartAppControlBlockedGuidance {
             $lines.Add("       winget install --id $productId --source msstore")
         }
         $n++
-        $lines.Add("  $n. Or turn Smart App Control off, and run this installer again:")
+        $lines.Add("  $n. Turn Smart App Control off, and run this installer again:")
         $lines.Add("       $SmartAppControlPath")
         $lines.Add("     This turns the protection off for all apps, so it is your decision.")
         $lines.Add("     Run Windows Update first: older Windows 11 versions cannot turn it on again without a reset.")
