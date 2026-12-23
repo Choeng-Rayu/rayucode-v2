@@ -540,18 +540,15 @@ $script:capturedNodeArgs = @{
         }
     }
     $script:mockCanAsk = $true
-    $script:mockReplies = @()
     $script:settingsOpened = 0
-    $script:offAfterReplies = 0
+    $script:waits = 0
+    $script:offAfterWaits = 0
     function Test-RayuCanAsk { return $script:mockCanAsk }
     function Open-RayuSmartAppControlSettings { $script:settingsOpened += 1 }
-    function Read-Host([string]$Prompt) {
-        if ($script:mockReplies.Count -eq 0) { throw "unexpected question: $Prompt" }
-        $reply = $script:mockReplies[0]
-        $script:mockReplies = @($script:mockReplies | Select-Object -Skip 1)
-        $script:offAfterReplies -= 1
-        if ($script:offAfterReplies -eq 0) { $script:mockSacNow = 'Off' }
-        return $reply
+    function Read-Host([string]$Prompt) { throw "unexpected question: $Prompt" }
+    function Start-Sleep([int]$Seconds) {
+        $script:waits += 1
+        if ($script:waits -eq $script:offAfterWaits) { $script:mockSacNow = 'Off' }
     }
     # The native install starts by looking up the download addresses
     function Get-RayuReleaseDownloadBases([string]$ReleaseTag) { throw "native install of $ReleaseTag" }
@@ -577,24 +574,22 @@ $script:capturedNodeArgs = @{
         # Auto under SAC Enforcement: once the user has turned it off, the normal Rayu is installed
         $script:Channel = 'Auto'
         foreach ($case in @(
-            @{ Name = 'off at the first try'; Ask = $true; Replies = @('', ''); OffAfter = 2; Opened = 1; Expect = 'native install of v3\.0\.112' },
-            @{ Name = 'off at the third try'; Ask = $true; Replies = @('', '', '', ''); OffAfter = 4; Opened = 1; Expect = 'native install of v3\.0\.112' },
-            @{ Name = 'never off'; Ask = $true; Replies = @('', '', '', ''); OffAfter = 0; Opened = 1; Expect = 'Nothing was installed' },
-            @{ Name = 'no at once'; Ask = $true; Replies = @('n'); OffAfter = 0; Opened = 0; Expect = 'Nothing was installed' },
-            @{ Name = 'no after the settings'; Ask = $true; Replies = @('', 'n'); OffAfter = 0; Opened = 1; Expect = 'Nothing was installed' },
-            @{ Name = 'nobody to ask'; Ask = $false; Replies = @(); OffAfter = 0; Opened = 0; Expect = 'Nothing was installed' }
+            @{ Name = 'off at once'; Ask = $true; OffAfter = 1; Opened = 1; Waits = 1; Expect = 'native install of v3\.0\.112' },
+            @{ Name = 'off after a while'; Ask = $true; OffAfter = 40; Opened = 1; Waits = 40; Expect = 'native install of v3\.0\.112' },
+            @{ Name = 'never off'; Ask = $true; OffAfter = 0; Opened = 1; Waits = 300; Expect = 'Nothing was installed' },
+            @{ Name = 'nobody there'; Ask = $false; OffAfter = 0; Opened = 0; Waits = 0; Expect = 'Nothing was installed' }
         )) {
             $script:mockSacNow = 'Enforcement'
             $script:mockCanAsk = $case.Ask
-            $script:mockReplies = $case.Replies
-            $script:offAfterReplies = $case.OffAfter
+            $script:offAfterWaits = $case.OffAfter
+            $script:waits = 0
             $script:settingsOpened = 0
             $script:Version = ''
             $result = ''
             try { Invoke-RayuInstall } catch { $result = [string]$_ }
             Assert-True ($result -match $case.Expect) "$($case.Name): expected '$($case.Expect)' (got: $result)"
             Assert-Equal $case.Opened $script:settingsOpened "$($case.Name): Windows Security opened"
-            Assert-Equal 0 $script:mockReplies.Count "$($case.Name): every question should be asked"
+            Assert-Equal $case.Waits $script:waits "$($case.Name): number of checks"
         }
         Assert-Equal 1 $script:nodeChannelCalls.Count 'The old Node version must only be installed with -Channel Node'
     } finally {
@@ -608,7 +603,7 @@ $script:capturedNodeArgs = @{
         Remove-Item Function:\Test-RayuReleaseBinarySigned -ErrorAction SilentlyContinue
         Remove-Item Function:\Test-RayuMicrosoftStoreAvailable -ErrorAction SilentlyContinue
         Remove-Item Function:\Install-RayuFromNodeChannel -ErrorAction SilentlyContinue
-        foreach ($mock in @('Test-RayuCanAsk', 'Open-RayuSmartAppControlSettings', 'Read-Host', 'Get-RayuReleaseDownloadBases')) {
+        foreach ($mock in @('Test-RayuCanAsk', 'Open-RayuSmartAppControlSettings', 'Read-Host', 'Start-Sleep', 'Get-RayuReleaseDownloadBases')) {
             Remove-Item "Function:\$mock" -ErrorAction SilentlyContinue
         }
         . $installScript

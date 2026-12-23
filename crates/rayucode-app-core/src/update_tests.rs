@@ -1214,3 +1214,19 @@ fn test_delta_cli_generated_patch_roundtrips_through_rust_decoder() {
         new_payload
     );
 }
+
+#[test]
+fn an_update_that_windows_blocks_is_refused_with_the_steps() {
+    let error = app_control_result(&std::io::Error::from_raw_os_error(4551))
+        .expect_err("Smart App Control must stop the switch to the new version");
+    let text = format!("{error:#}");
+    assert!(text.contains("Smart App Control settings > Off"));
+    assert!(text.contains("keeps working"));
+    assert_eq!(
+        summarize_update_error(&text),
+        "Windows blocked the update: turn off Smart App Control"
+    );
+
+    // Other start problems are not about signatures and never stop an update.
+    assert!(app_control_result(&std::io::Error::from_raw_os_error(2)).is_ok());
+}

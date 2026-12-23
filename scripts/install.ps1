@@ -47,7 +47,7 @@
     (Microsoft-signed package via winget msstore), or Node (JavaScript CLI
     running on the Microsoft-trusted signed Node.js runtime, an older version
     of Rayu). When Windows Smart App Control blocks the release on this device,
-    Auto uses the Store, or asks the user to turn Smart App Control off.
+    Auto uses the Store, or waits until the user has turned Smart App Control off.
     It never picks Node by itself.
 #>
 param(
@@ -1035,6 +1035,7 @@ function Write-RayuSmartAppControlBlockedGuidance {
         $lines.Add("       $SmartAppControlPath")
         $lines.Add("     This turns the protection off for all apps, so it is your decision.")
         $lines.Add("     Run Windows Update first: older Windows 11 versions cannot turn it on again without a reset.")
+        $lines.Add("     If it is off already, restart Windows first.")
     } else {
         $lines.Add("If you have just turned Smart App Control off, restart Windows and run this installer again.")
         $lines.Add("On a computer from work or school, ask the administrator to allow rayu.exe.")
@@ -1057,32 +1058,25 @@ function Open-RayuSmartAppControlSettings {
 
 function Wait-RayuSmartAppControlOff {
     # Only the user turns it off. Returns $true when Windows says that it is off.
-    param([string]$ReleaseLabel)
+    param([int]$TimeoutSeconds = 600)
 
     if (-not (Test-RayuCanAsk)) { return $false }
 
     Write-Host ''
-    Write-Host 'Windows Smart App Control blocks Rayu on this computer.' -ForegroundColor Yellow
-    Write-Host "$ReleaseLabel has no signature that Windows trusts yet."
-    Write-Host ''
-    Write-Host 'To install Rayu, turn Smart App Control off:'
+    Write-Host 'Windows Smart App Control blocks Rayu, because Rayu is not signed yet.' -ForegroundColor Yellow
+    Write-Host 'Turn it off to install Rayu:'
     Write-Host "  $SmartAppControlPath"
+    Write-Host 'It then stops protecting all apps, and older Windows 11 versions cannot turn it on again.'
     Write-Host ''
-    Write-Host 'This turns the protection off for all apps, not only for Rayu.'
-    Write-Host 'Older Windows 11 versions cannot turn it on again without a reset. Windows tells you if so.'
-    Write-Host ''
-    $reply = ([string](Read-Host 'Press Enter to open Windows Security, or type N to stop')).Trim()
-    if ($reply) { return $false }
+    Write-Host 'Waiting until it is off. Press Ctrl+C to stop...'
     Open-RayuSmartAppControlSettings
 
-    for ($try = 0; $try -lt 3; $try++) {
-        $reply = ([string](Read-Host 'When it is off, press Enter to install Rayu, or type N to stop')).Trim()
-        if ($reply) { return $false }
+    for ($waited = 0; $waited -lt $TimeoutSeconds; $waited += 2) {
+        Start-Sleep -Seconds 2
         if (-not (Test-RayuSmartAppControlActive)) {
-            Write-Ok 'Smart App Control is off.'
+            Write-Ok 'Smart App Control is off. Installing Rayu.'
             return $true
         }
-        Write-Warn 'Smart App Control is still on. If you turned it off, restart Windows and run this installer again.'
     }
     return $false
 }
@@ -1742,8 +1736,7 @@ if ($ResolvedChannel -eq 'Store') {
     return
 }
 if ($ResolvedChannel -eq 'Blocked') {
-    $releaseLabel = if ($Version) { "RayuCode $Version" } else { "RayuCode" }
-    if (-not (Wait-RayuSmartAppControlOff -ReleaseLabel $releaseLabel)) {
+    if (-not (Wait-RayuSmartAppControlOff)) {
         Write-RayuSmartAppControlBlockedGuidance -BinaryPath 'rayu.exe' -ReleaseTag $Version
     }
     if (-not $Version) { $Version = Get-LatestRayuReleaseTag }

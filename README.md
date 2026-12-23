@@ -45,10 +45,12 @@ Prebuilt binaries and `SHA256SUMS` for Linux, macOS, and Windows are published o
 ### Windows and Smart App Control
 
 Some Windows 11 computers have Smart App Control on, which blocks programs without a
-trusted signature. `rayu.exe` is not signed yet. The installer notices this, shows where
-to turn Smart App Control off, and then goes on. It never turns it off by itself, because
-that removes the protection for all apps. On older Windows 11 versions it cannot be turned
-on again without a reset.
+trusted signature. `rayu.exe` is not signed yet, so Smart App Control must be off to use it.
+The installer opens Windows Security, waits until you have turned it off, and then goes on.
+`rayu update` keeps your current version if Windows blocks the new one.
+
+Turning it off stops this protection for all apps. Older Windows 11 versions cannot turn it
+on again without a reset. Rayu never turns it off by itself.
 
 See the [Code signing policy](CODE_SIGNING_POLICY.md) for how releases will be signed.
 

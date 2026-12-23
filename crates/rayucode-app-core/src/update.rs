@@ -1094,6 +1094,53 @@ fn write_shared_store_verification_metadata(
     }
 }
 
+/// Windows refuses to start a program without a trusted signature while Smart
+/// App Control is on. Switching to such a version would leave no working rayu.
+#[cfg(windows)]
+fn ensure_windows_allows(binary: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    match Command::new(binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(mut child) => {
+            // It started, which is all that matters here.
+            let _ = child.kill();
+            let _ = child.wait();
+            Ok(())
+        }
+        Err(error) => app_control_result(&error),
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_windows_allows(_binary: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// The first sentence is what the one-line update notices show.
+#[cfg(any(windows, test))]
+fn app_control_result(error: &std::io::Error) -> Result<()> {
+    const ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION: i32 = 4551;
+    if error.raw_os_error() != Some(ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Windows blocked the update: turn off Smart App Control. \
+         This version of rayu keeps working.\n\
+         Windows Security > App & browser control > Smart App Control settings > Off\n\
+         Windows then stops protecting all apps, and older Windows 11 versions cannot turn it on again.\n\
+         After that, run: rayu update"
+    )
+}
+
 fn finalize_installed_release(
     release: &GitHubRelease,
     version: &str,
@@ -1103,6 +1150,7 @@ fn finalize_installed_release(
     started: Instant,
     record_duration: bool,
 ) -> Result<()> {
+    ensure_windows_allows(versioned_path)?;
     write_shared_store_verification_metadata(version, versioned_path, asset_name);
     if let Err(error) = build::advance_shared_server_if_tracking_stable(version) {
         crate::logging::warn(&format!(
