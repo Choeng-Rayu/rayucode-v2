@@ -183,11 +183,13 @@ pub fn init_terminal() -> std::io::Result<ratatui::DefaultTerminal> {
 
 /// Whether the terminal draws joined letters (Khmer) in fewer columns than it
 /// counts, so the rest of the row slides left. Measured in Apple Terminal. Inside
-/// `screen` the variable is inherited but another program lays out the rows.
+/// `screen`, tmux and khmer-font the variable is inherited but another program lays out
+/// the rows.
 pub fn terminal_slides_joined_text() -> bool {
     std::env::var("TERM_PROGRAM").is_ok_and(|name| name == "Apple_Terminal")
         && std::env::var_os("STY").is_none()
         && std::env::var_os("TMUX").is_none()
+        && std::env::var_os("KHMER_FONT_ACTIVE").is_none()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
