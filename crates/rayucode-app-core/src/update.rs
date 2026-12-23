@@ -18,6 +18,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "update_app_control.rs"]
+mod update_app_control;
 #[path = "update_delta.rs"]
 mod update_delta;
 #[path = "update_dev_guard.rs"]
@@ -1103,6 +1105,7 @@ fn finalize_installed_release(
     started: Instant,
     record_duration: bool,
 ) -> Result<()> {
+    update_app_control::ensure_windows_allows(versioned_path)?;
     write_shared_store_verification_metadata(version, versioned_path, asset_name);
     if let Err(error) = build::advance_shared_server_if_tracking_stable(version) {
         crate::logging::warn(&format!(
