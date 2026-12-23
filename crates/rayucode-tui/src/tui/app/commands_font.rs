@@ -6,6 +6,8 @@
 //! be shown, and undoes that unless the user takes them.
 use std::time::{Duration, Instant};
 
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
 use super::{App, DisplayMessage, KeyCode, KeyModifiers};
 use crate::tui::FontPickerView;
 use crate::tui::khmer_font::{self, Letters, SetUp, Showing};
@@ -39,6 +41,8 @@ impl KhmerFont {
         let set_up = picker.before.as_ref().map(|(_, set_up)| set_up);
         Some(FontPickerView {
             selected: picker.selected,
+            in_use: khmer_font::chosen()
+                .and_then(|letters| Letters::ALL.iter().position(|other| *other == letters)),
             note: set_up.map_or("", |set_up| &set_up.note),
             instead_of_samples: match set_up.map(|set_up| set_up.showing) {
                 Some(Showing::AfterRestart) => Some("after you open your terminal again"),
@@ -153,14 +157,35 @@ impl App {
         true
     }
 
+    /// A click selects a choice, and a second one saves it, so that the user sees the
+    /// chat with it first. The wheel moves like the arrow keys.
+    pub(super) fn handle_font_picker_mouse(&mut self, mouse: MouseEvent) {
+        let Some(picker) = &self.khmer_font.picker else {
+            return;
+        };
+        let key = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                match crate::tui::ui::font_picker_index_at(mouse.column, mouse.row) {
+                    Some(index) if index == picker.selected => KeyCode::Enter,
+                    Some(index) if index < picker.selected => KeyCode::Up,
+                    Some(_) => KeyCode::Down,
+                    None => return,
+                }
+            }
+            MouseEventKind::ScrollUp if picker.selected > 0 => KeyCode::Up,
+            MouseEventKind::ScrollDown if picker.selected + 1 < Letters::ALL.len() => KeyCode::Down,
+            _ => return,
+        };
+        self.handle_font_picker_key(key, KeyModifiers::NONE);
+    }
+
     /// Draw everything with the chosen letters if the terminal can, and say so.
     fn use_khmer_letters(&mut self, letters: Letters, showing: Showing) {
         draw_with_style(letters.style().filter(|_| showing == Showing::Now));
         self.request_full_repaint();
         let what = match letters {
-            Letters::Terminal => "the letters of your terminal".to_string(),
-            Letters::Siemreap => "letters like Khmer OS Siemreap".to_string(),
-            _ => format!("the letters of {}", letters.name()),
+            Letters::Terminal => "the letters of your terminal",
+            Letters::KhmerOs => "letters like Khmer OS",
         };
         let notice = match showing {
             Showing::Now => format!("Khmer now has {what}."),

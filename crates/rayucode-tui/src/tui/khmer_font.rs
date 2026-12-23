@@ -35,28 +35,19 @@ const FILES: [(&str, &[u8]); 2] = [
 /// Which letters to draw Khmer with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Letters {
-    // Rayu's own, made from these fonts. The order is that of the styles in the font.
-    KantumruyPro,
-    NotoSansKhmer,
-    Siemreap,
+    /// Rayu's own, made from Siemreap, the open release of Khmer OS Siemreap.
+    KhmerOs,
     /// Those of the terminal.
     Terminal,
 }
 
 impl Letters {
-    pub(crate) const ALL: [Self; 4] = [
-        Self::KantumruyPro,
-        Self::NotoSansKhmer,
-        Self::Siemreap,
-        Self::Terminal,
-    ];
+    pub(crate) const ALL: [Self; 2] = [Self::KhmerOs, Self::Terminal];
 
     /// In the config.
     pub(crate) fn id(self) -> &'static str {
         match self {
-            Self::KantumruyPro => "kantumruy-pro",
-            Self::NotoSansKhmer => "noto-sans-khmer",
-            Self::Siemreap => "siemreap",
+            Self::KhmerOs => "siemreap",
             Self::Terminal => "terminal",
         }
     }
@@ -64,30 +55,27 @@ impl Letters {
     /// For the user. The licence of Siemreap keeps its name for the original font.
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::KantumruyPro => "Kantumruy Pro",
-            Self::NotoSansKhmer => "Noto Sans Khmer",
-            Self::Siemreap => "Like Khmer OS Siemreap",
+            Self::KhmerOs => "Like Khmer OS",
             Self::Terminal => "Your terminal's letters",
         }
     }
 
-    /// The style in Rayu's font.
+    /// The style in Rayu's font. It has two more, which looked too much like this one in
+    /// a terminal to be a choice.
     pub(crate) fn style(self) -> Option<usize> {
         match self {
-            Self::KantumruyPro => Some(0),
-            Self::NotoSansKhmer => Some(1),
-            Self::Siemreap => Some(2),
+            Self::KhmerOs => Some(2),
             Self::Terminal => None,
         }
     }
 
     pub(crate) fn from_id(id: &str) -> Option<Self> {
-        let id = id.trim();
-        if id.eq_ignore_ascii_case("rayu") {
-            return Some(Self::KantumruyPro);
+        match id.trim().to_ascii_lowercase().as_str() {
+            // The others were choices in earlier versions.
+            "siemreap" | "rayu" | "kantumruy-pro" | "noto-sans-khmer" => Some(Self::KhmerOs),
+            "terminal" => Some(Self::Terminal),
+            _ => None,
         }
-        let named = |letters: &Self| letters.id().eq_ignore_ascii_case(id);
-        Self::ALL.into_iter().find(named)
     }
 }
 
@@ -1033,30 +1021,26 @@ mod tests {
     #[test]
     fn the_installer_takes_a_number_or_enter() {
         for (typed, expected) in [
-            ("\n", Some(Letters::KantumruyPro)),
-            ("3\n", Some(Letters::Siemreap)),
-            ("x\n9\n4\n", Some(Letters::Terminal)),
-            ("0\n-1\n5\n2\n", None),
+            ("\n", Some(Letters::KhmerOs)),
+            ("1\n", Some(Letters::KhmerOs)),
+            ("x\n9\n2\n", Some(Letters::Terminal)),
+            ("0\n-1\n3\n2\n", None),
             ("", None),
         ] {
             let mut out = Vec::new();
             assert_eq!(ask_for_letters(&mut typed.as_bytes(), &mut out), expected);
-            assert!(
-                String::from_utf8(out)
-                    .unwrap()
-                    .contains("2  Noto Sans Khmer")
-            );
+            assert!(String::from_utf8(out).unwrap().contains("1  Like Khmer OS"));
         }
     }
 
     #[test]
     fn letters_have_names() {
-        for (index, letters) in Letters::ALL.into_iter().enumerate() {
+        for letters in Letters::ALL {
             assert_eq!(Letters::from_id(letters.id()), Some(letters));
-            let last = letters == Letters::Terminal;
-            assert_eq!(letters.style(), (!last).then_some(index), "as in the font");
         }
-        assert_eq!(Letters::from_id(" RAYU "), Some(Letters::KantumruyPro));
+        for old in [" RAYU ", "kantumruy-pro", "noto-sans-khmer"] {
+            assert_eq!(Letters::from_id(old), Some(Letters::KhmerOs));
+        }
         assert_eq!(Letters::from_id(""), None);
     }
 }

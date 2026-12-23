@@ -37,10 +37,7 @@ impl Config {
 
     /// Persist the letters that Khmer text is drawn with.
     pub fn set_display_khmer_font(letters: &str) -> anyhow::Result<()> {
-        if !matches!(
-            letters,
-            "kantumruy-pro" | "noto-sans-khmer" | "siemreap" | "terminal"
-        ) {
+        if !matches!(letters, "siemreap" | "terminal") {
             anyhow::bail!("Unsupported Khmer letters '{letters}'.");
         }
         let mut config = Self::load_for_update()?;
