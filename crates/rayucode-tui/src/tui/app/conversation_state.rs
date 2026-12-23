@@ -683,6 +683,18 @@ impl App {
         }
     }
 
+    pub(super) fn quit_now(&mut self) {
+        self.session.provider_session_id = self.provider_session_id.clone();
+        crate::telemetry::end_session_with_reason(
+            self.provider.name(),
+            &self.provider.model(),
+            crate::telemetry::SessionEndReason::NormalExit,
+        );
+        self.session.mark_closed();
+        let _ = self.session.save();
+        self.should_quit = true;
+    }
+
     /// Handle quit request (Ctrl+C/Ctrl+D). Returns true if should actually quit.
     pub(super) fn handle_quit_request(&mut self) -> bool {
         const QUIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -690,16 +702,12 @@ impl App {
         if let Some(pending_time) = self.quit_pending
             && pending_time.elapsed() < QUIT_TIMEOUT
         {
-            self.session.provider_session_id = self.provider_session_id.clone();
-            crate::telemetry::end_session_with_reason(
-                self.provider.name(),
-                &self.provider.model(),
-                crate::telemetry::SessionEndReason::NormalExit,
-            );
-            self.session.mark_closed();
-            let _ = self.session.save();
-            self.should_quit = true;
+            self.quit_now();
             return true;
+        }
+
+        if self.open_exit_dialog() {
+            return false;
         }
 
         // First press or timeout expired - show warning, and say what keeps

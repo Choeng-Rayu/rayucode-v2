@@ -94,6 +94,7 @@ mod idle_hibernation;
 mod inline_interactive;
 mod input;
 pub(crate) use input::read_clipboard_text;
+mod exit_dialog;
 mod input_help;
 mod local;
 mod misc_ui;
@@ -128,6 +129,7 @@ mod update_rehearsal;
 mod update_sim;
 mod usage_reset;
 mod voice_input;
+pub(crate) mod waiting_messages;
 pub(crate) use state_ui_input_helpers::{registered_command_entries, registered_command_names};
 mod binary_watch;
 mod justrust_status;
@@ -1793,6 +1795,8 @@ pub struct App {
     sent_soft_interrupts: Vec<(u64, String)>,
     // In-flight by-id cancel used to recover stranded soft interrupts.
     soft_interrupt_recovery: Option<(u64, Instant)>,
+    waiting: waiting_messages::WaitingMessages,
+    exit_dialog: exit_dialog::ExitDialog,
     // Whether the current remote turn should trigger autoreview after completion.
     autoreview_after_current_turn: bool,
     // Whether the current remote turn should trigger autojudge after completion.

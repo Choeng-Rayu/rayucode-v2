@@ -8,10 +8,11 @@ use super::tools_ui::{get_tool_activity_detail, summarize_batch_running_tools_co
 use super::visual_debug::{self, FrameCaptureBuilder};
 use super::{
     ProcessingStatus, TuiState, accent_color, ai_color, asap_color, dim_color, pending_color,
-    queued_color, rainbow_prompt_color,
+    queued_color, rainbow_prompt_color, truncate_line_with_ellipsis_to_width, user_bg, user_text,
 };
 use crate::message::ConnectionPhase;
 use crate::tui::app;
+use crate::tui::app::waiting_messages::WaitingAction;
 use crate::tui::color_support::rgb;
 use crate::tui::detect_kv_cache_problem;
 use crate::tui::info_widget::occasional_status_tip;
@@ -19,6 +20,7 @@ use crate::tui::khmer_text;
 use crate::tui::layout_utils;
 use crate::tui::session_facts;
 use ratatui::{prelude::*, style::Modifier, widgets::Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 fn shell_mode_color() -> Color {
     rayucode_tui_style::theme::bash_border_color()
@@ -486,52 +488,111 @@ pub(super) fn draw_queued(frame: &mut Frame, app: &dyn TuiState, area: Rect, sta
         items.push((kind, msg.as_str()));
     }
 
-    let pending_count = items.len();
-    let lines: Vec<Line> = items
-        .iter()
-        .take(3)
-        .enumerate()
-        .map(|(i, (msg_type, msg))| {
-            // Auto follow-ups are long system prompts; show a short label so
-            // the user can tell rayu queued it, not them.
-            let normalized_msg = if matches!(msg_type, QueuedMsgType::Auto) {
-                "auto: continue open todos (Esc to stop)".to_string()
-            } else {
-                khmer_text::pack(&normalize_repaint_sensitive_notice_text(msg))
-            };
-            let distance = pending_count.saturating_sub(i);
-            let num_color = rainbow_prompt_color(distance);
-            let (indicator, indicator_color, msg_color, dim) = match msg_type {
-                QueuedMsgType::Pending => ("↻", pending_color(), pending_color(), false),
-                QueuedMsgType::Interleave => ("⚡", asap_color(), asap_color(), false),
-                QueuedMsgType::Queued => ("⏳", queued_color(), queued_color(), true),
-                QueuedMsgType::Auto => ("↻", pending_color(), queued_color(), true),
-            };
-            let mut msg_style = Style::default().fg(msg_color);
-            if dim {
-                msg_style = msg_style.dim();
-            }
-            Line::from(vec![
-                Span::styled(format!("{}", start_num + i), Style::default().fg(num_color)),
-                Span::raw(" "),
-                Span::styled(indicator, Style::default().fg(indicator_color)),
-                Span::raw(" "),
-                Span::styled(normalized_msg, msg_style),
-            ])
-        })
-        .collect();
-
-    let paragraph = if app.centered_mode() {
-        Paragraph::new(
-            lines
-                .iter()
-                .map(|line| line.clone().alignment(Alignment::Center))
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        Paragraph::new(lines)
+    let shown = items.len().min(MAX_WAITING_SHOWN).min(area.height.into());
+    let left = |line: &Line| {
+        let free = area.width.saturating_sub(line.width() as u16);
+        area.x + if app.centered_mode() { free / 2 } else { 0 }
     };
-    frame.render_widget(paragraph, area);
+    let mut y = area.y;
+    for (index, (kind, text)) in items.iter().take(shown).enumerate() {
+        let number_color = rainbow_prompt_color(items.len() - index);
+        let number = Span::styled(
+            format!("{}", start_num + index),
+            Style::default().fg(number_color),
+        );
+        // Automatic follow-ups are long prompts for the AI; a short label shows that
+        // Rayu queued them and not the user.
+        if matches!(kind, QueuedMsgType::Auto) {
+            let label = "auto: continue open todos (Esc to stop)";
+            let line = Line::from(vec![
+                number,
+                Span::styled(" ↻ ", Style::default().fg(pending_color())),
+                Span::styled(label, Style::default().fg(queued_color()).dim()),
+            ]);
+            let row = Rect::new(left(&line), y, area.width, 1).intersection(area);
+            frame.render_widget(Paragraph::new(line), row);
+            y += 1;
+            continue;
+        }
+        const CANCEL: &str = " ✕ ";
+        let back = Style::default().bg(user_bg());
+        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let one_line = khmer_text::pack(&normalize_repaint_sensitive_notice_text(&one_line));
+        let message = Line::from(vec![
+            number,
+            Span::styled("❯ ", back.fg(kind.color())),
+            Span::styled(format!("{one_line} "), back.fg(user_text())),
+        ]);
+        let room = usize::from(area.width).saturating_sub(CANCEL.width());
+        let mut line = truncate_line_with_ellipsis_to_width(&message, room);
+        let before = line.width() as u16;
+        let cancel = back.fg(rgb(230, 110, 110));
+        line.spans.push(Span::styled(CANCEL, cancel));
+        let row = Rect::new(left(&line), y, area.width, 1).intersection(area);
+        let button = Rect::new(row.x + before, y, CANCEL.width() as u16, 1);
+        super::record_waiting_action(
+            button.intersection(area),
+            WaitingAction::Cancel(text.to_string()),
+        );
+        // A bar over the whole row sets it apart from the chat.
+        frame.buffer_mut().set_style(row, back);
+        frame.render_widget(Paragraph::new(line), row);
+        y += 1;
+    }
+    if y >= area.bottom() {
+        return;
+    }
+
+    // One row for all of them, as they are sent together.
+    let dim = Style::default().fg(dim_color());
+    let button = Style::default().fg(accent_color()).bold();
+    let waits = items
+        .iter()
+        .any(|(kind, _)| matches!(kind, QueuedMsgType::Queued));
+    let mut state = match items.len() - shown {
+        0 => String::new(),
+        more => format!("+{more} more · "),
+    };
+    state.push_str(if waits {
+        "Queued"
+    } else {
+        "The AI reads it at its next step"
+    });
+    let mut line = Line::from(Span::styled(format!("  └ {state}"), dim));
+    let mut buttons = Vec::new();
+    for (name, keys, action) in [
+        ("Send now", " ctrl+x ctrl+s", WaitingAction::SendNow),
+        ("Edit", " ctrl+↑", WaitingAction::Edit),
+    ] {
+        // Without room for the keys the name can still be clicked.
+        for keys in [keys, ""] {
+            let start = line.width() + 3;
+            if start + name.width() + keys.width() <= area.width.into() {
+                line.push_span(Span::styled(" · ", dim));
+                line.push_span(Span::styled(name, button));
+                line.push_span(Span::styled(keys, dim));
+                buttons.push((start as u16, (name.width() + keys.width()) as u16, action));
+                break;
+            }
+        }
+    }
+    let row = Rect::new(left(&line), y, area.width, 1).intersection(area);
+    for (start, width, action) in buttons {
+        super::record_waiting_action(Rect::new(row.x + start, y, width, 1), action);
+    }
+    frame.render_widget(Paragraph::new(line), row);
+}
+
+const MAX_WAITING_SHOWN: usize = 3;
+
+/// Rows for `count` waiting messages, and one for what can be done with those of the user.
+pub(super) fn waiting_rows(app: &dyn TuiState, count: usize) -> u16 {
+    let mine = count > 0 && app.is_processing() && {
+        let queued = app.queued_messages().iter();
+        let automatic = queued.filter(|text| crate::todo::is_auto_poke_message(text));
+        automatic.count() + app.queued_commands().len() < count
+    };
+    count.min(MAX_WAITING_SHOWN) as u16 + u16::from(mine)
 }
 
 fn format_stream_tokens(tokens: u64) -> String {
@@ -4174,6 +4235,16 @@ enum QueuedMsgType {
     Queued,
     /// Automatic follow-up (auto-poke) queued by rayu, not typed by the user.
     Auto,
+}
+
+impl QueuedMsgType {
+    fn color(self) -> Color {
+        match self {
+            Self::Pending | Self::Auto => pending_color(),
+            Self::Interleave => asap_color(),
+            Self::Queued => queued_color(),
+        }
+    }
 }
 
 /// The usable text width of one composer row, i.e. the width used by

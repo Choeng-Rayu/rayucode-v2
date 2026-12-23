@@ -1048,6 +1048,14 @@ impl TurnFooterSnapshot {
     }
 }
 
+/// What the dialog shows that asks about running tasks before Rayu quits.
+#[derive(Clone)]
+pub struct ExitDialogView<'a> {
+    pub selected: usize,
+    pub tasks: Vec<&'a str>,
+    pub choices: Vec<&'static str>,
+}
+
 /// What the picker of `/config-font` shows.
 #[derive(Clone, Copy)]
 pub struct FontPickerView<'a> {
@@ -1194,12 +1202,18 @@ pub trait TuiState {
     fn theme_picker_selected(&self) -> Option<usize> {
         None
     }
+    /// The open dialog that asks about running tasks before Rayu quits.
+    fn exit_dialog(&self) -> Option<ExitDialogView<'_>> {
+        None
+    }
     /// The open `/config-font` picker.
     fn font_picker(&self) -> Option<FontPickerView<'_>> {
         None
     }
     fn setting_picker_open(&self) -> bool {
-        self.theme_picker_selected().is_some() || self.font_picker().is_some()
+        self.exit_dialog().is_some()
+            || self.theme_picker_selected().is_some()
+            || self.font_picker().is_some()
     }
     /// Whether the screen is currently in the terminal-style cleared state
     /// produced by Ctrl+L / Cmd+L: the transcript ends in a blank spacer, the

@@ -23,7 +23,7 @@ pub(in crate::tui::app) async fn send_interleave_now(
         }
         Ok(request_id) => {
             app.track_pending_soft_interrupt(request_id, msg_clone);
-            app.set_status_notice("⏭ Interleave sent");
+            app.set_status_notice("Sent to the AI");
         }
     }
 }
