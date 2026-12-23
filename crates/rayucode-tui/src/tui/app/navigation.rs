@@ -1597,6 +1597,7 @@ impl App {
             finish_mouse_event!(is_mouse_scroll_kind(mouse.kind), "transcript_view");
         }
         if !question_active && crate::tui::TuiState::setting_picker_open(self) {
+            self.handle_exit_dialog_mouse(mouse);
             self.handle_font_picker_mouse(mouse);
             finish_mouse_event!(false, "setting_picker");
         }

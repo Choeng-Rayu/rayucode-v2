@@ -183,6 +183,10 @@ pub(super) async fn handle_remote_key_internal(
         return app.handle_inline_interactive_key(code, modifiers);
     }
 
+    if app.handle_exit_dialog_key(code, modifiers) {
+        return app_mod::exit_dialog::run_exit_choice(app, remote).await;
+    }
+
     if app.handle_transcript_view_key(code, modifiers)
         || app.handle_theme_picker_key(code, modifiers)
         || app.handle_font_picker_key(code, modifiers)

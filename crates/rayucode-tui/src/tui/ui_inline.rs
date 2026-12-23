@@ -7,10 +7,11 @@ fn inline_view_display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// A list of choices for one setting, above the message box.
+/// A list of choices above the message box, which is not used meanwhile.
 pub(super) enum SettingPicker<'a> {
     Theme(usize),
     KhmerFont(crate::tui::FontPickerView<'a>),
+    Exit(crate::tui::ExitDialogView<'a>),
 }
 
 /// Joined letters, letters below and vowels in front: what terminals get wrong.
@@ -22,6 +23,9 @@ const SAMPLE_ON_ROW_WIDTH: u16 = LETTERS_NAME_WIDTH + 34;
 
 impl<'a> SettingPicker<'a> {
     pub(super) fn open(app: &'a dyn TuiState) -> Option<Self> {
+        if let Some(view) = app.exit_dialog() {
+            return Some(Self::Exit(view));
+        }
         if let Some(view) = app.font_picker() {
             return Some(Self::KhmerFont(view));
         }
@@ -30,6 +34,7 @@ impl<'a> SettingPicker<'a> {
 
     pub(super) fn rows(&self, width: u16) -> u16 {
         match self {
+            Self::Exit(view) => exit_dialog_lines(view).len() as u16,
             Self::Theme(_) => rayucode_tui_style::ALL_THEME_PRESETS.len() as u16 + 1,
             Self::KhmerFont(crate::tui::FontPickerView { note, .. }) => {
                 khmer_font_rows(width, note_lines(note, width).len())
@@ -41,10 +46,75 @@ impl<'a> SettingPicker<'a> {
         if area.is_empty() {
             return;
         }
-        match *self {
-            Self::Theme(selected) => draw_theme_picker(frame, area, selected),
-            Self::KhmerFont(view) => draw_khmer_font_picker(frame, area, view),
+        match self {
+            Self::Exit(view) => draw_exit_dialog(frame, area, view),
+            Self::Theme(selected) => draw_theme_picker(frame, area, *selected),
+            Self::KhmerFont(view) => draw_khmer_font_picker(frame, area, *view),
         }
+    }
+}
+
+/// The rows of the dialog. Choices have their number.
+fn exit_dialog_lines(view: &crate::tui::ExitDialogView<'_>) -> Vec<(Option<usize>, Line<'static>)> {
+    const MAX_TASKS: usize = 3;
+    let dim = Style::default().fg(dim_color());
+    let accent = Style::default().fg(accent_color()).bold();
+    let mut lines = vec![
+        (None, Line::default()),
+        (None, Line::styled("Background work is running", accent)),
+    ];
+    for task in view.tasks.iter().take(MAX_TASKS) {
+        let task =
+            crate::tui::khmer_text::pack(&task.split_whitespace().collect::<Vec<_>>().join(" "));
+        let line = vec![
+            Span::styled("● ", Style::default().fg(success_color())),
+            Span::raw(task),
+        ];
+        lines.push((None, Line::from(line)));
+    }
+    if view.tasks.len() > MAX_TASKS {
+        let more = format!("  +{} more", view.tasks.len() - MAX_TASKS);
+        lines.push((None, Line::styled(more, dim)));
+    }
+    lines.push((None, Line::default()));
+    for (index, choice) in view.choices.iter().enumerate() {
+        let (marker, style) = if index == view.selected {
+            ("❯", accent.bg(selection_bg_color()))
+        } else {
+            (" ", Style::default())
+        };
+        let line = Line::styled(format!("{marker} {}. {choice}", index + 1), style);
+        lines.push((Some(index), line));
+    }
+    lines.push((None, Line::default()));
+    let keys = "↑↓ or click · Enter confirm · Esc stay";
+    lines.push((None, Line::styled(format!("  {keys}"), dim)));
+    lines
+}
+
+fn draw_exit_dialog(frame: &mut Frame, area: Rect, view: &crate::tui::ExitDialogView<'_>) {
+    let mut lines = exit_dialog_lines(view);
+    // Without room for all, free rows go first, then the names of the tasks.
+    let height = usize::from(area.height);
+    if lines.len() > height {
+        lines.retain(|(_, line)| line.width() > 0);
+    }
+    if lines.len() > height {
+        lines.retain(|(choice, _)| choice.is_some());
+        let above = (view.selected + 1).saturating_sub(height);
+        lines.drain(..above);
+    }
+    for (y, (choice, line)) in (area.y..area.bottom()).zip(lines) {
+        let row = Rect::new(area.x, y, area.width, 1);
+        if let Some(index) = choice {
+            super::add_font_picker_row(row, index);
+            if index == view.selected {
+                let back = Style::default().bg(selection_bg_color());
+                frame.buffer_mut().set_style(row, back);
+            }
+        }
+        let line = truncate_line_with_ellipsis_to_width(&line, area.width.into());
+        frame.render_widget(Paragraph::new(line), row);
     }
 }
 

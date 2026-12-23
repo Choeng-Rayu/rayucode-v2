@@ -259,7 +259,8 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
             .as_ref()
             .is_some_and(|state| state.kind == crate::tui::PickerKind::Model),
     });
-    let mut needs_redraw = crate::tui::periodic_redraw_required(app)
+    let mut needs_redraw = app.exit_dialog_tick()
+        | crate::tui::periodic_redraw_required(app)
         | crate::tui::terminal_events::theme_redraw_pending();
     needs_redraw |= app.poll_pending_startup_transcript();
     needs_redraw |= super::commands_telegram::poll(app);
@@ -912,6 +913,7 @@ async fn apply_terminal_event<B: Backend>(
                 app.note_client_interaction();
                 handle_mouse_event(app, mouse);
                 super::waiting_messages::run_waiting_action(app, remote).await?;
+                super::exit_dialog::run_exit_choice(app, remote).await?;
                 // A mouse click can pick a model in the picker, too.
                 dispatch_pending_model_selection(app, remote).await;
                 needs_redraw = true;

@@ -1730,7 +1730,16 @@ fn extend_font_picker_rows(rows: u16, first: usize) {
     }
 }
 
-/// The choice of `/config-font` under a screen cell.
+/// One more choice, right below the one before.
+fn add_font_picker_row(row: Rect, index: usize) {
+    if FONT_PICKER_ROWS.get().is_none() {
+        record_font_picker_rows(Rect { height: 0, ..row }, 1);
+    }
+    let first = FONT_PICKER_ROWS.get().filter(|(at, _, _)| at.height > 0);
+    extend_font_picker_rows(1, first.map_or(index, |(_, _, first)| first));
+}
+
+/// The choice of `/config-font`, or of the dialog before quitting, under a screen cell.
 pub(crate) fn font_picker_index_at(column: u16, row: u16) -> Option<usize> {
     let (area, rows_each, first) = FONT_PICKER_ROWS.get()?;
     super::layout_utils::point_in_rect(column, row, area)

@@ -2972,7 +2972,8 @@ pub(super) fn handle_modal_key(
         return Ok(true);
     }
 
-    if app.handle_transcript_view_key(code, modifiers)
+    if app.handle_exit_dialog_key(code, modifiers)
+        || app.handle_transcript_view_key(code, modifiers)
         || app.handle_theme_picker_key(code, modifiers)
         || app.handle_font_picker_key(code, modifiers)
     {

@@ -475,6 +475,9 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
         }
 
         if trimmed == "/quit" {
+            if app.open_exit_dialog() {
+                return Ok(());
+            }
             crate::telemetry::end_session_with_reason(
                 app.provider.name(),
                 &app.provider.model(),

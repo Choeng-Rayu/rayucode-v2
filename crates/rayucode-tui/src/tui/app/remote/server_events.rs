@@ -3669,6 +3669,12 @@ fn handle_server_event_inner(
             cancelled,
             message,
         } => {
+            // A task that ended by itself meanwhile is not cancelled either, which is fine.
+            let failed = !cancelled
+                && message
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("Failed"));
+            app.exit_task_answered(id, failed);
             app.activity_dashboard.pending_control_ids.remove(&id);
             let notice = message.unwrap_or_else(|| {
                 if cancelled {
