@@ -685,6 +685,9 @@ pub(super) async fn handle_remote_key_internal(
                 app.undo_input_change();
                 return Ok(());
             }
+            KeyCode::Char('x' | 's') if app.handle_waiting_key(code) => {
+                return app_mod::waiting_messages::run_waiting_action(app, remote).await;
+            }
             KeyCode::Char('x') => {
                 input::cut_input_line_to_clipboard(app);
                 return Ok(());
@@ -738,16 +741,7 @@ pub(super) async fn handle_remote_key_internal(
                 return Ok(());
             }
             KeyCode::Up => {
-                let had_server_interrupts = !app.pending_soft_interrupts.is_empty();
-                let had_pending = app.retrieve_pending_message_for_edit();
-                if had_pending && had_server_interrupts {
-                    if let Err(error) = remote.cancel_soft_interrupts().await {
-                        app.push_display_message(DisplayMessage::error(format!(
-                            "Recalled draft retained, but server interrupt cancellation failed: {error}"
-                        )));
-                        app.set_status_notice("Draft recalled locally; server cancellation failed");
-                    }
-                } else if !had_pending {
+                if !app_mod::waiting_messages::edit_waiting(app, remote).await {
                     input::handle_prompt_history_navigation(app, code, modifiers);
                 }
                 return Ok(());
@@ -910,17 +904,7 @@ pub(super) async fn handle_remote_key_internal(
             } else if app.cancel_cancellable_pending_login() {
                 input::clear_input_for_escape(app);
             } else if app.is_processing && app.has_pending_user_followup() {
-                // The user typed a new prompt while this turn ran, then hit
-                // Esc: stop this turn and run the new prompt next. The server
-                // leaves an unsent soft interrupt queued on cancel, and the
-                // follow-up recovery path sends it as the next turn. Auto-poke
-                // stays on: this is a redirect, not "stop everything".
-                remote
-                    .cancel_with_reason("keyboard_escape_redirect")
-                    .await?;
-                app.remote_interrupt_ack_deadline =
-                    Some(Instant::now() + std::time::Duration::from_secs(3));
-                app.set_status_notice("Interrupting... sending your next prompt");
+                app_mod::waiting_messages::stop_and_send(app, remote).await?;
             } else if app.is_processing {
                 let disabled_auto_poke = app.auto_poke_incomplete_todos
                     || app

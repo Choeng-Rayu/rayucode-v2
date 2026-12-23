@@ -2239,6 +2239,7 @@ pub(super) fn handle_control_key(app: &mut App, code: KeyCode) -> bool {
             app.undo_input_change();
             true
         }
+        KeyCode::Char('x' | 's') if app.handle_waiting_key(code) => true,
         KeyCode::Char('x') => {
             cut_input_line_to_clipboard(app);
             true
@@ -3161,26 +3162,7 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode, modifiers: KeyModif
             } else if app.cancel_cancellable_pending_login() {
                 clear_input_for_escape(app);
             } else if app.is_processing && app.has_pending_user_followup() {
-                // The user typed a new prompt while this turn ran, then hit
-                // Esc: stop this turn and run the new prompt next. Keep it in
-                // the queue (the interleave slot is cleared by the cancel
-                // path) and leave auto-poke alone, since this is a redirect,
-                // not "stop everything".
-                app.cancel_requested = true;
-                let mut followups = std::mem::take(&mut app.pending_soft_interrupts);
-                app.pending_soft_interrupt_requests.clear();
-                if let Some(interleave) = app.interleave_message.take()
-                    && !interleave.trim().is_empty()
-                {
-                    followups.push(interleave);
-                    // Queued follow-ups are text-only, so carry staged images
-                    // back to the composer instead of dropping them silently.
-                    app.pending_images.append(&mut app.interleave_images);
-                }
-                app.interleave_images.clear();
-                followups.append(&mut app.queued_messages);
-                app.queued_messages = followups;
-                app.set_status_notice("Interrupting... sending your next prompt");
+                app.stop_and_send_local();
             } else if app.is_processing {
                 let disabled_auto_poke = app.auto_poke_incomplete_todos
                     || app
@@ -3261,7 +3243,7 @@ pub(super) fn stage_local_interleave(
 ) {
     app.interleave_message = Some(content);
     app.interleave_images = images;
-    app.set_status_notice("⏭ Sending now (interleave)");
+    app.set_status_notice("Sent to the AI");
 }
 
 fn attach_image(app: &mut App, media_type: String, base64_data: String) {

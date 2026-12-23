@@ -945,7 +945,10 @@ fn handle_server_event_inner(
             id,
             cancelled,
             not_queued,
-        } => app.finish_soft_interrupt_recovery(id, &cancelled, &not_queued),
+        } => {
+            app.finish_waiting_cancel(id, !not_queued.is_empty())
+                || app.finish_soft_interrupt_recovery(id, &cancelled, &not_queued)
+        }
         ServerEvent::TurnStopped { notice, .. } => {
             app.pending_turn_notice = notice.map(|b| *b);
             false

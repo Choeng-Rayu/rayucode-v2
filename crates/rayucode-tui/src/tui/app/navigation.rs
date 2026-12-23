@@ -1600,6 +1600,13 @@ impl App {
             self.handle_font_picker_mouse(mouse);
             finish_mouse_event!(false, "setting_picker");
         }
+        if !question_active
+            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some(action) = super::super::ui::waiting_action_at(mouse.column, mouse.row)
+        {
+            self.act_on_waiting(action);
+            finish_mouse_event!(false, "waiting_message_click");
+        }
         // `/model` palette: click a model to switch to it (same as Enter on
         // it); the wheel moves the selection.
         if !question_active

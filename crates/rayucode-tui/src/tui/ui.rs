@@ -1737,6 +1737,28 @@ pub(crate) fn font_picker_index_at(column: u16, row: u16) -> Option<usize> {
         .then(|| first + usize::from((row - area.y) / rows_each))
 }
 
+thread_local! {
+    /// What can be clicked in the rows of the waiting messages of the last frame.
+    static WAITING_ACTIONS: std::cell::RefCell<Vec<(Rect, crate::tui::app::waiting_messages::WaitingAction)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_waiting_action(at: Rect, action: crate::tui::app::waiting_messages::WaitingAction) {
+    if !secondary_render_active() {
+        WAITING_ACTIONS.with_borrow_mut(|actions| actions.push((at, action)));
+    }
+}
+
+pub(crate) fn waiting_action_at(
+    column: u16,
+    row: u16,
+) -> Option<crate::tui::app::waiting_messages::WaitingAction> {
+    WAITING_ACTIONS.with_borrow(|actions| {
+        let hit = |(at, _): &&(Rect, _)| super::layout_utils::point_in_rect(column, row, *at);
+        actions.iter().find(hit).map(|(_, action)| action.clone())
+    })
+}
+
 /// Rows shown by the model palette: `(first index, row count)`.
 pub(crate) fn model_picker_window() -> Option<(usize, usize)> {
     MODEL_PICKER_AREA
@@ -3033,6 +3055,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         record_command_suggestions_area(None);
         record_model_picker_area(None);
         FONT_PICKER_ROWS.set(None);
+        WAITING_ACTIONS.take();
     }
     let area = frame.area().intersection(*frame.buffer_mut().area());
     if area.width == 0 || area.height == 0 {
@@ -3609,7 +3632,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         reserve_rows((blocker_lines.len() as u16).max(u16::from(inline_block_height > 0)));
     let blocker_height = inline_ui_gap_height.min(blocker_lines.len() as u16);
     let inline_ui_gap_height = inline_ui_gap_height - blocker_height;
-    let queued_height = reserve_rows(pending_count.min(3) as u16);
+    let queued_height = reserve_rows(input_ui::waiting_rows(app, pending_count));
     let swarm_strip_height = reserve_rows(swarm_strip_lines.len() as u16);
     let notification_height = reserve_rows(input_ui::notification_height(app, chat_area.width));
     let pop_message_callout_height = if !question_active

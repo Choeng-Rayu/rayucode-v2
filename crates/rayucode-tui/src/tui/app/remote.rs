@@ -911,6 +911,7 @@ async fn apply_terminal_event<B: Backend>(
             if !matches!(mouse.kind, MouseEventKind::Moved) {
                 app.note_client_interaction();
                 handle_mouse_event(app, mouse);
+                super::waiting_messages::run_waiting_action(app, remote).await?;
                 // A mouse click can pick a model in the picker, too.
                 dispatch_pending_model_selection(app, remote).await;
                 needs_redraw = true;
