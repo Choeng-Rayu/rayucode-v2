@@ -1405,6 +1405,9 @@ pub struct App {
     remote_available_entries: Vec<String>,
     remote_model_options: Vec<crate::provider::ModelRoute>,
     pending_remote_model_refresh_snapshot: Option<(Vec<String>, Vec<crate::provider::ModelRoute>)>,
+    model_picker_revalidate_last_at: Option<Instant>,
+    model_picker_revalidate_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pending_remote_model_picker_revalidate: bool,
     // Remote MCP servers and skills (set from server in remote mode)
     remote_mcp_servers: Vec<String>,
     remote_skills: Vec<String>,

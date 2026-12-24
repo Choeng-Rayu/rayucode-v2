@@ -878,6 +878,84 @@ async fn api_key_no_credit_and_invalid_verdicts_gate_has_credentials() {
     drop(env);
 }
 
+#[tokio::test]
+async fn api_key_positive_finite_addon_pool_credits_avoid_no_credit_verdict() {
+    let env = RayuTestEnv::new();
+    let addon_positive = serde_json::json!({
+        "plan": "free", "planName": "Free", "creditsPerPeriod": 10.0,
+        "usedCredits": 10.0, "remainingCredits": 0.0, "resetSeconds": 3600,
+        "topupBalance": 0.0, "topUpEnabled": false,
+        "addonPools": [
+            { "subscriptionId": 1, "remainingCredits": 0.0 },
+            { "subscriptionId": 2, "remainingCredits": 12.5 }
+        ]
+    });
+    let addon_zero = serde_json::json!({
+        "plan": "free", "planName": "Free", "creditsPerPeriod": 10.0,
+        "usedCredits": 10.0, "remainingCredits": 0.0, "resetSeconds": 3600,
+        "topupBalance": 0.0, "topUpEnabled": false,
+        "addonPools": [
+            { "subscriptionId": 2, "remainingCredits": 0.0 }
+        ]
+    });
+    let addon_null = serde_json::json!({
+        "plan": "free", "planName": "Free", "creditsPerPeriod": 10.0,
+        "usedCredits": 10.0, "remainingCredits": 0.0, "resetSeconds": 3600,
+        "topupBalance": 0.0, "topUpEnabled": false,
+        "addonPools": [
+            { "subscriptionId": 3, "remainingCredits": null }
+        ]
+    });
+    let addon_negative = serde_json::json!({
+        "plan": "free", "planName": "Free", "creditsPerPeriod": 10.0,
+        "usedCredits": 10.0, "remainingCredits": 0.0, "resetSeconds": 3600,
+        "topupBalance": 0.0, "topUpEnabled": false,
+        "addonPools": [
+            { "subscriptionId": 4, "remainingCredits": -5.0 }
+        ]
+    });
+    let (base, _requests) = mock_server(vec![
+        (200, addon_positive.to_string(), Duration::ZERO),
+        (200, addon_zero.to_string(), Duration::ZERO),
+        (200, addon_null.to_string(), Duration::ZERO),
+        (200, addon_negative.to_string(), Duration::ZERO),
+    ]);
+    crate::env::set_var("RAYU_GATEWAY_URL", &base);
+    crate::env::set_var("USE_RAYU_OAUTH", "true");
+
+    let key = "rayu_sk_live_addon_pool";
+    save_api_key(key).unwrap();
+
+    // Positive finite add-on pool balance rescues 0 base and 0 top-up => Valid.
+    assert_eq!(validate_api_key(key).await, ApiKeyVerdict::Valid);
+    assert!(has_validated_api_key());
+    assert!(has_credentials());
+    assert_eq!(relaunch_api_key_issue(), None);
+
+    // Zero, null, and negative add-on balances must still yield NoCredit.
+    assert_eq!(validate_api_key(key).await, ApiKeyVerdict::NoCredit);
+    assert!(!has_validated_api_key());
+    assert_eq!(validate_api_key(key).await, ApiKeyVerdict::NoCredit);
+    assert_eq!(validate_api_key(key).await, ApiKeyVerdict::NoCredit);
+
+    // Non-finite add-on pool balances must never be treated as spendable.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let credits = RayuCredits {
+            remaining_credits: Some(0.0),
+            topup_balance: 0.0,
+            addon_pools: vec![crate::rayu::api::RayuAddonPoolCredits {
+                remaining_credits: Some(bad),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            !credits.has_spendable_credits(),
+            "non-finite add-on balance {bad} must not count as spendable"
+        );
+    }
+    drop(env);
+}
+
 #[test]
 fn deferred_multiprovider_and_auth_status_respect_rayu_gate_and_config_sources() {
     use crate::provider::Provider;

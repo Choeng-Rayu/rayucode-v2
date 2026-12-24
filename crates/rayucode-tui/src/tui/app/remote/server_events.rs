@@ -2982,6 +2982,8 @@ fn handle_server_event_inner(
             available_models,
             available_model_routes,
         } => {
+            app.model_picker_revalidate_in_flight
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             // Prefetch can hydrate account capabilities after initial History.
             // This legacy event has no tiers, so request authoritative metadata.
             app.model_catalog_after_history = true;
