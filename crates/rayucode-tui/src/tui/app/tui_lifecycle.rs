@@ -570,6 +570,11 @@ impl App {
             remote_available_entries: Vec::new(),
             remote_model_options: Vec::new(),
             pending_remote_model_refresh_snapshot: None,
+            model_picker_revalidate_last_at: None,
+            model_picker_revalidate_in_flight: std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
+            pending_remote_model_picker_revalidate: false,
             remote_mcp_servers: Vec::new(),
             remote_skills: Vec::new(),
             remote_total_tokens: None,
@@ -1123,6 +1128,11 @@ impl App {
             remote_available_entries: Vec::new(),
             remote_model_options: Vec::new(),
             pending_remote_model_refresh_snapshot: None,
+            model_picker_revalidate_last_at: None,
+            model_picker_revalidate_in_flight: std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
+            pending_remote_model_picker_revalidate: false,
             remote_mcp_servers: Vec::new(),
             remote_skills: Vec::new(),
             remote_total_tokens: None,

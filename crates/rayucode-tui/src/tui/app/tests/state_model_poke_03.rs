@@ -77,6 +77,161 @@ fn test_remote_model_command_opens_picker_without_catalog_request() {
     );
 }
 
+#[test]
+fn test_remote_rayu_model_command_refreshes_once_and_updates_open_picker() {
+    with_temp_rayu_home(|| {
+        let mut app = create_test_app();
+        configure_test_remote_models(&mut app);
+        app.remote_startup_phase = None;
+        app.auth_catalog_refresh_pending = false;
+        app.remote_provider_name = Some(crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string());
+        app.remote_provider_model = Some("glm-4.6".to_string());
+        app.remote_available_entries = vec!["glm-4.6".to_string(), "rayu-addon-model".to_string()];
+        let rayu_route = |model: &str, available: bool, detail: &str| crate::provider::ModelRoute {
+            model: model.to_string(),
+            provider: crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string(),
+            api_method: crate::rayu::RAYU_ROUTE_API_METHOD.to_string(),
+            available,
+            presentation: None,
+            detail: detail.to_string(),
+            usage: None,
+            cheapness: None,
+            access: None,
+        };
+        app.remote_model_options = vec![
+            rayu_route("glm-4.6", true, ""),
+            rayu_route("rayu-addon-model", false, "upgrade required"),
+        ];
+        app.input = "/model".to_string();
+        app.cursor_pos = app.input.len();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let mut remote = crate::tui::backend::RemoteConnection::dummy();
+        let mut peer = tokio::io::BufReader::new(remote.take_dummy_peer().unwrap());
+        let request_id_before = remote.next_request_id_for_test();
+
+        rt.block_on(app.handle_remote_key(KeyCode::Enter, KeyModifiers::empty(), &mut remote))
+            .unwrap();
+
+        assert!(app.inline_interactive_state.is_some());
+        assert!(
+            !app.pending_remote_model_picker_revalidate,
+            "opening /model must flush the queued Rayu revalidation request immediately"
+        );
+        assert_eq!(
+            remote.next_request_id_for_test(),
+            request_id_before + 1,
+            "opening /model for a ready Rayu session must send exactly one RefreshModels request"
+        );
+
+        let mut line = String::new();
+        rt.block_on(async {
+            use tokio::io::AsyncBufReadExt;
+            tokio::time::timeout(Duration::from_secs(1), peer.read_line(&mut line))
+                .await
+                .expect("RefreshModels request should arrive on remote peer")
+                .unwrap();
+        });
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            request["type"], "refresh_models",
+            "unexpected request: {line}"
+        );
+        assert_eq!(request["id"], request_id_before);
+
+        assert!(
+            app.model_picker_revalidate_in_flight.load(Ordering::SeqCst),
+            "revalidation should be marked in flight after sending RefreshModels"
+        );
+        let initial_addon_entry = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("model picker should be open")
+            .entries
+            .iter()
+            .find(|entry| entry.name == "rayu-addon-model")
+            .expect("rayu-addon-model should be present in the picker");
+        assert!(
+            initial_addon_entry.options.iter().any(|opt| {
+                opt.provider == crate::rayu::RAYU_PROVIDER_DISPLAY_NAME
+                    && opt.api_method == crate::rayu::RAYU_ROUTE_API_METHOD
+                    && !opt.available
+            }),
+            "rayu-addon-model should start unavailable before the refresh completes"
+        );
+
+        // Immediate reopen while the refresh is in flight must not send another request.
+        app.inline_interactive_state = None;
+        app.input = "/model".to_string();
+        app.cursor_pos = app.input.len();
+        rt.block_on(app.handle_remote_key(KeyCode::Enter, KeyModifiers::empty(), &mut remote))
+            .unwrap();
+        assert!(app.inline_interactive_state.is_some());
+        assert!(!app.pending_remote_model_picker_revalidate);
+        assert_eq!(
+            remote.next_request_id_for_test(),
+            request_id_before + 1,
+            "immediate reopen while refresh is in flight must not send another RefreshModels"
+        );
+
+        // Delivering the refreshed catalog updates availability in place without a new request.
+        let redraw = app.handle_server_event(
+            crate::protocol::ServerEvent::AvailableModelsUpdated {
+                provider_name: Some(crate::rayu::RAYU_PROVIDER_DISPLAY_NAME.to_string()),
+                provider_model: Some("glm-4.6".to_string()),
+                available_models: vec!["glm-4.6".to_string(), "rayu-addon-model".to_string()],
+                available_model_routes: vec![
+                    rayu_route("glm-4.6", true, ""),
+                    rayu_route("rayu-addon-model", true, ""),
+                ],
+            },
+            &mut remote,
+        );
+        assert!(redraw, "updated catalog should request a redraw");
+        assert!(
+            !app.model_picker_revalidate_in_flight.load(Ordering::SeqCst),
+            "AvailableModelsUpdated should clear the in-flight revalidation flag"
+        );
+        assert!(!app.pending_remote_model_picker_revalidate);
+        assert_eq!(
+            remote.next_request_id_for_test(),
+            request_id_before + 1,
+            "handling AvailableModelsUpdated must not trigger another RefreshModels"
+        );
+        let updated_addon_entry = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("model picker should remain open after catalog update")
+            .entries
+            .iter()
+            .find(|entry| entry.name == "rayu-addon-model")
+            .expect("rayu-addon-model should remain listed after catalog update");
+        assert!(
+            updated_addon_entry.options.iter().any(|opt| {
+                opt.provider == crate::rayu::RAYU_PROVIDER_DISPLAY_NAME
+                    && opt.api_method == crate::rayu::RAYU_ROUTE_API_METHOD
+                    && opt.available
+            }),
+            "rayu-addon-model should become available while the picker remains open"
+        );
+
+        // Immediate reopen right after completion must still be suppressed by cooldown.
+        app.inline_interactive_state = None;
+        app.input = "/model".to_string();
+        app.cursor_pos = app.input.len();
+        rt.block_on(app.handle_remote_key(KeyCode::Enter, KeyModifiers::empty(), &mut remote))
+            .unwrap();
+        assert!(app.inline_interactive_state.is_some());
+        assert!(!app.pending_remote_model_picker_revalidate);
+        assert_eq!(
+            remote.next_request_id_for_test(),
+            request_id_before + 1,
+            "immediate reopen inside cooldown must not send another RefreshModels"
+        );
+    });
+}
+
 #[derive(Clone)]
 struct CountingModelRoutesProvider {
     calls: StdArc<AtomicUsize>,

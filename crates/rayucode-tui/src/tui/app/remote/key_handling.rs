@@ -521,11 +521,13 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
         }
 
         if trimmed == "/model" || trimmed == "/models" {
-            // Opening the picker is a read-only UI action. The session
-            // bootstrap and explicit `/model refresh` command own
-            // catalog I/O; doing it here races startup and briefly
-            // replaces the session catalog with remote fallback rows.
+            // Opening the picker is instant and read-only on the UI thread.
+            // For a signed-in Rayu session, `open_model_picker()` schedules one
+            // bounded/coalesced background refresh using the existing
+            // `RefreshModels` request so newly purchased add-ons and hidden
+            // models appear without racing startup or firing on keystrokes.
             app.open_model_picker();
+            super::flush_pending_remote_model_picker_revalidate(app, remote).await;
             return Ok(());
         }
 

@@ -56,7 +56,15 @@ pub struct RayuCredits {
     /// `"team"` when these figures represent an organization pool rather than a personal plan.
     pub scope: Option<String>,
     pub team: Option<RayuTeamCredits>,
+    pub addon_pools: Vec<RayuAddonPoolCredits>,
     pub api_key: Option<RayuApiKeyLimits>,
+}
+
+/// One active add-on credit pool reported on `GET /v1/credits` under `addonPools`.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RayuAddonPoolCredits {
+    pub remaining_credits: Option<f64>,
 }
 
 /// Team pool and per-seat quota breakdown reported on `GET /v1/credits` when
@@ -104,7 +112,8 @@ impl RayuCredits {
 
     /// Whether the account/team has spendable credits left.
     /// `remainingCredits: null` means uncapped/unlimited (not zero), and a
-    /// positive personal top-up or team purchased pool keeps the caller usable.
+    /// positive personal top-up, team purchased pool, or finite add-on pool
+    /// keeps the caller usable.
     pub fn has_spendable_credits(&self) -> bool {
         match self.remaining_credits {
             None => true,
@@ -113,6 +122,10 @@ impl RayuCredits {
                 (self.topup_balance.is_finite() && self.topup_balance > 0.0)
                     || self.team.as_ref().is_some_and(|team| {
                         team.purchased_remaining.is_finite() && team.purchased_remaining > 0.0
+                    })
+                    || self.addon_pools.iter().any(|pool| {
+                        pool.remaining_credits
+                            .is_some_and(|remaining| remaining.is_finite() && remaining > 0.0)
                     })
             }
         }

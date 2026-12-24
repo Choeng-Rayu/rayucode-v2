@@ -894,3 +894,261 @@ fn loopback_connection_refused_does_not_enter_connectivity_recovery_window() {
     );
     assert!(retry::is_connectivity_send_error(&remote_timeout));
 }
+
+#[tokio::test]
+async fn stale_prefetch_begun_before_purchase_cannot_satisfy_later_explicit_refresh() {
+    let test = test_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let count_ref = Arc::clone(&request_count);
+    let (req1_arrived_tx, req1_arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_req1_tx, release_req1_rx) = std::sync::mpsc::channel();
+    let mut req1_arrived_tx = Some(req1_arrived_tx);
+
+    let locked_body = r#"{
+        "plan":{"code":"pro","name":"Pro","priceCents":2000,"availability":"active"},
+        "features":{},
+        "allowedModels":[{"code":"base-model","label":"Base Model","contextWindow":128000}],
+        "hostedModels":[
+            {"code":"base-model","label":"Base Model","contextWindow":128000},
+            {"code":"addon-model","label":"Addon Model","contextWindow":200000}
+        ]
+    }"#;
+    let unlocked_body = r#"{
+        "plan":{"code":"pro","name":"Pro","priceCents":2000,"availability":"active"},
+        "features":{},
+        "allowedModels":[
+            {"code":"base-model","label":"Base Model","contextWindow":128000},
+            {"code":"addon-model","label":"Addon Model","contextWindow":200000}
+        ],
+        "hostedModels":[
+            {"code":"base-model","label":"Base Model","contextWindow":128000},
+            {"code":"addon-model","label":"Addon Model","contextWindow":200000}
+        ]
+    }"#;
+
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let _ = listener.set_nonblocking(true);
+        let mut idx = 0;
+        while idx < 2 && std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            count_ref.fetch_add(1, Ordering::SeqCst);
+            let body = if idx == 0 {
+                if let Some(tx) = req1_arrived_tx.take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_req1_rx.recv_timeout(Duration::from_secs(5));
+                locked_body
+            } else {
+                unlocked_body
+            };
+            idx += 1;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    test.env.set("RAYU_API_URL", format!("http://{address}"));
+    test.env.remove("RAYU_API_KEY");
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 3_600_000;
+    let session = rayucode_base::rayu::RayuSession {
+        access_token: "jwt-stale-prefetch-test".to_string(),
+        refresh_token: "refresh-stale-prefetch-test".to_string(),
+        expires_at,
+        user: rayucode_base::rayu::RayuSessionUser {
+            id: 4242,
+            email: Some("buyer@example.com".to_string()),
+            display_name: None,
+            avatar_url: None,
+            role: "user".to_string(),
+        },
+    };
+    rayucode_base::rayu::write_session(&session).unwrap();
+
+    let provider = RayuProvider::new();
+    let prefetch_provider = provider.clone();
+    let prefetch_task = tokio::spawn(async move { prefetch_provider.prefetch_models().await });
+
+    // Wait until the pre-purchase prefetch HTTP request is in flight on the server.
+    tokio::time::timeout(Duration::from_secs(5), req1_arrived_rx)
+        .await
+        .expect("prefetch request #1 should reach mock server")
+        .expect("req1_arrived sender dropped");
+
+    // Simulate user purchasing the add-on and issuing an explicit refresh while
+    // the stale prefetch read is still in flight.
+    let refresh_provider = provider.clone();
+    let refresh_task = tokio::spawn(async move { refresh_provider.refresh_model_catalog().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Now release the pre-purchase response.
+    release_req1_tx.send(()).unwrap();
+
+    prefetch_task.await.unwrap().unwrap();
+    refresh_task.await.unwrap().unwrap();
+
+    let _ = server.join();
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        2,
+        "stale prefetch begun before purchase must not satisfy later explicit refresh"
+    );
+    let addon_available = provider
+        .model_routes()
+        .into_iter()
+        .find(|route| route.model == "addon-model")
+        .map(|route| route.available);
+    assert_eq!(
+        addon_available,
+        Some(true),
+        "explicit refresh after purchase must expose unlocked addon-model"
+    );
+}
+
+#[tokio::test]
+async fn queued_fetch_bails_when_account_changes_before_gate_acquired() {
+    let test = test_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let count_ref = Arc::clone(&request_count);
+    let (req1_arrived_tx, req1_arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_req1_tx, release_req1_rx) = std::sync::mpsc::channel();
+    let mut req1_arrived_tx = Some(req1_arrived_tx);
+
+    let user_a_body = r#"{
+        "plan":{"code":"pro","name":"Pro","priceCents":2000,"availability":"active"},
+        "features":{},
+        "allowedModels":[{"code":"user-a-model","label":"User A Model","contextWindow":128000}],
+        "hostedModels":[{"code":"user-a-model","label":"User A Model","contextWindow":128000}]
+    }"#;
+    let user_b_body = r#"{
+        "plan":{"code":"pro","name":"Pro","priceCents":2000,"availability":"active"},
+        "features":{},
+        "allowedModels":[{"code":"user-b-secret-model","label":"User B Model","contextWindow":128000}],
+        "hostedModels":[{"code":"user-b-secret-model","label":"User B Model","contextWindow":128000}]
+    }"#;
+
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let _ = listener.set_nonblocking(true);
+        let mut idx = 0;
+        while idx < 2 && std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            count_ref.fetch_add(1, Ordering::SeqCst);
+            let body = if idx == 0 {
+                if let Some(tx) = req1_arrived_tx.take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_req1_rx.recv_timeout(Duration::from_secs(5));
+                user_a_body
+            } else {
+                user_b_body
+            };
+            idx += 1;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 3_600_000;
+    let write_user = |id: i64, token: &str| {
+        rayucode_base::rayu::write_session(&rayucode_base::rayu::RayuSession {
+            access_token: token.to_string(),
+            refresh_token: format!("refresh-{token}"),
+            expires_at,
+            user: rayucode_base::rayu::RayuSessionUser {
+                id,
+                email: Some(format!("user{id}@example.com")),
+                display_name: None,
+                avatar_url: None,
+                role: "user".to_string(),
+            },
+        })
+        .unwrap();
+    };
+
+    test.env.set("RAYU_API_URL", format!("http://{address}"));
+    test.env.remove("RAYU_API_KEY");
+    write_user(7001, "jwt-user-a");
+
+    let provider = RayuProvider::new();
+    let p1 = provider.clone();
+    let fetch_a = tokio::spawn(async move { p1.prefetch_models().await });
+    tokio::time::timeout(Duration::from_secs(5), req1_arrived_rx)
+        .await
+        .expect("User A request should reach mock server")
+        .expect("req1 sender dropped");
+
+    // Queue a second refresh for User A while fetch_a holds the gate.
+    let p2 = provider.clone();
+    let queued_a = tokio::spawn(async move { p2.refresh_model_catalog().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Switch account to User B before User A's first fetch returns.
+    write_user(7002, "jwt-user-b");
+    release_req1_tx.send(()).unwrap();
+
+    assert!(
+        fetch_a.await.unwrap().is_err(),
+        "in-flight User A fetch must abort after account switch"
+    );
+    assert!(
+        queued_a.await.unwrap().is_err(),
+        "queued User A refresh must abort after account switch"
+    );
+
+    // Verify User A's scope does NOT contain User B's model, and User B fetches cleanly.
+    provider.refresh_model_catalog().await.unwrap();
+    let user_b_models: Vec<String> = provider
+        .model_routes()
+        .into_iter()
+        .map(|r| r.model)
+        .collect();
+    assert_eq!(user_b_models, vec!["user-b-secret-model".to_string()]);
+
+    write_user(7001, "jwt-user-a");
+    let user_a_models: Vec<String> = provider
+        .model_routes()
+        .into_iter()
+        .map(|r| r.model)
+        .collect();
+    assert!(
+        !user_a_models.iter().any(|m| m == "user-b-secret-model"),
+        "User B's model must never leak into User A's scope"
+    );
+    let _ = server.join();
+    assert_eq!(request_count.load(Ordering::SeqCst), 2);
+}

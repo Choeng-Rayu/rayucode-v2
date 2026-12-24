@@ -94,6 +94,23 @@ pub(super) enum RemoteEventOutcome {
     Quit,
 }
 
+pub(super) async fn flush_pending_remote_model_picker_revalidate(
+    app: &mut App,
+    remote: &mut RemoteConnection,
+) {
+    if !app.pending_remote_model_picker_revalidate {
+        return;
+    }
+    app.pending_remote_model_picker_revalidate = false;
+    if let Err(error) = remote.refresh_models().await {
+        app.model_picker_revalidate_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::logging::warn(&format!(
+            "Background remote model picker revalidation failed: {error}"
+        ));
+    }
+}
+
 pub(super) async fn flush_pending_remote_file_change_requests(
     app: &mut App,
     remote: &mut RemoteConnection,
@@ -279,6 +296,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     }
     if remote.has_loaded_history() {
         needs_redraw |= flush_pending_remote_file_change_requests(app, remote).await;
+        flush_pending_remote_model_picker_revalidate(app, remote).await;
     }
     needs_redraw |= flush_pending_activity_dashboard_actions(app, remote).await;
     needs_redraw |= app.retire_expired_status_notice();
@@ -2777,6 +2795,7 @@ async fn handle_remote_model_access_action(
         ModelAccessDialogAction::OpenModelPicker => {
             app.model_access_dialog = None;
             app.open_model_picker();
+            flush_pending_remote_model_picker_revalidate(app, remote).await;
             app.request_full_repaint();
         }
         ModelAccessDialogAction::OpenUrl(url) => {

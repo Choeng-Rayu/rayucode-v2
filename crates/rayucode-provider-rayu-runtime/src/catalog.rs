@@ -681,8 +681,13 @@ pub(crate) struct CatalogCache {
     fetch_gate: tokio::sync::Mutex<()>,
     /// Monotonic completion instant of the most recent successful live fetch
     /// per `(route, endpoint, credential_scope)` key, used to coalesce
-    /// concurrent queued `force_refresh_for` callers into one live request.
+    /// concurrent queued callers into one live request.
     last_fetch_completed: Mutex<HashMap<String, std::time::Instant>>,
+    /// Monotonic completion instant of the most recent successful *explicit*
+    /// refresh (`force_refresh_for`). Kept separate from `last_fetch_completed`
+    /// so a stale non-explicit `prefetch_for` begun before a purchase can never
+    /// satisfy a later explicit refresh.
+    last_explicit_fetch_completed: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 /// The process-wide catalog cache.
@@ -870,18 +875,19 @@ impl CatalogCache {
             self.store_memory(disk.into_cached(disk_mtime));
             return Ok(());
         }
-        self.fetch_and_store(product, route, &endpoint, &scope)
+        self.fetch_and_store(product, route, &endpoint, &scope, false)
             .await
     }
 
     /// Explicit refresh for `product`: fetches live, bypassing fresh memory
-    /// and disk caches, while coalescing concurrent queued callers behind the
-    /// fetch gate into a single live request. On failure the last good catalog
-    /// is preserved and the error is surfaced to the caller.
+    /// and disk caches, while coalescing concurrent queued explicit callers
+    /// behind the fetch gate into a single live request. A stale non-explicit
+    /// `prefetch_for` begun earlier cannot satisfy this call. On failure the
+    /// last good catalog is preserved and the error is surfaced to the caller.
     pub(crate) async fn force_refresh_for(&self, product: Product) -> Result<()> {
         let (route, endpoint, scope) = current_route_for(product)
             .context("No Rayu credentials: sign in with /login or set RAYU_API_KEY")?;
-        self.fetch_and_store(product, route, &endpoint, &scope)
+        self.fetch_and_store(product, route, &endpoint, &scope, true)
             .await
     }
 
@@ -891,12 +897,21 @@ impl CatalogCache {
         route: CatalogRoute,
         endpoint: &str,
         credential_scope: &str,
+        explicit: bool,
     ) -> Result<()> {
         let requested_at = std::time::Instant::now();
         let key = memory_key(route, endpoint, credential_scope);
+        let expected_route = (route, endpoint.to_string(), credential_scope.to_string());
         let _gate = self.fetch_gate.lock().await;
-        if self
-            .last_fetch_completed
+        if current_route_for(product).as_ref() != Some(&expected_route) {
+            bail!("Rayu credentials changed while refreshing model catalog");
+        }
+        let coalesced_by = if explicit {
+            &self.last_explicit_fetch_completed
+        } else {
+            &self.last_fetch_completed
+        };
+        if coalesced_by
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&key)
@@ -913,6 +928,9 @@ impl CatalogCache {
         .and_then(|res| res);
         match fetched {
             Ok((models, default_subagent_model, subagent_tiers)) => {
+                if current_route_for(product).as_ref() != Some(&expected_route) {
+                    bail!("Rayu credentials changed while refreshing model catalog");
+                }
                 let disk_modified_at = save_disk(
                     endpoint,
                     route,
@@ -932,10 +950,17 @@ impl CatalogCache {
                     default_subagent_model,
                     subagent_tiers,
                 });
+                let completed_at = std::time::Instant::now();
                 self.last_fetch_completed
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(key, std::time::Instant::now());
+                    .insert(key.clone(), completed_at);
+                if explicit {
+                    self.last_explicit_fetch_completed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(key, completed_at);
+                }
                 Ok(())
             }
             Err(error) => {

@@ -1055,6 +1055,97 @@ impl App {
         self.open_model_picker_inner(false);
     }
 
+    fn is_rayu_picker_revalidation_target(&self) -> bool {
+        if self.is_remote {
+            self.remote_startup_phase.is_none()
+                && !self.auth_catalog_refresh_pending
+                && (self.remote_provider_name.as_deref().is_some_and(|name| {
+                    name.eq_ignore_ascii_case(crate::rayu::RAYU_PROVIDER_DISPLAY_NAME)
+                }) || self.remote_model_options.iter().any(|route| {
+                    route
+                        .provider
+                        .eq_ignore_ascii_case(crate::rayu::RAYU_PROVIDER_DISPLAY_NAME)
+                }))
+        } else {
+            (self
+                .provider
+                .name()
+                .eq_ignore_ascii_case(crate::rayu::RAYU_PROVIDER_DISPLAY_NAME)
+                || self
+                    .provider
+                    .display_name()
+                    .eq_ignore_ascii_case(crate::rayu::RAYU_PROVIDER_DISPLAY_NAME))
+                && (crate::rayu::has_usable_session() || crate::rayu::has_api_key())
+        }
+    }
+
+    fn try_claim_model_picker_revalidation(&mut self) -> bool {
+        const REVALIDATE_COOLDOWN: Duration = Duration::from_secs(2);
+        const REVALIDATE_STALE_GUARD: Duration = Duration::from_secs(30);
+        if !self.is_rayu_picker_revalidation_target() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(last_at) = self.model_picker_revalidate_last_at {
+            let elapsed = now.saturating_duration_since(last_at);
+            if self
+                .model_picker_revalidate_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && elapsed < REVALIDATE_STALE_GUARD
+            {
+                return false;
+            }
+            if elapsed < REVALIDATE_COOLDOWN {
+                return false;
+            }
+        }
+        self.model_picker_revalidate_last_at = Some(now);
+        self.model_picker_revalidate_in_flight
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    fn maybe_start_model_picker_revalidation(&mut self) {
+        if !self.try_claim_model_picker_revalidation() {
+            return;
+        }
+        if self.is_remote {
+            self.pending_remote_model_picker_revalidate = true;
+            return;
+        }
+        let provider = self.provider.clone();
+        let in_flight = std::sync::Arc::clone(&self.model_picker_revalidate_in_flight);
+        let run = async move {
+            struct ResetInFlight(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ResetInFlight {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _reset = ResetInFlight(in_flight);
+            if let Err(err) = provider.refresh_model_catalog().await {
+                crate::logging::debug(&format!(
+                    "Background model picker revalidation failed: {err}"
+                ));
+            }
+            crate::bus::Bus::global().publish_models_updated();
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(run);
+        } else {
+            std::thread::spawn(move || {
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    runtime.block_on(run);
+                } else {
+                    drop(run);
+                }
+            });
+        }
+    }
+
     fn open_model_picker_preserving_input(&mut self) {
         self.open_model_picker_inner(true);
     }
@@ -1140,6 +1231,10 @@ impl App {
         if self.auth_catalog_refresh_pending {
             self.open_loading_model_picker(&current_model);
             return;
+        }
+
+        if !preserve_input {
+            self.maybe_start_model_picker_revalidation();
         }
 
         // UI preferences may be local, but provider defaults must not be.
