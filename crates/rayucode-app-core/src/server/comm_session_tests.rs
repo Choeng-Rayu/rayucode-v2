@@ -1066,6 +1066,8 @@ async fn session_agent_models_update_and_spawn_while_coordinator_busy() {
     let child = child.lock().await;
     assert_eq!(child.provider_model(), "gpt-5.5");
     assert_eq!(child.session_provider_key().as_deref(), Some("openai-api"));
+    // The saved chat is named after the task, not after its first message.
+    assert_eq!(child.session_display_title_or_name(), "routing test");
     drop(child);
     crate::server::client_actions::set_session_agent_model(
         &agent,

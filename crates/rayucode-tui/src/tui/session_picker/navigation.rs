@@ -210,6 +210,7 @@ impl SessionPicker {
         modifiers: KeyModifiers,
     ) -> bool {
         match code {
+            KeyCode::Left | KeyCode::Right if self.fold_subagents(code) => true,
             KeyCode::Char('h') | KeyCode::Left => {
                 self.focus = PaneFocus::Preview;
                 true

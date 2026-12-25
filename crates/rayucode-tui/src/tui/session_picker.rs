@@ -60,6 +60,7 @@ mod render;
 mod saved_placement;
 mod session_view;
 mod source_filter;
+mod subagents;
 use session_view::highlight_buffer_matches;
 mod transcript_search;
 #[cfg(test)]
@@ -301,6 +302,7 @@ pub struct SessionPicker {
     reserved_panel_area: Option<Rect>,
     /// Whether to show debug/test/canary sessions
     show_test_sessions: bool,
+    subagents: subagents::Subagents,
     /// Current list filter mode
     filter_mode: SessionFilterMode,
     /// Active coding-agent source filter and interactive popup state
@@ -435,6 +437,7 @@ impl SessionPicker {
             search_row: None,
             reserved_panel_area: None,
             show_test_sessions: false,
+            subagents: Default::default(),
             filter_mode: SessionFilterMode::All,
             source_filter: source_filter::SourceFilterGroup::All,
             source_filter_popup_open: false,
@@ -506,6 +509,7 @@ impl SessionPicker {
             search_row: None,
             reserved_panel_area: None,
             show_test_sessions: false,
+            subagents: Default::default(),
             filter_mode: SessionFilterMode::All,
             source_filter: source_filter::SourceFilterGroup::All,
             source_filter_popup_open: false,
@@ -609,6 +613,7 @@ impl SessionPicker {
             search_row: None,
             reserved_panel_area: None,
             show_test_sessions: false,
+            subagents: Default::default(),
             filter_mode: SessionFilterMode::All,
             source_filter: source_filter::SourceFilterGroup::All,
             source_filter_popup_open: false,
@@ -1081,13 +1086,6 @@ impl SessionPicker {
         None
     }
 
-    fn push_visible_session(&mut self, session_ref: SessionRef) {
-        let session_idx = self.visible_sessions.len();
-        self.visible_sessions.push(session_ref);
-        self.items.push(PickerItem::Session);
-        self.item_to_session.push(Some(session_idx));
-    }
-
     /// Iterate the sessions currently visible in the list (post filter/search).
     pub(super) fn visible_session_iter(&self) -> impl Iterator<Item = &SessionInfo> + '_ {
         self.visible_sessions
@@ -1513,7 +1511,7 @@ impl SessionPicker {
             }
             KeyCode::Down => self.next(),
             KeyCode::Up => self.previous(),
-            _ => {}
+            _ => _ = self.fold_subagents(code),
         }
         Ok(OverlayAction::Continue)
     }

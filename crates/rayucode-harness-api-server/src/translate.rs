@@ -4,6 +4,7 @@
 mod control_replies;
 mod credentials;
 mod turn_identity;
+mod workers;
 #[cfg(test)]
 mod turn_identity_tests;
 
@@ -1083,7 +1084,10 @@ impl BridgeState {
                 // Rayu sessions just to discard them after filtering; keep only
                 // already-imported sessions whose source matches the filter.
                 let mut ids: BTreeSet<String> = if include_native_rayu {
-                    Self::stored_session_ids(limit).into_iter().collect()
+                    limit
+                        .map_or_else(|| Self::stored_session_ids(None), workers::newest)
+                        .into_iter()
+                        .collect()
                 } else {
                     Self::stored_session_ids(None)
                         .into_iter()
@@ -1117,8 +1121,7 @@ impl BridgeState {
                     recent.sort_unstable_by_key(|id| {
                         std::cmp::Reverse(Self::session_modified_ms(id))
                     });
-                    recent.truncate(limit);
-                    ids = recent.into_iter().collect();
+                    ids = workers::page(recent, limit).into_iter().collect();
                     ids.extend(saved_ids);
                     if include_native_rayu && let Some(attached) = self.session_id.clone() {
                         ids.insert(attached);
@@ -1159,6 +1162,12 @@ impl BridgeState {
                     .collect();
                 let mut metadata = metadata;
                 Self::backfill_prompt_titles(&ids, &indexed_metadata, &mut metadata);
+                // The agents of a swarm share the title of their todo lane.
+                for (id, metadata) in &mut metadata {
+                    if metadata.todo_title.is_some() && workers::parent(id).is_some() {
+                        metadata.todo_title = None;
+                    }
+                }
                 let metadata_loaded = list_started.elapsed();
                 for id in &ids {
                     if !self.session_dirs.contains_key(id)
@@ -1250,6 +1259,7 @@ impl BridgeState {
                     })
                     .collect();
                 rayucode_harness_api::enrich_sessions_from_local_swarm_state(&mut sessions);
+                workers::describe(&mut sessions);
                 rayucode_harness_api::enrich_sessions_from_local_edit_stats(&mut sessions);
 
                 if include_external {
@@ -4314,6 +4324,7 @@ impl BridgeState {
                 rayucode_harness_api::enrich_sessions_from_local_swarm_state(std::slice::from_mut(
                     session,
                 ));
+                workers::describe(std::slice::from_mut(session));
             }
         }
         frames

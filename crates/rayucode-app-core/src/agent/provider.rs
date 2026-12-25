@@ -451,6 +451,17 @@ impl Agent {
         Ok(self.session.display_title_or_name().to_string())
     }
 
+    /// Name the chat of a spawned agent after its task, so it can still be
+    /// found when the swarm is gone. Chats people started keep their title.
+    pub(crate) fn name_worker_chat(&mut self, task_text: &str) {
+        if self.session.is_debug
+            && self.session.parent_id.is_some()
+            && let Some(task) = rayucode_swarm_core::derive_swarm_task_label(task_text)
+        {
+            self.session.title = Some(task);
+        }
+    }
+
     pub fn session_display_title_or_name(&self) -> String {
         self.session.display_title_or_name().to_string()
     }

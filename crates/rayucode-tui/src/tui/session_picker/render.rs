@@ -226,7 +226,16 @@ impl SessionPicker {
             Style::default().fg(Color::White)
         };
 
-        let debug_marker = if session.is_debug { " 🧪" } else { "" };
+        let debug_marker = if session.is_debug && !session.is_subagent() {
+            " 🧪"
+        } else {
+            ""
+        };
+        // Agents sit under the chat that started them.
+        let branch = match self.subagent_depth(session) {
+            0 => String::new(),
+            depth => format!("{}└ ", "  ".repeat(depth)),
+        };
         let saved_marker = if session.saved { " 📌" } else { "" };
         // The marks only mean something once at least one session is picked.
         let selection_marker = match (is_marked, self.selected_session_ids.is_empty()) {
@@ -253,6 +262,7 @@ impl SessionPicker {
             .map(|span| Span::styled(crate::tui::khmer_text::pack(&span.content), span.style));
         let mut line1_spans = vec![
             Span::styled(selection_marker, selection_style),
+            Span::styled(branch.clone(), Style::default().fg(dimmer)),
             Span::styled(
                 format!("{}{}", session.icon, " ".repeat(icon_pad.max(1))),
                 Style::default().fg(rgb(110, 210, 255)),
@@ -299,10 +309,19 @@ impl SessionPicker {
         // Identity and todo dots above, directory and last activity below.
         // Trailing indicators are reserved before truncating each row's left side.
         // The indent puts the directory right under the title.
-        let mut detail_spans = vec![Span::raw(
-            " ".repeat(unicode_width::UnicodeWidthStr::width(selection_marker) + 3),
-        )];
-        if let Some(dir) = session.working_dir.as_deref() {
+        let mut detail_spans = vec![Span::raw(" ".repeat(
+            unicode_width::UnicodeWidthStr::width(selection_marker) + branch.chars().count() + 3,
+        ))];
+        // First, because the folder is cut off in a narrow panel.
+        if let Some(label) = self.subagent_count_label(session) {
+            let style = Style::default().fg(rgb(186, 139, 255));
+            detail_spans.push(Span::styled(label, style));
+            detail_spans.push(Span::styled(" · ", Style::default().fg(dimmer)));
+        }
+        if let Some(detail) = self.subagent_detail(session) {
+            let style = Style::default().fg(dim);
+            detail_spans.extend(Self::highlight_spans(&detail, &highlight_tokens, style));
+        } else if let Some(dir) = session.working_dir.as_deref() {
             let cloud = if session.server_icon.as_deref() == Some("☁") {
                 "☁ "
             } else {
@@ -316,7 +335,7 @@ impl SessionPicker {
         } else {
             detail_spans.push(Span::styled("No directory", Style::default().fg(dimmer)));
         }
-        if same_dir {
+        if same_dir && !session.is_subagent() {
             detail_spans.push(Span::styled(
                 "  ▸ here",
                 Style::default()
@@ -687,13 +706,13 @@ impl SessionPicker {
             ));
         } else {
             title_parts.push(Span::styled(
-                format!(" {} ", self.visible_sessions.len()),
+                format!(" {} ", self.own_row_count()),
                 Style::default()
                     .fg(rgb(200, 200, 200))
                     .add_modifier(Modifier::BOLD),
             ));
             title_parts.push(Span::styled(
-                if self.visible_sessions.len() == 1 {
+                if self.own_row_count() == 1 {
                     "chat"
                 } else {
                     "chats"
@@ -802,21 +821,20 @@ impl SessionPicker {
             } else {
                 "Ctrl+A all chats"
             };
-            fit_hints(
-                &[
-                    "Enter open",
-                    "↑↓ move",
-                    if self.search_query.is_empty() {
-                        "Esc more keys"
-                    } else {
-                        "Esc clear"
-                    },
-                    scope,
-                    "Tab more filters",
-                    "Ctrl+W delete word",
-                ],
-                usize::from(area.width).saturating_sub(4),
-            )
+            let mut hints = vec!["Enter open"];
+            hints.extend(self.subagent_hint());
+            hints.extend([
+                "↑↓ move",
+                if self.search_query.is_empty() {
+                    "Esc more keys"
+                } else {
+                    "Esc clear"
+                },
+                scope,
+                "Tab more filters",
+                "Ctrl+W delete word",
+            ]);
+            fit_hints(&hints, usize::from(area.width).saturating_sub(4))
         } else {
             // Most useful keys first; whatever does not fit the box is left
             // out instead of being cut off mid-word at the border.
@@ -829,20 +847,19 @@ impl SessionPicker {
                     ("Enter new terminal", "Ctrl+Enter in place")
                 }
             };
-            fit_hints(
-                &[
-                    enter,
-                    "y copy ID",
-                    "↑↓ move",
-                    "/ search",
-                    "Space select",
-                    "q close",
-                    ctrl_enter,
-                    "h/l focus",
-                    "d debug",
-                ],
-                usize::from(area.width).saturating_sub(4),
-            )
+            let mut hints = vec![enter];
+            hints.extend(self.subagent_hint());
+            hints.extend([
+                "y copy ID",
+                "↑↓ move",
+                "/ search",
+                "Space select",
+                "q close",
+                ctrl_enter,
+                "h/l focus",
+                "d debug",
+            ]);
+            fit_hints(&hints, usize::from(area.width).saturating_sub(4))
         };
         if self.selected_live_claude_target().is_some() && !self.search_active {
             help = format!(" T take over live Claude ·{}", help);

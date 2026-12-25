@@ -714,6 +714,9 @@ async fn spawn_swarm_agent_with_policy(
     // spawn `label` wins; otherwise the label is derived from the initial prompt.
     if let Some(label_text) = label.as_deref().or(initial_message.as_deref()) {
         set_member_task_label(&new_session_id, label_text, swarm_members).await;
+        if let Some(agent) = sessions.read().await.get(&new_session_id).cloned() {
+            agent.lock().await.name_worker_chat(label_text);
+        }
     }
     let swarm_state = SwarmState {
         members: Arc::clone(swarm_members),
