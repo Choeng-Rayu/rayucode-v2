@@ -63,8 +63,8 @@ fn breakpoints_anchor_on_assistant_messages_and_survive_trailing_memory() {
         "<memory>relevant recall injected for this turn</memory>",
     ));
 
-    let base_api = format_messages_with_cache(format_messages(&base), false);
-    let mem_api = format_messages_with_cache(format_messages(&with_memory), false);
+    let base_api = format_messages_with_cache(format_messages(&base, "claude-test"), false);
+    let mem_api = format_messages_with_cache(format_messages(&with_memory, "claude-test"), false);
 
     assert_eq!(breakpoint_anchors(&base_api), breakpoint_anchors(&mem_api));
     assert_eq!(cached_prefix_json(&base_api), cached_prefix_json(&mem_api));
@@ -113,7 +113,90 @@ fn trailing_assistant_message_gets_continuation_user_turn() {
         text_msg(Role::User, "Hello"),
         text_msg(Role::Assistant, "Partial reply"),
     ];
-    let formatted = format_messages(&messages);
+    let formatted = format_messages(&messages, "claude-test");
     assert_eq!(formatted.len(), 3);
     assert_eq!(formatted[2].role, "user");
+}
+
+/// One step of a tool loop, stored the way the agent stores it.
+fn tool_step(thinking: ContentBlock) -> Vec<Message> {
+    let mut step = text_msg(Role::Assistant, "I read the code first.");
+    step.content.extend([
+        thinking,
+        ContentBlock::ToolUse {
+            id: "call_1".to_string(),
+            name: "read".to_string(),
+            input: json!({"file_path": "app.py"}),
+            thought_signature: None,
+        },
+    ]);
+    let mut result = text_msg(Role::User, "");
+    result.content = vec![ContentBlock::ToolResult {
+        tool_use_id: "call_1".to_string(),
+        content: "print('app')".to_string(),
+        is_error: None,
+    }];
+    vec![text_msg(Role::User, "Use Option A"), step, result]
+}
+
+fn unsigned(text: &str) -> ContentBlock {
+    ContentBlock::Reasoning {
+        text: text.to_string(),
+    }
+}
+
+fn wire(messages: &[Message], model: &str) -> Value {
+    serde_json::to_value(format_messages(messages, model)).expect("serialize messages")
+}
+
+#[test]
+fn a_model_that_does_not_sign_gets_its_thinking_back_in_a_tool_loop() {
+    let messages = tool_step(unsigned("Plan for Option A: read, write, finish."));
+    for model in ["deepseek-4.1-flash-1017-special", "glm-5.4", "qwen4-max"] {
+        let sent = wire(&messages, model);
+        assert_eq!(
+            sent[1]["content"][0],
+            json!({
+                "type": "thinking",
+                "thinking": "Plan for Option A: read, write, finish.",
+                "signature": ""
+            }),
+            "{model} would have to plan again"
+        );
+        assert_eq!(sent[1]["content"][1]["type"], "text");
+        assert_eq!(sent[1]["content"][2]["type"], "tool_use");
+        assert_eq!(sent[2]["content"][0]["type"], "tool_result");
+    }
+}
+
+#[test]
+fn claude_never_gets_thinking_without_a_signature() {
+    let messages = tool_step(unsigned("from another model"));
+    let sent = wire(&messages, "claude-sonnet-5.5");
+    assert_eq!(sent[1]["content"][0]["type"], "text");
+    assert!(!sent.to_string().contains("thinking"));
+
+    let signed = tool_step(ContentBlock::AnthropicThinking {
+        thinking: "my own".to_string(),
+        signature: "sig-1".to_string(),
+    });
+    assert!(
+        wire(&signed, "claude-sonnet-5.5")
+            .to_string()
+            .contains("sig-1")
+    );
+}
+
+#[test]
+fn thinking_alone_is_not_sent_as_an_answer() {
+    let mut empty_reply = text_msg(Role::Assistant, "");
+    empty_reply.content = vec![unsigned("I wonder...")];
+    let messages = vec![
+        text_msg(Role::User, "Hello"),
+        empty_reply,
+        text_msg(Role::User, "Go on"),
+    ];
+    let sent = wire(&messages, "deepseek-4.1-flash-1017-special");
+    assert_eq!(sent.as_array().map(Vec::len), Some(1));
+    assert_eq!(sent[0]["role"], "user");
 }

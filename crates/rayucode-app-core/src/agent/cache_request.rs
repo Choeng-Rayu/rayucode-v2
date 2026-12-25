@@ -87,6 +87,7 @@ pub(super) fn kv_cache_request_event(
         ephemeral_hash,
         ephemeral_chars,
         ephemeral_message_count: ephemeral_messages.len(),
+        reread_expected: crate::message::finished_turn_loses_thinking(messages),
     }
 }
 
@@ -136,11 +137,15 @@ impl Agent {
             message_hashes,
             message_count,
             tool_count,
+            reread_expected,
             ..
         } = event
         else {
             return;
         };
+        if *reread_expected {
+            self.kv_cache_monitor.reset();
+        }
         let provider = self.kv_cache_provider_identity();
         let route = crate::kv_cache_monitor::RequestRoute {
             cache_ttl_secs: crate::provider::cache_ttl_for_provider_model(&provider, Some(model)),

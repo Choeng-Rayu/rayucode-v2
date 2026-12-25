@@ -23,21 +23,24 @@ use serde_json::Value;
 /// endpoints.
 pub(crate) const CONTINUATION_USER_TURN: &str = "Continue.";
 
-pub(crate) fn format_messages(messages: &[Message]) -> Vec<ApiMessage> {
-    format_messages_with_tools(messages, &[])
+pub(crate) fn format_messages(messages: &[Message], model: &str) -> Vec<ApiMessage> {
+    format_messages_with_native(messages, &[], false, accepts_unsigned_thinking(model))
 }
 
-pub(crate) fn format_messages_with_tools(
-    messages: &[Message],
-    api_tools: &[ApiTool],
-) -> Vec<ApiMessage> {
-    format_messages_with_native(messages, api_tools, false)
+/// Whether thinking without a signature can be sent back to `model`.
+///
+/// Claude rejects a thinking block whose signature is not its own. The other
+/// hosted models never sign, and the gateway marks their thinking with an
+/// empty signature. They need it back to go on with a plan after a tool call.
+fn accepts_unsigned_thinking(model: &str) -> bool {
+    !model.to_ascii_lowercase().contains("claude")
 }
 
 pub(crate) fn format_messages_with_native(
     messages: &[Message],
     api_tools: &[ApiTool],
     native_replay: bool,
+    unsigned_thinking: bool,
 ) -> Vec<ApiMessage> {
     use std::collections::HashSet;
     let available: HashSet<&str> = api_tools.iter().map(|tool| tool.name.as_str()).collect();
@@ -80,7 +83,8 @@ pub(crate) fn format_messages_with_native(
             Role::Assistant => "assistant",
         };
 
-        let mut content = format_content_blocks_with_native(&msg.content, native_replay);
+        let mut content =
+            format_content_blocks_with_native(&msg.content, native_replay, unsigned_thinking);
         apply_tool_references(&mut content, &msg.content, &available);
 
         if !content.is_empty() {
@@ -237,6 +241,7 @@ fn is_paused_server_tool_turn(message: &ApiMessage) -> bool {
 fn format_content_blocks_with_native(
     blocks: &[ContentBlock],
     native_replay: bool,
+    unsigned_thinking: bool,
 ) -> Vec<ApiContentBlock> {
     let mut result: Vec<ApiContentBlock> = Vec::new();
     let mut native_call_inputs: std::collections::HashMap<String, Value> =
@@ -298,6 +303,20 @@ fn format_content_blocks_with_native(
                     signature: signature.clone(),
                 });
             }
+            ContentBlock::Reasoning { text } if unsigned_thinking && !text.trim().is_empty() => {
+                // The model thinks before it writes, but the text is stored first.
+                let position = result
+                    .iter()
+                    .take_while(|block| matches!(block, ApiContentBlock::Thinking { .. }))
+                    .count();
+                result.insert(
+                    position,
+                    ApiContentBlock::Thinking {
+                        thinking: text.clone(),
+                        signature: String::new(),
+                    },
+                );
+            }
             ContentBlock::ToolUse {
                 id, name, input, ..
             } => {
@@ -356,6 +375,12 @@ fn format_content_blocks_with_native(
             }
             _ => {}
         }
+    }
+    // Thinking without an answer or a tool call is an empty reply. Leave it out.
+    if result.iter().all(
+        |block| matches!(block, ApiContentBlock::Thinking { signature, .. } if signature.is_empty()),
+    ) {
+        result.clear();
     }
     result
 }

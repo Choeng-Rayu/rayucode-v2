@@ -4161,7 +4161,7 @@ impl App {
                                 ("route_api_method", route_selection.api_method.clone()),
                                 (
                                     "effort",
-                                    effort.clone().unwrap_or_else(|| "none".to_string()),
+                                    effort.clone().unwrap_or_else(|| "not set".to_string()),
                                 ),
                                 ("remote", self.is_remote.to_string()),
                             ],

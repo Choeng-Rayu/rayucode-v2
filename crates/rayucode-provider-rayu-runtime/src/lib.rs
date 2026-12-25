@@ -240,7 +240,7 @@ impl RayuProvider {
 
         let cache_ttl_1h = rayucode_base::provider::anthropic::is_cache_ttl_1h()
             && model.to_ascii_lowercase().contains("claude");
-        let mut api_messages = format_messages(messages);
+        let mut api_messages = format_messages(messages, &model);
         attach_tool_thought_signatures(&mut api_messages, messages);
         let api_messages = format_messages_with_cache(api_messages, cache_ttl_1h);
         let api_tools = if supports_tools == Some(false) {

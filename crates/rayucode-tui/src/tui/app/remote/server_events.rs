@@ -775,6 +775,7 @@ fn handle_server_event_inner(
             ephemeral_hash,
             ephemeral_chars,
             ephemeral_message_count,
+            reread_expected,
         } => {
             remote.reset_call_output_tokens_seen();
             app.begin_remote_kv_cache_request(app_mod::KvCacheRequestSignature {
@@ -791,6 +792,9 @@ fn handle_server_event_inner(
                 ephemeral_chars,
                 ephemeral_message_count,
             });
+            if reread_expected {
+                app.expect_kv_cache_reread();
+            }
             false
         }
         ServerEvent::ConnectionType { connection } => {

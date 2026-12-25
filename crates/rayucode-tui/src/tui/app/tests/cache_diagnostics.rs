@@ -291,3 +291,54 @@ fn kv_cache_openai_tail_rounding_is_below_miss_threshold() {
     assert_eq!(App::kv_cache_min_missed_tokens("openai-api"), 2_048);
     assert_eq!(App::kv_cache_min_missed_tokens("anthropic"), 1_024);
 }
+
+#[test]
+fn rereading_a_finished_turn_without_its_thinking_is_not_a_cache_miss() {
+    let mut app = create_test_app();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    app.is_remote = true;
+    app.remote_provider_name = Some("Rayu".to_string());
+    app.remote_provider_model = Some("deepseek-4.1-flash-1017-special".to_string());
+
+    // The last value: how much of the 60k tokens the provider still had.
+    for (reread_expected, cached, notices) in
+        [(false, 0, 0), (true, 12_000, 0), (false, 12_000, 1)]
+    {
+        app.handle_server_event(
+            crate::protocol::ServerEvent::KvCacheRequest {
+                system_static_hash: 1,
+                tools_hash: 2,
+                messages_hash: 3,
+                message_hashes: vec![11, 22],
+                message_count: 2,
+                tool_count: 1,
+                system_static_chars: 10,
+                tools_json_chars: 20,
+                messages_json_chars: 30,
+                ephemeral_hash: None,
+                ephemeral_chars: 0,
+                ephemeral_message_count: 0,
+                reread_expected,
+            },
+            &mut remote,
+        );
+        app.handle_server_event(
+            crate::protocol::ServerEvent::TokenUsage {
+                effective_budget: None,
+                input: 60_000 - cached,
+                output: 10,
+                cache_read_input: Some(cached),
+                cache_creation_input: Some(60_000 - cached),
+            },
+            &mut remote,
+        );
+        let shown = app
+            .display_messages()
+            .iter()
+            .filter(|message| message.content.contains("KV cache"))
+            .count();
+        assert_eq!(shown, notices, "reread_expected={reread_expected}");
+    }
+}

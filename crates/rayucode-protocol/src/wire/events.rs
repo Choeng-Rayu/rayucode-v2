@@ -286,6 +286,10 @@ pub enum ServerEvent {
         ephemeral_chars: usize,
         #[serde(default)]
         ephemeral_message_count: usize,
+        /// Part of the cache is read again on purpose: the thinking of the
+        /// finished turn is no longer sent. This is not a cache miss.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reread_expected: bool,
     },
 
     /// Daemon-classified KV (prompt) cache miss for the request that just

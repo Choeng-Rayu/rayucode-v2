@@ -528,10 +528,25 @@ pub(super) async fn handle_set_reasoning_effort(
     id: u64,
     effort: String,
     agent: &Arc<Mutex<Agent>>,
+    provider: Option<Arc<dyn Provider>>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
     let result = if let Ok(mut agent_guard) = agent.try_lock() {
         agent_guard.set_reasoning_effort(&effort)
+    } else if let Some(provider) = provider {
+        // A turn can run for many minutes. Its next model call already reads
+        // the new effort from the provider. The session is saved after the turn.
+        let result = provider.set_reasoning_effort(&effort);
+        if result.is_ok() {
+            spawn_deferred_agent_mutation(
+                "save_reasoning_effort",
+                id,
+                Arc::clone(agent),
+                client_event_tx.clone(),
+                save_current_reasoning_effort,
+            );
+        }
+        result.map(|()| provider.reasoning_effort())
     } else {
         spawn_deferred_reasoning_effort_change(
             id,
@@ -543,6 +558,18 @@ pub(super) async fn handle_set_reasoning_effort(
     };
 
     send_reasoning_effort_result(id, result, client_event_tx);
+}
+
+/// Save what the provider uses now, so that the last of several changes wins.
+fn save_current_reasoning_effort(
+    agent: &mut Agent,
+    _client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+) {
+    if let Some(effort) = agent.provider_handle().reasoning_effort()
+        && let Err(error) = agent.set_reasoning_effort(&effort)
+    {
+        crate::logging::warn(&format!("Could not save the reasoning effort: {error}"));
+    }
 }
 
 fn send_reasoning_effort_result(
