@@ -4,9 +4,9 @@
 mod control_replies;
 mod credentials;
 mod turn_identity;
-mod workers;
 #[cfg(test)]
 mod turn_identity_tests;
+mod workers;
 
 use crate::background_progress::parse_background_notification;
 use control_replies::SimpleKind;

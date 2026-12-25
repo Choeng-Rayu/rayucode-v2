@@ -1832,9 +1832,8 @@ fn parse_rayu_session_info(
     );
 
     let is_agent = session.is_debug && session.parent_id.is_some();
-    let title =
-        super::subagents::saved_title(stem, is_agent, session.custom_title, session.title)
-            .unwrap_or_else(|| short_name.clone());
+    let title = super::subagents::saved_title(stem, is_agent, session.custom_title, session.title)
+        .unwrap_or_else(|| short_name.clone());
     let search_index = build_search_index_from_summary(
         stem,
         &short_name,
