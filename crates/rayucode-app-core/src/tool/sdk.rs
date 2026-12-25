@@ -27,15 +27,8 @@ pub(crate) struct ConnectionGuard(pub String);
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
-        // Unlike general SDK restrictions, this temporary bridge has no
-        // built-in override to protect after disconnect. Keeping it would
-        // permanently block reload if its grant expires before reconnect.
         state.overlays.retain(|_, overlay| {
-            !(overlay.owner == self.0
-                && overlay.config.enabled.is_none()
-                && overlay.config.disabled.is_empty()
-                && overlay.config.custom.len() == 1
-                && overlay.config.custom[0].name == "cloud_environment")
+            overlay.owner != self.0 || !is_temporary_cloud_bridge(&overlay.config)
         });
         for overlay in state.overlays.values_mut().filter(|o| o.owner == self.0) {
             // Retain definitions and denies, but never fall back to a built-in override.
@@ -43,6 +36,15 @@ impl Drop for ConnectionGuard {
         }
         state.pending.retain(|_, pending| pending.owner != self.0);
     }
+}
+
+/// Unlike general SDK restrictions, this temporary bridge has no built-in
+/// override to protect once its owner is gone. Its owner registers it again
+/// after a reconnect while the grant is still valid.
+fn is_temporary_cloud_bridge(config: &SessionToolConfig) -> bool {
+    config.enabled.is_none()
+        && config.disabled.is_empty()
+        && matches!(config.custom.as_slice(), [only] if only.name == "cloud_environment")
 }
 
 pub(crate) fn remove_session(session: &str) {
@@ -143,11 +145,45 @@ pub(crate) fn config(session: &str) -> Option<SessionToolConfig> {
         .map(|o| o.config.clone())
 }
 
-/// These owner-scoped callbacks and tool restrictions are intentionally not
-/// persisted. An automatic upgrade must not silently discard or broaden them.
-pub(crate) fn has_runtime_overlays() -> bool {
+/// Whether an app still owes the answer to a tool call. An upgrade would lose it.
+pub(crate) fn callback_in_progress() -> bool {
     let state = STATE.read().unwrap_or_else(|e| e.into_inner());
-    !state.overlays.is_empty() || !state.pending.is_empty()
+    !state.pending.is_empty()
+}
+
+/// The tool settings the next version of the engine has to continue with.
+///
+/// An upgrade ends every connection, so the settings of an open chat are kept
+/// exactly as after a disconnect: definitions and denies stay, and the custom
+/// tools answer again once their app has registered them. Nothing is broadened
+/// while the app is on its way back. A chat that is not open has no settings to
+/// keep, the same as when its last window closes.
+pub(crate) fn settings_to_hand_over(
+    is_open: impl Fn(&str) -> bool,
+) -> HashMap<String, SessionToolConfig> {
+    let state = STATE.read().unwrap_or_else(|e| e.into_inner());
+    state
+        .overlays
+        .iter()
+        .filter(|(session, overlay)| {
+            is_open(session) && !is_temporary_cloud_bridge(&overlay.config)
+        })
+        .map(|(session, overlay)| (session.clone(), overlay.config.clone()))
+        .collect()
+}
+
+/// Continue with the settings of the version that ran before this one. They
+/// have no owner yet, so the first app that registers tools for the chat takes
+/// them over.
+pub(crate) fn take_over(settings: HashMap<String, SessionToolConfig>) {
+    let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
+    for (session, config) in settings {
+        state.overlays.entry(session).or_insert(Overlay {
+            config,
+            owner: String::new(),
+            sender: None,
+        });
+    }
 }
 
 pub(crate) fn custom(session: &str, name: &str) -> bool {

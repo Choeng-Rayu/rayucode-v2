@@ -59,6 +59,7 @@ pub use comm_session::{
 };
 pub use group_transfer::{GroupTransferBundle, GroupTransferSelection, GroupTransferSession};
 pub use swarm_persistence::{PersistedSwarmMember, PersistedSwarmState, PersistedVersionedPlan};
+mod idle_chat;
 mod idle_hibernation;
 mod jade_relay;
 mod lane_dispatch;
@@ -88,6 +89,7 @@ mod swarm_persistence;
 pub(crate) mod swarm_todo_link;
 mod swarm_watchdog;
 mod turn_failover;
+mod upgrade_handover;
 mod util;
 mod worker_revive;
 
@@ -2463,6 +2465,10 @@ impl Server {
                 self.socket_path.display()
             );
         }
+
+        // Before anyone can connect: a chat must never be open without the
+        // limits its app has set.
+        upgrade_handover::take_over();
 
         // Remove existing sockets (uses transport abstraction for cross-platform cleanup)
         crate::transport::remove_socket(&self.socket_path);

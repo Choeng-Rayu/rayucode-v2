@@ -1,4 +1,5 @@
 //! Packaged local upgrades deliberately do not use the interrupting reload path.
+use super::upgrade_handover::Handover;
 use crate::protocol::ServerEvent;
 use crate::runtime_activity::ActivityGate;
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +15,10 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, OwnedRwLockWriteGuard};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The system checks a program file when it runs for the first time, which every
+/// new version does here. That takes over a second on a fast computer. The
+/// bridge gives up on the answer after 10 seconds.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_REPORT_BYTES: u64 = 64 * 1024;
 
 fn validate_path(candidate: &Path) -> Result<VerifiedUpgradeCandidate> {
@@ -186,8 +190,14 @@ pub(super) async fn handle(
                 return write_direct_event(writer, &status(id, "busy", "Runtime upgrade deferred: completion delivery is pending. Existing work was not interrupted.")).await;
             }
         };
-        let checkpoint = checkpoint_sessions(sessions);
-        let (_session_index, _idle_agents) = match checkpoint {
+        let request_id = crate::id::new_id("packaged_upgrade");
+        let checkpoint = checkpoint_sessions(sessions).and_then(|(index, agents)| {
+            let handover = Handover::write(&request_id, |id| index.contains_key(id))?;
+            Ok((index, agents, handover))
+        });
+        // The handover deletes its file when dropped, so only a new version that
+        // really started finds it.
+        let (_session_index, _idle_agents, handover) = match checkpoint {
             Ok(checkpoint) => checkpoint,
             Err(error) => {
                 drop(prepared);
@@ -217,10 +227,10 @@ pub(super) async fn handle(
             ),
         )
         .await??;
-        let request_id = crate::id::new_id("packaged_upgrade");
         super::write_reload_state(&request_id, "packaged", super::ReloadPhase::Starting, None);
         let mut command =
             build_upgrade_serve_command(&prepared.verified, &super::socket_path(), &request_id);
+        handover.announce_to(&mut command);
         // Do not unlink sockets first. On Unix CLOEXEC closes their listeners on
         // success and the new server removes stale paths. On Windows the detached
         // replacement waits for this PID to exit so the named pipe releases cleanly.
@@ -349,8 +359,8 @@ fn checkpoint_sessions(
     Vec<tokio::sync::OwnedMutexGuard<crate::agent::Agent>>,
 )> {
     ensure!(
-        !crate::tool::sdk::has_runtime_overlays(),
-        "session-local SDK tool restrictions/callbacks must be reconfigured before an automatic upgrade can proceed"
+        !crate::tool::sdk::callback_in_progress(),
+        "an app is still answering a tool call"
     );
     let index = sessions.try_read().context("session index is changing")?;
     let mut agents = Vec::with_capacity(index.len());

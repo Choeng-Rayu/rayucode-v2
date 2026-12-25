@@ -138,6 +138,47 @@ fn busy_agent_checkpoint_never_waits_and_idle_index_stays_reserved() {
         });
 }
 
+#[test]
+fn registered_app_tools_allow_the_upgrade_but_a_running_app_tool_does_not() {
+    use crate::protocol::{SessionToolConfig, SessionToolDefinition};
+    use crate::tool::sdk;
+    let _env = crate::storage::lock_test_env();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime")
+        .block_on(async {
+            let _home = TestHome::new();
+            let session = "upgrade-with-app-tools";
+            let sessions = Arc::new(crate::server::session_manager::SessionManager::from_agents(
+                std::collections::HashMap::from([(
+                    session.into(),
+                    Arc::new(Mutex::new(idle_agent())),
+                )]),
+            ));
+            let (tx, mut app) = tokio::sync::mpsc::unbounded_channel();
+            let tools = SessionToolConfig {
+                custom: vec![SessionToolDefinition {
+                    name: "open_page".into(),
+                    description: "An app's tool".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }],
+                ..Default::default()
+            };
+            sdk::configure(session, "app", tools, tx).unwrap();
+            checkpoint_sessions(&sessions).expect("an open app is no reason to wait");
+
+            let call = tokio::spawn(sdk::execute(session, "open_page", serde_json::Value::Null));
+            app.recv().await.expect("the app is asked");
+            let error = checkpoint_sessions(&sessions)
+                .err()
+                .expect("its answer is due");
+            assert!(error.to_string().contains("still answering"), "{error}");
+            call.abort();
+            sdk::remove_session(session);
+        });
+}
+
 fn candidate_in_home(version: &str) -> (TestHome, PathBuf, VerifiedUpgradeCandidate) {
     let home = TestHome::new();
     let builds = home.1.path().join("builds");
