@@ -336,6 +336,8 @@ impl Agent {
         Option<PermissionMode>,
         crate::prompt::ContextInfo,
     ) {
+        // The effort can change while a turn runs.
+        self.sync_session_reasoning_effort();
         let (tools, mode) = self.tool_definitions_with_mode().await;
         let (mut prompt, info) = self.build_system_prompt_split_with_info(None);
         if let Some(mode) =

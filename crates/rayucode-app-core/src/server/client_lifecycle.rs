@@ -3937,7 +3937,7 @@ pub(super) async fn handle_client(
                 if let Some(target_session_id) = target_session_id {
                     let target_agent = { sessions.read().await.get(&target_session_id).cloned() };
                     if let Some(target_agent) = target_agent {
-                        handle_set_reasoning_effort(id, effort, &target_agent, &client_event_tx)
+                        handle_set_reasoning_effort(id, effort, &target_agent, None, &client_event_tx)
                             .await;
                     } else {
                         let _ = client_event_tx.send(ServerEvent::ReasoningEffortChanged {
@@ -3947,7 +3947,7 @@ pub(super) async fn handle_client(
                         });
                     }
                 } else {
-                    handle_set_reasoning_effort(id, effort, &agent, &client_event_tx).await;
+                    handle_set_reasoning_effort(id, effort, &agent, session_control.provider_handle(), &client_event_tx).await;
                 }
             }
 

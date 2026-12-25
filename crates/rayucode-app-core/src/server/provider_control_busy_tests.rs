@@ -236,7 +236,7 @@ async fn set_reasoning_effort_does_not_wait_for_busy_agent_lock() {
 
     timeout(
         Duration::from_millis(100),
-        handle_set_reasoning_effort(7, "low".to_string(), &agent, &client_event_tx),
+        handle_set_reasoning_effort(7, "low".to_string(), &agent, None, &client_event_tx),
     )
     .await
     .expect("reasoning effort changes must not wait for a busy agent mutex");
@@ -257,6 +257,52 @@ async fn set_reasoning_effort_does_not_wait_for_busy_agent_lock() {
             error: None,
         }) if effort == "low"
     ));
+}
+
+#[tokio::test]
+async fn set_reasoning_effort_reaches_the_running_turn_and_is_saved_after_it() {
+    let _guard = crate::storage::lock_test_env();
+    let _runtime = IsolatedRuntimeDir::new();
+    let id = "session_effort_during_turn";
+    let (provider, agent, tx, mut rx) = test_agent(id).await;
+    let mut running_turn = agent.lock().await;
+    running_turn.persist_session_now().expect("save session");
+
+    // The user turns thinking off while the model is busy, then changes again.
+    for (request, effort) in [(20, "none"), (21, "low")] {
+        timeout(
+            Duration::from_millis(100),
+            handle_set_reasoning_effort(
+                request,
+                effort.to_string(),
+                &agent,
+                Some(running_turn.provider_handle()),
+                &tx,
+            ),
+        )
+        .await
+        .expect("the change must not wait for the turn");
+        assert_eq!(provider.reasoning_effort().as_deref(), Some(effort));
+        assert!(
+            matches!(rx.try_recv(), Ok(ServerEvent::ReasoningEffortChanged {
+            id: actual, effort: Some(confirmed), error: None,
+        }) if actual == request && confirmed == effort)
+        );
+    }
+    drop(running_turn);
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let saved = crate::session::Session::load(id).ok();
+            if saved.and_then(|s| s.reasoning_effort).as_deref() == Some("low") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the last choice is saved after the turn");
+    assert!(rx.try_recv().is_err(), "one confirmation for each change");
 }
 
 #[tokio::test]
