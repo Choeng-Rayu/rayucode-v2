@@ -516,6 +516,15 @@ pub enum ServerEvent {
         active_messages: Option<usize>,
     },
 
+    /// A background summary was not used. The conversation is unchanged.
+    #[serde(rename = "compaction_failed")]
+    CompactionFailed {
+        /// Same labels as `compaction`, e.g. "manual"
+        trigger: String,
+        /// Why, ready to show to the user
+        message: String,
+    },
+
     /// Message/turn completed
     #[serde(rename = "done")]
     Done { id: u64 },
@@ -1099,6 +1108,10 @@ pub enum ServerEvent {
         message: String,
         /// Whether compaction was started successfully
         success: bool,
+        /// The started compaction will end with `compaction` or
+        /// `compaction_failed`. Absent from servers that may stay silent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outcome_follows: bool,
     },
 
     /// Response to resume_all_sessions — summary of which sessions were continued.

@@ -1273,42 +1273,64 @@ pub(super) async fn handle_resume_all_sessions(
 
 pub(super) fn handle_compact(
     id: u64,
+    session_id: &str,
     agent: &Arc<Mutex<Agent>>,
-    client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    sessions: &SessionAgents,
+    swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    window: super::compaction_finish::AskingWindow,
 ) {
-    let agent_weak = Arc::downgrade(agent);
-    let tx = client_event_tx.clone();
-    crate::runtime_activity::spawn(async move {
-        let Some(agent) = agent_weak.upgrade() else {
-            return;
+    let reply = {
+        let tx = window.event_tx.clone();
+        move |message: String, success: bool| {
+            let _ = tx.send(ServerEvent::CompactResult {
+                id,
+                message,
+                success,
+                outcome_follows: success,
+            });
+        }
+    };
+    let refuse = reply.clone();
+    let agent = Arc::downgrade(agent);
+    let chat = session_id.to_string();
+    let sessions = Arc::clone(sessions);
+    let swarm_members = Arc::clone(swarm_members);
+    let accepted = crate::runtime_activity::spawn_session(session_id, async move {
+        let closed = "This chat was closed before it could be compacted.";
+        let Some(agent) = agent.upgrade() else {
+            return reply(closed.to_string(), false);
         };
         let mut agent_guard = agent.lock().await;
         if Arc::strong_count(&agent) == 1 {
-            return;
+            return reply(closed.to_string(), false);
         }
-        let session_id = agent_guard.session_id().to_string();
         let (message, success) = agent_guard.request_manual_compaction();
+        // Sent before the agent is free again, so the end of the compaction
+        // can never be reported ahead of its start.
+        reply(message, success);
         drop(agent_guard);
         drop(agent);
-
-        if success {
-            crate::runtime_memory_log::emit_event(
-                crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
-                    "manual_compaction_requested",
-                    "manual_compaction_started",
-                )
-                .with_session_id(session_id)
-                .force_attribution(),
-            );
+        if !success {
+            return;
         }
-
-        let result = ServerEvent::CompactResult {
-            id,
-            message,
-            success,
-        };
-        let _ = tx.send(result);
+        crate::runtime_memory_log::emit_event(
+            crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
+                "manual_compaction_requested",
+                "manual_compaction_started",
+            )
+            .with_session_id(chat.clone())
+            .force_attribution(),
+        );
+        window
+            .finish_compaction(&chat, &sessions, &swarm_members)
+            .await;
     });
+    if accepted.is_none() {
+        refuse(
+            "Rayu is restarting right now. Try again in a moment.".into(),
+            false,
+        );
+    }
 }
 
 pub(super) async fn handle_stdin_response(

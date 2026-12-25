@@ -3367,6 +3367,12 @@ fn emit_ndjson_event(
                 "active_messages": active_messages,
             }),
         ),
+        ServerEvent::CompactionFailed { trigger, message } => write_json_line(
+            stdout,
+            &serde_json::json!({
+                "type": "compaction_failed", "trigger": trigger, "message": message,
+            }),
+        ),
         ServerEvent::MemoryInjected {
             count,
             prompt_chars,

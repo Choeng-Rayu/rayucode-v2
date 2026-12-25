@@ -1645,8 +1645,7 @@ impl RayucodeClient {
         .map(drop)
     }
 
-    /// Schedule compaction of the transcript so far, freeing context. Not
-    /// synchronous: returning means the request was accepted.
+    /// Schedule compaction. `ApiEvent::CompactionEnded` tells how it went.
     pub fn compact(&self, session_id: &str) -> Result<String> {
         match self
             .request_ok(ApiRequest::Compact {
@@ -2053,6 +2052,7 @@ fn event_session(event: &ApiEvent) -> Option<&str> {
         | ConnectionPhase { session_id, .. }
         | Models { session_id, .. }
         | Compacted { session_id, .. }
+        | CompactionEnded { session_id, .. }
         | SessionRenamed { session_id, .. }
         | History { session_id, .. } => Some(session_id.as_str()),
         Attached { session } => Some(session.session_id.as_str()),

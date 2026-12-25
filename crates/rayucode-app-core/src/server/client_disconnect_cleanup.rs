@@ -173,6 +173,13 @@ pub(super) async fn cleanup_client_connection(
     )
     .await;
 
+    if processing_task.is_none() {
+        // The window is gone, but a running summary belongs to the chat: save
+        // it before the chat closes. The chat can be opened again meanwhile.
+        super::compaction_finish::finish_compaction(client_session_id, sessions, swarm_members)
+            .await;
+    }
+
     if continue_on_disconnect {
         // Remote continuation is a session lifetime policy, not merely a
         // promise to finish the current turn. Idle coordinators must remain
@@ -482,7 +489,7 @@ impl Drop for DetachedRetireGraceGuard {
 /// `ResumeSession` switch once the turn completes and no client reattaches
 /// within `grace`. Removing the `SwarmMember` drops its headless `drain_tx`
 /// channel so the drain task exits cleanly instead of leaking until daemon
-/// restart.
+/// restart. A summary that is still running is saved first.
 #[expect(
     clippy::too_many_arguments,
     reason = "retiring an unclaimed detached session cleans up sessions, swarms, files, channels, and control registries"
@@ -505,7 +512,7 @@ pub(super) async fn retire_unclaimed_detached_session(
     swarm_event_tx: &broadcast::Sender<SwarmEvent>,
     grace: Duration,
 ) -> bool {
-    let deadline = tokio::time::Instant::now() + grace;
+    let mut deadline = tokio::time::Instant::now() + grace;
     loop {
         if client_connections
             .read()
@@ -521,6 +528,11 @@ pub(super) async fn retire_unclaimed_detached_session(
             || !sessions.read().await.contains_key(session_id)
         {
             return false;
+        }
+        if super::live_status::is_compacting(session_id) {
+            super::compaction_finish::finish_compaction(session_id, sessions, swarm_members).await;
+            deadline = tokio::time::Instant::now() + grace;
+            continue;
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {

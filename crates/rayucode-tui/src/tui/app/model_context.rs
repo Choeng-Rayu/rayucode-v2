@@ -1319,13 +1319,14 @@ impl App {
     }
 
     pub(super) fn current_stream_context_tokens(&self) -> Option<u64> {
-        if self.streaming.streaming_input_tokens == 0 {
-            return None;
-        }
         // After a compaction event the last usage report describes the old,
         // pre-compaction message list; report "unknown" so the UI falls back
         // to the local estimate over the new active messages (issue #441).
+        // A connected client has no such list and uses the server's figures.
         if self.streaming.streaming_context_stale {
+            return self.remote_compaction.context_tokens;
+        }
+        if self.streaming.streaming_input_tokens == 0 {
             return None;
         }
         Some(self.effective_context_tokens_from_usage(
@@ -1662,6 +1663,9 @@ impl App {
                     self.sync_session_compaction_state_from_manager(&manager);
                     self.handle_compaction_event(event);
                     true
+                } else if let Some(failure) = manager.take_compaction_failure() {
+                    self.handle_compaction_failure(failure);
+                    return false;
                 } else {
                     false
                 }

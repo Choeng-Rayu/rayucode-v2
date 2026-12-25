@@ -622,11 +622,28 @@ pub enum ApiEvent {
     ///
     /// Compaction is not synchronous. The daemon summarizes at the next safe
     /// point rather than interrupting a turn mid-flight, so this confirms the
-    /// request was accepted, not that the transcript has already shrunk. A
-    /// client that wants the result should re-read the history afterwards.
+    /// request was accepted, not that the transcript has already shrunk. With
+    /// `compaction_outcome_v1`, `CompactionEnded` follows when it is over.
     Compacted {
         session_id: String,
         /// Human-readable status, e.g. why compaction was refused.
+        message: String,
+    },
+
+    /// A compaction ended (v1.24): one asked for with `Compact`, or an
+    /// automatic one. Every client attached to the session gets it.
+    CompactionEnded {
+        session_id: String,
+        /// `false`: the summary was not used and the conversation is unchanged.
+        succeeded: bool,
+        /// `"manual"`, or what started it automatically, e.g. `"reactive"`.
+        trigger: String,
+        /// Estimated context size before and after.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_tokens: Option<u64>,
+        /// Ready-to-display one-line result, with the reason of a failure.
         message: String,
     },
 

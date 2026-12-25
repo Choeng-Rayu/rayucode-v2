@@ -2085,8 +2085,8 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
                 let provider_messages = app.materialized_provider_messages();
                 let stats = manager.stats_with(&provider_messages);
                 let mode = if app.is_remote {
-                    app.remote_compaction_mode
-                        .as_ref()
+                    let mode = &app.remote_compaction.mode;
+                    mode.as_ref()
                         .map(|mode| mode.as_str().to_string())
                         .unwrap_or_else(|| "unknown".to_string())
                 } else {

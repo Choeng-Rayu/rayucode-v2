@@ -449,6 +449,7 @@ fn state_mutating_remote_events_request_redraw_and_error_clears_turn_fields() {
             id: 4,
             message: "Compacted".into(),
             success: true,
+            outcome_follows: true,
         },
         &mut remote,
     ));

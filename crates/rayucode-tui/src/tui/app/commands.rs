@@ -3649,6 +3649,7 @@ pub(super) fn handle_config_command(app: &mut App, trimmed: &str) -> bool {
             Ok(mut manager) => {
                 let provider_messages = app.materialized_provider_messages();
                 let stats = manager.stats_with(&provider_messages);
+                let started = manager.force_compact_with(&provider_messages, app.provider.clone());
                 let status_msg = format!(
                     "Context Status:\n\
                     • Messages: {} (active), {} (total history)\n\
@@ -3662,58 +3663,35 @@ pub(super) fn handle_config_command(app: &mut App, trimmed: &str) -> bool {
                     manager.token_budget() / 1000,
                     stats.context_usage * 100.0,
                     if stats.has_summary { "yes" } else { "no" },
-                    if stats.is_compacting {
+                    if manager.is_compacting() {
                         "in progress..."
                     } else {
                         "no"
                     }
                 );
-
-                match manager.force_compact_with(&provider_messages, app.provider.clone()) {
+                let message = match started {
                     Ok(()) => {
                         app.set_status_notice(App::format_compaction_progress_notice(
                             std::time::Duration::ZERO,
                         ));
-                        app.push_display_message(DisplayMessage {
-                            role: "system".to_string(),
-                            content: format!(
-                                "{}\n\n{}\n\
-                                The summary will be applied automatically when ready.\n\
-                                Use /help compact for details.",
-                                status_msg,
-                                App::format_compaction_started_message("manual")
-                            ),
-                            tool_calls: vec![],
-                            duration_secs: None,
-                            title: None,
-                            tool_data: None,
-                        });
+                        format!(
+                            "{}\n\
+                            The summary will be applied automatically when ready.\n\
+                            Use /help compact for details.\n\n{status_msg}",
+                            App::format_compaction_started_message("manual")
+                        )
                     }
-                    Err(reason) => {
-                        app.push_display_message(DisplayMessage {
-                            role: "system".to_string(),
-                            content: format!(
-                                "{}\n\n⚠ Cannot compact: {}\n\
-                                Try /fix for emergency recovery.",
-                                status_msg, reason
-                            ),
-                            tool_calls: vec![],
-                            duration_secs: None,
-                            title: None,
-                            tool_data: None,
-                        });
-                    }
-                }
+                    Err(reason) => format!(
+                        "⚠ Cannot compact: {reason}\n\
+                        Try /fix for emergency recovery.\n\n{status_msg}"
+                    ),
+                };
+                app.push_display_message(DisplayMessage::system(message));
             }
             Err(_) => {
-                app.push_display_message(DisplayMessage {
-                    role: "system".to_string(),
-                    content: "⚠ Cannot access compaction manager (lock held)".to_string(),
-                    tool_calls: vec![],
-                    duration_secs: None,
-                    title: None,
-                    tool_data: None,
-                });
+                app.push_display_message(DisplayMessage::system(
+                    "⚠ Cannot access compaction manager (lock held)".to_string(),
+                ));
             }
         }
         return true;

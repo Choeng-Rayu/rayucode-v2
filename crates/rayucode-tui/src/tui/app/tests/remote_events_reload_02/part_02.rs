@@ -350,7 +350,7 @@ fn test_handle_server_event_compaction_mode_changed_updates_remote_mode() {
     );
 
     assert_eq!(
-        app.remote_compaction_mode,
+        app.remote_compaction.mode,
         Some(crate::config::CompactionMode::Semantic)
     );
     assert_eq!(

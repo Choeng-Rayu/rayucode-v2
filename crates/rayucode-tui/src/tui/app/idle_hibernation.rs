@@ -102,6 +102,7 @@ impl App {
                 .background_task_rows
                 .iter()
                 .any(|task| task.status == crate::tui::BackgroundTaskRowStatus::Running)
+            || self.remote_compaction.running_since.is_some()
             || (!self.is_remote
                 && self
                     .registry

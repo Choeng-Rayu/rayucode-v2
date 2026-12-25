@@ -178,3 +178,26 @@ fn project_init_v1_23_capability_and_mixed_version_compat() {
         other => panic!("expected RuntimeCommandResult, got {other:?}"),
     }
 }
+
+#[test]
+fn compaction_outcome_v1_24_wire_shape() {
+    assert!(API_VERSION_MINOR >= 24);
+    assert_eq!(COMPACTION_OUTCOME_CAPABILITY, "compaction_outcome_v1");
+    let ended = ApiEvent::CompactionEnded {
+        session_id: "ses_1".into(),
+        succeeded: false,
+        trigger: "manual".into(),
+        pre_tokens: None,
+        post_tokens: None,
+        message: "Compaction failed.".into(),
+    };
+    let wire = serde_json::json!({
+        "ev": "compaction_ended",
+        "session_id": "ses_1",
+        "succeeded": false,
+        "trigger": "manual",
+        "message": "Compaction failed.",
+    });
+    assert_eq!(serde_json::to_value(&ended).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<ApiEvent>(wire).unwrap(), ended);
+}

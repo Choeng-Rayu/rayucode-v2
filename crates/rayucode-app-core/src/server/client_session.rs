@@ -1272,10 +1272,9 @@ async fn cleanup_detached_source_session_if_unused(
     }
 }
 
-/// Removes a detached source only while holding the same connection-registry
-/// write lock used to claim a live resume target. The connection registry is
-/// the attachment authority, so the lock order for transitions is always
-/// `client_connections` then `sessions`.
+/// Removes a detached source only while holding the connection-registry write
+/// lock that also claims a live resume target (lock order: `client_connections`
+/// then `sessions`). `ChatCloser` closes a chat that is still being summarized.
 async fn remove_detached_source_if_unclaimed(
     old_session_id: &str,
     client_connection_id: &str,
@@ -1284,9 +1283,10 @@ async fn remove_detached_source_if_unclaimed(
     client_connections: &Arc<RwLock<HashMap<String, ClientConnectionInfo>>>,
 ) -> bool {
     let connections = client_connections.write().await;
-    if connections
-        .values()
-        .any(|info| info.client_id != client_connection_id && info.session_id == old_session_id)
+    if super::live_status::is_compacting(old_session_id)
+        || connections
+            .values()
+            .any(|info| info.client_id != client_connection_id && info.session_id == old_session_id)
     {
         return false;
     }
