@@ -15,6 +15,15 @@ impl MultiProvider {
         provider: Arc<dyn Provider>,
         provider_label: &'static str,
     ) {
+        self.spawn_model_refresh(provider, provider_label, true);
+    }
+
+    fn spawn_model_refresh(
+        &self,
+        provider: Arc<dyn Provider>,
+        provider_label: &'static str,
+        invalidate_credentials: bool,
+    ) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             crate::logging::auth_event(
                 "post_auth_model_refresh_skipped",
@@ -38,7 +47,9 @@ impl MultiProvider {
             let _pending_guard = PendingGuard(pending);
             let refresh_started = std::time::Instant::now();
             crate::logging::auth_event("post_auth_model_refresh_started", provider_label, &[]);
-            provider.invalidate_credentials().await;
+            if invalidate_credentials {
+                provider.invalidate_credentials().await;
+            }
             match provider.prefetch_models().await {
                 Ok(()) => {
                     let duration_ms = refresh_started.elapsed().as_millis().to_string();
@@ -384,7 +395,7 @@ impl MultiProvider {
                 result.set_active_provider(ActiveProvider::OpenRouter);
                 rayu_activated_as_default = true;
             }
-            result.spawn_post_auth_model_refresh(rayu, "Rayu");
+            result.spawn_model_refresh(rayu, "Rayu", false);
         }
 
         // An explicit CLI/environment provider selection owns startup routing.

@@ -135,11 +135,7 @@ impl Cache {
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
 
 fn key(provider: &dyn Provider) -> Option<String> {
-    let identity = provider.catalog_sharing_identity()?;
-    Some(format!(
-        "{identity:?}/{:?}",
-        crate::model_usage::catalog_usage_revision()
-    ))
+    BuildToken::new(provider).cache_key()
 }
 
 pub(super) fn for_agent(agent: &Agent) -> Arc<Catalog> {
@@ -199,6 +195,14 @@ impl BuildToken {
             pin: provider.explicit_provider_pin_for_current_model(),
             usage: crate::model_usage::catalog_usage_revision(),
         }
+    }
+
+    fn cache_key(&self) -> Option<String> {
+        let identity = self.identity.as_ref()?;
+        Some(format!(
+            "{identity:?}/{:?}/{:?}/{:?}/{:?}",
+            self.name, self.model, self.pin, self.usage
+        ))
     }
 }
 

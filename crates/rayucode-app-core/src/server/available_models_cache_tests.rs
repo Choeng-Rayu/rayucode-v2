@@ -13,6 +13,7 @@ struct GatedProvider {
     panic: Arc<AtomicBool>,
     shared: bool,
     churn: bool,
+    shared_identity: Option<&'static str>,
 }
 
 type BuildGate = (
@@ -71,6 +72,9 @@ impl Provider for GatedProvider {
             self.revision.fetch_add(1, Ordering::SeqCst);
         }
         self.shared.then(|| {
+            if let Some(identity) = self.shared_identity {
+                return format!("{identity}/{}", self.revision.load(Ordering::SeqCst));
+            }
             format!(
                 "{:p}/{}",
                 Arc::as_ptr(&self.model),
@@ -112,6 +116,7 @@ async fn offloaded_catalog_releases_agent_and_validates_selection_before_metadat
             panic: Arc::new(AtomicBool::new(false)),
             shared: scenario == "catalog-revision",
             churn: false,
+            shared_identity: None,
         });
         let session =
             crate::session::Session::create_with_id(format!("catalog-{scenario}"), None, None);
@@ -201,6 +206,7 @@ async fn offloaded_catalog_join_failure_and_refresh_churn_are_not_empty_successe
             panic: Arc::new(AtomicBool::new(false)),
             shared: churn,
             churn,
+            shared_identity: None,
         });
         let session = crate::session::Session::create_with_id("catalog-panic".into(), None, None);
         let agent = Arc::new(tokio::sync::Mutex::new(Agent::new_with_session(
@@ -217,4 +223,44 @@ async fn offloaded_catalog_join_failure_and_refresh_churn_are_not_empty_successe
             "refresh retries must be bounded"
         );
     }
+}
+
+#[test]
+fn shared_catalog_identity_does_not_leak_provider_model_across_sessions() {
+    invalidate();
+    let make_session = |model: &str| GatedProvider {
+        model: Arc::new(Mutex::new(model.into())),
+        revision: Arc::new(AtomicU64::new(1)),
+        gate: Arc::new(Mutex::new(None)),
+        builds: Arc::new(AtomicU64::new(0)),
+        panic: Arc::new(AtomicBool::new(false)),
+        shared: true,
+        churn: false,
+        shared_identity: Some("rayu-runtime-v1-shared-product"),
+    };
+
+    let session_default = make_session("deepseek-v4.1-flash-unlimited");
+    let session_neon_a = make_session("gemini-4-neon");
+    let session_neon_b = make_session("gemini-4-neon");
+
+    assert_eq!(
+        session_default.catalog_sharing_identity(),
+        session_neon_a.catalog_sharing_identity()
+    );
+
+    let catalog_default = for_provider(&session_default);
+    let catalog_neon_a = for_provider(&session_neon_a);
+    let catalog_neon_b = for_provider(&session_neon_b);
+
+    assert_eq!(
+        catalog_default.snapshot().provider_model.as_deref(),
+        Some("deepseek-v4.1-flash-unlimited@upstream")
+    );
+    assert_eq!(
+        catalog_neon_a.snapshot().provider_model.as_deref(),
+        Some("gemini-4-neon@upstream")
+    );
+    assert!(!Arc::ptr_eq(&catalog_default, &catalog_neon_a));
+    assert!(Arc::ptr_eq(&catalog_neon_a, &catalog_neon_b));
+    assert_eq!(session_neon_b.builds.load(Ordering::SeqCst), 0);
 }
