@@ -10,6 +10,10 @@ tokio::task_local! {
     static SESSION: String;
 }
 
+/// The answer to a request that arrives in the moment of an upgrade. The request
+/// was not accepted, and the connection ends right after it.
+pub const UPGRADING: &str = "Runtime is upgrading while idle. Reconnect and retry the request.";
+
 #[derive(Default)]
 struct ScopedState {
     unhealthy: bool,
@@ -154,9 +158,8 @@ impl ActivityGate {
     #[track_caller]
     fn try_enter_owned(&self, session: Option<String>) -> anyhow::Result<ActivityReservation> {
         let origin = std::panic::Location::caller();
-        let runtime = self.runtime.clone().try_read_owned().map_err(|_| {
-            anyhow::anyhow!("Runtime is upgrading while idle. Reconnect and retry the request.")
-        })?;
+        let runtime = self.runtime.clone().try_read_owned();
+        let runtime = runtime.map_err(|_| anyhow::anyhow!(UPGRADING))?;
         self.reserve(runtime, session, origin)
     }
 

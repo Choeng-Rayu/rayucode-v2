@@ -23,6 +23,7 @@ const JSONRPC_SERVER_ERROR: i64 = -32000;
 const JSONRPC_AUTH_REQUIRED: i64 = -32000;
 
 mod auth;
+mod idle_requests;
 mod mcp_bridge;
 mod session_configuration;
 mod sessions;
@@ -572,29 +573,21 @@ impl DaemonSession {
         let Some(bridge) = mcp_bridge::SessionMcpBridge::connect(servers).await else {
             return;
         };
-        let tool_config = bridge.session_tool_config();
-        let req_id = self.next_id();
-        if let Err(err) = self
-            .send(&Request::ConfigureTools {
-                id: req_id,
-                tools: tool_config,
-            })
-            .await
-        {
+        if let Err(err) = self.register_mcp_tools(&bridge).await {
             crate::logging::warn(&format!(
                 "Failed to register ACP session MCP tools: {err:#}"
             ));
             bridge.shutdown().await;
             return;
         }
-        if let Err(err) = wait_for_ack_or_error(self, req_id).await {
-            crate::logging::warn(&format!(
-                "Daemon rejected ACP session MCP tool registration: {err:#}"
-            ));
-            bridge.shutdown().await;
-            return;
-        }
         *self.mcp_bridge.lock().await = Some(Arc::new(bridge));
+    }
+
+    async fn register_mcp_tools(&self, bridge: &mcp_bridge::SessionMcpBridge) -> Result<()> {
+        let id = self.next_id();
+        let tools = bridge.session_tool_config();
+        self.send(&Request::ConfigureTools { id, tools }).await?;
+        wait_for_ack_or_error(self, id).await
     }
 
     async fn shutdown_mcp_bridge(&self) {
@@ -1139,13 +1132,13 @@ impl AcpRuntime {
         // attachment if the source session is busy or not yet attached on this connection.
         let split_result = match source_session {
             Some(ref open) if !open.prompt_running.load(Ordering::SeqCst) => {
-                request_split(open).await
+                self.request_split(open).await
             }
             _ => match self
                 .attach_existing_session(source_session_id.clone(), cwd.clone(), false)
                 .await
             {
-                Ok(temp) => request_split(&temp).await,
+                Ok(temp) => self.request_split(&temp).await,
                 Err(err) => Err(err),
             },
         };
@@ -1170,7 +1163,10 @@ impl AcpRuntime {
             Ok(session) => {
                 if let Some(mode) = inherited_mode
                     && mode != PermissionMode::Default
-                    && apply_permission_mode_idle(&session, mode).await.is_ok()
+                    && self
+                        .apply_permission_mode_idle(&session, mode)
+                        .await
+                        .is_ok()
                 {
                     session.ui_state.lock().await.permission_mode = Some(mode);
                 }
@@ -1497,7 +1493,7 @@ impl AcpRuntime {
                 })
                 .await?;
         } else {
-            apply_permission_mode_idle(session, mode).await?;
+            self.apply_permission_mode_idle(session, mode).await?;
         }
         session.ui_state.lock().await.permission_mode = Some(mode);
         Ok(())
@@ -1612,22 +1608,20 @@ impl AcpRuntime {
         let request_id = session.next_id();
         let apply_result = match config_id.as_str() {
             CONFIG_ID_MODEL => {
-                session
-                    .send(&Request::SetModel {
-                        id: request_id,
-                        model: value.clone(),
-                    })
-                    .await?;
+                let request = Request::SetModel {
+                    id: request_id,
+                    model: value.clone(),
+                };
+                self.send_idle(&session, &request).await?;
                 wait_for_model_changed(&session, request_id).await
             }
             CONFIG_ID_EFFORT => {
-                session
-                    .send(&Request::SetReasoningEffort {
-                        id: request_id,
-                        effort: value.clone(),
-                        target_session_id: None,
-                    })
-                    .await?;
+                let request = Request::SetReasoningEffort {
+                    id: request_id,
+                    effort: value.clone(),
+                    target_session_id: None,
+                };
+                self.send_idle(&session, &request).await?;
                 wait_for_effort_changed(&session, request_id).await
             }
             other => Err(anyhow::anyhow!("Unknown config option id: {other}")),
@@ -2096,16 +2090,16 @@ impl AcpRuntime {
             *active = Some(prompt_id);
         }
 
-        session
-            .send(&Request::Message {
-                id: prompt_id,
-                content: text,
-                images,
-                system_reminder: None,
-                active_skill,
-                no_reply: false,
-            })
-            .await?;
+        let prompt = Request::Message {
+            id: prompt_id,
+            content: text,
+            images,
+            system_reminder: None,
+            active_skill,
+            no_reply: false,
+        };
+        self.send_idle(&session, &prompt).await?;
+        let mut unconfirmed = Some(prompt);
 
         let profile = self.current_profile().await;
         let mut mapper = EventMapper::new(session.session_id.clone(), profile)
@@ -2114,12 +2108,26 @@ impl AcpRuntime {
         let mut turn_usage = TurnUsage::default();
 
         loop {
-            let event = session.read_event().await?;
+            let event = match session.read_event().await {
+                Ok(event) => event,
+                Err(err) => {
+                    // The engine confirms every prompt it takes. It was replaced
+                    // before it took this one.
+                    let Some(prompt) = unconfirmed.take() else {
+                        return Err(err);
+                    };
+                    self.send_idle(&session, &prompt).await?;
+                    continue;
+                }
+            };
             if profile.is_extended() {
                 self.write_rayu_extension_event(&session.session_id, &event)
                     .await?;
             }
             outcome.observe(&event, prompt_id);
+            if outcome.acked {
+                unconfirmed = None;
+            }
             match event {
                 ServerEvent::Ack { .. } => {}
                 ServerEvent::Done { id } if id == prompt_id => break,
@@ -2127,6 +2135,12 @@ impl AcpRuntime {
                 | ServerEvent::TurnStopped { .. }
                 | ServerEvent::ProviderGuardrail { .. } => {}
                 ServerEvent::Error { id, message, .. } if id == prompt_id => {
+                    if message == crate::runtime_activity::UPGRADING
+                        && let Some(prompt) = unconfirmed.take()
+                    {
+                        self.send_after_upgrade(&session, &prompt).await?;
+                        continue;
+                    }
                     if session.cancel_requested.load(Ordering::SeqCst) {
                         // Cancellation-induced failures still complete as cancelled.
                         self.write_result(rpc_id, prompt_response("cancelled", &turn_usage))
@@ -2365,19 +2379,18 @@ impl AcpRuntime {
             }
             AcpSlashCommand::Model(Some(model)) => {
                 let id = session.next_id();
-                session
-                    .send(&Request::SetModel {
-                        id,
-                        model: model.clone(),
-                    })
-                    .await?;
+                let request = Request::SetModel {
+                    id,
+                    model: model.clone(),
+                };
+                self.send_idle(session, &request).await?;
                 wait_for_model_changed(session, id).await?;
                 self.write_config_option_update(session).await?;
                 let selected = session.ui_state.lock().await.model.clone().unwrap_or(model);
                 Ok(format!("Switched model to `{selected}`."))
             }
             AcpSlashCommand::Models => {
-                let event = request_model_catalog(session).await?;
+                let event = self.request_model_catalog(session).await?;
                 let ServerEvent::History {
                     provider_name,
                     provider_model,
@@ -2423,13 +2436,12 @@ impl AcpRuntime {
             }
             AcpSlashCommand::Effort(Some(effort)) => {
                 let id = session.next_id();
-                session
-                    .send(&Request::SetReasoningEffort {
-                        id,
-                        effort: effort.clone(),
-                        target_session_id: None,
-                    })
-                    .await?;
+                let request = Request::SetReasoningEffort {
+                    id,
+                    effort: effort.clone(),
+                    target_session_id: None,
+                };
+                self.send_idle(session, &request).await?;
                 wait_for_effort_changed(session, id).await?;
                 self.write_config_option_update(session).await?;
                 let selected = session
@@ -2459,7 +2471,7 @@ impl AcpRuntime {
                         "Unknown mode `{raw}`. Valid modes: default, accept_edits, plan, full_manage, orchestrator."
                     );
                 };
-                apply_permission_mode_idle(session, mode).await?;
+                self.apply_permission_mode_idle(session, mode).await?;
                 session.ui_state.lock().await.permission_mode = Some(mode);
                 self.write_mode_and_config_updates(session, mode).await?;
                 Ok(format!("Switched mode to `{}`.", acp_mode_id(mode)))
@@ -2585,71 +2597,9 @@ async fn wait_for_ack_or_error(session: &DaemonSession, request_id: u64) -> Resu
     }
 }
 
-async fn apply_permission_mode_idle(session: &DaemonSession, mode: PermissionMode) -> Result<()> {
-    let request_id = session.next_id();
-    session
-        .send(&Request::SetPermissionMode {
-            id: request_id,
-            mode,
-        })
-        .await?;
-    wait_for_ack_or_error(session, request_id).await
-}
-
-async fn request_split(session: &DaemonSession) -> Result<String> {
-    let id = session.next_id();
-    session
-        .send(&Request::Split {
-            id,
-            up_to_message_index: None,
-            up_to_message_id: None,
-        })
-        .await?;
-    loop {
-        match session.read_event().await? {
-            ServerEvent::Ack { .. } => {}
-            ServerEvent::SplitResponse {
-                id: event_id,
-                new_session_id,
-                ..
-            } if event_id == id => return Ok(new_session_id),
-            ServerEvent::Error {
-                id: event_id,
-                message,
-                ..
-            } if event_id == id => anyhow::bail!(message),
-            _ => {}
-        }
-    }
-}
-
 async fn request_history(session: &DaemonSession) -> Result<ServerEvent> {
     let id = session.next_id();
     session.send(&Request::GetHistory { id }).await?;
-    loop {
-        match session.read_event().await? {
-            ServerEvent::Ack { .. } => {}
-            event @ ServerEvent::History { id: event_id, .. } if event_id == id => {
-                return Ok(event);
-            }
-            ServerEvent::Error {
-                id: event_id,
-                message,
-                ..
-            } if event_id == id => anyhow::bail!(message),
-            _ => {}
-        }
-    }
-}
-
-async fn request_model_catalog(session: &DaemonSession) -> Result<ServerEvent> {
-    let id = session.next_id();
-    session
-        .send(&Request::GetModelCatalog {
-            id,
-            subscribe_usage_updates: false,
-        })
-        .await?;
     loop {
         match session.read_event().await? {
             ServerEvent::Ack { .. } => {}

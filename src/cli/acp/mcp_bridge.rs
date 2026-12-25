@@ -274,6 +274,19 @@ impl SessionMcpBridge {
         })
     }
 
+    /// A bridge without servers behind it, to follow what gets registered.
+    #[cfg(test)]
+    pub(super) fn with_tools(tool_definitions: Vec<SessionToolDefinition>) -> Self {
+        let servers = McpConfig {
+            servers: HashMap::new(),
+        };
+        Self {
+            manager: Arc::new(McpManager::with_config(servers)),
+            tool_routes: HashMap::new(),
+            tool_definitions,
+        }
+    }
+
     pub(super) fn session_tool_config(&self) -> SessionToolConfig {
         SessionToolConfig {
             enabled: None,
