@@ -15,6 +15,14 @@ pub fn summarized_messages(state: &crate::session::StoredCompactionState) -> usi
     state.covers_up_to_turn.max(state.compacted_count)
 }
 
+/// Estimated size of the summary that the AI gets in place of those messages.
+pub fn summary_tokens(state: &crate::session::StoredCompactionState) -> usize {
+    match state.openai_encrypted_content {
+        Some(_) => OPENAI_COMPACTION_TOKEN_COST,
+        None => crate::util::estimate_tokens(&state.summary_text),
+    }
+}
+
 impl CompactionManager {
     /// Summarize the oldest active messages in the background. Returns `false`
     /// when the runtime takes no new work, e.g. because it is restarting.

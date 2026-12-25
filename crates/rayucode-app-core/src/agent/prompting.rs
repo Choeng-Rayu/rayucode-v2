@@ -70,9 +70,13 @@ impl Agent {
         };
         let builtin_tools_tokens = tools_tokens.saturating_sub(mcp_tools_tokens);
 
+        // The AI gets a summary in place of the messages that were compacted.
+        let compaction = self.session.compaction.as_ref();
+        let summarized = compaction.map_or(0, crate::compaction::summarized_messages);
+        let sent = self.session.messages.get(summarized..).unwrap_or(&[]);
         let mut memory_tokens: usize = 0;
         let mut files_tokens: usize = 0;
-        let mut messages_tokens: usize = 0;
+        let mut messages_tokens = compaction.map_or(0, crate::compaction::summary_tokens);
         let mut file_tool_call_ids: std::collections::HashSet<&str> =
             std::collections::HashSet::new();
         for msg in &self.session.messages {
@@ -87,7 +91,7 @@ impl Agent {
                 }
             }
         }
-        for msg in &self.session.messages {
+        for msg in sent {
             for block in &msg.content {
                 match block {
                     crate::message::ContentBlock::Text { text, .. } => {
@@ -406,3 +410,7 @@ impl Agent {
         self.build_memory_prompt_nonblocking_shared(messages.to_vec().into(), _memory_event_tx)
     }
 }
+
+#[cfg(test)]
+#[path = "context_report_tests.rs"]
+mod context_report_tests;
