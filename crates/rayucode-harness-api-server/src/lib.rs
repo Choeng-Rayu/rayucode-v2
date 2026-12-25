@@ -1183,6 +1183,9 @@ where
     let project_init_supported = daemon_caps
         .iter()
         .any(|cap| cap == rayucode_harness_api::PROJECT_INIT_CAPABILITY);
+    let compaction_outcome_supported = daemon_caps
+        .iter()
+        .any(|cap| cap == rayucode_harness_api::COMPACTION_OUTCOME_CAPABILITY);
     let effective_product = if shared_daemon_supported {
         requested_product.unwrap_or(process_product)
     } else {
@@ -1295,6 +1298,10 @@ where
             .chain(
                 project_init_supported
                     .then(|| rayucode_harness_api::PROJECT_INIT_CAPABILITY.to_string()),
+            )
+            .chain(
+                compaction_outcome_supported
+                    .then(|| rayucode_harness_api::COMPACTION_OUTCOME_CAPABILITY.to_string()),
             )
             .collect(),
         },

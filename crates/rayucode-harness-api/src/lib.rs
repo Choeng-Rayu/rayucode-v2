@@ -88,7 +88,9 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// - 23: `project_init_v1` capability; additive `RuntimeCommand::Init` (`"init"`)
 ///   and curated `/init` command descriptor supporting `--deep`, `--refresh`,
 ///   `--force`, `--dry-run`, and `--status`.
-pub const API_VERSION_MINOR: u32 = 23;
+/// - 24: `compaction_outcome_v1` capability; additive `ApiEvent::CompactionEnded`
+///   telling when and how a compaction ended.
+pub const API_VERSION_MINOR: u32 = 24;
 
 /// Envelope wrapping every client-to-server frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

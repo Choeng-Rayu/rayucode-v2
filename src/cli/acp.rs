@@ -3014,6 +3014,15 @@ impl EventMapper {
                     "text": format!("\n[Rayu compacted context: {trigger}]\n"),
                 }
             })],
+            ServerEvent::CompactionFailed { message, .. } if self.profile.is_extended() => {
+                vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": format!("\n[Rayu could not compact context: {message}]\n"),
+                    }
+                })]
+            }
             ServerEvent::SessionRenamed { display_title, .. } => vec![json!({
                 "sessionUpdate": "session_info_update",
                 "title": display_title,

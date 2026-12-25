@@ -37,6 +37,9 @@ pub const SUBAGENT_DEFAULT_CAPABILITY: &str = "subagent_default_v1";
 /// Daemon supports explicit deterministic `/init` (`RuntimeCommand::Init`) with
 /// `--deep`, `--refresh`, `--force`, `--dry-run`, and `--status`.
 pub const PROJECT_INIT_CAPABILITY: &str = "project_init_v1";
+/// Every compaction that starts also reports how it ended
+/// (`ApiEvent::CompactionEnded`), so a client can show it as pending until then.
+pub const COMPACTION_OUTCOME_CAPABILITY: &str = "compaction_outcome_v1";
 
 /// Capability string naming `product` (`cli`, `vscode` or `desktop`).
 pub fn product_capability(product: &str) -> String {

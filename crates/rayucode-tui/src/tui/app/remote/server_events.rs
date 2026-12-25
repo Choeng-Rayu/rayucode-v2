@@ -1644,6 +1644,7 @@ fn handle_server_event_inner(
             let prev_custom_title = app.session.custom_title.clone();
             let session_changed = prev_session_id.as_deref() != Some(session_id.as_str());
             if session_changed {
+                app.remote_compaction.forget_chat();
                 app.remote_available_service_tiers = None;
                 if prev_session_id.is_some() || app.session.id != session_id {
                     if !crate::tui::is_ssh_remote()
@@ -1967,6 +1968,7 @@ fn handle_server_event_inner(
                 }
                 app.remote_todos_requested_at = None;
                 app.pinned_todos_checked_at = None;
+                app.remote_compaction.forget_chat();
                 app.remote_available_service_tiers = None;
                 app.usage_reset.openai_quota_rejected = false;
                 if prev_session_id.is_some() || app.session.id != session_id {
@@ -2115,7 +2117,7 @@ fn handle_server_event_inner(
                 app.remote_reasoning_effort = reasoning_effort;
             }
             app.remote_service_tier = service_tier;
-            app.remote_compaction_mode = Some(compaction_mode);
+            app.remote_compaction.mode = Some(compaction_mode);
             history_laps.push(("pre_header_hint", history_lap.elapsed().as_millis()));
             history_lap = Instant::now();
             app.persist_remote_header_hint();
@@ -3136,7 +3138,7 @@ fn handle_server_event_inner(
                 )));
             } else {
                 let label = mode.as_str();
-                app.remote_compaction_mode = Some(mode);
+                app.remote_compaction.mode = Some(mode);
                 app.push_display_message(DisplayMessage::system(format!(
                     "✓ Compaction mode → {}",
                     label
@@ -3600,15 +3602,19 @@ fn handle_server_event_inner(
             true
         }
         ServerEvent::CompactResult {
-            message, success, ..
+            message,
+            success,
+            outcome_follows,
+            ..
         } => {
-            if success {
-                app.push_display_message(DisplayMessage::system(message));
-                app.set_status_notice("Compacting context");
-            } else {
-                app.push_display_message(DisplayMessage::system(message));
-                app.set_status_notice("Compaction failed");
-            }
+            app.handle_compact_result(message, success, outcome_follows);
+            true
+        }
+        ServerEvent::CompactionFailed { trigger, message } => {
+            app.handle_compaction_failure(crate::compaction::CompactionFailure {
+                trigger,
+                reason: message,
+            });
             true
         }
         ServerEvent::ResumeAllResult {

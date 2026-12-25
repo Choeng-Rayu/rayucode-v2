@@ -152,6 +152,13 @@ pub struct CompactionEvent {
     pub active_messages: Option<usize>,
 }
 
+/// Why a background summary was not used. The conversation is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionFailure {
+    pub trigger: String,
+    pub reason: String,
+}
+
 /// What happened when ensure_context_fits was called
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompactionAction {

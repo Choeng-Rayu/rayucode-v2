@@ -136,17 +136,9 @@ impl Agent {
                         .map(|t| format!(" {} tokens", t))
                         .unwrap_or_default()
                 ));
-                let _ = event_tx.send(ServerEvent::Compaction {
-                    trigger: event.trigger.clone(),
-                    pre_tokens: event.pre_tokens,
-                    post_tokens: event.post_tokens,
-                    tokens_saved: event.tokens_saved,
-                    duration_ms: event.duration_ms,
-                    messages_dropped: event.messages_dropped,
-                    messages_compacted: event.messages_compacted,
-                    summary_chars: event.summary_chars,
-                    active_messages: event.active_messages,
-                });
+                let _ = event_tx.send(crate::server::compaction_finish::applied_event(event));
+            } else if let Some(failure) = self.take_compaction_failure() {
+                let _ = event_tx.send(crate::server::compaction_finish::failed_event(failure));
             }
             if compacted
                 || crate::tool::permission_gate::current_mode(&self.session.id) != request_mode

@@ -1,6 +1,7 @@
 //! Pure JSON-to-JSON translation between the harness API and the legacy
 //! internal protocol. Kept side-effect free so it is trivially unit-testable.
 
+mod compaction;
 mod control_replies;
 mod credentials;
 mod turn_identity;
@@ -3333,6 +3334,7 @@ impl BridgeState {
                     .unwrap_or("KV cache miss")
                     .to_string(),
             })],
+            "compaction" | "compaction_failed" => vec![compaction::ended(session(self), event)],
             "done" => {
                 let id = event["id"].as_u64().unwrap_or(0);
                 if let Some(api_id) = self

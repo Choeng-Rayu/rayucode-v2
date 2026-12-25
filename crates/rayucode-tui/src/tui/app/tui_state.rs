@@ -1133,7 +1133,8 @@ impl crate::tui::TuiState for App {
     }
 
     fn time_since_activity(&self) -> Option<std::time::Duration> {
-        if let Some(last_activity) = self.last_stream_activity {
+        let compacting = self.remote_compaction.activity();
+        if let Some(last_activity) = compacting.or(self.last_stream_activity) {
             return Some(last_activity.elapsed());
         }
 
@@ -1311,13 +1312,11 @@ impl crate::tui::TuiState for App {
                 self.app_started.elapsed(),
             ));
         }
-        self.status_notice.as_ref().and_then(|(text, at)| {
-            if at.elapsed() <= STATUS_NOTICE_TTL {
-                Some(text.clone())
-            } else {
-                None
-            }
-        })
+        self.status_notice
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() <= STATUS_NOTICE_TTL)
+            .map(|(text, _)| text.clone())
+            .or_else(|| self.remote_compaction.progress_notice())
     }
 
     fn learn_hint(&self) -> Option<String> {

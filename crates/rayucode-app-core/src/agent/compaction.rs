@@ -1,10 +1,14 @@
 use super::*;
+use crate::compaction::CompactionFailure;
+
+/// A finished background summary: applied and saved, or not used and why.
+pub type CompactionOutcome = std::result::Result<CompactionEvent, CompactionFailure>;
 
 impl Agent {
     /// Flush an idle session before optional process replacement. Never abandon
     /// a pending compaction or lose a completed summary that has not been polled.
     pub(crate) fn checkpoint_idle_runtime_upgrade(&mut self) -> Result<()> {
-        self.poll_compaction_completion_event();
+        self.poll_compaction_outcome();
         let compaction = self.registry.compaction();
         let manager = compaction
             .try_read()
@@ -33,8 +37,7 @@ impl Agent {
             .session
             .compaction
             .as_ref()
-            .map(|state| state.covers_up_to_turn)
-            .unwrap_or(0);
+            .map_or(0, crate::compaction::summarized_messages);
         crate::tool::exposure_store::advance_compaction(
             &self.session.id,
             covers_up_to,
@@ -42,10 +45,19 @@ impl Agent {
         );
     }
 
-    pub fn poll_compaction_completion_event(&mut self) -> Option<CompactionEvent> {
-        let provider_messages = self.session.messages_for_provider();
+    /// How the running summary ended, once: applied and saved, or not used.
+    /// `None` while it is still being written.
+    pub fn poll_compaction_outcome(&mut self) -> Option<CompactionOutcome> {
         let compaction = self.registry.compaction();
-        let event = match compaction.try_write() {
+        // Checked first: the poll itself copies the whole conversation.
+        if !compaction
+            .try_read()
+            .is_ok_and(|manager| manager.summary_is_ready())
+        {
+            return None;
+        }
+        let provider_messages = self.session.messages_for_provider();
+        let (event, failure) = match compaction.try_write() {
             Ok(mut manager) => {
                 let event = manager.poll_compaction_event_with(&provider_messages);
                 crate::server::live_status::set_compacting(
@@ -55,17 +67,26 @@ impl Agent {
                 if event.is_some() {
                     self.sync_session_compaction_state_from_manager(&manager);
                 }
-                event
+                (event, manager.take_compaction_failure())
             }
             Err(_) => return None,
         };
 
-        if event.is_some() {
+        if let Some(event) = event {
             self.note_compaction_applied();
             self.persist_session_best_effort("compaction completion");
+            return Some(Ok(event));
         }
+        failure.map(Err)
+    }
 
-        event
+    /// Why the last summary was not used, unless that was already reported.
+    pub(super) fn take_compaction_failure(&self) -> Option<CompactionFailure> {
+        let compaction = self.registry.compaction();
+        match compaction.try_write() {
+            Ok(mut manager) => manager.take_compaction_failure(),
+            Err(_) => None,
+        }
     }
 
     pub fn request_manual_compaction(&mut self) -> (String, bool) {
@@ -83,6 +104,11 @@ impl Agent {
         match compaction.try_write() {
             Ok(mut manager) => {
                 let stats = manager.stats_with(&messages);
+                let started = manager.force_compact_with(&messages, provider);
+                crate::server::live_status::set_compacting(
+                    &self.session.id,
+                    manager.is_compacting(),
+                );
                 let status_msg = format!(
                     "**Context Status:**\n\
                     • Messages: {} (active), {} (total history)\n\
@@ -96,29 +122,24 @@ impl Agent {
                     manager.token_budget() / 1000,
                     stats.context_usage * 100.0,
                     if stats.has_summary { "yes" } else { "no" },
-                    if stats.is_compacting {
+                    if manager.is_compacting() {
                         "in progress..."
                     } else {
                         "no"
                     }
                 );
-
-                let compact_result = manager.force_compact_with(&messages, provider);
-                crate::server::live_status::set_compacting(
-                    &self.session.id,
-                    manager.is_compacting(),
-                );
-                match compact_result {
+                // Clients shorten notices to one line, so the news comes first.
+                match started {
                     Ok(()) => (
                         format!(
-                            "{}\n\n📦 **Compacting context** (manual) — summarizing older messages in the background to stay within the context window.\n\
-                            The summary will be applied automatically when ready.",
-                            status_msg
+                            "📦 **Compacting context** (manual). You can keep working, switch chats or close this window.\n\
+                            The AI summarizes older messages in the background, which can take a minute, and then works from that summary. It is saved to this chat as soon as it is ready. Your messages stay visible.\n\n\
+                            {status_msg}"
                         ),
                         true,
                     ),
                     Err(reason) => (
-                        format!("{status_msg}\n\n⚠ **Cannot compact:** {reason}"),
+                        format!("⚠ **Cannot compact:** {reason}\n\n{status_msg}"),
                         false,
                     ),
                 }
@@ -369,6 +390,7 @@ impl Agent {
         let compaction = self.registry.compaction();
         if let Ok(mut manager) = compaction.try_write() {
             let provider_messages = self.session.messages_for_provider();
+            manager.abandon_pending();
             manager.reset();
             manager.set_context_cap_override(self.session.context_cap);
             manager.set_budget(self.provider.context_window());

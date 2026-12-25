@@ -1552,8 +1552,7 @@ pub(super) fn handle_disconnect(
     }
     let recovered_local = recover_local_interleave_to_queue(app, "disconnect");
     app.current_message_id = None;
-    app.last_stream_activity = None;
-    app.remote_resume_activity = None;
+    app.forget_remote_activity();
     let ops = app.stream_buffer.flush();
     app.apply_stream_ops(ops);
     app.deferred_stream_done_id = None;

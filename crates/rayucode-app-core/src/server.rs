@@ -33,6 +33,7 @@ mod comm_control;
 mod comm_plan;
 mod comm_session;
 mod comm_sync;
+pub(crate) mod compaction_finish;
 mod configured_name;
 use configured_name::normalize_configured_server_name;
 mod debug;
@@ -1872,7 +1873,8 @@ impl Server {
 
                     let count = *idle_client_count.read().await;
                     let has_live_headless_worker =
-                        has_live_headless_worker(&idle_sessions, &idle_swarm_state).await;
+                        has_live_headless_worker(&idle_sessions, &idle_swarm_state).await
+                            || live_status::any_compacting();
 
                     let keeps_telegram = supports_telegram && telegram_bridge::keeps_daemon_alive();
                     // Claude clients reach the daemon over HTTP and cannot

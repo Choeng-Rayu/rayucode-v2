@@ -8,7 +8,7 @@
  */
 
 export const API_VERSION_MAJOR = 1;
-export const API_VERSION_MINOR = 23;
+export const API_VERSION_MINOR = 24;
 
 export const CAPABILITIES_CAPABILITY = "capabilities_v1";
 export const CONFIG_CAPABILITY = "config_v1";
@@ -22,6 +22,8 @@ export const MULTI_PRODUCT_SESSIONS_CAPABILITY = "multi_product_sessions";
 export const UPGRADE_RUNTIME_CAPABILITY = "upgrade_runtime_v1";
 export const SUBAGENT_DEFAULT_CAPABILITY = "subagent_default_v1";
 export const PROJECT_INIT_CAPABILITY = "project_init_v1";
+/** Every compaction that starts also reports how it ended (`compaction_ended`). */
+export const COMPACTION_OUTCOME_CAPABILITY = "compaction_outcome_v1";
 /**
  * The bridge honors `product` (`--product`/`RAYU_PRODUCT`): its own Rayu
  * sign-in and runtime sockets, shared `~/.rayu` (sessions, skills, MCP,
@@ -992,6 +994,18 @@ export type ApiEvent =
   | { ev: "todo_state"; session_id: string; state: TodoSnapshot }
   | { ev: "compacted"; session_id: string; message: string }
   | {
+      /** A compaction ended (v1.24): one asked for with `compact`, or an automatic one. */
+      ev: "compaction_ended";
+      session_id: string;
+      /** `false`: the summary was not used and the conversation is unchanged. */
+      succeeded: boolean;
+      trigger: string;
+      pre_tokens?: number;
+      post_tokens?: number;
+      /** Ready-to-display one-line result, with the reason of a failure. */
+      message: string;
+    }
+  | {
       ev: "session_renamed";
       session_id: string;
       title?: string;
@@ -1119,6 +1133,7 @@ export const KNOWN_EVENT_KINDS = [
   "file_status",
   "todo_state",
   "compacted",
+  "compaction_ended",
   "session_renamed",
   "peer_user_message",
   "upgrade_runtime_result",

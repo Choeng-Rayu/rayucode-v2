@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 
 pub use rayucode_compaction_core::{
     CHARS_PER_TOKEN, COMPACTION_SYSTEM_PROMPT, COMPACTION_THRESHOLD, CRITICAL_THRESHOLD,
-    CompactionAction, CompactionEvent, CompactionStats, DEFAULT_TOKEN_BUDGET,
+    CompactionAction, CompactionEvent, CompactionFailure, CompactionStats, DEFAULT_TOKEN_BUDGET,
     EMBED_MAX_CHARS_PER_MSG, EMBEDDING_HISTORY_WINDOW, EMERGENCY_IMAGE_MAX_CHARS,
     EMERGENCY_TOOL_RESULT_MAX_CHARS, MANUAL_COMPACT_MIN_THRESHOLD, MIN_TURNS_TO_KEEP,
     PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP, SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT,
@@ -49,7 +49,6 @@ const HARD_THRESHOLD_PENDING_POLL_MS: u64 = 50;
 struct CompactionResult {
     summary_text: String,
     openai_encrypted_content: Option<String>,
-    covers_up_to_turn: usize,
     duration_ms: u64,
     summarized_messages: usize,
 }
@@ -182,6 +181,13 @@ pub struct CompactionManager {
     /// Last compaction event (if any)
     last_compaction: Option<CompactionEvent>,
 
+    /// Why the last summary was not used, until somebody reports it.
+    last_failure: Option<CompactionFailure>,
+
+    /// An automatic compaction retries on every model call. Report only the
+    /// first failure of a streak.
+    automatic_failure_reported: bool,
+
     // ── Mode & strategy ────────────────────────────────────────────────────
     /// Active compaction mode (set from config at construction)
     mode: crate::config::CompactionMode,
@@ -231,6 +237,8 @@ impl CompactionManager {
             context_cap_override: None,
             observed_input_tokens: None,
             last_compaction: None,
+            last_failure: None,
+            automatic_failure_reported: false,
             mode,
             compaction_config: cfg,
             token_history: VecDeque::with_capacity(TOKEN_HISTORY_WINDOW + 1),
@@ -241,9 +249,12 @@ impl CompactionManager {
         }
     }
 
-    /// Reset all compaction state
+    /// Reset all compaction state. A failure nobody reported yet is kept.
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self {
+            last_failure: self.last_failure.take(),
+            ..Self::new()
+        };
     }
 
     pub fn with_budget(mut self, budget: usize) -> Self {
@@ -945,44 +956,16 @@ impl CompactionManager {
             return;
         }
 
-        // Snapshot messages to summarize (must clone for the async task)
-        let messages_to_summarize: Vec<Message> = active[..cutoff].to_vec();
-        let msg_count = messages_to_summarize.len();
-        let existing_summary = self.active_summary.clone();
-        let mode_label = self.mode_trigger_label().to_string();
         let estimated_tokens = self.effective_token_count_with(all_messages);
         crate::logging::info(&format!(
             "[TIMING] compaction_start: trigger={}, active_messages={}, cutoff={}, estimated_tokens={}, has_existing_summary={}",
-            mode_label,
+            self.mode_trigger_label(),
             active.len(),
             cutoff,
             estimated_tokens,
-            existing_summary.is_some(),
+            self.active_summary.is_some(),
         ));
-
-        self.pending_cutoff = cutoff;
-        self.pending_trigger = Some(mode_label.clone());
-
-        // Spawn background task that notifies via Bus when done
-        self.pending_task = crate::runtime_activity::spawn(async move {
-            let start = std::time::Instant::now();
-            let result =
-                generate_compaction_artifact(provider, messages_to_summarize, existing_summary)
-                    .await;
-            let duration_ms = start.elapsed().as_millis() as u64;
-            crate::logging::info(&format!(
-                "Compaction ({}) finished in {:.2}s ({} messages summarized)",
-                mode_label,
-                duration_ms as f64 / 1000.0,
-                msg_count,
-            ));
-            crate::bus::Bus::global().publish(crate::bus::BusEvent::CompactionFinished);
-            result.map(|mut result| {
-                result.duration_ms = duration_ms;
-                result.summarized_messages = msg_count;
-                result
-            })
-        });
+        self.start_summary(&active[..cutoff], provider, self.mode_trigger_label());
     }
 
     /// Ensure context fits before an API call.
@@ -1274,32 +1257,9 @@ impl CompactionManager {
             return Err("Cannot compact - would split tool call/result pairs".to_string());
         }
 
-        let messages_to_summarize: Vec<Message> = active[..cutoff].to_vec();
-        let msg_count = messages_to_summarize.len();
-        let existing_summary = self.active_summary.clone();
-
-        self.pending_cutoff = cutoff;
-        self.pending_trigger = Some("manual".to_string());
-
-        self.pending_task = crate::runtime_activity::spawn(async move {
-            let start = std::time::Instant::now();
-            let result =
-                generate_compaction_artifact(provider, messages_to_summarize, existing_summary)
-                    .await;
-            let duration_ms = start.elapsed().as_millis() as u64;
-            crate::logging::info(&format!(
-                "Compaction finished in {:.2}s ({} messages summarized)",
-                duration_ms as f64 / 1000.0,
-                msg_count,
-            ));
-            crate::bus::Bus::global().publish(crate::bus::BusEvent::CompactionFinished);
-            result.map(|mut result| {
-                result.duration_ms = duration_ms;
-                result.summarized_messages = msg_count;
-                result
-            })
-        });
-
+        if !self.start_summary(&active[..cutoff], provider, "manual") {
+            return Err("Rayu is restarting right now - try again in a moment".to_string());
+        }
         Ok(())
     }
 
@@ -1347,8 +1307,7 @@ impl CompactionManager {
                         "[compaction] Discarding stale background compaction result (pending_cutoff={}, active_len={}, trigger={}) — context changed since it started",
                         self.pending_cutoff, active_len, trigger,
                     ));
-                    self.pending_cutoff = 0;
-                    self.pending_trigger = None;
+                    self.fail_pending(CONVERSATION_CHANGED);
                     return;
                 }
 
@@ -1359,27 +1318,17 @@ impl CompactionManager {
                     .take(self.pending_cutoff)
                     .map(message_char_count)
                     .sum();
-                let summary = Summary {
-                    text: result.summary_text,
-                    openai_encrypted_content: result.openai_encrypted_content,
-                    covers_up_to_turn: result.covers_up_to_turn,
-                    original_turn_count: self.pending_cutoff,
-                };
-
-                // Advance the compacted count — these messages are now summarized
-                self.compacted_count = self.compacted_count.saturating_add(self.pending_cutoff);
-                if !all_messages.is_empty() {
-                    self.compacted_count = self.compacted_count.min(all_messages.len());
-                }
-                self.active_chars.set_exact(
-                    self.active_message_chars_with(all_messages)
-                        .saturating_sub(compacted_chars),
+                let remaining_chars = self
+                    .active_message_chars_with(all_messages)
+                    .saturating_sub(compacted_chars);
+                self.adopt_summary(
+                    result.summary_text,
+                    result.openai_encrypted_content,
+                    self.pending_cutoff,
+                    all_messages.len(),
                 );
-
-                // Store summary
-                self.active_summary = Some(summary);
+                self.active_chars.set_exact(remaining_chars);
                 self.discard_oversized_openai_native_compaction();
-                self.observed_input_tokens = None;
                 let post_tokens = self.effective_token_count_with(all_messages) as u64;
                 self.last_compaction = Some(CompactionEvent {
                     trigger: trigger.clone(),
@@ -1430,14 +1379,12 @@ impl CompactionManager {
                 self.pending_trigger = None;
             }
             Ok(Err(e)) => {
-                crate::logging::error(&format!("[compaction] Failed to generate summary: {}", e));
-                self.pending_trigger = None;
-                self.pending_cutoff = 0;
+                crate::logging::error(&format!("[compaction] Failed to generate summary: {e:#}"));
+                self.fail_pending(&format!("{e:#}"));
             }
             Err(e) => {
                 crate::logging::error(&format!("[compaction] Task panicked: {}", e));
-                self.pending_trigger = None;
-                self.pending_cutoff = 0;
+                self.fail_pending("the summary task stopped unexpectedly");
             }
         }
     }
@@ -1684,20 +1631,8 @@ impl CompactionManager {
             &active[..cutoff],
         );
 
-        let summary = Summary {
-            text: summary_text,
-            openai_encrypted_content: None,
-            covers_up_to_turn: cutoff,
-            original_turn_count: cutoff,
-        };
-
-        self.compacted_count = self
-            .compacted_count
-            .saturating_add(cutoff)
-            .min(all_messages.len());
+        self.adopt_summary(summary_text, None, cutoff, all_messages.len());
         self.active_chars.set_exact(remaining_suffix_chars[cutoff]);
-        self.active_summary = Some(summary);
-        self.observed_input_tokens = None;
         let post_tokens = self.effective_token_count_with(all_messages) as u64;
         self.last_compaction = Some(CompactionEvent {
             trigger: "hard_compact".to_string(),
@@ -1897,7 +1832,6 @@ async fn generate_compaction_artifact(
             return Ok(CompactionResult {
                 summary_text: native.summary_text.unwrap_or_default(),
                 openai_encrypted_content: native.openai_encrypted_content,
-                covers_up_to_turn: messages.len(),
                 duration_ms: start.elapsed().as_millis() as u64,
                 summarized_messages: messages.len(),
             });
@@ -1929,7 +1863,6 @@ async fn generate_compaction_artifact(
     Ok(CompactionResult {
         summary_text: validate_compaction_summary(summary)?,
         openai_encrypted_content: None,
-        covers_up_to_turn: messages.len(),
         duration_ms: start.elapsed().as_millis() as u64,
         summarized_messages: messages.len(),
     })
@@ -1942,14 +1875,11 @@ fn validate_compaction_summary(summary: String) -> Result<String> {
     let cleaned = strip_compaction_analysis(&summary);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
-        anyhow::bail!("compaction summary rejected: provider returned empty text");
+        anyhow::bail!("the AI returned an empty summary");
     }
     if looks_like_refusal(trimmed) {
         let preview: String = trimmed.chars().take(120).collect();
-        anyhow::bail!(
-            "compaction summary rejected: provider refusal: {:?}",
-            preview
-        );
+        anyhow::bail!("the AI refused to write the summary: {preview:?}");
     }
     Ok(trimmed.to_string())
 }
@@ -1977,6 +1907,11 @@ fn looks_like_refusal(text: &str) -> bool {
         PATTERNS.iter().any(|pattern| head.starts_with(pattern))
     }
 }
+
+#[path = "compaction_pending.rs"]
+mod pending;
+use pending::CONVERSATION_CHANGED;
+pub use pending::summarized_messages;
 
 #[path = "compaction_transfer.rs"]
 mod transfer;

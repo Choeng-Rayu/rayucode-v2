@@ -1594,16 +1594,22 @@ pub(in crate::tui::app) async fn submit_prepared_remote_enter_input(
         }
 
         if trimmed == "/compact" {
-            app.push_display_message(DisplayMessage::system(
-                "Requesting compaction...".to_string(),
-            ));
+            if app.is_processing {
+                app.push_display_message(DisplayMessage::system(
+                    "📦 The chat is compacted as soon as the AI has finished this turn."
+                        .to_string(),
+                ));
+            } else {
+                app.set_status_notice("Requesting compaction");
+            }
             remote.compact().await?;
             return Ok(());
         }
 
         if trimmed == "/compact mode" || trimmed == "/compact mode status" {
             let mode = app
-                .remote_compaction_mode
+                .remote_compaction
+                .mode
                 .clone()
                 .unwrap_or(crate::config::CompactionMode::Reactive);
             app.push_display_message(DisplayMessage::system(format!(

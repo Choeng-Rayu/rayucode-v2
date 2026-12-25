@@ -286,30 +286,6 @@ fn server_reload_starting() -> bool {
     )
 }
 
-fn compaction_server_event(event: crate::compaction::CompactionEvent) -> ServerEvent {
-    ServerEvent::Compaction {
-        trigger: event.trigger,
-        pre_tokens: event.pre_tokens,
-        post_tokens: event.post_tokens,
-        tokens_saved: event.tokens_saved,
-        duration_ms: event.duration_ms,
-        messages_dropped: event.messages_dropped,
-        messages_compacted: event.messages_compacted,
-        summary_chars: event.summary_chars,
-        active_messages: event.active_messages,
-    }
-}
-
-async fn poll_agent_compaction_completion(
-    agent: std::sync::Weak<Mutex<Agent>>,
-) -> Option<ServerEvent> {
-    let agent = agent.upgrade()?;
-    let mut agent_guard = agent.lock().await;
-    agent_guard
-        .poll_compaction_completion_event()
-        .map(compaction_server_event)
-}
-
 const ACTIVITY_DEBOUNCE_MS: u64 = 500;
 const ACTIVITY_FALLBACK_TICK_SECS: u64 = 2;
 
@@ -592,7 +568,7 @@ fn spawn_stdin_forwarder(
 /// while `handle_resume_session` validates and switches to a target session.
 /// Reversible via [`rollback_session_switch_silence`] if the switch fails or is
 /// rejected.
-async fn silence_session_for_switch(
+pub(super) async fn silence_session_for_switch(
     old_session_id: &str,
     client_connection_id: &str,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
@@ -740,6 +716,7 @@ async fn detach_live_turn_for_session_switch(
                 break;
             }
         }
+        super::compaction_finish::finish_compaction(&old_session, &sessions, &members).await;
         if !continue_on_disconnect {
             retire_unclaimed_detached_session(
                 &old_session,
@@ -1331,6 +1308,27 @@ pub(super) async fn handle_client(
         Mutex<HashMap<String, super::attention_registry::AttentionGuard>>,
     > = Arc::new(Mutex::new(HashMap::new()));
     let connection_session_id_slot = Arc::new(std::sync::RwLock::new(client_session_id.clone()));
+    let asking_window = super::compaction_finish::AskingWindow {
+        connection_id: client_connection_id.clone(),
+        event_tx: client_event_tx.clone(),
+        client_connections: Arc::clone(&client_connections),
+    };
+    let chat_closer = super::compaction_finish::ChatCloser {
+        sessions: Arc::clone(&sessions),
+        client_connections: Arc::clone(&client_connections),
+        swarm_members: Arc::clone(&swarm_members),
+        swarms_by_id: Arc::clone(&swarms_by_id),
+        swarm_coordinators: Arc::clone(&swarm_coordinators),
+        swarm_plans: Arc::clone(&swarm_plans),
+        file_touch: file_touch.clone(),
+        channel_subscriptions: Arc::clone(&channel_subscriptions),
+        channel_subscriptions_by_session: Arc::clone(&channel_subscriptions_by_session),
+        shutdown_signals: Arc::clone(&shutdown_signals),
+        soft_interrupt_queues: Arc::clone(&soft_interrupt_queues),
+        event_history: Arc::clone(&event_history),
+        event_counter: Arc::clone(&event_counter),
+        swarm_event_tx: swarm_event_tx.clone(),
+    };
     let activity_fallback_wdir_slot = Arc::new(std::sync::RwLock::new(Some(
         std::path::PathBuf::from(&initial_working_dir),
     )));
@@ -1546,13 +1544,17 @@ pub(super) async fn handle_client(
                             });
                         }
                     }
-                    Ok(BusEvent::CompactionFinished) => {
-                        let agent = Arc::downgrade(&agent);
-                        let tx = client_event_tx.clone();
+                    Ok(BusEvent::CompactionFinished)
+                        if super::live_status::is_compacting(&client_session_id) =>
+                    {
+                        let session_id = client_session_id.clone();
+                        let sessions = Arc::clone(&sessions);
+                        let swarm_members = Arc::clone(&swarm_members);
+                        let window = asking_window.clone();
                         tokio::spawn(async move {
-                            if let Some(event) = poll_agent_compaction_completion(agent).await {
-                                let _ = tx.send(event);
-                            }
+                            window
+                                .finish_compaction(&session_id, &sessions, &swarm_members)
+                                .await;
                         });
                     }
                     _ => {}
@@ -2355,6 +2357,7 @@ pub(super) async fn handle_client(
                 ) {
                     continue;
                 }
+                let leaving = super::compaction_finish::LeavingChat::new(&client_session_id);
                 agent = crate::hooks::with_client_terminal_env(
                     active_terminal_env.clone(),
                     handle_clear_session(
@@ -2382,6 +2385,15 @@ pub(super) async fn handle_client(
                     ),
                 )
                 .await;
+                chat_closer
+                    .after_switch(
+                        leaving,
+                        &client_session_id,
+                        &client_connection_id,
+                        &client_event_tx,
+                        continue_on_disconnect,
+                    )
+                    .await;
                 session_control = refresh_session_control_handle(
                     &client_session_id,
                     &agent,
@@ -2875,6 +2887,8 @@ pub(super) async fn handle_client(
                         || sessions.read().await.contains_key(&target_session_id)
                     {
                         let pre_resume_session_id = client_session_id.clone();
+                        let leaving =
+                            super::compaction_finish::LeavingChat::new(&client_session_id);
                         agent = crate::hooks::with_client_terminal_env(
                             active_terminal_env.clone(),
                             handle_resume_session(
@@ -2917,6 +2931,15 @@ pub(super) async fn handle_client(
                             ),
                         )
                         .await?;
+                        chat_closer
+                            .after_switch(
+                                leaving,
+                                &client_session_id,
+                                &client_connection_id,
+                                &client_event_tx,
+                                continue_on_disconnect,
+                            )
+                            .await;
                         session_control = refresh_session_control_handle(
                             &client_session_id,
                             &agent,
@@ -3256,6 +3279,7 @@ pub(super) async fn handle_client(
                 *connection_session_id_slot
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = client_session_id.clone();
+                asking_window.show_unseen_result(&client_session_id).await;
                 if let Some(ref dir) = swarm_members
                     .read()
                     .await
@@ -3410,6 +3434,7 @@ pub(super) async fn handle_client(
                     }
                 }
                 let pre_resume_session_id = client_session_id.clone();
+                let leaving = super::compaction_finish::LeavingChat::new(&client_session_id);
                 let resume_working_dir = match agent.try_lock() {
                     Ok(agent_guard) => agent_guard.working_dir().map(str::to_string),
                     Err(_) => swarm_members
@@ -3658,13 +3683,25 @@ pub(super) async fn handle_client(
                             &swarm_event_tx,
                         )
                         .await;
-                    } else if let Some(fallback) = processing_fallback.take() {
-                        fallback.detach();
+                    } else {
+                        if let Some(fallback) = processing_fallback.take() {
+                            fallback.detach();
+                        }
+                        chat_closer
+                            .after_switch(
+                                leaving,
+                                &client_session_id,
+                                &client_connection_id,
+                                &client_event_tx,
+                                continue_on_disconnect,
+                            )
+                            .await;
                     }
                 }
                 *connection_session_id_slot
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = client_session_id.clone();
+                asking_window.show_unseen_result(&client_session_id).await;
                 if let Some(dir) = swarm_members
                     .read()
                     .await
@@ -4184,7 +4221,14 @@ pub(super) async fn handle_client(
             }
 
             Request::Compact { id } => {
-                handle_compact(id, &agent, &client_event_tx);
+                handle_compact(
+                    id,
+                    &client_session_id,
+                    &agent,
+                    &sessions,
+                    &swarm_members,
+                    asking_window.clone(),
+                );
             }
 
             Request::TriggerMemoryExtraction { id } => {
@@ -6256,6 +6300,10 @@ mod target_attach_tests;
 #[cfg(test)]
 #[path = "project_activity_socket_tests.rs"]
 mod project_activity_socket_tests;
+
+#[cfg(test)]
+#[path = "compaction_socket_tests.rs"]
+mod compaction_socket_tests;
 
 #[cfg(test)]
 #[path = "v1_14_socket_tests.rs"]

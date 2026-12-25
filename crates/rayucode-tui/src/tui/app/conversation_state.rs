@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "compaction_notice.rs"]
+mod compaction_notice;
+pub(super) use compaction_notice::RemoteCompaction;
+
 impl App {
     pub(super) fn ensure_provider_messages_hydrated(&mut self) {
         if !self.is_remote || !self.messages.is_empty() || self.session.messages.is_empty() {
@@ -303,17 +307,22 @@ impl App {
         }
         let provider_messages = self.materialized_provider_messages();
         let compaction = self.registry.compaction();
-        if let Ok(mut manager) = compaction.try_write()
-            && let Some(event) = manager.poll_compaction_event_with(&provider_messages)
-        {
-            self.sync_session_compaction_state_from_manager(&manager);
-            self.handle_compaction_event(event);
-            return true;
+        if let Ok(mut manager) = compaction.try_write() {
+            if let Some(event) = manager.poll_compaction_event_with(&provider_messages) {
+                self.sync_session_compaction_state_from_manager(&manager);
+                self.handle_compaction_event(event);
+                return true;
+            }
+            if let Some(failure) = manager.take_compaction_failure() {
+                self.handle_compaction_failure(failure);
+                return true;
+            }
         }
         false
     }
 
     pub(super) fn handle_compaction_event(&mut self, event: CompactionEvent) {
+        self.note_remote_compaction(&event);
         self.commit_pending_streaming_assistant_message();
         self.invalidate_kv_cache_after_compaction();
         // Remote clients hold a transcript-stripped stub; the server owns the

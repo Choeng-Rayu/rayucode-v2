@@ -598,6 +598,14 @@ pub(crate) fn is_compacting(session_id: &str) -> bool {
         .contains(session_id)
 }
 
+/// Whether any chat is being summarized, e.g. one whose window was closed.
+pub(super) fn any_compacting() -> bool {
+    !COMPACTING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+}
+
 pub(super) fn output_tail(session_id: &str) -> Vec<String> {
     OUTPUT_TAIL
         .lock()

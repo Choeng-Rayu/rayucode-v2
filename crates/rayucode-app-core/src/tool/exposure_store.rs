@@ -85,6 +85,7 @@ pub(crate) struct SessionExposureSnapshot {
 
 #[derive(Debug, Default)]
 struct SessionExposureState {
+    last_used: Option<std::time::Instant>,
     seeded: bool,
     entries: VecDeque<RecordedExposure>,
     total_messages: usize,
@@ -162,8 +163,7 @@ pub(crate) fn record_delivered_batch_exposures(
     let Ok(mut map) = registry().lock() else {
         return;
     };
-    trim_registry_if_needed(&mut map, session_id);
-    let state = map.entry(session_id.to_string()).or_default();
+    let state = state_in_use(&mut map, session_id);
     if state.compaction_generation != compaction_generation {
         state.compaction_generation = compaction_generation;
         state.delivered_nested_instructions.clear();
@@ -328,14 +328,24 @@ fn push_bounded(entries: &mut VecDeque<RecordedExposure>, entry: RecordedExposur
     entries.push_back(entry);
 }
 
-fn trim_registry_if_needed(map: &mut HashMap<String, SessionExposureState>, keep_id: &str) {
-    if map.len() <= MAX_TRACKED_SESSIONS {
-        return;
+/// The state of a session that is used right now. When too many are tracked,
+/// the one unused for the longest time is forgotten, never one still at work.
+fn state_in_use<'a>(
+    map: &'a mut HashMap<String, SessionExposureState>,
+    session_id: &str,
+) -> &'a mut SessionExposureState {
+    if map.len() >= MAX_TRACKED_SESSIONS && !map.contains_key(session_id) {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, state)| state.last_used)
+            .map(|(id, _)| id.clone());
+        if let Some(oldest) = oldest {
+            map.remove(&oldest);
+        }
     }
-    let victim = map.keys().find(|k| k.as_str() != keep_id).cloned();
-    if let Some(victim) = victim {
-        map.remove(&victim);
-    }
+    let state = map.entry(session_id.to_string()).or_default();
+    state.last_used = Some(std::time::Instant::now());
+    state
 }
 
 /// Mark a brand-new empty session as already seeded so `agentgrep` never hits
@@ -347,8 +357,7 @@ pub(crate) fn mark_fresh_session(session_id: &str) {
     let Ok(mut map) = registry().lock() else {
         return;
     };
-    trim_registry_if_needed(&mut map, session_id);
-    let state = map.entry(session_id.to_string()).or_default();
+    let state = state_in_use(&mut map, session_id);
     state.seeded = true;
     state.entries.clear();
     state.total_messages = 0;
@@ -393,8 +402,7 @@ pub(crate) fn record_delivered_tool_output(
     let Ok(mut map) = registry().lock() else {
         return;
     };
-    trim_registry_if_needed(&mut map, session_id);
-    let state = map.entry(session_id.to_string()).or_default();
+    let state = state_in_use(&mut map, session_id);
     if state.compaction_generation != compaction_generation {
         state.compaction_generation = compaction_generation;
         state.delivered_nested_instructions.clear();
@@ -439,7 +447,7 @@ pub(crate) fn advance_compaction(
     let Ok(mut map) = registry().lock() else {
         return;
     };
-    let state = map.entry(session_id.to_string()).or_default();
+    let state = state_in_use(&mut map, session_id);
     state.compaction_cutoff = Some(covers_up_to_turn);
     if state.compaction_generation != compaction_generation {
         state.compaction_generation = compaction_generation;
@@ -457,7 +465,7 @@ pub(crate) fn reset_for_rewind(session_id: &str) {
     let Ok(mut map) = registry().lock() else {
         return;
     };
-    let state = map.entry(session_id.to_string()).or_default();
+    let state = state_in_use(&mut map, session_id);
     state.seeded = false;
     state.entries.clear();
     state.total_messages = 0;
@@ -489,8 +497,7 @@ pub(crate) fn claim_auto_init_check(session_id: &str) -> bool {
     let Ok(mut map) = registry().lock() else {
         return false;
     };
-    trim_registry_if_needed(&mut map, session_id);
-    let state = map.entry(session_id.to_string()).or_default();
+    let state = state_in_use(&mut map, session_id);
     if state.auto_init_checked {
         return false;
     }
@@ -516,8 +523,7 @@ pub(crate) fn try_claim_nested_instruction(
     let Ok(mut map) = registry().lock() else {
         return true;
     };
-    trim_registry_if_needed(&mut map, session_id);
-    let state = map.entry(session_id.to_string()).or_default();
+    let state = state_in_use(&mut map, session_id);
     if state.compaction_generation != compaction_generation {
         state.compaction_generation = compaction_generation;
         state.delivered_nested_instructions.clear();
@@ -556,8 +562,7 @@ pub(crate) fn settle_nested_instructions(
     let Ok(mut map) = registry().lock() else {
         return;
     };
-    trim_registry_if_needed(&mut map, session_id);
-    let state = map.entry(session_id.to_string()).or_default();
+    let state = state_in_use(&mut map, session_id);
     if state.compaction_generation != compaction_generation {
         state.compaction_generation = compaction_generation;
         state.delivered_nested_instructions.clear();
@@ -643,8 +648,7 @@ where
             .map(|session| extract_exposures_from_session(session, working_dir));
 
         if let Ok(mut map) = registry().lock() {
-            trim_registry_if_needed(&mut map, session_id);
-            let state = map.entry(session_id.to_string()).or_default();
+            let state = state_in_use(&mut map, session_id);
             if !state.seeded {
                 #[cfg(test)]
                 {
@@ -703,7 +707,7 @@ fn extract_exposures_from_session(
     let cutoff = session
         .compaction
         .as_ref()
-        .map(|state| state.covers_up_to_turn.min(total_messages));
+        .map(|state| crate::compaction::summarized_messages(state).min(total_messages));
     let generation = session
         .compaction
         .as_ref()
@@ -794,6 +798,47 @@ mod tests {
         assert!(snap_after.entries.is_empty());
 
         evict_session(&sid);
+    }
+
+    #[test]
+    fn a_full_store_forgets_the_session_unused_for_the_longest_time() {
+        let mut map = HashMap::new();
+        for index in 0..MAX_TRACKED_SESSIONS {
+            state_in_use(&mut map, &format!("session-{index}")).total_messages = 1;
+        }
+        state_in_use(&mut map, "session-0");
+        for index in 0..10 {
+            state_in_use(&mut map, &format!("newer-{index}"));
+            assert_eq!(state_in_use(&mut map, "session-0").total_messages, 1);
+        }
+        assert_eq!(map.len(), MAX_TRACKED_SESSIONS);
+        assert!(!map.contains_key("session-1") && !map.contains_key("session-10"));
+        assert!(map.contains_key("session-11"));
+    }
+
+    /// Older versions saved only the last batch of a repeated compaction, so
+    /// files from the earlier batches looked as if the AI still knew them.
+    #[test]
+    fn everything_summarized_counts_as_out_of_context() {
+        let mut session = Session::create(None, None);
+        for turn in 0..10 {
+            session.add_message(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: format!("turn {turn}"),
+                    cache_control: None,
+                }],
+            );
+        }
+        session.compaction = Some(crate::session::StoredCompactionState {
+            summary_text: "two batches: 5 and 3 messages".into(),
+            openai_encrypted_content: None,
+            covers_up_to_turn: 3,
+            original_turn_count: 3,
+            compacted_count: 8,
+        });
+        let (_, total, cutoff, generation) = extract_exposures_from_session(&session, None);
+        assert_eq!((total, cutoff, generation), (10, Some(8), 8));
     }
 
     #[test]
