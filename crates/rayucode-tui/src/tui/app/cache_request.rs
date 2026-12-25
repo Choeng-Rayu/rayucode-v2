@@ -60,5 +60,17 @@ impl App {
             baseline,
             cache_generation: self.kv_cache.cache_generation,
         });
+        if crate::message::finished_turn_loses_thinking(messages) {
+            self.expect_kv_cache_reread();
+        }
+    }
+
+    /// The previous request is no longer a valid baseline for this one, because
+    /// the thinking of the finished turn is not sent any more.
+    pub(super) fn expect_kv_cache_reread(&mut self) {
+        self.token_accounting.cache_next_optimal_input_tokens = None;
+        if let Some(request) = self.kv_cache.pending_kv_cache_request.as_mut() {
+            request.baseline = None;
+        }
     }
 }

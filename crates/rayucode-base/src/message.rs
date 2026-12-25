@@ -12,8 +12,8 @@ pub use rayucode_message_types::{
     CacheControl, ConnectionPhase, ContentBlock, InputShellResult, Message, Role, StreamEvent,
     TOOL_OUTPUT_MISSING_TEXT, ToolCall, ToolDefinition, cache_relevant_message_hashes,
     cache_relevant_message_value, cache_relevant_messages, ends_with_fresh_user_turn,
-    extend_stable_hash, messages_with_dynamic_system_context, provider_native, replace_text_suffix,
-    sanitize_tool_id, stable_message_hash,
+    extend_stable_hash, finished_turn_loses_thinking, messages_with_dynamic_system_context,
+    provider_native, replace_text_suffix, sanitize_tool_id, stable_message_hash,
 };
 
 mod notifications;
@@ -283,14 +283,21 @@ pub fn push_reasoning_blocks(
     // Whether the replay block we stored already contains the readable text.
     let mut readable_replay_stored = false;
     if store_replay_context {
-        if provider_name.eq_ignore_ascii_case("anthropic")
-            || provider_name.eq_ignore_ascii_case("rayu")
-            || provider_name.eq_ignore_ascii_case("rayu subscription")
-        {
+        let is_rayu = provider_name.eq_ignore_ascii_case("rayu")
+            || provider_name.eq_ignore_ascii_case("rayu subscription");
+        if is_rayu || provider_name.eq_ignore_ascii_case("anthropic") {
             if let Some(signature) = reasoning_signature.filter(|s| !s.is_empty()) {
                 blocks.push(ContentBlock::AnthropicThinking {
                     thinking: reasoning_content.to_string(),
                     signature: signature.to_string(),
+                });
+                readable_replay_stored = true;
+            } else if is_rayu {
+                // Only Claude signs its thinking. DeepSeek, GLM, Qwen and Kimi
+                // need the plain text back, or they plan again from the start
+                // after every tool call.
+                blocks.push(ContentBlock::Reasoning {
+                    text: reasoning_content.to_string(),
                 });
                 readable_replay_stored = true;
             }

@@ -913,6 +913,7 @@ fn remote_token_usage_records_cache_stats_before_done_and_dedupes_snapshots() {
             ephemeral_hash: None,
             ephemeral_chars: 2,
             ephemeral_message_count: 0,
+            reread_expected: false,
         },
         &mut remote,
     );

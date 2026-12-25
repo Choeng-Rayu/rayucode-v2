@@ -493,6 +493,53 @@ fn ends_with_fresh_user_turn_skips_internal_system_reminders() {
 }
 
 #[test]
+fn only_a_new_turn_after_thinking_with_tools_loses_thinking() {
+    let step = |thinking: ContentBlock| Message {
+        role: Role::Assistant,
+        content: vec![
+            thinking,
+            ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "read".into(),
+                input: serde_json::json!({}),
+                thought_signature: None,
+            },
+        ],
+        timestamp: None,
+        tool_duration_ms: None,
+    };
+    let unsigned = || ContentBlock::Reasoning {
+        text: "plan".into(),
+    };
+    let result = || Message::tool_result("t1", "file", false);
+    let answer = || Message::assistant_text("done");
+
+    let running = [Message::user("go"), step(unsigned()), result()];
+    assert!(!finished_turn_loses_thinking(&running));
+
+    let mut finished = running.to_vec();
+    finished.extend([answer(), Message::user("next")]);
+    assert!(finished_turn_loses_thinking(&finished));
+
+    // The turn after that one starts from a history without thinking.
+    finished.extend([answer(), Message::user("and now")]);
+    assert!(!finished_turn_loses_thinking(&finished));
+
+    // Thinking that was never sent does not count.
+    let trace = ContentBlock::ReasoningTrace {
+        text: "plan".into(),
+    };
+    let not_sent = [
+        Message::user("go"),
+        step(trace),
+        result(),
+        answer(),
+        Message::user("next"),
+    ];
+    assert!(!finished_turn_loses_thinking(&not_sent));
+}
+
+#[test]
 fn ends_with_fresh_user_turn_rejects_assistant_tail() {
     let messages = vec![
         Message::user("hello"),
@@ -859,7 +906,7 @@ fn push_reasoning_blocks_anthropic_unsigned_falls_back_to_trace() {
 }
 
 #[test]
-fn push_reasoning_blocks_rayu_signed_replays_and_unsigned_falls_back_to_trace() {
+fn push_reasoning_blocks_rayu_sends_signed_and_unsigned_thinking_back() {
     for provider in ["rayu", "Rayu", "Rayu Subscription"] {
         let mut signed = Vec::new();
         push_reasoning_blocks(&mut signed, provider, "rayu thought", Some("sig-r1"), true);
@@ -876,9 +923,19 @@ fn push_reasoning_blocks_rayu_signed_replays_and_unsigned_falls_back_to_trace() 
         }
 
         let mut unsigned = Vec::new();
-        push_reasoning_blocks(&mut unsigned, provider, "rayu unsigned", None, true);
+        push_reasoning_blocks(&mut unsigned, provider, "rayu unsigned", Some(""), true);
         assert_eq!(unsigned.len(), 1);
-        assert!(matches!(unsigned[0], ContentBlock::ReasoningTrace { .. }));
+        assert!(
+            matches!(&unsigned[0], ContentBlock::Reasoning { text } if text == "rayu unsigned"),
+            "DeepSeek and others never sign, but need their thinking back"
+        );
+
+        let mut switched_off = Vec::new();
+        push_reasoning_blocks(&mut switched_off, provider, "rayu unsigned", None, false);
+        assert!(matches!(
+            switched_off[0],
+            ContentBlock::ReasoningTrace { .. }
+        ));
     }
 }
 

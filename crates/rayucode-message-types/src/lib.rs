@@ -532,6 +532,37 @@ pub fn ends_with_fresh_user_turn(messages: &[Message]) -> bool {
     false
 }
 
+/// True on the first request of a new turn when the finished turn was sent with
+/// its thinking. The gateway keeps thinking only for the running turn, so the
+/// provider has to read the finished turn again without it.
+pub fn finished_turn_loses_thinking(messages: &[Message]) -> bool {
+    if !ends_with_fresh_user_turn(messages) {
+        return false;
+    }
+    let finished = messages.iter().rev();
+    for msg in finished.skip_while(|msg| msg.role == Role::User) {
+        let has = |wanted: fn(&ContentBlock) -> bool| msg.content.iter().any(wanted);
+        if msg.role == Role::User {
+            if has(|block| matches!(block, ContentBlock::ToolResult { .. })) {
+                continue;
+            }
+            // This message started the finished turn.
+            return false;
+        }
+        if has(|block| matches!(block, ContentBlock::ToolUse { .. }))
+            && has(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Reasoning { .. } | ContentBlock::AnthropicThinking { .. }
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_fresh_user_text_message(message: &Message) -> bool {
     if message.role != Role::User {
         return false;

@@ -543,7 +543,8 @@ anthropic_reasoning_effort = "low"
 # (higher speed, higher usage). Set to "off" (or "standard") to disable.
 openai_service_tier = "priority"
 # Preserve provider-native reasoning/thinking for future-turn context when supported.
-# Applies to OpenRouter, Anthropic, and OpenAI native reasoning replay. Display is separate.
+# Applies to Rayu, OpenRouter, Anthropic, and OpenAI native reasoning replay. Display is separate.
+# Without it, models such as DeepSeek forget their plan after every tool call.
 preserve_reasoning_context = true
 # Cross-provider failover when the same prompt would be resent elsewhere.
 # countdown = 3-second countdown before retrying on another provider; press Esc to cancel (default)

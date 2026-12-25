@@ -24,6 +24,7 @@ fn legacy_event(
         },
         ephemeral_chars: stable_json_len(ephemeral),
         ephemeral_message_count: ephemeral.len(),
+        reread_expected: false,
     }
 }
 
