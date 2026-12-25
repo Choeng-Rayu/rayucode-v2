@@ -1152,3 +1152,64 @@ async fn queued_fetch_bails_when_account_changes_before_gate_acquired() {
     let _ = server.join();
     assert_eq!(request_count.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn rayu_provider_honors_config_default_model_and_reloads_on_fork_for_new_session() {
+    let test = test_env();
+    let (address, server) = spawn_mock(vec![(
+        "200 OK",
+        r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash-unlimited","supportsTools":true},{"id":"claude-opus-4-7","supportsTools":true},{"id":"gemini-4-neon","supportsTools":true}]}"#
+            .to_string(),
+    )]);
+    test.env.set("RAYU_API_KEY", "rayu_sk_live_cfg_default_key");
+    test.env
+        .set("RAYU_GATEWAY_URL", format!("http://{address}"));
+
+    // Seed catalog first without a configured default model.
+    let template = RayuProvider::new();
+    let identity_before = template.catalog_sharing_identity();
+    template.prefetch_models().await.unwrap();
+    let identity_after = template.catalog_sharing_identity();
+    assert_ne!(
+        identity_before, identity_after,
+        "live catalog refresh must advance catalog_sharing_identity revision"
+    );
+    assert_eq!(template.model(), "claude-opus-4-7");
+
+    // Persist a default_model in config.toml after daemon startup; a brand-new
+    // session via fork_for_new_session() must pick it up without restarting.
+    rayucode_base::config::Config::set_default_model(
+        Some("rayu:gemini-4-neon"),
+        Some("rayu"),
+    )
+    .unwrap();
+
+    template.set_session_id("parent-session");
+    let fresh = template.fork_for_new_session();
+    assert_eq!(fresh.model(), "gemini-4-neon");
+
+    // Ordinary fork() preserves the existing session's active model.
+    let resumed = template.fork();
+    assert_eq!(resumed.model(), "claude-opus-4-7");
+
+    // Non-Rayu provider-prefixed default_model in config.toml must not be
+    // adopted by RayuProvider even when default_provider is unset.
+    rayucode_base::config::Config::set_default_model(Some("openai:gpt-5.5"), None).unwrap();
+    let non_rayu_default = template.fork_for_new_session();
+    assert_eq!(non_rayu_default.model(), "claude-opus-4-7");
+
+    // Explicit set_model on the template (e.g. CLI --model override) stays
+    // authoritative across fork_for_new_session() and product switches even
+    // when config.toml has a different default_model.
+    rayucode_base::config::Config::set_default_model(
+        Some("rayu:gemini-4-neon"),
+        Some("rayu"),
+    )
+    .unwrap();
+    template.set_model("deepseek-v4.1-flash-unlimited").unwrap();
+    let pinned = template.fork_for_new_session();
+    pinned.set_client_product(rayucode_core::product::Product::Desktop);
+    assert_eq!(pinned.model(), "deepseek-v4.1-flash-unlimited");
+
+    assert_eq!(server.join().unwrap().len(), 1);
+}

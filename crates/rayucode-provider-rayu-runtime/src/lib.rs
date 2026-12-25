@@ -43,6 +43,7 @@ use rayucode_provider_core::{
 };
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -77,6 +78,7 @@ fn new_request_id() -> String {
 #[derive(Clone)]
 pub struct RayuProvider {
     model: Arc<Mutex<String>>,
+    explicit_model: Arc<AtomicBool>,
     catalog: Arc<catalog::CatalogCache>,
     reasoning_effort: Arc<Mutex<Option<String>>>,
     session_id: Arc<Mutex<Option<String>>>,
@@ -96,14 +98,49 @@ impl RayuProvider {
         // endpoint, else the documented offline fallback. Prefetch replaces
         // this with the live catalog.
         let initial = catalog.best_known_for(Product::current());
-        let model = catalog::default_model_for(initial.route, &initial.models).unwrap_or_default();
+        let model = Self::resolve_default_model(&initial).unwrap_or_default();
         Self {
             model: Arc::new(Mutex::new(model)),
+            explicit_model: Arc::new(AtomicBool::new(false)),
             catalog,
             reasoning_effort: Arc::new(Mutex::new(None)),
             session_id: Arc::new(Mutex::new(None)),
             client_product: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn configured_default_model() -> Option<String> {
+        let provider_cfg = &rayucode_base::config::config().provider;
+        if let Some(default_provider) = provider_cfg
+            .default_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && !default_provider.eq_ignore_ascii_case(RAYU_ROUTE_PREFIX)
+        {
+            return None;
+        }
+        let raw = provider_cfg.default_model.as_deref()?.trim();
+        if let Some((prefix, rest)) = raw.split_once(':') {
+            if !prefix.trim().eq_ignore_ascii_case(RAYU_ROUTE_PREFIX) {
+                return None;
+            }
+            return normalize_model(rest).map(str::to_string);
+        }
+        normalize_model(raw).map(str::to_string)
+    }
+
+    fn resolve_default_model(catalog: &catalog::CachedCatalog) -> Option<String> {
+        if let Some(configured) = Self::configured_default_model()
+            && (catalog.models.is_empty()
+                || catalog
+                    .models
+                    .iter()
+                    .any(|row| row.id == configured && row.usable))
+        {
+            return Some(configured);
+        }
+        catalog::default_model_for(catalog.route, &catalog.models)
     }
 
     /// Whether any Rayu credential (usable session or API key) is configured
@@ -154,15 +191,16 @@ impl RayuProvider {
             .find(|row| row.id == model)
     }
 
-    /// Keep the user's selected model while it still exists in the catalog;
-    /// otherwise apply the route's default-model rule (TS parity).
+    /// Keep an explicitly chosen model while it still exists in the catalog
+    /// (or while the catalog is cold); for implicit defaults, re-resolve using
+    /// the configured default model (when usable) or the route's default rule.
     fn apply_default_model(&self) {
         let catalog = self.catalog.best_known_for(self.resolved_client_product());
         let mut model = self.lock_model();
-        let in_catalog = catalog.models.iter().any(|row| row.id == *model);
-        if !in_catalog
-            && let Some(default) = catalog::default_model_for(catalog.route, &catalog.models)
-        {
+        let keep_current = self.explicit_model.load(Ordering::Acquire)
+            && (catalog.models.is_empty()
+                || catalog.models.iter().any(|row| row.id == *model));
+        if !keep_current && let Some(default) = Self::resolve_default_model(&catalog) {
             *model = default;
         }
     }
@@ -757,7 +795,12 @@ impl Provider for RayuProvider {
         let route = catalog::current_route_for(product);
         Some(format!(
             "{:?}",
-            ("rayu-runtime-v1", product.as_str(), route)
+            (
+                "rayu-runtime-v1",
+                product.as_str(),
+                route,
+                self.catalog.revision()
+            )
         ))
     }
 
@@ -800,6 +843,7 @@ impl Provider for RayuProvider {
             bail!("Rayu model cannot be empty");
         };
         *self.lock_model() = model.to_string();
+        self.explicit_model.store(true, Ordering::Release);
         if self
             .catalog_entry_for(model)
             .and_then(|e| e.supports_reasoning)
@@ -1001,9 +1045,29 @@ impl Provider for RayuProvider {
     fn fork(&self) -> Arc<dyn Provider> {
         Arc::new(Self {
             model: Arc::new(Mutex::new(self.model())),
+            explicit_model: Arc::new(AtomicBool::new(self.explicit_model.load(Ordering::Acquire))),
             catalog: Arc::clone(&self.catalog),
             reasoning_effort: Arc::new(Mutex::new(self.lock_effort().clone())),
             session_id: Arc::new(Mutex::new(self.lock_session_id().clone())),
+            client_product: Arc::new(Mutex::new(*self.lock_client_product())),
+        })
+    }
+
+    fn fork_for_new_session(&self) -> Arc<dyn Provider> {
+        let explicit = self.explicit_model.load(Ordering::Acquire);
+        let product = self.resolved_client_product();
+        let model = if explicit {
+            self.model()
+        } else {
+            let catalog = self.catalog.best_known_for(product);
+            Self::resolve_default_model(&catalog).unwrap_or_default()
+        };
+        Arc::new(Self {
+            model: Arc::new(Mutex::new(model)),
+            explicit_model: Arc::new(AtomicBool::new(explicit)),
+            catalog: Arc::clone(&self.catalog),
+            reasoning_effort: Arc::new(Mutex::new(None)),
+            session_id: Arc::new(Mutex::new(None)),
             client_product: Arc::new(Mutex::new(*self.lock_client_product())),
         })
     }

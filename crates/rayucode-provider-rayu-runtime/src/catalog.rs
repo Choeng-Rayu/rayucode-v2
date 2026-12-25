@@ -21,6 +21,7 @@ use rayucode_core::product::Product;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -688,6 +689,9 @@ pub(crate) struct CatalogCache {
     /// so a stale non-explicit `prefetch_for` begun before a purchase can never
     /// satisfy a later explicit refresh.
     last_explicit_fetch_completed: Mutex<HashMap<String, std::time::Instant>>,
+    /// Monotonic revision bumped whenever cached catalog state mutates so
+    /// downstream catalog caches invalidate immediately after live refreshes.
+    revision: AtomicU64,
 }
 
 /// The process-wide catalog cache.
@@ -705,6 +709,14 @@ pub(crate) fn shared() -> std::sync::Arc<CatalogCache> {
 }
 
 impl CatalogCache {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn store_memory(&self, catalog: CachedCatalog) {
         let key = memory_key(catalog.route, &catalog.endpoint, &catalog.credential_scope);
         let mut guard = self
@@ -721,6 +733,7 @@ impl CatalogCache {
             guard.remove(&oldest_key);
         }
         guard.insert(key, catalog);
+        self.bump_revision();
     }
 
     fn memory_entry(
@@ -751,6 +764,7 @@ impl CatalogCache {
                 .get_mut(&key)
             {
                 entry.stale = true;
+                self.bump_revision();
             }
         } else {
             self.clear_cache_for(product);
@@ -765,6 +779,7 @@ impl CatalogCache {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&key);
             remove_disk(&endpoint, route, &scope);
+            self.bump_revision();
         } else {
             // If the product just signed out, we no longer know which user id
             // was previously active; evict entries not matching any currently
@@ -779,6 +794,7 @@ impl CatalogCache {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .retain(|k, _| active_keys.contains(k));
+            self.bump_revision();
         }
     }
 
