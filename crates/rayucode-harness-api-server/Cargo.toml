@@ -11,7 +11,6 @@ rayucode-base = { path = "../rayucode-base", default-features = false }
 rayucode-build-meta = { path = "../rayucode-build-meta" }
 rayucode-build-support = { path = "../rayucode-build-support" }
 rayucode-harness-api = { path = "../rayucode-harness-api" }
-rayucode-provider-core = { path = "../rayucode-provider-core" }
 rayucode-todo-policy = { path = "../rayucode-todo-policy" }
 rayucode-session-types = { path = "../rayucode-session-types" }
 rayucode-transport = { path = "../rayucode-transport" }
