@@ -62,6 +62,12 @@ fn effective_context_split_accounting_adds_cache_counters() {
         effective_context_tokens_from_usage("Claude", 10_000, Some(300_000), None),
         310_000
     );
+    // The Rayu gateway reports every model like this. After a model switch or a
+    // compaction only the start of the prompt is cached, less than the new part.
+    assert_eq!(
+        effective_context_tokens_from_usage("Rayu", 40_000, Some(22_000), Some(0)),
+        62_000
+    );
 }
 
 #[test]

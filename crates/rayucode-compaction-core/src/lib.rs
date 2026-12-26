@@ -545,8 +545,10 @@ pub fn effective_context_tokens_from_usage(
         return input_tokens;
     }
 
+    // The Rayu gateway translates every model to Anthropic-style counters.
     let split_cache_accounting = provider_name.contains("anthropic")
         || provider_name.contains("claude")
+        || provider_name.contains("rayu")
         || cache_creation > 0
         || cache_read > input_tokens;
 
