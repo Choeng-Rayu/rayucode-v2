@@ -4,6 +4,9 @@
 use super::super::*;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
+#[path = "navigation_open_outside.rs"]
+mod open_outside;
+
 /// Build an interactive `$VISUAL`/`$EDITOR` command targeting `file_path` and,
 /// for recognized editors, jumping directly to 1-based `line`.
 pub(in crate::tui::app) fn build_editor_command_at_line(
@@ -109,7 +112,7 @@ impl App {
         Some(base?.join(candidate))
     }
 
-    pub(super) fn try_open_local_file_link(&mut self, target: &str) -> bool {
+    pub(in crate::tui::app) fn try_open_local_file_link(&mut self, target: &str) -> bool {
         let trimmed = target.trim();
         if trimmed.is_empty()
             || trimmed.starts_with("http://")
@@ -120,13 +123,13 @@ impl App {
         }
         let (path_only, line_num) = crate::tui::ui_file_links::parse_file_path_with_line(trimmed);
         let path_only = path_only.split(['#', '?']).next().unwrap_or(path_only);
-        if path_only.contains("://") {
+        if path_only.is_empty() || path_only.contains("://") {
             return false;
         }
         let Some(resolved) = self.resolve_workspace_path(path_only) else {
             return false;
         };
-        if !resolved.is_file() {
+        if !resolved.exists() {
             return false;
         }
         self.open_file_in_side_panel(&resolved.to_string_lossy(), line_num)
@@ -134,7 +137,8 @@ impl App {
 
     /// Open a local workspace/repository file in the Right Side Panel as a
     /// syntax-highlighted code viewer (or Markdown view for `.md`/`.markdown`),
-    /// optionally highlighting and scrolling to 1-based `target_line`.
+    /// optionally highlighting and scrolling to 1-based `target_line`. Folders
+    /// and files that are not text open outside of Rayu.
     pub(in crate::tui::app) fn open_file_in_side_panel(
         &mut self,
         raw_path: &str,
@@ -168,19 +172,14 @@ impl App {
             return true;
         };
         if meta.is_dir() {
-            self.set_status_notice(format!("Path is a directory: {}", parsed_path));
-            return true;
+            return self.open_outside(&path);
         }
         if !meta.is_file() {
             self.set_status_notice(format!("Not a regular file: {}", parsed_path));
             return true;
         }
-        if meta.len() > MAX_PREVIEW_BYTES {
-            self.set_status_notice(format!(
-                "File too large for side-panel preview (> 2 MiB): {}",
-                parsed_path
-            ));
-            return true;
+        if open_outside::has_viewer(&path) || meta.len() > MAX_PREVIEW_BYTES {
+            return self.open_outside(&path);
         }
 
         let bytes = match std::fs::read(&path) {
@@ -192,12 +191,7 @@ impl App {
         };
         let probe_len = bytes.len().min(8192);
         if bytes[..probe_len].contains(&0) {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(parsed_path);
-            self.set_status_notice(format!("Binary file cannot be previewed as text: {}", name));
-            return true;
+            return self.open_outside(&path);
         }
 
         let content = String::from_utf8_lossy(&bytes).into_owned();
@@ -429,6 +423,8 @@ impl App {
             return false;
         }
         let path_target = target.split(['#', '?']).next().unwrap_or(target);
+        let decoded = crate::tui::ui_file_links::normalize_file_url_path(path_target);
+        let path_target = decoded.as_ref();
         let relative = std::path::Path::new(path_target);
         if relative.is_absolute()
             || path_target.contains("://")
@@ -451,14 +447,20 @@ impl App {
                 Some(dir)
             });
         let Some(repository) = repository.and_then(|path| {
-            let Ok(canon) = path.canonicalize() else {
+            let root = crate::tui::ui_file_links::find_git_root_cached(&path).unwrap_or(path);
+            let Ok(canon) = root.canonicalize() else {
                 return None;
             };
             Some(canon)
         }) else {
             return false;
         };
-        let Ok(path) = repository.join(relative).canonicalize() else {
+        // Looked up like a path in plain text: in the project, its repository, and
+        // the projects inside it.
+        let Some(Ok(path)) = self
+            .resolve_workspace_path(path_target)
+            .map(|path| path.canonicalize())
+        else {
             self.set_status_notice(format!("Markdown file not found: {}", path_target));
             return true;
         };
