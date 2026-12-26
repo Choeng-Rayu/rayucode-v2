@@ -128,15 +128,16 @@ impl SseParser {
     fn process_event(&mut self, event_type: &str, data: &str) {
         match event_type {
             "message_start" => {
+                // Many models count tokens only at the end of an answer. The
+                // gateway starts those with zeros, which are a placeholder: as a
+                // report they would replace the context size of the last call.
                 if let Ok(parsed) = serde_json::from_str::<MessageStart>(data)
                     && let Some(usage) = parsed.message.usage
-                {
-                    if usage.input_tokens.unwrap_or(0) > 0
+                    && (usage.input_tokens.unwrap_or(0) > 0
                         || usage.cache_read_input_tokens.unwrap_or(0) > 0
-                        || usage.cache_creation_input_tokens.unwrap_or(0) > 0
-                    {
-                        self.has_input_from_start = true;
-                    }
+                        || usage.cache_creation_input_tokens.unwrap_or(0) > 0)
+                {
+                    self.has_input_from_start = true;
                     self.emit_usage(usage);
                 }
             }
@@ -906,6 +907,37 @@ mod tests {
                 output_tokens: Some(55),
             }
         ));
+    }
+
+    /// Models that count tokens only at the end of an answer (GPT, Gemini, ...)
+    /// reach us with zeros in `message_start`. The context size on screen jumped
+    /// to an estimate of the whole chat until the answer ended.
+    #[test]
+    fn zeros_in_message_start_are_not_reported_as_usage() {
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":118702,\"output_tokens\":55}}\n\n",
+        );
+        let events: Vec<StreamEvent> = parse_all(&[stream.as_bytes()])
+            .into_iter()
+            .map(|item| item.unwrap())
+            .collect();
+        let reports: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::TokenUsage {
+                    input_tokens,
+                    output_tokens,
+                    ..
+                } => Some((*input_tokens, *output_tokens)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports, [(Some(118_702), Some(55))]);
     }
 
     #[test]
