@@ -106,6 +106,9 @@ pub struct AutoCompact {
     /// The user allows this chat no more than that.
     #[serde(skip)]
     pub cap: Option<usize>,
+    /// What the provider's model list says about `price_step`.
+    #[serde(skip)]
+    pub listed_price_step: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,12 +448,12 @@ fn biggest_first(items: &HashMap<String, usize>, size: impl Fn(usize) -> f64) ->
 }
 
 impl AutoCompact {
-    /// The live settings for a chat on `model`, which has this `cap`.
-    pub fn of(model: &str, window: usize, cap: Option<usize>) -> Self {
+    /// The live settings for a chat on `model`. The rest stays as it is.
+    pub fn refresh(&mut self, model: &str, window: usize) {
         let mut manager = crate::compaction::CompactionManager::new();
-        manager.set_context_cap_override(cap);
-        manager.set_model(model, window);
-        manager.auto_compact()
+        manager.set_context_cap_override(self.cap);
+        manager.set_listed_model(model, window, self.listed_price_step);
+        *self = manager.auto_compact();
     }
 }
 

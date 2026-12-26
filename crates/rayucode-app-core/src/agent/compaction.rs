@@ -469,7 +469,7 @@ impl Agent {
             manager.abandon_pending();
             manager.reset();
             manager.set_context_cap_override(self.session.context_cap);
-            manager.set_model(&self.provider.model(), self.provider.context_window());
+            manager.use_model_of(self.provider.as_ref());
             if let Some(state) = self.session.compaction.as_ref() {
                 manager.restore_persisted_state_with(state, &provider_messages);
             } else {

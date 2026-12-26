@@ -68,8 +68,14 @@ is dropped then, and the AI gets the messages up to that one back, word for word
 ## Rayu compacts by itself
 
 Each model has its own limit. The automatic one is 80% of the context window, and
-400k tokens at most. Some providers charge a much higher price once a request is
-long. For their models, the automatic limit stays below that point:
+400k tokens at most. Some makers charge a much higher price once a request is long.
+For their models, the automatic limit is 90% of that point.
+
+Both numbers of a model come from Rayu's model list, which the website shows too:
+`contextWindow` (or `maxInputTokens`) and `priceStepTokens`. An admin sets them once
+for each model, so a new model needs no new version of Rayu. An older gateway does
+not send `priceStepTokens`. Then this version goes by what it knows about the models
+below:
 
 | Model | Window | Automatic limit | Higher price above |
 | --- | --- | --- | --- |

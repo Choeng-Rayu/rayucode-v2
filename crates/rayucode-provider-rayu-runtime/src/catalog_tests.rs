@@ -9,6 +9,7 @@ fn entry(code: &str) -> rayucode_base::rayu::RayuModelEntry {
         context_window: None,
         max_input_tokens: None,
         max_output_tokens: None,
+        price_step_tokens: None,
         supports_reasoning: None,
         supports_image: None,
         supports_tools: None,
@@ -48,10 +49,12 @@ fn entitlements_separate_usable_from_visible() {
     allowed.context_window = Some(200_000);
     allowed.max_input_tokens = Some(180_000);
     allowed.max_output_tokens = Some(64_000);
+    allowed.price_step_tokens = Some(100_000);
     allowed.supports_image = Some(true);
     let mut preview = entry("rayu-preview");
     preview.label = Some("rayu-preview".into()); // label == id is dropped
     preview.context_window = Some(0); // bogus window is dropped
+    preview.price_step_tokens = Some(0);
     let entitlements = rayucode_base::rayu::RayuEntitlements {
         allowed_models: vec![allowed.clone()],
         hosted_models: Some(vec![allowed, preview]),
@@ -67,10 +70,12 @@ fn entitlements_separate_usable_from_visible() {
     assert_eq!(models[0].context_window, Some(200_000));
     assert_eq!(models[0].max_input_tokens, Some(180_000));
     assert_eq!(models[0].max_output_tokens, Some(64_000));
+    assert_eq!(models[0].price_step_tokens, Some(100_000));
     assert_eq!(models[0].supports_image, Some(true));
     assert!(!models[1].usable);
     assert_eq!(models[1].label, None);
     assert_eq!(models[1].context_window, None);
+    assert_eq!(models[1].price_step_tokens, None);
     assert_eq!(
         hosted_default_model(&models).as_deref(),
         Some("rayu-usable")
@@ -112,6 +117,7 @@ fn hosted_default_prefers_usable_then_first_visible() {
         context_window: None,
         max_input_tokens: None,
         max_output_tokens: None,
+        price_step_tokens: None,
         credit_multiplier: None,
         discount_percent: None,
         supports_reasoning: None,
@@ -147,10 +153,10 @@ fn parses_real_gateway_models_schema() {
         "data": [
             {"id": "rayu-future-model-9", "object": "model", "owned_by": "rayu",
              "label": "Future Model 9", "description": "Released after this binary",
-             "contextWindow": 400000, "maxInputTokens": 272000, "maxOutputTokens": 128000, "supportsReasoning": true,
+             "contextWindow": 400000, "maxInputTokens": 272000, "maxOutputTokens": 128000, "priceStepTokens": 200000, "supportsReasoning": true,
              "supportsImage": false, "supportsTools": true},
             {"id": "rayu-flash-mini", "object": "model", "owned_by": "rayu",
-             "contextWindow": 131072},
+             "contextWindow": 131072, "priceStepTokens": null},
             {"id": "rayu-future-model-9", "object": "model", "owned_by": "rayu"},
             {"id": "bad\u0000id"},
             {"object": "model"}
@@ -170,6 +176,8 @@ fn parses_real_gateway_models_schema() {
     assert_eq!(models[0].context_window, Some(400_000));
     assert_eq!(models[0].max_input_tokens, Some(272_000));
     assert_eq!(models[0].max_output_tokens, Some(128_000));
+    assert_eq!(models[0].price_step_tokens, Some(200_000));
+    assert_eq!(models[1].price_step_tokens, None);
     assert_eq!(models[0].supports_reasoning, Some(true));
     assert_eq!(models[0].supports_image, Some(false));
     assert_eq!(models[0].supports_tools, Some(true));
@@ -212,6 +220,7 @@ fn default_subagent_model_requires_usable_tool_capable_catalog_member() {
         context_window: None,
         max_input_tokens: None,
         max_output_tokens: None,
+        price_step_tokens: None,
         credit_multiplier: None,
         discount_percent: None,
         supports_reasoning: None,
@@ -267,6 +276,7 @@ fn api_key_defaults_follow_the_cheap_tier_pattern() {
             context_window: None,
             max_input_tokens: None,
             max_output_tokens: None,
+            price_step_tokens: None,
             credit_multiplier: None,
             discount_percent: None,
             supports_reasoning: None,

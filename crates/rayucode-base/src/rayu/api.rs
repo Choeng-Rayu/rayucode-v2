@@ -157,6 +157,8 @@ pub struct RayuModelEntry {
     pub max_input_tokens: Option<u64>,
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub price_step_tokens: Option<u64>,
     pub supports_reasoning: Option<bool>,
     pub supports_image: Option<bool>,
     pub supports_tools: Option<bool>,

@@ -1022,6 +1022,13 @@ impl Provider for RayuProvider {
             .unwrap_or(false)
     }
 
+    fn price_step_tokens(&self) -> Option<usize> {
+        let model = self.model();
+        let catalog = self.catalog.best_known_for(self.resolved_client_product());
+        let row = catalog.models.iter().find(|row| row.id == model)?;
+        row.price_step_tokens.map(|tokens| tokens as usize)
+    }
+
     fn context_window(&self) -> usize {
         let model = self.model();
         if let Some(window) = self

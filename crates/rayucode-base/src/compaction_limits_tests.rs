@@ -31,7 +31,8 @@ impl Drop for Home {
 
 /// Without a limit of the user, the whole window can be used.
 fn size_of(cfg: &CompactionConfig, model: Option<&str>, window: usize) -> usize {
-    auto_compact_at(cfg, model, window, window)
+    let step = model.and_then(|model| price_step(model, window, None));
+    auto_compact_at(cfg, model, step, window)
 }
 
 #[test]
@@ -93,7 +94,8 @@ fn the_automatic_size_stays_below_a_price_step() {
         assert_eq!(size_of(&cfg, Some(model), window), size, "{model}");
     }
     // The price depends on the model, also if the user allows less of its window.
-    let allowed = |budget| auto_compact_at(&cfg, Some("gpt-6.3-astra"), 1_000_000, budget);
+    let step = price_step("gpt-6.3-astra", 1_000_000, None);
+    let allowed = |budget| auto_compact_at(&cfg, Some("gpt-6.3-astra"), step, budget);
     assert_eq!([500_000, 300_000].map(allowed), [245_000, 240_000]);
     // A limit that the user set for all models, or for this one, wins.
     cfg.reactive_threshold_tokens = 350_000;
@@ -101,6 +103,36 @@ fn the_automatic_size_stays_below_a_price_step() {
     cfg = CompactionConfig::default();
     cfg.models.insert("gpt-6.3-astra".into(), 600_000);
     assert_eq!(sizes(&cfg)[..2], [600_000, 245_000]);
+}
+
+/// The table is only for a gateway that does not send the number yet.
+#[test]
+fn the_model_list_decides_from_when_on_a_model_costs_more() {
+    let _guard = crate::storage::lock_test_env();
+    let _home = Home::new();
+    let automatic = |model, window, listed| {
+        let mut manager = CompactionManager::new();
+        manager.set_listed_model(model, window, listed);
+        let auto = manager.auto_compact();
+        assert_eq!(auto.at, auto.automatic);
+        (auto.at, auto.price_step)
+    };
+    // A model that nobody knew when this version was made.
+    let new = |listed| automatic("nova-9", 1_000_000, listed);
+    assert_eq!(new(None), (400_000, None));
+    assert_eq!(new(Some(272_000)), (245_000, Some(272_000)));
+    assert_eq!(new(Some(128_000)), (115_000, Some(128_000)));
+    // It costs more only above 400k, or never.
+    assert_eq!(new(Some(512_000)), (400_000, Some(512_000)));
+    assert_eq!(new(Some(2_000_000)), (400_000, None));
+    // The instructions and tools alone would nearly fill it.
+    assert_eq!(new(Some(32_000)), (400_000, None));
+    // It also corrects what is in the table.
+    let gpt = |listed| automatic("gpt-6.3-astra", 1_000_000, listed);
+    assert_eq!(gpt(None), (245_000, Some(272_000)));
+    assert_eq!(gpt(Some(200_000)), (180_000, Some(200_000)));
+    assert_eq!(gpt(Some(1_000_000)), (400_000, None));
+    assert_eq!(automatic("nova-9", 272_000, Some(272_000)), (217_600, None));
 }
 
 #[test]

@@ -3130,6 +3130,19 @@ impl Provider for MultiProvider {
         )
     }
 
+    fn price_step_tokens(&self) -> Option<usize> {
+        if !crate::rayu::other_providers_enabled() {
+            let rayu = ProviderRegistry::new(self).compatible_profile(RAYU_PROFILE_ID)?;
+            return rayu.price_step_tokens();
+        }
+        match self.active_provider() {
+            ActiveProvider::OpenRouter => self
+                .active_openrouter_execution_provider()?
+                .price_step_tokens(),
+            _ => None,
+        }
+    }
+
     fn context_window(&self) -> usize {
         if !crate::rayu::other_providers_enabled() {
             return ProviderRegistry::new(self)
